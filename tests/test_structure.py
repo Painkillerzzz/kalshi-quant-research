@@ -253,6 +253,39 @@ def test_unverified_fee_blocks_certification():
     assert (b["verdict"], b["blocking"]) == ("relative_value", ["fee_unverified"])
 
 
+def coarse_steps(first):
+    """第一腿可按 0.01 张成交，其余须 10 张一步，因此数量只能是 10 张，第一腿被迫吃到深档。"""
+    contracts = [altered(c, count_step_e2=1 if i == 0 else 1000) for i, c in enumerate(WEATHER)]
+    books = {t: book(ask=1000, bid=500) for t in TICKERS} | {TICKERS[0]: book(asks=first, bid=500)}
+    return contracts, books
+
+
+@pytest.mark.parametrize("first, precision, blocking", [
+    ([(1000, 900), (5000, 100)], 100, ["price_move"]),  # 阶梯 0.64 为正；全部按限价仅本金就要 1.00
+    ([(1000, 1000)], 10_000, ["fee_rounding"]),  # 只有一档，没有价可变，翻负只因逐笔舍入
+    ([(1000, 900), (5000, 100)], 10_000, ["price_move", "fee_rounding"]),  # 各自都足以翻负
+    ([(1000, 900), (3000, 100)], 100, []),
+])  # fmt: skip
+def test_negative_floor_names_its_cause(first, precision, blocking):
+    contracts, books = coarse_steps(first)
+    b = basket(run(books, contracts=contracts, precisions_e6=(precision,), exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    assert b["count_e2"] == 1000 and b["net_by_state_e6"]["grid"] > 0
+    assert (b["blocking"], b["verdict"]) == (blocking, "relative_value" if blocking else "arbitrage")
+    margin = b["full_fill_margin_e6"]
+    assert min(margin.values()) >= 0 and (margin["price_move"] > 0) == (len(first) > 1)
+    assert b["floor_net_e6"] == b["net_by_state_e6"]["grid"] - sum(margin.values())
+
+
+def test_causes_that_only_together_turn_the_floor_negative_are_both_named():
+    """按限价计仍剩一分多，逐笔舍入单独也不足以翻负，合起来为负。"""
+    contracts, books = coarse_steps([(1000, 900), (4400, 100)])
+    contracts[0] = altered(contracts[0], count_step_e2=100, price_ranges=(PriceRange(0, 10_000, 10),))  # 分币价位使每笔都可能多付近一分
+    b = basket(run(books, contracts=contracts, precisions_e6=(10_000,), exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    grid, margin = b["net_by_state_e6"]["grid"], b["full_fill_margin_e6"]
+    assert grid - margin["price_move"] > 0 and grid - margin["fee_rounding"] > 0 > b["floor_net_e6"]
+    assert b["blocking"] == ["price_move", "fee_rounding"]
+
+
 def test_coarse_account_precision_blocks_certification():
     """非直接会员按 0.01 张逐笔成交时，每笔都可能多付近一分钱。"""
     b = basket(run(precisions_e6=(10_000,), exclusions=excluded(*ALL_KINDS)), *YES_SET)
@@ -396,7 +429,7 @@ def test_every_leg_keeps_its_book_and_fee_evidence():
     assert leg == {"ticker": TICKERS[0], "side": "yes", "book_evidence_id": "syn-book-0", "book_available_at_ns": NOW,
                    "definition_sha256": WEATHER[0].definition.definition_sha256, "definition_evidence_id": "syn-page", "definition_available_at_ns": NOW,
                    "fee_version_id": FEE.fee_version_id, "definition_fee_version_id": FEE.fee_version_id, "taker_rate": "0.07", "fee_status": "verified",
-                   "fee_status_reason": None, "fee_source": "synthetic:fee-schedule", "fee_evidence_id": "syn-page", "fee_available_at_ns": NOW}  # fmt: skip
+                   "fee_status_reason": None, "fee_source": "synthetic:fee-schedule", "fee_evidence_id": "syn-page", "fee_available_at_ns": NOW, "fee_effective_to_ns": None}  # fmt: skip
 
 
 @pytest.mark.parametrize("ref", ["", " ", "\t\n", None])
