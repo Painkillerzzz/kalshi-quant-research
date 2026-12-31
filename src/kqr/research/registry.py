@@ -18,8 +18,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.research.experiment import BASE, Experiment, Trial
 from kqr.research.splits import folds
-from kqr.research.stats import required_blocks
-from kqr.research.verdict import Verdict, judge
+from kqr.research.verdict import Terms, Verdict, judge, terms
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, at_ns INTEGER NOT NULL, chain TEXT NOT NULL);
@@ -27,6 +26,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS log_once ON log(kind, key) WHERE kind != 'begi
 CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 """
+DAY = 86_400 * 10**9
 OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "metrics": None, "failure": None}
 
 
@@ -52,10 +52,8 @@ class Registry:
 
     def register(self, experiment: Experiment) -> str:
         key, p = experiment.experiment_id, experiment.power
-        if p is not None:
-            need = required_blocks(p.min_effect_e6, p.pilot_sd_e6, alpha=float(p.alpha), power=float(p.power), attempts=experiment.configurations)
-            if p.required_blocks < need:
-                raise ValueError(f"样本量不足：按 {experiment.configurations} 个配置校正后至少需要 {need} 块")
+        if p is not None and p.required_blocks < (need := terms(experiment, experiment.configurations).required_blocks):
+            raise ValueError(f"样本量不足：按 {experiment.configurations} 个配置校正后至少需要 {need} 块")
         with self._write():
             if self._get("experiment", key) is not None:
                 return key
@@ -104,8 +102,11 @@ class Registry:
 
     # ---- 盲测 ----
 
-    def blind(self, trial: Trial, evaluate: Callable[[], Mapping[str, Mapping[str, str]]]) -> Verdict:
-        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据并返回 情景 → 指标 → 十进制文本。"""
+    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, Mapping[str, str]]]) -> Verdict:
+        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → 指标 → 十进制文本。
+
+        校正次数与所需块数在开封的同一事务中按研究族全部尝试算定并写入日志，之后不再变化。
+        """
         if trial.phase != "blind":
             raise BlindRefused("阶段须为盲测")
         with self._write():
@@ -115,18 +116,22 @@ class Registry:
             if done != {f.index for f in folds(e.split)}:
                 raise BlindRefused("同一参数、种子与代码须先完成全部轮次的测试")
             prior = 0
-            for used in map(self.experiment, (b["experiment_id"] for b in self._bodies("blind_open"))):
+            for used in map(self.experiment, (b["trial"]["experiment_id"] for b in self._bodies("blind_open"))):
                 if used.split.blind_start_ns < e.split.blind_end_ns and e.split.blind_start_ns < used.split.blind_end_ns:
                     if used.family_id == e.family_id:
                         raise BlindRefused("该研究族在这段时间上的盲测已使用")
                     prior += bool(set(used.scope.series) & set(e.scope.series))
-            attempt = self._append("blind_open", trial.experiment_id, trial.as_dict())
+            fixed = terms(e, self.multiplicity(e.family_id))
+            days = (e.split.blind_end_ns - e.split.blind_start_ns) // DAY
+            if fixed.required_blocks is not None and days < fixed.required_blocks:
+                raise BlindRefused(f"盲测段只有 {days} 天，少于所需的 {fixed.required_blocks} 块，开封必然证据不足；本次机会未使用")
+            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed)})
         # 异常信息可能带有数字，因此只写入封存文件，也不挂在抛出的异常上
         verdict, record = None, {}
         try:
-            metrics = {s: dict(m) for s, m in evaluate().items()}
+            metrics = {s: dict(m) for s, m in evaluate(fixed).items()}
             record = {"metrics": metrics}
-            verdict = replace(judge(e, metrics), prior_blind_uses=prior)
+            verdict = replace(judge(e, metrics, attempts=fixed.attempts), prior_blind_uses=prior)
         except Exception as err:  # noqa: BLE001
             record["error"] = f"{type(err).__name__}: {err}"
         seal = self._seal(attempt, record)
