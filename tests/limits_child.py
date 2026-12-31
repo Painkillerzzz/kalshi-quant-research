@@ -23,7 +23,7 @@ tempfile.tempdir = a["tmp"]
 for kind, value in ((resource.RLIMIT_NOFILE, a.get("nofile")), (resource.RLIMIT_FSIZE, a.get("fsize"))):
     if value:
         resource.setrlimit(kind, (value, value))
-merge = functools.partial(merge_trades, batch=a["batch"]) if a.get("batch") else merge_trades
+batch = {"batch": a["batch"]} if a.get("batch") else {}
 
 if a["mode"] == "record":
     with SegmentStore(Path(a["data"]), environment="synthetic") as s:
@@ -32,10 +32,10 @@ if a["mode"] == "record":
         s.seal()
     Path(a["plan"]).write_text(json.dumps({"start_ns": 0, "end_ns": 10**9, "markets": {"SYN-M1": [[0, 10**9]]}}))
 elif a["mode"] == "build":
-    build.merge_trades = merge
+    build.build = functools.partial(build.build, **batch)  # 命令行不提供批大小
     sys.exit(build.main(["--data-dir", a["data"], "--plan", a["plan"], "--out", a["out"]]))
 else:
-    m = merge(trade_records)
+    m = merge_trades(trade_records, **batch)
     digests = []
     for _ in range(2):  # 事实可以重复读取，每次都相同
         facts = ListDigest()
