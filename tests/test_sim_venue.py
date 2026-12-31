@@ -271,6 +271,13 @@ def test_不与自己的挂单成交():
     assert fills(out) == [] and v.record("b").cause == "self_trade_prevented"
 
 
+def test_恶化后触及自己的挂单同样不成交():
+    v = ready(asks=((5400, 100),), gtc="rest", model=FillModel(adverse_ticks=1))
+    v.on_submission(order("a", side="no", limit=5500, tif="gtc", count=50), 5)
+    out = v.on_submission(order("b", limit=5600, count=100), 6)
+    assert fills(out) == [] and v.record("b").cause == "self_trade_prevented"
+
+
 # 试算
 
 def test_试算逐个前缀给分且不改状态():
