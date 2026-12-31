@@ -299,7 +299,7 @@ def past(n=60, residual=lambda i: float(i % 5 - 2), error=lambda i: 0.0, excess=
     days = [DAY - timedelta(days=i + 1) for i in range(n)]
     known = [climate_day(NY, d)[1] + 10 * H for d in days]
     known = [min(k, START - 3 * H) for k in known]
-    samples = [mdl.Sample("KNYC", regime, d, f.slot_h, f.lead_h, residual(i), None if f.error_f is None else error(i), k, tier) for i, (d, k) in enumerate(zip(days, known))]
+    samples = [mdl.Sample("KNYC", regime, d, f.slot_h, f.lead_h or 29, residual(i), None if f.error_f is None else error(i), k, tier) for i, (d, k) in enumerate(zip(days, known))]
     outcomes = [mdl.Outcome("KNYC", regime, d, excess(i), "whole", k, tier) for i, (d, k) in enumerate(zip(days, known))]
     return samples, outcomes
 
@@ -680,3 +680,51 @@ def test_absence_carries_the_visible_evidence_it_rests_on():
 def test_unproven_contract_terms_make_the_request_exploratory():
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
     assert ask(f, tuple(replace(t, tier="V3", available_at_ns=None, assumed_at_ns=START - 5 * H) for t in TERMS)).exploratory
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1.0, True])
+def test_only_integer_nanoseconds_are_accepted(bad):
+    """NaN 与任何时刻比较都为假，会绕过“晚于决策时刻”的检查。"""
+    r = run(START - 5 * H, START - 3 * H)
+    with pytest.raises(ValueError):
+        replace(r, available_at_ns=bad)
+    with pytest.raises(ValueError):
+        obs(START, available=bad)
+    with pytest.raises(ValueError):
+        label(DAY, "43", known=bad)
+    with pytest.raises(ValueError):
+        feats(bad, [r])
+    s, o = past()
+    for x in (s[0], o[0]):
+        with pytest.raises(ValueError):
+            replace(x, known_at_ns=bad)
+    with pytest.raises(ValueError):
+        mdl.predict(mdl.ROLLING, PARAMS, feats(START - 2 * H, [r]), six(), s, o, bad)
+
+
+def test_forecast_values_must_be_finite():
+    with pytest.raises(ValueError):
+        run(START - 5 * H, START - 3 * H, lambda t: float("nan"))
+
+
+def test_g5_wx_03_label_before_the_day_ends_never_reads_later_observations():
+    """标签早于日终时，标签之后才可见的观测不得进入样本或模型。"""
+    d = START + 6 * H
+    early = label(DAY, "42", known=START + 20 * H)
+    seen = hourly(START, END)
+    visible = [o for o in seen if o.available_at_ns <= early.known_at_ns]
+    f = feats(d, [run(START - 5 * H, START - 3 * H)], seen)
+    assert mdl.outcome(NY, early, seen) == mdl.outcome(NY, early, visible)
+    assert mdl.outcome(NY, early, seen).excess is None
+    assert mdl.sample(f, seen, early) == mdl.sample(f, visible, early) is None
+    assert adapter.targets(NY, f, seen, early) == adapter.targets(NY, f, visible, early)
+    fit = early.known_at_ns + 1
+    cards = [adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", fit, [], [mdl.outcome(NY, early, o)]).card for o in (seen, visible)]
+    assert cards[0] == cards[1]
+
+
+def test_g5_wx_03_label_at_the_end_of_the_day_uses_only_what_is_visible():
+    seen = hourly(START, END)
+    late = [*seen[:-1], replace(seen[-1], available_at_ns=END + H)]
+    assert mdl.outcome(NY, label(DAY, "42", known=END), seen).excess == 2
+    assert mdl.outcome(NY, label(DAY, "42", known=END), late) == mdl.outcome(NY, label(DAY, "42", known=END), late[:-1])
