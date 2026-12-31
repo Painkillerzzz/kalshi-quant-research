@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS oms_alerts (alert_id INTEGER PRIMARY KEY, open INTEGE
 """
 
 
-FORMAT = "2"  # 日志与订单状态的格式。字段有变即提高，旧库不再接受
+FORMAT = "3"  # 日志与订单状态的格式。字段有变即提高，旧库不再接受
 
 
 class AlreadyRunning(RuntimeError):

@@ -407,8 +407,8 @@ def test_replay_repeated_rejection_releases_once(make):
 
 @pytest.mark.parametrize("bodies,state,reason", [
     ([ends("rejected", kind="rejected"), ACCEPTED], "CANCEL_PENDING", None),  # 拒收后又出现
-    ([ends("ioc_remainder"), ends("rejected", 0, "d", "rejected")], "CANCELED", "ioc_remainder"),
-    ([ends("ioc_remainder"), ends("expired", 0, "d")], "CANCELED", "ioc_remainder"),
+    ([ends("ioc_remainder"), ends("rejected", 0, "d", "rejected")], "CLOSING", "ioc_remainder"),
+    ([ends("ioc_remainder"), ends("expired", 0, "d")], "CLOSING", "ioc_remainder"),
     ([ACCEPTED, ends("rejected", kind="rejected")], "OPEN", None),  # 已受理的订单不可能再被拒收
     ([ends("filled", 200)], "SENDING", None),
     ([ends("fok_unfilled")], "SENDING", None),
@@ -485,7 +485,7 @@ def test_older_format_is_refused_at_startup_untouched(make, tmp_path, patch, sta
     assert account.oms.order("i1").state == state
     account.close()
     new = dump(account.path)
-    old = re.sub(r'"(closed_reason|closed_evidence_id|ledger_reason|ledger_evidence_id)":(null|"[^"]*"),', "", new)
+    old = re.sub(r'"(closed_reason|closed_evidence_id|ledger_reason|ledger_evidence_id|claims|ruled)":(null|"[^"]*"|\d+|\[\]|\[\[.*?\]\]),', "", new)
     old = old.replace(f"""INSERT INTO "oms_meta" VALUES('format','{FORMAT}');\n""", "")
     assert "ledger_reason" not in old and "'format'" not in old
     account.path = tmp_path / "old.db"
@@ -502,9 +502,9 @@ def test_older_format_is_refused_at_startup_untouched(make, tmp_path, patch, sta
 
 def test_order_fields_are_tied_to_the_format():
     """订单字段有增减时须提高 FORMAT，否则旧库会被误读。"""
-    assert FORMAT == "2" and " ".join(f.name for f in dataclasses.fields(Order)) == (
+    assert FORMAT == "3" and " ".join(f.name for f in dataclasses.fields(Order)) == (
         "intent allow_reduce state count_e2 reason epoch order_id booked_e2 seen_e2 declared_e2 ledger_closed_e2 closed_reason closed_evidence_id "
-        "ledger_reason ledger_evidence_id cancel_requested since_ns sent_at_ns absent_checks absent_since_ns"
+        "ledger_reason ledger_evidence_id claims ruled cancel_requested since_ns sent_at_ns absent_checks absent_since_ns"
     )
 
 
@@ -726,11 +726,105 @@ def test_second_different_terminal_needs_a_human(w):
     with pytest.raises(Refused):  # 更正前不能先清掉告警
         w.oms.clear(alert_id, "reviewer", "checked", "t")
     w.oms.on_fills(fills)
-    w.oms.correct_close("i1", "reviewer", "checked", "t")
+    w.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=400)
     assert w.oms.order("i1").state == "CANCELED"
     for n, incident in enumerate(w.accounts[-1].state.incidents()):
         w.oms.record(Reviewed(ENV, f"r{n}", incident.incident_id, "checked", "t"))
     consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+A, B = closed(300, "a"), closed(400, "b")
+
+
+def dispute(w, steps):
+    """400 分 300 与 100 两笔成交。steps 依次为终态 A、B，成交 1、2，重启 R。"""
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    fills = {"1": w.venue.trade("X1", 300), "2": w.venue.trade("X1", 100)}
+    w.venue.cancel("X1", "SYN-A", 0)
+    for step in steps:
+        if step == "R":
+            w.start(sync=False)
+        elif step in fills:
+            w.oms.on_fills([fills[step]])
+        else:
+            w.oms.on_order({"A": A, "B": B}[step])
+    return fills
+
+
+def review_all(w):
+    for n, incident in enumerate(w.accounts[-1].state.incidents()):
+        w.oms.record(Reviewed(ENV, f"r{n}", incident.incident_id, "checked", "t"))
+    for alert_id in w.oms.alerts():
+        w.oms.clear(alert_id, "reviewer", "checked", "t")
+
+
+@pytest.mark.parametrize("steps", ["AB", "ABA", "ABB", "ABRA", "ABA12", "ABA1", "ABA21", "A1BA2", "A1B", "1AB2A", "BA", "BAB12", "ABAB1RA2"])
+def test_repeats_never_settle_a_disputed_count(w, steps):
+    """G6-OMS-12：两种累计量都留存，重复、乱序、重启与成交到达都不能自行消除分歧；人工选定后恰好入账一次。"""
+    fills = dispute(w, steps)
+    order = w.oms.order("i1")
+    first = 300 if steps.replace("1", "").startswith("A") else 400
+    assert order.state == "CLOSING" and {c[:1] + c[2:] for c in order.claims} == {(300, "a"), (400, "b")}
+    assert order.declared_e2 == order.ledger_closed_e2 == first and w.oms.sync()  # 裁决前沿用先到的一份，对账不通过
+    for alert_id, alert in w.oms.alerts().items():
+        if alert["kind"] == "order_mismatch":
+            with pytest.raises(Refused, match="未对齐"):
+                w.oms.clear(alert_id, "reviewer", "checked", "t")
+    for pick in ({}, {"filled_e2": 350}):  # 不替人取最大值，也不接受对方没说过的数量
+        with pytest.raises(Refused, match="选定"):
+            w.oms.correct_close("i1", "reviewer", "checked", "t", **pick)
+    w.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=400)
+    w.oms.on_fills(list(fills.values()))
+    settled_books = books(w.oms)
+    for report in (A, B, A):  # 已裁决的旧回报再来也不翻案
+        w.oms.on_order(report)
+    with pytest.raises(Refused):
+        w.oms.correct_close("i1", "reviewer", "checked", "again", filled_e2=400)
+    assert books(w.oms) == settled_books == ({0: CASH - 400 * 5000}, 0, settled_books[2])
+    assert len(facts(w.oms, "CloseCorrected")) == (first == 300)  # 选定的就是账本已有的，则只留复核事件
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+    clean = [json.loads(b)["legs"] for (b,) in w.oms.store.db.execute("SELECT body FROM ledger_entries WHERE json_extract(body, '$.cause_type')='fill'")]
+    assert len(clean) == 2 and w.oms.order("i1").state == "CANCELED"
+
+
+def test_ruling_for_the_smaller_count_stands_until_something_new(w):
+    """人工选定较小的一份：账本不变，旧回报不翻案；出现第三种说法才重新待裁决。"""
+    dispute(w, "AB1")
+    before = books(w.oms)
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=300).state == "CANCELED"
+    w.oms.on_order(B)
+    assert w.oms.order("i1").state == "CANCELED" and books(w.oms) == before and facts(w.oms, "CloseCorrected") == []
+    review_all(w)
+    w.oms.on_order(dataclasses.replace(A, filled_e2=500, evidence_id="c"))
+    assert w.oms.order("i1").state == "CLOSING" and [c[2] for c in w.oms.order("i1").claims] == ["a", "b", "c"] and w.alerts() == ["order_mismatch"]
+
+
+def test_ruling_cannot_undercut_booked_fills(w):
+    dispute(w, "BA12")
+    with pytest.raises(Refused, match="已入账"):
+        w.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=300)
+    assert w.oms.order("i1").state == "CLOSING" and w.oms.order("i1").booked_e2 == 400
+
+
+@pytest.mark.parametrize("reports", [
+    [ends("ioc_remainder"), ends("rejected", 0, "d", "rejected")], [ends("rejected", 0, "d", "rejected"), ends("ioc_remainder")],
+], ids=["closed-first", "rejected-first"])
+@pytest.mark.parametrize("reason,state", [("rejected", "REJECTED"), ("ioc_remainder", "CANCELED")])
+def test_dispute_over_the_reason_is_settled_by_choice(make, reports, reason, state):
+    """数量都是零而原因不同，与先后次序无关：两份都留存，按人工选定的了结，不再释放预留。"""
+    account = make()
+    sent = deliver(account, *reports, reports[0])
+    before, oms = books(account.oms), account.oms
+    assert oms.order("i1").state == "CLOSING" and {c[1] for c in oms.order("i1").claims} == {"rejected", "ioc_remainder"}
+    with pytest.raises(Refused, match="选定"):
+        oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=0)
+    oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=0, reason=reason)
+    for i, report in enumerate(sent):
+        account.on_report(report, (1300 + i) * MS)
+    order = oms.order("i1")
+    assert (order.state, order.closed_reason, order.ledger_reason) == (state, reason, reason) and books(oms) == before
 
 
 # ---- 外部资金与亏损停机（G6-OMS-04）----
