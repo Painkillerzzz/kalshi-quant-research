@@ -14,8 +14,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from kqr.core.canonical import digest, sha256
+from kqr.core.durable import sync
 from kqr.ingest.evidence import NAMES, SHA, member_ok, real_directory, verify_evidence
-from kqr.ingest.segments import StoreFailed, read_regular
+from kqr.ingest.segments import StoreFailed, own_directory, private, read_regular
 
 FORMAT = "backup/1"
 
@@ -23,17 +24,17 @@ FORMAT = "backup/1"
 def _sync(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(fd)
+        sync(fd)
     finally:
         os.close(fd)
 
 
 def _write(target: Path, data: bytes, expected: str) -> None:
     """写入、落盘、读回核对。只新建，不覆盖，也不跟随链接。"""
-    with open(target, "xb") as f:
+    with open(target, "xb", opener=private) as f:
         f.write(data)
         f.flush()
-        os.fsync(f.fileno())
+        sync(f.fileno())
     if sha256(read_regular(target)) != expected:
         raise StoreFailed(f"写入后读回不符: {target.name[:12]}")
 
@@ -69,14 +70,15 @@ def backup(root: Path, dest: Path, member: Callable[[str, bool, float, float], N
     """
     root, dest = Path(root), Path(dest)
     _apart(root, dest)
-    dest.mkdir(parents=True, exist_ok=True)
+    own_directory(dest)
     for part in NAMES:
-        (dest / part).mkdir(exist_ok=True)
+        (dest / part).mkdir(mode=0o700, exist_ok=True)
         real_directory(dest / part)
     stamp = f"{time.time_ns()}"
     db = dest / f"manifest-{stamp}.sqlite3"
     read_regular(root / "manifest.sqlite3")
     try:
+        os.close(private(db, os.O_CREAT | os.O_EXCL | os.O_RDWR))
         source, target = sqlite3.connect(f"{(root / 'manifest.sqlite3').absolute().as_uri()}?mode=ro", uri=True), sqlite3.connect(db)
         try:
             source.backup(target)
@@ -141,14 +143,14 @@ def restore(catalog_path: Path, root: Path) -> None:
     for part in NAMES:
         real_directory(source / part)
     work = root.with_name(f".{root.name}.restoring-{uuid.uuid4()}")
-    work.mkdir()
+    work.mkdir(mode=0o700)
     try:
         for part in (*NAMES, "open"):
-            (work / part).mkdir()
+            (work / part).mkdir(mode=0o700)
         for name, expected in catalog["files"].items():
             _copy(source / name, work / name, expected)
             if name.startswith(("sealed/", "blobs/")):
-                (work / name).chmod(0o444)
+                (work / name).chmod(0o400)
         _copy(source / catalog["manifest"], work / "manifest.sqlite3", catalog["manifest_sha256"])
         if verify_evidence(work).files != catalog["files"]:
             raise StoreFailed("恢复出的文件集合与目录清单不符")

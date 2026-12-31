@@ -7,8 +7,24 @@ from datetime import datetime
 from decimal import Decimal
 
 
+def _decimal(text: str) -> Decimal:
+    value = Decimal(text)
+    if abs(value.adjusted()) > 400:  # 展开成定点文本会耗尽内存；真实数值远在此之内
+        raise ValueError("数值的指数过大")
+    return value
+
+
 def loads(text: str | bytes):
-    return json.loads(text, parse_float=Decimal)
+    """外来 JSON 的唯一入口。凡是后续无法规范化的内容都在这里报 ValueError，由调用方按坏记录处理，不会中止录制或重建：
+    指数超限的数值、过深的嵌套、孤立的代理字符（不能编码，也就不能求摘要）。
+    """
+    try:
+        value = json.loads(text, parse_float=_decimal)
+        if "\\ud" in (text if isinstance(text, str) else text.decode("utf-8", "replace")).lower():
+            json.dumps(value, ensure_ascii=False, default=str).encode()
+    except (ArithmeticError, RecursionError) as e:
+        raise ValueError(f"JSON 无法解析（{type(e).__name__}）") from None
+    return value
 
 
 def _plain(value):

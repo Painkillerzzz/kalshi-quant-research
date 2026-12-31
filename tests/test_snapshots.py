@@ -540,6 +540,19 @@ async def book_server(ws):
             await ws.send(json.dumps(snapshot(seq, m, sid)))
 
 
+def books_of(recorder):
+    """已落盘的 M1 盘口快照，随录制增长。用来按次数等待，而不是按时长。"""
+    record, books = recorder._record, []
+
+    def noted(kind, connection, **x):
+        record(kind, connection, **x)
+        if "orderbook_snapshot" in x.get("raw", "") and M1 in x["raw"]:
+            books.append(1)
+
+    recorder._record = noted
+    return books
+
+
 async def run_for(coro, seconds_):
     task = asyncio.ensure_future(coro)
     await asyncio.sleep(seconds_)
@@ -551,7 +564,8 @@ FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01}
 
 
 def window(rows):
-    return {"start_ns": rows[0]["received_at_ns"], "end_ns": rows[-1]["received_at_ns"] + 1}
+    times = [r["received_at_ns"] for r in rows]  # REST 响应在线程中计时、稍后才写入，首尾记录未必最早最晚
+    return {"start_ns": min(times), "end_ns": max(times) + 1}
 
 
 def test_b4_recorder_checks_periodically_and_spot_checks_share_the_store(tmp_path):
@@ -563,7 +577,14 @@ def test_b4_recorder_checks_periodically_and_spot_checks_share_the_store(tmp_pat
     async def go(store, port):
         async with serve(book_server, "127.0.0.1", 0) as srv:
             r = Recorder(store, [M1, M2], port=srv.sockets[0].getsockname()[1], subscription_id="a", snapshot_interval_s=0.1, **FAST)
-            await asyncio.gather(run_for(r.run(), 0.8), spot_check(store, client(port), [M1, M2], interval_s=0.02, rounds=4))
+            books = books_of(r)
+            task = asyncio.ensure_future(r.run())
+            await spot_check(store, client(port), [M1, M2], interval_s=0.02, rounds=4)
+            async with asyncio.timeout(20):
+                while len(books) < 5:  # 首个快照与四次周期核对。按次数等，机器繁忙时只是更久
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     with http_server(respond) as (port, seen), SegmentStore(tmp_path, environment="synthetic") as s:
         asyncio.run(go(s, port))
@@ -1008,6 +1029,7 @@ def test_g1_54_book_acknowledgement_with_null_id_is_not_an_answer(tmp_path, iden
     async def go(store):
         async with serve(server, "127.0.0.1", 0) as srv:
             r = Recorder(store, [M1], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=0.1, max_protocol_failures=99, snapshot_interval_s=0.05, **FAST)
+            books = books_of(r)
             task = asyncio.ensure_future(r.run())
             refused = ident == "空值" and not later
             for _ in range(1000):
@@ -1015,6 +1037,9 @@ def test_g1_54_book_acknowledgement_with_null_id_is_not_an_answer(tmp_path, iden
                 if len(shakes) > 1 or not refused and r.state.sid is not None and r.state.markets[M1].book:
                     break
             await asyncio.sleep(0 if refused else 0.2)  # 超过确认期限，仍须是同一条连接
+            async with asyncio.timeout(20):
+                while not refused and len(books) < 3:  # 有后续核对才证明得了一段有效时间
+                    await asyncio.sleep(0.01)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             return refused
