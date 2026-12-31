@@ -19,7 +19,7 @@ from kqr.ledger.book import Book, Result
 from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
-from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run
+from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
 from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
@@ -234,9 +234,11 @@ def _check_manifest(source: Source) -> None:
     r, c = source.result, source.config
     if any(e.entity[0] != c.environment for e in source.events):
         raise ValueError("输入混有其他环境的事件")
+    if problem := manifest_problem(r.manifest):
+        raise ValueError(problem)
     expected = {k: plain(getattr(c, k)) for k in c.__dataclass_fields__} | {
         "venue": {"type": f"{type(source.venue).__module__}.{type(source.venue).__qualname__}", "config": plain(source.venue.config)},
-        "events_sha256": digest({name: Tally(rows).row() for name, rows in by_stream(source.events).items()}),
+        "streams": {name: Tally(rows).row() for name, rows in by_stream(source.events).items()},  # 汇总、总数与次序已随清单结构核对
     }
     if wrong := [k for k, v in expected.items() if r.manifest.get(k) != v]:
         raise ValueError(f"与回放清单不符: {wrong}")

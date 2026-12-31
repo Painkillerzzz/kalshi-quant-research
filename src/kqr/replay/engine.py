@@ -40,6 +40,20 @@ def stream_order(streams: Iterable[str], tie_policy: str) -> list[str]:
     return sorted(streams, reverse=tie_policy == TiePolicy.ADVERSE_LAST)
 
 
+def manifest_problem(manifest: Mapping) -> str | None:
+    """清单中来源一节是否自相一致，没有问题则为空。只看清单本身，不能证明事件的内容。"""
+    if manifest.get("schema") != SCHEMA:
+        return f"清单格式不是 {SCHEMA}"
+    streams = manifest["streams"]
+    if digest(streams) != manifest["events_sha256"]:
+        return "清单中各来源的摘要与汇总不符"
+    if any(t["count"] != sum(t["kinds"].values()) for t in streams.values()) or manifest["event_count"] != sum(t["count"] for t in streams.values()):
+        return "清单中的事件条数与分项之和不符"
+    if manifest["tie_policy"] not in list(TiePolicy) or manifest["stream_order"] != stream_order(streams, manifest["tie_policy"]):
+        return "清单中的来源次序与同刻规则不符"
+    return None
+
+
 def source_sha256() -> str:
     """本次运行所用源码的摘要。提交号不能反映未提交的改动。"""
     root = Path(kqr.__file__).parent
