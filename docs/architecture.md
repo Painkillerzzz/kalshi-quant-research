@@ -75,6 +75,7 @@ src/kqr/
   ingest/      REST、WS、段文件、检查点
   external/    weather/、index/
   standard/    建簿、去重、可见性
+  models/      概率模型接口与各模型，只依赖 core
   sim/         事件排序、撮合、费用
   ledger/      分录、恒等式、结算
   research/    实验登记、评估
@@ -82,13 +83,14 @@ src/kqr/
 tests/         仅合成夹具
 ```
 
-依赖方向单向：`core ← catalog ← ingest`，`core ← standard ← sim ← ledger ← research`。`ingest` 不得被 `sim`、`research` 导入，由测试强制。
+依赖方向单向：`core ← catalog ← ingest`，`core ← standard ← sim ← ledger ← research`，`core ← models ← research`。模型接口不放在 `research/`，否则回放与策略要反向依赖它。`ingest` 不得被 `sim`、`research` 导入，由测试强制。
 
 ## 5. 存储
 
 | 用途 | 选择 | 说明 |
 |---|---|---|
 | 原始层落盘 | 追加写段文件（一行一帧的 JSON 文本） | 能容忍进程被杀，尾行残缺可识别 |
+| 已封段的存放 | 原文 `.jsonl`，随后压成 `.jsonl.xz` | 段名恒为原文摘要，解压逐字节还原；`raw-segment/1` 的内容格式不变 |
 | 原始层归档与标准层 | 不可变 Parquet，按来源、日期、小时分区 | 市场作列，不作分区，避免小文件 |
 | 研究查询 | DuckDB，只读打开 | 不承担事务 |
 | 检查点、清单、账本、订单、实验登记 | SQLite（WAL），单写进程 | 出现第二个写者时再评估 PostgreSQL |
@@ -111,7 +113,8 @@ tests/         仅合成夹具
 
 ## 6. 部署与环境
 
-- 单机 Linux，Python 3.13，依赖固定版本并附哈希。
+- 单机 Linux 或 Apple 芯片的 Mac，Python 3.13，依赖固定版本并附哈希。部署步骤见 [recording-machine.md](recording-machine.md)。
+- 密钥只从本机一个仅所有者可访问的目录读取，不接受命令行参数或环境变量，以免进入进程列表与日志。签名文本固定为 `GET`，因此不能用于写请求。
 - 真实数据只存在于所有者控制的机器。仓库、CI、PR 只用合成夹具。
 - 当前云端开发容器的出网代理不支持 WebSocket 升级，且磁盘会被回收。因此连续 24 小时试录**不能**在开发容器里完成，需要所有者提供一台常驻机器，见 [RISKS.md](../RISKS.md) R-01。
 - 备份：封段后的原始段与 SQLite 在线备份复制到第二块存储，可在录制期间增量进行；复制前先由清单与段内引用算出应有的文件集合，缺段或缺对象即中止。目录清单最后写入；恢复时先核对清单自身、成员名称与链接，再逐个复制并读回，全部通过才发布。成员命名规则由两端共用，发布前先按恢复端的规则检查；`adopted/`、`damaged/` 中出现不属于本系统的文件时拒绝，不静默排除。G1 验收包含一次从备份重建的演练。

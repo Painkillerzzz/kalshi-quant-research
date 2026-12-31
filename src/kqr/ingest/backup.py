@@ -14,26 +14,29 @@ from collections.abc import Callable
 from pathlib import Path
 
 from kqr.core.canonical import digest, sha256
+from kqr.core.durable import sync
 from kqr.ingest.evidence import NAMES, SHA, member_ok, real_directory, verify_evidence
-from kqr.ingest.segments import StoreFailed, read_regular
+from kqr.ingest.segments import ENCODING, PACKED, PLAIN, StoreFailed, has_segment, mark, own_directory, private, read_regular, stored_segment
 
 FORMAT = "backup/1"
+# 含压缩段的备份。只支持 /1 的早期恢复器见到它即拒绝，而不是复制到一半才报缺文件；本版本两种都能恢复
+PACKED_FORMAT = "backup/2"
 
 
 def _sync(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(fd)
+        sync(fd)
     finally:
         os.close(fd)
 
 
 def _write(target: Path, data: bytes, expected: str) -> None:
     """写入、落盘、读回核对。只新建，不覆盖，也不跟随链接。"""
-    with open(target, "xb") as f:
+    with open(target, "xb", opener=private) as f:
         f.write(data)
         f.flush()
-        os.fsync(f.fileno())
+        sync(f.fileno())
     if sha256(read_regular(target)) != expected:
         raise StoreFailed(f"写入后读回不符: {target.name[:12]}")
 
@@ -56,6 +59,26 @@ def _copy(source: Path, target: Path, expected: str) -> bool:
     return True
 
 
+def _copy_member(source: Path, target: Path, name: str, expected: str) -> tuple[bool, bool]:
+    """段按源处的存放方式复制，按原文核对；目标已有任一种存放且内容正确即跳过。其余文件原样复制。
+
+    返回 (是否真的写了一份, 目标处是否为压缩存放)。
+    """
+    if not name.startswith("sealed/"):
+        return _copy(source / name, target / name, expected), False
+    if has_segment(target, expected):
+        return False, stored_segment(target, expected)[1]
+    stored, packed = stored_segment(source, expected)
+    out = target / "sealed" / f"{expected}{PACKED if packed else PLAIN}"
+    tmp = out.with_name(f"{uuid.uuid4()}.tmp")
+    try:
+        _write(tmp, stored, sha256(stored))
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True, packed
+
+
 def _apart(a: Path, b: Path) -> None:
     a, b = a.resolve(), b.resolve()
     if a.is_relative_to(b) or b.is_relative_to(a):
@@ -69,14 +92,15 @@ def backup(root: Path, dest: Path, member: Callable[[str, bool, float, float], N
     """
     root, dest = Path(root), Path(dest)
     _apart(root, dest)
-    dest.mkdir(parents=True, exist_ok=True)
+    own_directory(dest)
     for part in NAMES:
-        (dest / part).mkdir(exist_ok=True)
+        (dest / part).mkdir(mode=0o700, exist_ok=True)
         real_directory(dest / part)
     stamp = f"{time.time_ns()}"
     db = dest / f"manifest-{stamp}.sqlite3"
     read_regular(root / "manifest.sqlite3")
     try:
+        os.close(private(db, os.O_CREAT | os.O_EXCL | os.O_RDWR))
         source, target = sqlite3.connect(f"{(root / 'manifest.sqlite3').absolute().as_uri()}?mode=ro", uri=True), sqlite3.connect(db)
         try:
             source.backup(target)
@@ -84,13 +108,16 @@ def backup(root: Path, dest: Path, member: Callable[[str, bool, float, float], N
             source.close()
             target.close()
         _sync(db)
-        evidence = verify_evidence(root, db)
+        evidence, packed = verify_evidence(root, db), False
         for name, expected in evidence.files.items():
             began = time.monotonic()
-            member(name, _copy(root / name, dest / name, expected), began, time.monotonic())
+            copied, compressed = _copy_member(root, dest, name, expected)
+            packed |= compressed
+            member(name, copied, began, time.monotonic())
         for part in NAMES:
             _sync(dest / part)
-        catalog = {"format": FORMAT, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}
+        needs = {"format": PACKED_FORMAT, "encodings": [ENCODING]} if packed else {"format": FORMAT}
+        catalog = {**needs, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}
         path, tmp = dest / f"backup-{stamp}.json", dest / f"{uuid.uuid4()}.tmp"
         data = json.dumps({**catalog, "catalog_sha256": digest(catalog)}, indent=1, sort_keys=True).encode()
         _checked(data)  # 恢复端不接受的清单不得发布
@@ -112,7 +139,7 @@ def _checked(data: bytes) -> dict:
         claimed = catalog.pop("catalog_sha256")
         files = catalog["files"]
         ok = (
-            catalog["format"] == FORMAT
+            (catalog["format"] == FORMAT and "encodings" not in catalog or catalog["format"] == PACKED_FORMAT and catalog["encodings"] == [ENCODING])
             and claimed == digest(catalog)
             and re.fullmatch(r"manifest-\d+\.sqlite3", catalog["manifest"])
             and all(SHA.fullmatch(d) for d in (catalog["manifest_sha256"], *files.values()))
@@ -141,14 +168,16 @@ def restore(catalog_path: Path, root: Path) -> None:
     for part in NAMES:
         real_directory(source / part)
     work = root.with_name(f".{root.name}.restoring-{uuid.uuid4()}")
-    work.mkdir()
+    work.mkdir(mode=0o700)
     try:
         for part in (*NAMES, "open"):
-            (work / part).mkdir()
-        for name, expected in catalog["files"].items():
-            _copy(source / name, work / name, expected)
-            if name.startswith(("sealed/", "blobs/")):
-                (work / name).chmod(0o444)
+            (work / part).mkdir(mode=0o700)
+        compressed = [_copy_member(source, work, name, expected)[1] for name, expected in catalog["files"].items()]
+        if any(compressed):
+            mark(work)
+        for part in ("sealed", "blobs"):
+            for f in (work / part).iterdir():
+                f.chmod(0o400)
         _copy(source / catalog["manifest"], work / "manifest.sqlite3", catalog["manifest_sha256"])
         if verify_evidence(work).files != catalog["files"]:
             raise StoreFailed("恢复出的文件集合与目录清单不符")
