@@ -10,7 +10,7 @@
 
 - 基线：`8d617a17bcc6a851bb269f03b2ea6b1e8c02bf46`（`master`，仅 `README.md`、`AGENTS.md`、`.gitignore`）
 - 最近一次审核：`d466c88532cb99a33b6553cb78bca1968db5c2af`，G1-14 退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/5#issuecomment-8254043327)
-- 下一个可交付成果：录制机器就绪后的自检与 24 小时试录（B8）
+- 下一个可交付成果：24 小时试录（B8），报告计划工具待审
 
 ## 阻塞
 
