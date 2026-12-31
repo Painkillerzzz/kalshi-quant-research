@@ -1,0 +1,174 @@
+{
+  "note": "价格 e4，数量 e2，金额 e6。每个 case 为一单，累积器在 case 之间重置。taker 系数 0.07 见 2026-07-07 官方费表，由 PM 核验。",
+  "cases": [
+    {
+      "id": "DOC-FCM",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 10000,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 550,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 3639,
+          "rounding_e6": 1361,
+          "rebate_e6": 0,
+          "cash_e6": -60000
+        }
+      ]
+    },
+    {
+      "id": "F1-IOC",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5400,
+          "count_e2": 200
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 34776,
+          "rounding_e6": 24,
+          "rebate_e6": 0,
+          "cash_e6": -1114800
+        }
+      ]
+    },
+    {
+      "id": "F3-single",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 300
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 51975,
+          "rounding_e6": 25,
+          "rebate_e6": 0,
+          "cash_e6": -1702000
+        }
+      ]
+    },
+    {
+      "id": "F3-partial",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        },
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        },
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        },
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 100,
+          "cash_e6": -567300
+        },
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 100,
+          "cash_e6": -567300
+        }
+      ]
+    },
+    {
+      "id": "N14-order-1",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        }
+      ]
+    },
+    {
+      "id": "N14-order-2",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        }
+      ]
+    },
+    {
+      "id": "N14-order-3",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        }
+      ]
+    }
+  ]
+}

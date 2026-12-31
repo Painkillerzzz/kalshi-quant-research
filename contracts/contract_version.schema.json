@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "合约定义版本",
+  "type": "object",
+  "required": [
+    "definition_sha256",
+    "environment",
+    "ticker",
+    "event_ticker",
+    "series_ticker",
+    "exchange_index",
+    "market_type",
+    "strike_type",
+    "strike_status",
+    "floor_strike_raw",
+    "cap_strike_raw",
+    "strike_unit",
+    "open_time",
+    "close_time",
+    "can_close_early",
+    "latest_expiration_time",
+    "settlement_timer_seconds",
+    "price_ranges",
+    "count_step_e2",
+    "fee_version_id",
+    "template_fingerprint",
+    "terms_url",
+    "terms_sha256"
+  ],
+  "properties": {
+    "definition_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "environment": {
+      "enum": [
+        "prod",
+        "demo",
+        "paper",
+        "synthetic"
+      ]
+    },
+    "ticker": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_ticker": {
+      "type": "string",
+      "minLength": 1
+    },
+    "series_ticker": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exchange_index": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "market_type": {
+      "enum": [
+        "binary",
+        "scalar"
+      ]
+    },
+    "strike_type": {
+      "enum": [
+        "greater",
+        "greater_or_equal",
+        "less",
+        "less_or_equal",
+        "between"
+      ]
+    },
+    "strike_status": {
+      "enum": [
+        "pending",
+        "known"
+      ]
+    },
+    "floor_strike_raw": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "cap_strike_raw": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "strike_unit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "open_time": {
+      "type": "string",
+      "minLength": 1
+    },
+    "close_time": {
+      "type": "string",
+      "minLength": 1
+    },
+    "can_close_early": {
+      "type": "boolean"
+    },
+    "latest_expiration_time": {
+      "type": "string",
+      "minLength": 1
+    },
+    "settlement_timer_seconds": {
+      "type": "integer"
+    },
+    "price_ranges": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "step"
+        ],
+        "properties": {
+          "start": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d{1,4}$"
+          },
+          "end": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d{1,4}$"
+          },
+          "step": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d{1,4}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "count_step_e2": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "fee_version_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "template_fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "terms_url": {
+      "type": "string",
+      "minLength": 1
+    },
+    "terms_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "strike_status": {
+            "const": "pending"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "floor_strike_raw": {
+            "type": "null"
+          },
+          "cap_strike_raw": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

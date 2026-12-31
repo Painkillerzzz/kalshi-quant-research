@@ -1,0 +1,162 @@
+# 数据合同
+
+机器可读版本在 [`contracts/`](../contracts/)，合成样例在 [`research/examples/`](../research/examples/)，由 `python tools/check_g0.py` 校验。
+
+## 1. 数值
+
+一律整数定点，禁止二进制浮点进入价格、数量、金额。
+
+| 量 | 单位 | 列名后缀 | 理由 |
+|---|---|---|---|
+| 价格 | 0.0001 美元 | `_e4` | 协议上限 4 位小数 |
+| 数量 | 0.01 张 | `_e2` | 协议上限 2 位小数 |
+| 金额 | 0.000001 美元 | `_e6` | 价格 × 数量恰好落在此精度，无舍入 |
+
+原字符串与换算值同时保存。不能整除时进隔离表，不四舍五入。行权价可能是 JSON 数字，用十进制解析，保留原文。
+
+## 2. 方向
+
+全系统只有一套口径：YES 轴。
+
+- `book_side=bid` 等价于做多 YES，`ask` 等价于做多 NO。
+- 买 NO 于 `q` 等价于在 YES 轴 `1−q` 处卖出。
+- 取补只在标准层做一次，结果列名为 `yes_price_e4`，同时保存 `source_price_scale ∈ {yes_leg, no_leg}`。下游没有取补函数可调用。
+
+## 3. 公共信封
+
+每条记录都有：
+
+| 字段 | 含义 |
+|---|---|
+| `source`、`environment`、`schema_version` | 来源、环境（`prod`/`demo`/`paper`/`synthetic`）、模式版本 |
+| `entity_key` | 实体键，例如市场 ticker、站点加指标 |
+| `event_time` | 来源声明的事件时间，可为空 |
+| `published_at` | 来源声明的发布时间，可为空，不参与可见性计算 |
+| `complete_at` | 最后一个必需输入变为可读的时刻，未知时为空 |
+| `retrieval_mode` | `forward` 前向录制，`backfill` 历史回补 |
+| `received_at` | 前向录制的本机收到时刻；回补记录为空 |
+| `backfilled_at` | 回补的实际下载时刻；前向记录为空，不参与可见性计算 |
+| `publication_evidence` | 发布证据的种类、引用与保守延迟，V2 必填 |
+| `processed_at` | 本机处理完成时刻 |
+| `available_at` | 可供策略使用的时刻，见第 4 节 |
+| `visibility_tier` | `V1`、`V2`、`V3` |
+| `ingest_seq` | 单调采集序号 |
+| `recorder_instance_id` | 录制进程每次启动生成的 UUID |
+| `connection_instance_id` | 每次建立连接生成的 UUID，跨进程、跨重启、跨并发连接唯一；REST 记录为空 |
+| `sid`、`source_seq` | 订阅与源序号，只在同一 `connection_instance_id` 内有意义，REST 记录为空 |
+| `raw_sha256`、`raw_ref` | 原文摘要与段内位置 |
+| `quality_flags` | 质量标志集合 |
+
+时间统一为 UTC 纳秒整数，另存源精度与源时区。缺失的源时间记空值，不用接收时间顶替。
+
+## 4. 可见性
+
+| 档 | 条件 | `available_at` | 用途 |
+|---|---|---|---|
+| V1 实测 | 前向录制，本机时钟受监控 | `max(complete_at, received_at, processed_at)`，`complete_at` 为空时省去首项 | 认证 |
+| V2 可证 | 历史回补，且有可核验的**可读**时间证据 | `complete_at + 保守延迟`，延迟大于零 | 认证，单列报告 |
+| V3 未知 | 其余全部 | 空 | 仅探索，查询默认不返回 |
+
+`complete_at` 是该事实**最后一个必需输入**变为可读的时刻。单文件事实即该文件；多文件批次取全部必需文件的最大值，缺一个则整批不可用。
+
+V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用最大值会让所有样本不可见；反过来，把下载时间改写成历史时刻则是伪造。因此下载时间只存 `backfilled_at`。
+
+**可接受的 V2 证据**：来源的发布日志或发布通知；独立第三方当时收到该对象的记录。
+
+**不足以单独支持 V2**：
+
+- 对象存储的 `Last-Modified`。分段上传时它是[发起时间](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html)，完整对象要到[上传完成](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)后才可读。
+- 报告正文或接口中的签发时间。它说明内容何时签发，不说明接口何时可取。
+- 模型初始化时间，以及按典型时延推算的发布时间。
+
+这些值可以保存，档位仍为 V3。
+
+查询接口只有一种：`as_of(entity, decision_time, max_age, min_tier)`，返回值、证据 ID 或缺失原因（`not_yet_available`、`stale`、`unknown_visibility`、`invalid_book`）。
+
+以下字段永不通过该接口返回，存放在单独的标签表：`result`、`expiration_value`、`settlement_value`、`settlement_ts`、最终 `volume`、最终 `open_interest`，以及回补得到的最终定义。
+
+**不得回填的已知实例**：KXBTC15M 的 `floor_strike` 在开盘前不存在，规则文本只给出两个时间窗。历史接口返回的市场对象已带有该值。若把它当作创建时已知，就构成未来信息。
+
+## 5. 去重与冲突
+
+| 数据 | 键 | 同键不同内容 |
+|---|---|---|
+| 原始帧 | `(source, environment, connection_instance_id, sid, source_seq)` | 冲突表，该订阅失效 |
+| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 冲突表，阻断该市场认证 |
+| 逐笔证据 | `(逐笔事实键, raw_sha256, raw_ref)` | — |
+| 合约定义版本 | `(environment, ticker, definition_sha256)` | 不可能，内容即键 |
+| 合约观测 | `(environment, ticker, observed_at, ingest_seq)` | 正常，按时间追加 |
+| 外部数据 | `(entity, valid_time, run_id, revision)` | 冲突表 |
+
+绝不按价格、数量、时间去重。
+
+**连接命名空间。** 两条连接都从 `sid=1`、`source_seq=1` 开始是常态，不构成重复。旧连接的迟到帧带旧的 `connection_instance_id`，只写入原始层与隔离表，不进入当前簿。冗余连接之间可以用 `(market, clock, 同 clock 内次序)` 做**对齐比较**，但不据此删除任何一条原始帧。
+
+**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比 `price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
+
+## 6. 合约：定义、模板、观测
+
+三个概念分开保存，互不代替。
+
+| 对象 | 内容 | 何时新增 | 需要人工审批 |
+|---|---|---|---|
+| 定义版本 `contract_versions` | 某一时刻的完整定义，含时间、行权、网格、分片等动态字段 | 任一定义字段变化 | 否 |
+| 规则模板 `rule_templates` | 去掉动态值后的规则含义：规范化规则文本、结算源与优先级、站点或指数、观测窗、比较方式、支付方式 | 规则含义变化 | **是** |
+| 观测 `contract_observations` | 何时看到该 ticker 处于哪个定义版本 | 每次内容变化，另加周期性确认 | 否 |
+
+### 定义版本
+
+必填：`environment`、`ticker`、`event_ticker`、`series_ticker`、`exchange_index`、`market_type`、`strike_type`、`strike_status`（`pending` / `known`）、`floor_strike_raw`、`cap_strike_raw`、`strike_unit`、`open_time`、`close_time`、`can_close_early`、`latest_expiration_time`、`settlement_timer_seconds`、`price_ranges`、`count_step_e2`、`fee_version_id`、`template_fingerprint`、`terms_url`、`terms_sha256`。
+
+`definition_sha256` 是上述字段规范化 JSON 的摘要。报价、量、持仓、状态是**易变**字段，结果与结算值是**标签**字段，两类都不参与。
+
+同一 ticker 可以先后有多个定义版本，也可以回到旧版本。回到旧版本时不新增定义，只追加一条观测。
+
+### 规则模板
+
+`template_fingerprint` 是模板字段的摘要。规范化只替换**能在结构化字段中找到对应值**的日期、时间与行权数字，替换后仍残留的数字原样保留。因此未知的规则改动会产生新指纹，宁可多审一次，不会被悄悄抹平。
+
+审批以 `(environment, series_ticker, template_fingerprint)` 为单位：
+
+- 正常换期：动态值不同，模板相同，自动沿用已审批的映射。
+- 结算源、站点、观测窗、比较方式变化：新指纹，状态为 `needs_mapping`，审批前该品种不供策略使用，原始数据照录。
+- 各系列单独审批。不把一个城市的切换日期套到其他城市。
+
+### 按时点查询
+
+`contract_as_of(ticker, t)` 取 `available_at ≤ t` 的最后一条观测所指的定义。历史回补只能得到最终定义，这种观测为 V3，不能回答开盘前的状态。
+
+## 7. 费率版本
+
+`scope`（系列或事件）、`fee_type`、`multiplier`（十进制字符串）、`taker_coefficient`、`maker_coefficient`、`effective_from`、`effective_to`、`rounding_rule`、`account_precision_e6`、`evidence_url`、`status ∈ {verified, scenario}`。
+
+事件覆盖优先于系列。`status=scenario` 的区间可以跑，不得认证。
+
+## 8. 表
+
+| 层 | 表 |
+|---|---|
+| 原始 | `raw_segments`（清单）、段文件 |
+| 标准 | `contract_versions`、`rule_templates`、`contract_observations`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`trade_evidence`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
+| 标签 | `settlements`、`settlement_corrections` |
+| 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
+
+私有成交 `fills` 与公开逐笔 `trades_public` 是两张表，没有联合视图。
+
+## 9. 清单
+
+每个段：来源、请求范围、游标链、当次 cutoff、行数、首末时刻、SHA-256、失败区间、代码版本、配置摘要。每次运行：输入段摘要集合、参数、随机种子、同刻排序规则、延迟模型、代码版本。相同清单必须得到逐字节相同的账本。
+
+## 10. 质量区间
+
+对每个计划订阅的市场，时间轴被分成互斥且完备的区间：
+
+| 状态 | 含义 | 计入分母 |
+|---|---|---|
+| `valid` | 簿可重建 | 是 |
+| `gap` | 断号、断线、溢出、未知缺口 | 是 |
+| `resync` | 已断，等待快照 | 是 |
+| `maintenance` | 公告维护或交易暂停 | 单列 |
+| `not_open` | 未开盘或已收盘 | 否 |
+
+覆盖率为 `valid / (valid + gap + resync)`，同时报告分子与分母秒数。安静盘口属于 `valid`，前提是所在订阅的序号连续。`gap` 指没有可用连接或连续性已断，`resync` 指已重新订阅但本市场尚未收到新快照。二者起点是最后可证明连续点，见 [architecture.md](architecture.md) 第 5 节。持仓期间的 `gap` 保留仓位与风险，不删除样本。

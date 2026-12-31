@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "账本分录",
+  "type": "object",
+  "required": [
+    "entry_id",
+    "cause_type",
+    "cause_id",
+    "evidence_id",
+    "exchange_index",
+    "at_ns",
+    "legs",
+    "reverses"
+  ],
+  "properties": {
+    "entry_id": {
+      "type": "string"
+    },
+    "cause_type": {
+      "enum": [
+        "fill",
+        "fee",
+        "reserve",
+        "release",
+        "settlement",
+        "correction",
+        "external_flow",
+        "adjustment"
+      ]
+    },
+    "cause_id": {
+      "type": "string"
+    },
+    "evidence_id": {
+      "type": "string"
+    },
+    "exchange_index": {
+      "type": "integer"
+    },
+    "at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "legs": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": [
+          "account",
+          "debit_e6",
+          "credit_e6"
+        ],
+        "properties": {
+          "account": {
+            "enum": [
+              "cash_available",
+              "cash_reserved",
+              "position_cost",
+              "fees",
+              "settlement",
+              "realized_pnl",
+              "external_flow",
+              "adjustment"
+            ]
+          },
+          "debit_e6": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "credit_e6": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "reverses": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,42 @@
+[
+  {
+    "environment": "synthetic",
+    "ticker": "SYN-BTC15M-A",
+    "definition_sha256": "f734d81d16cdfb3d2b3a83bc6c7dce795935c864aae10f4f11c4bf3656a92f44",
+    "observed_at_ns": 1893506400000000000,
+    "available_at_ns": 1893506400000000000,
+    "visibility_tier": "V1",
+    "ingest_seq": 0,
+    "evidence_ref": "segment-0001:0"
+  },
+  {
+    "environment": "synthetic",
+    "ticker": "SYN-BTC15M-A",
+    "definition_sha256": "bbae2c56173b35ae6aad1cafe84cf92367ba63923664a0026a6a5641f3c929a1",
+    "observed_at_ns": 1893509101000000000,
+    "available_at_ns": 1893509101000000000,
+    "visibility_tier": "V1",
+    "ingest_seq": 1,
+    "evidence_ref": "segment-0001:1"
+  },
+  {
+    "environment": "synthetic",
+    "ticker": "SYN-BTC15M-A",
+    "definition_sha256": "91a566a5d1138ef0fc4df5bf1d41dad66ae2ea5deda3cecc3a22791b58a99f0a",
+    "observed_at_ns": 1893509400000000000,
+    "available_at_ns": 1893509400000000000,
+    "visibility_tier": "V1",
+    "ingest_seq": 2,
+    "evidence_ref": "segment-0001:2"
+  },
+  {
+    "environment": "synthetic",
+    "ticker": "SYN-BTC15M-A",
+    "definition_sha256": "bbae2c56173b35ae6aad1cafe84cf92367ba63923664a0026a6a5641f3c929a1",
+    "observed_at_ns": 1893509520000000000,
+    "available_at_ns": 1893509520000000000,
+    "visibility_tier": "V1",
+    "ingest_seq": 3,
+    "evidence_ref": "segment-0001:3"
+  }
+]
