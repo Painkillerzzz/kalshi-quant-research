@@ -334,3 +334,115 @@ def test_payment_or_conflict_frames_without_a_known_result_only_leave_a_trace():
     tape.determined(12, seq=2)
     table = SettlementTable(tape.rows)
     assert known(tape, 99) is None and [x["reason"] for x in table.audit] == ["no_result_yet", "conflicting_frame"]
+
+
+NO = {"result": "no", "value": "0.0000"}
+
+
+def redeliver(tape, i, t, conn=None, seq=None):
+    """把第 i 行原样再送一次；给出 conn 时，由另一条连接以自己的序号送来。"""
+    raw, name = tape.rows[i]["raw"], conn or tape.rows[i]["connection_instance_id"]
+    if seq is not None:
+        raw = json.dumps(json.loads(raw) | {"seq": seq})
+    return tape._add(t, raw, kind="ws_frame", connection_instance_id=name)
+
+
+def untimed(tape):
+    """去掉最后一帧的发出时刻。"""
+    row = tape.rows[-1]
+    raw = json.dumps({k: v for k, v in json.loads(row["raw"]).items() if k != "sending_ts_ms"})
+    row.update(raw=raw, raw_sha256=sha256(raw))
+
+
+def same_before_and_after(tape, add):
+    before = SettlementTable(tape.rows).history("synthetic", "SYN-E-1")
+    add()
+    assert SettlementTable(tape.rows).history("synthetic", "SYN-E-1") == before
+    return before[-1]
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["有发出时刻", "无发出时刻"])
+@pytest.mark.parametrize("conn", [None, "c2"], ids=["同一连接", "另一连接"])
+def test_redelivering_a_corrected_frame_changes_nothing(timed, conn):
+    tape = Tape()
+    for seq, kw in ((1, {}), (2, NO)):
+        tape.determined(20 + seq, seq, sent=21, **kw)
+        timed or untimed(tape)
+    if timed or conn is None:
+        last = same_before_and_after(tape, lambda: [redeliver(tape, i, 30 + i, conn, conn and 7 + i) for i in (0, 1, 0)])
+        assert (last.revision, last.result) == (1, "no")
+    else:  # 另一连接送来的旧内容，没有发出时刻就分不清新旧，只能停用
+        redeliver(tape, 0, 30, conn, 7)
+        assert known(tape, 29)[:2] == (1, "no") and known(tape, 30)[:2] == (2, "conflict")
+
+
+def test_redelivered_settled_frame_after_a_correction_changes_nothing():
+    tape = Tape()
+    tape.determined(21, 1)
+    tape.frame(21, "settled", 2, settled_ts=T0 // S + 20)
+    tape.determined(21, 3, **NO)
+    assert same_before_and_after(tape, lambda: [redeliver(tape, 1, 30), redeliver(tape, 1, 31, "c2", 9)]).settled_at_ns is None
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["有发出时刻", "无发出时刻"])
+def test_redelivering_either_side_of_a_conflict_keeps_it_stopped_and_cannot_undo_a_newer_page(timed):
+    tape = Tape()
+    for kw in ({}, NO):
+        tape.determined(21, 1, **kw)
+        timed or untimed(tape)
+    again = lambda t: lambda: [redeliver(tape, i, t) for i in (0, 1, 0)]  # noqa: E731
+    assert same_before_and_after(tape, again(25)).reason == "conflict"
+    tape.page(40)
+    assert same_before_and_after(tape, again(50)).result == "yes"
+
+
+def test_redelivery_without_a_sent_time_cannot_restore_a_withdrawn_result():
+    tape = Tape()
+    tape.determined(21)
+    untimed(tape)
+    tape.page(30, **OPEN)
+    assert same_before_and_after(tape, lambda: [redeliver(tape, 0, 35), redeliver(tape, 0, 36, "c2", 9)]).reason == "withdrawn"
+
+
+def test_two_recorders_hearing_the_same_same_instant_correction_agree():
+    tape = Tape()
+    tape.determined(21, 1)
+    redeliver(tape, 0, 21, "c2", 5)
+    tape.determined(22, 2, sent=21, **NO)
+    redeliver(tape, 2, 23, "c2", 6)
+    assert [s.result for s in SettlementTable(tape.rows).history("synthetic", "SYN-E-1")] == ["yes", "no"]
+    other = Tape()  # 更正先由后听到原结果的那条连接送来
+    other.determined(21, 1)
+    redeliver(other, 0, 21, "c2", 5)
+    other.determined(22, 6, sent=21, **NO)
+    other.rows[-1]["connection_instance_id"] = "c2"
+    assert known(other, 22)[:2] == (1, "no")
+
+
+@pytest.mark.parametrize("second", ["另一连接的帧", "目录页", "同刻两页"])
+def test_same_instant_contradictions_without_an_order_stop_until_a_newer_page(second):
+    tape = Tape()
+    no = {"result": "no", "settlement_value_dollars": "0.0000", "expiration_value": "50.00"}
+    if second == "同刻两页":
+        tape.page(21)
+    else:
+        tape.determined(21, 1)
+    if second == "另一连接的帧":
+        tape.determined(22, 9, sent=21, **NO)
+        tape.rows[-1]["connection_instance_id"] = "c2"
+    else:
+        tape.page(22, updated=21, **no)
+    assert known(tape, 22)[:2] == (1, "conflict")
+    tape.page(23, updated=21)
+    assert known(tape, 23)[:2] == (1, "conflict")
+    tape.page(40, **no)
+    assert known(tape, 40)[:2] == (2, "no")
+
+
+def test_same_instant_settlement_times_without_an_order_stop_too():
+    tape = Tape()
+    tape.determined(21, 1)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    tape.frame(32, "settled", 9, sent=31, settled_ts=T0 // S + 29)
+    tape.rows[-1]["connection_instance_id"] = "c2"
+    assert known(tape, 32)[:2] == (1, "conflict")
