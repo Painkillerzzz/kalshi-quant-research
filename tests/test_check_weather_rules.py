@@ -119,6 +119,34 @@ def test_conflicting_duplicates_are_refused_whatever_the_file_order(change):
     assert a == b and a["status"] == "incomplete" and a["gaps"] == {"conflicting_duplicates": [rows[1]["ticker"]], "contracts_incomplete": ["2030-07-01"]}
 
 
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("turned", [False, True])
+def test_a_copy_filed_under_another_series_is_a_conflict_and_proves_no_source(moved, turned):
+    """首日合约应在历史接口。那里只有一份改成别的系列的副本时，不能替现行页的那份作证。"""
+    live, one, two = paged(markets())
+    mine = one["markets"][0]
+    one["markets"] = [*one["markets"][moved:], {**mine, "event_ticker": "OTHER-30JUL01"}]
+    if moved:
+        live["markets"] = [*live["markets"], mine]
+    pages = [{**p, "markets": p["markets"][::-1]} for p in (two, one, live)] if turned else [live, one, two]
+    out = check(pages=pages)
+    assert out["status"] == "incomplete" and out["gaps"] == {"conflicting_duplicates": [mine["ticker"]], "contracts_incomplete": ["2030-07-01"]}
+
+
+@pytest.mark.parametrize("change", [{"event_ticker": "OTHER-30JUL01"}, {"ticker": "OTHER-30JUL01-L"}])
+def test_a_contract_whose_two_codes_name_different_series_is_a_gap(change):
+    rows = markets()
+    out = check([*rows, {**rows[0], "ticker": "SYNHIGH-30JUL01-X", **change}])
+    assert out["status"] == "incomplete" and out["gaps"] == {"series_unclear": 1}
+
+
+def test_the_same_contract_on_both_sources_counts_once_and_other_series_do_not_matter():
+    live, one, two = paged(markets())
+    live["markets"] = [*live["markets"], one["markets"][0], {**one["markets"][0], "ticker": "OTHER-30JUL01-L", "event_ticker": "OTHER-30JUL01"}]
+    out = check(pages=[live, one, two])
+    assert out["status"] == "complete" and out["contracts"] == 16
+
+
 # ---- 覆盖 ----
 
 

@@ -171,9 +171,14 @@ def check(series: str, source: dict, pages: list[dict], cutoff_ns: int, texts: s
     for p in pages:
         for m in p["markets"]:
             where[m["ticker"]].add(PAST if urlsplit(p["url"]).path.endswith(PAST) else LIVE)
-    unique, clash = distinct(m for m in markets if m["event_ticker"].split("-")[0] == series)
+    # 先认出涉及本系列的代码，再拿这些代码的全部记录比对，免得改了系列的副本绕过冲突检查，或替别的接口作证
+    codes = {m["ticker"] for m in markets if series in (m["ticker"].split("-")[0], m["event_ticker"].split("-")[0])}
+    unique, clash = distinct(m for m in markets if m["ticker"] in codes)
     groups, finals, ranges, problems, outside = {}, defaultdict(set), defaultdict(list), Counter(), 0
     for m in unique.values():
+        if m["ticker"].split("-")[0] != m["event_ticker"].split("-")[0]:
+            problems["series_unclear"] += 1
+            continue
         try:
             t = template(m, source)
             floor, cap = plain(m.get("floor_strike")), plain(m.get("cap_strike"))
