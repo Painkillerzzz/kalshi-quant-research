@@ -200,6 +200,17 @@ class Oms:
             self._send(order)
         return self.order(intent.intent_id)
 
+    def prepare(self, intent: Intent, allow_reduce: bool = False) -> tuple[Order, bool]:
+        """供请求与回报分开投递的回放使用：只做到“已落库、可发送”。第二项为真时，调用方须恰好发送一次。"""
+        if intent.intent_id in self._orders:
+            return self.submit(intent, allow_reduce), False
+        if intent.environment != self.environment:
+            raise ValueError("意图环境不符")
+        with self._tx():
+            order = self._approve(intent, allow_reduce)
+        sent = order.state == "RESERVED" and self._begin(order)
+        return self.order(intent.intent_id), sent
+
     def _blocks(self) -> tuple[str, ...]:
         kinds = sorted({f"alert:{a['kind']}" for a in self.alerts().values()})
         return (*(() if self._ready else ("not_synced",)), *kinds)
@@ -263,13 +274,19 @@ class Oms:
         self.store.set_meta("pnl_last", str(pnl))
         return int(self.store.meta("pnl_day_base")) - pnl, peak - pnl
 
+    def _begin(self, order: Order) -> bool:
+        """发送前的最后一步。返回真之后，外部可能已有订单。"""
+        with self._tx():
+            if order.intent.valid_until_ns <= self.clock():
+                self._never_placed(order, "NOT_SENT", "intent_expired", "oms:not_sent")
+                return False
+            self._save(order, "sending", state="SENDING", sent_at_ns=self.clock())
+        return True
+
     def _send(self, order: Order) -> None:
         intent = order.intent
-        with self._tx():
-            if intent.valid_until_ns <= self.clock():
-                self._never_placed(order, "NOT_SENT", "intent_expired", "oms:not_sent")
-                return
-            order = self._save(order, "sending", state="SENDING", sent_at_ns=self.clock())
+        if not self._begin(order):
+            return
         # 自此到收到明确答复之前，任何中断都意味着结果未知
         try:
             reply = self.venue.submit(intent.intent_id, intent, order.count_e2)
@@ -353,19 +370,23 @@ class Oms:
             self._identified = True
 
     def _finish(self, order: Order, declared_e2: int, evidence_id: str) -> Order:
-        """对方终态已确认。声明的成交未到齐时停在 CLOSING，差额继续占用预留。"""
+        """对方终态已确认。声明的成交未到齐时停在 CLOSING，差额继续占用预留。
+
+        账本先前已按另一数量关闭的（误判未下成后又出现），也停在 CLOSING，等人工 `correct_close`。
+        """
         intent = order.intent
-        if order.ledger_closed_e2 != declared_e2:
+        if order.ledger_closed_e2 is None:
             whole = declared_e2 == order.count_e2
             reason = "filled" if whole else {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
             self.account.close(intent.intent_id, declared_e2, reason, evidence_id, self.clock())
-        done = order.booked_e2 >= declared_e2
+            order = replace(order, ledger_closed_e2=declared_e2)
+        done = order.booked_e2 >= declared_e2 and order.ledger_closed_e2 == declared_e2
         if order.booked_e2 > declared_e2:
             self._alert("fill_after_close", evidence_id, market=intent.market.ticker, intent_id=intent.intent_id)
         state = "CLOSING" if not done else "FILLED" if declared_e2 == order.count_e2 else "CANCELED"
         if done:
             self._resolve("fills_missing", intent.intent_id, evidence_id)
-        return self._save(order, state.lower(), state=state, declared_e2=declared_e2, ledger_closed_e2=declared_e2)
+        return self._save(order, state.lower(), state=state, declared_e2=declared_e2)
 
     def on_fills(self, fills: list[VenueFill]) -> None:
         """成交无条件受理：停机、撤单在途、终态之后都一样。每笔独立提交，一笔出错不影响其余。"""
@@ -445,6 +466,13 @@ class Oms:
 
     def request_cancel(self, intent_id: str, evidence_id: str) -> Order:
         """只登记并发出请求，不释放预留。尚未查到外部订单号时，查到后再发。"""
+        order = self.mark_cancel(intent_id, evidence_id)
+        if order.state == "CANCEL_PENDING":
+            self._send_cancel(order)
+        return self.order(intent_id)
+
+    def mark_cancel(self, intent_id: str, evidence_id: str) -> Order:
+        """只登记撤单意愿，由调用方发送。"""
         order = self.order(intent_id)
         if order.state in ("SENDING", "UNKNOWN", *RESTING) and not order.cancel_requested:
             with self._tx():
@@ -454,9 +482,7 @@ class Oms:
                     self._alert("ledger_failed", "oms:ledger")
                 state = "CANCEL_PENDING" if order.state in RESTING else order.state
                 order = self._save(order, "cancel_requested", state=state, cancel_requested=True)
-        if order.state == "CANCEL_PENDING":
-            self._send_cancel(order)
-        return self.order(intent_id)
+        return order
 
     def _send_cancel(self, order: Order) -> None:
         """对同一外部订单号重复撤单无害。拒绝或超时都不改变状态，留待下次查证：404 不代表订单已消失。"""
@@ -472,6 +498,16 @@ class Oms:
         with self._tx():
             self._observe(VenueOrder(ack.order_id, order.intent.intent_id, market.ticker, market.exchange_index, "canceled",
                                      order.count_e2 - ack.reduced_by_e2, 0, ack.evidence_id))
+
+    # ---- 账户事实 ----
+
+    def record(self, fact) -> str | None:
+        """资金进出、结果公布与到账。与订单无关，但须经同一把锁写入同一账本。账本拒收时告警并返回原因。"""
+        with self._tx():
+            problem = self.account.record(fact, self.clock())
+            if problem:
+                self._alert("ledger_rejected", fact.evidence_id, market=getattr(fact, "ticker", None), detail=f"{type(fact).__name__}:{problem}")
+        return problem
 
     # ---- 查证与周期任务 ----
 
@@ -653,6 +689,25 @@ class Oms:
             self.store.event("review", None, {"fill_id": fill_id, "reviewer": reviewer, "note": note, "evidence_id": evidence_id})
             self.store.put_fill(exchange_index, fill_id, "dismissed", known[1])
         self._ready = False
+
+    def correct_close(self, intent_id: str, reviewer: str, note: str, evidence_id: str) -> Order:
+        """人工确认后，把账本终态更正为对方声明的累计成交，再补记先前被拒收的成交。账本自身的异常另行复核。"""
+        self._require_reviewer(reviewer, note, evidence_id)
+        order = self.order(intent_id)
+        if order.state != "CLOSING" or order.ledger_closed_e2 == order.declared_e2:
+            raise Refused("账本终态与对方声明一致，或对方尚未声明终态")
+        with self._tx():
+            seq = self.store.event("review", intent_id, {"reviewer": reviewer, "note": note, "evidence_id": evidence_id})
+            problem = self.account.correct_close(intent_id, seq, order.declared_e2, f"{reviewer}: {note}", evidence_id, self.clock())
+            if problem:
+                self._alert("ledger_rejected", evidence_id, market=order.intent.market.ticker, intent_id=intent_id, detail=problem)
+            else:
+                self._finish(replace(order, ledger_closed_e2=order.declared_e2), order.declared_e2, evidence_id)
+        if problem:
+            raise Refused(f"账本未受理更正: {problem}")
+        self._ready = False
+        self._retry_fills()
+        return self.order(intent_id)
 
     def resolve_absent(self, intent_id: str, reviewer: str, note: str, evidence_id: str) -> Order:
         """人工认定未知订单确未下成并释放预留。查询只能证明“没查到”，所以这一步不自动做。"""

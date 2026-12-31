@@ -42,6 +42,12 @@ class Account(Protocol):
     def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> None:
         """声明终态与累计成交。成交未到齐的差额由账本继续占用。"""
 
+    def correct_close(self, intent_id: str, revision: int, filled_count_e2: int, note: str, evidence_id: str, at_ns: int) -> str | None:
+        """人工更正已声明的终态。返回未受理原因。"""
+
+    def record(self, fact, at_ns: int) -> str | None:
+        """记入资金进出、结果公布或到账。返回未入账原因。"""
+
     def reserved_e6(self, intent_id: str) -> int: ...
 
     def positions(self) -> dict[str, int]:

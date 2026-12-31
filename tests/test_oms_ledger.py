@@ -1,0 +1,332 @@
+"""OMS 接正式账本，再接回放与模拟交易所：一条意图从决策到资金到账。金额与 docs/replay-and-ledger.md 手算一致。"""
+
+import dataclasses
+
+import pytest
+
+from kqr.book.types import Book as Depth
+from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, Intent, MarketRef, OrderClosed, Reviewed, SettlementPaid
+from kqr.oms.engine import Oms, Refused, Timing
+from kqr.oms.ledger_account import LedgerAccount
+from kqr.oms.ports import AccountFailed, Scopes
+from kqr.oms.replay_account import ReplayAccount
+from kqr.oms.risk import LIMITS, RiskConfig
+from kqr.replay.api import Event, Kind, LatencyModel, Report, Tier, TiePolicy
+from kqr.replay.baselines import FixedIntents
+from kqr.replay.engine import ReplayConfig, replay
+from kqr.sim.evidence import Grade
+from kqr.sim.taker import PriceGrid
+from kqr.sim.venue import MarketRules, Note, SimVenue
+from oms_fakes import NS, LocalVenue, intent, scopes
+from test_oms import World
+from replay_stubs import ENV, MS, visible_books
+
+FREE = FeeTerms("free", "0", "0", 0, None, "scenario")
+FEE = FeeTerms("fee-1", "0.07", "0", 0, None, "scenario")
+CASH, TICKER = 100_000_000, "KXSYN-A"
+RULES = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 5000 * MS)
+SOURCES = {"fees": "fee-1", "scopes": "synthetic"}
+
+
+def config(**limits):
+    return RiskConfig.load({
+        "accounts": ["SYN"], "environments": [ENV], "allow_resting": True, "risk_day_timezone": "UTC",
+        "limits": {**{k: CASH for k in LIMITS}, "inflight_orders": 10, **limits},
+    })
+
+
+class LedgerWorld(World):
+    """与 test_oms 相同的场景，换成正式账本。交易所替身每张收 1 美分，这里改为零费用。"""
+
+    fee, overrides = FREE, {}
+
+    def start(self, sync=True):
+        if self.oms:
+            self.oms.close()
+
+        def account(db):
+            self.accounts.append(LedgerAccount(db, ENV, lambda ticker, at: self.fee, precision_e6=100, precision_verified=False))
+            return self.accounts[-1]
+
+        self.oms = Oms(self.path / "oms.db", environment=ENV, account="SYN", venue=self.venue, open_account=account, scopes=scopes,
+                       risk=config(**self.overrides), pnl_e6=lambda: self.pnl, clock=lambda: self.now, timing=Timing(5 * NS, 60 * NS))
+        if self.accounts[-1].cash_e6().get(0) is None:
+            assert self.oms.record(CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic")) is None
+        if sync:
+            assert self.oms.sync() == []
+        return self.oms
+
+
+@pytest.fixture
+def w(tmp_path, monkeypatch):
+    monkeypatch.setattr("oms_fakes.FEE_E4", 0)
+    world = LedgerWorld(tmp_path)
+    world.start()
+    yield world
+    world.oms.close()
+
+
+def test_lost_response_and_restart_with_real_ledger(w):
+    w.venue.lose_response = True
+    w.oms.submit(intent())
+    assert w.reserved() >= 5_000_000
+    w.venue.lose_response = False
+    w.start()  # 含对账：持仓与现金须和对方一致
+    assert w.oms.order("i1").state == "FILLED" and w.external() == 1 and w.reserved() == 0
+    assert w.accounts[-1].positions() == {"SYN-A": 1000} and w.accounts[-1].cash_e6() == {0: CASH - 5_000_000}
+
+
+def test_cancel_race_with_real_ledger(w):
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    race = w.venue.trade("X1", 400)
+    w.oms.request_cancel("i1", "op")
+    assert w.oms.order("i1").state == "CLOSING" and w.reserved() >= 2_000_000
+    w.oms.on_fills([race, race])
+    assert w.oms.order("i1").state == "CANCELED" and w.reserved() == 0
+    assert w.oms.sync() == []
+
+
+def test_unknown_fee_refuses_before_sending(w):
+    w.fee = None
+    assert w.oms.submit(intent()).reason == "fee_unknown" and w.venue.submits == []
+
+
+def test_fill_without_fee_is_held_then_booked_once_known(w):
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    w.fee = None
+    w.oms.on_fills([w.venue.trade("X1", 400)])
+    assert w.alerts() == ["fill_not_booked"] and w.oms.order("i1").booked_e2 == 0
+
+
+def test_rollback_reopens_the_ledger(w, monkeypatch):
+    monkeypatch.setattr(w.oms, "_save", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        w.oms.submit(intent())
+    monkeypatch.undo()
+    assert w.accounts[-1].cash_e6() == {0: CASH} and w.reserved() == 0
+    assert w.oms.sync() == [] and w.oms.submit(intent("i2")).state == "CLOSING"
+
+
+def test_closing_order_uses_no_limit(w):
+    """额度用满后仍能平仓：平仓不新增占用。"""
+    w.oms.submit(intent())
+    w.oms.on_fills(w.venue.fills())
+    w.overrides = {"market_e6": 5_000_000}
+    w.start()
+    assert w.oms.submit(intent("more", count_e2=100)).reason == "limit:market_e6"
+    assert w.oms.submit(intent("close", outcome_side="no")).state == "CLOSING"
+    w.oms.on_fills(w.venue.fills())
+    assert w.accounts[-1].positions() == {} and w.oms.sync() == []
+
+
+def test_settlement_is_available_only_once_paid(w):
+    w.oms.submit(intent())
+    w.oms.on_fills(w.venue.fills())
+    assert w.oms.record(Determination(ENV, "SYN-A", 0, 10_000, w.now, "r")) is None
+    assert w.accounts[-1].cash_e6() == {0: CASH - 5_000_000}
+    for _ in range(2):
+        assert w.oms.record(SettlementPaid(ENV, "SYN-A", 0, w.now, "p")) is None
+    assert w.accounts[-1].cash_e6() == {0: CASH + 5_000_000}
+
+
+def test_rejected_fact_blocks_until_reviewed(w):
+    assert w.oms.record(Determination(ENV, "SYN-A", 0, 10_000, w.now, "r")) is None
+    assert w.oms.record(Determination(ENV, "SYN-A", 0, 0, w.now, "other"))  # 同一修订号，内容相反
+    assert w.alerts() == ["ledger_rejected"] and w.oms.submit(intent()).state == "REFUSED"
+
+
+def test_rejected_correction_changes_nothing(w, monkeypatch):
+    w.venue.lose_request = True
+    w.oms.submit(intent())
+    w.now += 6 * NS
+    w.oms.tick()
+    w.oms.resolve_absent("i1", "reviewer", "checked", "t")
+    w.venue.lose_request = False
+    w.venue.submit("i1", intent(), 1000)
+    w.oms.sync()
+    before = w.oms.order("i1")
+    monkeypatch.setattr(w.oms.account, "correct_close", lambda *a: "synthetic_refusal")
+    with pytest.raises(Refused):
+        w.oms.correct_close("i1", "reviewer", "checked", "t")
+    assert w.oms.order("i1") == before and "ledger_rejected" in w.alerts() and w.accounts[-1].positions() == {}
+
+
+# ---- 回放 ----
+
+
+def event(seq, ms, seen, kind, payload=None, stream="book"):
+    return Event(stream, seq, kind, (ENV, TICKER), ms * MS, MS, seen * MS, Tier.V1, f"{stream}:{seq}", payload)
+
+
+def market():
+    """手算样例 F1 的盘口；6 秒公布结果，7 秒到账。"""
+    book = Depth(((5000, 1000),), ((5400, 200), (5600, 300)), 0, 0, None, "snap", "lane")
+    return [
+        event(1, 100, 150, Kind.BOOK, book),
+        event(1, 6000, 6100, Kind.RESULT, Determination(ENV, TICKER, 0, 10_000, 6000 * MS, "r"), "life"),
+        event(2, 7000, 7100, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, TICKER, 0, 7000 * MS, "p"), "life"),
+    ]
+
+
+def chain_intent(tif="ioc"):
+    ref = MarketRef(TICKER, "KXSYN", "KXSYN", 0, 1, "binary_1usd")
+    return Intent(ENV, "i1", "fixed", ref, "yes", 5500, 400, tif, 1000 * MS, 2000 * MS, ("synthetic",), None)
+
+
+def run(events, *intents, account, later=None, gtc="reject"):
+    cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {},
+                       {"book": "0" * 64}, "test")
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc=gtc)
+    strategy = FixedIntents({1000 * MS: intents, **(later or {})}, cfg.decision_times())
+    result = replay(cfg, events, {"book": visible_books(events)}, strategy, venue, account)
+    account.ledger.audit()
+    return result, venue
+
+
+@pytest.fixture
+def make(tmp_path):
+    opened = []
+
+    def build(watch=None, **limits):
+        path = tmp_path / str(len(opened))
+        path.mkdir()
+        cls = ReplayAccount if watch is None else type("Watch", (ReplayAccount,), {"on_report": watch})
+        opened.append(cls(
+            path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fee_at=lambda ticker, at: FEE, precision_e6=100,
+            precision_verified=False, sources=SOURCES, scopes=lambda t: Scopes("KXSYN", None, "SYN-U"), risk=config(**limits), start_ns=0,
+        ))
+        return opened[-1]
+
+    yield build
+    for account in opened:
+        account.close()
+
+
+def settled(account):
+    return account.oms.account.cash_e6(), account.oms.account.positions()
+
+
+def test_replay_chain_matches_hand_calculation(make):
+    account = make()
+    r, _ = run(market(), chain_intent(), account=account)
+    assert settled(account) == ({0: CASH - 1_114_800 + 2_000_000}, {})
+    assert (account.oms.order("i1").state, account.oms.order("i1").booked_e2) == ("CANCELED", 200)
+    assert account.oms.alerts() == {} and account.oms.account.reserved_e6("i1") == 0
+    assert r.manifest["account"]["config"]["risk"]["limits"]["order_e6"] == CASH
+    assert r.manifest["account"]["config"]["sources"] == SOURCES
+
+
+def test_replay_is_repeatable(make):
+    a, b = (run(market(), chain_intent(), account=make())[0] for _ in range(2))
+    assert (a.manifest_sha256, a.trace_sha256) == (b.manifest_sha256, b.trace_sha256)
+
+
+def test_replay_limit_rejects_and_shrinks(make):
+    account = make(order_e6=1)
+    r, venue = run(market(), chain_intent(), account=account)
+    (gate,) = [t for t in r.trace if t["type"] == "gate"]
+    assert gate["rejections"] == [["i1", "limit:order_e6"]] and venue.records() == () and settled(account)[0] == {0: CASH}
+
+
+def test_replay_repeated_intent_is_sent_once(make):
+    account = make()
+    r, venue = run(market(), chain_intent(), chain_intent(), account=account)
+    assert len(venue.records()) == 1 and settled(account)[0] == {0: CASH - 1_114_800 + 2_000_000}
+
+
+def test_replay_cancel_in_flight_keeps_reservation(make):
+    moves = []
+
+    def watch(self, report, now_ns):
+        before = self.oms.account.reserved_e6("i1") > 0
+        ReplayAccount.on_report(self, report, now_ns)
+        moves.append((report.kind, before, self.oms.account.reserved_e6("i1") > 0))
+
+    account = make(watch)
+    order = dataclasses.replace(chain_intent(tif="gtc"), valid_until_ns=4900 * MS)
+    run(market(), order, later={3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, gtc="rest", account=account)
+    assert moves == [("accepted", True, True), ("fill", True, True), ("rested", True, True), ("closed", True, False)]
+    assert account.oms.order("i1").state == "CANCELED" and settled(account)[0] == {0: CASH - 1_114_800 + 2_000_000}
+
+
+def test_replay_cancel_of_finished_order_is_refused_locally(make):
+    account = make()
+    r, _ = run(market(), chain_intent(), later={3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, account=account)
+    assert [t for t in r.trace if t["type"] == "gate"][-1]["rejections"] == [["i1", "order_not_live"]]
+
+
+def test_replay_refusal_by_venue_releases(make):
+    account = make()
+    halted = event(9, 500, 550, Kind.MARKET_HALT, stream="life0")
+    run([*market(), halted], chain_intent(), account=account)
+    assert account.oms.order("i1").state == "CANCELED" and settled(account) == ({0: CASH}, {})
+
+
+def test_replay_reports_in_any_order(make):
+    """回报各自延迟，终态可能先于成交到达。"""
+    account = make()
+    account.on_intents((chain_intent(),), 1000 * MS)
+    entity = (ENV, TICKER)
+    fill = Fill(ENV, "f1", "i1", TICKER, "yes", 5400, 200, "taker", 1050 * MS, 1, "book:1")
+    for i, (kind, body) in enumerate([("closed", OrderClosed(ENV, "i1", 200, "ioc_remainder", "c")), ("fill", fill), ("fill", fill), ("accepted", Note("i1"))]):
+        account.on_report(Report(f"r{i}", "i1", entity, 1050 * MS, kind, body), (1100 + i) * MS)
+        assert (account.oms.account.reserved_e6("i1") > 0) == (i == 0)
+    assert account.oms.order("i1").state == "CANCELED" and account.oms.alerts() == {}
+
+
+def test_broken_books_survive_restart_as_broken(w, monkeypatch):
+    """账本作废后重启仍是作废，不会因回滚而看似正常。"""
+    from kqr.ledger.book import Book, BookFailed
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    fill = w.venue.trade("X1", 400)
+
+    check = Book._check
+
+    def broken(self, shard):  # 只在记入成交时失败，重算时结果相同
+        if any(m.fills for m in self._markets.values()):
+            raise BookFailed("synthetic breach")
+        check(self, shard)
+
+    monkeypatch.setattr(Book, "_check", broken)
+    w.oms.on_fills([fill])
+    assert "ledger_failed" in w.alerts() and w.accounts[-1].state.failed
+    with pytest.raises(AccountFailed):
+        w.oms.tick()
+    assert w.venue.open_orders() == []
+    assert w.oms.submit(intent("i2")).state == "REFUSED"
+    assert "ledger_failed" in w.oms.sync()
+
+
+def test_order_wrongly_ruled_absent_is_corrected_then_booked(w):
+    """误判未下成后又成交：人工更正账本终态，原成交随即入账；账本异常另行复核。"""
+    w.venue.lose_request = True
+    w.oms.submit(intent())
+    w.now += 6 * NS
+    w.oms.tick()
+    w.oms.resolve_absent("i1", "reviewer", "checked", "t")
+    w.venue.lose_request = False
+    w.venue.submit("i1", intent(), 1000)
+    assert w.oms.sync() and w.accounts[-1].positions() == {}
+    w.start(sync=False)  # 重启不丢待更正状态
+    assert w.oms.order("i1").state == "CLOSING"
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t").state == "FILLED"
+    assert w.accounts[-1].positions() == {"SYN-A": 1000} and w.reserved() == 0
+    for n, incident in enumerate(w.accounts[-1].state.incidents()):
+        assert w.oms.record(Reviewed(ENV, f"r{n}", incident.incident_id, "checked", "t")) is None
+    for alert_id in w.oms.alerts():
+        w.oms.clear(alert_id, "reviewer", "checked", "t")
+    assert w.oms.sync() == []
+    assert w.oms.submit(intent("i2", count_e2=100)).state == "CLOSING"
+
+
+@pytest.mark.parametrize("sources,custom", [({"fees": "f"}, False), ({"fees": "f", "scopes": ""}, False), (SOURCES, True)])
+def test_replay_inputs_must_carry_versions(tmp_path, sources, custom):
+    """费率、分组与自定义估值会改变结果，须有版本写入运行清单。"""
+    with pytest.raises(ValueError, match="版本"):
+        ReplayAccount(
+            tmp_path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fee_at=lambda ticker, at: FEE, precision_e6=100,
+            precision_verified=False, sources=sources, scopes=lambda t: None, risk=config(), start_ns=0, pnl_e6=(lambda me: 0) if custom else None,
+        )

@@ -81,9 +81,11 @@ def test_resurfaced_order_blocks_clearing_while_live(w):
     with pytest.raises(Refused):
         clear_all(w)
     w.oms.on_fills([w.venue.trade("X1", 1000)])
+    w.oms.sync()
+    w.oms.correct_close("i1", "reviewer", "checked", "t")
     order = w.oms.order("i1")
     assert (order.state, order.booked_e2, order.declared_e2) == ("FILLED", 1000, 1000)
-    assert w.alerts() == ["order_resurfaced"]
+    assert w.alerts() == ["fill_not_booked", "order_resurfaced"]
 
 
 def test_absent_order_that_executed_is_found_by_its_fill(w):
@@ -109,8 +111,15 @@ def test_late_execution_after_review_is_booked(w):
     w.venue.lose_request = False
     w.venue.submit("i1", intent(), 1000)  # 滞留的请求此时才到达
     w.oms.sync()
-    assert w.oms.order("i1").state == "FILLED" and w.accounts[-1].positions() == {"SYN-A": 1000}
-    assert "order_resurfaced" in w.alerts()
+    order = w.oms.order("i1")  # 账本已按零成交关闭，更正须由人工发起
+    assert (order.state, order.declared_e2, order.ledger_closed_e2, order.booked_e2) == ("CLOSING", 1000, 0, 0)
+    assert "order_resurfaced" in w.alerts() and w.accounts[-1].positions() == {}
+    with pytest.raises(Refused):
+        w.oms.correct_close("i1", " ", "checked", "t")
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t").state == "FILLED"
+    assert w.accounts[-1].positions() == {"SYN-A": 1000}
+    with pytest.raises(Refused):  # 已无可更正
+        w.oms.correct_close("i1", "reviewer", "checked", "t")
 
 
 @pytest.mark.parametrize("error", [TimeoutError(), VenueRejected("market_inactive")])
@@ -223,7 +232,7 @@ def test_more_fills_than_declared_alerts(w):
     rest(w)
     w.oms.on_order(VenueOrder("X1", "i1", "SYN-A", 0, "canceled", 100, 0, "e"))
     w.oms.on_fills([fill(count_e2=600)])
-    assert w.alerts() == ["fill_after_close"]
+    assert w.alerts() == ["fill_not_booked"]
 
 
 def test_clock_step_back_does_not_reset_daily_loss(w):

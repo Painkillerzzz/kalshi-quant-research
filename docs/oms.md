@@ -45,7 +45,7 @@ stateDiagram-v2
 
 以上官方语义为**文档**级证据，本项目未用账户实测。
 
-认定订单未下成须由人工调用 `resolve_absent`：至少两次查证为空、距发送超过 `settle_ns`、重新取一次成交且该市场没有无主成交，并写明复核人、说明与证据。若事后该订单又出现，开 `order_resurfaced` 告警并撤单，订单了结之前不能解除该告警。此时账本已按零成交关闭，后续成交可能被账本拒收而停在 `held`，须先在账本侧更正。
+认定订单未下成须由人工调用 `resolve_absent`：至少两次查证为空、距发送超过 `settle_ns`、重新取一次成交且该市场没有无主成交，并写明复核人、说明与证据。若事后该订单又出现，开 `order_resurfaced` 告警并撤单，订单了结之前不能解除该告警。此时账本已按零成交关闭，成交会被拒收而停在 `held`，订单停在 `CLOSING`；对方声明终态后，由人工调用 `correct_close` 更正账本终态，被拒收的成交随即补记。账本自身的异常另用 `Reviewed` 复核。
 
 同一标识在对方出现多于一张订单时，采信已知订单号的一张（未知时取第一张），其余一律撤掉并开 `duplicate_external_order`。
 
@@ -101,18 +101,26 @@ stateDiagram-v2
 | `unknown_order`、`fills_missing` | 查证或成交到齐后自动解除，不能手工解除 |
 | `unknown_order_overdue`、`duplicate_external_order`、`order_resurfaced`、`order_mismatch`、`foreign_order` | 人工复核 |
 | `fill_unmatched`、`fill_invalid`、`fill_conflict`、`fill_not_booked`、`fill_after_close` | 人工复核。未入账的成交须同时处理，否则下次对账再次告警 |
+| `ledger_rejected` | 人工复核。结果公布、到账或终态更正被账本拒收，正确的事实须重新送达 |
 | `reconcile_mismatch`、`daily_loss`、`drawdown`、`manual_halt` | 人工复核 |
 | `ledger_failed` | 不可解除。账本恒等式不成立，作废的事实随告警一起提交；本库不再接受新单，撤单照常发出，须查明原因后另建 |
 
 每条告警记录类型、影响市场、意图、开始与解除时刻、开启证据、恢复证据、复核人与说明。解除 `drawdown` 会把最高水位重置为当前值。停机不等于平仓：持仓与未确认的撤单一直计入风险。停机期间减仓单同样被拒，须先复核。
 
-## 7. 测试
+## 7. 接入正式账本与回放
 
-`tests/test_oms.py` 覆盖 O1、O2 与各规则；`tests/test_oms_crash.py` 在五个位置用 `SIGKILL` 杀死进程后恢复，并跑 25 组随机故障序列；`tests/test_oms_faults.py` 是独立复查发现的缺陷的回归用例。测试中的账户是替身，见 `tests/oms_fakes.py`。
+- `LedgerAccount` 把正式账本接到 OMS，与意图日志共用一个库和事务，只做转换。
+- `ReplayAccount` 实现回放的账户接口。请求与回报分开投递：`prepare` 只做到已落库、可发送，由调度器延迟送达。账户不能查单，否则会提前看到尚未送达的回报。
+- 回放中不跑 `tick`：限额在每次提交时检查，超限拒绝新单，但不会自动撤掉已有挂单。
+- 损益缺省按总现金减入金估值，持仓计为零，偏保守。
+- 费率、分组与自定义估值的版本为必填，与限额、摘要一起写入运行清单。清单含具体限额，真实限额的清单不得公开。
 
-## 8. 未覆盖
+## 8. 测试
+
+`tests/test_oms.py` 覆盖 O1、O2 与各规则；`tests/test_oms_crash.py` 在五个位置用 `SIGKILL` 杀死进程后恢复，并跑 25 组随机故障序列；`tests/test_oms_faults.py` 是独立复查发现的缺陷的回归用例。上述测试用账户替身（`tests/oms_fakes.py`）；`tests/test_oms_ledger.py` 用正式账本与模拟交易所。
+
+## 9. 未覆盖
 
 - 改单与减量：首版没有这两种操作。
 - 批量下单、限流预算、交易所时钟偏差：留待有真实网关时处理。
-- 接入正式账本与回放：回放调度器分开投递请求与回报，需要一层适配，另提 PR。
 - 停机期间不接受减仓单。
