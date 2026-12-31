@@ -59,7 +59,8 @@ def made():
 def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
     def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets"):
         if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
-            shutil.copytree(made[hours], tmp_path / "i", dirs_exist_ok=True)
+            if not (tmp_path / "i").exists():
+                shutil.copytree(made[hours], tmp_path / "i")
         else:
             source = Source()
             for h in range(3):
@@ -355,11 +356,11 @@ def test_only_the_final_result_is_used_after_determination_and_amendment(check, 
 
 @both
 @pytest.mark.parametrize("later", [EARLY, AMENDED, OPEN, {"settlement_ts": iso(FIRST + 3600)}, {"expiration_value": "1.00"}])
-def test_going_back_from_the_final_result_or_changing_it_is_a_conflict(check, later, path):
+@pytest.mark.parametrize("restored", [False, True])
+def test_going_back_from_the_final_result_or_changing_it_is_a_conflict(check, later, restored, path):
     a, *rest = (contract(e) for e in ENDS)
-    for pages in ([[a, *rest], [{**a, **later}]], [[a, *rest], [{**a, **later}], [a]]):
-        code, out, _ = check(pages, path=path)
-        assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
+    code, out, _ = check([[a, *rest], [{**a, **later}], *([[a]] if restored else [])], path=path)
+    assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
