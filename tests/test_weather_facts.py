@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import helpers
 import pytest
-from test_grib import build, s1, s4, simple
+from test_grib import NO_MAP, build, message, s1, s3, s4, sec, simple
 
 from kqr.core.canonical import sha256, utc_ns
 from kqr.external import gfs, weather
@@ -91,11 +91,11 @@ def temperatures(f, t, start="00:00", end="23:00"):
     return [(o, a.value.temperature_c) for o, a in f.observations_as_of("synthetic", "KTST", at(start), at(end), t)]
 
 
-def full(tape, p=None, t="08:03", x=10, **kw):
+def full(tape, p=None, t="08:03", x=10, when=(2030, 1, 1, 6, 0, 0), **kw):
     p = p or plan()
     tape.plan(p)
     for h in HOURS:
-        tape.object(p, f"f{h:03}", grib(h, x), at(t), **kw)
+        tape.object(p, f"f{h:03}", grib(h, x, when), at(t), **kw)
     return p
 
 
@@ -176,6 +176,46 @@ def test_a_message_that_is_not_what_the_plan_says_quarantines_the_whole_run(bad)
     tape.object(p, "f003", grib(3), at("08:03"))
     f = tape.facts()
     assert runs(f, at("23:00")) == [] and [x["reason"] for x in f.audit] == ["unexpected_content"]
+
+
+@pytest.mark.parametrize("size", [5, 19])
+def test_a_consistent_but_short_section_only_loses_its_own_run(size):
+    packed, tape = simple([10] * 40), Tape()
+    bad = message(s1(), s3(), s4(0), sec(5, packed[0][5:size]), NO_MAP, packed[1])
+    full(tape, plan("2030010100"), "02:00", when=(2030, 1, 1, 0, 0, 0))
+    earlier = [tape.facts().forecasts_as_of("synthetic", "KTST", at(t)) for t in ("01:59", "02:00", "08:02")]
+    p = plan()
+    tape.plan(p)
+    tape.object(p, "f000", bad, at("08:03"))
+    tape.object(p, "f003", grib(3), at("08:03"))
+    full(tape, plan("2030010112"), "14:00", when=(2030, 1, 1, 12, 0, 0))
+    f = tape.facts()
+    assert [(x["reason"], x["subject"][-1]) for x in f.audit] == [("unexpected_content", p.batch[-1])]
+    assert [r for r, _ in runs(f, at("14:00"))] == ["2030010100", "2030010112"]
+    assert [f.forecasts_as_of("synthetic", "KTST", at(t)) for t in ("01:59", "02:00", "08:02")] == earlier and earlier[1]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, 1.0, "1", (1,)], ids=repr)
+@pytest.mark.parametrize("known", ["空表", "只有未来", "已可见"])
+def test_range_ends_must_be_integer_nanoseconds_whatever_the_table_holds(bad, known):
+    tape = Tape()
+    if known != "空表":
+        full(tape)
+        tape.observe(at("08:03"), "2030-01-01T05:51:00Z", 5)
+    f, now = tape.facts(), at("09:00" if known == "已可见" else "01:00")
+    for call in (
+        lambda: f.forecasts_as_of("synthetic", "KTST", now, since_ns=bad),
+        lambda: f.observations_as_of("synthetic", "KTST", bad, now, now),
+        lambda: f.observations_as_of("synthetic", "KTST", 0, bad, now),
+        lambda: f.observations_as_of("synthetic", "KTST", 0, now, bad),
+    ):
+        with pytest.raises(ValueError, match="整数纳秒"):
+            call()
+
+
+def test_observation_range_ends_are_required():
+    with pytest.raises(ValueError, match="整数纳秒"):
+        Tape().facts().observations_as_of("synthetic", "KTST", None, None, at("09:00"))
 
 
 def test_other_products_are_not_mixed_in_nor_treated_as_conflicts():

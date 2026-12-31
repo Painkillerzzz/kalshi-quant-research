@@ -234,6 +234,12 @@ def patched(at, value, packed=OK, section=0):
     return build(tuple(parts))
 
 
+def short(number, size):
+    """把第 number 节截到 size 字节，节长与总长同步改正，其余各节照旧。"""
+    parts = {1: s1(), 3: s3(), 4: s4(), 5: OK[0], 6: NO_MAP, 7: OK[1]}
+    return message(*(sec(k, p[5:size]) if k == number else p for k, p in parts.items()))
+
+
 BAD = {
     "空": b"",
     "第一版": message(s1(), s3(), s4(), OK[0], NO_MAP, OK[1], edition=1),
@@ -279,6 +285,14 @@ BAD = {
 def test_rejected(name):
     with pytest.raises(GribInvalid):
         point(BAD[name], D(0), D(0))
+
+
+@pytest.mark.parametrize("number", [1, 3, 4, 5, 6, 7])
+def test_a_short_section_in_an_otherwise_consistent_message_is_refused(number):
+    whole = {1: 21, 3: 72, 4: 34, 5: 21, 6: 6, 7: len(OK[1])}[number]
+    for size in range(5, whole):
+        with pytest.raises(GribInvalid):
+            point(short(number, size), D(0), D(0))
 
 
 def test_constant_field():

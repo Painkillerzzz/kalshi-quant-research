@@ -156,8 +156,9 @@ class Bits:
 
 def integers(b: bytes, data: bytes) -> list[int | None]:
     """还原全部 X，缺测为 None。"""
-    template, count, width = uint(b, 10, 2), uint(b, 6, 4), b[19]
+    template = uint(b, 10, 2)
     need(LENGTHS.get(template) == len(b), "不支持的数据表示模板，或其长度不符")
+    count, width = uint(b, 6, 4), b[19]
     need(0 < count <= MAX_POINTS, "数据点数不合法")
     bits = Bits(data)
     if template == 0:

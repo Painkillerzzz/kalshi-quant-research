@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from kqr.core.canonical import loads
-from kqr.core.visibility import Answer, Fact, FactTable
+from kqr.core.visibility import Answer, Fact, FactTable, _instant
 from kqr.external import gfs, weather
 from kqr.external.batches import Batch, assess, plan_from_record
 from kqr.external.grib import GribInvalid, points
@@ -60,9 +60,13 @@ class WeatherFacts:
         return tuple(self._audit)
 
     def forecasts_as_of(self, environment: str, station: str, decision_time_ns: int, *, since_ns: int | None = None, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]:
+        if since_ns is not None:
+            _instant(since_ns, "since_ns")
         return self._table.each_as_of((environment, "forecast", station), decision_time_ns, since=since_ns, min_tier=min_tier)
 
     def observations_as_of(self, environment: str, station: str, start_ns: int, end_ns: int, decision_time_ns: int, *, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]:
+        _instant(start_ns, "start_ns")
+        _instant(end_ns, "end_ns")
         return self._table.each_as_of((environment, "observation", station), decision_time_ns, since=start_ns, until=end_ns, min_tier=min_tier)
 
     def climate_as_of(self, environment: str, location: str, decision_time_ns: int, *, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]:
