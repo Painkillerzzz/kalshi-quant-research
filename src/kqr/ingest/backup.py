@@ -15,7 +15,7 @@ from pathlib import Path
 from kqr.core.canonical import digest, sha256
 from kqr.core.durable import sync
 from kqr.ingest.evidence import NAMES, SHA, member_ok, real_directory, verify_evidence
-from kqr.ingest.segments import StoreFailed, read_regular
+from kqr.ingest.segments import PACKED, PLAIN, StoreFailed, load_segment, read_regular, segment_names
 
 FORMAT = "backup/1"
 
@@ -55,6 +55,23 @@ def _copy(source: Path, target: Path, expected: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _copy_member(source: Path, target: Path, name: str, expected: str) -> None:
+    """段按源处的存放方式复制，按原文核对；备份中已有任一种存放且内容正确即跳过。其余文件原样复制。"""
+    if not name.startswith("sealed/"):
+        return _copy(source / name, target / name, expected)
+    if expected in segment_names(target):
+        load_segment(target, expected)
+        return
+    stored, _, _, packed = load_segment(source, expected)
+    out = target / "sealed" / f"{expected}{PACKED if packed else PLAIN}"
+    tmp = out.with_name(f"{uuid.uuid4()}.tmp")
+    try:
+        _write(tmp, stored, sha256(stored))
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _apart(a: Path, b: Path) -> None:
     a, b = a.resolve(), b.resolve()
     if a.is_relative_to(b) or b.is_relative_to(a):
@@ -82,7 +99,7 @@ def backup(root: Path, dest: Path) -> Path:
         _sync(db)
         evidence = verify_evidence(root, db)
         for name, expected in evidence.files.items():
-            _copy(root / name, dest / name, expected)
+            _copy_member(root, dest, name, expected)
         for part in NAMES:
             _sync(dest / part)
         catalog = {"format": FORMAT, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}
@@ -141,9 +158,10 @@ def restore(catalog_path: Path, root: Path) -> None:
         for part in (*NAMES, "open"):
             (work / part).mkdir()
         for name, expected in catalog["files"].items():
-            _copy(source / name, work / name, expected)
-            if name.startswith(("sealed/", "blobs/")):
-                (work / name).chmod(0o444)
+            _copy_member(source, work, name, expected)
+        for part in ("sealed", "blobs"):
+            for f in (work / part).iterdir():
+                f.chmod(0o444)
         _copy(source / catalog["manifest"], work / "manifest.sqlite3", catalog["manifest_sha256"])
         if verify_evidence(work).files != catalog["files"]:
             raise StoreFailed("恢复出的文件集合与目录清单不符")

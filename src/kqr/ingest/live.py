@@ -82,7 +82,7 @@ RETRY_FULL_S = 30.0
 
 
 class Live:
-    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, **recorder_options):
+    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, chores: Callable[[], None] = lambda: None, **recorder_options):
         if public.signer is not None:
             raise RequestRefused("公开查询不得携带签名身份")
         if public.endpoint != client.endpoint:
@@ -96,6 +96,7 @@ class Live:
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
         self._reminded = float("-inf")
+        self._chores = chores  # 每轮查询目录前调用一次
 
     async def run(self, *, rounds: int | None = None) -> None:
         """一直运行到被取消，或写盘失败、权限失效等无法继续的错误。单路停采只提示，过一段时间重试。"""
@@ -106,6 +107,7 @@ class Live:
             while rounds is None or n < rounds:
                 n += 1
                 self._watch_space()
+                self._chores()
                 for series in self.config.series:
                     await self._refresh(series)
                 await asyncio.wait([self._fatal], timeout=self.config.discovery_interval_s)
@@ -218,8 +220,36 @@ async def _until_signal(live: Live) -> None:
         pass  # 正常停止
 
 
+class Compactor:
+    """在独立的低优先级进程里压缩已封段，不占用录制进程。它意外退出时重新启动。"""
+
+    def __init__(self, root: Path):
+        self.root, self.process = root, None
+
+    def ensure(self) -> None:
+        if self.process and self.process.poll() is None:
+            return
+        if self.process:
+            _notice("compactor_restarted", "", f"压缩进程退出，代码 {self.process.returncode}；录制不受影响")
+        self.process = subprocess.Popen([sys.executable, "-m", "kqr.ingest.compact", "--data-dir", str(self.root), "--watch"], stdin=subprocess.DEVNULL)
+
+    def stop(self) -> None:
+        """随时终止都安全：原文只在压缩结果核对并落盘之后才删除。"""
+        if self.process:
+            self.process.terminate()
+            self.process.wait()
+
+
 def _record(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig) -> None:
     """录到收到停止信号为止。磁盘写满时已落盘的数据不受影响，等到有空间后自动接续；其间是缺口。其他写盘失败照常退出。"""
+    compactor = Compactor(root)
+    try:
+        _record_through_full_disk(root, environment, raw, public, client, config, compactor)
+    finally:
+        compactor.stop()
+
+
+def _record_through_full_disk(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig, compactor: Compactor) -> None:
     full = False
     while True:
         try:
@@ -230,7 +260,7 @@ def _record(root: Path, environment: str, raw: dict, public: ReadClient, client:
                     _notice("disk_recovered", "", "已有空间，恢复录制")
                     full = False
                 print("开始录制", flush=True)
-                asyncio.run(_until_signal(Live(store, public, client, config)))
+                asyncio.run(_until_signal(Live(store, public, client, config, chores=compactor.ensure)))
                 return
         except (StoreFailed, OSError, sqlite3.Error):
             if shutil.disk_usage(root).free >= FULL_BYTES:

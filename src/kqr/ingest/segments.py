@@ -1,14 +1,16 @@
 """追加写段文件、清单与检查点。
 
 持久化边界是 fsync 返回的那一刻。清单可以由已封段文件重建，所以段文件是唯一事实来源。
-目录：open/ 正在写，sealed/<sha256>.jsonl 不可变，adopted/ 被接管孤段的原文件，damaged/ 中部损坏的段（保全证据，不进清单），blobs/<sha256> 二进制对象。
+目录：open/ 正在写，sealed/<sha256>.jsonl 不可变（可由 compact.py 换成等价的 .jsonl.xz），adopted/ 被接管孤段的原文件，damaged/ 中部损坏的段（保全证据，不进清单），blobs/<sha256> 二进制对象。
 
 内容按摘要复用，观测按 (recorder_instance_id, ingest_seq) 唯一：同样的字节收到两次就是两次观测。
 """
 
 import fcntl
 import json
+import lzma
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -55,6 +57,62 @@ def open_regular(path: Path):
 def read_regular(path: Path) -> bytes:
     with open_regular(path) as f:
         return f.read()
+
+
+# 已封段的压缩存放。段内容与段名都不变：段名仍是原文摘要，解压后必须逐字节还原，否则拒读
+PLAIN, PACKED = ".jsonl", ".jsonl.xz"
+PACKED_HEAD = b'{"encoding":"sealed-xz/1"}\n'
+_DIGEST_TAIL = re.compile(rb'"raw_sha256":"[0-9a-f]{64}"\}\Z')
+_EMPTY_TAIL = b'"raw_sha256":""}'
+
+
+def pack(content: bytes) -> bytes:
+    """每条记录的 raw_sha256 可由 raw 算出，又几乎不可压缩，因此留空存放。"""
+    lines = [_DIGEST_TAIL.sub(_EMPTY_TAIL, x) for x in content.split(b"\n")]
+    return lzma.compress(PACKED_HEAD + b"\n".join(lines), preset=3)
+
+
+def unpack(stored: bytes) -> tuple[bytes, list[dict]]:
+    """返回 (原文, 各行)。是否还原正确由调用方以段名核对。"""
+    try:
+        head, *lines = lzma.decompress(stored).split(b"\n")
+        if head + b"\n" != PACKED_HEAD or lines.pop() != b"":
+            raise ValueError
+        rows = [json.loads(x) for x in lines]
+        for i, line in enumerate(lines):
+            if line.endswith(_EMPTY_TAIL):
+                rows[i]["raw_sha256"] = digest = sha256(rows[i]["raw"])
+                lines[i] = line[:-2] + digest.encode() + b'"}'
+    except (lzma.LZMAError, EOFError, ValueError, KeyError, TypeError, AttributeError):
+        raise StoreFailed("压缩段无法还原") from None
+    return b"".join(x + b"\n" for x in lines), rows
+
+
+def segment_names(root: Path) -> set[str]:
+    """已封段的名称，不论如何存放。压缩替换的瞬间两种会同时存在。"""
+    return {p.name.partition(".")[0] for suffix in (PLAIN, PACKED) for p in (root / "sealed").glob(f"*{suffix}")}
+
+
+def open_segment(root: Path, name: str):
+    """返回 (文件, 是否压缩)。只会由原文换成压缩，因此先试原文再试压缩，与压缩同时进行也不会落空。"""
+    try:
+        return open_regular(root / "sealed" / f"{name}{PLAIN}"), False
+    except StoreFailed as e:
+        try:
+            return open_regular(root / "sealed" / f"{name}{PACKED}"), True
+        except StoreFailed:
+            raise e from None
+
+
+def load_segment(root: Path, name: str) -> tuple[bytes, bytes, list[dict] | None, bool]:
+    """返回 (存放的字节, 原文, 各行或 None, 是否压缩)，原文已按段名核对。"""
+    f, packed = open_segment(root, name)
+    with f:
+        stored = f.read()
+    content, rows = unpack(stored) if packed else (stored, None)
+    if sha256(content) != name:
+        raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
+    return stored, content, rows, packed
 
 
 def _dump(record: dict) -> bytes:
@@ -279,7 +337,7 @@ class SegmentStore:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
         for d in ("sealed", "blobs"):
             for tmp in (self.root / d).glob("*.tmp"):
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)  # 压缩进程可能同时在清理自己的临时文件
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
@@ -313,11 +371,11 @@ class SegmentStore:
     def rebuild_manifest(self) -> None:
         """清单缺行时由段文件补齐。已登记的段不重读。"""
         known = {r[0] for r in self.db.execute("SELECT sha256 FROM raw_segments")}
-        present = {p.stem for p in (self.root / "sealed").glob("*.jsonl")}
+        present = segment_names(self.root)
         if known - present:
             raise StoreFailed("清单引用的段文件缺失，须先从备份恢复")
         for name in sorted(present - known):
-            self._register(name, (self.root / "sealed" / f"{name}.jsonl").read_bytes())
+            self._register(name, load_segment(self.root, name)[1])
 
     def _adopt_orphans(self) -> None:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
@@ -351,14 +409,13 @@ class SegmentStore:
     def records(self):
         """按采集顺序读出全部已封记录。"""
         for (name,) in self.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq").fetchall():
-            yield from _read_sealed(self.root / "sealed" / f"{name}.jsonl")
+            yield from _read_sealed(self.root, name)
 
 
-def _read_sealed(path: Path):
-    name, data = path.stem, read_regular(path)
-    if sha256(data) != name:
-        raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
-    header, *body = (json.loads(x) for x in data.splitlines())
+def _read_sealed(root: Path, name: str):
+    _, data, rows, _ = load_segment(root, name)
+    header, *body = rows or (json.loads(x) for x in data.splitlines())
+    del data
     if header.get("format") != FORMAT:
         raise StoreFailed(f"段文件 {name[:12]} 的格式为 {header.get('format')}，本版本只读 {FORMAT}")
     for i, rec in enumerate(body, 1):
@@ -373,18 +430,21 @@ class SegmentReader:
         if not (self.root / "sealed").is_dir():
             raise StoreFailed("不是数据目录")
         found = []
-        for p in (self.root / "sealed").glob("*.jsonl"):
+        for name in segment_names(self.root):
+            f, packed = open_segment(self.root, name)
             try:
-                with open_regular(p) as f:
-                    f.readline()
-                    found.append((json.loads(f.readline())["ingest_seq"], p))
-            except (OSError, ValueError, KeyError, TypeError):
-                raise StoreFailed(f"段文件 {p.name[:12]} 不可读或内容损坏") from None
-        self._paths = [p for _, p in sorted(found)]
+                with f, lzma.open(f) if packed else f as lines:
+                    if packed and lines.readline() != PACKED_HEAD:
+                        raise ValueError
+                    lines.readline()
+                    found.append((json.loads(lines.readline())["ingest_seq"], name))
+            except (OSError, EOFError, lzma.LZMAError, ValueError, KeyError, TypeError):
+                raise StoreFailed(f"段文件 {name[:12]} 不可读或内容损坏") from None
+        self._names = [name for _, name in sorted(found)]
 
     @property
     def segments(self) -> list[str]:
-        return [p.stem for p in self._paths]
+        return list(self._names)
 
     @property
     def unsealed(self) -> int:
@@ -392,11 +452,11 @@ class SegmentReader:
         return len(list((self.root / "open").glob("*.jsonl")))
 
     def records(self):
-        for p in self._paths:
-            yield from _read_sealed(p)
+        for name in self._names:
+            yield from _read_sealed(self.root, name)
 
     def segment(self, name: str):
-        return _read_sealed(self.root / "sealed" / f"{name}.jsonl")
+        return _read_sealed(self.root, name)
 
     def damaged_spans(self) -> list[dict]:
         """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。"""

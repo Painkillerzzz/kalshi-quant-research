@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, read_regular
+from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, read_regular, segment_names
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -57,7 +57,7 @@ def registered(manifest: Path) -> dict[str, dict]:
 @dataclass(frozen=True)
 class Evidence:
     reader: SegmentReader
-    files: dict[str, str]  # 本次快照的必需文件 → 摘要
+    files: dict[str, str]  # 本次快照的必需文件 → 摘要。段一律记原文名与原文摘要，与是否压缩存放无关
     unregistered: list[str]  # 已封但尚未登记的段：封段与登记之间中断，或列目录时刚封好。下次启动会接管
 
 
@@ -68,7 +68,7 @@ def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str]
     """
     limit = following + (part == "damaged")  # 损坏段的序号会被其后的段重新使用，恰在末尾时尚无后续，照常纳入
     late = {n for n in unregistered if member_ok(f"{part}/{n}") and int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) >= limit}
-    if any(int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) > following for n in late) and {p.stem for p in (root / "sealed").glob("*.jsonl")} == set(reader.segments):
+    if any(int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) > following for n in late) and segment_names(root) == set(reader.segments):
         raise StoreFailed(f"{part} 中的文件晚于最后一个已封段，其间的段缺失")
     return late
 
