@@ -10,8 +10,10 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -37,7 +39,7 @@ class LiveConfig:
     snapshot_interval_s: float = 60
     spot_interval_s: float = 60
     retry_stopped_s: float = 300  # 一路停采后多久重新尝试
-    min_free_gb: float = 5  # 磁盘剩余低于此值即停止全部录制，不挤占同机的其他服务
+    min_free_gb: float = 15  # 磁盘剩余低于此值时提醒，每小时一次；不停止录制
 
     @classmethod
     def from_dict(cls, d) -> "LiveConfig":
@@ -73,10 +75,10 @@ def due(rows: list[dict], now_ns: int, config: LiveConfig) -> dict[str, list[str
     return {e: sorted(set(m)) for e, m in out.items()}
 
 
-def require_space(directory: Path, config: LiveConfig) -> None:
-    free = shutil.disk_usage(directory).free / 1e9
-    if free < config.min_free_gb:
-        raise StoreFailed(f"磁盘剩余 {free:.1f} GB，低于下限 {config.min_free_gb} GB，停止录制")
+FULL_BYTES = 64 * 10**6  # 剩余低于此值时，写盘失败按磁盘写满处理
+REMIND_S = 3600
+RESUME_BYTES = 256 * 10**6  # 有这么多空间才重新开始，避免刚恢复又写满
+RETRY_FULL_S = 30.0
 
 
 class Live:
@@ -93,6 +95,7 @@ class Live:
         self._spot: list[str] = []
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
+        self._reminded = float("-inf")
 
     async def run(self, *, rounds: int | None = None) -> None:
         """一直运行到被取消，或写盘失败、权限失效等无法继续的错误。单路停采只提示，过一段时间重试。"""
@@ -102,7 +105,7 @@ class Live:
             n = 0
             while rounds is None or n < rounds:
                 n += 1
-                require_space(self.store.root, self.config)
+                self._watch_space()
                 for series in self.config.series:
                     await self._refresh(series)
                 await asyncio.wait([self._fatal], timeout=self.config.discovery_interval_s)
@@ -115,6 +118,14 @@ class Live:
             await asyncio.gather(*tasks, return_exceptions=True)
             if self._fatal.done() and not self._fatal.cancelled():
                 self._fatal.exception()  # 已在上面抛出，或正在因别的原因退出
+
+    def _watch_space(self) -> None:
+        free = shutil.disk_usage(self.store.root).free / 1e9
+        if free >= self.config.min_free_gb:
+            self._reminded = float("-inf")
+        elif time.monotonic() - self._reminded >= REMIND_S:
+            self._reminded = time.monotonic()
+            _notice("disk_low", "", f"磁盘剩余 {free:.1f} GB，低于提醒线 {self.config.min_free_gb:g} GB，请清理；录制仍在继续")
 
     async def _vital(self, work) -> None:
         try:
@@ -207,6 +218,30 @@ async def _until_signal(live: Live) -> None:
         pass  # 正常停止
 
 
+def _record(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig) -> None:
+    """录到收到停止信号为止。磁盘写满时已落盘的数据不受影响，等到有空间后自动接续；其间是缺口。其他写盘失败照常退出。"""
+    full = False
+    while True:
+        try:
+            with SegmentStore(root, environment=environment, config={"live": raw}) as store:
+                if store.damages:
+                    print(f"警告：{len(store.damages)} 个段中部损坏，已移入 damaged/，相应时段不可认证", file=sys.stderr)
+                if full:
+                    _notice("disk_recovered", "", "已有空间，恢复录制")
+                    full = False
+                print("开始录制", flush=True)
+                asyncio.run(_until_signal(Live(store, public, client, config)))
+                return
+        except (StoreFailed, OSError, sqlite3.Error):
+            if shutil.disk_usage(root).free >= FULL_BYTES:
+                raise
+        _notice("disk_full", "", "磁盘已满，录制中断；已落盘的数据完好，清理后自动恢复")
+        full = True
+        time.sleep(RETRY_FULL_S)
+        while shutil.disk_usage(root).free < RESUME_BYTES:
+            time.sleep(RETRY_FULL_S)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="用只读密钥录制行情")
     p.add_argument("--environment", required=True, choices=["prod", "demo", "synthetic"])
@@ -229,11 +264,7 @@ def main(argv=None) -> int:
             asyncio.run(_check(client, public, config, lambda s: print(s, flush=True)))
             return 0
         _keep_awake()
-        with SegmentStore(a.data_dir, environment=a.environment, config={"live": raw}) as store:
-            if store.damages:
-                print(f"警告：{len(store.damages)} 个段中部损坏，已移入 damaged/，相应时段不可认证", file=sys.stderr)
-            print("开始录制", flush=True)
-            asyncio.run(_until_signal(Live(store, public, client, config)))
+        _record(a.data_dir, a.environment, raw, public, client, config)
     except Exception as e:  # 一律只报类型与原因，不输出栈
         print(f"录制中止：{type(e).__name__}: {e}", file=sys.stderr)
         return 1

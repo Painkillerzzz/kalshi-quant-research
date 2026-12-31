@@ -43,7 +43,7 @@ install -m 600 <下载的私钥文件> ~/.kqr-key/private_key.pem && rm <下载�
 
 ## 3. 配置与自检
 
-示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数，`min_free_gb`（默认 5）为磁盘剩余下限，低于它即停止全部录制。
+示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数，`min_free_gb`（默认 15）为磁盘剩余的提醒线，低于它每小时提醒一次，不停止录制。
 
 ```bash
 mkdir -p ~/kqr-data && cp examples/live.json ~/kqr-data/live.json
@@ -133,7 +133,9 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 | `capture_interrupted` / `capture_resumed` | 一路连续 5 次未恢复；之后恢复 | 持续不恢复时查网络 |
 | `capture_stopped` | 一路停采，其余继续；默认 5 分钟后重试 | 按 `reason` 处理。401、403 先查密钥是否被撤销、时钟是否准确 |
 | `discovery_failed` | 一次目录查询失败，现有各路不受影响 | 持续出现时查网络；期间不会接上新合约 |
-| 进程退出（`录制中止`） | 写盘失败或权限失效等 | 先查磁盘空间，再看原因 |
+| `disk_low` | 磁盘剩余低于提醒线，录制继续 | 尽快清理 |
+| `disk_full` / `disk_recovered` | 磁盘写满，录制中断；之后自动恢复 | 立即清理，不必重启。已落盘的数据完好，中断期间是缺口 |
+| 进程退出（`录制中止`） | 磁盘故障或权限失效等 | 看原因 |
 
 日志只写到本机，目前不会主动推送提醒，试录期间须有人定时查看。
 
