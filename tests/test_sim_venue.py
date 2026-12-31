@@ -1,6 +1,7 @@
 """模拟交易所：委托到达、盘口与市场状态变化、撤单与查单。全部为合成数据。"""
 
 import copy
+import dataclasses
 
 import pytest
 
@@ -409,6 +410,68 @@ def test_时刻须为严格整数(at):
     for call in (lambda: v.on_event(book(6), at), lambda: v.on_submission(order(), at), lambda: v.preview(order(), [], at)):
         with pytest.raises(ValueError):
             call()
+
+
+# PM 审核 G4-SIM-09：配置与市场规则不能绕过时钟保护
+
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize("age", [NAN, INF, -INF, -1, True, 10.0, "10"])
+def test_快照龄期只接受空值或非负整数(age):
+    with pytest.raises(ValueError):
+        venue(max_snapshot_age_ns=age)
+
+
+@pytest.mark.parametrize("age,at,filled", [(0, 1, 200), (0, 2, 0), (10, 11, 200), (10, 12, 0), (None, 900, 200)])
+def test_合法龄期的边界(age, at, filled):
+    v = ready(grade=lambda t, now: Grade.B, max_snapshot_age_ns=age)
+    v.on_submission(order(), at)
+    assert v.record("o1").filled_e2 == filled
+
+
+@pytest.mark.parametrize("kw", [{"data_environment": ""}, {"data_environment": None}, {"model": None}, {"gtc": "GTC"}])
+def test_其余配置在构造时核对(kw):
+    with pytest.raises(ValueError):
+        venue(**kw)
+
+
+BAD_RULES = [{"close_ns": v} for v in (NAN, INF, True, 1000.0, None, 0, -1)] + [{"open_ns": v} for v in (NAN, -INF, False, 0.0, None, 1000)] \
+    + [{"count_step_e2": v} for v in (0, -1, True, 1.0, NAN, None)] + [{"grid": ((0, 10_000, 100),)}]
+
+
+@pytest.mark.parametrize("bad", BAD_RULES)
+def test_市场规则在构造时核对(bad):
+    with pytest.raises(ValueError):
+        dataclasses.replace(RULES, **bad)
+
+
+@pytest.mark.parametrize("lookup", [
+    {"rules": lambda bad: dataclasses.replace(RULES, close_ns=NAN) if bad else RULES},
+    {"rules": lambda bad: (RULES.grid, 1, 0, NAN) if bad else RULES},
+    {"grade": lambda bad: 3 if bad else Grade.C},
+    {"grade": lambda bad: NAN if bad else Grade.C},
+    {"grade": lambda bad: None if bad else Grade.C},
+])
+def test_查询给出非法规则或等级时报错且不改状态_恢复后与干净场所一致(lookup):
+    broken = [False]
+    (name, choose), = lookup.items()
+    v, clean = ready(gtc="rest", **{name: lambda t, at: choose(broken[0])}), ready(gtc="rest")
+    for x in (v, clean):
+        x.on_submission(order("old", tif="gtc", limit=5300, count=10), 5)
+    before = snapshot_state(v)
+    broken[0] = True
+    calls = [lambda: v.on_submission(order(), 6), lambda: v.preview(order(), [book(6)], 6)]
+    if name == "rules":
+        calls += [lambda: v.on_event(book(6), 6), lambda: v.on_submission(cancel("old"), 6)]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
+    broken[0] = False
+    assert v.preview(order(), [], 6) == clean.preview(order(), [], 6)
+    assert v.on_submission(order(), 6) == clean.on_submission(order(), 6)
+    assert snapshot_state(v) == snapshot_state(clean)
 
 
 def test_撤单发到别的市场时报错_不谎称已关闭():

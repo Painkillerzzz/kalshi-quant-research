@@ -26,6 +26,11 @@ class MarketRules:
     open_ns: int
     close_ns: int
 
+    def __post_init__(self):
+        if not (isinstance(self.grid, PriceGrid) and all(type(v) is int for v in (self.count_step_e2, self.open_ns, self.close_ns))
+                and self.count_step_e2 > 0 and self.open_ns < self.close_ns):
+            raise ValueError(f"市场规则不合法: {self}")
+
 
 @dataclass(frozen=True)
 class Note:
@@ -140,6 +145,10 @@ class SimVenue:
                  model: FillModel = FillModel(), gtc: str = "reject", max_snapshot_age_ns: int | None = None):
         if gtc not in ("reject", "rest"):
             raise ValueError(f"未知的 GTC 处理方式: {gtc}")
+        if max_snapshot_age_ns is not None and not (type(max_snapshot_age_ns) is int and max_snapshot_age_ns >= 0):
+            raise ValueError(f"快照龄期须为空或非负整数: {max_snapshot_age_ns!r}")
+        if not (isinstance(data_environment, str) and data_environment and isinstance(model, FillModel)):
+            raise ValueError("缺少数据环境或成交假设")
         self._env, self._rules, self._grade, self._model = data_environment, rules, grade, model
         self._gtc, self._max_age = gtc, max_snapshot_age_ns
         self.config: Mapping = asdict(model) | {
@@ -166,9 +175,10 @@ class SimVenue:
     def on_event(self, event: Event, at_ns: int) -> Sequence[Report]:
         self._check_time(at_ns)
         ticker = self._check_event(event)
-        self._now = at_ns
-        market = self._markets.setdefault(ticker, _Market())
-        out = self._sweep(ticker, market, at_ns)
+        market = self._markets.get(ticker) or _Market()
+        rules = self._rules_at(ticker, at_ns) if market.resting else None
+        self._now, self._markets[ticker] = at_ns, market
+        out = self._sweep(market, rules, at_ns)
         cause = market.apply(event, at_ns)
         if cause:
             out += [self._close(i, "cancelled", at_ns, cause) for i in list(market.resting)]
@@ -179,9 +189,10 @@ class SimVenue:
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
         ticker, body = self._ticker(submission.entity), submission.body
         self._check(submission, at_ns)
-        self._now = at_ns
+        rules, grade = self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
         market = self._markets.setdefault(ticker, _Market())
-        out = self._sweep(ticker, market, at_ns)
+        self._now = at_ns
+        out = self._sweep(market, rules, at_ns)
         if isinstance(body, CancelRequested):
             if body.intent_id in market.resting:
                 out.append(self._close(body.intent_id, "cancelled", at_ns, "user"))
@@ -194,7 +205,7 @@ class SimVenue:
             out.append(self._report(submission.request_id, submission.entity, at_ns, "duplicate",
                                     Note(body.intent_id, None if body == self._records[body.intent_id].intent else "content_differs")))
         else:
-            out += self._execute(submission, market, at_ns)
+            out += self._execute(submission, market, rules, grade, at_ns)
         return tuple(out)
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
@@ -205,15 +216,17 @@ class SimVenue:
         body = submission.body
         if not isinstance(body, Intent) or body.intent_id in self._records:
             return (NO_FILL,) * (len(events) + 1)
-        market = self._markets.get(self._ticker(submission.entity), _Market()).copy()
-        for intent_id, _ in self._due(submission.entity[1], market, at_ns):
+        ticker = self._ticker(submission.entity)
+        rules, grade = self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
+        market = self._markets.get(ticker, _Market()).copy()
+        for intent_id, _ in self._due(market, rules, at_ns):
             del market.resting[intent_id]
-        scores = [self._score(body, market, at_ns)]
+        scores = [self._score(body, market, rules, grade, at_ns)]
         for event in events:
             if event.entity == submission.entity:
                 if market.apply(event, at_ns):
                     market.resting.clear()
-                scores.append(self._score(body, market, at_ns))
+                scores.append(self._score(body, market, rules, grade, at_ns))
             else:
                 scores.append(scores[-1])
         return tuple(scores)
@@ -250,21 +263,29 @@ class SimVenue:
             raise ValueError("BOOK 事件须携带完整盘口")
         return self._ticker(event.entity)
 
-    def _due(self, ticker: str, market: _Market, at_ns: int) -> list[tuple[str, str]]:
-        if not market.resting:
-            return []
+    def _rules_at(self, ticker: str, at_ns: int) -> MarketRules | None:
         rules = self._rules(ticker, at_ns)
+        if rules is not None and not isinstance(rules, MarketRules):
+            raise ValueError(f"市场规则类型不合法: {rules!r}")
+        return rules
+
+    def _grade_at(self, ticker: str, at_ns: int) -> Grade:
+        grade = self._grade(ticker, at_ns)
+        if not isinstance(grade, Grade):
+            raise ValueError(f"证据等级类型不合法: {grade!r}")
+        return grade
+
+    @staticmethod
+    def _due(market: _Market, rules: MarketRules | None, at_ns: int) -> list[tuple[str, str]]:
         close_ns = rules.close_ns if rules else at_ns
         return [(i, "market_closed" if close_ns <= o.valid_until_ns else "expired")
                 for i, o in market.resting.items() if at_ns >= close_ns or at_ns > o.valid_until_ns]
 
-    def _sweep(self, ticker: str, market: _Market, at_ns: int) -> list[Report]:
+    def _sweep(self, market: _Market, rules: MarketRules | None, at_ns: int) -> list[Report]:
         return [self._close(i, "expired" if cause == "expired" else "cancelled", at_ns, cause)
-                for i, cause in self._due(ticker, market, at_ns)]
+                for i, cause in self._due(market, rules, at_ns)]
 
-    def _evaluate(self, intent: Intent, market: _Market, at_ns: int) -> _Outcome:
-        ticker = intent.market.ticker
-        grade, rules = self._grade(ticker, at_ns), self._rules(ticker, at_ns)
+    def _evaluate(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> _Outcome:
         nothing = Match((), 0, intent.count_e2)
         refusal = (
             "unknown_market" if rules is None
@@ -298,14 +319,14 @@ class SimVenue:
             return "book_stale"
         return None
 
-    def _score(self, intent: Intent, market: _Market, at_ns: int) -> tuple[int, int]:
-        takes = self._evaluate(intent, market, at_ns).result.takes
+    def _score(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> tuple[int, int]:
+        takes = self._evaluate(intent, market, rules, grade, at_ns).result.takes
         value = sum(t.yes_price_e4 * t.count_e2 for t in takes)
         return sum(t.count_e2 for t in takes), -value if intent.outcome_side == "yes" else value
 
-    def _execute(self, submission: Submission, market: _Market, at_ns: int) -> list[Report]:
+    def _execute(self, submission: Submission, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> list[Report]:
         intent, request = submission.body, submission.request_id
-        outcome = self._evaluate(intent, market, at_ns)
+        outcome = self._evaluate(intent, market, rules, grade, at_ns)
         result, book = outcome.result, None if market.invalid else market.book
         self._request_of[intent.intent_id] = request
         self._records[intent.intent_id] = OrderRecord(
