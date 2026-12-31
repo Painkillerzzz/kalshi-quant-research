@@ -12,14 +12,15 @@ GOOD = "def test_ok():\n    pass\n"
 
 
 @pytest.mark.parametrize(("files", "code", "why"), [
-    ({"test_a.py": GOOD, "test_b.py": GOOD}, 0, "全部通过"),
+    ({"test_a.py": GOOD, "test_b.py": GOOD}, 0, "2 个文件，2 项用例，其中跳过 0 项"),
     ({"test_a.py": GOOD, "test_b.py": "def test_bad():\n    assert False\n"}, 1, "失败：['test_b.py']"),
     ({"test_a.py": GOOD, "test_b.py": "x = 1\n"}, 1, "失败：['test_b.py']"),
     ({"test_a.py": GOOD, "test_b.py": "import os\nos._exit(3)\n"}, 1, "失败：['test_b.py']"),
+    ({"test_a.py": GOOD, "test_b.py": "import os\ndef test_early():\n    os._exit(0)\n" + GOOD}, 1, "没有结束记录"),
     ({"test_a.py": GOOD, "sub/test_b.py": GOOD}, 1, "须直接放在 tests/ 下"),
     ({"test_a.py": GOOD, "b_test.py": GOOD}, 1, "须直接放在 tests/ 下"),
     ({}, 1, "须直接放在 tests/ 下"),
-], ids=["all_pass", "one_fails", "no_cases", "crash", "nested", "wrong_name", "empty"])  # fmt: skip
+], ids=["all_pass", "one_fails", "no_cases", "crash", "early_zero_exit", "nested", "wrong_name", "empty"])  # fmt: skip
 def test_only_a_complete_pass_counts(tmp_path, files, code, why):
     (tmp_path / "tools").mkdir()
     (tmp_path / "tests").mkdir()

@@ -5,6 +5,9 @@ on:
     branches: [master]
 permissions:
   contents: read
+concurrency:  # 同一 PR 或 master 有新提交时，取消旧提交的检查，让出执行机；合并依据是 merge-check 逐步的结果
+  group: g0-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
     strategy:
