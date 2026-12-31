@@ -1,13 +1,15 @@
 """逐笔归并在坏记录与受限资源下的回归（PR #10 初审 G1-10-TS、G1-10-FD）。只用合成数据。"""
 
+import gc
 import json
 import sys
+import tracemalloc
 
 import pytest
 from helpers import PAIRS, child, trade, trade_records
 
 from kqr.core.canonical import sha256
-from kqr.standard.trades import merge_trades
+from kqr.standard.trades import _Sorted, merge_trades
 
 # trade_records() 的固定结果。改动归并实现不得改变它；只有成交事实或证据的格式有意变更时才更新。
 BASELINE = {"facts": 294, "facts_sha256": "46190b4dcc5884e90782168ed0fd385aa865c9b84c9fff67304447cce97093d7", "evidence": 600, "evidence_sha256": "4df0f196241c1dfe6d080ae201f409cad7b829a0a86dd97f74c90be13bc62edf", "conflicts": 12}
@@ -83,3 +85,38 @@ def test_build_under_limits_publishes_whole_reports_or_nothing(limited):
     r = limited("build", batch=1, nofile=NOFILE)
     assert r.returncode == 0, r.stderr[-2000:]
     assert limited.out.read_bytes() == want and json.loads(want)["counts"]["trade_conflicts"] == BASELINE["conflicts"]
+
+
+def one_key(n):
+    """同一 trade_id 的 n 份不同内容。"""
+    for i in range(n):
+        raw = json.dumps(trade("same", i + 1, ts_ms=1893509460000 + i))
+        yield {"kind": "ws_frame", "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": "c1", "received_at_ns": 1,
+               "ingest_seq": i, "raw_ref": f"r:{i}", "raw": raw, "raw_sha256": sha256(raw)}  # fmt: skip
+
+
+def test_one_key_with_many_contents_is_isolated_without_holding_them(monkeypatch, tmp_path):
+    """单键大量异文：整笔隔离，证据齐全，摘要与批大小无关；读取该键时不把全部内容放进内存；用完即清理。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    whole = merge_trades(lambda: one_key(600))
+    assert list(whole.facts()) == [] and len(whole.conflicts) == whole.evidence_count == 600
+    for batch in (1, 7, 100):
+        with merge_trades(lambda: one_key(600), batch=batch) as m:
+            assert summary(m) == summary(whole)
+    whole.close()
+    assert not list(tmp_path.iterdir())
+
+    def peak(n):
+        """只量读取分组这一步。冲突明细本来就随异常数量增长，不在其内。"""
+        with _Sorted(100) as rows:
+            for i in range(n):
+                rows.add(("same",), {"n": i, "pad": "x" * 200})
+            gc.collect()
+            tracemalloc.start()
+            assert [len(contents) for _, contents in rows.groups()] == [2]
+            used = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        return used
+
+    small, large = peak(1550), peak(6350)  # 两者归并的路数相近，内存中各剩半批
+    assert large < small * 1.5 + 100_000, (small, large)

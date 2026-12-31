@@ -462,8 +462,8 @@ def test_import_direction():
 ACK = {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}
 
 
-def run_against(tmp_path, on_book, *, stops=None, others=lambda ws, cid: None, max_connections=2, **kw):
-    """盘口订阅到达后执行 on_book，同时持续推送 trade 帧，证明期限检查不依赖静默。返回已封记录与连接数。"""
+def run_against(tmp_path, on_book, *, stops=None, others=lambda ws, cid: None, max_connections=2, noted=None, **kw):
+    """盘口订阅到达后执行 on_book，同时持续推送 trade 帧，证明期限检查不依赖静默。返回已封记录与连接数。noted 收集录制端已落盘的事件名，供服务端按条件关闭。"""
     connections = []
 
     async def server(ws):
@@ -488,6 +488,9 @@ def run_against(tmp_path, on_book, *, stops=None, others=lambda ws, cid: None, m
     async def go():
         async with serve(server, "127.0.0.1", 0) as srv:
             s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], ack_timeout_s=0.1, snapshot_timeout_s=0.05, **kw)
+            if noted is not None:
+                record = r._record
+                r._record = lambda kind, connection, **x: (record(kind, connection, **x), noted.append(x.get("event")))
             with s:
                 if stops:
                     with pytest.raises(CaptureStopped, match=stops):
@@ -555,11 +558,13 @@ def test_g1_06_snapshot_never_arrives(tmp_path):
     assert n == 2 and reasons(rows) == ["snapshot_timeout"] * 2 and only_gaps(rows)
 
 
-def closing(errors=False):
-    """其他频道：可选地返回错误，半秒后由服务端正常关闭。"""
+def closing(errors=False, *, after=None):
+    """其他频道：可选地返回错误，半秒后由服务端正常关闭。after 为 (事件表, 事件名) 时，还要等该事件落盘，不依赖机器快慢。"""
 
     async def later(ws):
         await asyncio.sleep(0.5)
+        while after and after[1] not in after[0]:
+            await asyncio.sleep(0.01)
         await ws.close()
 
     def reply(ws, cid):
@@ -570,7 +575,8 @@ def closing(errors=False):
 
 
 def test_g1_06_one_market_without_snapshot_does_not_break_the_other(tmp_path):
-    rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1)], max_connections=1, others=closing())
+    noted = []
+    rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1)], max_connections=1, others=closing(after=(noted, "snapshot_abandoned")), noted=noted)
     events = [r for r in rows if r["kind"] == "ws_event" and r["event"] == "snapshot_abandoned"]
     assert len(events) == 1 and events[0]["markets"] == [M2] and reasons(rows) == ["closed_1000"]
 
