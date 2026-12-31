@@ -18,6 +18,7 @@ stateDiagram-v2
   RESERVED --> NOT_SENT: 失效，或重启时确认从未发出
   RESERVED --> SENDING: 先落库，再发送
   SENDING --> REJECTED: 对方明确拒绝
+  UNKNOWN --> REJECTED: 迟到的拒绝回报
   SENDING --> UNKNOWN: 超时、断线、重启、重复标识
   SENDING --> OPEN
   UNKNOWN --> OPEN: 查到
@@ -48,6 +49,21 @@ stateDiagram-v2
 认定订单未下成须由人工调用 `resolve_absent`：至少两次查证为空、距发送超过 `settle_ns`、重新取一次成交且该市场没有无主成交，并写明复核人、说明与证据。若事后该订单又出现，开 `order_resurfaced` 告警并撤单，订单了结之前不能解除该告警。此时账本已按零成交关闭，成交会被拒收而停在 `held`，订单停在 `CLOSING`；对方声明终态后，由人工调用 `correct_close` 更正账本终态，被拒收的成交随即补记。账本自身的异常另用 `Reviewed` 复核。
 
 对方声明的终态须先被账本受理，订单才推进：FOK 部分成交、数量不合步长等不可能的终态开 `order_mismatch`，订单与预留不变，正确的终态到达后照常了结。成交未到齐时又收到不同的终态，账本维持前一个并告警，同样由人工 `correct_close` 更正。
+
+终态按对方给出的原因记录，不由成交量与有效方式推测：
+
+| 对方的终态 | 订单状态 | `closed_reason` 与账本原因 |
+|---|---|---|
+| 拒收，如停市、价格不合法 | `REJECTED` | `rejected` |
+| 送达时已失效，或挂单到期 | `CANCELED` | `expired` |
+| 主动撤单，或市场关闭时撤掉的挂单 | `CANCELED` | `cancelled` |
+| 未成交余量作废 | `CANCELED` | `ioc_remainder`、`fok_unfilled` |
+| 全部成交 | `FILLED` | `filled` |
+
+- 订单另存 `closed_evidence_id`，指向原始回报。模拟交易所更细的缘由（如 `market_halted`）在其 `records()` 中。
+- 重复的终态不改变任何状态。原因与成交量矛盾、先后给出两种原因、已受理的订单又被拒收，都开 `order_mismatch`，维持原状。
+- 对方没有给出原因时，`closed_reason` 留空，账本按成交量与有效方式取一个。成交先到齐的订单先行了结，原因随后补记。
+- 拒收同样须先被账本受理，否则订单不推进、预留不释放。
 
 同一标识在对方出现多于一张订单时，采信已知订单号的一张（未知时取第一张），其余一律撤掉并开 `duplicate_external_order`。
 

@@ -19,7 +19,7 @@ from kqr.oms.store import Fenced, Store
 _LIVE = {
     "RESERVED": {"SENDING", "NOT_SENT"},
     "SENDING": {"UNKNOWN", "OPEN", "CANCEL_PENDING", "CLOSING", "FILLED", "CANCELED", "REJECTED"},
-    "UNKNOWN": {"OPEN", "CANCEL_PENDING", "CLOSING", "FILLED", "CANCELED", "NOT_PLACED"},
+    "UNKNOWN": {"OPEN", "CANCEL_PENDING", "CLOSING", "FILLED", "CANCELED", "REJECTED", "NOT_PLACED"},
     "OPEN": {"PARTIAL", "CANCEL_PENDING", "CLOSING", "FILLED", "CANCELED"},
     "PARTIAL": {"CANCEL_PENDING", "CLOSING", "FILLED", "CANCELED"},
     "CANCEL_PENDING": {"CLOSING", "FILLED", "CANCELED"},
@@ -38,6 +38,22 @@ ALERT_KINDS = frozenset({
     "reconcile_mismatch", "daily_loss", "drawdown", "manual_halt",
 })  # 看板等下游据此核对，不得只认其中一部分
 SELF_CLOSING = frozenset({"unknown_order", "fills_missing", "cancel_unconfirmed"})  # 查证后自动解除，不接受人工解除
+
+
+def _reason_fits(reason: str | None, tif: str, filled_e2: int, count_e2: int) -> bool:
+    """终态原因与成交量、有效方式是否相容。"""
+    match reason:
+        case None:
+            return True
+        case "filled":
+            return filled_e2 == count_e2
+        case "ioc_remainder":
+            return tif == "ioc" and filled_e2 < count_e2
+        case "fok_unfilled":
+            return tif == "fok" and filled_e2 == 0
+        case "cancelled" | "expired":
+            return filled_e2 < count_e2
+    return False
 
 
 class Conflict(ValueError):
@@ -67,6 +83,8 @@ class Order:
     seen_e2: int = 0  # 对方报告过的最大累计成交
     declared_e2: int | None = None  # 对方声明的最终累计成交
     ledger_closed_e2: int | None = None  # 已向账本声明的累计成交
+    closed_reason: str | None = None  # 对方给出的终态原因，未给出时为空，不推测
+    closed_evidence_id: str | None = None  # 该终态的原始回报
     cancel_requested: bool = False
     since_ns: int = 0  # 进入当前状态的时刻
     sent_at_ns: int | None = None
@@ -340,7 +358,8 @@ class Oms:
         if problem := self.account.close(intent_id, 0, "rejected", evidence_id, self.clock()):
             self._close_refused(order, problem, evidence_id)
             return
-        self._save(order, state.lower(), state=state, reason=reason, declared_e2=0, ledger_closed_e2=0)
+        why = {"closed_reason": "rejected", "closed_evidence_id": evidence_id} if state == "REJECTED" else {}
+        self._save(order, state.lower(), state=state, reason=reason, declared_e2=0, ledger_closed_e2=0, **why)
         self._resolve("unknown_order", intent_id, evidence_id)
 
     # ---- 对方回报 ----
@@ -360,7 +379,7 @@ class Oms:
             return
         intent, market = order.intent, order.intent.market
         where = {"market": market.ticker, "intent_id": intent.intent_id}
-        ended, final = order.state in ENDED, report.status in ("canceled", "executed")
+        ended, final, refused = order.state in ENDED, report.status in ("canceled", "executed"), report.status == "rejected"
         if order.order_id not in (None, report.order_id):
             self._alert("duplicate_external_order", report.evidence_id, **where, detail=report.order_id)
             return
@@ -372,20 +391,30 @@ class Oms:
             or final and (report.filled_e2 % market.count_step_e2 or intent.tif == "fok" and report.filled_e2 not in (0, order.count_e2))
             or final and (report.remaining_e2 or report.filled_e2 < order.booked_e2)
             or final and order.state in ("FILLED", "CANCELED") and report.filled_e2 != order.declared_e2
-            or not (final or report.status == "resting")
+            or final and not _reason_fits(report.reason, intent.tif, report.filled_e2, order.count_e2)
+            or final and ended and report.filled_e2 == order.declared_e2 and None not in (report.reason, order.closed_reason) and report.reason != order.closed_reason
+            or refused and (report.filled_e2 or report.remaining_e2 or order.order_id or order.state not in ("SENDING", "UNKNOWN", "REJECTED", "NOT_PLACED"))
+            or not (final or refused or report.status == "resting")
         ):
             self._alert("order_mismatch", report.evidence_id, **where, detail=report.order_id)
             return
+        if refused:
+            if order.state in ("SENDING", "UNKNOWN"):
+                self._never_placed(order, "REJECTED", report.reason or "rejected", report.evidence_id)
+            return
         if ended and not (final and report.filled_e2 != order.declared_e2 and order.state == "CLOSING"):
+            if final and order.closed_reason is None and report.reason:  # 成交先到齐，或先前的回报没有给出原因
+                self._save(order, "reason", closed_reason=report.reason, closed_evidence_id=report.evidence_id)
             return
         found = order.order_id is None or order.state == "UNKNOWN"
         order = replace(order, order_id=report.order_id, seen_e2=max(order.seen_e2, report.filled_e2))
         if order.state in _NEVER_PLACED:
             self._alert("order_resurfaced", report.evidence_id, **where)
-            order = self._save(order, "resurfaced", state="CANCEL_PENDING", cancel_requested=True, declared_e2=None)
+            order = self._save(order, "resurfaced", state="CANCEL_PENDING", cancel_requested=True, declared_e2=None, closed_reason=None, closed_evidence_id=None)
         if final:
             if order.declared_e2 not in (None, report.filled_e2):  # 先后声明了不同终态，账本维持前一个，等人工更正
                 self._alert("order_mismatch", report.evidence_id, **where, detail=report.order_id)
+            order = replace(order, closed_reason=report.reason, closed_evidence_id=report.evidence_id)
             if not self._finish(order, report.filled_e2, report.evidence_id):
                 return
         elif found and order.state in ("SENDING", "UNKNOWN"):
@@ -403,11 +432,12 @@ class Oms:
         """
         intent = order.intent
         if order.ledger_closed_e2 is None:
-            whole = declared_e2 == order.count_e2
-            reason = "filled" if whole else {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
+            # 对方没有给出原因时，账本仍须有一个：按成交量与有效方式取，订单的 closed_reason 则留空
+            guess = "filled" if declared_e2 == order.count_e2 else {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
+            reason = order.closed_reason or guess
             if problem := self.account.close(intent.intent_id, declared_e2, reason, evidence_id, self.clock()):
                 self._close_refused(order, problem, evidence_id)
-                self._save(order, "close_refused")  # 已入账的成交与外部订单号照记
+                self._save(order, "close_refused", closed_reason=None, closed_evidence_id=None)  # 已入账的成交与外部订单号照记
                 return False
             order = replace(order, ledger_closed_e2=declared_e2)
         self._resolve("cancel_unconfirmed", intent.intent_id, evidence_id)
@@ -537,7 +567,7 @@ class Oms:
             return
         with self._tx():
             self._observe(VenueOrder(ack.order_id, order.intent.intent_id, market.ticker, market.exchange_index, "canceled",
-                                     order.count_e2 - ack.reduced_by_e2, 0, ack.evidence_id))
+                                     order.count_e2 - ack.reduced_by_e2, 0, ack.evidence_id, "cancelled" if ack.reduced_by_e2 else None))
 
     # ---- 账户事实 ----
 

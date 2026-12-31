@@ -70,10 +70,11 @@ class VenueOrder:
     client_order_id: str
     ticker: str
     exchange_index: int
-    status: str  # resting / canceled / executed
+    status: str  # resting / canceled / executed / rejected
     filled_e2: int
     remaining_e2: int
     evidence_id: str
+    reason: str | None = None  # 对方给出的终态原因，用账本 OrderClosed 的取值；没有给出就留空
 
 
 @dataclass(frozen=True, slots=True)

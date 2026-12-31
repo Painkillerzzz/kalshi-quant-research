@@ -133,11 +133,12 @@ class ReplayAccount:
         order = self.oms.order(body.intent_id)
         market = order.intent.market
 
-        def seen(status: str, filled: int, remaining: int) -> None:
-            self.oms.on_order(VenueOrder(body.intent_id, body.intent_id, market.ticker, market.exchange_index, status, filled, remaining, report.report_id))
+        def seen(status: str, filled: int, remaining: int, reason: str | None = None) -> None:
+            where = body.intent_id, body.intent_id, market.ticker, market.exchange_index
+            self.oms.on_order(VenueOrder(*where, status, filled, remaining, report.report_id, reason))
 
         if isinstance(body, OrderClosed):
-            seen("executed" if body.filled_count_e2 == order.count_e2 else "canceled", body.filled_count_e2, 0)
+            seen({"filled": "executed", "rejected": "rejected"}.get(body.reason, "canceled"), body.filled_count_e2, 0, body.reason)
         elif report.kind in ("accepted", "rested", "fill") and order.order_id is None:
             seen("resting", 0, order.count_e2)  # 首个回报证明已受理
         if isinstance(body, Fill):

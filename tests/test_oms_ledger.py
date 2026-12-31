@@ -1,6 +1,9 @@
 """OMS 接正式账本，再接回放与模拟交易所：一条意图从决策到资金到账。金额与 docs/replay-and-ledger.md 手算一致。"""
 
 import dataclasses
+import json
+from contextlib import contextmanager
+from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -223,6 +226,7 @@ def make(tmp_path):
             path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fees=Fixed("0.07"), fee_environment=ENV, precision_e6=100,
             precision_verified=False, sources=SOURCES, scopes=lambda t: Scopes("KXSYN", None, "SYN-U"), risk=config(**limits), start_ns=0,
         ))
+        opened[-1].path = path / "oms.db"
         return opened[-1]
 
     yield build
@@ -283,11 +287,152 @@ def test_replay_cancel_of_finished_order_is_refused_locally(make):
     assert [t for t in r.trace if t["type"] == "gate"][-1]["rejections"] == [["i1", "order_not_live"]]
 
 
-def test_replay_refusal_by_venue_releases(make):
+def agree(account, reports, state, reason, filled, cash):
+    """原回报、OMS、账本三处的终态一致，只记一次终态、一次释放；重开库后不变。"""
+    (final,) = [r for r in reports if isinstance(r.body, OrderClosed)]
+    assert (final.body.reason, final.body.filled_count_e2) == (reason, filled)
+
+    def check(oms):
+        order, db = oms.order("i1"), oms.store.db
+        assert (order.state, order.closed_reason, order.closed_evidence_id) == (state, reason, final.report_id)
+        assert (order.booked_e2, order.declared_e2, order.ledger_closed_e2) == (filled, filled, filled)
+        facts = [json.loads(b) for (b,) in db.execute("SELECT body FROM ledger_facts WHERE status='applied' ORDER BY seq")]
+        closes = [f for f in facts if f["fact"] == "OrderClosed"]
+        assert [(f["reason"], f["filled_count_e2"], f["evidence_id"]) for f in closes] == [(reason, filled, "book:1" if state == "FILLED" else final.report_id)]  # 全部成交时，最后一笔成交即为终态依据
+        entries = [json.loads(b) for (b,) in db.execute("SELECT body FROM ledger_entries ORDER BY seq")]
+        assert oms.account.reserved_e6("i1") == 0
+        if not filled:  # 冻结一次、全额释放一次
+            assert [e["cause_type"] for e in entries] == ["external_flow", "reserve", "release"]
+        assert oms.account.cash_e6() == {0: cash} and oms.alerts() == {}
+        return order, entries
+
+    before = check(account.oms)
+    account.close()
+    with reopened(account) as oms:
+        assert check(oms) == before
+
+
+@contextmanager
+def reopened(account):
+    def ledger(db):
+        return LedgerAccount(db, ENV, Fixed("0.07"), fee_environment=ENV, precision_e6=100, precision_verified=False)
+
+    oms = Oms(account.path, environment=ENV, account="SYN", venue=account.oms.venue, open_account=ledger, scopes=lambda t: None, risk=config(),
+              pnl_e6=lambda: 0, clock=lambda: 9000 * MS, timing=Timing(0, 0))
+    try:
+        yield oms
+    finally:
+        oms.close()
+
+
+def recorded(make):
+    """记下送达账户的每条回报。"""
+    reports = []
+
+    def watch(self, report, now_ns):
+        reports.append(report)
+        ReplayAccount.on_report(self, report, now_ns)
+
+    return make(watch), reports
+
+
+HALTED = event(9, 500, 550, Kind.MARKET_HALT, stream="life0")
+RESTS = {"tif": "gtc", "valid_until_ns": 2500 * MS}
+
+
+@pytest.mark.parametrize("patch,extra,later,state,reason,filled", [
+    ({}, [HALTED], {}, "REJECTED", "rejected", 0),
+    ({"valid_until_ns": 1005 * MS}, [], {}, "CANCELED", "expired", 0),  # 送达时已失效
+    ({"limit_yes_e4": 5300}, [], {}, "CANCELED", "ioc_remainder", 0),  # 真实的 IOC 零成交
+    ({"limit_yes_e4": 5300, "tif": "fok"}, [], {}, "CANCELED", "fok_unfilled", 0),
+    ({"count_e2": 200}, [], {}, "FILLED", "filled", 200),
+    (RESTS, [event(2, 3000, 3050, Kind.BOOK, market()[0].payload)], {}, "CANCELED", "expired", 200),
+    ({**RESTS, "valid_until_ns": 4900 * MS}, [], {3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, "CANCELED", "cancelled", 200),
+], ids=["rejected", "expired-on-arrival", "ioc-none", "fok-none", "filled", "gtc-expired", "gtc-cancelled"])
+def test_replay_keeps_the_original_terminal_reason(make, patch, extra, later, state, reason, filled):
+    """G6-OMS-08：拒单、过期、主动撤单与未成交余量各记各的，不由成交量与 TIF 推测。"""
+    account, reports = recorded(make)
+    order = dataclasses.replace(chain_intent(), **patch)
+    events = sorted([market()[0], *extra], key=lambda e: e.available_at_ns)
+    run(events, order, later=later, gtc="rest", account=account)
+    agree(account, reports, state, reason, filled, CASH - (1_114_800 if filled else 0))
+
+
+def deliver(account, *bodies):
+    """直接送达回报，内容为 (种类, 正文)。返回送达的回报。"""
+    account.on_intents((chain_intent(),), 1000 * MS)
+    reports = [Report(getattr(b, "evidence_id", f"n{i}"), "i1", (ENV, TICKER), 1050 * MS, k, b) for i, (k, b) in enumerate(bodies)]
+    for i, r in enumerate(reports):
+        account.on_report(r, (1100 + i) * MS)
+    return reports
+
+
+FILL = ("fill", Fill(ENV, "f1", "i1", TICKER, "yes", 5400, 200, "taker", 1050 * MS, 1, "book:1"))
+ACCEPTED = ("accepted", Note("i1"))
+
+
+def ends(reason, filled=0, evidence="c", kind="closed"):
+    return kind, OrderClosed(ENV, "i1", filled, reason, evidence)
+
+
+@pytest.mark.parametrize("order", list(permutations([ACCEPTED, FILL, ends("expired", 200)])))
+def test_replay_terminal_reason_in_any_order_with_repeats(make, order):
     account = make()
-    halted = event(9, 500, 550, Kind.MARKET_HALT, stream="life0")
-    run([*market(), halted], chain_intent(), account=account)
-    assert account.oms.order("i1").state == "CANCELED" and settled(account) == ({0: CASH}, {})
+    reports = deliver(account, *(b for b in order for _ in range(2)))
+    agree(account, list({r.report_id: r for r in reports}.values()), "CANCELED", "expired", 200, CASH - 1_114_800)
+
+
+def test_replay_reason_arrives_after_every_fill(make):
+    """成交先到齐，订单已了结；随后的终态回报只补记原因与证据。"""
+    account = make()
+    whole = ("fill", dataclasses.replace(FILL[1], count_e2=400))
+    deliver(account, ACCEPTED, whole)
+    assert (account.oms.order("i1").state, account.oms.order("i1").closed_reason) == ("FILLED", None)
+    entries = account.oms.store.db.execute("SELECT count(*) FROM ledger_entries").fetchone()
+    for _ in range(2):
+        account.on_report(Report("c", "i1", (ENV, TICKER), 1050 * MS, *ends("filled", 400)), 1200 * MS)
+    order = account.oms.order("i1")
+    assert (order.state, order.closed_reason, order.closed_evidence_id) == ("FILLED", "filled", "c")
+    assert account.oms.store.db.execute("SELECT count(*) FROM ledger_entries").fetchone() == entries and account.oms.alerts() == {}
+
+
+def test_replay_repeated_rejection_releases_once(make):
+    account = make()
+    reports = deliver(account, *[ends("rejected", kind="rejected")] * 3)
+    agree(account, reports[:1], "REJECTED", "rejected", 0, CASH)
+
+
+@pytest.mark.parametrize("bodies,state,reason", [
+    ([ends("rejected", kind="rejected"), ACCEPTED], "CANCEL_PENDING", None),  # 拒收后又出现
+    ([ends("ioc_remainder"), ends("rejected", 0, "d", "rejected")], "CANCELED", "ioc_remainder"),
+    ([ends("ioc_remainder"), ends("expired", 0, "d")], "CANCELED", "ioc_remainder"),
+    ([ACCEPTED, ends("rejected", kind="rejected")], "OPEN", None),  # 已受理的订单不可能再被拒收
+    ([ends("filled", 200)], "SENDING", None),
+    ([ends("fok_unfilled")], "SENDING", None),
+    ([ends("cancelled", 400)], "SENDING", None),
+    ([ends("rejected", 200, kind="rejected")], "SENDING", None),
+], ids=["resurfaced", "closed-then-rejected", "two-reasons", "accepted-then-rejected", "filled-short", "fok-on-ioc", "cancelled-whole", "rejected-with-fills"])
+def test_replay_contradictory_terminal_is_alerted_not_applied(make, bodies, state, reason):
+    account = make()
+    deliver(account, *bodies)
+    order = account.oms.order("i1")
+    assert (order.state, order.closed_reason) == (state, reason)
+    assert {a["kind"] for a in account.oms.alerts().values()} == {"order_resurfaced" if state == "CANCEL_PENDING" else "order_mismatch"}
+    assert (account.oms.account.reserved_e6("i1") > 0) == (order.ledger_closed_e2 is None)
+
+
+def test_replay_rejection_refused_by_ledger_releases_nothing(make, monkeypatch):
+    """账本没有受理拒单终态：订单停在原状态、预留不动；同一回报再次送达时才了结。"""
+    account = make()
+    close = account.oms.account.close
+    monkeypatch.setattr(account.oms.account, "close", lambda *a: "synthetic_refusal")
+    (report,) = deliver(account, ends("rejected", kind="rejected"))
+    order = account.oms.order("i1")
+    assert (order.state, order.closed_reason) == ("SENDING", None) and account.oms.account.reserved_e6("i1") > 0
+    assert [a["kind"] for a in account.oms.alerts().values()] == ["ledger_rejected"]
+    monkeypatch.setattr(account.oms.account, "close", close)
+    account.on_report(report, 1300 * MS)
+    assert account.oms.order("i1").state == "REJECTED" and account.oms.account.reserved_e6("i1") == 0
 
 
 def test_replay_reports_in_any_order(make):
