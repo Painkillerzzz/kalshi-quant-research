@@ -284,6 +284,17 @@ def _agrees(order, filled: int) -> bool:
     return why == end["reason"] and (filled == 0 if why == "fok_unfilled" else filled < qty)
 
 
+def _overfilled(order, filled: int, current: bool) -> bool:
+    """已了结订单的成交是否多到与状态或原因矛盾，不依赖 `closure`。`qty_e2` 是批准量，见 docs。
+
+    旧版没有注明来源的只标未核实，不拒绝。
+    """
+    checked, why = order["unfilled_reason_source"] == "venue_report", order["unfilled_reason"]
+    if (checked or current) and (order["state"] == "rejected" or why in ("rejected", "fok_unfilled")):
+        return filled > 0
+    return checked and order["state"] == "canceled" and filled >= order["qty_e2"]
+
+
 def _check_account(data):
     orders, settled = {o["order_id"]: o for o in data["orders"]}, {s["settlement_id"]: s for s in data["settlements"]}
     filled = {}
@@ -310,6 +321,8 @@ def _check_account(data):
             _fail("account.orders", f"订单 {k} 的状态、原因或成交量与账本终态矛盾")
         if o["unfilled_reason_source"] == "venue_report" and o["state"] in ENDS and o["unfilled_reason"] not in ENDS[o["state"]]:
             _fail("account.orders", f"订单 {k} 的状态与回报给出的原因矛盾")
+        if o["state"] in ENDS and _overfilled(o, filled.get(k, 0), data["converted_from"] is None):
+            _fail("account.orders", f"订单 {k} 的状态或原因与已入账的成交矛盾")
         if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
             _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")
     pairs = [(r["scenario"], r["grade"]) for r in data["scenario_results"]]

@@ -698,6 +698,44 @@ def test_verified_reason_must_fit_the_state_even_without_a_ledger_terminal(state
         check_section("account", sourced(state, "rejected", 0, 400, why, 0, "venue_report", closure=False))
 
 
+@pytest.mark.parametrize("closure", [True, False])
+@pytest.mark.parametrize("args,source", [
+    (("rejected", "rejected", 100, 400, "rejected", 100), "venue_report"),
+    (("canceled", "fok_unfilled", 100, 400, "fok_unfilled", 100), "venue_report"),
+    (("canceled", "cancelled", 400, 400, "cancelled", 400), "venue_report"),
+    (("rejected", "rejected", 100, 400, "reviewed_absent", 100), "order_management"),
+    (("rejected", "rejected", 100, 400, "rejected", 100), None),
+    (("canceled", "fok_unfilled", 100, 400, "fok_unfilled", 100), "venue_record"),
+])
+def test_terminal_that_contradicts_booked_fills_is_refused(args, source, closure):
+    """G4-REPORT-14：有没有账本终态都一样，拒收与 FOK 未成交必须零成交，已核对的撤销不能全部成交。"""
+    with pytest.raises(InputRejected, match="账本终态" if closure else "已入账的成交"):
+        check_section("account", sourced(*args, source, closure=closure))
+
+
+@pytest.mark.parametrize("closure", [True, False])
+@pytest.mark.parametrize("args", [
+    ("rejected", "rejected", 0, 400, "rejected", 0), ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0),
+    ("canceled", "cancelled", 100, 400, "cancelled", 100), ("canceled", "ioc_remainder", 300, 400, "ioc_remainder", 300),
+])  # fmt: skip
+def test_verified_terminal_that_fits_booked_fills_is_read(args, closure):
+    s = sourced(*args, "venue_report", closure=closure)
+    assert f"{args[4]}（回报已核对）" in render(sections={"account": s})["account.html"]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_old_file_with_fills_and_an_unknown_source_is_still_read_as_unverified(n):
+    s = past(n)["account"]
+    o = next(o for o in s["orders"] if o["order_id"] in {f["order_id"] for f in s["fills"]})
+    o |= {"state": "canceled", "unfilled_reason": "fok_unfilled"}
+    page = render(sections={"account": s})["account.html"]
+    assert "fok_unfilled（来源未注明）" in page and "已核对" not in page
+    if n == 2:  # 旧版写明已核对的，同样不得矛盾
+        o["unfilled_reason_source"] = "venue_report"
+        with pytest.raises(InputRejected, match="已入账的成交"):
+            check_section("account", s)
+
+
 def test_old_file_without_a_source_stays_unverified():
     s = past(1)["account"]
     o = s["orders"][0]
