@@ -1,7 +1,7 @@
 """费用、余额对齐与订单累积器。规则与手算样例见 docs/replay-and-ledger.md 第 4 节。"""
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from math import ceil
 
@@ -97,6 +97,14 @@ class FeeSegment:
     tier: str  # V1 实测或 V2 可证
 
 
+def _decimal(text) -> bool:
+    """只收非负有限的十进制文本。浮点数转成十进制后不再是所写的数。"""
+    try:
+        return isinstance(text, str) and Decimal(text).is_finite() and Decimal(text) >= 0
+    except InvalidOperation:
+        return False
+
+
 def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None:
     """答案须有证据、可见时间可证且不晚于决策、对象与时刻相符。不符是查询方的错误，直接报错，不当作未知。环境不在答案中，由查询方按所传环境保证，这里没有核对。"""
     v, known = answer.value, answer.available_at_ns
@@ -107,12 +115,14 @@ def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None
         wrong = f"可见档位不可信: {answer.tier!r}"
     elif type(known) is not int or not 0 <= known <= decided_at_ns:
         wrong = f"决策时尚不可知: {known} / {decided_at_ns}"
-    elif v is None or {"series": series, "event": event}.get(v.scope) != v.scope_ticker:
+    elif v is None or (v.scope, v.scope_ticker) not in (("series", series), ("event", event)):
         wrong = "不是所问的系列或事件"
     elif v.status not in ("verified", "scenario"):
         wrong = f"状态不认识: {v.status!r}"
     elif v.effective_from_ns > at or v.effective_to_ns is not None and v.effective_to_ns <= at:
         wrong = f"生效区间不含所问时刻 {at}"
+    elif not all(map(_decimal, (v.multiplier, v.taker_coefficient, v.maker_coefficient))) or not (v.maker_multiplier is None or _decimal(v.maker_multiplier)):
+        wrong = "系数或乘数不是十进制文本"
     if wrong:
         raise ValueError(f"费率答案不合约定，{wrong}")
 
