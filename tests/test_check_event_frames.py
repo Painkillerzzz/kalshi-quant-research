@@ -83,6 +83,9 @@ def but(seq=6, drop=None, **msg):
     (but(drop="exchange_index"), "field_missing:exchange_index"),
     (but(event_ticker=""), "field_invalid:event_ticker"),
     (but(strike_date="x"), "field_invalid:strike_date"),
+    ("not json", "unattributed_frame"),
+    ({"type": "secret_kind", "sid": "3", "seq": 6, "msg": {}}, "unattributed_frame"),
+    ({"type": ["event_lifecycle"], "sid": 3, "seq": 6, "msg": {}}, "unattributed_frame"),
     ({"type": "event_lifecycle", "sid": 3, "seq": 6, "msg": "x"}, "field_missing:event_ticker"),
 ])  # fmt: skip
 def test_untrustworthy_frames_are_found(check, extra, finding):
@@ -99,12 +102,15 @@ def test_an_unknown_frame_type_on_the_same_subscription_is_found(check):
 
 
 @pytest.mark.parametrize("first", [False, True])
-def test_an_unknown_type_is_found_without_a_subscription_reply(check, first):
-    """确认帧在所读的段之外：由已知帧认出订阅，更早的未知帧也要回查。盘口订阅与控制回应不误报。"""
-    odd = {"type": "secret_kind", "sid": 3, "seq": 6, "msg": {}}
-    book = [{"type": "orderbook_delta", "sid": 4, "seq": n, "msg": {}} for n in (1, 2)]
-    code, out, text = check([*book, {"type": "ok", "id": 2, "sid": 3, "seq": 1}, *([odd, *GOOD] if first else [*GOOD, odd]), *book])
-    assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and "secret_kind" not in text
+@pytest.mark.parametrize("reply", [False, True])
+@pytest.mark.parametrize("odd", [{"type": "secret_kind"}, {"type": "event_lifecycle_secret"}, {"type": "secret_kind", "msg": {"was": "event_lifecycle", "sid": 9}}, {"msg": {"type": "event_lifecycle"}, "type": "secret_kind"}])
+def test_an_unknown_type_on_the_subscription_is_found_in_either_order(check, first, reply, odd):
+    """归属只看顶层类型与订阅标识，与名称是否相似、正文内容、有没有确认帧、先后次序都无关。别的订阅与控制回应不误报。"""
+    odd = {"sid": 3, "seq": 6, "msg": {}} | odd
+    book = [{"type": "orderbook_delta", "sid": 4, "seq": n, "msg": {"x": "event_lifecycle"}} for n in (1, 2)]
+    said = [{"type": "subscribed", "id": 1, "msg": {"channel": "market_lifecycle_v2", "sid": 3}}] if reply else []
+    code, out, text = check([*book, *said, {"type": "ok", "id": 2, "sid": 3, "seq": 1}, *([odd, *GOOD] if first else [*GOOD, odd]), *book])
+    assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and out["frames"]["unknown"] == 1 and "secret" not in text
 
 
 def test_every_documented_frame_of_the_channel_shares_the_sequence(check):
@@ -149,7 +155,7 @@ def test_a_damaged_segment_blocks_the_verdict(tmp_path, check):
 
 
 def test_gaps_repeats_and_other_connections_are_counted_without_failing(check):
-    code, out, _ = check([*GOOD, GOOD[4], event(9, "OTHER-2", "OTHER"), {**event(1, "OTHER-3", "OTHER"), "conn": "c2"}, "lifecycle not json"])
+    code, out, _ = check([*GOOD, GOOD[4], event(9, "OTHER-2", "OTHER"), {**event(1, "OTHER-3", "OTHER"), "conn": "c2"}])
     assert code == 0 and out["findings"] == {"repeated_or_backward": 1, "sequence_gaps": 1}
 
 
@@ -167,6 +173,11 @@ def test_a_series_without_a_confirmed_event_is_not_enough(check):
     code, out, _ = check(listed=LISTED[:2], at=-5)
     assert code == 3 and out["trustworthy"] and not out["every_series_confirmed"]
     assert out["series"]["SYNHIGH"]["frame_only"] == 1 and out["series"]["SYNBTC"]["page_after_frame"] == {"page_first": 2} and out["frames_before_the_first_page"] == 0
+
+
+def test_an_unreadable_page_row_blocks_the_verdict(check):
+    code, out, _ = check(listed=[*LISTED, ("ODD-1", None)])
+    assert code == 3 and out["unreadable_page_rows"] == 1 and not out["trustworthy"] and out["every_series_confirmed"]
 
 
 def test_a_missing_directory_is_refused(tmp_path, capsys):
