@@ -8,7 +8,7 @@
 |---|---|---|
 | BTC 条款 | [CRYPTO.pdf](https://assets.kalshi.com/contract_terms/CRYPTO.pdf) | `fde90b9c0825df277b0b2b2be6239af221eafd01a624c1b2d3a9eaff2d6fe75c` |
 | 气温条款 | [GLOBALTEMPERATURE.pdf](https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf) | `7d0bc031326bf6adcf0e5b50757a9f56c4e30bf21d84e331906869d39411c5a7` |
-| 逐市场规则文本 | 公开接口 `/markets/{ticker}` 与 `/series/{series}`，核对命令见 #34 正文 | 指纹即归一化文本的摘要 |
+| 逐市场规则文本 | 公开接口 `/markets/{ticker}` 与 `/series/{series}`，天气用 `tools/check_weather_rules.py` 复核 | 指纹即归一化文本的摘要 |
 | 历史结算 | 公开接口 `/historical/markets`，三个系列各取 1,000 个 | 未入库 |
 
 ## KXBTC15M（指纹 `bac3b0ed…`）
@@ -33,11 +33,11 @@
 |---|---|---|---|
 | 结算源 | The Weather Company 优先，其次 NWS，再次当地气象机构 | 条款；规则文本指名前者 | 已核 |
 | 地点 | `CLINYC`、`CLIMDW` | 规则文本 | 已核 |
-| 站点 | KNYC、KMDW | 条款只说未指明时用当地官方主站；规则没有写站号 | **推断** |
-| 日界 | 当地标准时间一日 | NWS 日报的口径。条款与规则都没有写 TWC 的日界 | **推断** |
+| 站点 | KNYC、KMDW | 条款只说未指明时用当地官方主站；规则没有写站号。最终值与这两站的 NWS 日报每天相同，见“天气样本核对” | **推断，有数值证据** |
+| 日界 | 当地标准时间一日 | NWS 日报的口径。条款与规则都没有写 TWC 的日界。纽约有一天可排除民用日，芝加哥没有可区分的样本 | **推断，直接证据少** |
 | 上下界 | 见下表 | 条款：between 两端都含，above 与 below 为严格 | 已核 |
 | 单位与精度 | 华氏度，按来源的完整精度，不作媒体式取整 | 规则文本、条款。样本最终值全为整数 | 已核，**小数值没有保证** |
-| 修订 | 只用首个非初步报告；交易所认定重大错误时可等修订，到期后的修订不计 | 条款 | 已核 |
+| 修订 | 只用首个非初步报告，样本与此一致，见“天气样本核对”；交易所认定重大错误时可等修订，到期后的修订不计 | 条款 | 已核 |
 | 缺数据 | 按交易所认定的最后公允价结算 | 条款 | 已核，属异常支付 |
 
 现行结算源（The Weather Company）下，最终值恰好落在边界上的历史合约：
@@ -48,6 +48,51 @@
 | between | 等于上界 | 32 | 32 | 全部 YES |
 | less | 等于上界 | 18 | 10 | 全部 NO |
 | greater | 等于下界 | 1 | 2 | 全部 NO |
+
+## 天气样本核对
+
+由 `tools/check_weather_rules.py` 逐指纹计算，不含温度与价格。范围是现行六个指纹的全部已结算合约：市场日 2026-09-03 至 2026-12-30，每系列 119 天、714 份。更早的合约文本不同，指纹不在登记内，不计入。
+
+| 系列 | 指纹 | 份数 | 其中 YES | 下界：低 1 度内 / 相等 / 高 1 度内 | 上界：低 1 度内 / 相等 / 高 1 度内 | 相等的样本（省略系列前缀） |
+|---|---|---|---|---|---|---|
+| KXHIGHNY | between `80a6c819…` | 476 | 96 | 60 / 47 / 49 | 47 / 49 / 30 | `26DEC01-B48.5`、`26DEC08-B49.5` |
+| KXHIGHNY | greater `6cd97d2b…` | 119 | 0 | 3 / 1 / 0 | — | `26NOV21-T65` |
+| KXHIGHNY | less `26f27a9d…` | 119 | 23 | — | 12 / 17 / 25 | `26DEC16-T57` |
+| KXHIGHCHI | between `c7692ef5…` | 476 | 109 | 43 / 65 / 44 | 65 / 44 / 57 | `26DEC02-B55.5`、`26DEC01-B46.5` |
+| KXHIGHCHI | greater `010f0ccd…` | 119 | 2 | 6 / 2 / 2 | — | `26NOV28-T55` |
+| KXHIGHCHI | less `5c5e9698…` | 119 | 8 | — | 1 / 10 / 7 | `26DEC06-T52` |
+
+结果与规则推算全部一致。**纽约 greater 没有出过 YES**，这一侧只有文本依据。
+
+| 核对 | 纽约 | 芝加哥 |
+|---|---|---|
+| 最终值等于该站首个正式日报 | 119 / 119 天 | 119 / 119 天 |
+| 其中当天初步日报的数值与正式日报不同 | 14 天 | 7 天 |
+| 正式日报改过数值 | 0 天 | 0 天 |
+| 夏令时期间可比的天数 | 59 | 59 |
+| 观测排除民用日 | 1 天（2026-10-17） | 0 天 |
+| 观测排除标准时一日 | 0 天 | 0 天 |
+| 两种日界下观测都高于最终值 | 0 天 | 1 天（2026-09-20） |
+
+- **站点**：每天相等，支持以这两站的日报作数值代理。它不证明 The Weather Company 直接读取该站。
+- **修订**：初步与正式不同的日子里，最终值都取正式值。样本中没有正式日报改值的情形，“首个”与“最后一个”无从区分。
+- **日界**：NWS 日报以当地标准时统计，最终值又与它每天相同，这是间接证据。直接证据只有一天：该日民用时 0 点至 1 点的观测高于最终值。逐小时观测只是最高温的下限，所以只用“观测高于最终值半度以上”来排除，不用“相等”来证明。
+- 2026-09-20 芝加哥的观测高于日报不到一度，原因未查明，不影响最终值与日报相等。
+
+### 复跑
+
+以下均为公开数据，自行下载，不入库。接口返回会随时间变化，应比对份数而不是文件摘要。
+
+1. 合约：`/series/{系列}`，以及 `/historical/markets?series_ticker={系列}&limit=1000` 与 `/markets?series_ticker={系列}&status=settled&limit=1000`。
+2. 日报原文：IEM `https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CLINYC&sdate=2026-06-11T00:00Z&edate=2027-01-01T00:00Z&limit=9999&fmt=text&order=asc`，芝加哥用 `CLIMDW`。
+3. 观测：IEM `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?station=NYC&data=tmpf&year1=2026&month1=6&day1=10&year2=2026&month2=11&day2=3&tz=Etc/UTC&format=onlycomma&missing=M&report_type=3&report_type=4`，芝加哥用 `MDW`。
+
+```
+python tools/check_weather_rules.py --series KXHIGHNY --series-file series.json --markets historical.json settled.json \
+  --reports CLINYC.txt --location CLINYC --observations NYC.csv --standard-offset-hours -5 --summer 2026-06-11 2026-11-01
+```
+
+芝加哥的时差为 -6。退出码 0 表示没有不符。
 
 ## 请核定的范围
 
