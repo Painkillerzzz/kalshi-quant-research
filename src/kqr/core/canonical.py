@@ -34,12 +34,22 @@ def sha256(data: str | bytes) -> str:
     return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
 
 
+FIXED = re.compile(r"(-?)([0-9]+)(?:\.([0-9]+))?")
+
+
 def fixed(text: str, places: int) -> int:
-    """定点文本转整数；精度不够时报错，不舍入。"""
-    scaled = Decimal(text).scaleb(places)
-    if scaled != scaled.to_integral_value():
-        raise ValueError(f"{text!r} 超出 {places} 位小数")
-    return int(scaled)
+    """定点文本转整数；精度不够时报错，不舍入。
+
+    直接按位处理文本：Decimal 的运算先按上下文舍入到 28 位有效数字，超长小数的非零尾数会在核对之前消失；
+    它还接受空白、下划线与指数，这些都不是协议的写法。
+    """
+    m = FIXED.fullmatch(text)
+    if not m:
+        raise ValueError(f"{text[:40]!r} 不是定点文本")
+    fraction = m[3] or ""
+    if fraction[places:].strip("0"):
+        raise ValueError(f"{text[:40]!r} 超出 {places} 位小数")
+    return int(m[1] + m[2] + fraction[:places].ljust(places, "0"))
 
 
 def utc_ns(text: str) -> int:

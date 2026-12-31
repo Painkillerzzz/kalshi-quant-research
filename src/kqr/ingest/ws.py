@@ -23,7 +23,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 from kqr.core.canonical import loads
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.standard.continuity import Continuity
+from kqr.standard.continuity import Continuity, whole
 
 
 class _NoRedirect(connect):
@@ -246,21 +246,26 @@ class Recorder:
                     missing = _Down(sorted({*fresh, *(missing.names if missing else [])}), missing.since if missing else now(), now() + self.degraded_retry_s)
 
     def _answer(self, text: str, pending: dict, connection: str) -> None:
-        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。"""
+        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
+
+        形状不合格的确认与错误同样要有结论：标识不可读等于没有标识；错误码不可读时无从判断能否重试，按可重试处理，
+        次数由连续协议失败上限约束。
+        """
         try:
             msg = loads(text)
-            kind, body = msg["type"], msg.get("msg") or {}
+            kind, body = msg["type"], msg.get("msg")
         except (ValueError, KeyError, TypeError):
             return
         if kind not in ("subscribed", "error"):
             return
+        body = body if isinstance(body, dict) else {}
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
             if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
                 for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
                     del pending[c]
             return
         command = msg.get("id")
-        if command is None:
+        if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
             command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)
         if command not in pending:
@@ -271,7 +276,8 @@ class Recorder:
             self._regained("channel_recovered", connection, self._down.pop(channel), [channel])
         elif kind == "error":
             del pending[command]
-            self._channel_failed(channel, f"rejected_{body.get('code')}", connection, stop=body.get("code") not in TRANSIENT)
+            code = body.get("code")
+            self._channel_failed(channel, f"rejected_{code if whole(code) else 'unreadable'}", connection, stop=whole(code) and code not in TRANSIENT)
         elif body.get("channel") == channel:
             del pending[command]
 
