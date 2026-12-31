@@ -302,6 +302,19 @@ def test_a_local_backlog_is_reported_but_never_mistaken_for_silence(tmp_path, mo
 
 
 @pytest.mark.parametrize("copies", [1, 2])
+def test_a_new_connection_never_reports_the_backlog_of_a_dead_one_as_read(tmp_path, monkeypatch, capsys, copies):
+    """积压中断线：未读的帧可能已丢。新连接先超时再收到新点，不能替旧连接报追上。"""
+    base = FROZEN - 1_000_000
+    first = [(1, tick(base)), *(tick(base - i * 1000) for i in range(1, 10))]
+    second = [(5, tick(base + 1000)), (10, tick(base + 2000)), (20, tick(base + 3000))]
+    kept, _ = replay(tmp_path / "d", monkeypatch, [first] * copies + [second] * copies, disk_s=10, disk_until=60, copies=copies)
+    assert len(kept) == 2 * copies and all(len(x) >= 2 for x in kept)
+    assert sorted(a for a, _ in alerts(capsys)) == ["capture_backlog_lost"] * copies + ["capture_backlogged"] * copies
+    lanes = report(tmp_path / "d")["lanes"].values()
+    assert [(x["backlogs"], x["backlogs_unfinished"], x["backlog_ms"]) for x in lanes] == [(1, 1, {})] * copies
+
+
+@pytest.mark.parametrize("copies", [1, 2])
 def test_a_ten_minute_block_loses_nothing_that_had_arrived(tmp_path, monkeypatch, capsys, copies):
     """单次阻塞 600 秒，其间每秒一点照常到达。恢复后逐帧读完，两路都不断开。库的心跳不在此模拟之内。"""
     base = FROZEN - 1_000_000
@@ -611,6 +624,31 @@ def test_report_accounts_for_each_lane(tmp_path):
         "BRTI#b": {"connections": 1, "closed": {}, "missing_seconds": 0, "breaks": 0, "break_ms": {},
                    "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}},
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_report_pairs_backlogs_within_one_connection(tmp_path, closed):
+    """旧连接积压后断开或进程被杀（没有 ws_close）；新连接自己又积压并追上。两路交错写入。"""
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+
+        def add(lane, n, kind, at, **extra):
+            store.append({"source": "kalshi_ws", "connection_instance_id": f"{lane}{n}", "kind": kind, "received_at_ns": (CLOSE + at * 1000) * 10**6, **extra})
+
+        def both(n, kind, at, **extra):
+            for lane in "ab":
+                add(lane, n, kind, at + (lane == "b"), **({"subscription_id": f"BRTI#{lane}"} if kind != "ws_close" else {}), **extra)
+
+        both(0, "ws_open", 0)
+        both(0, "ws_backlog", 10, state="started")
+        if closed:
+            both(0, "ws_backlog", 20, state="lost")
+            both(0, "ws_close", 20, reason="closed_1006")
+        both(1, "ws_open", 100)
+        both(1, "ws_backlog", 200, state="started")
+        add("a", 1, "ws_backlog", 203, subscription_id="BRTI#a", state="ended")
+        add("b", 1, "ws_backlog", 206, subscription_id="BRTI#b", state="ended")
+    lanes = report(tmp_path / "d")["lanes"]
+    assert [(x["backlogs"], x["backlogs_unfinished"], x["backlog_ms"]["max"]) for x in lanes.values()] == [(2, 1, 3000), (2, 1, 5000)]
 
 
 def test_report_on_an_empty_directory(tmp_path, capsys):

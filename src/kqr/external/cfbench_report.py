@@ -66,7 +66,7 @@ class _Lane:
     def __init__(self):
         self.connections, self.closed, self.seconds, self.breaks = 0, Counter(), set(), []
         self.received, self.kept, self.counted, self.longest = 0, 0, 0, None
-        self.backlogs, self.behind_since, self.last = [], None, None  # last 为 (连接, 收到时刻)
+        self.backlogs, self.behind, self.last = [], {}, None  # behind 为连接 → 积压开始时刻；last 为 (连接, 收到时刻)
 
     def tick(self, x: Tick) -> None:
         self.seconds.add(x.source_ms // SECOND_MS)
@@ -81,18 +81,19 @@ class _Lane:
             self.longest = max(self.longest or 0, record["longest_block_ms"])
 
     def backlog(self, record: dict) -> None:
+        """只在同一连接内配对。连接断开或进程被杀时没有读完的，留在 behind 里算未完成，不计时长。"""
+        connection, at = record["connection_instance_id"], record["received_at_ns"]
         if record["state"] == "started":
-            self.behind_since = record["received_at_ns"]
-        elif self.behind_since is not None:
-            self.backlogs.append((record["received_at_ns"] - self.behind_since) // 10**6)
-            self.behind_since = None
+            self.behind[connection] = at
+        elif record["state"] == "ended" and connection in self.behind:
+            self.backlogs.append((at - self.behind.pop(connection)) // 10**6)
 
     def summary(self) -> dict:
-        unfinished = self.behind_since is not None
+        unfinished = len(self.behind)
         return {
             "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(self.breaks),
             "frames_received": self.received, "frames_kept": self.kept, "connections_uncounted": self.connections - self.counted, "longest_block_ms": self.longest,
-            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": int(unfinished), "backlog_ms": _spread(self.backlogs),
+            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": unfinished, "backlog_ms": _spread(self.backlogs),
         }  # fmt: skip
 
 

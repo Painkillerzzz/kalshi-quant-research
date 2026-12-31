@@ -43,7 +43,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench --environment prod --key
 - 默认两路冗余连接，各自完整落盘，去重在离线时进行。每 15 分钟封段一次，封段后才能读取。
 - 每条原文一字不改，另记本机收到时刻、连接与逻辑订阅标识。缺秒不补值、不插值。
 - 对方约 15 秒没有给出读得出且源时间更新的推送即重连；坏帧与重发的旧值照样留存，但不算恢复正常。15 秒是判定门槛，不是精确时刻：要确认缓冲已读空才断开，因此会晚至多两个等待间隔（各 0.2 秒），写盘慢时再晚几次写盘的时间。
-- 本机处理或写盘跟不上时，已到的推送还在缓冲里，此时不断开，照常读完。连续积压累计超过 15 秒提示一次 `capture_backlogged`，读空后提示 `capture_caught_up`；常见原因是磁盘忙。起止时刻也写入段文件。极长的阻塞仍可能使连接的心跳超时而断开，按断线处理。
+- 本机处理或写盘跟不上时，已到的推送还在缓冲里，此时不断开，照常读完。连续积压累计超过 15 秒提示一次 `capture_backlogged`，读空后提示 `capture_caught_up`；常见原因是磁盘忙。起止时刻也写入段文件。积压没读完连接就断了，提示 `capture_backlog_lost`：未读的推送可能已丢，之后的新连接不会替它报追上。极长的阻塞仍可能使连接的心跳超时而断开，按断线处理。
 - 连接保持不等于没有丢帧。是否丢帧看实测报告的 `lanes`、`seq_gaps` 与 `missing_seconds`。对方只推旧值而本机又积压时，要读完积压才能发现，至多再晚一个停滞门槛。
 - 断线一直重试。权限被拒时立即提示，每 5 分钟重试一次；恢复后提示一次。
 - 以 `SIGTERM` 停止会正常封段。写盘失败（含空间用尽）时以非零退出，由进程管理器隔 60 秒重启；已落盘的数据不受影响，其间是缺口。本程序不另设低空间提醒，由同一磁盘上的盘口录制负责。
@@ -67,7 +67,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 | `replayed_after_open` | 重连后是否补发建连之前的值 |
 | `unreadable`、`unreadable_averages` | 读不出的推送与均值各有多少 |
 | `conflicts`、`extra_fields` | 同一时刻是否出现不同的值，按数值比较，小数位数不同不算；上游是否附带更正或重复标记 |
-| `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数与时长 |
+| `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断），以及读完的那些的时长 |
 | `quarter_average` | 用逐秒值复算交易所给出的整刻钟均值，收盘秒含或不含各有几个相符 |
 
 `quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。
