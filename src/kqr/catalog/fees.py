@@ -75,7 +75,7 @@ class FeeTable:
         for r in rows:
             _instant(r["received_at_ns"], "received_at_ns")
         rows.sort(key=lambda r: (r["received_at_ns"], r["ingest_seq"], r["raw_ref"]))
-        # 决定全部答案的输入：所读各页（与给出次序无关）、官方费表与轮询时长上限
+        # 除代码版本外（回放清单另记源码摘要），决定全部答案的输入：所读各页（与给出次序无关）、官方费表与轮询时长上限
         self.sha256 = digest([[[r["environment"], r["path"], r["params"], r["received_at_ns"], r["ingest_seq"], r["raw_ref"], sha256(r["raw"])] for r in rows],
                               {**vars(schedule), "confirmed_series": sorted(schedule.confirmed_series)}, max_poll_age_ns])  # fmt: skip
         for rec in rows:
