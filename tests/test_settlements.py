@@ -446,3 +446,59 @@ def test_same_instant_settlement_times_without_an_order_stop_too():
     tape.frame(32, "settled", 9, sent=31, settled_ts=T0 // S + 29)
     tape.rows[-1]["connection_instance_id"] = "c2"
     assert known(tape, 32)[:2] == (1, "conflict")
+
+
+@pytest.mark.parametrize("how", ["首个结果", "撤回之后", "只带结算时刻"])
+def test_after_a_page_without_a_result_a_frame_without_a_sent_time_proves_nothing(how):
+    tape = Tape()
+    if how == "撤回之后":
+        tape.determined(10)
+    tape.page(25, updated=20, **OPEN)
+    if how == "只带结算时刻":
+        tape.determined(26, 1)
+        late = tape.frame(30, "settled", 9, settled_ts=T0 // S + 15)
+        tape.rows[-1]["connection_instance_id"] = "c2"
+    else:
+        late = tape.determined(30, 5)
+    untimed(tape)
+    tape.page(50, updated=45, settlement_ts=None)
+    table = SettlementTable(tape.rows)
+    at = lambda t: table.known_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
+    assert table.audit == ({"environment": "synthetic", "ticker": "SYN-E-1", "reason": "superseded", "evidence_ref": late},)
+    if how == "只带结算时刻":
+        assert at(49) == at(29) and at(49).settled_at_ns is None
+    else:
+        assert at(30) == at(49) == at(25) and (at(49) is None or at(49).reason == "withdrawn")
+    assert (at(50).result, at(50).final_value) == ("yes", "51.00")
+
+
+def test_a_frame_without_a_sent_time_still_counts_when_nothing_has_denied_it():
+    tape = Tape()
+    tape.determined(21)
+    untimed(tape)
+    assert known(tape, 21)[:2] == (0, "yes")
+
+
+@pytest.mark.parametrize("bad", [{"strike_type": ["greater"]}, {"strike_type": {"a": 1}}, {"strike_type": 1}, {"floor_strike": [50]}, {"floor_strike": "50"}, {"expiration_value": "NaN"}])
+def test_a_field_unfit_for_the_strike_check_only_leaves_a_trace(bad):
+    tape = Tape()
+    tape.page(40, **bad)
+    body = json.loads(tape.rows[0]["raw"])
+    body["markets"].append(json.loads(tape.page(40, ticker="SYN-E-2") and tape.rows.pop()["raw"])["markets"][0])
+    tape.rows[0]["raw"] = json.dumps(body)
+    table = SettlementTable(tape.rows)
+    a, b = (table.known_at("synthetic", f"SYN-E-{n}", T0 + 40 * S) for n in (1, 2))
+    assert (a.result, a.yes_value_e4, b.result) == ("yes", 10_000, "yes")
+    assert [(x["ticker"], x["reason"]) for x in table.audit] == [("SYN-E-1", "value_not_comparable")]
+
+
+@pytest.mark.parametrize("sent", [["x"], {"a": 1}, "1893456021000", None, True])
+def test_an_unreadable_sent_time_counts_as_none(sent):
+    tape = Tape()
+    tape.determined(21)
+    raw = json.dumps(json.loads(tape.rows[0]["raw"]) | {"sending_ts_ms": sent})
+    tape.rows[0].update(raw=raw, raw_sha256=sha256(raw))
+    assert known(tape, 21)[:2] == (0, "yes")
+    tape.page(25, updated=22, **OPEN)
+    redeliver(tape, 0, 30, "c2", 5)
+    assert known(tape, 30)[:2] == (1, "withdrawn")

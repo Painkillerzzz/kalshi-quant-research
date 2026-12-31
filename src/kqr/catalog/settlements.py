@@ -169,7 +169,7 @@ class SettlementTable:
         if key in self._disputes:
             return
         last = self._last(key)
-        content, heard = (sent, repr(sorted(body.items()))), self._heard.setdefault(key, set())
+        content, heard = (said, repr(sorted(body.items()))), self._heard.setdefault(key, set())
         seq = msg.get("seq")
         source = _Source(said, type(sent) is int, ((frame[:3], seq),) if type(seq) is int else (), type(sent) is int and content in heard)
         if body.get("event_type") == "determined":
@@ -196,12 +196,12 @@ class SettlementTable:
         old, said = self._last(key), source.said
         if said <= self._denied.get(key, 0) and (said or key in self._denied) or not restates and key in self._since and source.against(self._since[key]) <= 0:
             return self._superseded(new)
-        if old is not None and old.reason and not source.timed:
-            return self._superseded(new)  # 没有发出时刻，不能证明晚于停用
         fresh = old is None or old.reason is not None  # 之前没有可用的结果
         changed = not fresh and ((old.result, old.yes_value_e4) != (new.result, new.yes_value_e4) or None not in (old.final_value, new.final_value) and old.final_value != new.final_value)
         if changed and (order := source.against(self._said[key])) <= 0:
             return self._superseded(new) if order else self._clash(key, new, source, self._said[key])
+        if not source.timed and key in self._denied and not changed and (fresh or source.against(self._said[key]) <= 0):
+            return self._superseded(new)  # 有过否定，又没有发出时刻或序号证明自己更晚
         filled = {} if fresh or changed else dict(self._filled[key])
         restart, corrected = changed or fresh and old is not None, False
         for name in FILLED:
@@ -283,8 +283,10 @@ def _disagrees(row: dict, s: Settlement) -> str | None:
     """最终值与结果是否相符。以交易所结果为准，这里只作提示。"""
     if s.final_value is None or s.result == "scalar":
         return None
+    if not isinstance(row.get("strike_type"), str):
+        return "value_not_comparable"
     try:
-        yes = settles_yes(row.get("strike_type"), plain(row.get("floor_strike")), plain(row.get("cap_strike")), Decimal(s.final_value))
+        yes = settles_yes(row["strike_type"], plain(row.get("floor_strike")), plain(row.get("cap_strike")), Decimal(s.final_value))
     except (InvalidOperation, ValueError, DefinitionInvalid):
         return "value_not_comparable"
     return None if yes == (s.result == "yes") else "value_contradicts_result"
