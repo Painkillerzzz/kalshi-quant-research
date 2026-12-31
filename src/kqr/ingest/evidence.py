@@ -88,11 +88,26 @@ def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str]
     return late
 
 
-def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
+def summary(records) -> tuple[int | None, int, dict[str, set]]:
+    """一段的首个采集序号、记录数与引用的对象 {摘要: 长度}。段内序号须连续。"""
+    first, count, needed = None, 0, {}
+    for rec in records:
+        if first is None:
+            first = rec["ingest_seq"]
+        if rec["ingest_seq"] != first + count:
+            raise StoreFailed(f"采集序号不连续，{first + count} 起缺段或重复")
+        count += 1
+        if "blob_sha256" in rec:
+            needed.setdefault(rec["blob_sha256"], set()).add(rec["size_bytes"])
+    return first, count, needed
+
+
+def verify_evidence(root: Path, manifest: Path | None = None, scan=None) -> Evidence:
     """返回本次快照应有的完整文件集合；缺一件即失败。
 
     先读清单再列目录：段先发布后登记，因此清单中有而目录中没有的一定是缺失。
     采集序号在全部已封段之间连续，中间少一段即使清单重建过也能发现。
+    scan 给出时，由 scan(reader) 按段的先后给出 (段名, summary 的结果)，段的读取与核对由它完成。
     """
     root = Path(root)
     known = registered(manifest or root / "manifest.sqlite3")
@@ -103,14 +118,13 @@ def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
         raise StoreFailed(f"已登记的段缺失 {len(lost)} 个，首个 {lost[0][:12]}")
 
     needed, following = {}, 0
-    for name in reader.segments:
-        files[f"sealed/{name}.jsonl"], count = name, 0
-        for rec in reader.segment(name):
-            if rec["ingest_seq"] != following:
-                raise StoreFailed(f"采集序号不连续，{following} 起缺段或重复")
-            following, count = following + 1, count + 1
-            if "blob_sha256" in rec:
-                needed.setdefault(rec["blob_sha256"], set()).add(rec["size_bytes"])
+    for name, (first, count, objects) in scan(reader) if scan else ((n, summary(reader.segment(n))) for n in reader.segments):
+        files[f"sealed/{name}.jsonl"] = name
+        if count and first != following:
+            raise StoreFailed(f"采集序号不连续，{following} 起缺段或重复")
+        following += count
+        for ref, sizes in objects.items():
+            needed.setdefault(ref, set()).update(sizes)
         if name in known["sealed"] and known["sealed"][name] != [count]:
             raise StoreFailed(f"段 {name[:12]} 的记录数与清单不符")
 
