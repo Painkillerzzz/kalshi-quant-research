@@ -124,6 +124,41 @@ def test_crossed_book_is_not_tradable(store):
     assert why(ask(s, 2)) == ("invalid_book", "crossed_book") and ask(s, 3).ok
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 5.0 * S, True, None, "5"])
+def test_every_query_accepts_only_integer_nanoseconds(store, bad):
+    """NaN 与任何数比较都为假，会越过二分查找与龄期检查，取到未来的簿或成交。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(1, 1)
+    t.trade(6, "T1", 1)
+    s, book = store(t), ("synthetic", "book", M1)
+    for query in (
+        lambda: s.as_of(book, bad, max_age_ns=None),
+        lambda: s.as_of(("synthetic", "book", "SYN-NEVER"), bad, max_age_ns=None),
+        lambda: s.certified_as_of(M1, bad),
+        lambda: s.trades_as_of(M1, bad),
+        lambda: s.exchange_changes(M1, bad, 9 * S),  # 调用时即拒绝，不等到取第一条
+        lambda: s.exchange_changes(M1, 0, bad),
+        lambda: s.update_times(M1, bad, 9 * S),
+        lambda: s.update_times(M1, 0, bad),
+    ) + (() if bad is None else (lambda: s.as_of(book, 5 * S, max_age_ns=bad), lambda: s.trades_as_of(M1, 5 * S, since_ns=bad))):  # fmt: skip
+        with pytest.raises(ValueError, match="整数纳秒"):
+            query()
+
+
+def test_integer_boundaries_are_inclusive_at_the_decision_and_half_open_for_windows(store):
+    t = Books().open(0, markets=(M1,))
+    t.snap(1, 1)
+    t.trade(6, "T1", 1)
+    t.delta(8, 2)  # 证明快照所在时段连续
+    s, book = store(t), ("synthetic", "book", M1)
+    assert not s.as_of(book, S - 1, max_age_ns=0).ok and s.as_of(book, S, max_age_ns=0).ok
+    assert s.trades_as_of(M1, 6 * S - 1) == () and len(s.trades_as_of(M1, 6 * S, since_ns=6 * S)) == 1
+    assert s.trades_as_of(M1, 9 * S, since_ns=6 * S + 1) == ()
+    assert S in s.update_times(M1, S, S + 1) and S not in s.update_times(M1, 0, S)
+    first = next(s.exchange_changes(M1, S, S + 1))
+    assert first.available_at_ns == S and not list(s.exchange_changes(M1, 0, S))
+
+
 # ---- D2 断档、重连、旧连接 ----
 
 

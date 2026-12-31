@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
 from kqr.book.types import Book, BookChange, PublicTrade
 from kqr.core.canonical import digest
-from kqr.core.visibility import Answer
+from kqr.core.visibility import Answer, _instant
 
 
 class StoreInvalid(RuntimeError):
@@ -115,6 +115,11 @@ def crossed(book: Book) -> bool:
     return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
 
 
+def _window(start_ns: int, end_ns: int) -> None:
+    _instant(start_ns, "窗口起点")
+    _instant(end_ns, "窗口终点")
+
+
 class BookStore:
     def __init__(self, root: Path):
         """打开时核对清单与每个文件的摘要。"""
@@ -140,16 +145,24 @@ class BookStore:
             raise ValueError(f"本库为 {self.environment}，不回答 {entity[0]}")
         if min_tier not in ("V1", "V2"):
             raise ValueError("没有可见时间证据的事实不能按时点查询")
-        if max_age_ns is not None and max_age_ns < 0:
-            raise ValueError("龄期上限不能为负")
+        _instant(decision_time_ns, "决策时刻")
+        if max_age_ns is not None:
+            _instant(max_age_ns, "龄期上限")
+            if max_age_ns < 0:
+                raise ValueError("龄期上限不能为负")
         if len(entity) != 3 or entity[1] != "book":
             return Answer(reason="unsupported")
         return self._answer(entity[2], decision_time_ns, max_age_ns, False)
 
     def certified_as_of(self, market: str, at_ns: int) -> Answer:
+        _instant(at_ns, "查询时刻")
         return self._answer(market, at_ns, None, True)
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
+        _window(start_ns, end_ns)  # 不写成生成器，使不合法的窗口在调用时即被拒绝
+        return self._exchange_changes(market, start_ns, end_ns)
+
+    def _exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         lanes = self._lanes(market)
         if lanes:
             closed = min((s for b in lanes for s in b.certified if s["state"] == "not_open"), key=lambda s: s["start_ns"], default=None)
@@ -158,12 +171,16 @@ class BookStore:
                     yield c
 
     def update_times(self, market: str, start_ns: int, end_ns: int) -> tuple[int, ...]:
+        _window(start_ns, end_ns)
         times = set()
         for b in self._lanes(market):
             times.update(b.states.times, b.events.times, b._starts)
         return tuple(sorted(t for t in times if start_ns <= t < end_ns))
 
     def trades_as_of(self, market: str, decision_time_ns: int, *, since_ns: int | None = None) -> tuple[PublicTrade, ...]:
+        _instant(decision_time_ns, "决策时刻")
+        if since_ns is not None:
+            _instant(since_ns, "窗口起点")
         seen = {}
         series = self._trade_series(market)
         for r in series.rows[: series.upto(decision_time_ns)]:  # 已含同一编号出现在其他市场的证据
