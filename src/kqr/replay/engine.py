@@ -79,6 +79,8 @@ class ReplayConfig:
     def __post_init__(self):
         if self.environment not in ENVIRONMENTS:
             raise ValueError("环境缺失或未知")
+        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed") if type(getattr(self, n)) is not int]:
+            raise TypeError(f"须为整数: {bad}")
         if self.step_ns <= 0 or self.end_ns <= self.start_ns or not self.code_version:
             raise ValueError("决策时段或代码版本不合法")
         object.__setattr__(self, "tie_policy", TiePolicy(self.tie_policy))
@@ -127,10 +129,10 @@ def _visible_state(sources: Mapping[str, AsOf], environment: str, now_ns: int, s
     return State()
 
 
-def _quote(book, evidence_id, at_ns, reason=None) -> dict:
+def _quote(book, evidence_id, at_ns, reason=None, related=()) -> dict:
     side = lambda levels: levels[0][0] if levels else None  # noqa: E731
     return {"yes_bid_e4": side(book.bids) if book else None, "yes_ask_e4": side(book.asks) if book else None,
-            "evidence_id": evidence_id, "at_ns": at_ns, "reason": reason}  # fmt: skip
+            "evidence_id": evidence_id, "at_ns": at_ns, "reason": reason, "related_evidence": list(related)}  # fmt: skip
 
 
 class _Run:
@@ -250,7 +252,7 @@ class _Run:
         if "book" not in self.sources:
             return None
         a = state.as_of((submission.entity[0], "book", submission.entity[1]), max_age_ns=None)
-        return _quote(a.value, a.evidence_id, at_ns, a.reason)
+        return _quote(a.value, a.evidence_id, at_ns, a.reason, a.related_evidence)
 
 
 def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account) -> ReplayResult:
