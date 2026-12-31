@@ -957,12 +957,50 @@ def test_input_list_is_fixed_before_the_first_record_is_read(tmp_path, change):
     assert (m["segments"], m["environment"], m["records_through_ns"], m["damaged"][0]["name"]) == (["s"], "synthetic", S, "d-9.jsonl")
 
 
-def test_store_of_the_previous_version_must_be_rebuilt(tmp_path):
-    """上一版没有记录截止时刻。摘要自洽也不接受，不补默认值。"""
+def _shifting(rows, first, later):
+    """第一轮与之后各轮给出不同内容的数据源。"""
+    rounds = []
+
+    def records():
+        rounds.append(1)
+        yield from (first if len(rounds) == 1 else later)(copy.deepcopy(rows))
+
+    return records
+
+
+same = lambda rows: rows  # noqa: E731
+
+
+@pytest.mark.parametrize("first, later", [
+    (lambda rows: [*rows, {**rows[-1], "ingest_seq": 99, "raw_ref": "late", "received_at_ns": 9 * S}], same),  # 首轮多一条较晚的，之后消失
+    (same, lambda rows: rows[:-1]),
+    (same, lambda rows: [*rows[:-1], {**rows[-1], "received_at_ns": 5 * S}]),
+    (same, lambda rows: [*rows[:-1], {**rows[-1], "raw": rows[-1]["raw"].replace("0.4000", "0.4100")}]),  # 正文变了而自报摘要没变
+    (same, lambda rows: [{**rows[0], "subscription_id": "z"}, *rows[1:]]),
+])  # fmt: skip
+def test_source_that_changes_between_passes_is_refused(tmp_path, first, later):
+    """重建要把记录读多轮。各轮内容不同则截止时刻与盘口可能来自不同输入，拒绝且不发布。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    with pytest.raises(ValueError, match="各轮"):
+        write_books(_shifting(t.rows, first, later), tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_steady_source_gives_the_same_digest_every_time(tmp_path):
+    t = Books().open(0)
+    t.snap(1, 1)
+    made = [write_books(_shifting(t.rows, same, same), tmp_path / n)["books_sha256"] for n in "ab"]
+    assert made == [write_books(t.rows, tmp_path / "c")["books_sha256"]] * 2
+
+
+@pytest.mark.parametrize("missing", [("records_through_ns",), ()])
+def test_store_of_the_previous_version_must_be_rebuilt(tmp_path, missing):
+    """上一版没有记录截止时刻，部分旧库虽有也不可依赖。摘要自洽也不接受，不补默认值。"""
     t = Books().open(0)
     t.snap(1, 1)
     m = write_books(t.rows, tmp_path / "o")
-    old = {k: v for k, v in m.items() if k not in ("records_through_ns", "books_sha256")} | {"schema_version": "book-tables/1"}
+    old = {k: v for k, v in m.items() if k not in (*missing, "books_sha256")} | {"schema_version": "book-tables/1"}
     (tmp_path / "o" / "manifest.json").write_text(json.dumps(old | {"books_sha256": digest(old)}))
     with pytest.raises(StoreInvalid, match="重建"):
         BookStore(tmp_path / "o")
