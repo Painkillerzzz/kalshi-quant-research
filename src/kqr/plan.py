@@ -2,6 +2,8 @@
 
 应录的市场与时段只取自一次独立、完整、且在报告时段结束之后才开始的公开目录采集，不看录到了什么。
 录制期间没被发现的市场因此也会进入分母，如实记为缺口。
+只读核验认定的最终页：断点续传时被重取替换的旧页，其市场与时间都不进入计划。
+完整的分页不能证明市场全集，因此 universe_verified 恒为假；来源随计划写入报告，供另行核对。
 """
 
 import argparse
@@ -11,9 +13,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from kqr.build import _publish
+from kqr.build import _publish, _safe_output
 from kqr.catalog.markets import market_rows
-from kqr.core.canonical import utc_ns
+from kqr.core.canonical import digest, utc_ns
 from kqr.ingest.catalog import SIDES, verify_runs
 from kqr.ingest.evidence import verify_evidence
 
@@ -40,30 +42,52 @@ def _at(day: date, hour: int) -> int:
     return int(datetime(day.year, day.month, day.day, hour, tzinfo=ET).timestamp()) * 10**9
 
 
-def make_plan(records, series: list[str], start: int, end: int) -> dict:
-    """records 可调用，每次从头给出目录采集的全部记录。"""
+def _span(m: dict) -> list[int]:
+    try:
+        opens, closes = utc_ns(m["open_time"]), utc_ns(m["close_time"])
+    except (KeyError, TypeError, ValueError):
+        raise PlanRefused(f"{m['ticker']} 缺少开收盘时间") from None
+    if opens >= closes:  # 先于裁剪核对，否则会被当成时段外而悄悄消失
+        raise PlanRefused(f"{m['ticker']} 的开盘不早于收盘")
+    return [opens, closes]
+
+
+def make_plan(records, series: list[str], start: int, end: int, evidence_sha256: str | None = None) -> dict:
+    """records 可调用，每次从头给出目录采集的全部记录。evidence_sha256 为该目录全部原始证据的摘要。"""
     if not start < end:
         raise PlanRefused("报告时段为空")
-    began = {}
-    for r in records():
-        if r["kind"] == "rest_page" and "run_id" in r:
-            began.setdefault(r["run_id"], r["received_at_ns"])
-    complete = {k: v["series"] for k, v in verify_runs(records()).items() if v["chain_complete"] and began[k] >= end}
-    chosen = {s: max((k for k, x in complete.items() if x == s), key=began.get, default=None) for s in series}
+    environments = {r["environment"] for r in records()}
+    # 最终所用的每次请求都须在报告时段结束之后才发出。没有记下发出时刻的早期数据只能按收到时刻判断，在来源中标明
+    since = lambda v: v["began_at_ns"] if v["began_at_ns"] is not None else v["received_from_ns"]  # noqa: E731
+    complete = {k: v for k, v in verify_runs(records()).items() if v["chain_complete"] and since(v) >= end}
+    chosen = {s: max((k for k, v in complete.items() if v["series"] == s), key=lambda k: since(complete[k]), default=None) for s in series}
     if missing := [s for s, k in chosen.items() if k is None]:
         raise PlanRefused(f"没有在报告时段结束之后开始且完整的目录采集：{', '.join(missing)}")
-    runs, markets = set(chosen.values()), {}
-    for r in records():
-        if r["kind"] != "rest_page" or r.get("run_id") not in runs or r["path"] not in SIDES:
-            continue
-        for m in market_rows(r["raw"])[0]:
-            try:
-                span = [utc_ns(m["open_time"]), utc_ns(m["close_time"])]
-            except (KeyError, TypeError, ValueError):
-                raise PlanRefused(f"{m['ticker']} 缺少开收盘时间") from None
-            markets[m["ticker"]] = span  # 同一市场在两侧都出现时，以后读到的为准
-    spans = {t: [[max(a, start), min(b, end)]] for t, (a, b) in sorted(markets.items()) if max(a, start) < min(b, end)}
-    return {"start_ns": start, "end_ns": end, "markets": spans, "maintenance": maintenance(start, end), "catalog_runs": chosen}
+    wanted = {ref for k in chosen.values() for refs in complete[k]["pages"].values() for ref in refs}
+    raws = {r["raw_ref"]: r["raw"] for r in records() if r["raw_ref"] in wanted}
+    markets, conflicts, sources = {}, [], {}
+    for s, k in chosen.items():
+        v, sides = complete[k], []
+        for side in SIDES:
+            seen = {}
+            for ref in v["pages"][side]:
+                seen |= {m["ticker"]: (_span(m), ref) for m in market_rows(raws[ref])[0]}  # 翻页期间改动的，以后读到的为准
+            sides.append(seen)
+        live, past = sides
+        for t in sorted(live.keys() & past.keys()):
+            if live[t][0] != past[t][0]:
+                conflicts.append({"ticker": t, "chosen": SIDES[1], **{side: {"span_ns": x[t][0], "raw_ref": x[t][1]} for side, x in zip(SIDES, sides)}})
+        markets |= {t: span for t, (span, _) in (live | past).items()}  # 历史侧后读，且是市场结束后的定稿
+        sources[s] = {"run_id": k, "began_at_ns": v["began_at_ns"], "received_from_ns": v["received_from_ns"], "start_proven": v["began_at_ns"] is not None,
+                      "pages": v["pages"], "cutoffs": v["cutoffs"], "cutoff_moved": v["cutoff_moved"]}  # fmt: skip
+    if len(environments) != 1:
+        raise PlanRefused(f"目录采集混有多个环境：{', '.join(sorted(environments))}")
+    plan = {
+        "start_ns": start, "end_ns": end, "maintenance": maintenance(start, end),
+        "markets": {t: [[max(a, start), min(b, end)]] for t, (a, b) in sorted(markets.items()) if max(a, start) < min(b, end)},
+        "source": {"environment": environments.pop(), "evidence_sha256": evidence_sha256, "series": sources, "conflicts": conflicts, "universe_verified": False},
+    }  # fmt: skip
+    return {**plan, "plan_sha256": digest(plan)}
 
 
 def main(argv=None) -> int:
@@ -75,12 +99,16 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True, type=Path, help="只能新建，不覆盖")
     a = p.parse_args(argv)
     try:
-        plan = make_plan(verify_evidence(a.catalog_dir).reader.records, sorted(set(a.series)), utc_ns(a.start), utc_ns(a.end))
+        _safe_output(a.out, a.catalog_dir)
+        evidence = verify_evidence(a.catalog_dir)
+        plan = make_plan(evidence.reader.records, sorted(set(a.series)), utc_ns(a.start), utc_ns(a.end), digest(evidence.files))
         _publish(a.out, json.dumps(plan, ensure_ascii=False, indent=1) + "\n")
     except Exception as e:
         print(f"未生成计划：{type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    print(f"{len(plan['markets'])} 个市场，维护时段 {len(plan['maintenance'])} 个")
+    print(f"{len(plan['markets'])} 个市场，维护时段 {len(plan['maintenance'])} 个，两侧时间不同的市场 {len(plan['source']['conflicts'])} 个")
+    if unproven := [s for s, v in plan["source"]["series"].items() if not v["start_proven"]]:
+        print(f"注意：{', '.join(unproven)} 的目录由早期版本采集，没有请求发出时刻，不能证明开始于报告时段结束之后", file=sys.stderr)
     return 0
 
 

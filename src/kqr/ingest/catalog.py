@@ -29,7 +29,7 @@ def capture_series(store: SegmentStore, client: ReadClient, series: str, *, page
     def save(r) -> None:
         if r.endpoint != endpoint:
             raise RequestRefused("采集途中端点被更换，响应未落盘")
-        store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text, **run})
+        store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text, **run})
 
     try:
         return _walk(store, client, series, state, stream, save, pages_per_segment, limit)
@@ -62,6 +62,8 @@ def verify_runs(records) -> dict[str, dict]:
     按采集序号重放：接在链尾的页延长链，重取链中某页则丢弃其后的旧分支，两者都不是即为断链。
     problems 为空时 chain_complete 为真，含义是：开始时已存在的市场至少出现一次。这依赖两条假设：
     市场只从实时迁往历史；游标翻页期间，未迁移的市场不会从未读部分移到已读部分。
+    pages 为两侧最终有效的页，按翻页顺序；续传重取之后被丢弃的旧页不在其中。使用市场内容时只能读这些页。
+    began_at_ns 是最终所用各次请求中最早的发出时刻；早期数据没有记发出时刻，为空，此时 received_from_ns 只说明最早何时收到。
     分页不是静态快照，因此 universe_verified 恒为假，市场全集须另行独立核对。
     """
     runs = {}
@@ -71,12 +73,16 @@ def verify_runs(records) -> dict[str, dict]:
         run = runs.setdefault(rec["run_id"], {"series": rec["series"], "filters": set(), "steps": []})
         params = {k: v for k, v in rec["params"].items() if v is not None}
         if rec["path"] == CUTOFF:
-            run["steps"].append((rec["ingest_seq"], CUTOFF, None, _settled(rec["raw"]), ()))
+            run["steps"].append((rec["ingest_seq"], CUTOFF, None, _settled(rec["raw"]), (), _source(rec)))
         elif rec["path"] in SIDES:
             cursor = params.pop("cursor", None)
             run["filters"].add((rec["series"], json.dumps(params, sort_keys=True)))
-            run["steps"].append((rec["ingest_seq"], rec["path"], cursor, *_page(rec["raw"])))
+            run["steps"].append((rec["ingest_seq"], rec["path"], cursor, *_page(rec["raw"]), _source(rec)))
     return {run_id: _prove(run) for run_id, run in runs.items()}
+
+
+def _source(rec: dict) -> tuple:
+    return rec.get("raw_ref"), rec.get("requested_at_ns"), rec.get("received_at_ns")
 
 
 def _settled(raw: str) -> str | None:
@@ -100,11 +106,12 @@ def _page(raw: str) -> tuple:
 
 
 def _prove(run: dict) -> dict:
-    problems, chains, cutoffs, observed = [], {s: [] for s in SIDES}, [], set()
-    for step in sorted(run["steps"]):
-        seq, path, cursor, following, tickers = step
+    problems, chains, cutoffs, observed, timed = [], {s: [] for s in SIDES}, [], set(), []
+    for step in sorted(run["steps"], key=lambda s: s[0]):
+        seq, path, cursor, following, tickers, source = step
         if path == CUTOFF:
             cutoffs.append((seq, following))
+            timed.append(source)
             continue
         observed.update(tickers)
         chain = chains[path]
@@ -138,7 +145,11 @@ def _prove(run: dict) -> dict:
     if any(b < a for a, b in zip(times, times[1:])):
         problems.append("cutoff_moved_back")
     problems = sorted(set(problems))
+    timed += [s[5] for s in (*live, *past)]
+    asked = [t[1] for t in timed]
     return {
         "series": run["series"], "problems": problems, "chain_complete": not problems, "universe_verified": False, "cutoff_moved": len(set(times)) > 1,
         "tickers": sorted({t for s in (*live, *past) for t in s[4]}), "observed": sorted(observed),
+        "pages": {side: [s[5][0] for s in chain] for side, chain in chains.items()}, "cutoffs": [t for _, t in cutoffs],
+        "began_at_ns": min(asked) if asked and None not in asked else None, "received_from_ns": min((t[2] for t in timed if t[2] is not None), default=None),
     }  # fmt: skip
