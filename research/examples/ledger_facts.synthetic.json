@@ -1,0 +1,146 @@
+[
+  {
+    "fact": "CashMove",
+    "environment": "synthetic",
+    "move_id": "C1",
+    "move_type": "external_flow",
+    "exchange_index": 2,
+    "amount_e6": 100000000,
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "Reserve",
+    "intent": {
+      "environment": "synthetic",
+      "intent_id": "I1",
+      "strategy_id": "S1",
+      "market": {
+        "ticker": "SYN-A",
+        "event_ticker": "SYN-EV",
+        "series_ticker": "SYN",
+        "exchange_index": 2,
+        "count_step_e2": 1,
+        "payout_model": "binary_1usd"
+      },
+      "outcome_side": "yes",
+      "limit_yes_e4": 5500,
+      "count_e2": 400,
+      "tif": "ioc",
+      "decided_at_ns": 1000,
+      "valid_until_ns": 2000,
+      "signal_evidence": [
+        "ev-book"
+      ],
+      "expected_edge_e6": 7000,
+      "subaccount": 0
+    },
+    "fees": [
+      {
+        "fee_version_id": "FV",
+        "taker_rate": "0.07",
+        "maker_rate": "0.0175",
+        "effective_from_ns": 0,
+        "effective_to_ns": null,
+        "status": "verified"
+      }
+    ],
+    "allow_reduce": false,
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "CancelRequested",
+    "environment": "synthetic",
+    "intent_id": "I1",
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "FillBooking",
+    "fill": {
+      "environment": "synthetic",
+      "fill_id": "F1",
+      "intent_id": "I1",
+      "ticker": "SYN-A",
+      "outcome_side": "yes",
+      "yes_price_e4": 5400,
+      "count_e2": 200,
+      "role": "taker",
+      "exec_at_ns": 1100,
+      "exec_seq": 0,
+      "evidence_id": "ev-fill",
+      "subaccount": 0
+    },
+    "fee": {
+      "fee_version_id": "FV",
+      "taker_rate": "0.07",
+      "maker_rate": "0.0175",
+      "effective_from_ns": 0,
+      "effective_to_ns": null,
+      "status": "verified"
+    }
+  },
+  {
+    "fact": "FillBooking",
+    "fill": {
+      "environment": "synthetic",
+      "fill_id": "F1",
+      "intent_id": "I1",
+      "ticker": "SYN-A",
+      "outcome_side": "yes",
+      "yes_price_e4": 5400,
+      "count_e2": 200,
+      "role": "taker",
+      "exec_at_ns": 1100,
+      "exec_seq": 0,
+      "evidence_id": "ev-fill",
+      "subaccount": 0
+    },
+    "fee": null
+  },
+  {
+    "fact": "OrderClosed",
+    "environment": "synthetic",
+    "intent_id": "I1",
+    "filled_count_e2": 200,
+    "reason": "ioc_remainder",
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "Determination",
+    "environment": "synthetic",
+    "ticker": "SYN-A",
+    "revision": 0,
+    "yes_value_e4": 10000,
+    "determined_at_ns": 5,
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "SettlementPaid",
+    "environment": "synthetic",
+    "ticker": "SYN-A",
+    "revision": 0,
+    "paid_at_ns": 6,
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "Statement",
+    "environment": "synthetic",
+    "statement_id": "D1",
+    "exchange_index": 2,
+    "cash_total_e6": 1,
+    "positions": [
+      [
+        "SYN-A",
+        -200
+      ]
+    ],
+    "evidence_id": "ev"
+  },
+  {
+    "fact": "Reviewed",
+    "environment": "synthetic",
+    "review_id": "R1",
+    "incident_id": "INC",
+    "note": "已核对",
+    "evidence_id": "ev"
+  }
+]

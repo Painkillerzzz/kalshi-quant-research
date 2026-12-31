@@ -140,6 +140,7 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 - 规则文本不变而条款文件摘要变化：定义换版，状态同为 `needs_mapping`，复核新条款后才恢复。
 - 结算源、站点、观测窗、比较方式变化：新指纹，状态为 `needs_mapping`，审批前该品种不供策略使用，原始数据照录。
 - 各系列单独审批。不把一个城市的切换日期套到其他城市。
+- 市场所属系列取自行内 `event_ticker` 的前缀，并须与该页请求的 `series_ticker` 一致；不一致（`series_mismatch`）或没有前缀（`series_unproven`）时只隔离该行：不靠请求补齐，不改变已知定义、映射与费率，也不算看到市场。
 
 ### 按时点查询
 
@@ -159,6 +160,15 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 | 标准 | `contract_versions`、`rule_templates`、`contract_observations`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`trade_evidence`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
 | 标签 | `settlements`、`settlement_corrections` |
 | 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
+
+标签表由 `src/kqr/catalog/settlements.py` 建立，`known_at` 返回某一刻为止收到的最后一条，只供记账、训练与评估，不经 `as_of`，不得进入策略特征。
+
+- 结果、最终值与结算时刻先后到达，各自从收到时起可知。补全缺项不算更正；任一项改变时 `revision` 加一，此前的行不变，更正即同一合约的后续修订。
+- 结果被撤回、同一帧键内容矛盾、内容无法辨认时，新增一条带 `reason` 的修订，其结果为空，直到再次收到有效结果。
+- 历史接口回补的为 V3，没有可知时刻，只经 `unproven` 列出；其结算时刻是来源所述，不是我方所知。
+- 新旧按来源时刻比较。目录页显示尚无结果、撤回与更正都会否定更早的内容，迟到的旧内容只进审计，不能使旧结果复活或改回旧值。
+- 同一帧键同一内容只算一次，重送只进审计。来源时刻相同而内容不同时，同一条订阅按序号定先后；分不清先后的一律停用，直到更晚的目录页。没有发出时刻的帧，除同一条订阅的序号外不能证明自己较新；目录页显示过尚无结果，或有过撤回、更正之后，它不能使结果生效，也不能补充字段。
+- 市场结算时刻不能证明某个账户已到账，账本仍须对账。
 
 私有成交 `fills` 与公开逐笔 `trades_public` 是两张表，没有联合视图。
 

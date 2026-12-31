@@ -121,9 +121,16 @@ class ContractTable:
             self._series_page(rec, m[1])
         elif rec["path"] in ("/markets", "/historical/markets"):
             rows, _ = market_rows(rec["raw"])
-            series = rec["params"].get("series_ticker")
+            asked = rec["params"].get("series_ticker")
             for row in rows:
-                self._page_row(rec, row, series if isinstance(series, str) and series else _series_of(row))
+                # 归属以行内事件代码为准，不靠请求补齐。证明不了归属的行不用，也不算看到市场
+                event = row.get("event_ticker")
+                if not isinstance(event, str) or not event:
+                    self._page_row(rec, row, str(asked or ""))  # 缺必需字段：停用该市场，不会产生定义
+                elif not (series := event.partition("-")[0]) or asked and series != asked:
+                    self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": row["ticker"], "reason": "series_mismatch" if series else "series_unproven"})
+                else:
+                    self._page_row(rec, row, series)
 
     def _series_page(self, rec: dict, name: str) -> None:
         body = _loads(rec["raw"])
@@ -230,12 +237,13 @@ class ContractTable:
         series = self._series.get((env, row["_series"]))
         if series is None:
             return _Seen(None, "not_yet_available", "series"), None
-        terms = self._terms.get((env, series["contract_terms_url"]))
+        url = series["contract_terms_url"]
+        terms = self._terms.get((env, url)) if isinstance(url, str) else None
         if terms is None:
             return _Seen(None, "not_yet_available", "terms"), None
         try:
             t = template(row, series)
-            d = self._define(env, row, t, series["contract_terms_url"], terms, now)
+            d = self._define(env, row, t, url, terms, now)
         except DefinitionInvalid as e:
             return _Seen(None, "unsupported", str(e)), None
         a = self._approved.get((env, d.series_ticker, t.fingerprint, terms))
@@ -307,10 +315,6 @@ def _loads(raw: str) -> dict:
 
 def _order(rec: dict) -> tuple:
     return (rec["received_at_ns"], rec["ingest_seq"], rec["raw_ref"])
-
-
-def _series_of(row: dict) -> str:
-    return str(row.get("event_ticker") or "").partition("-")[0]
 
 
 def _patch(body: dict) -> dict | None:

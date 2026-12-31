@@ -218,6 +218,23 @@ class OrderClosed(_Checked):
 
 
 @dataclass(frozen=True)
+class CloseCorrected(_Checked):
+    """人工查单后更正终态的累计成交，例如误判未下成、其后又出现成交。以最大的 `revision` 为准。"""
+
+    environment: str
+    intent_id: str
+    revision: int
+    filled_count_e2: int
+    note: str
+    evidence_id: str
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not self.revision or not self.note:
+            raise ValueError("更正须有大于零的修订号与复核说明")
+
+
+@dataclass(frozen=True)
 class Determination(_Checked):
     """结果公布。更正使用更大的 `revision`。不产生资金。"""
 
@@ -274,7 +291,8 @@ class Reviewed(_Checked):
 
 
 FACTS = {c.__name__: c for c in (
-    CashMove, Reserve, CancelRequested, FillBooking, OrderClosed, Determination, SettlementPaid, Statement, Reviewed,
+    CashMove, Reserve, CancelRequested, FillBooking, OrderClosed, CloseCorrected, Determination, SettlementPaid, Statement,
+    Reviewed,
 )}
 
 
