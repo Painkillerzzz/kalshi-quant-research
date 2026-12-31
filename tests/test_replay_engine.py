@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, book, buy, ev, visible_books
 
+from kqr.core.visibility import Fact, FactTable
 from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
@@ -71,7 +72,7 @@ def test_请求按计算与发单延迟到达并对到达时刻的簿成交():
     assert arrival["at_ns"] == 1050 * MS
     assert report["report"]["body"]["cost_e6"] == 100 * 5800
     assert report["at_ns"] == 1080 * MS and report["report"]["occurred_at_ns"] == 1050 * MS
-    assert arrival["decision_quote"] == {"yes_bid_e4": 4000, "yes_ask_e4": 5000, "evidence_id": "ws:1", "at_ns": 1000 * MS, "reason": None}
+    assert arrival["decision_quote"] == {"yes_bid_e4": 4000, "yes_ask_e4": 5000, "evidence_id": "ws:1", "at_ns": 1000 * MS, "reason": None, "related_evidence": []}
     assert arrival["arrival_quote"]["yes_ask_e4"] == 5800 and arrival["arrival_quote"]["evidence_id"] == "ws:2"
 
 
@@ -372,3 +373,67 @@ def test_盘口变化转为交易所线事件():
     assert (a.kind, a.payload.asks, a.exchange_at_ns, a.tier) == (Kind.BOOK, ((5000, 3),), None, Tier.V1)
     assert (b.kind, b.payload, b.source_seq) == (Kind.BOOK_INVALID, {"cause": "connection_closed"}, 2)
     assert a.stream == b.stream and a.stream != next(iter(book_events((ENV, "KXSYN-B"), changes))).stream
+
+
+# 共享可见性查询经回放使用时的反例（G2-VIS-01、02、03）
+
+
+def fact(order, value, name, ms, entity=(ENV, "signal", "S")):
+    return Fact(entity, (order,), value, name, ms * MS, "V1", ms * MS)
+
+
+def signal_run(facts, act=lambda a: None, end=1500):
+    """每 100 毫秒查一次，返回运行结果与每次看到的答案。"""
+    seen = {}
+
+    def decide(clock, state, *_):
+        a = state.as_of((ENV, "signal", "S"), max_age_ns=None)
+        seen[clock.now_ns // MS] = (a.reason, a.evidence_id, a.related_evidence, a.value and a.value["levels"][0]["p"])
+        act(a)
+        return Decision.abstain(f"{a.reason}:{a.value and a.value['levels'][0]['p']}")
+
+    sources = {"book": visible_books([]), "signal": FactTable(facts)}
+    cfg = config(end_ns=end * MS, step_ns=100 * MS, inputs={"book": SHA, "signal": SHA})
+    return run([], Script(decide), cfg, sources=sources)[0], seen
+
+
+def test_修改源对象或返回值都不能改写历史与轨迹():
+    source = {"levels": [{"p": 1}]}
+    facts = [fact(1, source, "A", 900)]
+    base, before = signal_run(facts)
+
+    def tamper(a):
+        source["levels"][0]["p"] = 99
+        for write in (lambda: a.value.update(levels=()), lambda: a.value["levels"].append(1), lambda: a.value["levels"][0].__setitem__("p", 99)):
+            with pytest.raises((AttributeError, TypeError)):
+                write()
+
+    again, after = signal_run(facts, tamper)
+    assert before == after == dict.fromkeys(range(1000, 1500, 100), (None, "A", (), 1))
+    assert base.trace_sha256 == again.trace_sha256
+
+
+def test_冲突自触发时刻起生效并可追到双方_新版本解除_历史不回写():
+    a, b = fact(1, {"levels": [{"p": 1}]}, "A", 1100), fact(1, {"levels": [{"p": 2}]}, "B", 1200)
+    newer, repeat = fact(2, {"levels": [{"p": 3}]}, "C", 1300), fact(1, {"levels": [{"p": 2}]}, "B2", 1400)
+    r, seen = signal_run([a, b, newer, repeat])
+    assert seen == {1000: ("not_yet_available", None, (), None), 1100: (None, "A", (), 1), 1200: ("conflict", "B", ("A",), None),
+                    1300: (None, "C", (), 3), 1400: (None, "C", (), 3)}  # fmt: skip
+    only_a, _ = signal_run([a])
+    until = lambda x: [t for t in x.trace if t["at_ns"] < 1200 * MS]  # noqa: E731
+    assert until(r) == until(only_a)
+
+
+def test_决策报价遇冲突时记录触发证据与对方证据():
+    entity = (ENV, "book", MARKET[1])
+    facts = [fact(1, book((5000, 1)), "A", 800, entity), fact(1, book((5100, 1)), "B", 900, entity)]
+    r, *_ = run([], sources={"book": FactTable(facts)})
+    q = rows(r, "arrival")[0]["decision_quote"]
+    assert (q["reason"], q["evidence_id"], q["related_evidence"], q["yes_ask_e4"]) == ("conflict", "B", ["A"], None)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1.0, True])
+@pytest.mark.parametrize("name", ["start_ns", "end_ns", "step_ns", "seed"])
+def test_配置中的时刻与种子只接受整数(name, bad):
+    with pytest.raises(TypeError):
+        config(**{name: bad})
