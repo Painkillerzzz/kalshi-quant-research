@@ -30,13 +30,13 @@ from kqr.standard.trades import merge_trades
 class _Others:
     """推送帧以外的全部记录，抽出一次存成临时文件。真实录制中它们不到百分之一，目录、天气与抽检各自重读时不必再过一遍帧。"""
 
-    def __init__(self, records):
-        self._file = tempfile.NamedTemporaryFile()
-        with gzip.open(self._file.name, "wt", compresslevel=1, encoding="ascii") as f:
+    def __init__(self, path: Path, records):
+        self._path = path
+        with gzip.open(path, "xt", compresslevel=1, encoding="ascii") as f:
             f.writelines(json.dumps(r) + "\n" for r in records if r["kind"] != "ws_frame")
 
     def records(self):
-        with gzip.open(self._file.name, "rt", encoding="ascii") as f:
+        with gzip.open(self._path, "rt", encoding="ascii") as f:
             yield from map(json.loads, f)
 
 
@@ -59,18 +59,25 @@ def _plan_source(plan: dict, reader) -> dict:
     return {"sha256": digest(body), "source": source, "universe_verified": False}
 
 
-def build(root: Path, plan: dict) -> dict:
+def build(root: Path, plan: dict, *, batch: int = 200_000) -> dict:
+    """batch 为逐笔归并在内存中的条数，只影响内存与临时文件，不影响结果。出错时不留临时文件。"""
+    with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch:
+        return _build(root, plan, batch, Path(scratch))
+
+
+def _build(root: Path, plan: dict, batch: int, scratch: Path) -> dict:
     evidence = verify_evidence(root)
     reader = evidence.reader
     origin = _plan_source(plan, reader)
     damaged = [d for d in reader.damaged_spans() if f"damaged/{d['name']}" in evidence.files]  # 与已核对的快照同一边界
-    others = _Others(reader.records())
+    others = _Others(scratch / "others.gz", reader.records())
     bad_pages = []
     definitions, observations = merge_markets(others.records(), bad_pages)
     verdicts = judge_frames(ordered(reader.records))
-    trades, facts = merge_trades(reader.records, verdicts), ListDigest()
-    for key, fact in trades.facts():
-        facts.add([list(key), fact])
+    facts = ListDigest()
+    with merge_trades(reader.records, verdicts, batch) as trades:
+        for key, fact in trades.facts():
+            facts.add([list(key), fact])
     external = [r for r in others.records() if r["kind"] in ("batch_plan", "external_object")]
     judged = [(key, b) for key in sorted({plan_from_record(r).batch for r in external if r["kind"] == "batch_plan"}) for b in assess(external, key)]
     batches = [
