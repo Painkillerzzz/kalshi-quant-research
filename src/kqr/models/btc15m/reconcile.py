@@ -54,6 +54,7 @@ class Row:
     target_mismatched: int = 0  # 目标价与开盘前窗口的复算值不符，不影响是否相符的判定
     unresolved: Counter = field(default_factory=Counter)
     target_unresolved: int = 0
+    target_anomalies: set[int] = field(default_factory=set)  # 合约在输入中的序号，只供去重，不写进报告
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class Report:
     unusable: Counter  # 公布值缺失或格式出乎意料，无法比较
     result_mismatched: int  # 公布的结果与“公布值 ≥ 目标价”不符
     rows: Mapping[Candidate, Row]
+    result_anomalies: frozenset[int]
 
     @property
     def consistent(self) -> tuple[Candidate, ...]:
@@ -73,12 +75,17 @@ class Report:
         return self.consistent[0] if complete and len(self.consistent) == 1 else None
 
     @property
-    def anomalies(self) -> int | None:
-        """口径确定后仍待解释的份数：结果与公布值不符，或目标价与开盘前窗口不符、无法核对。口径未定时为空。"""
+    def anomaly_items(self) -> int | None:
+        """口径确定后仍待解释的项数：结果与公布值不符，或目标价与开盘前窗口不符、无法核对。一份合约可有两项。"""
         if self.determined is None:
             return None
         row = self.rows[self.determined]
         return self.result_mismatched + row.target_mismatched + row.target_unresolved
+
+    @property
+    def anomalous_contracts(self) -> int | None:
+        """至少有一项异常的合约份数，已去重，可作异常比例的分子。"""
+        return None if self.determined is None else len(self.result_anomalies | self.rows[self.determined].target_anomalies)
 
 
 class Unresolved(Exception):
@@ -129,7 +136,7 @@ def _published(raw: str) -> int:
 
 def reconcile(points: Iterable[tuple[int, str]], contracts: list[Settled]) -> Report:
     table = index(points)
-    means, rows, unusable, wrong = {}, {c: Row() for c in CANDIDATES}, Counter(), 0
+    means, rows, unusable, wrong = {}, {c: Row() for c in CANDIDATES}, Counter(), set()
 
     def value(c: Candidate, end_s: int) -> int:
         """相邻合约共用窗口，三种舍入共用均值，只算一次。"""
@@ -143,13 +150,14 @@ def reconcile(points: Iterable[tuple[int, str]], contracts: list[Settled]) -> Re
             raise means[key]
         return round_e2(means[key], c.rounding)
 
-    for m in contracts:
+    for i, m in enumerate(contracts):
         try:
             target, final = _published(m.floor_strike_raw), _published(m.expiration_value_raw)
         except Unresolved as e:
             unusable[str(e)] += 1
             continue
-        wrong += m.result != ("yes" if final >= target else "no")
+        if m.result != ("yes" if final >= target else "no"):
+            wrong.add(i)
         for c, row in rows.items():
             try:
                 if value(c, m.close_s) == final:
@@ -159,7 +167,10 @@ def reconcile(points: Iterable[tuple[int, str]], contracts: list[Settled]) -> Re
             except Unresolved as e:
                 row.unresolved[str(e)] += 1
             try:
-                row.target_mismatched += value(c, m.open_s) != target
+                if value(c, m.open_s) == target:
+                    continue
+                row.target_mismatched += 1
             except Unresolved:
                 row.target_unresolved += 1
-    return Report(len(contracts), unusable, wrong, rows)
+            row.target_anomalies.add(i)
+    return Report(len(contracts), unusable, len(wrong), rows, frozenset(wrong))
