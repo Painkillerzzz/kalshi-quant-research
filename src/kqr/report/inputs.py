@@ -270,15 +270,18 @@ def _check_spans(data):
 
 
 def _agrees(order, filled: int) -> bool:
-    """已了结订单的状态、未成交原因、入账成交与账本终态是否相容。拒收一类的本方原因可以不同，见 docs。"""
-    state, why, end = order["state"], order["unfilled_reason"], order["closure"]
+    """订单的状态、未成交原因、入账成交与账本终态是否相容。账本记拒收时，只有订单管理可以另给本方原因。"""
+    state, why, end, qty = order["state"], order["unfilled_reason"], order["closure"], order["qty_e2"]
+    if state not in ENDS:  # 账本已记终态而仍未了结：撤单未确认、成交未到齐、终态未对齐；其余状态不可能
+        possible = filled < end["filled_e2"] if state == "closing" else filled <= end["filled_e2"]
+        return state in ("cancel_pending", "closing", "disputed") and possible and all(n <= qty for n in (end["filled_e2"], *(c["filled_e2"] for c in end["claims"])))
     if end["reason"] not in ENDS[state] or end["filled_e2"] != filled:
         return False
     if state == "filled":
-        return filled == order["qty_e2"] and why is None
-    if state == "rejected" or end["reason"] == "fok_unfilled":
-        return filled == 0 and (state == "rejected" or why == end["reason"])
-    return filled < order["qty_e2"] and why == end["reason"]
+        return filled == qty and why is None
+    if state == "rejected":
+        return filled == 0 and why is not None and (why == end["reason"] or order["unfilled_reason_source"] == "order_management")
+    return why == end["reason"] and (filled == 0 if why == "fok_unfilled" else filled < qty)
 
 
 def _check_account(data):
@@ -303,8 +306,10 @@ def _check_account(data):
             _fail("account.orders", f"订单 {k} 有原因来源而没有原因")
         if o["state"] == "disputed" and not (o["closure"] and o["closure"]["claims"]):
             _fail("account.orders", f"订单 {k} 终态未对齐，却没有列出双方的说法")
-        if o["closure"] and o["state"] in ENDS and not _agrees(o, filled.get(k, 0)):
+        if o["closure"] and not _agrees(o, filled.get(k, 0)):
             _fail("account.orders", f"订单 {k} 的状态、原因或成交量与账本终态矛盾")
+        if o["unfilled_reason_source"] == "venue_report" and o["state"] in ENDS and o["unfilled_reason"] not in ENDS[o["state"]]:
+            _fail("account.orders", f"订单 {k} 的状态与回报给出的原因矛盾")
         if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
             _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")
     pairs = [(r["scenario"], r["grade"]) for r in data["scenario_results"]]

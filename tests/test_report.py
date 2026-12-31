@@ -643,7 +643,7 @@ def ended(state, reason, filled, qty, why, closed):
 
 @pytest.mark.parametrize("args", [
     ("filled", "filled", 400, 400, None, 400), ("canceled", "ioc_remainder", 200, 400, "ioc_remainder", 200), ("canceled", "expired", 0, 400, "expired", 0),
-    ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0), ("rejected", "rejected", 0, 400, "reviewed_absent", 0),
+    ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0), ("rejected", "rejected", 0, 400, "rejected", 0),
 ])  # fmt: skip
 def test_settled_order_that_agrees_with_the_ledger_is_read(args):
     check_section("account", ended(*args))
@@ -667,6 +667,69 @@ def test_settled_order_that_contradicts_the_ledger_is_refused(args):
     """G4-REPORT-12：证据编号存在还不够，状态、原因与成交量须相容。"""
     with pytest.raises(InputRejected, match="账本终态"):
         check_section("account", ended(*args))
+
+
+def sourced(state, reason, filled, qty, why, closed, source, closure=True):
+    s = ended(state, reason, filled, qty, why, closed)
+    o = next(o for o in s["orders"] if o["closure"])
+    o["unfilled_reason_source"] = source
+    if not closure:
+        o["closure"] = None
+    return s
+
+
+def test_own_reason_for_a_rejected_order_is_read_and_labelled():
+    page = render(sections={"account": sourced("rejected", "rejected", 0, 400, "reviewed_absent", 0, "order_management")})["account.html"]
+    assert "reviewed_absent（订单管理）" in page.split("已了结订单")[1]
+    page = render(sections={"account": sourced("rejected", "rejected", 0, 400, "rejected", 0, "venue_report")})["account.html"]
+    assert "rejected（回报已核对）" in page.split("已了结订单")[1]
+
+
+@pytest.mark.parametrize("why,source", [("expired", "venue_report"), ("expired", "venue_record"), ("expired", None), (None, None)])
+def test_only_order_management_may_explain_a_rejection_differently(why, source):
+    """G4-REPORT-13：账本是拒收，却写成已核对的过期。"""
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", sourced("rejected", "rejected", 0, 400, why, 0, source))
+
+
+@pytest.mark.parametrize("state,why", [("rejected", "expired"), ("canceled", "rejected"), ("canceled", "filled")])
+def test_verified_reason_must_fit_the_state_even_without_a_ledger_terminal(state, why):
+    with pytest.raises(InputRejected, match="回报"):
+        check_section("account", sourced(state, "rejected", 0, 400, why, 0, "venue_report", closure=False))
+
+
+def test_old_file_without_a_source_stays_unverified():
+    s = past(1)["account"]
+    o = s["orders"][0]
+    s["fills"] = [f for f in s["fills"] if f["order_id"] != o["order_id"]]
+    o |= {"state": "rejected", "unfilled_reason": "expired", "unfilled_model_e2": 0}
+    page = render(sections={"account": s})["account.html"]
+    assert "expired（来源未注明）" in page.split("已了结订单")[1] and "已核对" not in page
+
+
+def unsettled(state, closed, claims=(200, 300), filled=200, qty=400):
+    s = ended("canceled", "expired", filled, qty, "expired", closed)
+    o = next(o for o in s["orders"] if o["closure"])
+    o["state"] = state
+    o["closure"]["claims"] = [{"filled_e2": n, "reason": "expired", "evidence_id": o["evidence_id"]} for n in claims]
+    return s
+
+
+@pytest.mark.parametrize("args", [("disputed", 200), ("disputed", 300), ("closing", 300), ("cancel_pending", 0, (), 0)])
+def test_unsettled_order_with_possible_quantities_is_read(args):
+    page = render(sections={"account": unsettled(*args)})["account.html"]
+    assert "未了结订单" in page
+
+
+@pytest.mark.parametrize("args", [
+    ("disputed", 500), ("disputed", 100), ("closing", 500), ("closing", 100),  # 大于委托量、小于已入账
+    ("closing", 200),  # 已到齐却写未到齐
+    ("disputed", 300, (300, 500)),  # 对方的说法超过委托量
+    ("open", 300), ("partially_filled", 300), ("pending", 300), ("unknown", 300),  # 账本已记终态，不可能仍在场
+])  # fmt: skip
+def test_unsettled_order_with_impossible_quantities_is_refused(args):
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", unsettled(*args))
 
 
 @pytest.mark.parametrize("make", [demo.replay, lambda: past(2)["replay"]])
