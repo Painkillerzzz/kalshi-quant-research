@@ -7,8 +7,24 @@ from datetime import datetime
 from decimal import Decimal
 
 
+def _decimal(text: str) -> Decimal:
+    value = Decimal(text)
+    if abs(value.adjusted()) > 400:  # 展开成定点文本会耗尽内存；真实数值远在此之内
+        raise ValueError("数值的指数过大")
+    return value
+
+
 def loads(text: str | bytes):
-    return json.loads(text, parse_float=Decimal)
+    """外来 JSON 的唯一入口。凡是后续无法规范化的内容都在这里报 ValueError，由调用方按坏记录处理，不会中止录制或重建：
+    指数超限的数值、过深的嵌套、孤立的代理字符（不能编码，也就不能求摘要）。
+    """
+    try:
+        value = json.loads(text, parse_float=_decimal)
+        if "\\ud" in (text if isinstance(text, str) else text.decode("utf-8", "replace")).lower():
+            json.dumps(value, ensure_ascii=False, default=str).encode()
+    except (ArithmeticError, RecursionError) as e:
+        raise ValueError(f"JSON 无法解析（{type(e).__name__}）") from None
+    return value
 
 
 def _plain(value):
@@ -25,9 +41,28 @@ def _plain(value):
     return value
 
 
+def _text(value) -> str:
+    return json.dumps(_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def digest(value) -> str:
-    text = json.dumps(_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return sha256(text)
+    return sha256(_text(value))
+
+
+class ListDigest:
+    """逐项累计的列表摘要，与 digest(完整列表) 相等，但不必把列表留在内存里。"""
+
+    def __init__(self):
+        self.count, self._hash = 0, hashlib.sha256(b"[")
+
+    def add(self, item) -> None:
+        self._hash.update((("," if self.count else "") + _text(item)).encode())
+        self.count += 1
+
+    def hexdigest(self) -> str:
+        whole = self._hash.copy()
+        whole.update(b"]")
+        return whole.hexdigest()
 
 
 def sha256(data: str | bytes) -> str:
