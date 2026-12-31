@@ -527,3 +527,35 @@ def test_report_depends_on_nothing_that_can_write_the_ledger_or_reach_the_networ
             for n in names:
                 assert n.split(".")[0] not in {"socket", "http", "urllib", "sqlite3", "subprocess", "websockets"}
                 assert not n.startswith("kqr") or ".".join(n.split(".")[:2]) in allowed, f"{path.name} 导入 {n}"
+
+
+def rebooked():
+    """同一笔成交冲销后按原类型补记，其后结算又更正两次。"""
+    d = desk()
+    d.order("O", M, "yes", 100, 5500, 10, (5200, 5300), (5200, 5300))
+    d.fill("F", "O", 100, 5300)
+    first = d.entries[-1]
+    d.entry(20, "correction", "F", "FUND", [(x["account"], x["credit_e6"] - x["debit_e6"]) for x in first["legs"]], first["entry_id"])
+    d.entry(20, "fill", "F", "FUND", [(x["account"], x["debit_e6"] - x["credit_e6"]) for x in first["legs"]])
+    d.settle(M, 100, 10_000)
+    d.settle(M, 300, 0, revision=2)
+    d.settle(M, 500, 10_000, revision=3)
+    return check_section("account", d.section())
+
+
+def test_only_effective_entries_count_after_reversal_and_rebooking():
+    s = rebooked()
+    r = attribute(s)
+    assert not failed(r) and r["total"]["residual_half"] == 0
+    assert r["total"]["net_half"] == 2 * (470_000 - net_fee(s["fills"][0]))
+    assert len(r["pieces"]) == 1 and r["pieces"][0]["settlement_id"] == f"{M}#3"
+
+
+def test_fee_fault_in_the_rebooked_entry_is_found_even_if_the_reversed_one_was_right():
+    s = rebooked()
+    legs = next(e for e in s["entries"][3:] if e["cause_type"] == "fill")["legs"]
+    fee = next(x for x in legs if x["account"] == "fees")
+    fee["debit_e6"] += 100
+    next(x for x in legs if x["account"] == "cash_available")["credit_e6"] += 100
+    r = attribute(s)
+    assert FEES in failed(r) and "F 相差 100 " in next(c["detail"] for c in r["checks"] if c["name"] == FEES)
