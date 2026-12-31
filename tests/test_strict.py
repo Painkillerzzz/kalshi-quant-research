@@ -1,0 +1,93 @@
+"""G5-MOD-03：时刻、概率与标识在构造时按声明类型严格核对，任何异常值都到不了模型。"""
+
+import dataclasses
+import math
+import typing
+
+import pytest
+
+from kqr.core.strict import strict
+from kqr.models import interface
+from kqr.models.interface import Feature, Label, MarketTerms, ModelCard, PredictionRequest, Target, TrainingExample
+from kqr.research import experiment
+
+BAD_TIMES = [math.nan, math.inf, -math.inf, True, False, 100.0, "100"]
+
+
+def feature(**kw):
+    return Feature(**({"name": "x", "value": 1.0, "evidence_ids": ("e",), "available_at_ns": 100, "tier": "V1"} | kw))
+
+
+def terms(**kw):
+    return MarketTerms(**(dict(ticker="A", definition_sha256="s", strike_type="greater", floor_strike_raw="1", cap_strike_raw=None, strike_unit="x", close_time_ns=200, evidence_id="d", tier="V1", available_at_ns=100) | kw))
+
+
+def request(at=100, features=(), exploratory=False, markets=None):
+    return PredictionRequest("synthetic", "S", "E", markets or (terms(),), at, "f", tuple(features), exploratory)
+
+
+@pytest.mark.parametrize("t", BAD_TIMES)
+def test_every_visibility_time_must_be_an_integer(t):
+    builders = [
+        lambda: feature(available_at_ns=t),
+        lambda: feature(value=None, reason="conflict", available_at_ns=t),
+        lambda: feature(available_at_ns=None, tier="V3", assumed_at_ns=t),
+        lambda: terms(available_at_ns=t),
+        lambda: terms(available_at_ns=None, tier="V3", assumed_at_ns=t),
+        lambda: terms(close_time_ns=t),
+        lambda: request(at=t),
+        lambda: ModelCard("m", "1", "raw", "f", fit_time_ns=t),
+        lambda: Label("A", "yes", "e", "V1", t),
+        lambda: Label("A", "yes", "e", "V3", None, t),
+        lambda: Target("y", "1", "e", "V1", t),
+        lambda: Target("y", "1", "e", "V3", None, t),
+    ]
+    for build in builders:
+        with pytest.raises(ValueError):
+            build()
+
+
+def test_nan_decision_cannot_admit_future_evidence():
+    with pytest.raises(ValueError):
+        request(at=math.nan, features=[feature(available_at_ns=101)])
+    with pytest.raises(ValueError, match="决策之后"):
+        request(at=100, features=[feature(available_at_ns=101)])
+    assert request(at=100, features=[feature(available_at_ns=100)]).feature("x").value == 1.0
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, True, "1"])
+def test_feature_values_must_be_finite_numbers(value):
+    with pytest.raises(ValueError):
+        feature(value=value)
+
+
+def test_mutable_or_mistyped_containers_are_rejected():
+    for build in (
+        lambda: feature(evidence_ids=["e"]),
+        lambda: feature(evidence_ids="e"),
+        lambda: feature(evidence_ids=(1,)),
+        lambda: request(exploratory=1),
+        lambda: PredictionRequest("synthetic", "S", "E", ({},), 100, "f", ()),
+        lambda: TrainingExample(request(), [Label("A", "yes", "e", "V1", 200)], "g"),
+    ):
+        with pytest.raises(ValueError):
+            build()
+
+
+@pytest.mark.parametrize("module", [interface, experiment])
+def test_no_type_is_left_unchecked(module):
+    """新增的类型漏加核对时，这里会失败。"""
+    for name, cls in vars(module).items():
+        if dataclasses.is_dataclass(cls) and cls.__module__ == module.__name__:
+            assert getattr(cls, "__strict__", False), f"{name} 未做类型核对"
+            typing.get_type_hints(cls)
+
+
+def test_unsupported_annotations_fail_loudly():
+    @dataclasses.dataclass(frozen=True)
+    @strict
+    class Odd:
+        x: complex
+
+    with pytest.raises(TypeError, match="complex"):
+        Odd(1j)
