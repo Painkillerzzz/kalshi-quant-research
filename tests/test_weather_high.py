@@ -462,8 +462,8 @@ UNITS = {"strike_unit": "degF", "close_time_ns": END, "definition_sha256": "0" *
 TERMS = tuple(api.MarketTerms(ticker=t, strike_type=k, floor_strike_raw=a, cap_strike_raw=b, evidence_id=f"terms-{t}", **UNITS) for t, k, a, b in SIX)
 
 
-def ask(f, terms=TERMS, day=DAY, decision=None):
-    return adapter.request("synthetic", "KXSYNHIGH", "KXSYNHIGH-1", terms, NY, day, "W3", f, decision if isinstance(f, mdl.Absent) else f.decision_ns)
+def ask(f, terms=TERMS, day=DAY, decision=None, product=mdl.UNSPECIFIED):
+    return adapter.request("synthetic", "KXSYNHIGH", "KXSYNHIGH-1", terms, NY, day, "W3", product, f, decision if isinstance(f, mdl.Absent) else f.decision_ns)
 
 
 @pytest.mark.parametrize("kind", MODELS)
@@ -474,7 +474,7 @@ def test_interface_gives_the_same_numbers_as_the_core(kind, where):
     s, o = past(f=f)
     core = mdl.predict(kind, PARAMS, f, six(), s, o)
     req = ask(f)
-    out = adapter.Model(kind, PARAMS, NY, "W3", d, s, o).predict(req)
+    out = adapter.Model(kind, PARAMS, NY, "W3", mdl.UNSPECIFIED, d, s, o).predict(req)
     out.check(req)
     assert {b.ticker: b.p for b in core.buckets} == {t: pytest.approx(out.p_yes(t)) for t in req.tickers}
     assert out.p_abnormal == core.p_abnormal and out.strata["phase"] == where and out.evidence_ids
@@ -482,7 +482,7 @@ def test_interface_gives_the_same_numbers_as_the_core(kind, where):
 
 def test_absence_becomes_an_abstention_with_its_reason():
     s, o = past()
-    m = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", START - 2 * H, s, o)
+    m = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, START - 2 * H, s, o)
     assert m.predict(ask(mdl.Absent("no_visible_run"), decision=START - 2 * H)) .reason == "no_visible_run"
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
     assert m.predict(ask(f, TERMS[1:])).reason == "buckets_not_a_partition"
@@ -494,9 +494,9 @@ def test_model_fitted_earlier_uses_only_what_was_known_then():
     s, o = past(f=f)
     fit = START - 4 * H
     late = [replace(s[0], day=DAY - timedelta(days=90), known_at_ns=fit, residual=50.0)]
-    a, b = (adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", fit, x, o) for x in (s, s + late))
+    a, b = (adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, fit, x, o) for x in (s, s + late))
     assert a.predict(ask(f)) == b.predict(ask(f)) and a.card == b.card and a.card.fit_time_ns == fit
-    early = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", f.decision_ns + 1, s, o)
+    early = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, f.decision_ns + 1, s, o)
     with pytest.raises(ValueError):
         early.predict(ask(f))
 
@@ -505,14 +505,30 @@ def test_other_station_or_regime_is_refused():
     s, o = past()
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
     with pytest.raises(ValueError):
-        adapter.Model(mdl.ROLLING, PARAMS, CHI, "W3", f.decision_ns, s, o).predict(ask(f))
+        adapter.Model(mdl.ROLLING, PARAMS, CHI, "W3", mdl.UNSPECIFIED, f.decision_ns, s, o).predict(ask(f))
+
+
+def test_products_are_never_mixed():
+    f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
+    s, o = past(f=f)
+    hourly_run = replace(f, product="syn:syn:3600")
+    with pytest.raises(ValueError):
+        ask(hourly_run)  # 特征与声明的产品不符
+    with pytest.raises(ValueError):
+        adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, f.decision_ns, s, o).predict(ask(hourly_run, product=hourly_run.product))
+    # 误差样本按产品过滤，结算样本不依赖预报，照用
+    assert mdl.predict(mdl.ROLLING, PARAMS, hourly_run, six(), s, o) == mdl.Absent("insufficient_history")
+    assert adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", hourly_run.product, f.decision_ns, s, o).card.training_samples == len(o)
+    assert mdl.sample(hourly_run, [], label(DAY, "43")).product == hourly_run.product
+    with pytest.raises(ValueError):
+        adapter.Trainer(NY, "W3", hourly_run.product).fit(lessons(-3)[0], fit_time_ns=START, params=FIT, seed=0)
 
 
 def test_unproven_inputs_make_request_and_model_exploratory():
     f = feats(START - 1 * H, [run(START - 5 * H, None, tier="V3")], assumed_delay_ns=4 * H)
     assert ask(f).exploratory
     s, o = past(f=f, tier="V3")
-    m = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", f.decision_ns, s, o)
+    m = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, f.decision_ns, s, o)
     assert m.card.exploratory
     m.predict(ask(f)).check(ask(f))
     proven = feats(START - 1 * H, [run(START - 5 * H, START - 3 * H)])
@@ -555,8 +571,8 @@ def test_training_through_the_interface_equals_training_from_facts(slot):
     examples, samples, outcomes = lessons(slot)
     d = START + slot * H
     f = feats(d, [run(START - 5 * H, START - 3 * H)], hourly(START, d))
-    a = adapter.Trainer(NY, "W3").fit(examples, fit_time_ns=d, params=FIT, seed=0)
-    b = adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", d, samples, outcomes)
+    a = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(examples, fit_time_ns=d, params=FIT, seed=0)
+    b = adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", mdl.UNSPECIFIED, d, samples, outcomes)
     p, q = a.predict(ask(f)), b.predict(ask(f))
     p.check(ask(f))
     assert [s.probability for s in p.states] == [s.probability for s in q.states] and p.intervals == q.intervals
@@ -567,7 +583,7 @@ def test_two_decision_times_of_one_day_count_as_one_outcome():
     early, late = lessons(-3)[0], lessons(12)[0]
     d = START + 12 * H
     f = feats(d, [run(START - 5 * H, START - 3 * H)], hourly(START, d))
-    fit = adapter.Trainer(NY, "W3").fit
+    fit = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit
     a, b = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late))
     assert a.states == b.states
 
@@ -575,14 +591,14 @@ def test_two_decision_times_of_one_day_count_as_one_outcome():
 def test_training_refuses_foreign_samples_and_unknown_parameters():
     examples = lessons(-3, n=1)[0]
     with pytest.raises(ValueError):
-        adapter.Trainer(CHI, "W3").fit(examples, fit_time_ns=START, params=FIT, seed=0)
+        adapter.Trainer(CHI, "W3", mdl.UNSPECIFIED).fit(examples, fit_time_ns=START, params=FIT, seed=0)
     for bad in ({**FIT, "extra": "1"}, {k: v for k, v in FIT.items() if k != "shrink"}, {**FIT, "kind": "other"}):
         with pytest.raises(ValueError):
-            adapter.Trainer(NY, "W3").fit(examples, fit_time_ns=START, params=bad, seed=0)
+            adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(examples, fit_time_ns=START, params=bad, seed=0)
 
 
 def test_training_on_unproven_runs_marks_the_model_exploratory():
-    m = adapter.Trainer(NY, "W3").fit(lessons(-3, tier="V3")[0], fit_time_ns=START - 3 * H, params=FIT, seed=0)
+    m = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(lessons(-3, tier="V3")[0], fit_time_ns=START - 3 * H, params=FIT, seed=0)
     assert m.card.exploratory
 
 
@@ -592,7 +608,7 @@ def test_decisions_after_the_day_train_alone_and_together_with_earlier_ones():
     assert all(t.name == "final_value" for x in late for t in x.targets)
     d = START + 25 * H
     f = feats(d, [], hourly(START, END))
-    fit = adapter.Trainer(NY, "W3").fit
+    fit = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit
     a, b, c = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late, late + early))
     assert a.states == b.states == c.states
 
@@ -610,7 +626,7 @@ def test_g5_wx_01_later_targets_do_not_change_an_earlier_fit():
         for late in ("final_value", "rest_high_f", "day_floor_f"):
             without = [replace(x, targets=tuple(t for t in x.targets if t.name != late)) if i < 8 else x for i, x in enumerate(examples)]
             delayed = [replace(x, targets=tuple(replace(t, available_at_ns=fit) if t.name == late else t for t in x.targets)) if i < 8 else x for i, x in enumerate(examples)]
-            a, b, c = (adapter.Trainer(NY, "W3").fit(x, fit_time_ns=t, params=FIT, seed=0) for x, t in ((without, fit), (delayed, fit), (delayed, d)))
+            a, b, c = (adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(x, fit_time_ns=t, params=FIT, seed=0) for x, t in ((without, fit), (delayed, fit), (delayed, d)))
             assert a.card == b.card and a.predict(ask(f)) == b.predict(ask(f))
             if any(t.name == late for x in examples[:8] for t in x.targets):
                 assert c.card.training_digest != b.card.training_digest
@@ -620,18 +636,28 @@ def test_g5_wx_01_sample_waits_for_every_fact_it_depends_on():
     x = lessons(12, n=1)[0][0]
     at = {"final_value": START - 9 * H, "rest_high_f": START - 8 * H, "day_floor_f": START - 7 * H}
     x = replace(x, targets=tuple(replace(t, available_at_ns=at[t.name]) for t in x.targets), labels=tuple(replace(y, available_at_ns=START - 10 * H) for y in x.labels))
-    counts = [adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._outcomes for h in (10, 9, 8, 7)]
+    counts = [adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._outcomes for h in (10, 9, 8, 7)]
     assert [(o[0].kind, o[0].excess is None) for o in counts] == [("text", True), ("whole", True), ("whole", True), ("whole", False)]
-    samples = [adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._samples for h in (10, 9, 8, 7)]
+    samples = [adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._samples for h in (10, 9, 8, 7)]
     assert [len(s) for s in samples] == [0, 0, 1, 1]
-    assert adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - 10 * H, params=FIT, seed=0).card.training_samples == 0
+    assert adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([x], fit_time_ns=START - 10 * H, params=FIT, seed=0).card.training_samples == 0
 
 
 def test_g5_wx_01_worst_evidence_tier_reaches_the_model():
     for name in ("final_value", "rest_high_f", "day_floor_f"):
         x = lessons(12, n=1)[0][0]
         x = replace(x, targets=tuple(replace(t, tier="V3", assumed_at_ns=t.available_at_ns, available_at_ns=None) if t.name == name else t for t in x.targets))
-        assert adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START + 11 * H, params=FIT, seed=0).card.exploratory
+        assert adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([x], fit_time_ns=START + 11 * H, params=FIT, seed=0).card.exploratory
+
+
+def test_g5_wx_07_opposite_results_for_one_market_are_refused():
+    a, b = lessons(-3, n=1)[0][0], lessons(12, n=1)[0][0]
+    c = replace(b, labels=(replace(b.labels[0], result="yes"), *b.labels[1:]))
+    fit = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit
+    fit([a, b], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+    for rows in ([a, c], [c, a]):
+        with pytest.raises(ValueError):
+            fit(rows, fit_time_ns=START + 11 * H, params=FIT, seed=0)
 
 
 def test_conflicting_facts_of_one_day_are_refused():
@@ -639,9 +665,9 @@ def test_conflicting_facts_of_one_day_are_refused():
     for name in ("final_value", "day_floor_f"):
         c = replace(b, targets=tuple(replace(t, value_raw="60") if t.name == name else t for t in b.targets))
         with pytest.raises(ValueError):
-            adapter.Trainer(NY, "W3").fit([a, c], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+            adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([a, c], fit_time_ns=START + 11 * H, params=FIT, seed=0)
     with pytest.raises(ValueError):
-        adapter.Trainer(NY, "W3").fit([replace(a, group_id="other")], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+        adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([replace(a, group_id="other")], fit_time_ns=START + 11 * H, params=FIT, seed=0)
 
 
 def test_g5_wx_02_newest_revision_is_chosen_before_judging_conflict():
@@ -671,7 +697,7 @@ def test_absence_carries_the_visible_evidence_it_rests_on():
     req = ask(feats(d, [short]), decision=d)
     assert req.features[0].evidence_ids == ("short",) and req.features[0].available_at_ns == START - 3 * H
     s, o = past()
-    out = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", d, s, o).predict(req)
+    out = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", mdl.UNSPECIFIED, d, s, o).predict(req)
     out.check(req)
     assert out.evidence_ids == ("short",)
     assert ask(feats(d, []), decision=d).features[0].evidence_ids == ()
@@ -719,7 +745,7 @@ def test_g5_wx_03_label_before_the_day_ends_never_reads_later_observations():
     assert mdl.sample(f, seen, early) == mdl.sample(f, visible, early) is None
     assert adapter.targets(NY, f, seen, early) == adapter.targets(NY, f, visible, early)
     fit = early.known_at_ns + 1
-    cards = [adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", fit, [], [mdl.outcome(NY, early, o)]).card for o in (seen, visible)]
+    cards = [adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", mdl.UNSPECIFIED, fit, [], [mdl.outcome(NY, early, o)]).card for o in (seen, visible)]
     assert cards[0] == cards[1]
 
 

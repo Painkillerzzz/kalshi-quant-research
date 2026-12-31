@@ -14,7 +14,7 @@ PYTHONPATH=src python -m kqr.book.build --data-dir <采集目录> --out <新目�
 |---|---|---|
 | `as_of`、`trades_as_of` | 策略 | 只由可见时刻不晚于决策时刻的记录决定，原因与证据也是 |
 | `exchange_changes` | 撮合 | 事后有效的时段，按来源时间推进；断档、不一致、未证明的尾段记为失效 |
-| `certified_as_of` | 扫描与认证 | 按可见时刻，另要求**所用那一路**事后仍有效 |
+| `certified_as_of` | 离线认证，不供决策 | 按可见时刻，另要求**所用那一路**事后仍有效 |
 
 所有查询的时刻、龄期上限与窗口边界只接受整数纳秒，其余（NaN、无穷、小数、布尔）在查询前拒绝。
 
@@ -60,7 +60,7 @@ PYTHONPATH=src python -m kqr.book.build --data-dir <采集目录> --out <新目�
 | `trade_disputes` | 同一编号有不同内容的全部证据，供跨市场判断争议 |
 | `quarantine` | 未采用的记录与原因 |
 
-`manifest.json` 含输入段、损坏段、代码与各文件摘要。相同的段、代码与 pyarrow 版本得到逐字节相同的输出；打开时逐文件核对，不符即拒绝。
+`manifest.json` 含输入段、损坏段、全部输入记录的最晚接收时刻 `records_through_ns`、代码与各文件摘要。相同的段、代码与 pyarrow 版本得到逐字节相同的输出；打开时逐文件核对，不符即拒绝。
 
 ## 已知限制
 
