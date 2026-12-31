@@ -61,6 +61,21 @@ class BookChange:
     settled_ns: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BookWindow:
+    """一段交易所线的裁窗清单。内容可由标准层重算，用于核验，本身不是凭据。"""
+
+    books_sha256: str  # 标准层摘要，已含输入段、代码与各文件
+    market: str
+    start_ns: int  # 自此刻起，结果与全段回放相同
+    end_ns: int
+    first_seq: int  # 窗口第一条。start_ns 之前已确定生效的最后一条，提供起点的盘口或失效状态
+    count: int
+    line_count: int  # 全序列的条数
+    line_sha256: str  # 全序列各条的证据、时间与时刻范围
+    changes_sha256: str  # 窗口内各条的完整内容
+
+
 class BookView(Protocol):
     """答案的 value 为 Book。reason 为 invalid_book 时，detail 给出原因，例如 awaiting_snapshot、connection_closed、
     damaged_segment、book_closed、empty_unexplained、crossed_book；certified_as_of 与 exchange_changes 另有 snapshot_mismatch、unproven_tail 等事后原因。"""
