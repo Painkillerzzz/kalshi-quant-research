@@ -25,11 +25,66 @@ TERMS_HOST = "assets.kalshi.com"
 PDF_TAIL = re.compile(rb"startxref\s+(\d{1,10})\s+%%EOF\s*\Z")
 PDF_TABLE = re.compile(rb"xref\s+((?:\d+ \d+\s*[\r\n]+(?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)+)trailer\s*<<(.*?)>>\s*startxref\b", re.S)
 PDF_SECTION = re.compile(rb"(\d+) (\d+)\s*[\r\n]+((?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)")
+PDF_TOKEN = re.compile(rb"\s+|%[^\r\n]*|<<|>>|<[0-9A-Fa-f\s]*>|[\[\]]|/[^\s<>\[\]()/%{}]*|[^\s<>\[\]()/%{}]+", re.S)
+PDF_ATOM = re.compile(rb"/.*|<.*>|[+-]?(?:\d+\.?\d*|\.\d+)|true|false|null|R", re.S)
+PDF_LENGTH = re.compile(rb"/Length\s+(\d{1,10})(?:\s+(\d+)\s+R\b)?")
 TERMS_URL = re.compile(rf"https://{re.escape(TERMS_HOST)}((?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+)")
 
 
+def _string(data: bytes, at: int) -> int | None:
+    """圆括号字符串的结束位置。括号可嵌套，反斜杠转义下一字节。"""
+    depth = 0
+    for m in re.compile(rb"\\.|[()]", re.S).finditer(data, at):
+        depth += {b"(": 1, b")": -1}.get(m[0], 0)
+        if not depth:
+            return m.end()
+    return None
+
+
+def _object(data: bytes, at: int, used: dict[int, tuple[int, int] | None]) -> bytes | None:
+    """从对象头之后读一个完整对象，返回流之前的部分。语法不合、缺主体、流长不符或没有结束符时返回空。"""
+    start, open_, whole = at, [], False
+    while at < len(data):
+        if data[at : at + 1] == b"(":
+            word, begin, at = b"()", at, _string(data, at)
+            if at is None:
+                return None
+        elif m := PDF_TOKEN.match(data, at):
+            word, begin, at = m[0], at, m.end()
+        else:
+            return None
+        if word.isspace() or word.startswith(b"%"):
+            continue
+        if whole:  # 主体只能是一个值，其后只能是结束符或流
+            head = data[start:begin]
+            return head if word == b"endobj" or word == b"stream" and _stream_ends(data, at, head, used) else None
+        if word in (b"<<", b"["):
+            open_.append(word)
+        elif word in (b">>", b"]"):
+            if not open_ or open_.pop() != {b">>": b"<<", b"]": b"["}[word]:
+                return None
+        elif word != b"()" and not PDF_ATOM.fullmatch(word):
+            return None
+        whole = not open_
+    return None
+
+
+def _stream_ends(data: bytes, at: int, head: bytes, used: dict[int, tuple[int, int] | None]) -> bool:
+    length, line = PDF_LENGTH.search(head), re.compile(rb"\r?\n").match(data, at)
+    if not length or not line:
+        return False
+    size = int(length[1])
+    if length[2]:
+        place = used.get(size)
+        far = place and re.compile(rb"%d\s+%d\s+obj\s+(\d{1,10})\s+endobj\b" % (size, int(length[2]))).match(data, place[0])
+        if not far:
+            return False
+        size = int(far[1])
+    return bool(re.compile(rb"\s*endstream\s+endobj\b").match(data, line.end() + size))
+
+
 def pdf_problem(data: bytes) -> str | None:
-    """核对首、尾、交叉引用表，以及表中每个对象确在所指位置。只证明结构完整，内容仍须人工核定。
+    """核对首、尾、交叉引用表，以及表中每个对象都在所指位置且完整。只证明结构完整，内容仍须人工核定。
 
     只认传统的交叉引用表。交叉引用流无法在此验证，一律按有问题处理。
     """
@@ -54,10 +109,17 @@ def pdf_problem(data: bytes) -> str | None:
             root, first = found and (int(found[1]), int(found[2])), False
         previous = re.search(rb"/Prev\s+(\d{1,10})\b", table[2])
         at, limit = int(previous[1]) if previous else None, at  # 只能指向更早的位置，不会成环
+    heads = {}
     for number, place in used.items():
-        if place and not re.compile(rb"%d\s+%d\s+obj\b" % (number, place[1])).match(data, place[0]):
+        if not place:
+            continue
+        found = re.compile(rb"%d\s+%d\s+obj\b" % (number, place[1])).match(data, place[0])
+        if not found:
             return "交叉引用表所指位置没有对应对象"
-    if not root or not (place := used.get(root[0])) or place[1] != root[1]:
+        heads[number, place[1]] = _object(data, found.end(), used)
+        if heads[number, place[1]] is None:
+            return "有对象不完整，或无法验证"
+    if not re.search(rb"/Type\s*/Catalog\b", heads.get(root, b"")):
         return "没有根对象"
     return None
 

@@ -68,7 +68,22 @@ def test_unusable_terms_are_not_kept(tmp_path, pdf):
     assert failed == [f"terms:{URL}"] and not [r for r in rows if r["kind"] == "contract_terms"] and len([p for _, p, *_ in seen if "contract_terms" in p]) == 1
 
 
+def pdf(objects=("<< /Type /Catalog >>",), prev="", tail="%%EOF\n", root="1 0 R", close="\nendobj\n"):
+    body, at = "%PDF-1.7\n", []
+    for n, x in enumerate(objects, 1):
+        at.append(len(body))
+        body += f"{n} 0 obj\n{x}{close}"
+    rows = "".join(f"{x:010} 00000 n \n" for x in at)
+    return f"{body}xref\n0 {len(at) + 1}\n0000000000 65535 f \n{rows}trailer\n<< /Size {len(at) + 1} /Root {root}{prev} >>\nstartxref\n{len(body)}\n{tail}"
+
+
+ROOT = "<< /Type /Catalog >>"
 CUT = {
+    "对象缺结束符": pdf(close="\n"), "对象缺主体": pdf([""]), "字典未闭合": pdf(["<< /Type /Catalog /X << >>"]), "字典未打开": pdf(["/Type /Catalog >>"]), "根对象不是目录": pdf(["<< /Type /Pages >>"]),
+    "第二个对象缺结束符": pdf([ROOT, "<< /A 1 >>"]).replace("<< /A 1 >>\nendobj", "<< /A 1 >>\n      "), "第二个对象缺主体": pdf([ROOT, " "]),
+    "主体有两个值": pdf([ROOT, "1 2"]), "未知词": pdf([ROOT, "<< /A what >>"]), "字符串未闭合": pdf([ROOT, "(a"]), "吞并下一对象": pdf([ROOT, "<< >>", "<< >>"]).replace("<< >>\nendobj", "<< >>\n      ", 1),
+    "流缺结束标记": pdf([ROOT, "<< /Length 4 >>\nstream\n1234\n"]), "流长不符": pdf([ROOT, "<< /Length 9 >>\nstream\n1234\nendstream"]), "流长未给": pdf([ROOT, "<< >>\nstream\n1234\nendstream"]),
+    "流长所指对象不是数字": pdf([ROOT, "<< /Length 1 0 R >>\nstream\n1234\nendstream"]),
     "偏移指向普通对象": f"{HEAD}startxref\n9\n%%EOF\n",
     "空交叉引用表": f"{HEAD}xref\n0 0\ntrailer\n<< /Size 0 /Root 1 0 R >>\nstartxref\n{len(HEAD)}\n%%EOF\n",
     "只有空闲条目": PDF.replace("00000 n", "00000 f"), "没有 xref 条目": f"{HEAD}xref\nstartxref\n{len(HEAD)}\n%%EOF\n", "没有 trailer": PDF.replace("trailer", "tr"),
@@ -110,16 +125,9 @@ def test_one_bad_document_does_not_stop_the_next(tmp_path):
     assert failed == [f"terms:{URL}"] and [r["url"] for r in rows if r["kind"] == "contract_terms"] == [good]
 
 
-def pdf(objects=("<< /Type /Catalog >>",), prev="", tail="%%EOF\n", root="1 0 R"):
-    body, at = "%PDF-1.7\n", []
-    for n, x in enumerate(objects, 1):
-        at.append(len(body))
-        body += f"{n} 0 obj\n{x}\nendobj\n"
-    rows = "".join(f"{x:010} 00000 n \n" for x in at)
-    return f"{body}xref\n0 {len(at) + 1}\n0000000000 65535 f \n{rows}trailer\n<< /Size {len(at) + 1} /Root {root}{prev} >>\nstartxref\n{len(body)}\n{tail}"
-
-
-@pytest.mark.parametrize("body", [pdf(tail="%%EOF"), pdf(tail="%%EOF\r\n"), pdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages >>"])], ids=["无换行", "回车换行", "两个对象"])
+@pytest.mark.parametrize("body", [pdf(tail="%%EOF"), pdf(tail="%%EOF\r\n"), pdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /T (a\\)b>>(c) << endobj) /H <4e> >>"]),
+                                  pdf([ROOT, "<< /Length 4 >>\nstream\n1>>4\nendstream", "<< /Length 4 0 R >>\nstream\r\n12\n4\nendstream", "4", "[1 0 R (x)]"])],
+                         ids=["无换行", "回车换行", "两个对象", "流与间接长度"])  # fmt: skip
 def test_structurally_complete_terms_are_kept_as_structure_checked_only(tmp_path, body):
     with http_server(site(pdf=(200, {}, body))) as (port, _):
         failed, rows = run(tmp_path, port)
