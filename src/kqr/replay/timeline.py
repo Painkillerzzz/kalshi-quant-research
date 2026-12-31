@@ -51,11 +51,16 @@ def exchange_line(streams: dict[str, list[Event]], reverse: bool, stats: Counter
                     earliest = e.available_at_ns
             else:
                 earliest = e.exchange_at_ns
+                if blind and broken and earliest + e.exchange_precision_ns <= floor:  # 早于失效起点，同样与次序矛盾
+                    stats["time_regressions"] += 1
+                    earliest = floor if e.available_at_ns is None else max(floor, e.available_at_ns)
                 if e.available_at_ns is not None and e.available_at_ns < earliest:
                     stats["available_before_source_time"] += 1
             if floor is not None and earliest < floor:
                 stats["time_regressions"] += 1
                 earliest = floor
+            if e.earliest_ns is not None:
+                earliest = e.earliest_ns if floor is None else max(floor, e.earliest_ns)
             floor = earliest
             if e.kind is Kind.BOOK_INVALID:
                 blind, broken = True, e
@@ -110,4 +115,4 @@ def book_events(entity: Entity, changes: Iterable) -> Iterator[Event]:
     """盘口模块 exchange_changes 的逐条转换。它只来自前向录制，所以档位恒为 V1。"""
     for c in changes:
         kind, payload = (Kind.BOOK, c.book) if c.book is not None else (Kind.BOOK_INVALID, {"cause": c.cause})
-        yield Event(f"book:{entity[1]}", c.seq, kind, entity, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, Tier.V1, c.evidence_id, payload)
+        yield Event(f"book:{entity[1]}", c.seq, kind, entity, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, Tier.V1, c.evidence_id, payload, c.earliest_ns)

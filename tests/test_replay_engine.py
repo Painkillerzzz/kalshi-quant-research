@@ -229,6 +229,22 @@ def test_断档后只有不矛盾的来源时间才能提前恢复(policy, snaps
     assert filled(r) == [expected]
 
 
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("source, expected", [(980, 0), (989, 0), (990, 100), (1010, 100)])
+def test_失效后有来源时间的恢复早于失效起点时只认收到时刻(policy, source, expected):
+    """失效起点为 990。989 的精度区间止于 990，与次序矛盾；相同或更晚的来源时间照常可用。"""
+    events = [ev(1, 100, book((5000, 100))), ev(2, 990, kind=Kind.BOOK_INVALID, seen=1020), ev(3, source, book((5000, 100)), seen=1200)]
+    r, *_ = run(events, cfg=config(tie_policy=policy))
+    assert filled(r) == [expected] and r.stats.get("time_regressions", 0) == (source < 990)
+
+
+def test_来源给出的最早时刻优先于段内推断():
+    """断档在段外：段内只剩快照与来源时间倒退的增量。"""
+    rows = [ev(3, None, book((5000, 100)), seen=1200, earliest_ns=1200 * MS), ev(4, 500, book((5000, 90)), seen=1210, earliest_ns=1200 * MS)]
+    assert filled(run(rows)[0]) == [0]
+    assert filled(run([replace(e, earliest_ns=None) for e in rows])[0]) == [90]
+
+
 def test_首份快照的生效不晚于其后第一条增量的来源时间():
     events = [ev(1, None, book((5000, 7)), seen=1500), ev(2, 1040, book((5000, 9)), seen=1510)]
     r, *_ = run(events)
@@ -382,7 +398,7 @@ def test_不同进程与散列种子得到相同结果():
 
 def test_盘口变化转为交易所线事件():
     """盘口模块的 BookChange：book 为空即断档，cause 为原因。"""
-    row = lambda **kw: SimpleNamespace(**{"exchange_precision_ns": MS, "cause": None, **kw})  # noqa: E731
+    row = lambda **kw: SimpleNamespace(**{"exchange_precision_ns": MS, "cause": None, "earliest_ns": None, **kw})  # noqa: E731
     changes = [row(seq=1, book=book((5000, 3)), exchange_at_ns=None, available_at_ns=9 * MS, evidence_id="a"),
                row(seq=2, book=None, cause="connection_closed", exchange_at_ns=20 * MS, available_at_ns=30 * MS, evidence_id="b")]  # fmt: skip
     a, b = book_events(MARKET, changes)

@@ -97,6 +97,7 @@ class Event:
     tier: Tier
     evidence_id: str
     payload: object = None
+    earliest_ns: int | None = None  # 来源按全序列推出的最早可能时刻。截取一段输入时，段外的断档与先后只剩这一处记录
 
     def __post_init__(self):
         _entity(self.entity)
@@ -104,7 +105,7 @@ class Event:
         object.__setattr__(self, "tier", Tier(self.tier))
         _int("source_seq", self.source_seq)
         _int("exchange_precision_ns", self.exchange_precision_ns, 1)
-        for name in ("exchange_at_ns", "available_at_ns"):
+        for name in ("exchange_at_ns", "available_at_ns", "earliest_ns"):
             if getattr(self, name) is not None:
                 _int(name, getattr(self, name))
         if not self.stream or not self.evidence_id:

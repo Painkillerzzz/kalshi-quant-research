@@ -7,6 +7,7 @@ import hashlib
 import json
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 
@@ -121,17 +122,22 @@ def earliest(line: Iterable[BookChange]) -> list[int]:
 
     与回放 exchange_line 的 earliest_ns 同义：来源时间早于前一条的，随前一条；没有来源时间的快照紧随前一条，
     此前无簿或已失效的，取自身收到时刻与其后来源时间的最小值；
-    这个最小值若早于断档被发现的时刻，与次序矛盾，只认自身收到的时刻。
+    这个最小值若早于断档被发现的时刻，与次序矛盾，只认自身收到的时刻。失效后来源时间早于失效起点的恢复，同样只认收到时刻。
     """
-    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.available_at_ns if c.book is None else None) for c in line]
+    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.available_at_ns if c.book is None else None, c.available_at_ns, c.exchange_precision_ns) for c in line]
     out, known = [], None
-    for at, _, _ in reversed(rows):
+    for at, *_ in reversed(rows):
         known = at if known is None else min(known, at)
         out.append(known)
     out.reverse()
     blind, noticed = True, None
-    for i, (at, untimed, broken) in enumerate(rows):
-        low = at if not untimed else out[i - 1] if not blind else out[i] if noticed is None or out[i] >= noticed else at
+    for i, (at, untimed, broken, seen, width) in enumerate(rows):
+        if not untimed:
+            low = seen if noticed is not None and at + width <= out[i - 1] else at
+        elif blind:
+            low = out[i] if noticed is None or out[i] >= noticed else seen
+        else:
+            low = out[i - 1]
         out[i] = max(low, out[i - 1]) if i else low
         blind, noticed = broken is not None, broken
     return out
@@ -190,7 +196,7 @@ class BookStore:
         floors = self._floors[market]
         for c in islice(self._line(market), bisect_left(floors, end_ns)):
             if floors[c.seq] >= start_ns:
-                yield c
+                yield replace(c, earliest_ns=floors[c.seq])
 
     def _line(self, market: str) -> Iterator[BookChange]:
         if lanes := self._lanes(market):

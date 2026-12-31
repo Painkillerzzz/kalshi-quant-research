@@ -4,15 +4,20 @@ import json
 import random
 from bisect import bisect_right
 from collections import Counter
+from dataclasses import replace
 from itertools import islice
 
 import pyarrow.parquet as pq
 import pytest
 from helpers import Tape
+from replay_stubs import StubAccount, StubVenue, buy, visible_books
 
 from kqr.book.build import main, write_books
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.ingest.segments import SegmentStore
+from kqr.replay.api import LatencyModel, TiePolicy
+from kqr.replay.baselines import FixedIntents
+from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
 from kqr.standard.trades import merge_trades
@@ -557,14 +562,14 @@ def test_windows_tile_the_whole_line_and_replay_to_the_same_depth(store, seed):
     s, end = store(t), 10**6 * S
     every = list(s.exchange_changes(M1, -S, end))
     whole = placed(every)
+    assert [*map(times, whole)] == [*map(times, placed([replace(c, earliest_ns=None) for c in every]))]  # 与回放自己按全段推出的一致
     assert sum(b.exchange_at_ns < a.exchange_at_ns for a, b in zip(every, every[1:]) if a.exchange_at_ns and b.exchange_at_ns) > 2
     starts = sorted(p.earliest_ns for p in whole)
-    for cut in r.sample(starts, 8):
+    for cut in r.sample(starts, 8) + [(a + b) // 2 for a, b in r.sample([*zip(starts, starts[1:])], 8)]:
         before, after = list(s.exchange_changes(M1, -S, cut)), list(s.exchange_changes(M1, cut, end))
         assert before + after == every
-        assert len(before) == sum(x < cut for x in starts)  # 与回放按全段推出的最早可能时刻一致
-        late = [(i, max(a, cut), max(b, cut + 1)) for i, a, b in map(times, placed(after))]  # 断档在窗外时，恢复的快照可能排到窗口起点之前
-        assert [p for p in map(times, whole) if p[1] >= cut] == late  # 自窗口起点回放，窗口内的时刻与全段相同
+        assert len(before) == sum(x < cut for x in starts)
+        assert [p for p in map(times, whole) if p[1] >= cut] == [*map(times, placed(after))]  # 只回放窗口，时刻与全段相同
         early = placed(before)  # 看不到窗外的后续，至多更晚确定，绝不提前用到深度
         for at in [p.settled_ns for p in whole] + [cut]:
             assert depth_at(early, at) <= depth_at(whole, at)
@@ -608,6 +613,37 @@ def test_gap_then_untimed_snapshot_with_source_time_stepping_back_trades_nothing
     assert (every[1].exchange_at_ns, known) == (4 * S, 9 * S)
     assert [p.event.source_seq for p in whole if p.earliest_ns < 12 * S] == [0, 1] and known == 9 * S  # 收到快照之前没有恢复的簿
     assert depth_at(whole, 4 * S + 1) == depth_at(whole, 12 * S) == 1
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("cut", [5 * S, 10 * S, 12 * S])
+def test_a_window_opening_inside_the_gap_trades_exactly_like_the_whole_line(store, cut, policy):
+    """断档在 4 秒起、9 秒发现，恢复快照 12 秒收到。只取其后的窗口，失效事件在窗外。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2, ts_ms=4000)
+    t.delta(9, 4, ts_ms=8000)
+    t.snap(12, 5)
+    t.delta(13, 6, ts_ms=3000, side="no", price="0.5000")
+    t.delta(20, 7, side="no", price="0.5000")
+    t.delta(30, 8, M2)
+    s = store(t)
+    whole, part = (list(s.exchange_changes(M1, a, 1000 * S)) for a in (-S, cut))
+    assert whole[1].cause == "sequence_gap" and part == whole[2:]
+    assert [*map(times, placed(part))] == [*map(times, placed(whole))][2:]
+    at = [cut, 10 * S, 12 * S - 1, 12 * S, 12 * S + 1, 12 * S + 10**6, 20 * S - 1, 20 * S, 20 * S + 10**6]  # 含毫秒精度的两端
+    config = ReplayConfig(environment="synthetic", start_ns=min(at), end_ns=40 * S, step_ns=1, latency=LatencyModel(0, 0, 0), tie_policy=policy,
+                          seed=7, params={}, inputs={"book": "0" * 64}, code_version="test")  # fmt: skip
+    got = [[fills(changes, a, config) for a in at] for changes in (whole, part)]
+    assert got[0] == got[1]
+    assert not any(n for a, n in zip(at, got[1], strict=True) if a < 12 * S) and got[1][5] > 0
+
+
+def fills(changes, at, config):
+    """一张 at 时刻到达的买单成交多少。"""
+    events, venue = list(book_events(("synthetic", M1), changes)), StubVenue()
+    r = replay(replace(config, start_ns=at, end_ns=at + 1), events, {"book": visible_books(events)}, FixedIntents({at: (buy(ticker=M1, count=2000),)}, [at]), venue, StubAccount())
+    return sum(x["report"]["body"]["count_e2"] for x in r.trace if x["type"] == "report")
 
 
 def test_exchange_line_omits_the_whole_stretch_a_snapshot_disproved(store):

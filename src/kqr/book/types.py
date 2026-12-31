@@ -56,6 +56,7 @@ class BookChange:
     exchange_precision_ns: int  # 真实时刻在 [t, t+精度) 内
     available_at_ns: int  # 我方得知的时刻。失效的得知时刻晚于其起点
     evidence_id: str
+    earliest_ns: int | None = None  # 按全序列推出的最早可能时刻，裁窗以它为准，按 seq 不减。exchange_changes 必定给出
 
 
 class BookView(Protocol):
@@ -70,7 +71,8 @@ class BookView(Protocol):
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         """窗口按最早可能发生的时刻取：来源时间早于前一条的，与前一条同窗，不会提前；没有来源时间的快照与前后变化一致。
-        因此相邻窗口首尾相接、不重不漏，各条的时间字段保持原样。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
+        因此相邻窗口首尾相接、不重不漏，各条的来源时间与可见时刻保持原样；
+        earliest_ns 带着窗外的断档与先后，单独回放一个窗口不会早于全段回放。窗口开始时已有的簿不在其中，须由预热提供。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
 
         失效起点是最后可证明连续的时刻：该帧若为本市场的增量，取其来源时间；否则取收到时刻，与来源时间相差一次网络延迟。
         """
