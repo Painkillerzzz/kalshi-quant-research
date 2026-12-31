@@ -7,6 +7,7 @@ import errno
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -34,6 +35,16 @@ from kqr.ingest.ws import CaptureStopped, Recorder
 from kqr.standard.quality import quality_report
 
 KEY_ID = "synthetic-key-0001"
+
+
+@pytest.fixture(autouse=True)
+def plenty_of_space(monkeypatch):
+    """提醒线默认 15 GB。结果不得取决于运行测试的机器还剩多少空间；要测不足时各自另设。"""
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": 50e9}))
+
+
 FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01}
 NS = 10**9
 RSA_KEY = rsa.generate_private_key(65537, 2048)
@@ -675,11 +686,97 @@ def test_unwritable_log_is_kept_and_written_later(monkeypatch, tmp_path):
     assert [json.loads(x)["reason"] for x in raw.data.decode().splitlines()] == ["甲", "乙"] and not ws._backlog
 
 
+def test_g1_37_output_without_progress_returns_at_once(monkeypatch):
+    """底层非阻塞输出写了一部分后再无进展：立即返回，留待下次；之后从断处接着写，不重复前缀。"""
+    import io
+
+    import kqr.ingest.ws as ws
+
+    class Raw(io.RawIOBase):
+        room, data = 10, b""
+
+        def writable(self):
+            return True
+
+        def write(self, b):
+            n = min(len(b), self.room)
+            self.data, self.room = self.data + bytes(b[:n]), self.room - n
+            return n or None
+
+    raw = Raw()
+    monkeypatch.setattr(ws.sys, "stderr", io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8"))
+    ws._notice("a", "", "甲")
+    for _ in range(3):
+        ws._notice("b", "", "乙")
+    assert len(raw.data) == 10 and len(ws._backlog) == 4
+    raw.room = 10**6
+    ws.deliver()
+    assert [json.loads(x)["alert"] for x in raw.data.decode().splitlines()] == ["a", "b", "b", "b"] and not ws._backlog
+
+
+def test_g1_37_blocked_pipe_never_stalls_recording(tmp_path, keys, monkeypatch):
+    """真实的阻塞管道，对端不读：两路照常录制并封段，能正常停止；积压溢出的条数在恢复后可见，已写出的内容不重复。"""
+    import io
+
+    import kqr.ingest.ws as ws
+
+    reader, writer = os.pipe()
+    stream = io.TextIOWrapper(io.BufferedWriter(io.FileIO(writer, "w")), encoding="utf-8")
+    monkeypatch.setattr(ws.sys, "stderr", stream)
+    ex, slowest = Exchange(), [0.0]
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+
+    async def steps(live):
+        await until(lambda: ex.subscribed() == 2)
+        for n in range(3000):
+            began = time.monotonic()
+            ws._notice("flood", str(n), "x" * 200)
+            slowest[0] = max(slowest[0], time.monotonic() - began)
+        assert len(ws._backlog) == ws.BACKLOG and ws._dropped
+        before, sealed = live.store._seq, len(list((live.store.root / "sealed").iterdir()))
+        for r in live._recorders.values():
+            r.records_per_segment = 1
+        await until(lambda: live.store._seq > before + 4 and len(list((live.store.root / "sealed").iterdir())) > sealed)
+        assert not any(t.done() for *_, t in live.lanes.values())
+
+    began = time.monotonic()
+    root = live_run(tmp_path, keys, ex, steps)
+    assert time.monotonic() - began < 10 and slowest[0] < 1 and sorted(opened(root)) == ["SYNB-1#a", "SYNB-1#b"]
+    data = b""
+    os.set_blocking(reader, False)
+    while ws._backlog:  # 对端恢复读取
+        with contextlib.suppress(BlockingIOError):
+            data += os.read(reader, 1 << 20)
+        ws.deliver()
+    data += os.read(reader, 1 << 20)
+    rows = [json.loads(x) for x in data.decode().splitlines()]
+    seen = [int(x["subscription_id"]) for x in rows if x["alert"] == "flood"]
+    (lost,) = [int(x["reason"].split()[1]) for x in rows if x["alert"] == "notices_dropped"]
+    assert seen == sorted(set(seen)) and len(seen) + lost == 3000 and seen[-1] == 2999
+    os.close(reader)
+    stream.detach()
+
+
 # ---- 坏目录 ----
 
 
+def limited(monkeypatch, free):
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": free}))
+
+
+def without_space(capsys, free):
+    """低空间提醒应恰好与余量相符；其余告警另行核对。"""
+    alerts = [x["alert"] for x in notices(capsys)]
+    assert alerts.count("disk_low") == (free < 15e9)
+    return [x for x in alerts if x != "disk_low"]
+
+
 @pytest.mark.parametrize("bad", ["", '{"markets": [', "[]", '{"markets": [], "cursor": ""}', '{"markets": [{"ticker": "SYNB-1-T"}], "cursor": ""}', "[" * 100_000])
-def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, bad):
+@pytest.mark.parametrize("free", [5e9, 50e9], ids=["小卷", "充足"])
+def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, monkeypatch, bad, free):
+    limited(monkeypatch, free)
     ex = Exchange()
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2"], -60, 600))
 
@@ -699,12 +796,14 @@ def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, 
 
     root = live_run(tmp_path, keys, ex, steps)
     assert sorted(opened(root)) == ["SYNB-1#a", "SYNB-1#b", "SYNW-D#a", "SYNW-D#b"]
-    alerts = [x["alert"] for x in notices(capsys)]
+    alerts = without_space(capsys, free)
     assert alerts[0] == ("discovery_shrunk" if bad.startswith('{"markets": []') else "discovery_failed") and alerts.count(alerts[0]) <= 2
 
 
-def test_partial_catalog_and_early_close(tmp_path, keys, capsys):
+@pytest.mark.parametrize("free", [5e9, 50e9], ids=["小卷", "充足"])
+def test_partial_catalog_and_early_close(tmp_path, keys, capsys, monkeypatch, free):
     """少了一个市场时照录并提示一次；目录给出更早的收盘时间则据此结束；分组改变须留存。"""
+    limited(monkeypatch, free)
     ex = Exchange()
     ex.list(("SYNW-1", ["SYNW-1-A"], -60, 600), ("SYNW-2", ["SYNW-2-A"], -60, 600))
 
@@ -722,7 +821,7 @@ def test_partial_catalog_and_early_close(tmp_path, keys, capsys):
         assert set(live.lanes) == {"SYNW-2#a"}
 
     root = live_run(tmp_path, keys, ex, steps, copies=1, series=["SYNW"])
-    assert [x["alert"] for x in notices(capsys)] == ["discovery_shrunk"]
+    assert without_space(capsys, free) == ["discovery_shrunk"]
     pages = [r["raw"] for r in SegmentReader(root).records() if r["kind"] == "rest_page" and r["path"] == "/markets"]
     assert "SYNW-9" in pages[-1]
 
@@ -851,19 +950,76 @@ def test_raw_data_is_owner_only(tmp_path, monkeypatch):
         os.umask(old)
 
 
-def test_directories_that_are_not_ours_are_refused_untouched(tmp_path, monkeypatch):
+def everything(root):
+    """目录树的类型、权限、内容，不跟随链接。"""
+    return {str(p): (p.lstat().st_mode, os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None) for p in [root, *root.rglob("*")]}
+
+
+def _make(other, kind, outside):
+    """本人的 0700 普通目录，以及各种与本系统相像而不是的目录。"""
+    other.mkdir(mode=0o755 if kind == "wide" else 0o700)
+    (other / "notes").mkdir(mode=0o755)
+    (other / "notes" / "a.txt").write_text("x")
+    if kind in ("same_names", "sealed_only"):
+        for d in ("open", "sealed", "blobs") if kind == "same_names" else ("sealed",):
+            (other / d).mkdir(mode=0o755)
+            (other / d / "report.pdf").write_text("x")
+    if kind == "part_link":
+        shutil.rmtree(other / "notes")
+        (other / "sealed").symlink_to(outside)
+    if kind in ("lock_link", "lock_hardlink", "lock_directory"):
+        shutil.rmtree(other / "notes")
+        target = other / "writer.lock"
+        {"lock_link": lambda: target.symlink_to(outside / "keep"), "lock_hardlink": lambda: os.link(outside / "keep", target), "lock_directory": target.mkdir}[kind]()
+    if kind == "part_file":
+        shutil.rmtree(other / "notes")
+        (other / "sealed").write_text("x")
+
+
+@pytest.mark.parametrize("kind", ["private", "wide", "same_names", "sealed_only", "part_link", "part_file", "lock_link", "lock_hardlink", "lock_directory"])
+def test_g1_39_unrecognised_directory_is_refused_untouched(tmp_path, kind):
     from kqr.ingest.backup import backup
 
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("precious")
     other = tmp_path / "home"
-    other.mkdir(mode=0o755)
-    (other / "file").write_text("x")
-    before = other.stat().st_mode
+    _make(other, kind, outside)
     with SegmentStore(tmp_path / "d", environment="synthetic") as s:
         s.append({"kind": "note"})
-    for attempt in (lambda: SegmentStore(other, environment="synthetic"), lambda: backup(tmp_path / "d", other)):
-        with pytest.raises(StoreFailed, match="其他用户"):
-            attempt()
-    assert other.stat().st_mode == before and [p.name for p in other.iterdir()] == ["file"]
+    before, link = [everything(other), everything(outside)], tmp_path / "link"
+    link.symlink_to(tmp_path / "d")
+    with pytest.raises(StoreFailed):
+        SegmentStore(other, environment="synthetic")
+    with pytest.raises(StoreFailed):
+        backup(tmp_path / "d", other)
+    with pytest.raises(StoreFailed, match="真实目录"):
+        SegmentStore(link, environment="synthetic")
+    assert [everything(other), everything(outside)] == before
+
+
+def test_g1_39_busy_directory_and_foreign_files_are_left_alone(tmp_path):
+    """锁被占用时不改动任何内容；认得出的目录里若有别的文件，照常录制但不碰它。"""
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "note"})
+        s.seal()
+        (root / "writer.lock").write_bytes(b"keep")
+        (root / "readme.txt").write_text("x")
+        (root / "sealed" / "mine.txt").write_text("x")
+        for p in (root / "readme.txt", root / "sealed" / "mine.txt", root / "sealed"):
+            p.chmod(0o755)
+        before = everything(root)
+        with pytest.raises(StoreFailed, match="另一个写进程"):
+            SegmentStore(root, environment="synthetic")
+        assert everything(root) == before
+    SegmentStore(root, environment="synthetic").close()
+    after = everything(root)
+    assert [after[str(p)] == before[str(p)] for p in (root / "readme.txt", root / "sealed" / "mine.txt", root / "writer.lock")] == [True] * 3 and after[str(root / "sealed")][0] & 0o077 == 0
+
+
+def test_directory_of_another_user_is_refused(tmp_path, monkeypatch):
+    SegmentStore(tmp_path / "d", environment="synthetic").close()
     monkeypatch.setattr(os, "geteuid", lambda: 12345)
     with pytest.raises(StoreFailed, match="不属于当前用户"):
         SegmentStore(tmp_path / "d", environment="synthetic")

@@ -182,3 +182,36 @@ def test_g1_44_report_binds_plan_and_source(tmp_path, capsys):
     assert build_main(["--data-dir", str(tmp_path / "live"), "--plan", str(tmp_path / "p.json"), "--out", str(tmp_path / "r.json")]) == 0
     by_hand = {k: plans[0][k] for k in ("start_ns", "end_ns", "markets", "maintenance")}
     assert build(tmp_path / "live", by_hand)["plan"]["source"] is None
+
+
+@pytest.mark.parametrize("missing", ["none", "last", "all"], ids=["全新", "缺一", "全旧"])
+@pytest.mark.parametrize("first", [-1, 0], ids=["早一刻", "恰好"])
+def test_g1_44a_known_early_request_is_refused_even_if_another_time_is_unknown(tmp_path, first, missing):
+    """首个 cutoff 在 end−1 发出、end+1 收到；另一条最终页缺发出时刻，不得掩盖它。只有全都没有时刻时才按收到时刻判断。"""
+    records = [dict(r) for r in catalog(tmp_path, END + 10)()]
+    for i, r in enumerate(records):
+        r["requested_at_ns"], r["received_at_ns"] = END + first if i == 0 else END + i, END + i + 1
+        if missing == "all" or missing == "last" and i == len(records) - 1:
+            del r["requested_at_ns"]
+    make = lambda: make_plan(lambda: iter(records), ["SYN"], START, END)["source"]["series"]["SYN"]  # noqa: E731
+    if first < 0 and missing != "all":
+        with pytest.raises(PlanRefused, match="之后开始"):
+            make()
+        return
+    s = make()
+    assert s["start_proven"] is (missing == "none") and s["began_at_ns"] == (None if missing == "all" else END)
+
+
+def test_g1_44b_plan_with_a_source_needs_its_digest(tmp_path):
+    """保留来源、去掉摘要、删掉一个漏录市场：拒绝，否则分母会缩小而来源照旧。原样往返与手写计划照常。"""
+    plan = json.loads(json.dumps(make_plan(catalog(tmp_path / "c", END), ["SYN"], START, END)))
+    with SegmentStore(tmp_path / "live", environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "x", "received_at_ns": START})
+    fewer = {**plan, "markets": {k: v for k, v in plan["markets"].items() if k != "SYN-B"}}
+    bare = {k: v for k, v in fewer.items() if k != "plan_sha256"}
+    for bad, why in ((fewer, "改动"), (bare, "没有摘要"), ({**bare, "source": None}, "没有摘要"), ({**fewer, "plan_sha256": None}, "改动")):
+        with pytest.raises(ValueError, match=why):
+            build(tmp_path / "live", bad)
+    assert build(tmp_path / "live", plan)["plan"]["source"] == plan["source"]
+    by_hand = {k: v for k, v in bare.items() if k != "source"}
+    assert build(tmp_path / "live", by_hand)["plan"]["source"] is None

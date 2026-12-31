@@ -138,7 +138,7 @@ def test_g1_45_backup_metering_and_boundary_for_every_form_of_storage(tmp_path, 
         bench_compact.compact_segment(root, n)
         if form == "both":
             (root / "sealed" / f"{n}.jsonl").write_bytes(keep[n])
-    first, second = (bench.stage("backup_live", tmp_path, 0) for _ in range(2))
+    first, second = (bench.metered_backup(tmp_path) for _ in range(2))
     files = bench.members(first["path"])
     assert len(first["copies"]) == len(files) and first["reused"] == 0 and all(first["from"] <= a <= b <= first["to"] for a, b in first["copies"])
     assert second["copies"] == [] and second["reused"] == len(files) and bench.members(second["path"]) == files

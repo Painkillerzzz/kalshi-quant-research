@@ -71,8 +71,12 @@ def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str]
     late, now = set(), None
     for n in sorted(x for x in unregistered if member_ok(f"{part}/{x}")):
         first, segment = int(n.removesuffix(".jsonl").rsplit("-", 1)[1]), None
-        if part == "adopted" and (segment := adopted_segment(read_regular(root / part / n))[0]) in reader.segments:
-            continue
+        if part == "adopted":
+            segment, _, torn = adopted_segment(read_regular(root / part / n))
+            if segment in reader.segments:
+                continue
+            if torn and segment is None:
+                raise StoreFailed(f"接管原件 {n} 已受损，无法核对；原件须保留")
         if segment is None and first <= following:
             continue
         now = segment_names(root) if now is None else now

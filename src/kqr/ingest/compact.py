@@ -6,7 +6,6 @@
 """
 
 import argparse
-import fcntl
 import io
 import json
 import os
@@ -19,7 +18,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 from kqr.ingest.evidence import SHA
-from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PLAIN, StoreFailed, _fsync_dir, _parse, load_segment, mark, pack, private, read_regular, restores
+from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, load_segment, lock_file, mark, pack, private, read_regular, restores
 
 EVERY_S = 10.0
 
@@ -38,30 +37,8 @@ def _owned(path: Path, kind) -> None:
 
 def check_directory(root: Path) -> None:
     """确认是本系统的数据目录。在任何写入之前调用，路径填错时不改动任何东西。清单丢失不妨碍压缩。"""
-    for path in (root, *(root / d for d in ("open", "sealed", "adopted", "damaged", "blobs"))):
+    for path in (root, *(root / d for d in PARTS)):
         _owned(path, stat.S_ISDIR)
-
-
-def lock(path: Path, *, wait: bool):
-    """不截断、不跟随链接地打开锁文件并加锁。拿不到返回 None。"""
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    except OSError as e:
-        raise StoreFailed(f"{path.name} 无法作为锁文件打开（{type(e).__name__}）") from None
-    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
-        os.close(fd)
-        raise StoreFailed(f"{path.name} 不是独立的普通文件")
-    f = os.fdopen(fd, "r+b")
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            f.close()
-            return None
-    except BaseException:
-        f.close()
-        raise
-    return f
 
 
 def _check_segment(name: str, content: bytes) -> None:
@@ -170,14 +147,14 @@ def main(argv=None) -> int:
     held = []
     try:
         check_directory(root)
-        held.append(lock(root / "compact.lock", wait=a.watch))
+        held.append(lock_file(root / "compact.lock", wait=a.watch))
         if held[-1] is None:
             print("另一个压缩进程正在处理该目录", file=sys.stderr)
             return 1
         for tmp in (root / "sealed").glob(f"*{PACKING}"):  # 上次被强杀的残留。持锁之后才清理，因此不会碰到正在写的
             tmp.unlink(missing_ok=True)
         if a.undo:
-            held.append(lock(root / "writer.lock", wait=False))
+            held.append(lock_file(root / "writer.lock"))
             if held[-1] is None:
                 print("该目录正在录制，请先停录", file=sys.stderr)
                 return 1

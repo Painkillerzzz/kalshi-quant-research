@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import random
+import select
 import ssl
 import sys
 import threading
@@ -42,7 +43,7 @@ NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断
 
 # 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
 TRANSIENT = {1, 10, 18, 25, 27}
-ALREADY_SUBSCRIBED = 6
+ALREADY_SUBSCRIBED = 6  # 现行文档已不再使用：重复订阅改为回 ok。仍可能遇到，按无法判明处理
 MAX_DEGRADED_RETRY_S = 600.0  # 部分市场或辅助频道降级后，重试间隔逐次加倍的上限
 
 
@@ -177,6 +178,7 @@ class Recorder:
             "market_lifecycle_v2": {"channels": ["market_lifecycle_v2"]},  # 该频道不支持市场过滤
         }
         self._down: dict[str, _Down] = {}  # 本连接中降级的辅助频道
+        self._unsure, self._listing = False, None  # 重复订阅的回应判明不了归属，须列出现有订阅核对；及其命令 ID
         for channel, p in channels.items():
             pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
         flushed = checked = now()
@@ -203,6 +205,8 @@ class Recorder:
                 if down.due(now()) and all(c != channel for c, _ in pending.values()):
                     down.next(now(), self.degraded_retry_s)
                     pending[await self._send(ws, "subscribe", channels[channel])] = (channel, now() + self.ack_timeout_s)
+            if self._unsure:
+                self._unsure, self._listing = False, await self._send(ws, "list_subscriptions", {})
             if self.state.need_reconnect:
                 raise _EndSession("subscription_ended")
             if self._since_seal >= self.records_per_segment:
@@ -248,14 +252,16 @@ class Recorder:
     def _answer(self, text: str, pending: dict, connection: str) -> None:
         """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
 
-        形状不合格的确认与错误同样要有结论：标识不可读等于没有标识；错误码不可读时无从判断能否重试，按可重试处理，
-        次数由连续协议失败上限约束。
+        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，命令 ID 可以省略，给出则须是整数且与命令相符；
+        不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
         """
         try:
             msg = loads(text)
             kind, body = msg["type"], msg.get("msg")
         except (ValueError, KeyError, TypeError):
             return
+        if kind == "ok":
+            return self._confirmed(msg, body, pending, connection)
         if kind not in ("subscribed", "error"):
             return
         body = body if isinstance(body, dict) else {}
@@ -265,21 +271,51 @@ class Recorder:
                     del pending[c]
             return
         command = msg.get("id")
+        if kind == "subscribed" and (not self._auxiliary(body.get("sid")) or command is not None and not whole(command)):
+            return
         if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
             command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)
         if command not in pending:
             return
         channel, _ = pending[command]
-        if channel in self._down and (kind == "subscribed" and body.get("channel") == channel or kind == "error" and body.get("code") == ALREADY_SUBSCRIBED):
-            del pending[command]
-            self._regained("channel_recovered", connection, self._down.pop(channel), [channel])
+        if kind == "error" and channel != "orderbook_delta" and whole(body.get("code")) and body["code"] == ALREADY_SUBSCRIBED:
+            self._unsure = True
         elif kind == "error":
             del pending[command]
             code = body.get("code")
             self._channel_failed(channel, f"rejected_{code if whole(code) else 'unreadable'}", connection, stop=whole(code) and code not in TRANSIENT)
         elif body.get("channel") == channel:
-            del pending[command]
+            self._established(command, pending, connection)
+
+    def _auxiliary(self, sid: object) -> bool:
+        """可以是辅助频道的订阅标识：真正的整数，且不是盘口的那一个。"""
+        return whole(sid) and sid != self.state.sid
+
+    def _established(self, command: int, pending: dict, connection: str) -> None:
+        channel, _ = pending.pop(command)
+        if channel in self._down:
+            self._regained("channel_recovered", connection, self._down.pop(channel), [channel])
+
+    def _confirmed(self, msg: dict, body: object, pending: dict, connection: str) -> None:
+        """服务端已有该频道的订阅时（首次确认丢失后重试即是），重复订阅回 ok 而不是 subscribed，且可以不带订阅标识。
+
+        命令 ID 相符且带有合格的标识才算；命令相符而标识缺失或不合格的，列出现有订阅再定。判明之前保持降级，照常到期重试。
+        """
+        command = msg.get("id")
+        if not whole(command):
+            return
+        if command == self._listing and isinstance(body, list):
+            self._listing = None
+            present = {x["channel"] for x in body if isinstance(x, dict) and isinstance(x.get("channel"), str) and self._auxiliary(x.get("sid"))}
+            for c, (channel, _) in list(pending.items()):
+                if channel != "orderbook_delta" and channel in present:
+                    self._established(c, pending, connection)
+        elif command in pending and pending[command][0] != "orderbook_delta":
+            if self._auxiliary(msg.get("sid")):
+                self._established(command, pending, connection)
+            else:
+                self._unsure = True
 
     def _channel_failed(self, channel: str, why: str, connection: str, *, stop: bool = False) -> None:
         """盘口失败则结束连接；其他频道失败只降级、留痕并慢速重试。"""
@@ -315,42 +351,75 @@ class _Down:
         self.retry_at = now + min(MAX_DEGRADED_RETRY_S, base * 2**self.tries)
 
 
-_backlog: deque = deque(maxlen=500)  # 没能写出的提示。日志与数据可能同在一块写满的磁盘上，写不出日志不能影响录制，恢复后补报
+BACKLOG = 500
+DELIVER_S = 0.05
+_backlog: deque = deque()  # 没能写出的提示 [流, 剩余内容]。日志写满、对端不读都不能影响录制，之后补报
+_dropped = 0  # 积压超过上限而舍弃的条数
 _emitting = threading.Lock()
 
 
 def _emit(stream: str, text: str) -> None:
+    global _dropped
     with _emitting:
-        _backlog.append((stream, text))
+        if len(_backlog) >= BACKLOG:
+            del _backlog[1]  # 首条可能已写出一半，留着；从次早的舍弃
+            _dropped += 1
+        _backlog.append([stream, text + "\n"])
     deliver()
 
 
 def deliver() -> None:
-    """按次序写出积压的提示，写不动就留待下次。从不抛出写入错误。"""
+    """按次序写出积压的提示，写不动就留待下次。从不抛出写入错误，也不等待对端：至多占用 DELIVER_S。"""
+    global _dropped
     with _emitting:
-        while _backlog:
-            stream, text = _backlog[0]
+        end = time.monotonic() + DELIVER_S
+        while _backlog and time.monotonic() < end:
             try:
-                _write(getattr(sys, stream), text + "\n")
+                rest = _write(getattr(sys, _backlog[0][0]), _backlog[0][1])
             except (OSError, ValueError):
                 return
+            if rest:
+                if rest == _backlog[0][1]:
+                    return
+                _backlog[0][1] = rest  # 已写出的部分不再重写
+                continue
             _backlog.popleft()
+            if _dropped:
+                _backlog.appendleft(["stderr", _row("notices_dropped", "", f"提示积压过多，舍弃了较早的 {_dropped} 条") + "\n"])
+                _dropped = 0
 
 
-def _write(stream, text: str) -> None:
-    """绕过缓冲直接写。经缓冲写失败时，内容会滞留其中，此后每次写入与进程退出时都再次报错。"""
+def _write(stream, text: str | bytes) -> bytes:
+    """写出一段，返回没写出的部分。绕过缓冲：经缓冲写失败时，内容会滞留其中，此后每次写入与进程退出时都再次报错。
+
+    先问能否写，再写不超过 PIPE_BUF 的一段；可写的管道保证容得下这么多，因此不会卡住事件循环。
+    """
     raw = getattr(getattr(stream, "buffer", None), "raw", None)
     if raw is None:
-        print(text, end="", file=stream, flush=True)
-        return
-    data = text.encode()
-    while data:
-        data = data[raw.write(data) or 0 :]
+        print(text if isinstance(text, str) else text.decode(), end="", file=stream, flush=True)
+        return b""
+    data = text.encode() if isinstance(text, str) else text
+    if not _writable(raw):
+        return data
+    return data[raw.write(data[: select.PIPE_BUF]) or 0 :]
+
+
+def _writable(raw) -> bool:
+    try:
+        poll = select.poll()
+        poll.register(raw.fileno(), select.POLLOUT)
+        return bool(poll.poll(0))
+    except (OSError, ValueError, AttributeError):  # 不是真实文件
+        return True
+
+
+def _row(alert: str, name: str, reason: str) -> str:
+    row = {"alert": alert, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "subscription_id": name, "reason": reason}
+    return json.dumps(row, ensure_ascii=False)
 
 
 def _notice(alert: str, name: str, reason: str) -> None:
-    row = {"alert": alert, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "subscription_id": name, "reason": reason}
-    _emit("stderr", json.dumps(row, ensure_ascii=False))
+    _emit("stderr", _row(alert, name, reason))
 
 
 def _announce(name: str, error: BaseException) -> None:
