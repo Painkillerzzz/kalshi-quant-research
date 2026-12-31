@@ -43,7 +43,7 @@ install -m 600 <下载的私钥文件> ~/.kqr-key/private_key.pem && rm <下载�
 
 ## 3. 配置与自检
 
-示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数。
+示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数，`min_free_gb`（默认 5）为磁盘剩余下限，低于它即停止全部录制。
 
 ```bash
 mkdir -p ~/kqr-data && cp examples/live.json ~/kqr-data/live.json
@@ -119,6 +119,10 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 ```
 
 `ProcessType` 设为 `Interactive`，避免系统把后台任务降速。
+
+### 容器（没有 systemd）
+
+让容器的进程管理器运行同一条命令，非零退出后隔 60 秒重启，停止时发 `SIGTERM` 并至少等 60 秒。容器没有持久卷时，重建容器会丢失全部数据，须把备份定期送到容器之外。
 
 ## 5. 运行中
 

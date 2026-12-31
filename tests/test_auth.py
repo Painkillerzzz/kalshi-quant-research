@@ -411,6 +411,27 @@ def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, key
     assert opened(root) == ["SYNB-1#a", "SYNB-2#a"]
 
 
+def test_low_disk_space_stops_before_filling_the_disk(tmp_path, keys, monkeypatch):
+    import kqr.ingest.live as mod
+
+    ex, free = Exchange(), [50e9]
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))
+    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": free[0]}))
+
+    async def go():
+        async with ex.serving() as port:
+            c = await proven(port, load_signer(keys()))
+            with SegmentStore(tmp_path / "x", environment="synthetic") as s:
+                task = asyncio.ensure_future(Live(s, ReadClient(c.endpoint), c, LiveConfig.from_dict(CONFIG), **FAST).run())
+                await until(lambda: len(ex.shakes) == 2)
+                free[0] = 4e9
+                with pytest.raises(StoreFailed, match="低于下限"):
+                    await asyncio.wait_for(task, 5)
+        assert opened(tmp_path / "x") == ["SYNB-1#a", "SYNB-1#b"]  # 已录的照常封段
+
+    asyncio.run(go())
+
+
 def test_disk_failure_ends_the_whole_run(tmp_path, keys):
     ex = Exchange()
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))

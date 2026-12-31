@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from kqr.catalog.markets import PageError, market_rows
 from kqr.core.canonical import utc_ns
 from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
-from kqr.ingest.segments import SegmentStore
+from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.spot import spot_check
 from kqr.ingest.ws import CaptureStopped, Recorder, _announce, _NoRedirect, _notice, _quiet
 
@@ -36,6 +37,7 @@ class LiveConfig:
     snapshot_interval_s: float = 60
     spot_interval_s: float = 60
     retry_stopped_s: float = 300  # 一路停采后多久重新尝试
+    min_free_gb: float = 5  # 磁盘剩余低于此值即停止全部录制，不挤占同机的其他服务
 
     @classmethod
     def from_dict(cls, d) -> "LiveConfig":
@@ -47,7 +49,7 @@ class LiveConfig:
             raise ValueError("series 须为不重复的非空字符串列表")
         numbers = {k: v for k, v in d.items() if k != "series"}
         if any(isinstance(v, bool) or not isinstance(v, int | float) or not 0 < v < 86_400 for v in numbers.values()):
-            raise ValueError("各时长与份数须为正数，且小于一天")
+            raise ValueError("各数值须为正数，时长须小于一天")
         c = cls(tuple(series), **numbers)
         if not isinstance(c.copies, int) or c.copies > 4:
             raise ValueError("copies 须为 1 至 4 的整数")
@@ -69,6 +71,12 @@ def due(rows: list[dict], now_ns: int, config: LiveConfig) -> dict[str, list[str
         if opens - config.lead_s * NS <= now_ns < closes + config.linger_s * NS:
             out.setdefault(event, []).append(r["ticker"])
     return {e: sorted(set(m)) for e, m in out.items()}
+
+
+def require_space(directory: Path, config: LiveConfig) -> None:
+    free = shutil.disk_usage(directory).free / 1e9
+    if free < config.min_free_gb:
+        raise StoreFailed(f"磁盘剩余 {free:.1f} GB，低于下限 {config.min_free_gb} GB，停止录制")
 
 
 class Live:
@@ -94,6 +102,7 @@ class Live:
             n = 0
             while rounds is None or n < rounds:
                 n += 1
+                require_space(self.store.root, self.config)
                 for series in self.config.series:
                     await self._refresh(series)
                 await asyncio.wait([self._fatal], timeout=self.config.discovery_interval_s)
