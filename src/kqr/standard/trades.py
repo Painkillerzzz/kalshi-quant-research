@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import groupby
+from itertools import groupby, islice
 from pathlib import Path
 
 from kqr.core.canonical import ListDigest, fixed, loads
@@ -58,7 +58,7 @@ def _from_record(rec: dict):
             yield _identified(t["trade_id"], t["market_ticker"], t), _fact(t, t["market_ticker"], t["ts_ms"])
 
 
-FAN_IN = 16  # 同时归并的路数上限，也就是同时打开的临时文件数
+FAN_IN = 16  # 同时归并的路数上限。归并时打开的临时文件至多为这么多份输入，另加一份输出
 
 
 class _Sorted:
@@ -71,6 +71,12 @@ class _Sorted:
     def __init__(self, batch: int):
         self.batch, self._rows, self._levels, self._named = batch, set(), [], 0
         self._dir = tempfile.TemporaryDirectory(prefix="kqr-trades-")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
 
     def close(self) -> None:
         self._rows.clear()
@@ -114,14 +120,14 @@ class _Sorted:
             yield (row for row, _ in groupby(heapq.merge(*((tuple(json.loads(line)) for line in f) for f in files), extra)))
 
     def groups(self) -> Iterator[tuple[tuple, list]]:
-        """逐个主键给出其全部不同内容。可反复读取。"""
+        """逐个主键给出其内容，至多两份：一份即事实，两份即冲突，更多的不改变结论，也不读进内存。可反复读取。"""
         runs = [run for level in self._levels for run in level]  # 从小到大
         while len(runs) > FAN_IN:
             runs = [*runs[FAN_IN:], self._combine(runs[:FAN_IN])]
             self._levels = [[], runs]
         with self._merged(runs, sorted(self._rows)) as rows:
             for key, group in groupby(rows, lambda r: r[:-1]):
-                yield key, [r[-1] for r in group]
+                yield key, [r[-1] for r in islice(group, 2)]
 
 
 @dataclass(frozen=True)
