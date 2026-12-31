@@ -2,6 +2,7 @@
 
 import json
 import random
+import shutil
 
 import pytest
 from helpers import snapshot
@@ -227,7 +228,7 @@ def test_command_output_is_the_same_for_any_number_of_processes(tmp_path, capsys
     (tmp_path / "plan.json").write_text(json.dumps(plan_for(rows, rng)))
     for jobs in ("1", "3"):
         assert main(["--data-dir", str(tmp_path / "d"), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / f"{jobs}.json"), "--jobs", jobs]) == 0
-        effort = json.loads(capsys.readouterr().err.split("读取量：")[1])
+        effort = json.loads(capsys.readouterr().err.split("读取量）：")[1])
         assert sum(effort["reads"].values()) == effort["segments"] > 0 and effort["stored_bytes"] > 0  # 读取量随进程数变化，只在标准错误输出
     assert (tmp_path / "1.json").read_bytes() == (tmp_path / "3.json").read_bytes()
 
@@ -372,16 +373,75 @@ def test_the_reported_reads_are_the_real_ones(tmp_path, monkeypatch, pools, segm
     plan = {"start_ns": 0, "end_ns": 8 * S, "markets": {m: [[0, 8 * S]] for m in MARKETS}}
     texts = {json.dumps(scanned(tmp_path / "d", pool, plan, damages)[0]) for pool in pools}
     assert len(texts) == 1
-    size = [len((tmp_path / "d" / "sealed" / f"{n}.jsonl").read_bytes()) for n in names]
-    assert compact(tmp_path / "d", set())[0] == 3
-    seen, stored = [], parallel._stored
+    sealed = lambda: [next((tmp_path / "d" / "sealed").glob(f"{n}*")).stat().st_size for n in names]  # noqa: E731
+    seen, stored, plain = [], parallel._stored, sealed()
     monkeypatch.setattr(parallel, "_stored", lambda root, name: seen.append(name) or stored(root, name))
     monkeypatch.setattr(SegmentReader, "segment", unread)
-    for jobs, expected in ((1, one), (3, three)):
+    for form in ("原文", "压缩"):
+        if form == "压缩":
+            assert compact(tmp_path / "d", set())[0] == 3
+            assert all(a < b for a, b in zip(sealed(), plain))
+        for jobs, expected in ((1, one), (3, three)):
+            seen.clear()
+            report, _, scan = scanned(tmp_path / "d", Pool(jobs), plan, damages)  # 不启动进程，按同样的分组在本进程执行，才数得到读取
+            assert json.dumps(report) in texts
+            assert [seen.count(n) for n in names] == [scan.reads[n] for n in names] == expected
+            assert scan.effort() == {
+                "segments": 3,
+                "reads": {n: expected.count(n) for n in set(expected)},
+                "stored_bytes": sum(n * b for n, b in zip(expected, sealed())),
+                "content_bytes": sum(n * b for n, b in zip(expected, plain)),
+            }
+
+
+def test_bytes_are_counted_as_found_when_segments_are_compressed_midway(tmp_path, monkeypatch, pools):
+    """首遍读原文，此后每次读到的都是压缩文件：字节数按每次实际读到的计，不按首遍的大小推算，也没有额外的核对读取。"""
+    plan, damages = {"start_ns": 0, "end_ns": 8 * S, "markets": {"SYN-A": [[0, 8 * S]]}}, [{"name": "x", "start_ns": 4 * S, "end_ns": 4 * S + 1}]
+    seen, stored = [], parallel._stored
+
+    def watched(root, name):
+        found = stored(root, name)
+        seen.append(len(found[0]))
+        return found
+
+    monkeypatch.setattr(parallel, "_stored", watched)  # 只数得到本进程内的读取，另起的进程与它逐字节对照
+    efforts = []
+    for i, pool in enumerate([Pool(1), Pool(3), *pools]):
+        root, rest = tmp_path / str(i), []
+        reader = stored_as(root, BACKWARDS)
+        expected = quality_report(reader.records, plan, damages)
+        size = lambda r=root, names=reader.segments: [next((r / "sealed").glob(f"{n}*")).stat().st_size for n in names]  # noqa: E731
         seen.clear()
-        report, _, scan = scanned(tmp_path / "d", Pool(jobs), plan, damages)  # 不启动进程，按同样的分组在本进程执行，才数得到读取
-        assert json.dumps(report) in texts
-        assert [seen.count(n) for n in names] == [scan.reads[n] for n in names] == expected
-        effort = scan.effort()
-        assert effort["content_bytes"] == sum(n * b for n, b in zip(expected, size)) and effort["segments"] == 3
-        assert effort["reads"] == {n: expected.count(n) for n in set(expected)}
+        scan = Scan(pool, reader, 0, 8 * S, rest.append, lambda _: None)
+        list(scan.evidence())
+        plain = size()
+        assert compact(root, set())[0] == 3
+        packed = size()
+        assert quality_report(unread, plan, damages, scan.verdicts(), lambda r=rest: iter(r), scan) == expected
+        assert [scan.reads[n] for n in reader.segments] == [3, 5, 2]
+        assert scan.effort()["stored_bytes"] == sum(plain) + 2 * packed[0] + 4 * packed[1] + packed[2]
+        assert scan.effort()["content_bytes"] == 3 * plain[0] + 5 * plain[1] + 2 * plain[2]
+        if i < 2:
+            assert (len(seen), sum(seen)) == (10, scan.effort()["stored_bytes"])
+        efforts.append(scan.effort()["reads"])
+    assert efforts == [{2: 1, 3: 1, 5: 1}] * 4
+
+
+def test_the_command_reports_the_same_when_segments_are_compressed_midway(tmp_path, monkeypatch):
+    """压缩替换发生在两阶段之间时，业务报告及其摘要不变。"""
+    rng = random.Random(5)
+    rows = tape(rng, 200)
+    plan = plan_for(rows, rng)
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        for i, r in enumerate(rows):
+            s.append(r)
+            if i % 50 == 49:
+                s.seal()
+    expected, verdicts = build(tmp_path / "d", plan), Scan.verdicts
+    copies = {jobs: tmp_path / f"copy{jobs}" for jobs in (1, 3)}
+    for c in copies.values():
+        shutil.copytree(tmp_path / "d", c)
+    for jobs, root in copies.items():
+        done = []
+        monkeypatch.setattr(Scan, "verdicts", lambda self, r=root, d=done: d.append(compact(r, set())[0]) or verdicts(self))
+        assert build(root, plan, jobs=jobs) == expected and done[0] > 0

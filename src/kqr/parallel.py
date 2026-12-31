@@ -20,7 +20,7 @@ from pathlib import Path
 
 from kqr.core.canonical import sha256
 from kqr.ingest.evidence import summary
-from kqr.ingest.segments import PACKED_HEAD, SegmentReader, load_segment, open_segment, read_sealed
+from kqr.ingest.segments import PACKED_HEAD, SegmentReader, open_segment, read_sealed, restored
 from kqr.standard.continuity import FrameVerdicts, _frame_key, _frame_market, group_verdicts
 from kqr.standard.quality import Connections, _Lane, _replay
 from kqr.standard.trades import may_trade
@@ -62,7 +62,8 @@ class Pool:
 class Part:
     """一段的摘要。"""
 
-    size: tuple  # 存放的字节数与原文的字节数
+    size: int  # 存放的字节数
+    content: int  # 原文的字节数
     stored: str  # 核对时所读文件的摘要，再次读取时据此确认没有变化
     evidence: tuple  # 见 evidence.summary
     others: list  # 推送帧以外的全部记录
@@ -83,11 +84,11 @@ def _stored(root: Path, name: str) -> tuple[bytes, bool]:
 
 def scan(root: Path, name: str, start: int, end: int) -> Part:
     stored, packed = _stored(root, name)
-    out = Part((len(stored), 0), sha256(stored), (), [], [], {}, set(), None, [], {}, False)
+    out = Part(len(stored), 0, sha256(stored), (), [], [], {}, set(), None, [], {}, False)
     low = high = None
 
     def sized(n):
-        out.size = len(stored), n
+        out.content = n
 
     def rows():
         nonlocal low, high
@@ -125,14 +126,16 @@ def scan(root: Path, name: str, start: int, end: int) -> Part:
     return out
 
 
-def _again(root: Path, name: str, known: str, wanted):
+def _again(root: Path, name: str, known: str, wanted, used: list):
     """再次读取已核对过的段，给出其中属于所需连接的推送帧，以及全部其他记录。
 
-    存放的字节与核对时相同即不再逐行核对；期间恰被压缩替换的，按段名重新核对。不需要的帧不解析，这是第二遍快的原因。
+    存放的字节与核对时相同即不再逐行核对；期间恰被压缩替换的，由读到的字节还原后按段名重新核对。
+    不需要的帧不解析，这是第二遍快的原因。used 收下这一次读到的存放字节数，每次调用恰好整段读取一次。
     """
     stored, packed = _stored(root, name)
+    used.append(len(stored))
     if sha256(stored) != known:
-        lines = BytesIO(load_segment(root, name))
+        lines = BytesIO(restored(name, stored, packed))
     elif packed:
         lines = BytesIO(lzma.decompress(stored))
         if lines.readline() != PACKED_HEAD:
@@ -150,19 +153,23 @@ def _again(root: Path, name: str, known: str, wanted):
         yield {**rec, **extra, "raw_ref": f"{name}:{i}"}
 
 
-def _keys_up_to(root: Path, name: str, known: str, limits: dict) -> set:
-    keys = (_frame_key(r) for r in _again(root, name, known, {s[2] for s in limits}))
-    return {k for k in keys if k and k[4] <= limits.get(k[:4], k[4] - 1)}
+def _keys_up_to(root: Path, name: str, known: str, limits: dict) -> tuple[set, int]:
+    used = []
+    keys = (_frame_key(r) for r in _again(root, name, known, {s[2] for s in limits}, used))
+    return {k for k in keys if k and k[4] <= limits.get(k[:4], k[4] - 1)}, sum(used)
 
 
-def _collect(root: Path, name: str, known: str, keys: set) -> list:
-    return [(key, (r["raw_sha256"], r["raw_ref"], _frame_market(r), r["received_at_ns"], r["ingest_seq"]))
-            for r in _again(root, name, known, {k[2] for k in keys}) if (key := _frame_key(r)) in keys]  # fmt: skip
+def _collect(root: Path, name: str, known: str, keys: set) -> tuple[list, int]:
+    used = []
+    rows = [(key, (r["raw_sha256"], r["raw_ref"], _frame_market(r), r["received_at_ns"], r["ingest_seq"]))
+            for r in _again(root, name, known, {k[2] for k in keys}, used) if (key := _frame_key(r)) in keys]  # fmt: skip
+    return rows, sum(used)
 
 
-def _advance(root: Path, segments: list, mine: set, connections: list, *args) -> list:
-    records = lambda: (r for name, known in segments for r in _again(root, name, known, mine))  # noqa: E731
-    return [(i, lane) for i, lane in enumerate(_replay(records, connections, *args, mine=mine)) if lane is not None]
+def _advance(root: Path, segments: list, mine: set, connections: list, *args) -> tuple[list, int]:
+    used = []
+    records = lambda: (r for name, known in segments for r in _again(root, name, known, mine, used))  # noqa: E731
+    return [(i, lane) for i, lane in enumerate(_replay(records, connections, *args, mine=mine)) if lane is not None], sum(used)
 
 
 class Scan:
@@ -174,7 +181,8 @@ class Scan:
         self._sinks = others, trades
         self._parts = {}  # 段名 → 去掉记录本身的摘要
         self._connections = Connections()
-        self.reads = Counter()  # 段名 → 读取次数，含核对那一次
+        self.reads = Counter()  # 段名 → 整段读取次数，含核对那一次
+        self.stored_bytes = 0  # 历次整段读取时文件的实际字节数之和，期间被压缩替换的按替换后的大小计
 
     def evidence(self):
         """供 verify_evidence 逐段核对；同时完成第一遍。"""
@@ -192,6 +200,7 @@ class Scan:
             part.others = part.trades = part.steps = None
             self._parts[name] = part
             self.reads[name] += 1
+            self.stored_bytes += part.size
             yield name, part.evidence
 
     def verdicts(self) -> FrameVerdicts:
@@ -208,8 +217,9 @@ class Scan:
             suspects |= part.suspects
             for s, (_, _, top) in part.streams.items():
                 highest[s] = max(highest.get(s, top), top)
-        for keys in self.pool.map(_keys_up_to, flagged):
+        for keys, used in self.pool.map(_keys_up_to, flagged):
             suspects |= keys
+            self.stored_bytes += used
         by_stream = {}
         for key in suspects:
             by_stream.setdefault(key[:4], []).append(key)
@@ -220,7 +230,8 @@ class Scan:
                 tasks.append((self.reader.root, name, part.stored, keys))
                 self.reads[name] += 1
         groups = {}
-        for rows in self.pool.map(_collect, tasks):
+        for rows, used in self.pool.map(_collect, tasks):
+            self.stored_bytes += used
             for key, row in rows:
                 groups.setdefault(key, []).append(row)
         return group_verdicts(groups)
@@ -236,8 +247,10 @@ class Scan:
             for e in ends[: bisect_right(ends, low - 1)]:
                 following[e] = min(following[e], low)
             if inside := [e for e in ends if low <= e < high]:
-                times = [r.get("received_at_ns") or 0 for r in _again(self.reader.root, name, part.stored, part.frames)]
+                used = []
+                times = [r.get("received_at_ns") or 0 for r in _again(self.reader.root, name, part.stored, part.frames, used)]
                 self.reads[name] += 1
+                self.stored_bytes += sum(used)
                 for e in inside:
                     following[e] = min(following[e], min(t for t in times if t > e))
         windows = [(d["name"], self.start, self.end) if d["start_ns"] is None else (d["name"], d["start_ns"], following[d["end_ns"]]) for d in damages]
@@ -261,10 +274,17 @@ class Scan:
         tasks = [(self.reader.root, [(n, p.stored) for n, p in self._parts.items() if p.opens or not mine.isdisjoint(p.frames)], mine, connections, frozenset(planned), spots, slim, start, end)
                  for _, mine in groups if mine]  # fmt: skip
         self.reads.update(name for t in tasks for name, _ in t[1])
-        found = dict(x for lanes in self.pool.map(_advance, tasks) for x in lanes)
+        found = {}
+        for lanes, used in self.pool.map(_advance, tasks):
+            found.update(lanes)
+            self.stored_bytes += used
         return [found[i] for i in sorted(found)]
 
     def effort(self) -> dict:
-        """实际读取量。随进程数与分组而变，因此不进报告。期间恰被压缩替换的段会多核对一次，这里不计。"""
-        size = lambda i: sum(n * self._parts[name].size[i] for name, n in self.reads.items())  # noqa: E731
-        return {"segments": len(self._parts), "reads": dict(sorted(Counter(self.reads.values()).items())), "stored_bytes": size(0), "content_bytes": size(1)}
+        """整段读取的次数与字节数。随进程数、分组与存放形态而变，因此不进报告。
+
+        只计对已封段的整段读取：不含建目录时的段头预读、清单、对象、损坏文件与接管记录的核对，也不是操作系统的物理磁盘读取量。
+        content_bytes 按原文大小乘次数计，段的原文由段名决定，不会改变。
+        """
+        content = sum(n * self._parts[name].content for name, n in self.reads.items())
+        return {"segments": len(self._parts), "reads": dict(sorted(Counter(self.reads.values()).items())), "stored_bytes": self.stored_bytes, "content_bytes": content}

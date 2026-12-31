@@ -152,7 +152,11 @@ def load_segment(root: Path, name: str) -> bytes:
     """原文，已按段名核对。"""
     f, packed = open_segment(root, name)
     with f:
-        stored = f.read()
+        return restored(name, f.read(), packed)
+
+
+def restored(name: str, stored: bytes, packed: bool) -> bytes:
+    """由段文件存放的字节还原原文，按段名核对。"""
     content = unpack(stored) if packed else stored
     if sha256(content) != name:
         raise StoreFailed(f"段文件 {name[:12]} 摘要不符")

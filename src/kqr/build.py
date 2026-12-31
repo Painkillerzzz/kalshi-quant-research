@@ -70,7 +70,7 @@ def _plan_source(plan: dict, reader) -> dict:
 
 
 def build(root: Path, plan: dict, *, batch: int = 200_000, jobs: int = 1, effort=None) -> dict:
-    """batch 为逐笔归并在内存中的条数，jobs 为进程数，都只影响耗时、内存与临时文件，不影响结果。effort 接收实际读取量。出错时不留临时文件。"""
+    """batch 为逐笔归并在内存中的条数，jobs 为进程数，都只影响耗时、内存与临时文件，不影响结果。effort 接收已封段的整段读取量。出错时不留临时文件。"""
     with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch, Pool(jobs) as pool:
         return _build(root, plan, batch, Path(scratch), pool, effort)
 
@@ -173,7 +173,7 @@ def main(argv=None) -> int:
         return 1
     if unlisted := result["external"].get("unlisted_products"):
         print(f"警告：{len(unlisted)} 份日报没有对应的产品列表，可能由早期版本采集，该目录的日报覆盖未知", file=sys.stderr)
-    print(f"读取量：{json.dumps(efforts[0])}", file=sys.stderr)
+    print(f"已封段整段读取量（不含段头预读、对象与损坏文件的核对，非物理磁盘读取量）：{json.dumps(efforts[0])}", file=sys.stderr)
     t = result["quality"]["total"]
     print(f"build_sha256={result['build_sha256']} coverage_ppm={t['coverage_ppm']} unknown_gap_ns={t['unknown_gap_ns']} damaged={len(result['damaged'])}")
     return 0
