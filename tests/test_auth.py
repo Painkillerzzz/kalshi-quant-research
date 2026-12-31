@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 import logging
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -149,6 +151,7 @@ class Exchange:
     def __init__(self, key=ED_KEY, scopes=("read",)):
         self.key, self.scopes, self.rows = key, list(scopes), []
         self.rest, self.shakes, self.commands = [], [], []
+        self.spoil = lambda series, body: body  # 目录响应正文 → 实际发出的正文
         self.refuse = lambda n: None  # 第 n 次握手 → 状态码、(状态码, 头) 或 None
 
     def signed(self, headers, path):
@@ -178,7 +181,8 @@ class Exchange:
             else:
                 series = dict(parse_qsl(u.query))["series_ticker"]
                 body = {"markets": [r for r in self.rows if r["ticker"].startswith(series)], "cursor": ""}
-            body = json.dumps(body)
+                body = self.spoil(series, json.dumps(body))
+            body = body if isinstance(body, str) else json.dumps(body)
         r = conn.respond(HTTPStatus(status), body)
         for k, v in extra.items():
             r.headers[k] = v
@@ -199,6 +203,10 @@ class Exchange:
             for m in p.get("market_tickers", names):
                 seq += 1
                 await ws.send(json.dumps(snapshot(seq, m)))
+
+    def subscribed(self):
+        """已发出盘口订阅的连接数。此时客户端必已记下 ws_open；握手完成时则未必。"""
+        return sum(c["cmd"] == "subscribe" and c["params"]["channels"] == ["orderbook_delta"] for c in self.commands)
 
     def list(self, *events):
         """(事件, [市场], 开盘偏移秒, 收盘偏移秒)"""
@@ -405,7 +413,7 @@ def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, key
         assert not live.lanes["SYNB-1#a"][2].done()
         ex.refuse = lambda n: 307 if n == 2 else None
         ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60), ("SYNB-2", ["SYNB-2-T"], -60, 60))
-        await until(lambda: len(ex.shakes) == 3 and len(live.lanes) == 2)
+        await until(lambda: len(live.lanes) == 2 and ex.subscribed() == 2)
 
     root = live_run(tmp_path, keys, ex, steps, copies=1, retry_stopped_s=0.2)
     assert opened(root) == ["SYNB-1#a", "SYNB-2#a"]
@@ -433,38 +441,53 @@ def test_low_disk_space_only_reminds(tmp_path, keys, monkeypatch, capsys):
     assert [x["alert"] for x in notices(capsys)] == ["disk_low", "disk_low"]  # 同一次不足只提醒一次
 
 
-def test_full_disk_waits_for_space_then_resumes_in_the_same_directory(tmp_path, keys, monkeypatch, capsys):
-    """写满：已落盘的记录一条不少，中断期间没有记录，清理后自动接续，不需要重启进程。"""
+def full_error(kind):
+    if kind == "sqlite_full":
+        e = sqlite3.OperationalError("database or disk is full")
+        e.sqlite_errorcode = sqlite3.SQLITE_FULL
+        return e
+    return OSError(getattr(errno, kind), kind)
+
+
+def outage(tmp_path, keys, monkeypatch, *, error, free, pauses, log_fails=False, times=1):
+    """录制中途写盘开始报错；pauses(次数, 状态) 在每次等待时调用，由它决定何时清理。返回数据目录与状态。"""
     import kqr.ingest.live as mod
     import kqr.ingest.segments as seg
+    import kqr.ingest.ws as ws
 
-    ex, state, real = Exchange(), {"full": False, "waits": 0}, seg.sync
+    ex, state, real, write = Exchange(), {"full": False, "waits": 0, "runs": 0, "kept": {}}, seg.sync, ws._write
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    root = tmp_path / "out"
 
     def sync(fd):
         if state["full"]:
-            raise OSError(28, "No space left on device")
+            raise full_error(error)
         real(fd)
 
-    monkeypatch.setattr(seg, "sync", sync)
-    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": 0 if state["full"] else 50e9}))
-    root = tmp_path / "out"
+    def emit(stream, text):
+        if state["full"] and log_fails:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write(stream, text)
 
-    def pause(_):  # 代替等待：第三次检查时用户已清理
+    def pause(stop, seconds):
         state["waits"] += 1
-        if state["waits"] == 1:
-            state["kept"] = [json.loads(x)["ingest_seq"] for p in (root / "open").glob("*.jsonl") for x in p.read_text().splitlines()[1:]]
-        elif state["waits"] == 3:
-            state["full"] = False
+        for p in (root / "open").glob("*.jsonl"):  # 已完整落盘的行，连同内容一起记下
+            state["kept"] |= {json.loads(x)["ingest_seq"]: x for x in p.read_text().splitlines()[1:] if x.endswith("}")}
+        pauses(state["waits"], state, stop)
 
-    monkeypatch.setattr(mod.time, "sleep", pause)
+    monkeypatch.setattr(seg, "sync", sync)
+    monkeypatch.setattr(ws, "_write", emit)
+    monkeypatch.setattr(mod, "_pause", pause)
+    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": free if state["full"] else 50e9}))
 
     async def until_signal(live):  # 主线程之外不能装信号处理，改为按进度停止
-        shakes = len(ex.shakes)
+        state["runs"] += 1
+        want = ex.subscribed() + 2
         task = asyncio.ensure_future(live.run())
+        done = lambda: ex.subscribed() == want and all(r._recovered for r in live._recorders.values()) and not live._resuming  # noqa: E731
         try:
-            await asyncio.wait([task, waiting := asyncio.ensure_future(until(lambda: len(ex.shakes) == shakes + 2 and len(ex.commands) >= 6 + 3 * shakes))], return_when=asyncio.FIRST_COMPLETED)
-            if shakes == 0:
+            await asyncio.wait([task, waiting := asyncio.ensure_future(until(done))], return_when=asyncio.FIRST_COMPLETED)
+            if state["runs"] <= times:
                 state["full"] = True
                 await asyncio.wait_for(task, 5)
         finally:
@@ -480,29 +503,201 @@ def test_full_disk_waits_for_space_then_resumes_in_the_same_directory(tmp_path, 
             await asyncio.wait_for(asyncio.to_thread(mod._record, root, "synthetic", CONFIG, ReadClient(c.endpoint), c, LiveConfig.from_dict(CONFIG)), 15)
 
     asyncio.run(go())
-    assert [x["alert"] for x in notices(capsys) if x["alert"].startswith("disk")] == ["disk_full", "disk_recovered"] and state["waits"] == 3
-    reader = SegmentReader(root)
-    seqs = [r["ingest_seq"] for r in reader.records()]
-    assert seqs == list(range(len(seqs))) and set(state["kept"]) <= set(seqs) and state["kept"]
-    assert not reader.damaged_spans() and not reader.unsealed and sorted(opened(root)) == ["SYNB-1#a"] * 2 + ["SYNB-1#b"] * 2
+    return root, state
 
 
-def test_other_storage_failures_still_exit(tmp_path, keys, monkeypatch):
+def clean_at(n):
+    def pauses(waits, state, stop):
+        if waits % n == 0:
+            state["full"] = False
+
+    return pauses
+
+
+def disk_notices(capsys):
+    return [x["alert"] for x in notices(capsys) if x["alert"] in ("disk_full", "disk_recovered", "feed_recovered")]
+
+
+@pytest.mark.parametrize("free", [0, 50e9])
+@pytest.mark.parametrize("error", ["ENOSPC", "EDQUOT", "sqlite_full"])
+@pytest.mark.parametrize("log_fails", [False, True])
+def test_full_disk_waits_then_resumes_in_the_same_directory(tmp_path, keys, monkeypatch, capsys, error, free, log_fails):
+    """空间、配额或 inode 用尽都等待，与剩余容量高低无关；日志同时写不出也一样。清理后自动接续，已落盘的内容逐字不变。"""
+    root, state = outage(tmp_path, keys, monkeypatch, error=error, free=free, pauses=clean_at(3), log_fails=log_fails)
+    assert disk_notices(capsys) == ["disk_full", "disk_recovered", "feed_recovered"] and state["runs"] == 2 and state["waits"] == 3
+    rows = list(SegmentReader(root).records())
+    assert [r["ingest_seq"] for r in rows] == list(range(len(rows))) and state["kept"]
+    stored = {json.loads(x)["ingest_seq"]: x for p in (root / "sealed").iterdir() for x in p.read_text().splitlines()[1:]}
+    assert state["kept"].items() <= stored.items()
+    (event,) = [r for r in rows if r["kind"] == "storage_event"]
+    opens = [r for r in rows if r["kind"] == "ws_open"]
+    assert sorted(r["subscription_id"] for r in opens) == ["SYNB-1#a"] * 2 + ["SYNB-1#b"] * 2
+    # 中断前最后一条盘口帧起，到恢复后首个快照止，任一路都不得算作有效
+    before = max(r["received_at_ns"] for r in rows if r["kind"] == "ws_frame" and r["ingest_seq"] < event["ingest_seq"])
+    after = min(r["received_at_ns"] for r in rows if "orderbook_snapshot" in r.get("raw", "") and r["ingest_seq"] > event["ingest_seq"])
+    q = quality_report(rows, {"start_ns": before, "end_ns": after, "markets": {"SYNB-1-T": [[before, after]]}})
+    assert q["total"]["coverage_ppm"] == 0 and before < event["interrupted_at_ns"] < event["received_at_ns"] < after
+
+
+def test_disk_filling_up_again_waits_again(tmp_path, keys, monkeypatch, capsys):
+    root, state = outage(tmp_path, keys, monkeypatch, error="ENOSPC", free=0, pauses=clean_at(2), times=2)
+    assert disk_notices(capsys) == ["disk_full", "disk_recovered", "feed_recovered"] * 2 and state["runs"] == 3
+    seqs = [r["ingest_seq"] for r in SegmentReader(root).records()]
+    assert seqs == list(range(len(seqs))) and state["kept"].keys() <= set(seqs)
+
+
+def test_waiting_for_space_can_be_stopped(tmp_path, keys, monkeypatch, capsys):
+    def pauses(waits, state, stop):
+        if waits == 2:
+            stop.set()
+
+    _, state = outage(tmp_path, keys, monkeypatch, error="ENOSPC", free=0, pauses=pauses, log_fails=True)
+    assert state["waits"] == 2 and state["runs"] == 1
+
+
+def test_torn_line_is_trimmed_and_the_rest_kept(tmp_path):
+    """写满常留下半行：接管时截去半行，之前的内容不变。"""
+    from kqr.ingest.live import _prove
+
+    s = SegmentStore(tmp_path, environment="synthetic")
+    for n in range(3):
+        s.append({"kind": "note", "n": n})
+    s.flush()
+    whole = s._path.read_bytes()
+    with open(s._path, "ab") as f:
+        f.write(b'{"kind":"note","n":3')
+    s._file.close(), s.db.close(), s._lock.close()
+    with SegmentStore(tmp_path, environment="synthetic") as again:
+        _prove(again, 1, "x")
+    first = SegmentReader(tmp_path).segments[0]
+    assert (tmp_path / "sealed" / f"{first}.jsonl").read_bytes() == whole
+    assert [r["kind"] for r in SegmentReader(tmp_path).records()] == ["note"] * 3 + ["storage_event"]
+
+
+def sqlite_error(code):
+    e = sqlite3.DatabaseError("x")
+    e.sqlite_errorcode = code
+    return e
+
+
+@pytest.mark.parametrize("cause", [OSError(errno.EIO, "I/O error"), sqlite_error(sqlite3.SQLITE_CORRUPT), sqlite_error(sqlite3.SQLITE_IOERR), None])
+@pytest.mark.parametrize("free", [0, 50e9])
+def test_other_storage_failures_exit_even_when_space_is_low(tmp_path, keys, monkeypatch, cause, free):
     import kqr.ingest.live as mod
 
     async def broken(live):
-        raise StoreFailed("写盘失败")
+        try:
+            raise OSError(errno.ENOSPC, "此前另一处写满")  # 只是先后发生，不是原因
+        except OSError:
+            raise StoreFailed("写盘失败") from cause
 
     monkeypatch.setattr(mod, "_until_signal", broken)
+    monkeypatch.setattr(mod.shutil, "disk_usage", lambda p: type("U", (), {"free": free}))
     ex = Exchange()
 
     async def go():
         async with ex.serving() as port:
             c = await proven(port, load_signer(keys()))
-            with pytest.raises(StoreFailed):
-                await asyncio.to_thread(mod._record, tmp_path / "x", "synthetic", CONFIG, ReadClient(c.endpoint), c, LiveConfig.from_dict(CONFIG))
+            args = "synthetic", CONFIG, ReadClient(c.endpoint), c, LiveConfig.from_dict(CONFIG)
+            with pytest.raises(StoreFailed, match="写盘失败"):
+                await asyncio.to_thread(mod._record, tmp_path / "x", *args)
+            with SegmentStore(tmp_path / "x", environment="synthetic"), pytest.raises(StoreFailed, match="另一个写进程"):
+                await asyncio.to_thread(mod._record, tmp_path / "x", *args)
 
     asyncio.run(go())
+
+
+def test_first_failure_is_the_reported_one(tmp_path):
+    s = SegmentStore(tmp_path, environment="synthetic")
+    s.append({"kind": "note"})
+    with pytest.raises(StoreFailed), pytest.MonkeyPatch.context() as m:
+        m.setattr("kqr.ingest.segments.sync", lambda fd: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")))
+        s.flush()
+    with pytest.raises(StoreFailed, match="I/O error") as e:
+        s.append({"kind": "note"})
+    assert e.value.__cause__.errno == errno.EIO and not durable.out_of_space(e.value)
+    s.close()
+
+
+def test_unwritable_log_is_kept_and_written_later(monkeypatch, tmp_path):
+    """真实的缓冲流：写失败的内容不得滞留在缓冲里再次报错，恢复后按次序补齐且不重复。"""
+    import io
+
+    import kqr.ingest.ws as ws
+
+    class Raw(io.RawIOBase):
+        full, data = True, b""
+
+        def writable(self):
+            return True
+
+        def write(self, b):
+            if self.full:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            self.data += bytes(b[:7])  # 每次只写进一部分
+            return min(len(b), 7)
+
+    raw = Raw()
+    stream = io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8", line_buffering=True)
+    monkeypatch.setattr(ws.sys, "stderr", stream)
+    ws._notice("disk_full", "", "甲")
+    ws._notice("disk_low", "", "乙")
+    stream.flush()
+    raw.full = False
+    ws.deliver()
+    assert [json.loads(x)["reason"] for x in raw.data.decode().splitlines()] == ["甲", "乙"] and not ws._backlog
+
+
+# ---- 坏目录 ----
+
+
+@pytest.mark.parametrize("bad", ["", '{"markets": [', "[]", '{"markets": [], "cursor": ""}', '{"markets": [{"ticker": "SYNB-1-T"}], "cursor": ""}', "[" * 100_000])
+def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, bad):
+    ex = Exchange()
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2"], -60, 600))
+
+    async def steps(live):
+        await until(lambda: ex.subscribed() == 4)
+        tasks = {n: t for n, (*_, t) in live.lanes.items()}
+        ex.spoil, seen = lambda series, body: bad if series == "SYNB" else body, len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 12)
+        ex.spoil, seen = lambda series, body: body, len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 12)
+        assert {n: t for n, (*_, t) in live.lanes.items()} == tasks and not any(t.done() for t in tasks.values())
+        ex.spoil = lambda series, body: '{"markets": [], "cursor": ""}' if series == "SYNB" else body
+        for r in live._known["SYNB"].values():  # 真正到期：原定收盘已过保留期
+            r["close_time"] = iso(time.time_ns() - 60 * NS)
+        await until(lambda: set(live.lanes) == {"SYNW-D#a", "SYNW-D#b"})
+        assert not any(t.done() for n, t in tasks.items() if n.startswith("SYNW"))
+
+    root = live_run(tmp_path, keys, ex, steps)
+    assert sorted(opened(root)) == ["SYNB-1#a", "SYNB-1#b", "SYNW-D#a", "SYNW-D#b"]
+    alerts = [x["alert"] for x in notices(capsys)]
+    assert alerts[0] == ("discovery_shrunk" if bad.startswith('{"markets": []') else "discovery_failed") and alerts.count(alerts[0]) <= 2
+
+
+def test_partial_catalog_and_early_close(tmp_path, keys, capsys):
+    """少了一个市场时照录并提示一次；目录给出更早的收盘时间则据此结束；分组改变须留存。"""
+    ex = Exchange()
+    ex.list(("SYNW-1", ["SYNW-1-A"], -60, 600), ("SYNW-2", ["SYNW-2-A"], -60, 600))
+
+    async def steps(live):
+        await until(lambda: ex.subscribed() == 2)
+        ex.list(("SYNW-2", ["SYNW-2-A"], -60, 600))
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 8)
+        assert set(live.lanes) == {"SYNW-1#a", "SYNW-2#a"}
+        ex.list(("SYNW-1", ["SYNW-1-A"], -60, -30), ("SYNW-2", ["SYNW-2-A"], -60, 600))
+        await until(lambda: set(live.lanes) == {"SYNW-2#a"})
+        ex.rows[1]["event_ticker"] = "SYNW-9"
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 6)
+        assert set(live.lanes) == {"SYNW-2#a"}
+
+    root = live_run(tmp_path, keys, ex, steps, copies=1, series=["SYNW"])
+    assert [x["alert"] for x in notices(capsys)] == ["discovery_shrunk"]
+    pages = [r["raw"] for r in SegmentReader(root).records() if r["kind"] == "rest_page" and r["path"] == "/markets"]
+    assert "SYNW-9" in pages[-1]
 
 
 def test_disk_failure_ends_the_whole_run(tmp_path, keys):
@@ -527,10 +722,11 @@ def test_disk_failure_ends_the_whole_run(tmp_path, keys):
     asyncio.run(go())
 
 
-def test_command_line_checks_then_records_until_terminated(tmp_path, keys, capsys):
+@pytest.mark.parametrize("line,alerts", [(1e-6, []), (86_000, ["disk_low"])])  # 不依赖本机实际剩余空间
+def test_command_line_checks_then_records_until_terminated(tmp_path, keys, capsys, line, alerts):
     ex, config = Exchange(), tmp_path / "live.json"
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
-    config.write_text(json.dumps(CONFIG))
+    config.write_text(json.dumps({**CONFIG, "min_free_gb": line}))
     d = keys()
 
     async def go():
@@ -540,10 +736,10 @@ def test_command_line_checks_then_records_until_terminated(tmp_path, keys, capsy
             assert len(ex.shakes) == 1 and not (tmp_path / "out").exists()
             env = {**os.environ, "PYTHONPATH": str(HERE.parent / "src")}
             proc = subprocess.Popen([sys.executable, "-B", "-m", "kqr.ingest.live", *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            await until(lambda: len(ex.shakes) == 3 and len(ex.commands) >= 6, 15)
+            await until(lambda: ex.subscribed() == 2, 15)
             proc.send_signal(signal.SIGTERM)
             out, err = await asyncio.to_thread(proc.communicate, None, 15)
-            assert proc.returncode == 0 and err == "" and "开始录制" in out
+            assert proc.returncode == 0 and [json.loads(x)["alert"] for x in err.splitlines()] == alerts and "开始录制" in out
             ex.scopes = ["read", "write"]
             assert await asyncio.to_thread(main, args) == 1
             assert await asyncio.to_thread(main, [*args[:-1], str(Path(__file__).parent / "never")]) == 1
@@ -567,10 +763,18 @@ def test_full_sync_is_used_where_available_with_fallback(tmp_path, monkeypatch):
     assert calls == [51]
 
     def unsupported(fd, op):
-        raise OSError(45, "Operation not supported")
+        raise OSError(errno.ENOTSUP, "Operation not supported")
 
     monkeypatch.setattr(durable.fcntl, "fcntl", unsupported)
     durable.sync(1)
+    assert calls == [51, "fsync"]
+
+    def broken(fd, op):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(durable.fcntl, "fcntl", broken)
+    with pytest.raises(OSError, match="I/O error"):  # 真正的写盘错误不得降级
+        durable.sync(1)
     assert calls == [51, "fsync"]
 
 
@@ -587,3 +791,52 @@ def test_lanes_share_one_sync_per_interval(tmp_path, monkeypatch):
         s.flush()  # 无条件刷盘不受影响
         assert len(calls) == before + 1
         assert sum(fd == s._file.fileno() for fd in calls) == 2
+
+
+# ---- 访问边界 ----
+
+
+def reachable_by_others(root):
+    return [p for p in (root, *root.rglob("*")) if p.lstat().st_mode & 0o077]
+
+
+def test_raw_data_is_owner_only(tmp_path, monkeypatch):
+    """默认 umask 022 下，新目录、早期的宽松目录、备份与恢复副本都只有所有者能进。"""
+    from kqr.ingest.backup import backup, restore
+
+    old = os.umask(0o022)
+    try:
+        with SegmentStore(tmp_path / "deep" / "d", environment="synthetic") as s:
+            s.append({"kind": "note"})
+            s.put_blob(b"x")
+            assert reachable_by_others(s.root) == []
+        root = tmp_path / "deep" / "d"
+        for p in (root, *root.rglob("*")):  # 早期版本的样子
+            p.chmod(0o755 if p.is_dir() else 0o444 if p.parent.name in ("sealed", "blobs") else 0o644)
+        SegmentStore(root, environment="synthetic").close()
+        assert reachable_by_others(root) == []
+        catalog = backup(root, tmp_path / "b")
+        restore(catalog, tmp_path / "r")
+        for made in (tmp_path / "b", tmp_path / "r"):
+            assert not made.stat().st_mode & 0o077
+        assert reachable_by_others(tmp_path / "r") == []
+    finally:
+        os.umask(old)
+
+
+def test_directories_that_are_not_ours_are_refused_untouched(tmp_path, monkeypatch):
+    from kqr.ingest.backup import backup
+
+    other = tmp_path / "home"
+    other.mkdir(mode=0o755)
+    (other / "file").write_text("x")
+    before = other.stat().st_mode
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        s.append({"kind": "note"})
+    for attempt in (lambda: SegmentStore(other, environment="synthetic"), lambda: backup(tmp_path / "d", other)):
+        with pytest.raises(StoreFailed, match="其他用户"):
+            attempt()
+    assert other.stat().st_mode == before and [p.name for p in other.iterdir()] == ["file"]
+    monkeypatch.setattr(os, "geteuid", lambda: 12345)
+    with pytest.raises(StoreFailed, match="不属于当前用户"):
+        SegmentStore(tmp_path / "d", environment="synthetic")

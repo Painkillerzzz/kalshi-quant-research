@@ -4,12 +4,14 @@
 只用于质量区间，不对策略开放。
 """
 
+import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from kqr.core.canonical import fixed, loads
 
+FIXED = re.compile(r"-?[0-9]+(\.[0-9]+)?")  # 协议的定点文本。Decimal 还接受空白、下划线与指数，不能直接交给它
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 SEEN_LIMIT = 200_000
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
@@ -64,7 +66,7 @@ def level(side, price, count) -> tuple[tuple[str, int], int]:
 
     方向只有 yes 与 no，价量须为文本，二元合约的价格严格介于 0 与 1 之间。各市场的最小变动价位不在此核对。
     """
-    if side not in ("yes", "no") or not isinstance(price, str) or not isinstance(count, str):
+    if side not in ("yes", "no") or not all(isinstance(x, str) and FIXED.fullmatch(x) for x in (price, count)):
         raise ValueError("方向或价量类型不合法")
     at = fixed(price, 4)
     if not 0 < at < 10_000:
@@ -73,9 +75,14 @@ def level(side, price, count) -> tuple[tuple[str, int], int]:
 
 
 def full_book(sides: dict) -> dict:
-    """{方向: [[价格, 数量], …]} 转为簿。快照不含零档，也不会重复同一档。"""
+    """{方向: [[价格, 数量], …]} 转为簿。快照不含零档，也不会重复同一档。
+
+    先核对形状：每侧必须是数组，每档必须是恰有两项的数组。空数组是合法的空侧；false、0、空文本、空对象都不是。
+    """
     book = {}
     for side, rows in sides.items():
+        if not isinstance(rows, list) or not all(isinstance(r, list) and len(r) == 2 for r in rows):
+            raise ValueError("快照的一侧不是由二元数组组成的数组")
         for price, count in rows:
             key, n = level(side, price, count)
             if n <= 0 or key in book:
@@ -103,7 +110,8 @@ class Continuity:
         self.current: str | None = None
         self.sid: int | None = None
         self.last_seq: int | None = None
-        self.good_ns = start_ns  # 最后可证明连续的时刻
+        # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
+        self.good_ns = min(0, start_ns)  # 最后可证明连续的时刻
         self.good_ref = "start"
         self.quarantine: list[dict] = []
         # 流内快照与本地簿的核对。只计收到时刻在 [start_ns, end_ns) 内的事件，更早的只用来建立状态
@@ -116,7 +124,7 @@ class Continuity:
         self.need_snapshot = False
         self.need_reconnect = False
         for m in self.markets.values():
-            m.enter(start_ns, "gap", "not_connected", "start")
+            m.enter(self.good_ns, "gap", "not_connected", "start")
 
     def feed(self, rec: dict) -> None:
         kind = rec["kind"]
@@ -148,10 +156,10 @@ class Continuity:
                 m.revoke(m.emptied.since, m.emptied.at, "empty_unexplained", m.emptied.ref)
                 m.emptied = None
             if m.spans[-1][1] == "valid":
-                m.enter(max(self.good_ns, self.start_ns), "gap", "unproven_tail", self.good_ref)
+                m.enter(self.good_ns, "gap", "unproven_tail", self.good_ref)
             edges = [s for s in m.spans if s[0] < end_ns]
             for (start, state, cause, ref), stop in zip(edges, [s[0] for s in edges[1:]] + [end_ns]):
-                if stop < self.start_ns:
+                if stop <= self.start_ns:
                     continue  # 报告时段之前的记录只用来建立状态
                 out.append({"market": name, "start_ns": max(start, self.start_ns), "end_ns": stop, "state": state, "cause": cause, "evidence_ref": ref})
         return out
@@ -210,7 +218,7 @@ class Continuity:
             return
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
             return self._acknowledged(rec, msg.get("id"), body.get("sid"))
-        if kind == "error" and body.get("code") in ENDS_SUBSCRIPTION:
+        if kind == "error" and isinstance(body.get("code"), int) and body["code"] in ENDS_SUBSCRIPTION:
             if msg.get("id") is not None and self.book_command is not None and msg["id"] != self.book_command:
                 return  # 其他频道的命令出错，与盘口无关
             self._break(f"server_error_{body['code']}")
@@ -265,7 +273,7 @@ class Continuity:
 
     def _book(self, rec: dict, kind: str, body: dict) -> None:
         name = body.get("market_ticker")
-        if not isinstance(name, str):  # 不知道哪个市场漏了一次变化，整个订阅都不再可信
+        if not isinstance(name, str) or not name.strip():  # 不知道哪个市场漏了一次变化，整个订阅都不再可信
             self._isolate(rec, "unreadable_frame")
             self.good_ns, self.good_ref = self._previous_good
             return self._lost(rec, "unreadable_frame")
@@ -276,7 +284,7 @@ class Continuity:
             return
         try:
             if kind == "orderbook_snapshot":
-                book = full_book({side: body.get(f"{side}_dollars_fp") or [] for side in ("yes", "no")})
+                book = full_book({side: body.get(f"{side}_dollars_fp", []) for side in ("yes", "no")})  # 缺省等于空侧，其余形状一律核对
                 self._check(m, name, book, rec)
                 m.book, m.empty_since = book, None if book else self.good_ns
                 m.verified = self.good_ns, rec["raw_ref"]
@@ -365,9 +373,9 @@ class Continuity:
         重算时冲突名单已知，首条即被排除；在线时只能在第二条到达后撤回首条的作用。
         """
         sid, seq = msg.get("sid"), msg.get("seq")
-        if sid is None or not isinstance(seq, int):
+        if not isinstance(sid, int) or not isinstance(seq, int):
             return True
-        named = body.get("market_ticker") if kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
+        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
         first = self.seen.get((sid, seq))
         if self.conflicted is not None:
             if rec["raw_ref"] not in self.conflicted:
@@ -405,7 +413,10 @@ class Continuity:
             m.enter(m.empty_since, "gap", "close_unproven", rec["raw_ref"])
 
     def _lifecycle(self, rec: dict, msg: dict, body: dict) -> None:
-        m = self.markets.get(body.get("market_ticker"))
+        name = body.get("market_ticker")
+        m = self.markets.get(name) if isinstance(name, str) else None
+        if not all(x is None or isinstance(x, int) for x in (msg.get("sid"), msg.get("seq"))):
+            return self._isolate(rec, "unreadable_frame")
         if m and body.get("event_type") in ("determined", "settled"):
             m.determined_by.add((self.current, msg.get("sid"), msg.get("seq")))
             m.uncertain = False

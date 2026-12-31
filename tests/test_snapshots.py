@@ -247,7 +247,7 @@ def test_g1_24_valid_no_side_increment_is_evidence():
     assert seconds(report(tape, 40)) == live(tape, 40) == [("gap", "snapshot_mismatch", 0, 20), ("valid", None, 20, 40)]
 
 
-@pytest.mark.parametrize("name", [None, [], 7])
+@pytest.mark.parametrize("name", [None, [], 7, "", "  "])
 def test_g1_24_unnamed_market_breaks_the_subscription(name):
     tape = opened(Tape(), 0)
     tape.delta(10, 3, M1)
@@ -262,6 +262,96 @@ def test_g1_24_duplicate_level_in_a_snapshot_is_refused():
     tape.snap(20, 3, M1, yes=[("0.4000", "1.00"), ("0.4000", "2.00")])
     tape.delta(30, 4, M2)
     assert seconds(report(tape, 30))[-1] == ("resync", "awaiting_snapshot", 20, 30)
+
+
+# 每侧必须是数组、每档必须是二元数组；键恰好像价量的对象也不行
+BAD_SIDES = [False, 0, "", {}, None, {"0.4000": "1.00"}, ["04"], [["0.4000"]], [["0.4000", "1.00", "x"]], [{"0.4000": 1, "10.00": 2}], [["4e-1", "1.00"]], [[" 0.4000", "1.00"]]]
+
+
+def bad_snap(tape, t, seq, side, value, conn="c1"):
+    return tape.frame(t, {"type": "orderbook_snapshot", "sid": 1, "seq": seq, "msg": {"market_ticker": M1, f"{side}_dollars_fp": value}}, conn)
+
+
+@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("value", BAD_SIDES)
+@pytest.mark.parametrize("when", ["first", "after_gap", "awaiting_close"])
+def test_g1_32_malformed_snapshot_is_never_a_baseline(when, value, side):
+    """坏快照在首帧、断号后、已有收盘线索时出现，都不得恢复或确认收盘；同路的 M2 不受影响，其后的合法空簿照常生效。"""
+    tape = Tape()
+    if when == "first":
+        tape.add(0, "ws_open", subscription={"market_tickers": [M1, M2]})
+        tape.frame(0, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}})
+        tape.snap(0, 1, M2)
+        seq = 2
+    else:
+        opened(tape, 0)
+        tape.delta(5, 3, M1)
+        seq = 4
+        if when == "after_gap":
+            tape.snap(10, 6, M2)  # 跳过 4、5
+            seq = 7
+        else:
+            tape.frame(10, LIFE)
+    bad = bad_snap(tape, 20, seq, side, value)
+    tape.delta(30, seq + 1, M2)
+    tape.snap(40, seq + 2, M1, yes=())
+    tape.delta(50, seq + 3, M2)
+    r = report(tape, 50)
+    after = [s for s in seconds(r) if s[3] > 20]
+    assert not any(s[0] in ("valid", "not_open") and s[2] < 40 for s in after) and seconds(r) == live(tape, 50)
+    assert bad["raw_ref"] in [s["evidence_ref"] for s in r["markets"][M1]["intervals"]]
+    assert after[-1][0] == {"first": "valid", "after_gap": "gap", "awaiting_close": "not_open"}[when]  # 断开前有深度、恢复后为空，本就不能直接采信
+    assert all(s[0] == "valid" for s in seconds(r, M2) if s[2] >= 10)
+
+
+@pytest.mark.parametrize("body", [{}, {"yes_dollars_fp": []}, {"yes_dollars_fp": [], "no_dollars_fp": []}, {"no_dollars_fp": [["0.3700", "1.00"]]}])
+def test_g1_32_absent_or_empty_side_is_legal(body):
+    tape = Tape()
+    tape.add(0, "ws_open", subscription={"market_tickers": [M1]})
+    tape.frame(0, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}})
+    tape.frame(0, {"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {"market_ticker": M1, **body}})
+    tape.delta(10, 2, M1)
+    assert seconds(quality_report(tape.rows, plan(10, [M1]))) == [("valid", None, 0, 10)]
+
+
+@pytest.mark.parametrize("value", BAD_SIDES)
+def test_g1_32_malformed_rest_book_is_incomparable(value):
+    for side in ("yes", "no"):
+        tape = opened(Tape(), 0)
+        tape.snap(20, 3, M1, yes=())
+        tape.delta(21, 4, M1)
+        rest(tape, 30, 31, raw=json.dumps({"orderbook_fp": {"yes_dollars": [], "no_dollars": [], f"{side}_dollars": value}}))
+        tape.delta(40, 5, M1)
+        assert spot(tape, 40)[0] == {"agreed": 0, "differed": 0, "incomparable": 1}
+
+
+@pytest.mark.parametrize("msg", [
+    {**LIFE, "msg": {"market_ticker": [], "event_type": "determined"}}, {**LIFE, "sid": []}, {"type": "error", "msg": {"code": []}}, {"type": ["x"]},
+])  # fmt: skip
+def test_g1_32_unhashable_fields_do_not_abort_the_rebuild(msg):
+    tape = opened(Tape(), 0)
+    tape.frame(10, msg)
+    tape.delta(20, 3, M1)
+    tape.delta(20, 4, M2)
+    assert seconds(report(tape, 20)) == live(tape, 20) == [("valid", None, 0, 20)]
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_g1_26_evidence_times_do_not_depend_on_the_window(reconnect):
+    """同一条恢复（20 清空、40 断开、50 新快照、60 证实），整窗、左窗、右窗给出相同的时刻与引用；区间只裁边界。"""
+    tape = rebuilt(lambda x, seq, c: x.delta(60, seq, M1, c), reconnect=reconnect)
+    tape.delta(70, 13 if not reconnect else 4, M2, "c2" if reconnect else "c1")
+    cut = lambda a, b: quality_report(tape.rows, plan(b, start=a))  # noqa: E731
+    whole = cut(0, 70)
+    (x,) = whole["explained_resumptions"]
+    assert [x[k] // S for k in ("emptied_at_ns", "valid_from_ns", "known_at_ns")] == [20, 50, 60]
+    for at in (30, 45, 55, 58):
+        left, right = cut(0, at), cut(at, 70)
+        assert right["explained_resumptions"] == [x] and left["explained_resumptions"] == ([x] if at > 50 else [])
+        for m in (M1, M2):
+            time = {k: left["markets"][m]["time_ns"][k] + right["markets"][m]["time_ns"][k] for k in left["markets"][m]["time_ns"]}
+            assert time == whole["markets"][m]["time_ns"]
+    assert seconds(cut(55, 70)) == [("valid", None, 55, 70)]
 
 
 def test_g1_18_illegal_increment_restores_nothing():
@@ -460,7 +550,8 @@ FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01}
 
 
 def window(rows):
-    return {"start_ns": rows[0]["received_at_ns"], "end_ns": rows[-1]["received_at_ns"] + 1}
+    times = [r["received_at_ns"] for r in rows]  # REST 响应在线程中计时、稍后才写入，首尾记录未必最早最晚
+    return {"start_ns": min(times), "end_ns": max(times) + 1}
 
 
 def test_b4_recorder_checks_periodically_and_spot_checks_share_the_store(tmp_path):
