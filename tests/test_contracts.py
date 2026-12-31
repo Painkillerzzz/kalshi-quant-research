@@ -621,3 +621,33 @@ def test_a_series_without_a_readable_terms_address_never_unlocks_its_markets(url
     t.page(5, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index", contract_terms_url=url))
     c = table(t.rows)
     assert ask(c, 0).ok and (ask(c, 5).reason, ask(c, 5).detail) == ("not_yet_available", "terms")
+
+
+@pytest.mark.parametrize("path", ["/markets", "/historical/markets"])
+@pytest.mark.parametrize("asked", ["SYNBTC", "SYNETH", None])
+@pytest.mark.parametrize("first", [False, True], ids=["正常行在前", "无前缀行在前"])
+def test_a_row_without_a_series_prefix_is_not_attributed_by_the_request(path, asked, first):
+    seen = []
+
+    class Fees:
+        def fee_as_of(self, env, series, event, *_):
+            seen.append((series, event))
+            return Answer(reason="not_yet_available")
+
+    t = Tape()
+    t.page(-60, "/series/SYNETH", series_body("SYNETH", "Synthetic Index"))
+    row = known()
+    good, bad = (0, 100) if not first else (100, 0)
+    ref = t.markets(bad, known(event_ticker=row["event_ticker"].removeprefix("SYNBTC")), known(ticker=f"{asked}-Z", event_ticker=f"{asked}-Z"), path=path, series=asked)
+    t.markets(good, row)
+    c = table(t.rows, fees=Fees())
+    assert [r for r in c.rejected if r["ticker"] == BTC] == [{"raw_ref": ref, "ticker": BTC, "reason": "series_unproven"}]
+    assert ask(c, good).value.definition.series_ticker == "SYNBTC" and c.unproven(ENV, BTC) == ()
+    assert {(o["ticker"], o["observed_at_ns"]) for o in c.observations if o["ticker"] == BTC} == {(BTC, T0 + good * S)}
+    assert {s for s, e in seen if e == row["event_ticker"]} == {"SYNBTC"} and all(e.partition("-")[0] for _, e in seen)
+    if first:
+        assert ask(c, 50).reason == "not_yet_available"
+    else:
+        assert ask(c, 100, max_age_ns=50 * S).reason == "stale"
+    beside = ask(c, bad, f"{asked}-Z") if path == "/markets" else c.unproven(ENV, f"{asked}-Z")[0]
+    assert beside.evidence_id == ref
