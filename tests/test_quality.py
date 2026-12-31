@@ -1105,3 +1105,69 @@ def test_g1_50_adoption_during_the_backup_is_left_for_the_next_one(tmp_path, mon
     monkeypatch.undo()
     later = json.loads(backup(root, tmp_path / "b").read_text())["files"]
     assert later[f"adopted/{name}"] == sha256(data) and sum(k.startswith("sealed/") for k in later) == 2
+
+
+def spoil_line(path, n, by=b"\0"):
+    lines = path.read_bytes().split(b"\n")
+    lines[n] = by
+    path.write_bytes(b"\n".join(lines))
+
+
+@pytest.mark.parametrize("line", [0, 1, 2, 3], ids=["段头", "首条", "中间", "末条"])
+@pytest.mark.parametrize("sealed", [True, False], ids=["段在", "段失"])
+def test_g1_55_original_damaged_after_adoption_never_yields_another_segment(tmp_path, line, sealed):
+    """三条记录加半行，接管后原件再受损，清单又丢失。完整的段在则以段为准，不增加缺口；不在则隔离并标出缺口。两次重启结果相同。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, _ = orphan(root, 5, records=3)
+    SegmentStore(root, environment="synthetic").close()
+    a, b = SegmentReader(root).segments
+    spoil_line(root / "adopted" / name, line)
+    data = (root / "adopted" / name).read_bytes()
+    if not sealed:
+        (root / "sealed" / f"{b}.jsonl").unlink()
+    fresh_manifest(root)
+    with pytest.raises(StoreFailed, match="原件须保留"):
+        backup(root, tmp_path / "bad")
+    assert (root / "adopted" / name).read_bytes() == data
+    for _ in range(2):
+        with SegmentStore(root, environment="synthetic") as s:
+            assert [d[:2] for d in s.damages] == [(name, sha256(data))] and s._seq == (4 if sealed else 1)
+        assert SegmentReader(root).segments == ([a, b] if sealed else [a]) and (root / "damaged" / name).read_bytes() == data and not list((root / "adopted").iterdir())
+    spans = SegmentReader(root).damaged_spans()
+    assert spans == ([] if sealed else [{"name": name, "start_ns": 5, "end_ns": spans[0]["end_ns"]}])
+    one_segment(root, 9)
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "damaged" / name).read_bytes() == data and SegmentReader(tmp_path / "back").damaged_spans() == spans
+    seqs = [r["ingest_seq"] for r in SegmentReader(tmp_path / "back").records()]
+    assert seqs == list(range(len(seqs)))
+
+
+def test_g1_55_original_whose_sequence_is_already_taken_is_set_aside(tmp_path):
+    """段与清单丢失后，早期版本没有补登，新记录已占用同样的序号。原件完好也不得再封出重叠的段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 5, records=2)
+    SegmentStore(root, environment="synthetic").close()
+    b = SegmentReader(root).segments[1]
+    (root / "sealed" / f"{b}.jsonl").unlink()
+    held = (root / "adopted" / name).rename(tmp_path / name)
+    fresh_manifest(root)
+    one_segment(root, 9)
+    held.rename(root / "adopted" / name)
+    for _ in range(2):
+        SegmentStore(root, environment="synthetic").close()
+        assert len(SegmentReader(root).segments) == 2 and (root / "damaged" / name).read_bytes() == data
+    assert [d["name"] for d in SegmentReader(root).damaged_spans()] == [name]
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+
+
+def test_g1_55_whole_bad_line_present_at_adoption_still_matches_its_segment(tmp_path):
+    """接管时就带着一整行坏数据、其后没有完好记录：段在则照常登记，备份照常通过。"""
+    root = tmp_path / "d"
+    name, data = orphan(root, 5, tail=b"BAD\n", records=2)
+    SegmentStore(root, environment="synthetic").close()
+    fresh_manifest(root)
+    backup(root, tmp_path / "bak")
+    SegmentStore(root, environment="synthetic").close()
+    assert (root / "adopted" / name).read_bytes() == data and SegmentReader(root).damaged_spans() == []
