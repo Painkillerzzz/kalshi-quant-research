@@ -99,6 +99,7 @@ stateDiagram-v2
 | 告警 | 解除方式 |
 |---|---|
 | `unknown_order`、`fills_missing` | 查证或成交到齐后自动解除，不能手工解除 |
+| `cancel_unconfirmed` | 撤单抛错或被拒（含市场规则失效）。每次 `tick()` 重撤，查明终态后自动解除，之后须重新对账才能下新单；不能手工解除 |
 | `unknown_order_overdue`、`duplicate_external_order`、`order_resurfaced`、`order_mismatch`、`foreign_order` | 人工复核 |
 | `fill_unmatched`、`fill_invalid`、`fill_conflict`、`fill_not_booked`、`fill_after_close` | 人工复核。未入账的成交须同时处理，否则下次对账再次告警 |
 | `ledger_rejected` | 人工复核。结果公布、到账或终态更正被账本拒收，正确的事实须重新送达 |
@@ -111,6 +112,7 @@ stateDiagram-v2
 
 - `LedgerAccount` 把正式账本接到 OMS，与意图日志共用一个库和事务，只做转换。
 - `ReplayAccount` 实现回放的账户接口。请求与回报分开投递：`prepare` 只做到已落库、可发送，由调度器延迟送达。账户不能查单，否则会提前看到尚未送达的回报。
+- 模拟交易所因规则或等级非法而抛错时，状态不变，回放随之中止，该次运行无效；修正输入后从头重跑，不接着跑。
 - 回放中不跑 `tick`：限额在每次提交时检查，超限拒绝新单，但不会自动撤掉已有挂单。
 - 损益缺省按总现金减入金估值，持仓计为零，偏保守。
 - 费率、分组与自定义估值的版本为必填，与限额、摘要一起写入运行清单。清单含具体限额，真实限额的清单不得公开。

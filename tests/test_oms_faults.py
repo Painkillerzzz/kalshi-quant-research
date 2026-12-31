@@ -393,3 +393,42 @@ def test_broken_ledger_does_not_cut_reconciliation_short(w):
     diffs = w.oms.sync()
     assert asked[:2] == ["i1", "i2"] and diffs.count("ledger_failed") == 1 and f"foreign_order:{foreign}" in diffs
     assert "ledger_failed" in w.alerts() and w.oms.submit(intent("i3")).state == "REFUSED"
+
+
+@pytest.mark.parametrize("error", [ValueError("rules invalid"), TimeoutError(), VenueRejected("not_found")])
+def test_failed_cancel_stops_new_orders_until_the_order_ends(w, error):
+    """撤单抛错（例如市场规则失效）后停止下新单并须重新对账；恢复后再撤，终态唯一，预留只释放一次。"""
+    rest(w)
+    real, sent = w.venue.cancel, []
+
+    def fail(*args):
+        sent.append(args)
+        raise error
+
+    w.venue.cancel = fail
+    w.oms.request_cancel("i1", "op")
+    assert w.oms.order("i1").state == "CANCEL_PENDING" and w.reserved() == 1000 * UNIT
+    assert w.alerts() == ["cancel_unconfirmed"] and w.oms.submit(intent("i2")).state == "REFUSED"
+    with pytest.raises(Refused):  # 只能由查证解除
+        clear_all(w)
+    w.oms.tick()
+    w.start(sync=False)  # 停机状态跨重启保留
+    w.oms.sync()
+    assert len(sent) == 2 and w.alerts() == ["cancel_unconfirmed"] and w.oms.submit(intent("i3")).state == "REFUSED"
+
+    w.venue.cancel = real
+    w.oms.tick()
+    assert w.oms.order("i1").state == "CANCELED" and w.reserved() == 0 and w.alerts() == []
+    w.oms.on_order(VenueOrder("X1", "i1", "SYN-A", 0, "canceled", 0, 0, "again"))
+    assert w.oms.order("i1").state == "CANCELED" and w.reserved() == 0 and w.alerts() == []
+    assert w.oms.sync() == [] and w.oms.submit(intent("i4", count_e2=100)).state != "REFUSED"
+
+
+def test_failed_cancel_requires_a_fresh_sync(w):
+    rest(w)
+    w.venue.reject_cancel = "exchange_is_paused"
+    w.oms.request_cancel("i1", "op")
+    w.venue.reject_cancel = None
+    w.oms.tick()
+    assert w.alerts() == [] and w.oms.submit(intent("i2")).reason == "not_synced"
+    assert w.oms.sync() == [] and w.oms.submit(intent("i3", count_e2=100)).state != "REFUSED"

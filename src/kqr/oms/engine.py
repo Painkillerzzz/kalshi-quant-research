@@ -32,7 +32,7 @@ RESTING = frozenset({"OPEN", "PARTIAL"})
 ENDED = frozenset({"CLOSING", "FILLED", "CANCELED"})
 
 AMBIGUOUS_CODES = frozenset({"order_in_progress", "order_already_exists"})
-SELF_CLOSING = frozenset({"unknown_order", "fills_missing"})  # 查证后自动解除，不接受人工解除
+SELF_CLOSING = frozenset({"unknown_order", "fills_missing", "cancel_unconfirmed"})  # 查证后自动解除，不接受人工解除
 
 
 class Conflict(ValueError):
@@ -380,6 +380,7 @@ class Oms:
             reason = "filled" if whole else {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
             self.account.close(intent.intent_id, declared_e2, reason, evidence_id, self.clock())
             order = replace(order, ledger_closed_e2=declared_e2)
+        self._resolve("cancel_unconfirmed", intent.intent_id, evidence_id)
         done = order.booked_e2 >= declared_e2 and order.ledger_closed_e2 == declared_e2
         if order.booked_e2 > declared_e2:
             self._alert("fill_after_close", evidence_id, market=intent.market.ticker, intent_id=intent.intent_id)
@@ -494,6 +495,9 @@ class Oms:
         except Exception as e:
             with self._tx():
                 self.store.event("cancel_unconfirmed", order.intent.intent_id, {"error": getattr(e, "code", type(e).__name__)})
+                if self.order(order.intent.intent_id).state == "CANCEL_PENDING":  # 撤不掉就停止下新单，直到查明终态并重新对账
+                    self._alert("cancel_unconfirmed", f"oms:intent:{order.intent.intent_id}", market=market.ticker, intent_id=order.intent.intent_id)
+                    self._ready = False
             return
         with self._tx():
             self._observe(VenueOrder(ack.order_id, order.intent.intent_id, market.ticker, market.exchange_index, "canceled",

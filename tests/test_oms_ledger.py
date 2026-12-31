@@ -175,10 +175,10 @@ def chain_intent(tif="ioc"):
     return Intent(ENV, "i1", "fixed", ref, "yes", 5500, 400, tif, 1000 * MS, 2000 * MS, ("synthetic",), None)
 
 
-def run(events, *intents, account, later=None, gtc="reject"):
+def run(events, *intents, account, later=None, gtc="reject", rules=lambda *_: RULES):
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {},
                        {"book": "0" * 64}, "test")
-    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc=gtc)
+    venue = SimVenue(data_environment=ENV, rules=rules, grade=lambda *_: Grade.C, gtc=gtc)
     strategy = FixedIntents({1000 * MS: intents, **(later or {})}, cfg.decision_times())
     result = replay(cfg, events, {"book": visible_books(events)}, strategy, venue, account)
     account.ledger.audit()
@@ -330,3 +330,17 @@ def test_replay_inputs_must_carry_versions(tmp_path, sources, custom):
             tmp_path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fee_at=lambda ticker, at: FEE, precision_e6=100,
             precision_verified=False, sources=sources, scopes=lambda t: None, risk=config(), start_ns=0, pnl_e6=(lambda me: 0) if custom else None,
         )
+
+
+def test_replay_aborts_when_rules_break_while_an_order_rests(make):
+    """规则失效时撤单抛错：运行中止，不产出结果，预留仍在。"""
+    def rules(ticker, at_ns, *_):
+        if at_ns >= 3000 * MS:
+            raise ValueError("rules invalid")
+        return RULES
+
+    account = make()
+    order = dataclasses.replace(chain_intent(tif="gtc"), valid_until_ns=4900 * MS)
+    with pytest.raises(ValueError, match="rules invalid"):
+        run(market(), order, later={3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, gtc="rest", account=account, rules=rules)
+    assert account.oms.order("i1").state == "CANCEL_PENDING" and account.oms.account.reserved_e6("i1") > 0
