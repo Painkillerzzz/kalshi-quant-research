@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import random
 import ssl
@@ -116,6 +117,32 @@ def _raise_if_ended(kind: str | None, body: dict) -> None:
         raise _Ended("subscription_ended")
 
 
+CAUGHT_UP_S = 0.001  # 读取时须等这么久，就说明缓冲已读空
+
+
+class _Watch:
+    """区分对方静默与本机积压。静默才断开；积压只提示，断开会丢下缓冲里已到的推送。
+
+    静默有两种证据，都从上一个新的点算起：
+    - 连续两次等待都超时。第二次开始时缓冲是空的，所以到那时为止的全部时间里对方都没有新的点，本机阻塞与否都一样。
+    - 一直有推送但都不新：累计真正花在等待上的时间，不含本机处理与写盘。
+    积压是缓冲一直读不空时，本机处理与写盘累计占去的时间。
+    """
+
+    def __init__(self, at: float):
+        self.newest, self.waited, self.blocked, self.silent, self.timeouts = at, 0.0, 0.0, 0.0, 0
+
+    def received(self, started: float, waited: float, *, timed_out: bool) -> None:
+        self.timeouts = self.timeouts + 1 if timed_out else 0
+        self.waited += waited
+        self.silent = max(self.waited, started - self.newest if self.timeouts > 1 else 0.0)
+        if waited > CAUGHT_UP_S:
+            self.blocked = 0.0
+
+    def advanced(self, at: float) -> None:
+        self.newest, self.waited, self.silent = at, 0.0, 0.0
+
+
 class IndexFeed:
     """冗余连接各自录制，去重留给离线处理。无论何种断线都一直重试；只有写盘失败与权限证明失效才终止。
 
@@ -134,6 +161,8 @@ class IndexFeed:
         self._alive: set[str] = set()  # 本次连接已有新数据的各路
         self._latest = dict.fromkeys(self.names, 0)  # 各路已见的最新源时间，跨连接保留
         self._told: set[str] = set()  # 已提示中断、尚未恢复的各路
+        self._behind: set[str] = set()  # 已提示积压、尚未追上的各路
+        self._busy = 0.0  # 各路与定时封段累计占用事件循环的秒数；占用期间谁也读不到推送
 
     async def run(self) -> None:
         tasks = [asyncio.create_task(x) for x in (self._housekeeping(), *map(self._lane, self.names))]
@@ -144,11 +173,21 @@ class IndexFeed:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    @contextlib.contextmanager
+    def _local(self):
+        now = asyncio.get_running_loop().time
+        started = now()
+        try:
+            yield
+        finally:
+            self._busy += now() - started
+
     async def _housekeeping(self) -> None:
         while True:
             await asyncio.sleep(self.seal_s)
-            self.store.seal()  # 封段后才能离线读取与压缩
-            deliver()
+            with self._local():
+                self.store.seal()  # 封段后才能离线读取与压缩
+                deliver()
 
     async def _lane(self, name: str) -> None:
         failures = 0
@@ -184,34 +223,27 @@ class IndexFeed:
             self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": time.time_ns(), **extra})
 
         params = _subscription(self.channel)
-        note("ws_open", subscription=params, subscription_id=name)
+        with self._local():
+            note("ws_open", subscription=params, subscription_id=name)
         reason = "cancelled"
         try:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": params}))
             now = asyncio.get_running_loop().time
-            seen, quiet = now(), 0.0  # 没有新数据的时长。每轮至多计两个等待间隔：本机写盘阻塞时推送还在缓冲里，不算对方静默
+            watch = _Watch(now())
             while True:
-                try:
+                started, busy, raw = now(), self._busy, None
+                with contextlib.suppress(TimeoutError):
                     raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
-                except TimeoutError:
-                    pass
-                else:
-                    text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
-                    note("ws_frame", raw=text)
-                    kind, message, body = _message(text)
-                    _raise_if_ended(kind, body)
-                    latest = advance(message, self._latest[name]) if kind == self.channel else self._latest[name]
-                    if latest > self._latest[name]:
-                        self._latest[name], quiet = latest, 0.0
-                        self._alive.add(name)
-                        if name in self._told:
-                            self._told.discard(name)
-                            _notice("capture_resumed", name, "已恢复")
-                self.store.flush(unless_within_s=self.flush_interval_s)
-                seen, before = now(), seen
-                quiet += min(seen - before, 2 * self.flush_interval_s)
-                if quiet > self.stall_s:
-                    raise _Ended("stalled")
+                arrived = now()
+                watch.received(started, arrived - started - (self._busy - busy), timed_out=raw is None)
+                self._report_backlog(name, watch.blocked)
+                with self._local():
+                    if raw is not None and self._take(raw, name, note):
+                        watch.advanced(arrived)
+                    if watch.silent > self.stall_s:
+                        raise _Ended("stalled")
+                    self.store.flush(unless_within_s=self.flush_interval_s)
+                watch.blocked += self._busy - busy
         except ConnectionClosed as e:
             reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
             raise
@@ -220,8 +252,33 @@ class IndexFeed:
             raise
         finally:
             if not self.store.failed:
-                note("ws_close", reason=reason)
-                self.store.flush()
+                with self._local():
+                    note("ws_close", reason=reason)
+                    self.store.flush()
+
+    def _take(self, raw: str | bytes, name: str, note: Callable) -> bool:
+        """留存一帧，返回它是否带来新的点。"""
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
+        note("ws_frame", raw=text)
+        kind, message, body = _message(text)
+        _raise_if_ended(kind, body)
+        latest = advance(message, self._latest[name]) if kind == self.channel else self._latest[name]
+        if latest <= self._latest[name]:
+            return False
+        self._latest[name] = latest
+        self._alive.add(name)
+        if name in self._told:
+            self._told.discard(name)
+            _notice("capture_resumed", name, "已恢复")
+        return True
+
+    def _report_backlog(self, name: str, blocked_s: float) -> None:
+        if blocked_s > self.stall_s and name not in self._behind:
+            self._behind.add(name)
+            _notice("capture_backlogged", name, "本机处理或写盘跟不上推送，连接保持")
+        elif not blocked_s and name in self._behind:
+            self._behind.discard(name)
+            _notice("capture_caught_up", name, "积压已读完")
 
 
 async def _check(client: IndexClient, channel: str, out: Callable[[str], None]) -> None:
