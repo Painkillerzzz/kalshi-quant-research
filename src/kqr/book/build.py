@@ -6,7 +6,9 @@
 
 import argparse
 import copy
+import hashlib
 import json
+import marshal
 import os
 import shutil
 import sys
@@ -33,17 +35,22 @@ def code_sha256() -> str:
     return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sorted(root.rglob("*.py"))})
 
 
-def _one_environment(records):
-    """逐条核对环境，返回 (来源, 已见环境, 已见的最晚接收时刻)。"""
-    seen, through = set(), [None]
+def _checked(records):
+    """逐条核对环境，并核对每一轮读到的内容相同。返回 (来源, 已见环境, 已见的最晚接收时刻)。"""
+    seen, through, rounds = set(), [None], []
 
     def source():
+        content = hashlib.sha256()
         for r in records() if callable(records) else sorted(records, key=lambda r: r["ingest_seq"]):
             seen.add(r["environment"])
             if len(seen) > 1:
                 raise ValueError(f"记录混有多个环境：{', '.join(sorted(seen))}")
             through[0] = r["received_at_ns"] if through[0] is None else max(through[0], r["received_at_ns"])
+            content.update(marshal.dumps(r, 2))  # 版本 2 不含对象引用，字节只取决于内容；比转成文本快数倍
             yield r
+        rounds.append(content.digest())
+        if rounds[-1] != rounds[0]:
+            raise ValueError("数据源各轮给出的记录不同，无法确定盘口与截止时刻出自同一份输入")
 
     return source, seen, through
 
@@ -56,7 +63,7 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
     given, damages = copy.deepcopy(dict(inputs or {})), copy.deepcopy(list(damages))
     if extra := set(given) - INPUT_FIELDS:
         raise ValueError(f"输入清单不能给出这些字段：{', '.join(sorted(extra))}")
-    source, environments, through = _one_environment(records)
+    source, environments, through = _checked(records)
     tmp = out.with_name(f".{uuid.uuid4()}.partial")
     tmp.mkdir(mode=0o700)
     writer, rows, places = TableWriter(tmp), {}, {}

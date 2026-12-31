@@ -249,12 +249,12 @@ class _Basket:
                 ends.add(min(total, depth) // self.step * self.step)
         return sorted(ends - {0})
 
-    def strict(self, size, slack, *, only_sign=False) -> int:
+    def strict(self, size, slack, *, only_sign=False, basis="upper") -> int:
         """全部未排除情形与路径下的最低净额。only_sign 时，一旦已知不为正就不再枚举路径。"""
-        settled = self.floor([size] * len(self.legs), "upper")
+        settled = self.floor([size] * len(self.legs), basis)
         if EXECUTION_KIND in self.excluded or only_sign and settled <= 0:
             return settled
-        return min(settled, self.path_floor(size, "upper", slack))
+        return min(settled, self.path_floor(size, basis, slack))
 
     def paths(self, size) -> dict:
         """情景网格，不是上下界：每腿成交 0、一半或全部，只计通常刻度的结算；每条路径事后取三种处置中较好者。"""
@@ -397,6 +397,7 @@ def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precision
             "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": _terms(version, precisions_e6).taker_rate,
             "fee_status": version.status, "fee_status_reason": version.status_reason, "fee_source": version.evidence_url,
             "fee_evidence_id": fee.evidence_id, "fee_available_at_ns": fee.available_at_ns,
+            "fee_effective_to_ns": version.effective_to_ns,
         }  # fmt: skip
 
     legs = {}
@@ -430,6 +431,8 @@ def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precision
             doubts.append("fee_unverified")
         if any(x["fee_version_id"] != x["definition_fee_version_id"] for x in head["legs"]):
             doubts.append("fee_version_changed")  # 合约留档之后费率变过，或当时没有查到：可以计算，不得认证
+        if any(x["fee_effective_to_ns"] is not None for x in head["legs"]):
+            doubts.append("fee_change_scheduled")  # 成交可能拖过生效时刻而按新费率收，费用上界只对现行费率成立
         report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), doubts))
     report["counts"] = dict(sorted(Counter(b["verdict"] for b in report["baskets"]).items()))
     return report
@@ -448,11 +451,14 @@ def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, dou
     failing = [k for k, v in nets.items() if v <= 0 and k != "grid"] + ([EXECUTION_KIND] if held <= 0 else [])
     blocking = [k for k in failing if k not in basket.excluded]
     floor = basket.strict(size, slack)
+    repriced = sum(c.repriced for c in costs)
+    margin = {"price_move": repriced - sum(c.level for c in costs), "fee_rounding": sum(c.upper for c in costs) - repriced}
     out = {
         "count_e2": size,
         "gross_e6": sum(c.gross for c in costs),
         "fee_e6": sum(c.fee for c in costs),
         "fee_upper_e6": sum(c.fee_upper for c in costs),
+        "full_fill_margin_e6": margin,  # 各腿全部成交时，总支出上界比决策时阶梯多出的部分，按原因分列；与部分成交的路径下界无关
         "net_by_state_e6": nets,
         "hold_partial_worst_e6": held,
         "floor_net_e6": floor,  # 只采信已核验的依据
@@ -461,7 +467,9 @@ def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, dou
     if nets["grid"] <= 0:
         return {"verdict": "no_edge"} | out
     if not blocking and floor <= 0:
-        blocking.append("fee_rounding")
+        # 单独一项就足以翻负的列出；要合在一起才翻负的，凡有贡献者都列出
+        alone = [k for k, basis in (("price_move", "repriced"), ("fee_rounding", "rounded")) if basket.strict(size, 0, basis=basis) <= 0]
+        blocking += alone or [k for k in ("price_move", "fee_rounding") if k == "fee_rounding" or margin[k] > 0]
     blocking += doubts
     verdict = "relative_value" if blocking else "arbitrage"
     relies_on = [k for k in failing if k in basket.excluded]
