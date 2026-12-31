@@ -150,15 +150,23 @@ class State:
 
 @dataclass(frozen=True)
 class Prediction:
-    card: ModelCard
+    """用 answer 构造，标识、时刻与探索属性一律取自请求。"""
+
+    request_digest: str
+    exploratory: bool  # 随结果传播；探索结果不得进入认证评估
     event_ticker: str
     decision_time_ns: int
+    card: ModelCard
     states: tuple[State, ...]
     intervals: Mapping[str, tuple[float, float]]  # 各市场 P(YES) 的下界与上界，不含异常结算
     interval_level: str  # 区间的名义覆盖率，十进制文本
     evidence_ids: tuple[str, ...]
     strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签，例如波动档位；剩余时间由评估统一计算
     quality_flags: tuple[str, ...] = ()  # 例如日界不确定；带标记的样本单列，不剔除
+
+    @classmethod
+    def answer(cls, request: PredictionRequest, **fields) -> "Prediction":
+        return cls(request.digest(), request.exploratory, request.event_ticker, request.decision_time_ns, **fields)
 
     def __post_init__(self):
         object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
@@ -199,7 +207,8 @@ class Prediction:
         return yes / (yes + no)
 
     def check(self, request: PredictionRequest) -> None:
-        """核对这份预测确实回答了这个请求。"""
+        """核对这份预测确实由这个请求产生：特征值、证据、合约定义、探索标志任一不同都不算。"""
+        _bound(self, request)
         if (self.event_ticker, self.decision_time_ns, self.card.feature_version) != (request.event_ticker, request.decision_time_ns, request.feature_version):
             raise ValueError("预测与请求的事件、决策时刻或特征版本不符")
         if set(self.intervals) != request.tickers:
@@ -215,11 +224,25 @@ class Abstention:
     """不给概率。不得用 0.5 代替；评估把它计入覆盖率分母。"""
 
     reason: str
+    request_digest: str
+    exploratory: bool
     evidence_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def answer(cls, request: PredictionRequest, reason: str, evidence_ids: tuple[str, ...] = ()) -> "Abstention":
+        return cls(reason, request.digest(), request.exploratory, evidence_ids)
 
     def __post_init__(self):
         if not self.reason:
             raise ValueError("放弃须有原因")
+
+    def check(self, request: PredictionRequest) -> None:
+        _bound(self, request)
+
+
+def _bound(answer: Prediction | Abstention, request: PredictionRequest) -> None:
+    if (answer.request_digest, answer.exploratory) != (request.digest(), request.exploratory):
+        raise ValueError("答案不是由这个请求产生的")
 
 
 class ProbabilityModel(Protocol):
@@ -250,21 +273,43 @@ class Label:
 
 
 @dataclass(frozen=True)
+class Target:
+    """数值型训练目标，例如交易所最终值或剩余时段的最高温。保留原文，由模型自行解析。"""
+
+    name: str
+    value_raw: str
+    evidence_id: str
+    tier: str
+    available_at_ns: int | None
+    assumed_at_ns: int | None = None  # 仅 V3
+
+    def __post_init__(self):
+        if not (self.name and self.value_raw and self.evidence_id):
+            raise ValueError("训练目标不完整")
+        _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
+
+    known_at_ns = Label.known_at_ns
+
+
+@dataclass(frozen=True)
 class TrainingExample:
     request: PredictionRequest
     labels: tuple[Label, ...]
     group_id: str  # 同一赛事、同一站日或同一合约的样本取同一个值，切分时不拆开
+    targets: tuple[Target, ...] = ()
 
     def __post_init__(self):
         if not self.group_id or sorted(x.ticker for x in self.labels) != sorted(self.request.tickers):
             raise ValueError("缺少分组，或标签与市场不是一一对应")
-        for x in self.labels:
+        if len({x.name for x in self.targets}) != len(self.targets):
+            raise ValueError("训练目标重名")
+        for x in (*self.labels, *self.targets):
             if x.known_at_ns(exploratory=True) <= self.request.decision_time_ns:
-                raise ValueError(f"{x.ticker} 的结果在决策时已知")
+                raise ValueError("结果或训练目标在决策时已知")
 
     def known_at_ns(self, *, exploratory: bool = False) -> int | None:
-        """最后一个标签可知的时刻；任一标签没有时间证据则为空，不能用于认证训练。"""
-        times = [x.known_at_ns(exploratory=exploratory) for x in self.labels]
+        """最后一个标签或训练目标可知的时刻；任一项没有时间证据则为空，不能用于认证训练。"""
+        times = [x.known_at_ns(exploratory=exploratory) for x in (*self.labels, *self.targets)]
         return None if None in times else max(times)
 
 

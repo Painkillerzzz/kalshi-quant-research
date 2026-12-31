@@ -23,18 +23,26 @@ SINGLE_STRESS = ("latency_x2", "visible_size_half", "worse_one_tick")
 JOINT_STRESS = "joint"
 LOWER_BOUND = "net_daily_mean_lower_e6"  # 日净收益均值的分块置信下界，已按尝试次数校正
 STRESS_LOSS = "worst_loss_e6"
+# 指标的好坏方向：1 越大越好，-1 越小越好。晋级条件须朝好的方向，否决条件须朝坏的方向
+DIRECTIONS = {
+    LOWER_BOUND: 1, STRESS_LOSS: -1,
+    "net_total_e6": 1, "net_daily_mean_e6": 1, "worst_day_e6": 1, "max_drawdown_e6": -1,
+    "fill_rate": 1, "return_on_occupied_capital": 1, "top_group_share": -1, "net_without_top_group_e6": 1,
+    "brier": -1, "log_loss": -1, "coverage": 1, "effective_blocks": 1,
+}  # fmt: skip
+RELATIVE = ("brier_minus_", "log_loss_minus_")  # 后接基准名，越小越好
 PHASES = ("train", "validation", "test", "blind")
-STATUSES = ("completed", "failed", "abandoned")
+STATUSES = ("started", "completed", "failed", "abandoned")
 
 
-def _number(text: str) -> Decimal:
+def number(text: str) -> Decimal:
     if not FIXED.fullmatch(text):
         raise ValueError(f"{text!r} 不是定点文本")
     return Decimal(text)
 
 
 def _open_unit(name: str, text: str) -> None:
-    if not 0 < _number(text) < 1:
+    if not 0 < number(text) < 1:
         raise ValueError(f"{name} 须为 0 与 1 之间的概率")
 
 
@@ -77,6 +85,7 @@ class Scope:
     exclusions: tuple[str, ...]  # 可以为空；被排除的样本仍计入覆盖分母
     decision_interval_ns: int
     evidence_levels: tuple[str, ...]
+    exploratory: bool  # 为真时允许 V3 输入，不能设晋级标准
 
     def __post_init__(self):
         if not (self.environment and self.series and self.universe_rule and self.evidence_levels) or self.decision_interval_ns <= 0:
@@ -130,7 +139,7 @@ class Costs:
         if not self.fee_version_ids or min(self.decision_latency_ns, self.order_latency_ns, self.report_latency_ns, self.extra_cost_e6) < 0:
             raise ValueError("成本假设不完整")
         for name in ("depth_discount", "max_participation"):
-            if not 0 < _number(getattr(self, name)) <= 1:
+            if not 0 < number(getattr(self, name)) <= 1:
                 raise ValueError(f"{name} 须大于 0 且不超过 1")
 
 
@@ -155,7 +164,14 @@ class Criterion:
     def __post_init__(self):
         if not self.metric or not self.scenario or self.op not in OPS or self.effect not in EFFECTS:
             raise ValueError("判定标准不完整")
-        _number(self.threshold)
+        number(self.threshold)
+        direction = -1 if self.metric.startswith(RELATIVE) else DIRECTIONS.get(self.metric)
+        if direction is None:
+            raise ValueError(f"{self.metric} 的方向未知，不能作为判定标准")
+        if (self.op in ("gt", "ge")) != ((direction == 1) == (self.effect == "promote")):
+            raise ValueError(f"{self.metric} 的比较方向写反")
+        if self.effect == "promote" and self.metric == LOWER_BOUND and (self.op != "gt" or number(self.threshold) < 0):
+            raise ValueError("置信下界须严格大于不小于零的阈值，否则会放行亏损")
 
     def holds(self, value: Decimal) -> bool:
         return OPS[self.op](value, Decimal(self.threshold))
@@ -180,6 +196,20 @@ class PowerPlan:
 
 
 @dataclass(frozen=True)
+class Resampling:
+    """分块重采样。没有交易的日子也是一块，计为零。"""
+
+    day_offset_ns: int  # 每日分界相对 UTC 零点的偏移
+    block_days: int  # 连续多少天作为一块，用于保留跨日相关
+    resamples: int
+    seed: int
+
+    def __post_init__(self):
+        if self.block_days <= 0 or self.resamples < 1000 or not 0 <= self.day_offset_ns < 86_400 * 10**9:
+            raise ValueError("重采样设置不合法")
+
+
+@dataclass(frozen=True)
 class Experiment:
     schema_version: str
     kind: str
@@ -191,6 +221,7 @@ class Experiment:
     baselines: tuple[str, ...]
     grid: tuple[GridAxis, ...]  # 无参数时为空，算一个配置
     criteria: tuple[Criterion, ...]
+    resampling: Resampling
     costs: Costs | None
     power: PowerPlan | None
     loss_budget_e6: int | None
@@ -203,22 +234,32 @@ class Experiment:
             raise ValueError("参数轴重名")
         if not any(c.effect == "reject" for c in self.criteria):
             raise ValueError("缺少否决标准")
-        promote = {(c.metric, c.scenario) for c in self.criteria if c.effect == "promote"}
+        if len({(c.metric, c.scenario) for c in self.criteria}) != len(self.criteria):
+            raise ValueError("同一情景的同一指标重复设了标准")
+        promote = {(c.metric, c.scenario): c for c in self.criteria if c.effect == "promote"}
+        if promote and (self.kind == "forecast" or self.scope.exploratory):
+            raise ValueError("只比较概率或仅供探索的实验不能设晋级标准")
         if self.kind == "forecast":
-            if promote:
-                raise ValueError("只比较概率的实验没有成本与成交，不能设晋级标准")
             return
+        for name in ("no_trade", "market_mid"):
+            if name not in self.baselines:
+                raise ValueError(f"交易实验的基准缺少 {name}")
         if self.costs is None:
             raise ValueError("交易实验须写明成本假设")
         if self.power is None:
             raise ValueError("交易实验须事先给出样本量")
         if self.loss_budget_e6 is None or self.loss_budget_e6 <= 0:
             raise ValueError("交易实验须预设损失预算")
+        if self.scope.exploratory:
+            return
         for scenario in (BASE, *SINGLE_STRESS):
             if (LOWER_BOUND, scenario) not in promote:
                 raise ValueError(f"晋级标准缺少 {scenario} 情景的 {LOWER_BOUND}")
         if (STRESS_LOSS, JOINT_STRESS) not in promote:
             raise ValueError(f"晋级标准缺少联合压力的 {STRESS_LOSS}")
+        for (metric, _), c in promote.items():
+            if metric == STRESS_LOSS and not 0 <= number(c.threshold) <= self.loss_budget_e6:
+                raise ValueError("最坏损失的阈值须在零与损失预算之间")
 
     @property
     def experiment_id(self) -> str:
@@ -252,6 +293,7 @@ class Trial:
     code_commit: str
     run_manifest_digest: str  # 输入清单、参数、种子、同刻排序、延迟模型
     status: str
+    exploratory: bool = False  # 任一输入为 V3 即为真
     ledger_digest: str | None = None  # 收益只能来自统一账本
     metrics: dict[str, str] | None = None  # 十进制文本；盲测结果不写在这里
     failure: str | None = None
@@ -263,14 +305,16 @@ class Trial:
             raise ValueError("阶段或状态未知")
         if (self.phase == "blind") != (self.fold is None):
             raise ValueError("滚动阶段须有轮次，盲测没有轮次")
-        if (self.status == "completed") == bool(self.failure):
-            raise ValueError("未完成的尝试须写明原因，已完成的不写")
+        if (self.status in ("failed", "abandoned")) != bool(self.failure):
+            raise ValueError("失败与中止须写明原因，其余状态不写")
+        if self.status == "started" and (self.metrics is not None or self.ledger_digest is not None):
+            raise ValueError("刚开始的运行还没有结果")
         if self.phase == "blind" and self.metrics is not None:
             raise ValueError("盲测数字只进封存文件")
         if self.status == "completed" and self.phase != "blind" and not self.metrics:
             raise ValueError("已完成的尝试须有指标")
         for value in (self.metrics or {}).values():
-            _number(value)
+            number(value)
 
     @property
     def trial_id(self) -> str:
@@ -281,6 +325,8 @@ class Trial:
             raise ValueError("尝试不属于该实验")
         if not experiment.has_configuration(self.params):
             raise ValueError("参数不在登记的网格内")
+        if self.exploratory and not experiment.scope.exploratory:
+            raise ValueError("用过未证实输入的运行只能登记在探索实验下")
         if experiment.kind == "trading" and self.status == "completed" and self.phase != "train" and not self.ledger_digest:
             raise ValueError("交易结果须引用账本摘要")
 

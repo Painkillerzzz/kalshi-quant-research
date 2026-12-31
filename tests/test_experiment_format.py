@@ -77,6 +77,9 @@ def test_grid_size_is_the_number_of_configurations():
         (lambda r: r["grid"].append(r["grid"][0]), "参数"),
         (lambda r: r["criteria"][0].update(threshold="nan"), "定点"),
         (lambda r: r["power"].update(alpha="1.5"), "概率"),
+        (lambda r: r["resampling"].update(block_days=0), "重采样"),
+        (lambda r: r["baselines"].remove("no_trade"), "no_trade"),
+        (lambda r: r["baselines"].remove("market_mid"), "market_mid"),
     ],
 )
 def test_incomplete_registrations_are_rejected(change, message):
@@ -89,7 +92,7 @@ def test_incomplete_registrations_are_rejected(change, message):
 def test_forecast_only_experiment_needs_no_costs_but_cannot_promote():
     row = copy.deepcopy(rows()["experiments"][1])
     assert row["kind"] == "forecast" and Experiment.from_dict(row).costs is None
-    row["criteria"].append(row["criteria"][0] | {"effect": "promote"})
+    row["criteria"].append(row["criteria"][0] | {"metric": "brier_minus_market_mid", "op": "lt", "effect": "promote"})
     with pytest.raises(ValueError, match="晋级"):
         Experiment.from_dict(row)
 
@@ -112,3 +115,75 @@ def test_failed_trial_needs_a_reason():
     assert row["status"] == "failed"
     with pytest.raises(ValueError, match="原因"):
         Trial.from_dict(row | {"failure": None})
+
+
+LOWER = [("net_daily_mean_lower_e6", s) for s in ("base", "latency_x2", "visible_size_half", "worse_one_tick")]
+
+
+@pytest.mark.parametrize("metric, scenario", [*LOWER, ("worst_loss_e6", "joint"), ("brier_minus_market_mid", "base")])
+def test_reversing_any_required_criterion_is_rejected(metric, scenario):
+    """G5-REG-01：方向写反会奖励亏损或超限。"""
+    flip = {"gt": "lt", "ge": "le", "lt": "gt", "le": "ge"}
+    row = trading()
+    c = next(c for c in row["criteria"] if (c["metric"], c["scenario"]) == (metric, scenario))
+    c["op"] = flip[c["op"]]
+    with pytest.raises(ValueError, match="方向"):
+        Experiment.from_dict(row)
+
+
+@pytest.mark.parametrize("metric, scenario", LOWER)
+def test_lower_bound_threshold_cannot_admit_a_loss(metric, scenario):
+    row = trading()
+    c = next(c for c in row["criteria"] if (c["metric"], c["scenario"]) == (metric, scenario))
+    c["threshold"] = "-0.000001"
+    with pytest.raises(ValueError, match="亏损"):
+        Experiment.from_dict(row)
+    c.update(threshold="0", op="ge")
+    with pytest.raises(ValueError, match="亏损"):
+        Experiment.from_dict(row)
+
+
+@pytest.mark.parametrize("threshold", ["50000001", "-1"])
+def test_stress_loss_threshold_must_stay_inside_the_budget(threshold):
+    row = trading()
+    next(c for c in row["criteria"] if c["metric"] == "worst_loss_e6")["threshold"] = threshold
+    with pytest.raises(ValueError, match="损失预算"):
+        Experiment.from_dict(row)
+
+
+def test_repeated_or_conflicting_criteria_are_rejected():
+    first = trading()["criteria"][0]
+    for extra in (first, first | {"threshold": "5"}, first | {"effect": "reject", "op": "lt"}):
+        row = trading()
+        row["criteria"].append(extra)
+        with pytest.raises(ValueError, match="重复"):
+            Experiment.from_dict(row)
+
+
+def test_metrics_without_a_known_direction_cannot_be_criteria():
+    row = trading()
+    row["criteria"].append({"metric": "mystery", "op": "gt", "threshold": "0", "effect": "promote", "scenario": "base"})
+    with pytest.raises(ValueError, match="方向未知"):
+        Experiment.from_dict(row)
+
+
+def test_exploratory_work_cannot_be_promoted():
+    row = trading()
+    row["scope"]["exploratory"] = True
+    with pytest.raises(ValueError, match="晋级"):
+        Experiment.from_dict(row)
+    row["criteria"] = [c for c in row["criteria"] if c["effect"] == "reject"]
+    assert Experiment.from_dict(row).scope.exploratory
+
+
+def test_exploratory_trial_cannot_enter_a_certified_experiment():
+    row = copy.deepcopy(rows()["trials"][0]) | {"exploratory": True}
+    with pytest.raises(ValueError, match="探索"):
+        Trial.from_dict(row).check(Experiment.from_dict(trading()))
+
+
+def test_a_started_trial_carries_no_result():
+    row = copy.deepcopy(rows()["trials"][0]) | {"status": "started"}
+    with pytest.raises(ValueError, match="还没有结果"):
+        Trial.from_dict(row)
+    Trial.from_dict(row | {"metrics": None, "ledger_digest": None})
