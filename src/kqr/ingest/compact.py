@@ -36,7 +36,7 @@ def compact_segment(root: Path, name: str) -> int:
                 sync(f.fileno())
             if not _restores(tmp, name):
                 raise StoreFailed(f"段文件 {name[:12]} 压缩后不能还原，保留原文")
-            os.chmod(tmp, 0o444)
+            os.chmod(tmp, 0o400)
             os.replace(tmp, packed)
         finally:
             tmp.unlink(missing_ok=True)

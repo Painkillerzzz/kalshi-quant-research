@@ -6,6 +6,7 @@
 内容按摘要复用，观测按 (recorder_instance_id, ingest_seq) 唯一：同样的字节收到两次就是两次观测。
 """
 
+import contextlib
 import fcntl
 import json
 import lzma
@@ -115,6 +116,36 @@ def load_segment(root: Path, name: str) -> tuple[bytes, bytes, list[dict] | None
     return stored, content, rows, packed
 
 
+def own_directory(path: Path) -> None:
+    """原始数据只许所有者进入：不存在则以 0700 新建，已有而过宽的先收紧，不能确认的一律拒绝。须在写入任何数据之前调用。
+
+    只收紧空目录与本系统的目录（含 sealed/），避免路径填错时改动别处的权限。最外层挡住之后，里面的文件他人都读不到。
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not path.is_dir() or path.stat().st_uid != os.geteuid():
+        raise StoreFailed(f"{path} 不是目录，或不属于当前用户")
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        if any(path.iterdir()) and not (path / "sealed").is_dir():
+            raise StoreFailed(f"{path} 可被其他用户访问，且不是本系统的数据目录，不改动它；请另选目录或自行改为 700")
+        path.chmod(0o700)
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise StoreFailed(f"{path} 所在的文件系统不支持权限控制，不能存放原始数据")
+
+
+def private(path, flags) -> int:
+    """open 的 opener：新建的文件只有所有者可读写。"""
+    return os.open(path, flags, 0o600)
+
+
+def _tighten(root: Path) -> None:
+    """早期版本写下的子目录与文件也收紧，拷到别处时不再带着宽松的权限。"""
+    for p in root.rglob("*"):
+        with contextlib.suppress(FileNotFoundError):  # 压缩进程可能恰好换下原文
+            mode = stat.S_IMODE(p.lstat().st_mode)
+            if mode & 0o077 and not p.is_symlink():
+                p.chmod(mode & 0o700)
+
+
 def _dump(record: dict) -> bytes:
     return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
 
@@ -158,17 +189,21 @@ class SegmentStore:
         self.root, self.environment, self._fault, self._clock = Path(root), environment, fault, clock
         self.recorder_instance_id = str(uuid.uuid4())
         self._config = config or {}
+        own_directory(self.root)
         for d in ("open", "sealed", "adopted", "damaged", "blobs"):
-            (self.root / d).mkdir(parents=True, exist_ok=True)
-        self._lock = open(self.root / "writer.lock", "w")
+            (self.root / d).mkdir(mode=0o700, exist_ok=True)
+        self._lock = open(self.root / "writer.lock", "w", opener=private)
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock.close()
             raise StoreFailed("另一个写进程正在使用该目录") from None
+        _tighten(self.root)
+        os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
         self._file = None
         self.failed = False
+        self._failure: Exception | None = None  # 首个写盘错误。其后各路的失败都归因于它
         self._synced = float("-inf")
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
         try:
@@ -196,7 +231,7 @@ class SegmentStore:
     def append(self, record: dict) -> dict:
         """写入一条记录。返回后尚不保证持久，须等 flush。"""
         if self.failed:
-            raise StoreFailed("存储此前写入失败")
+            raise StoreFailed(f"存储此前写入失败: {self._failure}") from self._failure
         if self._file is None:
             self._open_segment()
         rec = {**record, "ingest_seq": self._seq}
@@ -211,7 +246,7 @@ class SegmentStore:
     def put_blob(self, data: bytes) -> str:
         """先于引用它的记录落盘。相同内容只存一份。"""
         if self.failed:
-            raise StoreFailed("存储此前写入失败")
+            raise StoreFailed(f"存储此前写入失败: {self._failure}") from self._failure
         name = sha256(data)
         self._guard(lambda: self._write_once(self.root / "blobs" / name, name, data))
         return name
@@ -221,6 +256,10 @@ class SegmentStore:
         if sha256(data) != name:
             raise StoreFailed(f"对象 {name[:12]} 摘要不符")
         return data
+
+    def verify(self, name: str) -> None:
+        """一个已封段仍可读，且内容与摘要相符。"""
+        load_segment(self.root, name)
 
     def flush(self, *, unless_within_s: float = 0.0) -> None:
         """返回后，此前 append 的记录不会因进程或主机重启而丢失。
@@ -280,8 +319,13 @@ class SegmentStore:
                     self._file.close()
                 except OSError:
                     pass  # 已按写盘失败处理
-            self.db.close()
-            self._lock.close()
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                if not self.failed:
+                    raise
+            finally:
+                self._lock.close()
 
     def __enter__(self):
         return self
@@ -293,8 +337,8 @@ class SegmentStore:
         try:
             return action()
         except (OSError, sqlite3.Error) as e:
-            self.failed = True
-            raise StoreFailed(f"写盘失败，停止采集: {e}") from e
+            self.failed, self._failure = True, self._failure or e
+            raise StoreFailed(f"写盘失败，停止采集: {self._failure}") from self._failure
 
     def _open_segment(self) -> None:
         self._path = self.root / "open" / f"{self.recorder_instance_id}-{self._seq}.jsonl"
@@ -308,7 +352,7 @@ class SegmentStore:
         }
 
         def create():
-            self._file = open(self._path, "xb")
+            self._file = open(self._path, "xb", opener=private)
             self._file.write(_dump(header))
             _fsync_dir(self.root / "open")
 
@@ -324,11 +368,11 @@ class SegmentStore:
                 raise StoreFailed(f"已有文件 {name[:12]} 内容与摘要不符")
             return
         tmp = target.with_name(f"{uuid.uuid4()}.tmp")
-        with open(tmp, "xb") as f:
+        with open(tmp, "xb", opener=private) as f:
             f.write(data)
             f.flush()
             sync(f.fileno())
-        os.chmod(tmp, 0o444)
+        os.chmod(tmp, 0o400)
         self._fault("before_rename")
         os.replace(tmp, target)
         _fsync_dir(target.parent)

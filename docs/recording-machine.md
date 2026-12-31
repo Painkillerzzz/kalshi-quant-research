@@ -46,10 +46,12 @@ install -m 600 <下载的私钥文件> ~/.kqr-key/private_key.pem && rm <下载�
 示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数，`min_free_gb`（默认 15）为磁盘剩余的提醒线，低于它每小时提醒一次，不停止录制。
 
 ```bash
-mkdir -p ~/kqr-data && cp examples/live.json ~/kqr-data/live.json
+mkdir -m 700 ~/kqr-data && cp examples/live.json ~/kqr-data/live.json
 PYTHONPATH=src .venv/bin/python -m kqr.ingest.live --environment prod \
   --config ~/kqr-data/live.json --key-dir ~/.kqr-key --data-dir ~/kqr-data/market --check
 ```
+
+数据目录只许所有者进入：程序新建时为 700，早期版本留下的宽松目录会在启动时自动收紧。指向别处已有的、可被他人访问的目录时拒绝启动，不改动它。日志、配置与备份也放在 700 的目录里。
 
 依次显示“密钥权限：恰为 read”“行情连接：握手成功”与各系列此刻应录的数量，即可开始。自检不写任何数据。输出不含密钥，可以转述。
 
@@ -68,6 +70,7 @@ StartLimitIntervalSec=0
 WorkingDirectory=%h/kqr
 Environment=PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
 ExecStart=%h/kqr/.venv/bin/python -m kqr.ingest.live --environment prod --config %h/kqr-data/live.json --key-dir %h/.kqr-key --data-dir %h/kqr-data/market
+UMask=0077
 Restart=on-failure
 RestartSec=60
 TimeoutStopSec=60
@@ -102,6 +105,7 @@ systemctl --user stop kqr-live  # 正常停止，会封段
     <string>--data-dir</string><string>/Users/USER/kqr-data/market</string>
   </array>
   <key>RunAtLoad</key><true/>
+  <key>Umask</key><integer>63</integer>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>60</integer>
   <key>ExitTimeOut</key><integer>60</integer>
@@ -132,11 +136,17 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 |---|---|---|
 | `capture_interrupted` / `capture_resumed` | 一路连续 5 次未恢复；之后恢复 | 持续不恢复时查网络 |
 | `capture_stopped` | 一路停采，其余继续；默认 5 分钟后重试 | 按 `reason` 处理。401、403 先查密钥是否被撤销、时钟是否准确 |
-| `discovery_failed` | 一次目录查询失败，现有各路不受影响 | 持续出现时查网络；期间不会接上新合约 |
+| `discovery_failed` / `discovery_recovered` | 目录查询失败（每 10 分钟至多提示一次）；之后恢复 | 现有各路录到原定收盘。持续出现时查网络；期间不会接上新合约 |
+| `discovery_shrunk` | 目录少了尚未收盘的市场 | 照常录到原定收盘，一般不用处理 |
+| `markets_degraded` / `snapshot_recovered` | 部分市场没有快照，记为缺口；之后恢复 | 自动重试，间隔逐次加倍，至多 10 分钟。其余市场不受影响 |
+| `channel_degraded` / `channel_recovered` | 成交或生命周期频道未能订阅；之后恢复 | 同上，盘口不受影响 |
 | `disk_low` | 磁盘剩余低于提醒线，录制继续 | 尽快清理 |
-| `disk_full` / `disk_recovered` | 磁盘写满，录制中断；之后自动恢复 | 立即清理，不必重启。已落盘的数据完好，中断期间是缺口 |
-| `compaction_failed` / `compactor_restarted` | 某段未能压缩，原文保留；或压缩进程重启 | 录制不受影响。反复出现时查磁盘空间与原因 |
-| 进程退出（`录制中止`） | 磁盘故障或权限失效等 | 看原因 |
+| `disk_full` | 空间、配额或 inode 用尽，录制中断，每小时提醒一次 | 立即清理，不必重启。已落盘的数据不受影响，中断期间是缺口 |
+| `disk_recovered` / `feed_recovered` | 中断前的数据已核对、新记录已落盘；随后重新收到盘口快照 | 两条都出现才算完全恢复 |
+| `compaction_failed` / `compactor_restarted` / `compactor_unavailable` | 某段未能压缩，原文保留；或压缩进程退出后重启、未能启动（自动重试，间隔逐次加倍） | 录制不受影响。反复出现时查磁盘空间与原因 |
+| 进程退出（`录制中止`） | 磁盘损坏、清单损坏或权限失效等，与剩余空间多少无关 | 看原因 |
+
+日志与数据同在一块写满的磁盘上时，写不出的提示会留在内存里，有空间后按次序补写（至多 500 条）。
 
 日志只写到本机，目前不会主动推送提醒，试录期间须有人定时查看。
 

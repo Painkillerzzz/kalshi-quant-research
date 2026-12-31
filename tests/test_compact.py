@@ -159,7 +159,7 @@ def test_backups_before_during_and_after_compaction(root, tmp_path):
     for i, catalog in enumerate((old, mixed, again, full)):
         restore(catalog, target := tmp_path / f"r{i}")
         assert build(target, PLAN) == report
-        assert all(p.stat().st_mode & 0o777 == 0o444 for p in (target / "sealed").iterdir())
+        assert all(p.stat().st_mode & 0o777 == 0o400 for p in (target / "sealed").iterdir())
     assert set(names(tmp_path / "r3")) == {"jsonl.xz"}
 
 
