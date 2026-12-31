@@ -1,6 +1,7 @@
 import pytest
 
 from kqr.sim.execution.interface import (
+    ArrivalQuote,
     DepthBook,
     Grade,
     MarketRules,
@@ -97,3 +98,15 @@ def test_证据等级可比较且最低档可取():
 
 def test_回报种类固定():
     assert {k.value for k in ReportKind} == {"accepted", "fill", "rested", "canceled", "rejected", "cancel_rejected"}
+
+
+def test_到达报价取两侧最优并带证据():
+    book = DepthBook("SYN-A", as_of_ns=5, evidence_id="e1", bids={5200: 100, 5300: 200}, asks={5600: 300})
+    assert ArrivalQuote.of(book) == ArrivalQuote((5300, 200), (5600, 300), 5, "e1", None)
+    assert ArrivalQuote.of(DepthBook("SYN-A", as_of_ns=5, evidence_id="e1")) == ArrivalQuote(None, None, 5, "e1", None)
+
+
+def test_盘口无效或没有时到达报价为空并写明原因():
+    bad = DepthBook("SYN-A", as_of_ns=5, evidence_id="e1", asks={5600: 300}, valid=False, invalid_reason="gap")
+    assert ArrivalQuote.of(bad) == ArrivalQuote(None, None, 5, "e1", "gap")
+    assert ArrivalQuote.of(None) == ArrivalQuote(None, None, None, None, "no_book")

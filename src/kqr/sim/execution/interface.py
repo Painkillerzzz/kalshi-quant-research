@@ -3,8 +3,8 @@
 只有类型，没有撮合逻辑。价格一律为 YES 轴（`_e4`），数量 `_e2`，时间为 UTC 纳秒整数。
 `Side.BID` 等于做多 YES，`Side.ASK` 等于做多 NO；取补只在标准层做，这里没有取补函数。
 
-盘口、合约规则与委托类型分别归盘口重建、合约规则和账户内核所有。各自合入前，
-`DepthBook`、`MarketRules`、`OrderRequest` 是本地替身；撮合代码只依赖 `BookView` 协议和这些字段。
+合约规则与委托类型归合约规则和账户内核所有，各自合入前 `MarketRules`、`OrderRequest` 是本地替身。
+撮合代码对盘口只依赖 `MatchBook` 协议；盘口重建的 `matchable` 答案经转换后传入，`DepthBook` 供合成数据使用。
 """
 
 from collections.abc import Iterable, Mapping
@@ -125,7 +125,7 @@ class MarketRules:
                    PriceGrid(ranges), row["count_step_e2"], row["definition_sha256"])
 
 
-class BookView(Protocol):
+class MatchBook(Protocol):
     """撮合对盘口的全部要求。实现可以是可变的实时簿，只要每次变化后都通知适配器。"""
 
     market: str
@@ -145,7 +145,7 @@ class BookView(Protocol):
 
 @dataclass(frozen=True)
 class DepthBook:
-    """合成盘口，`BookView` 的本地替身。"""
+    """合成盘口，`MatchBook` 的本地替身。"""
 
     market: str
     as_of_ns: int
@@ -171,6 +171,26 @@ class DepthBook:
 
     def quantity(self, side: Side, price_e4: int) -> int:
         return self._side(side).get(price_e4, 0)
+
+
+@dataclass(frozen=True)
+class ArrivalQuote:
+    """委托到达时的公开最优买卖价，YES 轴，未扣模拟消耗。供归因计算延迟与深度滑点，事后无法补出。"""
+
+    best_bid: tuple[int, int] | None
+    best_ask: tuple[int, int] | None
+    book_as_of_ns: int | None
+    book_evidence_id: str | None
+    unavailable_reason: str | None
+
+    @classmethod
+    def of(cls, book: MatchBook | None) -> "ArrivalQuote":
+        if book is None:
+            return cls(None, None, None, None, "no_book")
+        if not book.valid:
+            return cls(None, None, book.as_of_ns, book.evidence_id, book.invalid_reason)
+        return cls(next(iter(book.levels(Side.BID)), None), next(iter(book.levels(Side.ASK)), None),
+                   book.as_of_ns, book.evidence_id, None)
 
 
 @dataclass(frozen=True)
@@ -230,6 +250,8 @@ class ExecutionReport:
     remaining_e2: int
     reason: str | None = None
     fill: SimulatedFill | None = None
+    arrival: ArrivalQuote | None = None
+    """只在 `accepted` 与委托的 `rejected` 上给出。"""
 
 
 class ExecutionAdapter(Protocol):
@@ -240,7 +262,7 @@ class ExecutionAdapter(Protocol):
 
     def define_market(self, rules: MarketRules, at_ns: int) -> tuple[ExecutionReport, ...]: ...
 
-    def on_book(self, book: BookView, at_ns: int) -> tuple[ExecutionReport, ...]: ...
+    def on_book(self, book: MatchBook, at_ns: int) -> tuple[ExecutionReport, ...]: ...
 
     def on_status(self, market: str, status: MarketStatus, at_ns: int) -> tuple[ExecutionReport, ...]: ...
 
