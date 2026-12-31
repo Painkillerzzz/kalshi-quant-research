@@ -11,19 +11,19 @@
 """
 
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 
 from kqr.catalog.types import FeeQuery
 from kqr.core.canonical import digest
 from kqr.ledger.book import Book
 from kqr.ledger.types import FillBooking, MarketRef, Reserve
-from kqr.replay.api import LatencyModel, Tier, TiePolicy
+from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import plain
-from kqr.research.experiment import BASE, RELATIVE, Experiment, Trial
+from kqr.research.experiment import BASE, RELATIVE, Trial, evidence_names
 from kqr.research.export import Source, export_run
 from kqr.research.forecast import compare, score
-from kqr.research.registry import Registry
+from kqr.research.registry import Registry, Scored
 from kqr.research.splits import Window, folds
 from kqr.research.stress import STANDARD, Stress
 from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
@@ -95,7 +95,7 @@ class Outcome:
 class _Cell:
     report: TradingReport
     metrics: dict[str, str]
-    ledger_digest: str
+    evidence: dict[str, str]
     manifest: dict
 
 
@@ -129,7 +129,7 @@ class OutOfSample:
         """逐轮逐情景运行并登记。各轮从同样的期初资金开始，不得首尾相接当作一条资金曲线。"""
         if phase not in PHASES:
             raise ValueError("滚动检验只有 validation 与 test；盲测另经 blind")
-        out = []
+        params, out = dict(params), []  # 与调用方的对象脱钩，运行途中改写不影响后面的轮次
         for f in self._folds:
             window = self._days(getattr(f, phase))
             first = None
@@ -141,24 +141,24 @@ class OutOfSample:
                         idle = self._no_trade(window, f.fit_time_ns, params, seed, code_commit)
                     cell = self._run(CANDIDATE, scenario, window, f.fit_time_ns, params, seed, code_commit, self._registry.multiplicity(self._e.family_id))
                     first = first or cell
-                    _same_inputs(first.manifest, cell.manifest, idle)
+                    _same_inputs(first.manifest, cell.manifest, idle.manifest)
                 except Exception as err:
                     self._registry.finish(attempt, replace(trial, status="failed", failure=f"{type(err).__name__}: {err}"))
                     raise
-                self._registry.finish(attempt, replace(trial, status="completed", ledger_digest=cell.ledger_digest, input_digest=cell.report.input_digest, metrics=cell.metrics))
+                self._registry.finish(attempt, replace(trial, status="completed", metrics=cell.metrics, **_cited(cell, idle)))
                 out.append(Outcome(f.index, scenario, cell.report, cell.metrics))
         return tuple(out)
 
     def blind(self, params: Mapping[str, str], *, seed: int, code_commit: str) -> Verdict:
         """一次性盲测。数字只进封存文件，这里只返回结论。模型以滚动段末为拟合截止。"""
-        window, cutoff = self._blind, self._e.split.end_ns
+        params, window, cutoff = dict(params), self._blind, self._e.split.end_ns
 
         def run(terms):
             idle = self._no_trade(window, cutoff, params, seed, code_commit)
             cells = {s: self._run(CANDIDATE, s, window, cutoff, params, seed, code_commit, terms.attempts) for s in self._scenarios}
             for cell in cells.values():
-                _same_inputs(cells[BASE].manifest, cell.manifest, idle)
-            return {s: c.metrics for s, c in cells.items()}
+                _same_inputs(cells[BASE].manifest, cell.manifest, idle.manifest)
+            return {s: Scored(c.metrics, _evidence(c, idle)) for s, c in cells.items()}
 
         return self._registry.blind(self._trial("blind", None, BASE, params, seed, code_commit, window, cutoff), run)
 
@@ -175,8 +175,8 @@ class OutOfSample:
     def _setup(self, role, scenario, window, cutoff, params, seed, code_commit) -> Setup:
         s, c = self._scenarios[scenario], self._e.costs
         return Setup(
-            role, scenario, self._e.scope.environment, window.start_ns, window.end_ns, self._e.scope.decision_interval_ns, cutoff, dict(params), seed, code_commit,
-            self._inputs, self._protocol.tie_policy, s.latency_model(c), s.fill_model(c), s.fees(self._fees), self._protocol.opening_cash_e6,
+            role, scenario, self._e.scope.environment, window.start_ns, window.end_ns, self._e.scope.decision_interval_ns, cutoff, frozen(params), seed, code_commit,
+            frozen(self._inputs), self._protocol.tie_policy, s.latency_model(c), s.fill_model(c), s.fees(self._fees), self._protocol.opening_cash_e6,
         )  # fmt: skip
 
     def _trial(self, phase, fold, scenario, params, seed, code_commit, window, cutoff) -> Trial:
@@ -186,12 +186,12 @@ class OutOfSample:
         }
         return Trial(self._e.experiment_id, dict(params), phase, fold, scenario, seed, code_commit, digest(plan), "started", self._e.scope.exploratory)
 
-    def _no_trade(self, *args) -> dict:
+    def _no_trade(self, *args) -> _Cell:
         cell = self._run(NO_TRADE, BASE, *args, attempts=1)
         r = cell.report
         if cell.manifest["strategy"] != _never() or r.net_total_e6 or r.max_drawdown_e6 or any(r.daily_net_e6) or r.open_positions or r.fill_rate is not None or r.peak_occupied_e6:
             raise ValueError("永不交易的对照出现了委托、持仓或盈亏")
-        return cell.manifest
+        return cell
 
     def _run(self, role, scenario, window, cutoff, params, seed, code_commit, attempts) -> _Cell:
         e, p = self._e, self._protocol
@@ -200,17 +200,22 @@ class OutOfSample:
         run = export_run(
             done.book, done.facts, done.source, start_ns=window.start_ns, end_ns=window.end_ns, group_of=p.group_of, max_quote_age_ns=p.max_quote_age_ns,
         )  # fmt: skip
-        self._check(setup, done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
+        # 用另一份新建的设定核对，交给 launch 的那份即使被改写也不影响结果
+        self._check(setup, self._setup(role, scenario, window, cutoff, params, seed, code_commit), done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
         if any(x.external_flow_e6 != setup.opening_cash_e6 for x in run.equity) or run.equity[0].equity_low_e6 != setup.opening_cash_e6:
             raise ValueError("期初资金与设定不符，或中途另有出入金")
         self._check_fees(setup, done, run)
         report = evaluate(with_extra_cost(run, e.costs.extra_cost_e6), e.resampling, alpha=float(e.power.alpha), attempts=attempts, max_participation=e.costs.max_participation)
         found = metrics(report)
+        result = done.source.result
+        evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if role == CANDIDATE:
             found |= self._forecasts(setup, done, attempts)
-        return _Cell(report, found, run.ledger_digest, done.source.result.manifest)
+            names = [n.removeprefix("forecast:") for n in evidence_names(e, scenario) if n.startswith("forecast:")]
+            evidence |= {f"forecast:{n}": digest(_flat(done.forecasts[n])) for n in names}
+        return _Cell(report, found, evidence, result.manifest)
 
-    def _check(self, setup: Setup, done: Completed) -> None:
+    def _check(self, given: Setup, setup: Setup, done: Completed) -> None:
         source, c = done.source, done.source.config
         wanted = {
             "environment": setup.environment, "start_ns": setup.start_ns, "step_ns": setup.step_ns, "latency": setup.latency, "tie_policy": setup.tie_policy, "seed": setup.seed,
@@ -219,7 +224,7 @@ class OutOfSample:
         wrong = [k for k, v in wanted.items() if plain(getattr(c, k)) != plain(v)]
         venue = source.result.manifest["venue"]["config"]
         wrong += [k for k, v in asdict(setup.fill).items() if venue.get(k) != v]
-        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not setup.fees)
+        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not given.fees)
         if wrong:
             raise ValueError(f"回放没有采用给定的设定: {wrong}")
         if any(t >= setup.end_ns for x in source.events for t in (x.exchange_at_ns, x.available_at_ns) if t is not None):
@@ -259,6 +264,26 @@ class OutOfSample:
             # 只在双方都打分的决策上比较，各自独有的数量一并记下，放弃难题因此可见
             out |= {metric: text((c.brier_diff if prefix == RELATIVE[0] else c.log_loss_diff).mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
         return out
+
+
+def _evidence(cell: _Cell, idle: _Cell) -> dict[str, str]:
+    return cell.evidence | {f"no_trade:{k}": v for k, v in idle.evidence.items()}
+
+
+def _cited(cell: _Cell, idle: _Cell) -> dict:
+    evidence = _evidence(cell, idle)
+    return {"ledger_digest": evidence.pop("ledger_digest"), "evidence": evidence}
+
+
+def _flat(value):
+    """预测与标签转为可求摘要的内容。浮点概率按其最短准确写法记为文本。"""
+    if is_dataclass(value):
+        return {f.name: _flat(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, Mapping):
+        return {k: _flat(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_flat(v) for v in value]
+    return repr(value) if isinstance(value, float) else value
 
 
 def _never() -> dict:

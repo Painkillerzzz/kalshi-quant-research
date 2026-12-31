@@ -186,4 +186,4 @@ def test_a_started_trial_carries_no_result():
     row = copy.deepcopy(rows()["trials"][0]) | {"status": "started"}
     with pytest.raises(ValueError, match="还没有结果"):
         Trial.from_dict(row)
-    Trial.from_dict(row | {"metrics": None, "ledger_digest": None, "input_digest": None})
+    Trial.from_dict(row | {"metrics": None, "ledger_digest": None, "evidence": None})

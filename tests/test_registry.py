@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from kqr.research.experiment import Experiment, Trial
-from kqr.research.registry import BlindRefused, Registry
+from kqr.research.experiment import Experiment, Trial, evidence_names
+from kqr.research.registry import BlindRefused, Registry, Scored
 from kqr.research.splits import folds
 from kqr.research.stats import required_blocks
 from kqr.research.verdict import Terms, judge
@@ -34,8 +34,15 @@ def stamped(m, attempts=6):
     return {k: v | {"attempts": str(attempts)} for k, v in m.items()}
 
 
+PROOF = {n: "e" * 64 for n in evidence_names(Experiment.from_dict(ROWS["experiments"][0]), "base")}
+
+
+def proven(m, attempts=6):
+    return {k: Scored(v, PROOF) for k, v in stamped(m, attempts).items()}
+
+
 def passing(terms):
-    return stamped(PASSING, terms.attempts)
+    return proven(PASSING, terms.attempts)
 
 
 def experiment(**kw):
@@ -48,7 +55,7 @@ def trial(e, **kw):
 
 
 def started(e, **kw):
-    return trial(e, status="started", ledger_digest=None, input_digest=None, metrics=None, **kw)
+    return trial(e, status="started", ledger_digest=None, evidence=None, metrics=None, **kw)
 
 
 @pytest.fixture
@@ -79,7 +86,7 @@ def test_unfinished_and_failed_runs_count_as_attempts(reg):
     reg.register(e)
     reg.begin(started(e))
     n = reg.begin(started(e, seed=8))
-    reg.finish(n, trial(e, seed=8, status="failed", ledger_digest=None, input_digest=None, metrics=None, failure="中断"))
+    reg.finish(n, trial(e, seed=8, status="failed", ledger_digest=None, evidence=None, metrics=None, failure="中断"))
     assert reg.attempts("SYN-FAMILY") == 2
 
 
@@ -193,7 +200,7 @@ def test_blind_reveals_only_the_verdict_and_seals_numbers(reg, tmp_path):
     run_tests(reg, e)
     m = copy.deepcopy(PASSING)
     m["base"]["net_daily_mean_lower_e6"] = "-987654321"
-    got = reg.blind(started(e, phase="blind", fold=None), lambda terms: stamped(m, terms.attempts))
+    got = reg.blind(started(e, phase="blind", fold=None), lambda terms: proven(m, terms.attempts))
     assert got.outcome == "not_met" and "987654321" not in repr(got)
     files = list((tmp_path / "sealed").iterdir())
     assert len(files) == 1 and "987654321" in files[0].read_text()
@@ -273,7 +280,7 @@ def single(**power):
 def with_blocks(n):
     m = copy.deepcopy(PASSING)
     m["base"]["effective_blocks"] = str(n)
-    return lambda terms: stamped(m, terms.attempts)
+    return lambda terms: proven(m, terms.attempts)
 
 
 def test_repeated_seeds_raise_the_blocks_needed_at_the_blind_opening(reg):
@@ -323,6 +330,42 @@ def test_terms_are_fixed_in_the_log_before_the_evaluator_runs(reg, tmp_path):
         return with_blocks(99)(terms)
 
     assert reg.blind(started(e, params={}, phase="blind", fold=None), evaluate).outcome == "meets_criteria"
+
+
+def test_the_seal_tells_apart_equal_scores_from_different_evidence(tmp_path):
+    """G5-EVAL-16：指标相同、证据不同，封存摘要也不同；对外的结论相同，不含证据。"""
+    seals = []
+    for i, trace in enumerate(("a" * 64, "b" * 64)):
+        with Registry(tmp_path / f"{i}.sqlite", sealed=tmp_path / f"s{i}") as r:
+            e = experiment()
+            r.register(e)
+            run_tests(r, e)
+            got = r.blind(started(e, phase="blind", fold=None), lambda terms: {k: Scored(v.metrics, PROOF | {"trace_sha256": trace}) for k, v in passing(terms).items()})
+            assert got.outcome == "meets_criteria" and trace not in repr(got)
+            seals.append(r._bodies("blind_close")[0]["sealed_sha256"])
+            assert trace in next((tmp_path / f"s{i}").iterdir()).read_text()
+    assert len(set(seals)) == 2
+
+
+@pytest.mark.parametrize("name", PROOF)
+def test_missing_blind_evidence_cannot_be_promoted(reg, name):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    got = reg.blind(started(e, phase="blind", fold=None), lambda terms: {k: Scored(v.metrics, {n: x for n, x in PROOF.items() if n != name}) for k, v in passing(terms).items()})
+    assert got.outcome == "insufficient_evidence" and f"{name}@base" in got.missing
+    with pytest.raises(BlindRefused, match="已使用"):
+        reg.blind(started(e, phase="blind", fold=None), passing)
+
+
+def test_missing_evidence_does_not_shield_a_rejection(reg):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    m = copy.deepcopy(PASSING)
+    m["base"]["brier_minus_market_mid"] = "0.1"
+    got = reg.blind(started(e, phase="blind", fold=None), lambda terms: {k: Scored(v, {}) for k, v in stamped(m, terms.attempts).items()})
+    assert got.outcome == "rejected"
 
 
 def test_a_window_too_short_for_the_requirement_is_not_wasted(reg):

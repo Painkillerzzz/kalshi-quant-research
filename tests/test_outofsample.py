@@ -13,7 +13,7 @@ from kqr.models.interface import Label, MarketTerms, ModelCard, Prediction, Pred
 from kqr.replay.api import Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
-from kqr.research.experiment import BASE, Experiment
+from kqr.research.experiment import BASE, Experiment, evidence_names
 from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
@@ -107,7 +107,7 @@ def test_every_fold_and_scenario_is_run_as_registered(registry):
     assert all(o.report.certifiable and "net_daily_mean_lower_e6" in o.metrics for o in out)
     assert {(s.start_ns, s.end_ns, s.fit_cutoff_ns) for s in lab.setups} == {(7 * D, 9 * D, 3 * D), (11 * D, 13 * D, 7 * D)}
     rows = finished(registry)
-    assert len(rows) == 10 and all(r["status"] == "completed" and r["ledger_digest"] and r["input_digest"] for r in rows)
+    assert len(rows) == 10 and all(r["status"] == "completed" and r["ledger_digest"] and len(set(r["evidence"].values())) == 7 for r in rows)
     assert registry.attempts("SYN-FAMILY") == 1
 
 
@@ -172,6 +172,45 @@ def test_a_scenario_may_differ_only_in_its_own_stress(registry, change):
     assert [r["status"] for r in finished(registry)][-1] == "failed"
 
 
+@pytest.mark.parametrize("role", [NO_TRADE, "candidate"])
+@pytest.mark.parametrize("name", ["inputs", "params"])
+def test_the_setup_cannot_be_rewritten_in_place(registry, role, name):
+    """G5-EVAL-17：改写交来的设定即失败并留痕，下一次运行仍按原设定。"""
+    def rewrite(setup, parts):
+        if setup.role == role:
+            getattr(setup, name)["size"] = "7"
+    lab = Lab(change=rewrite)
+    d = desk(registry, lab)
+    with pytest.raises(TypeError):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+    lab.change = lambda s, p: None
+    assert len(go(d)) == 10
+    assert len({r["run_manifest_digest"] for r in registry._bodies("begin") if (r["fold"], r["scenario"]) == (0, BASE)}) == 1
+
+
+def test_the_callers_own_objects_are_detached(registry):
+    """接入方直接改写调用方留存的字典，也不影响核对与后面的轮次。"""
+    params, inputs = {"size": "100"}, {"extra": "v1"}
+
+    def rewrite(setup, parts):
+        params["size"], inputs["extra"] = "7", "v2"
+    e = experiment()
+    registry.register(e)
+    protocol = Protocol(CASH, D, lambda m: m.event_ticker, "event/1")
+    d = OutOfSample(registry, e.experiment_id, Lab(change=rewrite), fees=Fees(FREE), inputs=inputs, protocol=protocol)
+    assert len(d.rolling("test", params, seed=1, code_commit=CODE)) == 10 and params["size"] == "7"
+    assert {r["params"]["size"] for r in finished(registry)} == {"100"}
+
+
+def test_a_replaced_field_in_the_setup_is_still_caught(registry):
+    def swap(setup, parts):
+        object.__setattr__(setup, "inputs", {"extra": "v2"})
+        parts["config"] = replace(parts["config"], inputs=setup.inputs)
+    with pytest.raises(ValueError, match="inputs"):
+        go(desk(registry, Lab(change=swap)))
+
+
 def test_series_and_fee_versions_must_be_registered(registry):
     with pytest.raises(ValueError, match="系列"):
         go(desk(registry, Lab(), experiment(scope={"series": ["OTHER"]})))
@@ -193,7 +232,9 @@ def test_the_blind_returns_only_a_verdict(registry, tmp_path, win, outcome):
     assert verdict.outcome == outcome
     assert {(s.start_ns, s.end_ns, s.fit_cutoff_ns) for s in lab.setups} == {(15 * D, 27 * D, 14 * D)} and len(lab.setups) == 6
     sealed = json.loads(next((tmp_path / "sealed").iterdir()).read_text())
-    assert set(sealed["metrics"]) == set(d.scenarios)
+    assert set(sealed["metrics"]) == set(sealed["evidence"]) == set(d.scenarios)
+    assert all(set(x) == set(evidence_names(experiment(), k)) for k, x in sealed["evidence"].items())
+    assert len({x["trace_sha256"] for x in sealed["evidence"].values()}) == 5
     with pytest.raises(BlindRefused, match="已使用"):
         d.blind({"size": "100"}, seed=1, code_commit=CODE)
 
@@ -251,6 +292,11 @@ def test_forecast_criteria_are_scored_from_the_predictions(registry):
     out = go(desk(registry, lab, e))
     assert float(out[0].metrics["brier_minus_market_mid"]) == pytest.approx(-0.21)
     assert out[0].metrics["brier_minus_market_mid:only_model"] == "1"
+    first = finished(registry)[0]["evidence"]
+    lab.change = lambda s, p: p.update(forecasts={"model": [forecast(0.8, d) for d in days(s)], "market_mid": [forecast(0.5, d) for d in days(s)]})
+    go(desk(registry, lab, e))
+    again = finished(registry)[10]["evidence"]
+    assert first["forecast:model"] != again["forecast:model"] and first["forecast:market_mid"] == again["forecast:market_mid"]
     lab.change = lambda s, p: p.update(forecasts={"model": [forecast(0.8, 9)], "market_mid": [forecast(0.5, 9)]})
     with pytest.raises(ValueError, match="不在本时段"):
         go(desk(registry, lab, e))

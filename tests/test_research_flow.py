@@ -8,14 +8,15 @@ from pathlib import Path
 import pytest
 
 from kqr.models.interface import Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
-from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Experiment, Trial
+from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Experiment, Trial, evidence_names
 from kqr.research.forecast import compare, score
-from kqr.research.registry import Registry
+from kqr.research.registry import Registry, Scored
 from kqr.research.splits import assign, folds
 from kqr.research.trading import EquityPoint, PositionOutcome, TradingRun, evaluate, metrics, text
 from kqr.research.verdict import judge
 
 ROWS = json.loads((Path(__file__).resolve().parents[1] / "research/examples/experiments.synthetic.json").read_text(encoding="utf-8"))
+PROOF = {n: f"synthetic-{n}" for n in evidence_names(Experiment.from_dict(ROWS["experiments"][0]), BASE)}
 H = 3_600 * 10**9
 D = 24 * H
 
@@ -92,7 +93,7 @@ def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path,
         found = results(1, reg.multiplicity(e.family_id))
         for f in folds(e.split):
             n = reg.begin(Trial(**common, phase="test", fold=f.index, status="started"))
-            reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", input_digest="inputs-1", metrics=found[BASE]))
-        verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda terms: results(2, terms.attempts))
+            reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", evidence=PROOF, metrics=found[BASE]))
+        verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda terms: {s: Scored(m, PROOF) for s, m in results(2, terms.attempts).items()})
         assert verdict.outcome == outcome
         reg.verify()

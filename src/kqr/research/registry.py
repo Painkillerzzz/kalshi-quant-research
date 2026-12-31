@@ -12,11 +12,11 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.research.experiment import BASE, Experiment, Trial
+from kqr.research.experiment import BASE, Experiment, Trial, missing_evidence
 from kqr.research.splits import folds
 from kqr.research.verdict import Terms, Verdict, judge, terms
 
@@ -27,11 +27,19 @@ CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAI
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 """
 DAY = 86_400 * 10**9
-OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "input_digest": None, "metrics": None, "failure": None}
+OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "evidence": None, "metrics": None, "failure": None}
 
 
 class BlindRefused(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class Scored:
+    """盲测一个情景的结果。`evidence` 为 evidence_names 所列的摘要，与指标一同封存，不对外返回。"""
+
+    metrics: Mapping[str, str]
+    evidence: Mapping[str, str]
 
 
 class Registry:
@@ -102,8 +110,9 @@ class Registry:
 
     # ---- 盲测 ----
 
-    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, Mapping[str, str]]]) -> Verdict:
-        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → 指标 → 十进制文本。
+    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, "Scored"]]) -> Verdict:
+        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → Scored。
+        证据与指标一同封存；缺证据的情景视为没有证据，不能晋级，否决标准仍然有效。
 
         校正次数与所需块数在开封的同一事务中按研究族全部尝试算定并写入日志，之后不再变化。
         """
@@ -129,9 +138,11 @@ class Registry:
         # 异常信息可能带有数字，因此只写入封存文件，也不挂在抛出的异常上
         verdict, record = None, {}
         try:
-            metrics = {s: dict(m) for s, m in evaluate(fixed).items()}
-            record = {"metrics": metrics}
-            verdict = replace(judge(e, metrics, attempts=fixed.attempts), prior_blind_uses=prior)
+            scored = dict(evaluate(fixed))
+            metrics = {s: dict(x.metrics) for s, x in scored.items()}
+            evidence = {s: dict(x.evidence) for s, x in scored.items()}
+            record = {"metrics": metrics, "evidence": evidence}
+            verdict = replace(_with_evidence(e, judge(e, metrics, attempts=fixed.attempts), evidence), prior_blind_uses=prior)
         except Exception as err:  # noqa: BLE001
             record["error"] = f"{type(err).__name__}: {err}"
         seal = self._seal(attempt, record)
@@ -209,6 +220,14 @@ class _Transaction:
 
     def __exit__(self, kind, *_):
         self._db.execute("ROLLBACK" if kind else "COMMIT")
+
+
+def _with_evidence(e: Experiment, verdict: Verdict, evidence: Mapping[str, Mapping[str, str]]) -> Verdict:
+    missing = tuple(f"{n}@{s}" for s in dict.fromkeys((BASE, *(c.scenario for c in e.criteria))) for n in missing_evidence(e, s, evidence.get(s, {})))
+    if not missing:
+        return verdict
+    rejected = verdict.outcome == "rejected"
+    return replace(verdict, outcome="rejected" if rejected else "insufficient_evidence", missing=(*verdict.missing, *missing))
 
 
 def _chain(prev: str, seq: int, kind: str, key: str, body: str, at_ns: int) -> str:
