@@ -137,6 +137,8 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 | `capture_interrupted` / `capture_resumed` | 一路连续 5 次未恢复；之后恢复 | 持续不恢复时查网络 |
 | `capture_stopped` | 一路停采，其余继续；默认 5 分钟后重试 | 按 `reason` 处理。401、403 先查密钥是否被撤销、时钟是否准确 |
 | `discovery_failed` / `discovery_recovered` | 目录查询失败（每 10 分钟至多提示一次）；之后恢复 | 现有各路录到原定收盘。持续出现时查网络；期间不会接上新合约 |
+| `write_backlogged` / `write_caught_up` | 最早一条未落盘的记录等了 5 秒以上；之后降到 1 秒以内 | 接收照常。未落盘的部分在进程中断时会丢失，因此先查磁盘占用，不要强杀进程；正常停止会等全部落盘 |
+| `receive_stalled` | 接收循环停顿 5 秒以上 | 其间到达的行情收到时刻偏晚。查处理器与内存 |
 | `discovery_shrunk` | 目录少了尚未收盘的市场 | 照常录到原定收盘，一般不用处理 |
 | `markets_degraded` / `snapshot_recovered` | 部分市场没有快照，记为缺口；之后恢复 | 自动重试，间隔逐次加倍，至多 10 分钟。其余市场不受影响 |
 | `channel_degraded` / `channel_recovered` | 成交或生命周期频道未能订阅；之后恢复 | 同上，盘口不受影响 |
@@ -145,6 +147,10 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 | `disk_recovered` / `feed_recovered` | 中断前的数据已核对、新记录已落盘；随后重新收到盘口快照 | 两条都出现才算完全恢复 |
 | `compaction_failed` / `compactor_restarted` / `compactor_unavailable` | 某段未能压缩，原文保留；或压缩进程退出后重启、未能启动（自动重试，间隔逐次加倍） | 录制不受影响。反复出现时查磁盘空间与原因 |
 | 进程退出（`录制中止`） | 磁盘损坏、清单损坏或权限失效等，与剩余空间多少无关 | 看原因 |
+
+上面三种提示同一种至多每 10 分钟一次，但每次的起止都写入段内：`storage_event` 记录，`event` 为 `write_backlog`（`state` 为 `started` 或 `ended`，附最长等待与最大积压字节数）或 `receive_stalled`（停顿 1 秒以上即记，附时长；按 0.25 秒一次的节拍测，至多少计 0.25 秒）。
+
+待写内容至多在内存中保留 512 MB，达到后接收改为等待写盘，不丢弃、不停止，此时行情的收到时刻会偏晚，并照上面的规则留痕。
 
 日志与数据同在一块写满的磁盘上时，写不出的提示会留在内存里，有空间后按次序补写（至多 500 条，超出时舍弃较早的，恢复后以 `notices_dropped` 报出条数）。日志的读取方卡住也一样：写不动就放下，不等待，录制照常。
 

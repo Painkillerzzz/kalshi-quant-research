@@ -27,6 +27,7 @@ from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
 from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.spot import spot_check
+from kqr.ingest.writer import BackgroundStore
 from kqr.ingest.ws import CaptureStopped, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
 
 NS = 10**9
@@ -86,7 +87,7 @@ RETRY_FULL_S = 30.0
 
 
 class Live:
-    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, chores: Callable[[], None] = lambda: None, **recorder_options):
+    def __init__(self, store: SegmentStore | BackgroundStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, chores: Callable[[], None] = lambda: None, **recorder_options):
         if public.signer is not None:
             raise RequestRefused("公开查询不得携带签名身份")
         if public.endpoint != client.endpoint:
@@ -111,6 +112,7 @@ class Live:
         """一直运行到被取消，或写盘失败、权限失效等无法继续的错误。单路停采只提示，过一段时间重试。"""
         self._fatal = asyncio.get_running_loop().create_future()
         spot = asyncio.create_task(self._vital(spot_check(self.store, self.public, self._spot, interval_s=self.config.spot_interval_s)))
+        watch = [asyncio.create_task(self._vital(self.store.watch()))] if isinstance(self.store, BackgroundStore) else []
         try:
             n = 0
             while rounds is None or n < rounds:
@@ -127,7 +129,7 @@ class Live:
                 if self._fatal.done():
                     self._fatal.result()
         finally:
-            tasks = [spot, *(t for *_, t in self.lanes.values())]
+            tasks = [spot, *watch, *(t for *_, t in self.lanes.values())]
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -353,7 +355,8 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
                 if stop.is_set():
                     return
                 _emit("stdout", "开始录制")
-                asyncio.run(_until_signal(Live(store, public, client, config, resuming=resuming, chores=compactor.ensure)))
+                with BackgroundStore(store, lambda alert, reason: _notice(alert, "", reason)) as queued:
+                    asyncio.run(_until_signal(Live(queued, public, client, config, resuming=resuming, chores=compactor.ensure)))
                 stop.set()
         except (StoreFailed, OSError, sqlite3.Error) as e:
             if not out_of_space(e):
