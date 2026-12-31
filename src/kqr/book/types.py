@@ -3,7 +3,7 @@
 三个入口的答案可以不同，不得混用：
 - as_of              策略线。只由当时已收到的内容决定，事后才发现的错误不改写它。
 - exchange_changes   交易所线，供撮合。按来源时间给出每次变化；断档、不一致与未经证明的尾段记为失效，一律不成交。
-- certified_as_of    按可见时刻查询，另要求所用的那份簿事后仍判定有效，供扫描与认证，不供撮合：
+- certified_as_of    按可见时刻查询，另要求所用的那份簿事后仍判定有效，供离线认证，不供决策与撮合：
                      它看到的是我方已收到的簿，交易所此时可能已经变化。
 """
 
@@ -56,6 +56,9 @@ class BookChange:
     exchange_precision_ns: int  # 真实时刻在 [t, t+精度) 内
     available_at_ns: int  # 我方得知的时刻。失效的得知时刻晚于其起点
     evidence_id: str
+    # 按全序列推出的真实时刻范围 [earliest, settled)，见 kqr.core.bounds，按 seq 不减。裁窗以 earliest 为准。exchange_changes 必定给出
+    earliest_ns: int | None = None
+    settled_ns: int | None = None
 
 
 class BookView(Protocol):
@@ -70,7 +73,8 @@ class BookView(Protocol):
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         """窗口按最早可能发生的时刻取：来源时间早于前一条的，与前一条同窗，不会提前；没有来源时间的快照与前后变化一致。
-        因此相邻窗口首尾相接、不重不漏，各条的时间字段保持原样。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
+        因此相邻窗口首尾相接、不重不漏，各条的来源时间与可见时刻保持原样；
+        earliest_ns 与 settled_ns 带着窗外的先后，单独回放一个窗口，其中每条的时刻都与全段回放相同。窗口开始时已有的簿不在其中，须由预热提供。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
 
         失效起点是最后可证明连续的时刻：该帧若为本市场的增量，取其来源时间；否则取收到时刻，与来源时间相差一次网络延迟。
         """

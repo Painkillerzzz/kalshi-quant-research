@@ -284,9 +284,12 @@ def test_handshake_is_signed_fresh_each_time_and_nothing_secret_is_stored(tmp_pa
     assert "KALSHI-ACCESS" not in logged and b"KALSHI-ACCESS" not in stored
 
 
-def test_bad_frame_while_degraded_then_reconnect(tmp_path, keys, caplog, capsys):
+@pytest.mark.parametrize("sync_s", [0, 0.2], ids=["正常落盘", "慢落盘"])
+def test_bad_frame_while_degraded_then_reconnect(tmp_path, keys, caplog, capsys, monkeypatch, sync_s):
     """成交频道降级期间收到一条坏帧，随后断线重连：只有那一帧不可读，盘口在两条连接上各恢复一次，签名头不进日志。"""
     caplog.set_level(logging.DEBUG)
+    sync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (time.sleep(sync_s), sync(fd))[1])
     ex, data, bad = Exchange(), tmp_path / "data", '{"type": "trade", "x": 1e99999999999999999999}'
 
     async def quotes(ws):
