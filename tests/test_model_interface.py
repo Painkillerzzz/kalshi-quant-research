@@ -283,3 +283,9 @@ def test_models_depend_only_on_core():
             for n in names:
                 assert not n.startswith("kqr.") or n.startswith(("kqr.core", "kqr.models")), f"{f.name} 引用了 {n}"
                 assert n.split(".")[0] not in {"sqlite3", "duckdb", "socket", "urllib", "http", "websockets", "requests"}, f"{f.name} 引用了 {n}"
+
+
+def test_a_quote_spread_is_not_claimed_as_a_confidence_interval():
+    assert predict(*SURE, interval_level=None).interval_level is None
+    with pytest.raises(ValueError, match="覆盖率"):
+        predict(*SURE, interval_level="1")

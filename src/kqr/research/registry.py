@@ -1,0 +1,210 @@
+"""实验登记库：一张只追加的日志，每行摘要接上一行，事后改写可被发现。
+
+运行分两步记录：begin 在运行之前，finish 在之后。崩溃或中途放弃的运行因此仍计入尝试次数。
+盲测只能经 blind 进行：先记下已使用，再读取数据；返回值只有结论，具体数字写入封存目录。
+
+能力边界：这里约束的是正常流程，不能阻止有文件权限的人绕过登记库直接读取数据或封存文件；
+摘要链能发现改写与中段删除，截去末尾须靠对外引用过的 head() 才能发现。
+"""
+
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, replace
+from pathlib import Path
+
+from kqr.core.canonical import sha256
+from kqr.research.experiment import BASE, Experiment, Trial
+from kqr.research.splits import folds
+from kqr.research.verdict import Terms, Verdict, judge, terms
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, at_ns INTEGER NOT NULL, chain TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS log_once ON log(kind, key) WHERE kind != 'begin';
+CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
+CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
+"""
+DAY = 86_400 * 10**9
+OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "metrics": None, "failure": None}
+
+
+class BlindRefused(RuntimeError):
+    pass
+
+
+class Registry:
+    def __init__(self, path: Path, *, sealed: Path, clock: Callable[[], int] = time.time_ns):
+        self._sealed, self._clock = Path(sealed), clock
+        self._db = sqlite3.connect(path, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.executescript(SCHEMA)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._db.close()
+
+    # ---- 登记 ----
+
+    def register(self, experiment: Experiment) -> str:
+        key, p = experiment.experiment_id, experiment.power
+        if p is not None and p.required_blocks < (need := terms(experiment, experiment.configurations).required_blocks):
+            raise ValueError(f"样本量不足：按 {experiment.configurations} 个配置校正后至少需要 {need} 块")
+        with self._write():
+            if self._get("experiment", key) is not None:
+                return key
+            if experiment.supersedes is not None and self.experiment(experiment.supersedes).family_id != experiment.family_id:
+                raise ValueError("修订不能更换研究族，否则尝试次数会被清零")
+            self._append("experiment", key, experiment.as_dict())
+        return key
+
+    def experiment(self, experiment_id: str) -> Experiment:
+        body = self._get("experiment", experiment_id)
+        if body is None:
+            raise ValueError("实验尚未登记")
+        return Experiment.from_dict(body)
+
+    # ---- 运行 ----
+
+    def begin(self, trial: Trial) -> int:
+        if trial.phase == "blind":
+            raise BlindRefused("盲测只能经 blind 进行")
+        with self._write():
+            e = self._checked(trial)
+            if not 0 <= trial.fold < len(folds(e.split)):
+                raise ValueError("轮次不在登记的切分内")
+            return self._append("begin", trial.experiment_id, trial.as_dict())
+
+    def finish(self, attempt: int, trial: Trial) -> None:
+        with self._write():
+            row = self._db.execute("SELECT body FROM log WHERE seq=? AND kind='begin'", (attempt,)).fetchone()
+            if row is None:
+                raise ValueError("没有这次运行")
+            if trial.status == "started" or replace(trial, **OUTCOME_FIELDS).as_dict() != json.loads(row[0]):
+                raise ValueError("结果与开始时登记的配置不符")
+            trial.check(self.experiment(trial.experiment_id))
+            if self._get("finish", str(attempt)) is not None:
+                raise ValueError("这次运行已结束")
+            self._append("finish", str(attempt), trial.as_dict())
+
+    def attempts(self, family_id: str) -> int:
+        """族内实际试过多少种配置。换种子、换代码都算新的一次，轮次与压力情景不另算。"""
+        ids = {e.experiment_id for e in self._family(family_id)}
+        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
+
+    def multiplicity(self, family_id: str) -> int:
+        """多重检验校正用的次数：实际尝试与登记网格总数取大。"""
+        return max(self.attempts(family_id), sum(e.configurations for e in self._family(family_id)))
+
+    # ---- 盲测 ----
+
+    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, Mapping[str, str]]]) -> Verdict:
+        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → 指标 → 十进制文本。
+
+        校正次数与所需块数在开封的同一事务中按研究族全部尝试算定并写入日志，之后不再变化。
+        """
+        if trial.phase != "blind":
+            raise BlindRefused("阶段须为盲测")
+        with self._write():
+            e = self._checked(trial)
+            done = {t["fold"] for t in self._bodies("finish") if t["status"] == "completed" and t["phase"] == "test" and t["scenario"] == BASE
+                    and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit"))}  # fmt: skip
+            if done != {f.index for f in folds(e.split)}:
+                raise BlindRefused("同一参数、种子与代码须先完成全部轮次的测试")
+            prior = 0
+            for used in map(self.experiment, (b["trial"]["experiment_id"] for b in self._bodies("blind_open"))):
+                if used.split.blind_start_ns < e.split.blind_end_ns and e.split.blind_start_ns < used.split.blind_end_ns:
+                    if used.family_id == e.family_id:
+                        raise BlindRefused("该研究族在这段时间上的盲测已使用")
+                    prior += bool(set(used.scope.series) & set(e.scope.series))
+            fixed = terms(e, self.multiplicity(e.family_id))
+            days = (e.split.blind_end_ns - e.split.blind_start_ns) // DAY
+            if fixed.required_blocks is not None and days < fixed.required_blocks:
+                raise BlindRefused(f"盲测段只有 {days} 天，少于所需的 {fixed.required_blocks} 块，开封必然证据不足；本次机会未使用")
+            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed)})
+        # 异常信息可能带有数字，因此只写入封存文件，也不挂在抛出的异常上
+        verdict, record = None, {}
+        try:
+            metrics = {s: dict(m) for s, m in evaluate(fixed).items()}
+            record = {"metrics": metrics}
+            verdict = replace(judge(e, metrics, attempts=fixed.attempts), prior_blind_uses=prior)
+        except Exception as err:  # noqa: BLE001
+            record["error"] = f"{type(err).__name__}: {err}"
+        seal = self._seal(attempt, record)
+        with self._write():
+            self._append("blind_close", str(attempt), {"sealed_sha256": seal, "verdict": None if verdict is None else {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(verdict).items()}})
+        if verdict is None:
+            raise BlindRefused("盲测评估中断，本次机会已使用，详情见封存文件")
+        return verdict
+
+    def _seal(self, attempt: int, record: dict) -> str:
+        self._sealed.mkdir(mode=0o700, parents=True, exist_ok=True)
+        text = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
+        with os.fdopen(os.open(self._sealed / f"blind-{attempt}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        return sha256(text)
+
+    # ---- 核对 ----
+
+    def head(self) -> str:
+        """最后一行的摘要。写进报告后，末尾被截去也能发现。"""
+        row = self._db.execute("SELECT chain FROM log ORDER BY seq DESC LIMIT 1").fetchone()
+        return row[0] if row else ""
+
+    def verify(self) -> None:
+        prev = ""
+        for i, (seq, kind, key, body, at_ns, chain) in enumerate(self._db.execute("SELECT * FROM log ORDER BY seq"), 1):
+            if seq != i or chain != _chain(prev, seq, kind, key, body, at_ns):
+                raise ValueError(f"第 {i} 行摘要链不符，登记库被改动过")
+            prev = chain
+
+    # ---- 内部 ----
+
+    def _checked(self, trial: Trial) -> Experiment:
+        e = self.experiment(trial.experiment_id)
+        if trial.status != "started":
+            raise ValueError("运行开始时状态须为 started")
+        trial.check(e)
+        return e
+
+    def _family(self, family_id: str) -> list[Experiment]:
+        return [Experiment.from_dict(b) for b in self._bodies("experiment") if b["family_id"] == family_id]
+
+    def _bodies(self, kind: str) -> list[dict]:
+        return [json.loads(r[0]) for r in self._db.execute("SELECT body FROM log WHERE kind=? ORDER BY seq", (kind,))]
+
+    def _get(self, kind: str, key: str) -> dict | None:
+        row = self._db.execute("SELECT body FROM log WHERE kind=? AND key=?", (kind, key)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _write(self):
+        return _Transaction(self._db)
+
+    def _append(self, kind: str, key: str, body: dict) -> int:
+        seq = self._db.execute("SELECT coalesce(max(seq), 0) + 1 FROM log").fetchone()[0]
+        text, now = json.dumps(body, ensure_ascii=False, sort_keys=True), self._clock()
+        self._db.execute("INSERT INTO log VALUES(?,?,?,?,?,?)", (seq, kind, key, text, now, _chain(self.head(), seq, kind, key, text, now)))
+        return seq
+
+
+class _Transaction:
+    """先取写锁再读状态，两个进程不会各自读到旧状态后都写入。"""
+
+    def __init__(self, db: sqlite3.Connection):
+        self._db = db
+
+    def __enter__(self):
+        self._db.execute("BEGIN IMMEDIATE")
+
+    def __exit__(self, kind, *_):
+        self._db.execute("ROLLBACK" if kind else "COMMIT")
+
+
+def _chain(prev: str, seq: int, kind: str, key: str, body: str, at_ns: int) -> str:
+    return sha256(json.dumps([prev, seq, kind, key, body, at_ns], ensure_ascii=False))

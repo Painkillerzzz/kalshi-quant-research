@@ -44,7 +44,7 @@
         "expanding": true,
         "group_rule": "event",
         "blind_start_ns": 1777680000000000000,
-        "blind_end_ns": 1780272000000000000
+        "blind_end_ns": 1812240000000000000
       },
       "baselines": [
         "no_trade",
@@ -184,7 +184,7 @@
         "expanding": true,
         "group_rule": "station_day",
         "blind_start_ns": 1777766400000000000,
-        "blind_end_ns": 1780272000000000000
+        "blind_end_ns": 1812326400000000000
       },
       "baselines": [
         "no_trade",
@@ -215,7 +215,7 @@
   ],
   "trials": [
     {
-      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
+      "experiment_id": "064e50f3e6d49c31f3fb52e05e29a82083ac20a904129d328fb6a6b201edf302",
       "params": {
         "lookback": "60",
         "min_edge_e4": "100"
@@ -235,7 +235,7 @@
       "exploratory": false
     },
     {
-      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
+      "experiment_id": "064e50f3e6d49c31f3fb52e05e29a82083ac20a904129d328fb6a6b201edf302",
       "params": {
         "lookback": "120",
         "min_edge_e4": "100"

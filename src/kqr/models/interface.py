@@ -188,7 +188,7 @@ class Prediction:
     card: ModelCard
     states: tuple[State, ...]
     intervals: Mapping[str, tuple[float, float]]  # 各市场 P(YES) 的下界与上界，不含异常结算
-    interval_level: str  # 区间的名义覆盖率，十进制文本
+    interval_level: str | None  # 名义覆盖率，十进制文本；上下界不是置信区间时（例如买卖价差）为空，评估不核对其覆盖率
     evidence_ids: tuple[str, ...]
     strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签，例如波动档位；剩余时间由评估统一计算
     quality_flags: tuple[str, ...] = ()  # 例如日界不确定；带标记的样本单列，不剔除
@@ -206,7 +206,7 @@ class Prediction:
             raise ValueError("须恰有一个异常结算状态，概率可以为零")
         if abs(math.fsum(s.probability for s in self.states) - 1) > TOLERANCE:
             raise ValueError("各状态概率之和不为一")
-        if not 0 < Decimal(self.interval_level) < 1:
+        if self.interval_level is not None and not 0 < Decimal(self.interval_level) < 1:
             raise ValueError("区间覆盖率须在 0 与 1 之间")
         if missing := {m for s in self.states for m in s.yes_markets} - set(self.intervals):
             raise ValueError(f"缺少概率区间: {sorted(missing)}")
