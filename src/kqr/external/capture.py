@@ -145,10 +145,13 @@ def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *,
     store.flush()
 
 
-def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_field: str | None, *, index: str | None = None) -> dict | None:
-    """留存一份文本：CLI 报告、观测，或数据索引（issued_field 为空，不要求是 JSON）。index 用于按键查重。
+def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_field: str | None = None, *, check: Callable[[str, int], str | None] | None = None,
+                 index: str | None = None) -> dict | None:  # fmt: skip
+    """留存一份文本的原始响应：日报、观测、产品列表或数据索引。404 返回 None。
 
-    签发时间说明内容何时签发，不说明何时可取，两者分开保存。"""
+    签发时间说明内容何时签发，不说明何时可取，两者分开保存。check(正文, 收到时刻) 给出内容问题，记入 problem；
+    有问题的响应照样留证，但不占用 index，因此以后仍会重取。
+    """
     if client.environment != store.environment:
         raise ValueError("客户端与存储的环境不一致")
     got = client.fetch(path)
@@ -166,8 +169,10 @@ def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_fi
             body = loads(raw)
             issued = body.get(issued_field) or (body.get("properties") or {}).get(issued_field)
         except (ValueError, AttributeError):
-            raise RequestFailed(f"{client.source} 正文不是预期的 JSON") from None
+            pass  # 由 check 说明
+    problem = check(raw, got["received_at_ns"]) if check else None
     rec = store.append({"kind": "external_text", "source": client.source, "path": path, "retrieval_mode": "forward", "issued_at": issued,
-                        "received_at_ns": got["received_at_ns"], "backfilled_at_ns": None, "raw": raw, **({"index": [index, path]} if index else {})})  # fmt: skip
+                        "received_at_ns": got["received_at_ns"], "backfilled_at_ns": None, "raw": raw, **({"problem": problem} if problem else {}),
+                        **({"index": [index, path]} if index and not problem else {})})  # fmt: skip
     store.flush()
     return rec

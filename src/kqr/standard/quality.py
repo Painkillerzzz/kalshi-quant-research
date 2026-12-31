@@ -9,7 +9,7 @@ STATES = ("valid", "gap", "resync", "maintenance", "not_open")
 KNOWN_CAUSES = {
     "not_connected", "never_subscribed", "recorder_killed", "connection_closed", "sequence_gap", "sequence_conflict", "missing_seq",
     "unreadable_frame", "resubscribed", "server_error_10", "server_error_25", "unsubscribed", "ack_conflict", "inconsistent_book",
-    "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch",
+    "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch", "empty_unexplained",
 }  # fmt: skip
 # 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
 RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
@@ -67,8 +67,8 @@ def _same_subscription(a: dict, b: dict) -> bool:
     return not a["markets"].isdisjoint(b["markets"])
 
 
-def _connections(source) -> list[dict]:
-    """按打开顺序列出连接、其声明的逻辑订阅，以及被取代之后仍到达的帧数。"""
+def _connections(source, start: int, end: int) -> list[dict]:
+    """按打开顺序列出连接、其声明的逻辑订阅，以及被取代之后仍在报告时段内到达的帧数。"""
     opened = {}
     for rec in source():
         c = rec.get("connection_instance_id")
@@ -79,7 +79,7 @@ def _connections(source) -> list[dict]:
                     old["superseded_by"] = c
             opened[c] = new
         elif rec["kind"] == "ws_frame" and c in opened and opened[c]["superseded_by"] is not None:
-            opened[c]["late_frames"] += 1
+            opened[c]["late_frames"] += start <= rec["received_at_ns"] < end
     return list(opened.values())
 
 
@@ -113,8 +113,11 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
     if not start < end:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
-    connections = _connections(source)
-    spots, outcomes = spot_checks(source()), {}
+    connections = _connections(source, start, end)
+    windows = [(d["name"], *_damage_window(d, source, start, end)) for d in damages]
+    # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
+    spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks(source()).items()}
+    outcomes, closes = {}, []
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection, lanes = {c["connection"]: c for c in connections}, {}
     for c in connections:
@@ -125,14 +128,16 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
             continue
         spans, c = rebuild(lambda x=lane: _lane_records(source, x, by_connection), sorted(markets), start, end, probe := SpotProbe({m: spots[m] for m in wanted if m in spots}))
         differences += [d for d in c.differences if d["market"] in layers]
-        for ref, outcome in probe.outcomes.items():
-            outcomes[ref] = min(outcomes.get(ref, outcome), outcome, key=lambda o: ("agreed", "differed", "incomparable").index(o[0]))
+        closes += [x for x in c.closes if x["market"] in layers and start <= x["known_at_ns"] < end]
+        for m in wanted:
+            for s in spots.get(m, []):  # 任一路独立可信的结论即可采用
+                outcome = probe.verdict(s, m, c, [w[1:] for w in windows])
+                outcomes[s["ref"]] = min(outcomes.get(s["ref"], outcome), outcome, key=lambda o: ("agreed", "differed", "incomparable").index(o[0]))
         for m in wanted:
             for k in checks[m]:
                 checks[m][k] += c.checks[m][k]
         for m in wanted:
             layers[m].append([{k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")} for s in spans if s["market"] == m and s["start_ns"] < s["end_ns"]])
-    windows = [(d["name"], *_damage_window(d, source, start, end)) for d in damages]
 
     result, totals = {}, dict.fromkeys(STATES, 0)
     for m, opened in sorted(plan["markets"].items()):
@@ -177,7 +182,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

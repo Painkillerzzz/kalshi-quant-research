@@ -5,7 +5,7 @@ import json
 
 import pytest
 from helpers import Tape, http_server, snapshot
-from test_quality import LIVE, M1, M2, PAST, T0, S, opened, plan, run_rows, seconds
+from test_quality import LIVE, M1, M2, PAST, T0, S, b_open, opened, plan, run_rows, seconds
 from test_rest import client
 from websockets.asyncio.server import serve
 
@@ -32,8 +32,9 @@ def test_b4_agreeing_snapshot_proves_a_quiet_market():
     tape.add(50, "ws_event", event="snapshot_check", markets=[M1, M2], command_id=9)
     tape.snap(51, 3, M1)
     tape.snap(51, 4, M2)
-    r = report(tape, 51)
-    assert seconds(r) == [("valid", None, 0, 51)] and r["snapshot_differences"] == []
+    tape.delta(52, 5, M2)
+    r = report(tape, 52)
+    assert seconds(r) == [("valid", None, 0, 52)] and r["snapshot_differences"] == []
     assert r["markets"][M1]["snapshot_checks"]["stream"] == {"requested": 1, "agreed": 1, "differed": 0}
 
 
@@ -58,33 +59,112 @@ def test_b4_online_and_offline_agree_on_differences():
     live = Continuity([M1, M2], 0)
     for r in tape.rows:
         live.feed(r)
-    assert live.differences and live.differences == report(tape, 40)["snapshot_differences"]
+    assert live.differences and list(live.differences) == report(tape, 41)["snapshot_differences"]
 
 
-def test_b4_sudden_empty_book_waits_for_an_explanation():
-    """没有说明：只留差异。随后判定：是收盘。随后又有增量：说明那次不是收盘，按不一致处理。"""
-    base = lambda: [t := opened(Tape(), 0), t.snap(20, 3, M1, yes=())][0]  # noqa: E731
-    tape = base()
+def emptied(sub=None):
+    """M1 原有深度，第 20 秒收到空快照。"""
+    tape = opened(Tape(), 0, sub=sub)
+    tape.snap(20, 3, M1, yes=())
+    return tape
+
+
+LIFE = {"type": "market_lifecycle_v2", "sid": 9, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}}
+
+
+def test_g1_18_unexplained_empty_book_is_not_kept_valid_by_other_markets():
+    """生命周期频道降级时也是这样：只剩 M2 的帧与快照请求本身，都不能证明 M1 仍在订阅中。"""
+    tape = emptied()
+    tape.add(25, "ws_event", event="channel_degraded", channel="market_lifecycle_v2", reason="ack_timeout")
+    tape.add(28, "ws_event", event="snapshot_check", markets=[M1, M2], command_id=9)
+    tape.snap(30, 4, M2)
+    tape.delta(40, 5, M2)
+    r = report(tape, 40)
+    assert seconds(r) == [("gap", "empty_unexplained", 0, 40)] and seconds(r, M2) == [("valid", None, 0, 40)]
+    assert r["markets"][M1]["expected_ns"] == 40 * S and len(r["snapshot_differences"]) == 1 and r["explained_closes"] == []
+
+
+def test_g1_18_repeated_empty_snapshots_explain_nothing():
+    tape = emptied()
+    tape.snap(30, 4, M1, yes=())
+    tape.delta(40, 5, M2)
+    r = report(tape, 40)
+    assert seconds(r) == [("gap", "empty_unexplained", 0, 40)] and r["markets"][M1]["snapshot_checks"]["stream"]["agreed"] == 0
+
+
+def test_g1_18_late_determination_states_when_it_became_known():
+    tape = emptied()
+    tape.frame(30, LIFE)
     tape.delta(40, 4, M2)
     r = report(tape, 40)
-    assert seconds(r) == [("valid", None, 0, 40)] and len(r["snapshot_differences"]) == 1
-    tape = base()
-    tape.frame(30, {"type": "market_lifecycle_v2", "sid": 9, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
-    tape.delta(40, 4, M2)
-    assert seconds(report(tape, 40)) == [("valid", None, 0, 30), ("not_open", "book_closed", 30, 40)]
-    tape = base()
-    tape.delta(40, 4, M1)
+    assert seconds(r) == [("valid", None, 0, 20), ("gap", "empty_unexplained", 20, 30), ("not_open", "book_closed", 30, 40)]
+    assert r["explained_closes"] == [{"market": M1, "emptied_at_ns": 20 * S, "known_at_ns": 30 * S, "evidence_ref": "t:5"}]
+
+
+def test_g1_18_own_increment_proves_the_market_was_subscribed():
+    tape = emptied()
+    tape.delta(30, 4, M2)
+    tape.delta(40, 5, M1)
     assert seconds(report(tape, 40)) == [("gap", "snapshot_mismatch", 0, 20), ("valid", None, 20, 40)]
 
 
-def test_b4_mismatch_does_not_swallow_a_later_gap():
+def test_g1_18_later_depth_without_increments_is_another_mismatch():
+    tape = emptied()
+    tape.snap(40, 4, M1)
+    tape.delta(50, 5, M1)
+    r = report(tape, 50)
+    assert seconds(r)[-1] == ("valid", None, 40, 50) and r["markets"][M1]["time_ns"]["valid"] == 10 * S and len(r["snapshot_differences"]) == 2
+
+
+def test_g1_18_healthy_redundant_subscription_still_covers():
+    tape = emptied("a")
+    opened(tape, 21, "c2", sub="b")
+    tape.delta(40, 3, M1, "c2")
+    tape.delta(40, 4, M2)
+    assert seconds(report(tape, 40))[-1] == ("valid", None, 21, 40)
+
+
+def test_g1_18_empty_after_reconnect_needs_an_explanation_only_if_there_was_depth():
+    for before, want in (((("0.4000", "10.00"),), "empty_unexplained"), ((), None)):
+        tape = Tape()
+        for t, conn in ((0, "c1"), (30, "c2")):
+            tape.add(t, "ws_open", conn, subscription={"market_tickers": [M1, M2]})
+            tape.frame(t, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}, conn)
+            tape.snap(t, 1, M1, conn, yes=before if t == 0 else ())
+            tape.snap(t, 2, M2, conn)
+            tape.delta(t + 20, 3, M2, conn)
+        last = seconds(report(tape, 50))[-1]
+        assert last == (("gap", "empty_unexplained", 30, 50) if want else ("valid", None, 30, 50))
+
+
+def test_g1_18_level_by_level_depletion_is_normal():
     tape = opened(Tape(), 0)
-    tape.snap(20, 3, M1, yes=())
+    tape.delta(20, 3, M1, d="-10.00")
+    tape.snap(30, 4, M1, yes=())
+    tape.delta(40, 5, M2)
+    r = report(tape, 40)
+    assert seconds(r) == [("valid", None, 0, 40)] and r["markets"][M1]["snapshot_checks"]["stream"]["agreed"] == 1
+
+
+def test_b4_mismatch_does_not_swallow_a_later_gap():
+    tape = emptied()
     tape.delta(30, 4, M2)
     tape.delta(40, 9, M2)  # 断号
     tape.snap(50, 10, M1)
     tape.snap(50, 11, M2)
-    assert seconds(report(tape, 50)) == [("gap", "snapshot_mismatch", 0, 20), ("valid", None, 20, 30), ("gap", "sequence_gap", 30, 40), ("resync", "awaiting_snapshot", 40, 50)]
+    tape.delta(60, 12, M2)
+    assert seconds(report(tape, 60)) == [
+        ("gap", "snapshot_mismatch", 0, 20), ("gap", "empty_unexplained", 20, 40), ("resync", "awaiting_snapshot", 40, 50), ("valid", None, 50, 60),
+    ]  # fmt: skip
+
+
+def test_b4_conflated_subscription_is_not_compared():
+    tape = opened(Tape(), 0)
+    tape.rows[0]["subscription"]["update_interval_ms"] = 100
+    tape.snap(20, 3, M1, yes=(("0.4000", "12.00"),))
+    tape.delta(40, 4, M1)
+    r = report(tape, 40)
+    assert seconds(r) == [("valid", None, 0, 40)] and r["snapshot_differences"] == []
 
 
 # ---- REST 抽检 ----
@@ -153,6 +233,70 @@ def test_b4_rest_no_side_is_converted_only_for_unified_pricing(unified):
     rest(tape, 20, 21, LEVEL, (("0.3700", "5.00"),))
     tape.delta(40, 3, M2)
     assert spot(tape)[0]["agreed"] == 1
+
+
+def counted(r, m=M1):
+    c = r["markets"][m]["snapshot_checks"]
+    return sum(c["stream"].values()) + sum(c["rest"].values()) + len(r["snapshot_differences"]) + sum(x["late_frames"] for x in r["late_connections"])
+
+
+def test_g1_19_events_are_counted_once_and_only_inside_the_window():
+    """一次请求、一次一致、一次不一致（另有差异一条）、一次抽检、一条迟到帧。"""
+    tape = opened(Tape(), 0)
+    tape.add(10, "ws_event", event="snapshot_check", markets=[M1], command_id=9)
+    tape.snap(12, 3, M1)
+    tape.snap(20, 4, M1, yes=(("0.4000", "12.00"),))
+    rest(tape, 24, 25, LEVEL)
+    b_open(tape, 30, sub=None)
+    tape.delta(35, 5, M1)
+    tape.snap(40, 1, M1, "c2")
+    total = lambda a, b: counted(quality_report(tape.rows, plan(b, start=a)))  # noqa: E731
+    assert total(0, 50) == 6
+    for cut in (10, 12, 20, 25, 35, 40):
+        assert total(0, cut) + total(cut, 50) == 6
+    assert total(50, 60) == 0 and total(12, 20) == 1
+
+
+def test_g1_19_records_after_the_report_leave_no_trace():
+    tape = opened(Tape(), 100)
+    tape.add(110, "ws_event", event="snapshot_check", markets=[M1], command_id=9)
+    tape.snap(111, 3, M1)
+    rest(tape, 112, 113, LEVEL)
+    r = report(tape, 10)
+    assert counted(r) == 0 and r["total"]["coverage_ppm"] == 0
+
+
+def revoked(sub=None):
+    """10–11 秒抽检一致，15 秒连续帧，20 秒流内快照不一致，追溯撤销 [0,20)。"""
+    tape = opened(Tape(), 0, sub=sub)
+    rest(tape, 10, 11, LEVEL)
+    tape.delta(15, 3, M2)
+    tape.snap(20, 4, M1, yes=(("0.4000", "12.00"),))
+    tape.delta(40, 5, M1)
+    return tape
+
+
+def test_g1_19_spot_verdict_follows_the_final_intervals():
+    assert spot(revoked(), 40)[0] == {"agreed": 0, "differed": 0, "incomparable": 1}
+
+
+def test_g1_19_an_independently_valid_line_keeps_its_verdict():
+    tape = opened(Tape(), 0, "c2", sub="b")
+    for x in revoked("a").rows:
+        tape.add(x["received_at_ns"] / S, x["kind"], x["connection_instance_id"], **{k: v for k, v in x.items() if k not in ("kind", "connection_instance_id", "received_at_ns", "ingest_seq", "raw_ref")})
+    tape.delta(40, 3, M1, "c2")
+    assert spot(tape, 40)[0] == {"agreed": 1, "differed": 0, "incomparable": 0}
+
+
+@pytest.mark.parametrize("damage,want", [((12, 12.5), "incomparable"), ((None, None), "incomparable"), ((20, 21), "agreed")])
+def test_g1_19_damage_over_the_tolerance_window_blocks_the_verdict(damage, want):
+    tape = opened(Tape(), 0)
+    rest(tape, 10, 11, LEVEL)
+    for i, t in enumerate((15, 19, 30, 40), 3):
+        tape.delta(t, i, M2)
+    a, b = (x if x is None else int(x * S) for x in damage)
+    r = quality_report(tape.rows, plan(40), [{"name": "d", "start_ns": a, "end_ns": b}])
+    assert r["markets"][M1]["snapshot_checks"]["rest"][want] == 1
 
 
 # ---- 录制侧 ----
@@ -297,3 +441,17 @@ def test_g1_16_malformed_trade_is_rejected_by_reference(tmp_path):
     assert [r["raw_ref"].split(":")[1] for r in out["rejected_records"]] == ["1", "2"] and out["counts"]["trades"] == 0
 
 
+
+
+def trade(tid, ticker=M1, **kw):
+    return {"type": "trade", "sid": 2, "msg": {"trade_id": tid, "market_ticker": ticker, "yes_price_dollars": "0.4000", "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": 1000, **kw}}
+
+
+def test_g1_21_bad_trade_identity_is_isolated_and_the_good_one_kept(tmp_path):
+    msgs = [trade("T1"), trade(["T1"]), trade(""), trade(None), trade(" "), trade({"a": 1}), trade("T1", ticker=None), trade("T1", taker_outcome_side="maybe"), trade("T1")]
+    with SegmentStore(tmp_path, environment="synthetic") as s:
+        for m in msgs:
+            s.append({"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "c", "raw": json.dumps(m), "received_at_ns": 1})
+    out = build(tmp_path, plan(10))
+    assert out["counts"]["trades"] == 1 and out["counts"]["trade_conflicts"] == 0
+    assert [r["raw_ref"].split(":")[1] for r in out["rejected_records"]] == [str(i) for i in range(2, 9)]

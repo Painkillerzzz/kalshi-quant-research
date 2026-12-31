@@ -39,12 +39,20 @@ def spot_checks(records) -> dict[str, list[dict]]:
 
 
 class SpotProbe:
-    """随重算推进，对照一个逻辑订阅的簿。outcomes: 抽检记录 → ("agreed" | "differed" | "incomparable", 最接近的差异)。"""
+    """随重算推进，对照一个逻辑订阅的簿。这里只比较内容；连续性等全部记录处理完，由 verdict 按最终区间判定。"""
 
     def __init__(self, checks: dict[str, list[dict]], tolerance_ns: int = TOLERANCE_NS):
         self.waiting = {m: list(reversed(c)) for m, c in checks.items()}
-        self.active, self.outcomes, self.unified = [], {c["ref"]: ("incomparable", None) for v in checks.values() for c in v}, False
+        self.active, self.compared, self.unified = [], {}, False
         self.tolerance_ns = tolerance_ns
+
+    def verdict(self, check: dict, market: str, c, damaged: list[tuple[int, int]]) -> tuple[str, list | None]:
+        """须在 finish 之后调用：之后的快照可能追溯撤销早先看似有效的时段。整个容差窗都可信才下结论。"""
+        start, end = check["asked"] - self.tolerance_ns, check["at"] + self.tolerance_ns
+        entry = self.compared.get(check["ref"])
+        if entry is None or any(a <= end and b > start for a, b in damaged) or not _valid_throughout(c.markets[market].spans, start, end):
+            return "incomparable", None
+        return ("agreed", None) if entry["equal"] else ("differed", entry["best"])
 
     def before(self, rec: dict, c) -> None:
         """窗口起点的簿，是起点之后第一条记录生效之前的簿。"""
@@ -60,12 +68,11 @@ class SpotProbe:
     def after(self, c) -> None:
         left = []
         for entry in self.active:
-            start, end = entry["asked"] - self.tolerance_ns, entry["at"] + self.tolerance_ns
-            if c.good_ns <= end:
+            if c.good_ns <= entry["at"] + self.tolerance_ns:
                 self._compare(entry, c)
                 left.append(entry)
-            elif _valid_throughout(c.markets[entry["market"]].spans, start, end):
-                self.outcomes[entry["ref"]] = ("agreed", None) if entry["equal"] else ("differed", entry["best"])
+            else:
+                self.compared[entry["ref"]] = entry
         self.active = left
 
     def _compare(self, entry: dict, c) -> None:

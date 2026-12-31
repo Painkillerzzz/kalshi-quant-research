@@ -100,10 +100,17 @@ def test_n7_empty_snapshot_after_determination_is_closed_not_zero_depth():
             step(t)
         tape.delta(20, 4, M2)
         got = intervals(tape, 20)
-        assert got[M1] == [("valid", 0, 11), ("not_open", 11, 20)] and got[M2] == [("valid", 0, 20)]
+        waiting = [] if first_life else [("gap", 10, 11)]  # 先清空后判定：获知之前仍是缺口
+        assert got[M1] == [("valid", 0, 11 if first_life else 10), *waiting, ("not_open", 11, 20)] and got[M2] == [("valid", 0, 20)]
     tape = healthy()
     tape.snap(10, 3, M1, yes=())
-    assert intervals(tape, 10)[M1] == [("valid", 0, 10)]  # 未判定时空簿仍然有效
+    assert intervals(tape, 10)[M1] == [("gap", 0, 10)]  # 有深度的簿突然清空而无说明，不计有效
+    tape = Tape()
+    tape.open(0)
+    tape.snap(0, 1, M1, yes=())
+    tape.snap(0, 2, M2)
+    tape.delta(20, 3, M2)
+    assert intervals(tape, 20)[M1] == [("valid", 0, 20)]  # 一开始就为空是正常的
 
 
 @pytest.mark.parametrize("code", [10, 25])

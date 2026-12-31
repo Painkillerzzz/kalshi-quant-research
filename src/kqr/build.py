@@ -15,7 +15,7 @@ from pathlib import Path
 from kqr.catalog.markets import merge_markets
 from kqr.core.canonical import digest
 from kqr.external.batches import assess, plan_from_record
-from kqr.external.coverage import external_coverage
+from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import StoreFailed
@@ -51,7 +51,7 @@ def build(root: Path, plan: dict) -> dict:
         },
         "counts": {"definitions": len(definitions), "trades": len(trades.facts), "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
         "rejected_records": bad_pages + trades.rejected,
-        "external": external_coverage(reader.records(), judged, plan.get("external", {}), plan["start_ns"], plan["end_ns"]),
+        "external": weather_coverage(reader.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"])} for k, v in sorted(verify_runs(reader.records()).items())},
         "quality": quality_report(reader.records, plan, reader.damaged_spans()),
     }
@@ -85,10 +85,17 @@ def main(argv=None) -> int:
     p.add_argument("--data-dir", required=True, type=Path)
     p.add_argument("--plan", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--weather-config", type=Path, help="天气采集所用的同一份配置；给出后报告会列出应有而没有的数据")
+    p.add_argument("--environment", choices=["prod", "synthetic"], help="与 --weather-config 同时给出")
     a = p.parse_args(argv)
+    if (a.weather_config is None) != (a.environment is None):
+        p.error("--weather-config 与 --environment 必须同时给出")
     try:
         _safe_output(a.out, a.data_dir)
-        result = build(a.data_dir, json.loads(a.plan.read_text()))
+        plan = json.loads(a.plan.read_text())
+        if a.weather_config:
+            plan["weather"] = {"environment": a.environment, "config": json.loads(a.weather_config.read_text())}
+        result = build(a.data_dir, plan)
         _publish(a.out, json.dumps(result, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
     except (StoreFailed, ValueError, KeyError, TypeError, OSError) as e:
         print(f"重建中止：{type(e).__name__}: {e}", file=sys.stderr)

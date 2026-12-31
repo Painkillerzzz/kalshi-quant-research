@@ -9,8 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from kqr.core.canonical import loads, utc_ns
-from kqr.external import gfs
+from kqr.external import gfs, weather
 from kqr.external.batches import plan_from_dict
 from kqr.external.capture import ObjectClient, capture_batch, capture_text
 from kqr.ingest.rest import RequestFailed, RequestRefused
@@ -28,6 +27,7 @@ class WeatherConfig:
     stations: tuple[str, ...] = ()  # 观测站
     climate_locations: tuple[str, ...] = ()  # CLI 日报地点
     observation_interval_s: int = 300
+    observation_max_age_s: int = 7200  # 观测超过此龄期即为陈旧。多数站每小时一报
     climate_interval_s: int = 900
     climate_lookback_h: float = 48.0
     poll_interval_s: int = 60
@@ -40,6 +40,7 @@ class WeatherConfig:
             and all(len(f) == 2 and all(isinstance(x, str) and x and ":" not in x for x in f) for f in self.fields)
             and all(re.fullmatch(r"[A-Z0-9]{3,8}", s) for s in (*self.stations, *self.climate_locations))
             and 0 <= self.first_try_h < self.give_up_h
+            and self.observation_max_age_s > 0 and self.climate_lookback_h > 0
             and min(self.observation_interval_s, self.climate_interval_s, self.poll_interval_s) >= 60  # 公共服务，不高频请求
         )
         if not ok or not (self.hours or self.stations or self.climate_locations):
@@ -53,18 +54,6 @@ class WeatherConfig:
             return cls(**d)
         except TypeError as e:
             raise ValueError(f"天气采集配置不合法: {e}") from None
-
-
-def expected(config: WeatherConfig, environment: str, start_ns: int, end_ns: int) -> dict:
-    """报告时段内应有的批次与观测，供离线重建对照。应有多少由配置决定，不由收到什么决定。"""
-    return {
-        "batches": [[environment, "noaa_gfs", "gfs_0p25", gfs.horizon(config.hours, config.fields), r] for r in (gfs.runs(start_ns, end_ns) if config.hours else [])],
-        "texts": [{"path": _observation(s), "interval_ns": config.observation_interval_s * 10**9} for s in config.stations],
-    }
-
-
-def _observation(station: str) -> str:
-    return f"/stations/{station}/observations/latest"
 
 
 @dataclass
@@ -102,24 +91,35 @@ class WeatherSchedule:
         self._marks[job] = slot
 
     def _observe(self, station: str) -> None:
-        if capture_text(self.store, self.clients["nws"], _observation(station), "timestamp") is None:
-            raise RequestFailed("观测站没有数据", 404)
+        rec = capture_text(self.store, self.clients["nws"], weather.STATION_PATH.format(station), "timestamp", check=lambda raw, at: weather.observation(raw, station, at)[1])
+        if rec is None or "problem" in rec:
+            raise RequestFailed(f"观测不可用: {rec['problem'] if rec else '404'}")
 
     def _climate(self, location: str, now: int) -> None:
-        """先列产品，再逐份留存没见过的。更正报告有新的编号，因此各版本都会保留。"""
-        listing = self.clients["nws"].fetch(f"/products/types/CLI/locations/{location}")
-        if listing is None:
-            raise RequestFailed("没有该地点的日报", 404)
-        try:
-            items = [(p["id"], utc_ns(p["issuanceTime"])) for p in loads(listing["data"])["@graph"]]
-            if not all(re.fullmatch(r"[0-9a-f-]{36}", i) for i, _ in items):
-                raise ValueError
-        except (ValueError, KeyError, TypeError):
-            raise RequestFailed("日报列表结构不合法") from None
-        for product, issued in sorted(items, key=lambda x: x[1]):
+        """先列产品，再逐份留存还没有合格正文的。更正报告有新的编号，因此各版本都会保留。
+
+        任一份缺失或不合格，本时段不算完成，下次 tick 重试；其余各份不受影响。
+        """
+        client = self.clients["nws"]
+        listed = capture_text(self.store, client, weather.LISTING_PATH.format(location), check=lambda raw, at: "invalid" if weather.listing(raw) is None else None)
+        if listed is None or "problem" in listed:
+            raise RequestFailed("日报列表不可用")
+        failed = []
+        for product, issued in weather.recent(weather.listing(listed["raw"]), now, int(self.config.climate_lookback_h * HOUR)):
             key = f"nws_product:{product}"
-            if issued >= now - self.config.climate_lookback_h * HOUR and self.store.first_indexed(key) is None:
-                capture_text(self.store, self.clients["nws"], f"/products/{product}", "issuanceTime", index=key)
+            if self.store.first_indexed(key) is not None:
+                continue
+            try:
+                rec = capture_text(self.store, client, weather.PRODUCT_PATH.format(product), "issuanceTime", index=key,
+                                   check=lambda raw, at, p=product, t=issued: weather.product_problem(raw, p, t, at))  # fmt: skip
+                why = "404" if rec is None else rec.get("problem")
+            except RequestFailed as e:
+                why = str(e)
+            if why:
+                failed.append(product)
+                self._event(f"weather:cli:{location}", "product_unavailable", f"{product}: {why}")
+        if failed:
+            raise RequestFailed(f"{len(failed)} 份日报正文不可用")
 
     def _batch(self, run: str, now: int) -> None:
         """索引齐全后写入清单，再取报文。已完整取得的输入记入检查点，下次只补其余。"""
@@ -153,7 +153,7 @@ class WeatherSchedule:
         """先问最后一个时效，未发布就不必问其余。"""
         out = {}
         for h in sorted(self.config.hours, reverse=True):
-            rec = capture_text(self.store, self.clients["noaa_gfs"], gfs.data_path(run, h) + ".idx", None)
+            rec = capture_text(self.store, self.clients["noaa_gfs"], gfs.data_path(run, h) + ".idx")
             if rec is None:
                 return None
             out[h] = rec["raw"]

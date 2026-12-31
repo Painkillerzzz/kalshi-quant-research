@@ -7,11 +7,11 @@ import sys
 import pytest
 from helpers import HERE, http_server
 
-from kqr.build import build
+from kqr.build import build, main
 from kqr.core.canonical import utc_ns
 from kqr.external import gfs
 from kqr.external.capture import ObjectClient
-from kqr.external.schedule import WeatherConfig, WeatherSchedule, expected, forever
+from kqr.external.schedule import WeatherConfig, WeatherSchedule, forever
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
 
 RUN = "2030010106"
@@ -29,11 +29,17 @@ def index(run=RUN, hour=0, names=("PRMSL:mean sea level", "TMP:2 m above ground"
     return "".join(f"{i + 1}:{30 * i}:d={run}:{n}:{when}:\n" for i, n in enumerate(names))
 
 
+def report_body(name, issued, text="MAX 50"):
+    return {"id": name, "issuanceTime": issued, "productText": text}
+
+
 class Sky:
     """公开天气源。published 为已发布的 GFS 时效；broken 为返回 500 的路径。"""
 
     def __init__(self):
         self.published, self.broken, self.products, self.log = set(), set(), {}, []
+        self.bodies = {}  # 路径 → 替换的正文；None 表示 404
+        self.observed = "2030-01-01T05:51:00+00:00"
         self.object = grib() * 3
         self.index = index
 
@@ -41,6 +47,8 @@ class Sky:
         self.log.append(path)
         if path in self.broken:
             return 503, {}, ""
+        if path in self.bodies:
+            return (404, {}, "") if self.bodies[path] is None else (200, {}, self.bodies[path])
         if path.startswith("/gfs."):
             hour = int(path.removesuffix(".idx")[-3:])
             if hour not in self.published:
@@ -50,10 +58,11 @@ class Sky:
                 return 200, {}, self.index(run, hour)
             return 206, {"ETag": '"v1"', "Content-Range": f"bytes 30-59/{len(self.object)}"}, self.object[30:60].decode("latin-1")
         if path.startswith("/stations/"):
-            return 200, {}, {"properties": {"timestamp": "2030-01-01T10:00:00+00:00"}}
+            return 200, {}, {"properties": {"timestamp": self.observed, "station": f"https://x/stations/{path.split('/')[2]}"}}
         if path.startswith("/products/types/"):
             return 200, {}, {"@graph": [{"id": k, "issuanceTime": t} for k, t in self.products.items()]}
-        return 200, {}, {"id": path.split("/")[-1], "issuanceTime": "x", "productText": "MAX 50"}
+        name = path.split("/")[-1]
+        return 200, {}, report_body(name, self.products[name])
 
 
 @pytest.fixture
@@ -74,9 +83,9 @@ def rows(root, kind):
     return [r for r in SegmentReader(root).records() if r["kind"] == kind]
 
 
-def view(root, config, start, end):
-    p = {"start_ns": start, "end_ns": end, "markets": {}, "external": expected(config, "synthetic", start, end)}
-    return build(root, p)["external"]
+def view(root, raw, start, end):
+    """raw 为采集所用的配置（JSON 形式）。"""
+    return build(root, {"start_ns": start, "end_ns": end, "markets": {}, "weather": {"environment": "synthetic", "config": raw}})["external"]
 
 
 # ---- 索引 ----
@@ -120,8 +129,10 @@ def test_batch_waits_for_publication_then_completes_once(tmp_path, sky):
     (p,) = rows(tmp_path, "batch_plan")
     objects = rows(tmp_path, "external_object")
     assert all(p["ingest_seq"] < o["ingest_seq"] and o["retrieval_mode"] == "forward" for o in objects) and len(objects) == 2
-    (b,) = view(tmp_path, w.config, INIT, INIT + 1)["batches"]
+    (b,) = view(tmp_path, {"hours": [0, 3], "first_try_h": 3, "give_up_h": 5}, INIT, INIT + 1)["batches"]
     assert b["status"] == "usable" and b["available_at_ns"] == INIT + 220 * MIN  # 可见时间是实际收到时刻
+    assert not b["available_by_end"]
+    assert view(tmp_path, {"hours": [0, 3]}, INIT, b["available_at_ns"] + 1)["batches"][0]["available_by_end"]
 
 
 def test_batch_resumes_after_failure_and_restart(tmp_path, sky):
@@ -130,13 +141,13 @@ def test_batch_resumes_after_failure_and_restart(tmp_path, sky):
     kw = {"hours": (0, 3), "give_up_h": 5}
     with SegmentStore(tmp_path, environment="synthetic") as s:
         schedule(s, sky, **kw).tick()
-    assert view(tmp_path, WeatherConfig(**kw), INIT, INIT + 1)["batches"][0]["status"] == "incomplete"
+    assert view(tmp_path, kw, INIT, INIT + 1)["batches"][0]["status"] == "incomplete"
     sky.broken, sky.log[:] = set(), []
     sky.now += 5 * MIN
     with SegmentStore(tmp_path, environment="synthetic") as s:
         schedule(s, sky, **kw).tick()
     assert sky.log == [gfs.data_path(RUN, 3)]  # 只补缺的，索引与清单都不重来
-    b = view(tmp_path, WeatherConfig(**kw), INIT, INIT + 1)["batches"][0]
+    b = view(tmp_path, kw, INIT, INIT + 1)["batches"][0]
     assert b["status"] == "usable" and b["available_at_ns"] == sky.now and len(rows(tmp_path, "batch_plan")) == 1
     assert [e["event"] for e in rows(tmp_path, "schedule_event") if e["job"].endswith(RUN)] == ["failed"]
 
@@ -149,7 +160,7 @@ def test_batch_gives_up_and_absent_runs_are_listed(tmp_path, sky):
             w.tick()
     events = [e["job"][-10:] for e in rows(tmp_path, "schedule_event") if e["event"] == "expired"]
     assert events.count(RUN) == 1
-    assert [b["status"] for b in view(tmp_path, w.config, INIT, INIT + 1)["batches"]] == ["absent"]
+    assert [b["status"] for b in view(tmp_path, {"hours": [0]}, INIT, INIT + 1)["batches"]] == ["absent"]
 
 
 def test_truncated_object_is_retried(tmp_path, sky):
@@ -178,41 +189,128 @@ def test_bad_index_rejects_the_run_without_stopping_others(tmp_path, sky):
 # ---- 观测与日报 ----
 
 
-def test_observation_slots_and_downtime(tmp_path, sky):
-    kw = {"stations": ("KNYC",)}
-    for minutes in (0, 1, 5, 6, 20):
-        sky.now = INIT + minutes * MIN
-        with SegmentStore(tmp_path, environment="synthetic") as s:  # 每次都是重启
+OBS = "/stations/KNYC/observations/latest"
+
+
+def polls(root, sky, minutes, kw, act=lambda m: None):
+    for m in minutes:
+        sky.now = INIT + m * MIN
+        act(m)
+        with SegmentStore(root, environment="synthetic") as s:  # 每次都是重启
             schedule(s, sky, **kw).tick()
-    (t,) = view(tmp_path, WeatherConfig(**kw), INIT, INIT + 25 * MIN)["texts"]
-    assert (t["slots"], t["covered"]) == (5, 3) and t["missing_from_ns"] == [INIT + 10 * MIN, INIT + 15 * MIN]
-    assert len(rows(tmp_path, "external_text")) == 3
+
+
+def test_observation_slots_and_downtime(tmp_path, sky):
+    kw = {"stations": ["KNYC"]}
+    polls(tmp_path, sky, (0, 1, 5, 6, 20), kw)
+    (o,) = view(tmp_path, kw, INIT, INIT + 25 * MIN)["observations"]
+    assert (o["slots"], o["answered"], o["usable"]) == (5, 3, 3) and o["unanswered_from_ns"] == [INIT + 10 * MIN, INIT + 15 * MIN]
+    # 三次轮询收到同一份观测：只有一份新观测，保留首见时间
+    assert o["responses"] == {"new": 1, "duplicate": 2, "stale": 0, "future": 0, "invalid": 0}
+    assert o["first_seen"] == [{"observed_at_ns": INIT - 9 * MIN, "first_received_at_ns": INIT}]
+    later = view(tmp_path, kw, INIT + 5 * MIN, INIT + 25 * MIN)["observations"][0]
+    assert later["responses"]["new"] == 0 and later["first_seen"] == []  # 首见在时段之前
+
+
+def test_g1_20_stale_and_future_observations_do_not_count_as_usable(tmp_path, sky):
+    kw = {"stations": ["KNYC"], "observation_max_age_s": 1800}
+
+    def act(m):
+        sky.observed = {0: "2030-01-01T05:51:00Z", 5: "2030-01-01T10:00:00Z", 10: "2030-01-01T06:11:00Z", 60: "2030-01-01T06:11:00Z"}[m]
+
+    polls(tmp_path, sky, (0, 5, 10, 60), kw, act)
+    (o,) = view(tmp_path, kw, INIT, INIT + 65 * MIN)["observations"]
+    assert o["responses"] == {"new": 2, "duplicate": 0, "stale": 1, "future": 1, "invalid": 0}  # 超前 1 分钟在容差内
+    assert o["answered"] == 4 and o["usable"] == 2 and o["unusable_from_ns"] == [INIT + 5 * MIN, INIT + 60 * MIN]
+
+
+@pytest.mark.parametrize("body", ["", "[]", "{}", {"properties": {"timestamp": None}}, {"properties": {"timestamp": "2030-01-01T05:51:00Z", "station": "https://x/stations/KORD"}}])
+def test_g1_20_bad_observation_is_kept_and_retried_within_the_slot(tmp_path, sky, body):
+    kw = {"stations": ["KNYC"]}
+    sky.bodies = {OBS: body}
+    polls(tmp_path, sky, (0, 1), kw, lambda m: sky.bodies.clear() if m else None)
+    assert [r.get("problem") for r in rows(tmp_path, "external_text")] == ["invalid", None]
+    (o,) = view(tmp_path, kw, INIT, INIT + 5 * MIN)["observations"]
+    assert o["responses"]["invalid"] == 1 and o["usable"] == 1
 
 
 def test_failed_observation_is_retried_within_its_slot(tmp_path, sky):
-    path = "/stations/KNYC/observations/latest"
-    with SegmentStore(tmp_path, environment="synthetic") as s:
-        w = schedule(s, sky, stations=("KNYC", "KORD"))
-        sky.broken = {path}
-        w.tick()
-        sky.broken = set()
-        sky.now += MIN
-        w.tick()
+    sky.broken = {OBS}
+    polls(tmp_path, sky, (0, 1), {"stations": ["KNYC", "KORD"]}, lambda m: sky.broken.clear() if m else None)
     assert sorted(r["path"].split("/")[2] for r in rows(tmp_path, "external_text")) == ["KNYC", "KORD"]
 
 
+A, B, OLD = (c * 8 + "-0000-0000-0000-000000000000" for c in "abc")
+CLI = {"climate_locations": ["NYC"]}
+LIST = "/products/types/CLI/locations/NYC"
+
+
+def products(root):
+    return [r for r in rows(root, "external_text") if r["path"] != LIST]
+
+
+def climate(root, end=60, start=0):
+    return view(root, CLI, INIT + start * MIN, INIT + end * MIN)["climate"][0]
+
+
 def test_climate_reports_are_kept_once_and_corrections_too(tmp_path, sky):
-    a, b, old = (f"{i}" * 8 + "-0000-0000-0000-000000000000" for i in "abc")
-    sky.products = {a: "2030-01-01T05:00:00+00:00", old: "2029-12-01T00:00:00+00:00"}
-    with SegmentStore(tmp_path, environment="synthetic") as s:
-        w = schedule(s, sky, climate_locations=("NYC",))
-        w.tick()
-        sky.now += 16 * MIN
-        sky.products[b] = "2030-01-01T06:10:00+00:00"
-        w.tick()
-        sky.now += 16 * MIN
-        w.tick()
-    assert [r["path"].split("/")[-1] for r in rows(tmp_path, "external_text")] == [a, b]
+    sky.products = {A: "2030-01-01T05:00:00+00:00", OLD: "2029-12-01T00:00:00+00:00"}
+    polls(tmp_path, sky, (0, 16, 32), CLI, lambda m: sky.products.update({B: "2030-01-01T06:10:00+00:00"}) if m == 16 else None)
+    assert [r["path"].split("/")[-1] for r in products(tmp_path)] == [A, B]
+    c = climate(tmp_path)
+    assert [(p["product"], p["status"], p["first_received_at_ns"]) for p in c["products"]] == [(A, "received", INIT), (B, "received", INIT + 16 * MIN)]
+    assert (c["slots"], c["answered"], c["usable"]) == (4, 3, 3)
+
+
+@pytest.mark.parametrize("bad", [
+    "{}", "", report_body(B, "2030-01-01T05:00:00Z"), report_body(A, "2030-01-01T04:00:00Z"), report_body(A, "x"), report_body(A, "2030-01-01T05:00:00Z", " "), None,
+])  # fmt: skip
+def test_g1_20_bad_report_does_not_claim_its_number(tmp_path, sky, bad):
+    """坏正文或 404 留证，同一时段内重启后重试；恢复后补齐。另一份不受影响。"""
+    sky.products = {A: "2030-01-01T05:00:00+00:00", B: "2030-01-01T05:30:00+00:00"}
+    sky.bodies = {f"/products/{A}": bad}
+    polls(tmp_path, sky, (0,), CLI)
+    c = climate(tmp_path)
+    assert [p["status"] for p in c["products"]] == ["missing" if bad is None else "invalid", "received"]
+    assert any(e["event"] == "product_unavailable" and A in e["reason"] for e in rows(tmp_path, "schedule_event"))
+    polls(tmp_path, sky, (1, 2, 16), CLI, lambda m: sky.bodies.clear())
+    (a, b) = climate(tmp_path)["products"]
+    assert a["status"] == "received" and a["first_received_at_ns"] == INIT + MIN and a["rejected"] == (bad is not None)
+    assert sum(r["path"].endswith(A) and "problem" not in r for r in products(tmp_path)) == 1
+
+
+def test_g1_20_kinds_of_absence_are_distinguishable(tmp_path, sky):
+    with SegmentStore(tmp_path / "off", environment="synthetic"):
+        pass
+    p = {"start_ns": INIT, "end_ns": INIT + 60 * MIN, "markets": {}}
+    assert build(tmp_path / "off", p)["external"] == {"configured": False}
+    off = climate(tmp_path / "off")
+    assert (off["slots"], off["answered"], off["products"]) == (4, 0, [])  # 要求了，但整段停机
+    polls(tmp_path / "none", sky, (0,), CLI)
+    none = climate(tmp_path / "none")
+    assert (none["usable"], none["empty_listings"], none["products"]) == (1, 1, [])  # 列表成功，暂无产品
+    sky.broken = {LIST}
+    polls(tmp_path / "down", sky, (0,), CLI)
+    down = climate(tmp_path / "down")
+    assert down["answered"] == 0 and down["failed_from_ns"] == [INIT] and off["failed_from_ns"] == []  # 试过但失败，与没有运行不同
+    sky.broken = set()
+    sky.bodies = {LIST: "{}"}
+    polls(tmp_path / "bad", sky, (0,), CLI)
+    bad = climate(tmp_path / "bad")
+    assert (bad["answered"], bad["usable"], bad["empty_listings"]) == (1, 0, 0)  # 列表响应不可用
+
+
+def test_g1_20_report_command_takes_the_capture_config(tmp_path, sky):
+    (tmp_path / "w.json").write_text(json.dumps(CLI))
+    (tmp_path / "plan.json").write_text(json.dumps({"start_ns": INIT, "end_ns": INIT + 60 * MIN, "markets": {}}))
+    with SegmentStore(tmp_path / "d", environment="synthetic"):
+        pass
+    base = ["--data-dir", str(tmp_path / "d"), "--plan", str(tmp_path / "plan.json")]
+    assert main([*base, "--out", str(tmp_path / "1"), "--weather-config", str(tmp_path / "w.json"), "--environment", "synthetic"]) == 0
+    out = json.loads((tmp_path / "1").read_text())["external"]
+    assert out["configured"] and out["config"] == CLI and out["climate"][0]["location"] == "NYC"
+    with pytest.raises(SystemExit):
+        main([*base, "--out", str(tmp_path / "2"), "--weather-config", str(tmp_path / "w.json")])
 
 
 # ---- 配置、入口、停采 ----
@@ -236,11 +334,12 @@ def test_disk_failure_stops_everything(tmp_path, sky, monkeypatch):
 
 
 def test_command_runs_once(tmp_path, sky):
+    sky.observed = "2020-01-01T00:00:00Z"  # 命令使用真实时钟
     (tmp_path / "w.json").write_text(json.dumps({"stations": ["KNYC"], "climate_locations": ["NYC"]}))
     cmd = [sys.executable, "-B", "-m", "kqr.external", "--environment", "synthetic", "--loopback-port", str(sky.port), "--config", str(tmp_path / "w.json"), "--data-dir", str(tmp_path / "d"), "--once"]
     r = subprocess.run(cmd, env={"PYTHONPATH": str(HERE.parent / "src")}, capture_output=True, text=True, timeout=20)
     assert r.returncode == 0, r.stderr
-    assert len(rows(tmp_path / "d", "external_text")) == 1
+    assert len(rows(tmp_path / "d", "external_text")) == 2 and "failed" not in str(rows(tmp_path / "d", "schedule_event"))
 
 
 def test_example_config_is_valid():
