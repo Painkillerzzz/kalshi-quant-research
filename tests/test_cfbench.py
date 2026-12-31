@@ -1,0 +1,454 @@
+"""结算指数录制。数值、密钥与服务器全部是合成的。"""
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import time
+from http import HTTPStatus
+from urllib.parse import parse_qsl, urlsplit
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from websockets.asyncio.server import serve
+
+from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
+from kqr.external.cfbench_report import report
+from kqr.external.cfbench_report import main as report_main
+from kqr.ingest.auth import load_signer
+from kqr.ingest.rest import WS_PATH, Endpoint, RequestRefused
+from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
+
+KEY_ID = "synthetic-key-0001"
+KEY = ed25519.Ed25519PrivateKey.generate()
+FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01, "stall_s": 0.4}
+MINUTE = 60_000
+CLOSE = 1_893_456_900_000  # 整刻钟
+
+
+@pytest.fixture
+def keys(tmp_path):
+    d = tmp_path / "keys"
+    d.mkdir(mode=0o700)
+    pem = KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    for name, data in (("key_id", KEY_ID.encode()), ("private_key.pem", pem)):
+        (d / name).write_bytes(data)
+        (d / name).chmod(0o600)
+    return d
+
+
+def tick(ms, value="100.25", *, seq=1, late=40, channel=CHANNEL, quarter=None, index="BRTI", **extra):
+    data = {"type": "value", "id": index, "time": ms, "value": value, **extra}
+    msg = {"index_id": index, "received_at": ms + late, "data": json.dumps(data)}
+    if quarter:
+        msg["last_60s_windowed_average_15min"] = {"value": quarter[0], "window_size": quarter[1], "window_start_ts_ms": ms - MINUTE, "window_end_ts_exclusive": ms}
+    return {"type": channel, "sid": 1, "seq": seq, "msg": msg}
+
+
+class Exchange:
+    def __init__(self):
+        self.scopes, self.listed, self.ticks, self.pace_s = ["read"], ["BRTI", "ETHUSD_RTI"], 3, 0
+        self.shakes, self.commands, self.rest, self.sockets, self.sent = 0, [], [], [], []
+        self.frame = lambda i, now, channel: tick(now + i * 1000, seq=i + 1, channel=channel)  # 第 i 条推送
+        self.refuse = lambda n: None  # 第 n 次握手 → 状态码或 None
+        self.reply = lambda n: None  # 第 n 次订阅 → 代替确认的消息或 None
+        self.history = lambda q: (200, {"data": {"serverTime": "x", "payload": [{"time": 1, "value": "777.77"}, {"time": 2, "value": "777.78"}]}})
+
+    def signed(self, h, path):
+        try:
+            KEY.public_key().verify(base64.b64decode(h["KALSHI-ACCESS-SIGNATURE"]), f"{h['KALSHI-ACCESS-TIMESTAMP']}GET{path}".encode())
+        except Exception:
+            return False
+        return h["KALSHI-ACCESS-KEY"] == KEY_ID
+
+    def process(self, conn, request):
+        u = urlsplit(request.path)
+        ok = self.signed(request.headers, u.path)
+        if u.path == WS_PATH:
+            self.shakes += 1
+            status = self.refuse(self.shakes) if ok else 401
+            return conn.respond(HTTPStatus(status), "{}") if status else None
+        self.rest.append((u.path, dict(parse_qsl(u.query))))
+        if not ok:
+            status, body = 401, {}
+        elif u.path.endswith("/api_keys"):
+            status, body = 200, {"api_keys": [{"api_key_id": KEY_ID, "scopes": self.scopes}]}
+        else:
+            status, body = self.history(dict(parse_qsl(u.query)))
+        return conn.respond(HTTPStatus(status), json.dumps(body))
+
+    async def talk(self, ws):
+        self.sockets.append(ws)
+        with contextlib.suppress(Exception):
+            async for text in ws:
+                c = json.loads(text)
+                self.commands.append(c)
+                if c["cmd"] == "subscribe":
+                    n = sum(x["cmd"] == "subscribe" for x in self.commands)
+                    channel = c["params"]["channels"][0]
+                    if other := self.reply(n):
+                        await ws.send(json.dumps({"id": c["id"], **other}))
+                        continue
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": 1}}))
+                    now = time.time_ns() // 10**9 * 1000
+                    for i in range(self.ticks):
+                        self.sent.append(json.dumps(self.frame(i, now, channel), indent=i % 5))  # 各条空白不同，改写即看得出
+                        await ws.send(self.sent[-1])
+                        await asyncio.sleep(self.pace_s)
+                elif c["params"].get("action") == "indexlist":
+                    await ws.send(json.dumps({"id": c["id"], "type": f"{CHANNEL}_indexlist", "sid": 1, "seq": 9, "msg": {"index_ids": self.listed}}))
+
+    @contextlib.asynccontextmanager
+    async def serving(self):
+        async with serve(self.talk, "127.0.0.1", 0, process_request=self.process) as s:
+            yield s.sockets[0].getsockname()[1]
+
+
+async def until(condition, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def record(ex, keys, root, condition, **options):
+    """录到 condition 成立为止，返回全部记录。"""
+
+    async def go():
+        async with ex.serving() as port:
+            client = IndexClient(Endpoint("synthetic", port), load_signer(keys), base_delay_s=0.01)
+            await asyncio.to_thread(client.require_read_only)
+            with SegmentStore(root, environment="synthetic") as store:
+                task = asyncio.create_task(IndexFeed(store, client, **{"copies": 1, **FAST, **options}).run())
+                try:
+                    await until(lambda: task.done() or condition())
+                finally:
+                    task.cancel()
+                    results = await asyncio.gather(task, return_exceptions=True)
+                if not isinstance(results[0], asyncio.CancelledError):
+                    raise results[0]
+
+    asyncio.run(go())
+    return list(SegmentReader(root).records())
+
+
+def alerts(capsys):
+    return [(x["alert"], x["reason"]) for x in map(json.loads, capsys.readouterr().err.splitlines())]
+
+
+# ---- 录制 ----
+
+
+def test_frames_are_kept_verbatim_with_connection_and_receive_time(tmp_path, keys, caplog):
+    caplog.set_level(logging.DEBUG)
+    ex = Exchange()
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 4, copies=2, stall_s=0.3)  # 重连说明前两次的推送都已处理完
+    opens = [r for r in rows if r["kind"] == "ws_open"]
+    assert {r["subscription_id"] for r in opens} == {"BRTI#a", "BRTI#b"}
+    assert all(c["params"] == {"channels": [CHANNEL], "index_ids": ["BRTI"]} for c in ex.commands)
+    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
+    assert all(raw.count(text) >= ex.sent[:6].count(text) for text in ex.sent[:6])
+    assert {c["cmd"] for c in ex.commands} == {"subscribe"}
+    for frame in (r for r in rows if r["kind"] == "ws_frame"):
+        assert frame["connection_instance_id"] in {r["connection_instance_id"] for r in opens} and frame["received_at_ns"] > 0
+    stored = b"".join(p.read_bytes() for p in (tmp_path / "d").rglob("*") if p.is_file())
+    logged = " ".join(x.getMessage() for x in caplog.records if x.name != "websockets.server")
+    assert KEY_ID.encode() not in stored and b"KALSHI-ACCESS" not in stored
+    assert KEY_ID not in logged and "KALSHI-ACCESS" not in logged
+
+
+def test_a_silent_feed_is_reconnected(tmp_path, keys):
+    ex = Exchange()  # 每次连接只推三条，然后保持连接但不再推送
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 3)
+    assert [r["reason"] for r in rows if r["kind"] == "ws_close"][:2] == ["stalled", "stalled"]
+
+
+def test_unlisted_index_stalls_instead_of_looking_healthy(tmp_path, keys, capsys):
+    """订阅确认不代表该指数可用：没有推送就一直算未恢复，并提示一次。"""
+    ex = Exchange()
+    ex.ticks = 0
+    record(ex, keys, tmp_path / "d", lambda: ex.shakes == 7, stall_s=0.03)
+    assert alerts(capsys) == [("capture_interrupted", "stalled")]
+
+
+def broken(i, now, channel):
+    """内层缺数据、内层是别的指数、数值不可读、时间在很久以后。外层都写着 BRTI。"""
+    t = tick(now + i * 1000, seq=i + 1)
+    data = [None, {"id": "ETHUSD_RTI", "time": now + i * 1000, "value": "1"}, {"id": "BRTI", "time": now + i * 1000, "value": "n/a"}, {"id": "BRTI", "time": now + 10**9, "value": "1"}][i % 4]
+    t["msg"] |= {"data": json.dumps(data)} if data else {}
+    if data is None:
+        del t["msg"]["data"]
+    return t
+
+
+FROZEN = time.time_ns() // 10**9 * 1000
+
+
+def stale(i, now, channel):
+    return tick(FROZEN - i * 1000, seq=i + 1)  # 首条之后都不比之前的新
+
+
+@pytest.mark.parametrize("frame", [broken, stale])
+def test_useless_frames_do_not_count_as_healthy(tmp_path, keys, capsys, frame):
+    """持续有推送，但读不出新的点：照样算停滞，原帧仍全部留存。"""
+    ex = Exchange()
+    ex.frame, ex.ticks, ex.pace_s = frame, 60, 0.01
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 8, stall_s=0.05)
+    assert {r["reason"] for r in rows if r["kind"] == "ws_close"} >= {"stalled"}
+    assert alerts(capsys) == [("capture_interrupted", "stalled")]
+    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
+    assert ex.sent[0] in raw and ex.sent[1] in raw
+
+
+def not_a_quote(value):
+    return lambda i, now, channel: tick(now + i * 1000, value, seq=i + 1)
+
+
+@pytest.mark.parametrize("value", [True, False, None, [], {}, "", " 1", "1e3", "NaN", float("nan"), float("inf"), 0, "0.00", "-1.5"])
+def test_values_that_are_not_quotes_are_unreadable(tmp_path, value):
+    message = not_a_quote(value)(0, CLOSE, CHANNEL)
+    with pytest.raises(ValueError):
+        reading(message)
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, message)]))
+    assert r["ticks"] == 0 and r["unreadable"] == 1
+
+
+@pytest.mark.parametrize(("value", "text"), [("100.20", "100.20"), (100, "100"), (100.25, "100.25")])
+def test_quotes_keep_their_text(value, text):
+    assert reading(not_a_quote(value)(0, CLOSE, CHANNEL))[1] == text
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_values_never_look_healthy_and_a_real_one_recovers_once(tmp_path, keys, capsys, value):
+    ex = Exchange()
+    ex.frame = lambda i, now, channel: tick(now + i * 1000, value if ex.shakes < 8 else "100.25", seq=i + 1)
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 10, stall_s=0.03)
+    assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
+    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
+    assert ex.sent[0] in raw
+    r = report(tmp_path / "d")
+    assert r["unreadable"] >= 3 and set(r["decimals"]) == {"2"}
+
+
+def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, keys, capsys):
+    ex = Exchange()
+    ex.frame = lambda i, now, channel: tick(FROZEN + i * 1000 + (60_000 - 5_000 if ex.shakes >= 8 else 0), seq=i + 1)
+    record(ex, keys, tmp_path / "d", lambda: ex.shakes == 9, stall_s=0.03)
+    assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
+
+
+@pytest.mark.parametrize("frame", [broken, stale, not_a_quote(True), not_a_quote(False)])
+def test_check_separates_access_from_usable_data(keys, capsys, monkeypatch, frame):
+    monkeypatch.setattr("kqr.external.cfbench.CHECK_WAIT_S", 0.3)
+    ex = Exchange()
+    ex.frame, ex.ticks = frame, 8
+    assert cli(ex, "--key-dir", keys, "--check") == 1
+    got = capsys.readouterr()
+    assert "BRTI 在可用列表中" in got.out and "数据可用" not in got.out
+    assert "已授权" in got.err and "收到 8 条推送" in got.err
+
+
+def test_disconnect_resumes(tmp_path, keys):
+    ex = Exchange()
+
+    async def drop():
+        await until(lambda: len(ex.commands) == 1)
+        await ex.sockets[0].close()
+
+    original = ex.talk
+
+    async def talk(ws):
+        first = not ex.sockets
+        task = asyncio.create_task(drop()) if first else None
+        await original(ws)
+        if task:
+            await task
+
+    ex.talk = talk
+    rows = record(ex, keys, tmp_path / "d", lambda: len(ex.commands) == 2, stall_s=5)
+    assert [r["kind"] for r in rows if r["kind"] in ("ws_open", "ws_close")] == ["ws_open", "ws_close", "ws_open", "ws_close"]
+
+
+@pytest.mark.parametrize("failure", ["handshake", "code"])
+def test_denied_access_is_reported_at_once_and_retried_slowly(tmp_path, keys, capsys, failure):
+    ex = Exchange()
+    if failure == "handshake":
+        ex.refuse = lambda n: 403 if n == 1 else None
+    else:
+        ex.reply = lambda n: {"type": "error", "msg": {"code": 9, "msg": "x"}} if n == 1 else None
+    started = time.monotonic()
+    record(ex, keys, tmp_path / "d", lambda: ex.shakes == 2 and len(ex.commands) == (1 if failure == "handshake" else 2), rejected_retry_s=0.3, stall_s=5)
+    assert time.monotonic() - started >= 0.3
+    seen = alerts(capsys)
+    assert seen[0][0] == "capture_interrupted" and ("403" if failure == "handshake" else "rejected_9") in seen[0][1]
+    assert len(seen) <= 2 and (len(seen) == 1 or seen[1][0] == "capture_resumed")
+
+
+def test_transient_error_is_retried_quickly(tmp_path, keys, capsys):
+    ex = Exchange()
+    ex.reply = lambda n: {"type": "error", "msg": {"code": 10}} if n == 1 else None
+    rows = record(ex, keys, tmp_path / "d", lambda: len(ex.commands) == 2, rejected_retry_s=60, stall_s=5)
+    assert "rejected_10" in [r["reason"] for r in rows if r["kind"] == "ws_close"]
+    assert alerts(capsys) == []
+
+
+def test_write_failure_ends_the_whole_recorder(tmp_path, keys, monkeypatch):
+    ex = Exchange()
+    original = SegmentStore.append
+
+    def append(self, rec):
+        if rec["kind"] == "ws_frame":
+            raise StoreFailed("synthetic")
+        return original(self, rec)
+
+    monkeypatch.setattr(SegmentStore, "append", append)
+    with pytest.raises(StoreFailed):
+        record(ex, keys, tmp_path / "d", lambda: False, copies=2)
+
+
+def test_segments_are_sealed_on_a_timer(tmp_path, keys):
+    ex, root = Exchange(), tmp_path / "d"
+    record(ex, keys, root, lambda: len(list((root / "sealed").glob("*.jsonl"))) >= 1, seal_s=0.1, stall_s=30)
+
+
+def test_history_is_signed_without_query_and_needs_proof(keys):
+    ex = Exchange()
+
+    async def go():
+        async with ex.serving() as port:
+            c = IndexClient(Endpoint("synthetic", port), load_signer(keys))
+            with pytest.raises(RequestRefused):
+                await asyncio.to_thread(c.history, "BRTI", 1_893_456_000)
+            await asyncio.to_thread(c.require_read_only)
+            await asyncio.to_thread(c.history, "BRTI", 1_893_456_000)
+
+    asyncio.run(go())
+    assert ex.rest[1:] == [("/trade-api/v2/cfbenchmarks/history/values", {"id": "BRTI", "timespan": "HOUR", "timestamp": "2030-01-01T00:00:00.000Z"})]
+
+
+# ---- 命令行 ----
+
+
+def cli(ex, *args):
+    async def go():
+        async with ex.serving() as port:
+            return await asyncio.to_thread(main, ["--environment", "synthetic", "--loopback-port", str(port), *map(str, args)])
+
+    return asyncio.run(go())
+
+
+def test_check_reports_access_without_values_and_writes_nothing(tmp_path, keys, capsys):
+    before = sorted(tmp_path.rglob("*"))
+    assert cli(Exchange(), "--key-dir", keys, "--check") == 0
+    out = capsys.readouterr().out
+    assert "恰为 read" in out and "BRTI 在可用列表中" in out and "BRTI 数据可用" in out and out.count("2 个点") == 2
+    assert "777" not in out and "100.25" not in out and KEY_ID not in out
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_check_fails_when_the_index_is_unavailable(keys, capsys):
+    ex = Exchange()
+    ex.listed = ["ETHUSD_RTI"]
+    assert cli(ex, "--key-dir", keys, "--check") == 1
+    assert "BRTI 不在可用列表中" in capsys.readouterr().err
+    ex = Exchange()
+    ex.reply = lambda n: {"type": "error", "msg": {"code": 9}}
+    assert cli(ex, "--key-dir", keys, "--check") == 1
+    assert "rejected_9" in capsys.readouterr().err
+
+
+def test_check_treats_history_as_optional(keys, capsys):
+    ex = Exchange()
+    ex.history = lambda q: (403, {})
+    assert cli(ex, "--key-dir", keys, "--check") == 0
+    assert capsys.readouterr().out.count("不可用（403）") == 2
+
+
+def test_excess_scope_and_foreign_directories_are_refused(tmp_path, keys, capsys):
+    ex = Exchange()
+    ex.scopes = ["read", "write"]
+    assert cli(ex, "--key-dir", keys, "--data-dir", tmp_path / "d") == 1 and ex.shakes == 0
+    with SegmentStore(tmp_path / "market", environment="synthetic", config={"live": {}}) as s:
+        s.append({"kind": "ws_event", "received_at_ns": 1})
+    ex = Exchange()
+    assert cli(ex, "--key-dir", keys, "--data-dir", tmp_path / "market") == 1 and ex.shakes == 0
+    assert "其他录制" in capsys.readouterr().err
+    assert cli(ex, "--key-dir", keys) == 1  # 录制必须给出目录
+
+
+# ---- 实测报告 ----
+
+
+def store_of(root, *connections):
+    """每个连接为 [(收到时刻毫秒, 消息)]，首项之前一秒建连。"""
+    with SegmentStore(root, environment="synthetic") as s:
+        for n, frames in enumerate(connections):
+            base = {"source": "kalshi_ws", "connection_instance_id": f"c{n}"}
+            s.append({**base, "kind": "ws_open", "subscription_id": "BRTI#a", "received_at_ns": (frames[0][0] - 1000) * 10**6})
+            for at, m in frames:
+                s.append({**base, "kind": "ws_frame", "received_at_ns": at * 10**6, "raw": m if isinstance(m, str) else json.dumps(m)})
+    return root
+
+
+def test_report_measures_grid_precision_gaps_delay_and_replay(tmp_path):
+    t = CLOSE
+    first = [(t + s * 1000 + 100, tick(t + s * 1000, "100.2", seq=s + 1)) for s in range(5)]
+    second = [
+        (t + 9100, tick(t + 4000, "100.2", seq=1)),  # 重连后补发的旧值
+        (t + 9100, tick(t + 9000, "100.25", seq=2, repeatOfPreviousValue=True)),
+        (t + 10300, tick(t + 10_200, "100.253", seq=5)),
+        (t + 11100, "not json"),
+        (t + 11100, tick(t + 10_200, "999", seq=6)),
+        (t + 11100, tick(t + 11_000, "1", seq=7, index="ETHUSD_RTI")),
+        (t + 11100, {**tick(t + 11_000, seq=8), "msg": {"index_id": "BRTI", "received_at": 1, "data": "{}"}}),
+    ]
+    r = report(store_of(tmp_path / "d", first, second))
+    assert r["connections"] == 2 and r["ticks"] == 9 and r["distinct_times"] == 7
+    assert r["missing_seconds"] == 4 and r["gaps"] == [{"from_s": t // 1000 + 5, "seconds": 4}]
+    assert r["off_grid"] == 1 and r["decimals"] == {"0": 1, "1": 6, "2": 1, "3": 1}
+    assert r["replayed_after_open"] == 1 and r["conflicts"] == 1 and r["unreadable"] == 2 and r["seq_gaps"] == 1
+    assert r["extra_fields"] == {"repeatOfPreviousValue": 1}
+    assert r["source_to_local_ms"]["p50"] == 100 and r["source_to_exchange_ms"] == {"p50": 40, "p95": 40, "p99": 40, "max": 40}
+    assert "100.2" not in json.dumps(r)
+
+
+@pytest.mark.parametrize("endpoint", ["close_inclusive", "close_exclusive"])
+def test_report_finds_which_window_reproduces_the_quarter_average(tmp_path, endpoint):
+    values = {s: 100 + s for s in range(-60, 1)}
+    window = range(-59, 1) if endpoint == "close_inclusive" else range(-60, 0)
+    average = f"{sum(values[s] for s in window) / 60:.8f}"
+    frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, quarter=(average, 60) if s == 0 else None)) for s, v in values.items()]
+    q = report(store_of(tmp_path / "d", frames))["quarter_average"]
+    assert q == {"quarters": 1, "incomplete": 0, "close_inclusive": int(endpoint == "close_inclusive"), "close_exclusive": int(endpoint == "close_exclusive")}
+    q = report(store_of(tmp_path / "e", frames[:30] + frames[31:]))["quarter_average"]
+    assert q["incomplete"] == 1 and q["close_inclusive"] == q["close_exclusive"] == 0
+
+
+def test_equal_values_written_differently_are_not_a_conflict(tmp_path):
+    values = {s: 100 + s for s in range(-60, 1)}
+    average = f"{sum(values[s] for s in range(-59, 1)) / 60:.8f}"
+    one = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, quarter=(average, 60) if s == 0 else None)) for s, v in values.items()]
+    two = [(at, tick(CLOSE + s * 1000, f"{v}.00", seq=s + 61, quarter=(average + "0", 60) if s == 0 else None)) for (at, _), (s, v) in zip(one, values.items())]
+    r = report(store_of(tmp_path / "d", one, two))
+    assert r["conflicts"] == 0 and r["decimals"] == {"0": 61, "2": 61}
+    assert r["quarter_average"] == {"quarters": 1, "incomplete": 0, "close_inclusive": 1, "close_exclusive": 0}
+
+
+def test_a_bad_average_does_not_discard_the_value(tmp_path):
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE, quarter=("n/a", 60)))]))
+    assert r["ticks"] == 1 and r["unreadable_averages"] == 1 and r["unreadable"] == 0 and r["quarter_average"]["quarters"] == 0
+
+
+def test_report_compares_with_the_fast_channel(tmp_path, capsys):
+    slow = store_of(tmp_path / "s", [(CLOSE + s * 1000, tick(CLOSE + s * 1000, f"10{s}.0")) for s in range(3)])
+    fast = store_of(tmp_path / "f", [(CLOSE + i * 200, tick(CLOSE + i * 200, "100.00" if i < 5 else "7", channel=CHANNEL_5HZ)) for i in range(8)])
+    assert report_main(["--data-dir", str(slow), "--against", str(fast)]) == 0
+    assert json.loads(capsys.readouterr().out)["against"] == {"common_times": 2, "equal": 1}
+
+
+def test_report_on_an_empty_directory(tmp_path, capsys):
+    with SegmentStore(tmp_path / "d", environment="synthetic"):
+        pass
+    assert report(tmp_path / "d")["ticks"] == 0
+    assert report_main(["--data-dir", str(tmp_path / "none")]) == 1

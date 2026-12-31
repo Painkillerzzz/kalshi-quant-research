@@ -80,7 +80,9 @@ V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用�
 
 这些值可以保存，档位仍为 V3。
 
-查询接口只有一种：`as_of(entity, decision_time, max_age, min_tier)`，返回值、证据 ID 或缺失原因（`not_yet_available`、`stale`、`unknown_visibility`、`invalid_book`）。
+查询接口只有一种：`as_of(entity, decision_time_ns, max_age_ns=…, min_tier=…)`，返回 `Answer`：值、证据 ID，或缺失原因（`not_yet_available`、`stale`、`conflict`、`invalid_book`、`needs_mapping`、`unsupported`）。实现与类型在 `src/kqr/core/visibility.py`，合约、外部数据与盘口共用。
+
+答案连同缺失原因只由 `available_at ≤ decision_time` 的事实决定。因此“以后才会有”“从来没有”“只有 V3”一律返回 `not_yet_available`：若分别说明，原因本身就会泄露未来。V3 不能按时点查询，只能经审计入口 `unproven` 列出。
 
 以下字段永不通过该接口返回，存放在单独的标签表：`result`、`expiration_value`、`settlement_value`、`settlement_ts`、最终 `volume`、最终 `open_interest`，以及回补得到的最终定义。
 
@@ -135,6 +137,7 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 审批以 `(environment, series_ticker, template_fingerprint)` 为单位：
 
 - 正常换期：动态值不同，模板相同，自动沿用已审批的映射。
+- 规则文本不变而条款文件摘要变化：定义换版，状态同为 `needs_mapping`，复核新条款后才恢复。
 - 结算源、站点、观测窗、比较方式变化：新指纹，状态为 `needs_mapping`，审批前该品种不供策略使用，原始数据照录。
 - 各系列单独审批。不把一个城市的切换日期套到其他城市。
 
