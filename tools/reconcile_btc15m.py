@@ -4,7 +4,10 @@
 
 用法（范围按收盘时刻，含终点、不含起点）：
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
-先用一段确定口径，再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
+先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
+
+异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；covers_every_quarter 为假时样本不完整，比例不可引用。
+未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
 退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比且没有异常；3 其中任一不满足；1 输入不可用。
 """
@@ -13,6 +16,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -23,7 +27,6 @@ from kqr.ingest.segments import SegmentReader  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
-PUBLISHED = ("open_time", "close_time", "floor_strike", "expiration_value", "result")
 
 
 def second(text) -> int | None:
@@ -35,11 +38,22 @@ def second(text) -> int | None:
     return None if ns is None or ns % NS else ns // NS
 
 
+def number(value) -> str:
+    """公布的数字，去掉无意义的末尾零；60000 与 60000.00 是同一个值。不是数字的保留原样，由复算判为不可用。"""
+    text = "" if value is None else str(value)
+    try:
+        return format(Decimal(text).normalize(), "f")
+    except InvalidOperation:
+        return text
+
+
 def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
-    """收盘时刻在 (first, last] 内的已结算合约，以及没有取用的份数与原因。同一合约多次出现取最后收到的一份。"""
-    latest, seen, skipped = {}, {}, Counter()
-    pages = [r for r in records if r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets")]
-    for rec in sorted(pages, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
+    """收盘时刻在 (first, last] 内的已结算合约，每个代码至多一份，以及没有取用的份数与原因。
+
+    同一代码先后给出的已结算内容不同，或结算后又变回未结算，无从判断哪份为准，一律不取用。
+    """
+    seen, skipped = {}, Counter()
+    for rec in sorted((r for r in records if r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets")), key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
         try:
             rows, _ = market_rows(rec["raw"])
         except PageError:
@@ -48,23 +62,25 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
         for row in rows:
             if str(row.get("event_ticker")).partition("-")[0] != SERIES:
                 continue
-            latest[row["ticker"]] = row
-            if row.get("result"):
-                seen.setdefault(row["ticker"], set()).add(tuple(str(row.get(k)) for k in PUBLISHED))
+            said = seen.setdefault(row["ticker"], [])
+            version = (second(row.get("open_time")), second(row.get("close_time")), number(row.get("floor_strike")), number(row.get("expiration_value")), str(row.get("result") or ""))
+            version = version if version[-1] else (*version[:2], "", "", "")  # 结算前的内容不参与比较
+            if not said or said[-1] != version:
+                said.append(version)
     out = []
-    for ticker, row in sorted(latest.items()):
-        start, end = second(row.get("open_time")), second(row.get("close_time"))
-        if end is not None and not first < end <= last:
+    for ticker, versions in sorted(seen.items()):
+        if not any(end is None or first < end <= last for _, end, *_ in versions):
             continue
-        if start is None or end is None:
-            skipped["unreadable_time"] += 1
-        elif not row.get("result"):
+        final = [v for v in versions if v[-1]]
+        if not final:
             skipped["not_settled"] += 1
+        elif len(final) > 1 or versions[-1] != final[0]:
+            skipped["published_conflict"] += 1
+        elif None in final[0][:2]:
+            skipped["unreadable_time"] += 1
         else:
-            skipped["published_values_changed"] += len(seen[ticker]) > 1  # 仍取用，另行计数
-            strike, final = ("" if row.get(k) is None else str(row[k]) for k in ("floor_strike", "expiration_value"))
-            out.append(Settled(ticker, start, end, strike, final, str(row["result"])))
-    return out, +skipped
+            out.append(Settled(ticker, *final[0]))
+    return out, skipped
 
 
 def fetched(pages, contracts: list[Settled]) -> tuple[list[tuple[int, str]], list[Settled], int]:
@@ -87,19 +103,22 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
     chosen = frozen or r.determined
     row = r.rows[chosen] if chosen else None
+    complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
+    verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
     whole = len(kept) == (last - first) // QUARTER  # 范围内每个刻钟恰有一份，且指数都抓取过
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
-    clean = bool(row and not r.result_mismatched and not row.target_mismatched and not row.target_unresolved)
+    odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
     out = {
         "series": SERIES, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": len(kept),
-        "index_not_fetched": unfetched, "skipped": dict(skipped), "unusable": dict(r.unusable), "result_mismatched": r.result_mismatched,
-        "convention": name(chosen) if chosen else None, "agrees_with_every_contract": agrees, "covers_every_quarter": whole, "no_anomalies": clean,
+        "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
+        "agrees_with_every_contract": agrees, "covers_every_quarter": whole, "result_mismatched": r.result_mismatched,
+        "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept),
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    return out, agrees and clean and whole
+    return out, agrees and whole and odd == 0
 
 
 def convention(text: str) -> Candidate:

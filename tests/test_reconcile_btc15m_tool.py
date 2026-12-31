@@ -75,7 +75,7 @@ TRUTH = "last,close_inclusive,half_up"
 def test_the_convention_used_is_found_and_no_value_is_printed(check):
     code, out, text = check([contract(e) for e in ENDS])
     assert (code, out["convention"], out["contracts"], out["compared"], out["quarters"]) == (0, TRUTH, 4, 4, 4)
-    assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and out["no_anomalies"] and len(out["candidates"]) == 18
+    assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and (out["verdict"], out["anomalous_contracts"], out["anomaly_denominator"]) == ("unique", 0, 4) and len(out["candidates"]) == 18
     assert out["candidates"][TRUTH] == {"matched": 4, "mismatched": 0, "unresolved": {}, "target_mismatched": 0, "target_unresolved": 0}
     values = {v for e in (*ENDS, FIRST) for v in (average(e), average(e).split(".")[0])}
     assert not [v for v in values if v in text]
@@ -100,22 +100,50 @@ def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(
 def test_missing_points_are_unresolved_not_a_mismatch(check):
     gap = {ms: v for ms, v in INDEX.items() if ms != (FIRST + QUARTER - 10) * 1000}
     code, out, _ = check([contract(e) for e in ENDS], index=gap)
-    assert code == 3 and out["convention"] is None and out["compared"] == 4 and out["index_not_fetched"] == 0
+    assert code == 3 and out["convention"] is out["anomalous_contracts"] is None and out["verdict"] == "incomplete" and out["compared"] == 4 and out["index_not_fetched"] == 0
     assert out["candidates"][TRUTH]["matched"] == 3 and out["candidates"][TRUTH]["unresolved"] == {"local_incomplete": 1}
 
 
 def test_unusual_contracts_are_counted_never_silently_dropped(check):
     a, b, c, d = (contract(e) for e in ENDS)
-    pages = [[a, {**b, "result": "", "expiration_value": ""}, c], [{**c, "expiration_value": "1.00"}, {**d, "close_time": "x"}, {**a, "ticker": "Z", "event_ticker": "KXBTC-1"}]]
-    code, out, _ = check(pages)
-    assert code == 3 and out["skipped"] == {"not_settled": 1, "published_values_changed": 1, "unreadable_time": 1} and out["contracts"] == 2 and not out["covers_every_quarter"]
+    code, out, _ = check([a, {**b, "result": "", "expiration_value": ""}, c, {**d, "close_time": "x"}, {**a, "ticker": "Z", "event_ticker": "KXBTC-1"}])
+    assert code == 3 and out["skipped"] == {"not_settled": 1, "unreadable_time": 1} and out["contracts"] == 2 and not out["covers_every_quarter"]
 
 
-def test_a_result_that_contradicts_the_published_values_blocks_the_verdict(check):
+def test_a_repeated_contract_counts_once(check):
+    """完全重复，或只差写法与结算前的页，都只算一份。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([[{**a, "result": "", "expiration_value": "", "floor_strike": None}], [a, a, *rest], [{**a, "expiration_value": a["expiration_value"] + "00"}]])
+    assert (code, out["contracts"], out["anomaly_denominator"], out["skipped"]) == (0, 4, 4, {})
+
+
+@pytest.mark.parametrize("change", [{"expiration_value": "1.00"}, {"result": "void"}, {"floor_strike": 1}, {"open_time": iso(FIRST - 900)}, {"close_time": iso(FIRST + 7200)}, {"result": "", "expiration_value": ""}])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_contract_with_conflicting_settlements_is_refused(check, change, swap):
+    a, *rest = (contract(e) for e in ENDS)
+    pages = [[a, *rest], [{**a, **change}]]
+    code, out, _ = check(pages[::-1] if swap else pages)
+    if swap and change.get("result") == "":  # 先未结算后结算是正常次序
+        assert (code, out["contracts"], out["skipped"]) == (0, 4, {})
+    else:
+        assert (code, out["contracts"], out["anomaly_denominator"], out["skipped"], out["covers_every_quarter"]) == (3, 3, 3, {"published_conflict": 1}, False)
+
+
+def test_equally_good_conventions_are_reported_as_ambiguous_and_none_is_picked(check):
+    flat = dict.fromkeys(INDEX, "60000.00")
+    rows = [{**contract(e), "floor_strike": 60000.0, "expiration_value": "60000.00", "result": "yes"} for e in ENDS]
+    code, out, _ = check(rows, index=flat)
+    assert (code, out["verdict"], out["convention"], out["anomalous_contracts"]) == (3, "ambiguous", None, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_anomalies_block_the_verdict_and_each_contract_counts_once(check, frozen):
+    """同一份合约的目标价与结果都不对：两项异常，一份合约。"""
     rows = [contract(e) for e in ENDS]
-    rows[0]["result"] = "no" if rows[0]["result"] == "yes" else "yes"
-    code, out, _ = check(rows)
-    assert (code, out["convention"], out["no_anomalies"], out["result_mismatched"]) == (3, TRUTH, False, 1)
+    final = Decimal(rows[1]["expiration_value"])
+    rows[1] |= {"floor_strike": float(final + 1), "result": "yes"}
+    code, out, _ = check(rows, *frozen)
+    assert (code, out["convention"], out["agrees_with_every_contract"], out["anomaly_items"], out["anomalous_contracts"], out["anomaly_denominator"]) == (3, TRUTH, True, 2, 1, 4)
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
