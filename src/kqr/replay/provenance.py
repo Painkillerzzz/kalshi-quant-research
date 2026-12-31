@@ -15,8 +15,9 @@ from kqr.book.store import BookStore
 from kqr.book.types import BookWindow
 from kqr.core.canonical import digest, sha256
 from kqr.replay.api import Account, AsOf, Event, Kind, Strategy, Venue
-from kqr.replay.engine import ReplayConfig, ReplayResult, lines, plain, replay
-from kqr.replay.timeline import book_events
+from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, replay
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import book_events, book_feed
 
 
 class Unverified(RuntimeError):
@@ -56,32 +57,33 @@ def replay_from_books(
     others = list(events)
     if bad := sorted({e.stream for e in others if e.kind in (Kind.BOOK, Kind.BOOK_INVALID) or e.stream.startswith("book:")}):
         raise Unverified(f"盘口事件只能由本入口给出：{', '.join(bad)}")
-    windows, inputs = [], list(others)
+    windows, feeds = [], []
     for m in markets:
         w, changes = books.window(m, config.start_ns, until_ns)
         _covered(w, config.start_ns, config.end_ns, plain(config.latency))
         windows.append(w)
-        inputs += book_events((books.environment, m), changes)
-    result = replay(replace(config, inputs={**config.inputs, "book": actual}), inputs, {**sources, "book": books}, strategy, venue, account)
+        feeds.append(book_feed((books.environment, m), changes))
+    result = replay(replace(config, inputs={**config.inputs, "book": actual}), others, {**sources, "book": books}, strategy, venue, account, feeds=feeds)
     return result, _record(
         policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
     )  # fmt: skip
 
 
-def verify_book_events(manifest: Mapping, events: Iterable[Event], books: BookStore, windows: Sequence[BookWindow]) -> dict:
-    """事后核对撮合事件出自该标准层。manifest 为回放清单，events 为该次回放的全部输入。任何一处不符即抛出 Unverified。
+def verify_book_events(manifest: Mapping, books: BookStore, windows: Sequence[BookWindow]) -> dict:
+    """事后核对撮合事件出自该标准层。manifest 为回放清单。任何一处不符即抛出 Unverified。
 
-    由标准层按裁窗清单重取一遍，逐条比较，不相信事件与清单自带的内容。清单声明的策略盘口摘要须一致，但声明不能证明实际读取的内容。
+    由标准层按裁窗清单逐市场重取一遍，算出来源摘要与清单比对，不需要保留当时的事件。清单声明的策略盘口摘要须一致，但声明不能证明实际读取的内容。
     """
-    events = sorted(events, key=lambda e: (e.stream, e.source_seq))
-    if sha256(lines(plain(e) for e in events)) != manifest["events_sha256"]:
-        raise Unverified("事件与回放清单的输入摘要不符")
+    if problem := manifest_problem(manifest):
+        raise Unverified(problem)
+    streams = dict(manifest["streams"])
     if manifest["environment"] != books.environment:
         raise Unverified("回放与标准层的环境不同")
     if manifest["inputs"].get("book") != books.manifest["books_sha256"]:
         raise Unverified("清单声明的策略盘口不是这份标准层")
-    expected = []
+    if len({w.market for w in windows}) != len(windows):
+        raise Unverified("同一市场给出了多份裁窗清单")
     for w in windows:
         if w.books_sha256 != books.manifest["books_sha256"]:
             raise Unverified(f"{w.market} 的裁窗清单出自另一份标准层")
@@ -89,14 +91,12 @@ def verify_book_events(manifest: Mapping, events: Iterable[Event], books: BookSt
         if again != w:
             raise Unverified(f"{w.market} 的裁窗清单与标准层重算的结果不符")
         _covered(w, manifest["start_ns"], manifest["end_ns"], manifest["latency"])
-        expected += book_events((books.environment, w.market), changes)
-    streams = {f"book:{w.market}" for w in windows}
-    if len(streams) != len(windows):
-        raise Unverified("同一市场给出了多份裁窗清单")
-    actual = [e for e in events if e.kind in (Kind.BOOK, Kind.BOOK_INVALID) or e.stream in streams]
-    if actual != sorted(expected, key=lambda e: (e.stream, e.source_seq)):
-        raise Unverified("盘口事件与标准层按裁窗清单重算的结果不符")
+        want = Tally(book_events((books.environment, w.market), changes))
+        if streams.pop(f"book:{w.market}", None) != (want.row() if want.kinds else None):
+            raise Unverified(f"{w.market} 的盘口事件与标准层按裁窗清单重算的结果不符")
+    if bad := sorted(name for name, row in streams.items() if row["kinds"].keys() & {Kind.BOOK, Kind.BOOK_INVALID}):
+        raise Unverified(f"盘口事件没有对应的裁窗清单：{', '.join(bad)}")
     return _record(
         policy_book="unverified", books_sha256=books.manifest["books_sha256"], windows=[plain(w) for w in sorted(windows, key=lambda w: w.market)],
-        replay_manifest_sha256=sha256(lines([manifest])), unverified_streams=sorted({e.stream for e in events} - streams), unverified_sources=sorted(manifest["inputs"]),
+        replay_manifest_sha256=sha256(lines([manifest])), unverified_streams=sorted(streams), unverified_sources=sorted(manifest["inputs"]),
     )  # fmt: skip
