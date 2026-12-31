@@ -58,9 +58,15 @@ class Cost:
     fee_upper: int  # 价位不变、任意拆分下的上界
     upper: int  # 含费总支出的上界：到达前盘口可变，一张限价单至多全部成交在所需的最深一档
 
+    repriced: int  # 全部成交在最深一档、不再拆单时的总支出，用来把上界分成变价与舍入两部分
+
     @property
     def level(self) -> int:
         return self.gross + self.fee
+
+    @property
+    def rounded(self) -> int:
+        return self.gross + self.fee_upper
 
 
 def buy_cost(fills: list[Level], terms: FeeTerms, precisions: tuple[int, ...], step_e2: int, tick_e4: int = 1) -> Cost:
@@ -69,7 +75,8 @@ def buy_cost(fills: list[Level], terms: FeeTerms, precisions: tuple[int, ...], s
     gross, fee_upper = sum(p * c for p, c in fills), max(fee, *(fee_bound(fills, terms, q, step_e2) for q in precisions))
     limit = [(max(p for p, _ in fills), sum(c for _, c in fills))] if fills else []
     at_limit = sum(p * c for p, c in limit) + max(fee_bound(limit, terms, q, step_e2, tick_e4) for q in precisions)
-    return Cost(gross, fee, fee_upper, max(gross + fee_upper, at_limit))
+    repriced = max(gross + fee, sum(p * c for p, c in limit) + max(order_fee(limit, terms, q) for q in precisions))
+    return Cost(gross, fee, fee_upper, max(gross + fee_upper, at_limit), repriced)
 
 
 def sale_proceeds(fills: list[Level], terms: FeeTerms, precisions: tuple[int, ...]) -> int:
