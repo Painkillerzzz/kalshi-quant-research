@@ -11,7 +11,7 @@ import pytest
 from kqr.ledger.book import Book, BookFailed
 from kqr.ledger.fees import FeeUnknown
 from kqr.ledger.types import (
-    CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve,
+    CancelRequested, CashMove, CloseCorrected, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve,
     Reviewed, SettlementPaid, Statement,
 )
 
@@ -734,6 +734,66 @@ def test_account_settings_are_not_coerced(config):
 def test_equity_rejects_malformed_depth(level):
     with pytest.raises(ValueError):
         book(*held_long()).equity({"SYN-A": ((level,), FEES)})
+
+
+def recount(n, rev=1, oid="O1"):
+    return CloseCorrected(ENV, oid, rev, n, "人工查单后更正", "ev-review")
+
+
+def test_order_wrongly_declared_unfilled_can_be_corrected_with_review_evidence():
+    b = book(deposit(), reserve("O1"), closed("O1", 0, "rejected"))
+    assert feed(b, fill("F1", "O1"))[0].reason == "overfill"
+    feed(b, recount(200))
+    # 2 × 0.55 + 0.03465 + 201 步缓冲
+    assert (cash(b)[1], b.order("O1").final_e2) == (1_100_000 + 34_650 + 20_100, 200)
+    assert feed(b, fill("F1", "O1"))[0].status == "applied"
+    assert (cash(b), b.positions()) == ((98_885_200, 0), {"SYN-A": 200})
+    assert "close_corrected: O1" in b.certification_issues() and b.blocked  # 原异常仍须单独复核
+    b.audit()
+
+
+def test_overstated_count_can_be_lowered_to_release_the_reserve():
+    b = book(deposit(), reserve("O1"), fill("F1", "O1"), closed("O1", 300))
+    assert cash(b)[1] > 0
+    feed(b, recount(200))
+    assert cash(b)[1] == 0 and not any("missing" in i for i in b.certification_issues())
+
+
+def test_latest_correction_wins_in_any_order():
+    head = deposit(), reserve("O1"), fill("F1", "O1"), closed("O1", 200)
+    a, b = book(*head, recount(300), recount(400, 2)), book(*head, recount(400, 2), recount(300))
+    assert a.snapshot() == b.snapshot() and a.order("O1").final_e2 == 400
+    assert feed(a, recount(300))[0].status == "duplicate"
+
+
+@pytest.mark.parametrize("facts,n,reason", [
+    ((), 200, "order_not_final"),
+    ((fill("F1", "O1"), closed("O1", 300)), 100, "closed_below_booked"),
+    ((closed("O1", 0),), 401, "closed_count_invalid"),
+])
+def test_unfounded_correction_is_isolated(facts, n, reason):
+    b = book(deposit(), reserve("O1"), *facts)
+    before = b.snapshot()
+    assert feed(b, recount(n))[0].reason == reason and b.snapshot() == before
+
+
+def test_correction_respects_step_and_fok():
+    assert feed(book(deposit(), reserve("O1", m=market(step=100)), closed("O1", 0)), recount(150))[0].reason == "closed_count_invalid"
+    assert feed(book(deposit(), reserve("O1", tif="fok"), closed("O1", 0)), recount(200))[0].reason == "closed_count_invalid"
+
+
+def test_correction_without_cash_left_voids_the_run():
+    """已释放的预留若已花掉，补回时现金不足，不能装作没有发生。"""
+    b = book(deposit(2_309_400), reserve("O1"), closed("O1", 0), CashMove(ENV, "W", "external_flow", 2, -2_309_400, "ev"))
+    with pytest.raises(BookFailed, match="可用现金为负"):
+        feed(b, recount(200))
+
+
+def test_reopened_order_keeps_its_place_in_the_closing_queue():
+    b = book(*held_long(), reserve("A", "no", 6000, 300), closed("A", 0), reserve("B", "no", 6000, 300))
+    feed(b, recount(300, oid="A"))
+    # A 提交在先，平仓额度仍归 A，只占缓冲；B 改为全额占用
+    assert (b.order("A").reserved_e6, b.order("B").reserved_e6) == (30_100, 1_280_500)
 
 
 EARLY, LATE = replace(FEES, effective_to_ns=500), replace(FEES, taker_rate="0.01", effective_from_ns=500)
