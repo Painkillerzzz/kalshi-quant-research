@@ -1,7 +1,8 @@
 """各级限额。纯函数，不读时钟、不读库。"""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 from kqr.core.canonical import digest
@@ -14,35 +15,45 @@ LIMITS = ("order_e6", *EXPOSURE_LIMITS, "inflight_orders", "daily_loss_e6", "dra
 
 @dataclass(frozen=True, slots=True)
 class RiskConfig:
-    accounts: frozenset[str]
-    environments: frozenset[str]
-    allow_resting: bool
-    timezone: ZoneInfo | None
-    limits: dict[str, int]
-    digest: str
+    """校验后的只读快照。摘要由实际生效的值算出，不能另行指定；换配置只能新建一份。"""
 
-    @classmethod
-    def load(cls, raw: dict) -> "RiskConfig":
-        """缺项保留为缺项，由 evaluate 判为零额度；写错的项直接报错，不猜测。"""
-        if unknown := set(raw) - {"accounts", "environments", "allow_resting", "risk_day_timezone", "limits"}:
-            raise ValueError(f"未知配置项 {sorted(unknown)}")
-        limits = dict(raw.get("limits", {}))
+    accounts: frozenset[str] = frozenset()
+    environments: frozenset[str] = frozenset()
+    allow_resting: bool = False
+    timezone: ZoneInfo | None = None
+    limits: Mapping[str, int] = field(default_factory=dict)
+    digest: str = field(init=False)
+
+    def __post_init__(self):
+        limits = dict(self.limits)
         if unknown := set(limits) - set(LIMITS):
             raise ValueError(f"未知限额 {sorted(unknown)}")
         for name, value in limits.items():
             if type(value) is not int or value < 0:
                 raise ValueError(f"限额 {name} 须为非负整数")
         for name in ("accounts", "environments"):
-            if not isinstance(raw.get(name, []), (list, tuple)) or not all(isinstance(x, str) and x for x in raw.get(name, [])):
+            values = getattr(self, name)
+            if not isinstance(values, (list, tuple, frozenset)) or not all(isinstance(x, str) and x for x in values):
                 raise ValueError(f"{name} 须为文本列表")
-        environments = frozenset(raw.get("environments", ()))
-        if live := environments - LOCAL_ENVIRONMENTS:
+            object.__setattr__(self, name, frozenset(values))
+        if live := self.environments - LOCAL_ENVIRONMENTS:
             raise ValueError(f"不支持的环境 {sorted(live)}")
-        resting = raw.get("allow_resting", False)
-        if type(resting) is not bool:
+        if type(self.allow_resting) is not bool:
             raise ValueError("allow_resting 须为布尔值")
+        object.__setattr__(self, "limits", MappingProxyType(limits))
+        object.__setattr__(self, "digest", digest({
+            "accounts": sorted(self.accounts), "environments": sorted(self.environments), "allow_resting": self.allow_resting,
+            "risk_day_timezone": self.timezone.key if self.timezone else None, "limits": limits,
+        }))
+
+    @classmethod
+    def load(cls, raw: dict) -> "RiskConfig":
+        """缺项保留为缺项，由 evaluate 判为零额度；写错的项直接报错，不猜测。"""
+        if unknown := set(raw) - {"accounts", "environments", "allow_resting", "risk_day_timezone", "limits"}:
+            raise ValueError(f"未知配置项 {sorted(unknown)}")
         zone = raw.get("risk_day_timezone")
-        return cls(frozenset(raw.get("accounts", ())), environments, resting, ZoneInfo(zone) if zone else None, limits, digest(raw))
+        return cls(raw.get("accounts", ()), raw.get("environments", ()), raw.get("allow_resting", False),
+                   ZoneInfo(zone) if zone else None, raw.get("limits", {}))
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,7 @@
 """订单状态机：反例 O1、O2，超时对账、撤单、重启、限额与停机。全部对本地模拟交易所。"""
 
 import ast
+import json
 import sqlite3
 from pathlib import Path
 
@@ -442,7 +443,8 @@ def test_fills_still_booked_while_halted(w):
 
 def test_competing_strategies_cannot_overdraw(w):
     """F4 在 OMS 层：先到先预留，超额被拒。"""
-    w.start().risk.limits.update({k: 10**12 for k in LIMITS if k != "inflight_orders"})
+    w.limits.update({k: 10**12 for k in LIMITS if k != "inflight_orders"})
+    w.start()
     w.venue.depth["SYN-A"] = 0
     big = dict(count_e2=12_000, tif="gtc")
     assert w.oms.submit(intent("a", strategy_id="s1", **big)).state == "OPEN"
@@ -524,10 +526,36 @@ def test_order_report_that_contradicts_stops_trading(w):
 
 
 def test_package_has_no_network_or_credential_imports():
-    allowed = {"collections", "contextlib", "dataclasses", "datetime", "fcntl", "json", "os", "pathlib", "sqlite3", "typing", "zoneinfo", "kqr"}
+    allowed = {"collections", "contextlib", "dataclasses", "datetime", "fcntl", "json", "os", "pathlib", "sqlite3", "typing", "types", "zoneinfo", "kqr"}
     for f in (Path(__file__).parents[1] / "src/kqr/oms").glob("*.py"):
         for node in ast.walk(ast.parse(f.read_text())):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []
             for name in names:
                 assert name.split(".")[0] in allowed, (f.name, name)
                 assert not name.startswith("kqr.") or name.startswith(("kqr.oms", "kqr.ledger", "kqr.core")), (f.name, name)
+
+
+def test_limits_in_use_are_the_ones_logged(w):
+    """G6-OMS-01：运行中改不动限额；同配置重启后摘要与决策相同，换配置则摘要不同。"""
+    def decide(intent_id):
+        order = w.oms.submit(intent(intent_id))
+        body = json.loads(w.oms.store.db.execute(
+            "SELECT body FROM oms_events WHERE kind='risk_decision' AND intent_id=? ORDER BY seq DESC", (intent_id,)).fetchone()[0])
+        return order.reason, body["outcome"], body["count_e2"], body["used"], body["risk_digest"]
+
+    w.limits["order_e6"] = 1
+    w.start()
+    before = decide("a")
+    assert before[0] == "limit:order_e6" and before[-1] == w.oms.risk.digest
+    with pytest.raises(TypeError):
+        w.oms.risk.limits["order_e6"] = 10**12
+    with pytest.raises(AttributeError):
+        w.oms.risk = RiskConfig.load({})
+    assert decide("b") == before
+    w.start()
+    assert decide("c") == before
+    w.limits["order_e6"] = LIMIT["order_e6"]
+    assert decide("d") == before  # 改原始字典要重启才生效
+    w.start()
+    after = decide("e")
+    assert after[1] == "approve" and after[-1] == w.oms.risk.digest != before[-1]

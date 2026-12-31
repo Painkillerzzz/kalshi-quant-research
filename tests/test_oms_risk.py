@@ -149,3 +149,45 @@ def test_loss_limits(name, field):
 
 def test_quote_failure_rejects():
     assert run(config(), quote=lambda c: None).reasons == ("fee_unknown",)
+
+
+# ---- 配置快照（G6-OMS-01）----
+
+
+def test_loaded_limits_cannot_be_changed():
+    raw = {**FULL, "accounts": list(FULL["accounts"]), "limits": dict(FULL["limits"])}
+    cfg = RiskConfig.load(raw)
+    before, seal = run(cfg, quote=lambda n: 200_000_000), cfg.digest
+    assert before.outcome == "reject"
+    for change in (
+        lambda: cfg.limits.update(order_e6=10**12), lambda: cfg.limits.__setitem__("order_e6", 10**12), lambda: cfg.limits.pop("order_e6"),
+        lambda: setattr(cfg, "limits", {}), lambda: setattr(cfg, "digest", "x"), lambda: cfg.accounts.add("OTHER"),
+    ):
+        with pytest.raises((TypeError, AttributeError)):
+            change()
+    raw["limits"].update({k: 10**12 for k in LIMITS})  # 改传入的原始对象不影响快照
+    raw["accounts"].append("OTHER")
+    assert (run(cfg, quote=lambda n: 200_000_000), cfg.digest) == (before, seal)
+    assert run(cfg, account="OTHER").reasons == ("account_not_allowed",)
+
+
+@pytest.mark.parametrize("patch", [
+    {"accounts": ["OTHER"]}, {"environments": ["paper"]}, {"allow_resting": False}, {"risk_day_timezone": "UTC"},
+    *({"limits": {**FULL["limits"], name: 1}} for name in LIMITS), {"limits": {}},
+])
+def test_any_changed_setting_changes_the_digest(patch):
+    assert config(**patch).digest != config().digest
+
+
+def test_digest_always_describes_the_values_in_use():
+    cfg = config()
+    loose = dataclasses.replace(cfg, limits={**cfg.limits, "order_e6": 1})
+    assert loose.digest == limits(order_e6=1).digest != cfg.digest
+    with pytest.raises(TypeError):
+        loose.limits["order_e6"] = 10**12
+    with pytest.raises(ValueError):
+        dataclasses.replace(cfg, limits={"order_e6": -1})
+    with pytest.raises(ValueError):
+        dataclasses.replace(cfg, environments=frozenset({"production"}))
+    same = config(accounts=("SYN-ACCOUNT",), limits=dict(reversed(FULL["limits"].items())))  # 只是写法不同
+    assert same.digest == cfg.digest

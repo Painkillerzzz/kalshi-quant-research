@@ -356,3 +356,31 @@ def test_failed_ledger_is_committed_and_halts_but_still_cancels(w):
     assert "ledger_failed" in w.oms.sync()
     with pytest.raises(Refused):
         clear_all(w)
+
+
+def test_broken_ledger_does_not_cut_reconciliation_short(w):
+    """账本作废后，对账仍须查完每一张订单，并报告不属于本账户的挂单。"""
+    w.venue.depth["SYN-A"] = 0
+    for i in ("i1", "i2"):
+        assert w.oms.submit(intent(i, tif="gtc", count_e2=100)).state == "OPEN"
+    for order_id in ("X1", "X2"):
+        w.venue.cancel(order_id, "SYN-A", 0)
+    foreign = w.venue.submit("other", intent("other", tif="gtc", count_e2=100), 100).order_id
+
+    def broken(*_):
+        raise AccountFailed("identity broken")
+
+    asked, find = [], w.venue.find_orders
+    w.venue.find_orders = lambda i, *a: asked.append(i) or find(i, *a)
+    start_account = w.oms._open_account
+
+    def reopen(db):  # 作废是持久的，重新打开后仍然作废
+        account = start_account(db)
+        account.close = account.positions = account.cash_e6 = broken
+        return account
+
+    w.oms._open_account = reopen
+    w.oms.account = reopen(w.oms.store.db)
+    diffs = w.oms.sync()
+    assert asked[:2] == ["i1", "i2"] and diffs.count("ledger_failed") == 1 and f"foreign_order:{foreign}" in diffs
+    assert "ledger_failed" in w.alerts() and w.oms.submit(intent("i3")).state == "REFUSED"

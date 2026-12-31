@@ -87,7 +87,7 @@ class Oms:
             raise ValueError(f"不支持的环境 {environment}")
         if venue.environment != environment:
             raise ValueError(f"执行适配器属于 {venue.environment}，不是 {environment}")
-        self.environment, self.account_id, self.venue, self.risk = environment, account, venue, risk
+        self.environment, self.account_id, self.venue, self._risk = environment, account, venue, risk
         self.scopes, self.pnl_e6, self.clock, self.timing = scopes, pnl_e6, clock, timing
         self.store = Store(path, {"environment": environment, "account": account}, clock)
         self._open_account = open_account
@@ -104,6 +104,11 @@ class Oms:
         except BaseException:
             self.store.close()
             raise
+
+    @property
+    def risk(self) -> RiskConfig:
+        """只读：换限额须重新启动，新摘要随之写入日志。"""
+        return self._risk
 
     def close(self) -> None:
         self.store.close()
@@ -554,7 +559,16 @@ class Oms:
                     self._never_placed(order, "NOT_SENT", "not_sent", "oms:not_sent")
                 elif order.state == "SENDING" and order.epoch != self.store.epoch:
                     self._unknown(order, "restart")
-        checked = {o.intent.intent_id: self._lookup(o) for o in self._live() if o.state not in ("SENDING", "CLOSING")}
+        failed = []
+
+        def guarded(action, *args):  # 账本作废不妨碍查完其余订单，最后一并报告
+            try:
+                return action(*args)
+            except AccountFailed as e:
+                failed.append(e)
+                return "unavailable"
+
+        checked = {o.intent.intent_id: guarded(self._lookup, o) for o in self._live() if o.state not in ("SENDING", "CLOSING")}
         try:
             resting = self.venue.open_orders()
             positions, cash = self.venue.positions(), self.venue.cash_e6()
@@ -562,12 +576,12 @@ class Oms:
         except Exception:
             return ["venue_unavailable"]
         for report in resting:
-            self.on_order(report)
+            guarded(self.on_order, report)
         self.on_fills(fills)
         if self.store.fills("parked"):  # 可能属于曾认定没下成的订单
             for order in self.orders():
                 if order.state in _NEVER_PLACED and order.sent_at_ns is not None:
-                    self._lookup(order)
+                    guarded(self._lookup, order)
         self._retry_fills()
 
         diffs = [f"foreign_order:{o.order_id}" for o in resting if self._by_external.get((o.exchange_index, o.order_id)) is None]
@@ -580,9 +594,11 @@ class Oms:
         diffs += [f"fill_{status}:{f['fill_id']}" for status in ("parked", "held") for f in self.store.fills(status)]
         try:
             mine = self.account.positions(), self.account.cash_e6()
-        except AccountFailed:
-            diffs.append("ledger_failed")
+        except AccountFailed as e:
+            failed.append(e)
             mine = positions, cash
+        if failed:
+            diffs.append("ledger_failed")
         for name, ours, theirs in (("position", mine[0], positions), ("cash", mine[1], cash)):
             diffs += [f"{name}:{k}" for k in sorted(ours.keys() | theirs.keys()) if ours.get(k, 0) != theirs.get(k, 0)]
         self._diff_since = {d: self._diff_since.get(d, now) for d in diffs}
