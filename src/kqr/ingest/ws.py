@@ -354,7 +354,7 @@ class _Down:
         return now >= self.retry_at
 
     def next(self, now: float, base: float) -> None:
-        self.tries += 1
+        self.tries = min(self.tries + 1, 16)  # 降级可以持续数月，次数不封顶时 2 的幂会超出浮点范围而终止录制
         self.retry_at = now + min(MAX_DEGRADED_RETRY_S, base * 2**self.tries)
 
 
