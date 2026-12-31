@@ -19,7 +19,9 @@ from kqr.ledger.book import Book, Result
 from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
-from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, lines, plain
+from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import by_stream
 from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import InvalidBook, check_book
@@ -183,7 +185,7 @@ class _Exchange(_Run):
     """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
 
     def __init__(self, source: Source, bodies: dict[str, object]):
-        super().__init__(source.config, source.events, {}, None, source.venue, None)
+        super().__init__(source.config, source.events, (), {}, None, source.venue, None)
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
@@ -202,10 +204,10 @@ class _Exchange(_Run):
     def decision(self, at_ns, index) -> None:
         pass
 
-    def market(self, at_ns, placed) -> None:
-        if id(placed) not in self.applied and placed.event.kind in BOOKS:
+    def apply(self, at_ns, placed) -> None:
+        if placed.event.kind in BOOKS:
             self.current[placed.event.entity] = placed.event.payload if placed.event.kind is Kind.BOOK else None
-        super().market(at_ns, placed)
+        super().apply(at_ns, placed)
 
     def arrival(self, at_ns, item) -> None:
         super().arrival(at_ns, item)
@@ -232,9 +234,11 @@ def _check_manifest(source: Source) -> None:
     r, c = source.result, source.config
     if any(e.entity[0] != c.environment for e in source.events):
         raise ValueError("输入混有其他环境的事件")
+    if problem := manifest_problem(r.manifest):
+        raise ValueError(problem)
     expected = {k: plain(getattr(c, k)) for k in c.__dataclass_fields__} | {
         "venue": {"type": f"{type(source.venue).__module__}.{type(source.venue).__qualname__}", "config": plain(source.venue.config)},
-        "events_sha256": sha256(lines(plain(e) for e in sorted(source.events, key=lambda e: (e.stream, e.source_seq)))),
+        "streams": {name: Tally(rows).row() for name, rows in by_stream(source.events).items()},  # 汇总、总数与次序已随清单结构核对
     }
     if wrong := [k for k, v in expected.items() if r.manifest.get(k) != v]:
         raise ValueError(f"与回放清单不符: {wrong}")
