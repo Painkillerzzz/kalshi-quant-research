@@ -38,6 +38,23 @@ class Settlement:
     evidence_id: str | None = None  # 官方确认数据不可得或不完整的证据
 
 
+# 有权说明结算源缺数的一方：指数编制方，或据此判定的交易所。本地采集与其他现货都不算
+OFFICIAL_SOURCES = ("CF Benchmarks", "Kalshi")
+
+
+@dataclass(frozen=True)
+class OfficialUnavailable:
+    """官方确认某一合约的某一均值窗口数据不可得或不完整。"""
+    ticker: str
+    window_end_s: int
+    source: str
+    evidence_id: str
+
+    def __post_init__(self):
+        if self.source not in OFFICIAL_SOURCES or not self.ticker.strip() or not self.evidence_id.strip():
+            raise ValueError("官方缺数须写明合约、官方来源与可追溯的证据标识")
+
+
 def window_seconds(close_s: int, endpoint: str) -> range:
     shift = 1 if endpoint == "close_inclusive" else 0
     return range(close_s - SAMPLES + shift, close_s + shift)
@@ -77,16 +94,16 @@ def mean_of(values: list[Decimal]) -> Fraction:
 
 
 def settle(ticks: list[IndexTick], close_s: int, strike_e2: int, convention: Convention, *,
-           official_unavailable_evidence: str | None = None) -> Settlement:
+           ticker: str | None = None, official: OfficialUnavailable | None = None) -> Settlement:
     """事后复算。
 
     条款规定的“数据不可得或不完整则判 NO”说的是结算源，不是本地采集。本地缺秒或同秒冲突只说明这里算不出来，
-    官方仍可能完整且判 YES。只有给出可追溯的官方证据，才按该条款判 NO。
+    官方仍可能完整且判 YES。只有官方证据指向同一合约、同一收盘窗口，才按该条款判 NO；对不上时不作结论。
     """
-    if official_unavailable_evidence is not None:
-        if not official_unavailable_evidence.strip():
-            raise ValueError("官方缺数须有可追溯的证据标识")
-        return Settlement("no", None, "official_data_unavailable", official_unavailable_evidence)
+    if official is not None:
+        if (official.ticker, official.window_end_s) != (ticker, close_s):
+            return Settlement(None, None, "official_evidence_mismatch")
+        return Settlement("no", None, "official_data_unavailable", official.evidence_id)
     require_settlement_index(ticks)
     seen = {}
     for t in ticks:

@@ -14,7 +14,7 @@ import pytest
 from kqr.models.btc15m.baselines import MarketMid, Quote, RandomWalk
 from kqr.models.btc15m.inputs import IndexTick, Strike, Window15m
 from kqr.models.btc15m.paths import PathSimulation, block_sums
-from kqr.models.btc15m.settlement import CONVENTIONS, DEFAULT, Convention, foreign_sources, settle, threshold, window_seconds
+from kqr.models.btc15m.settlement import CONVENTIONS, DEFAULT, Convention, OfficialUnavailable, foreign_sources, settle, threshold, window_seconds
 from kqr.models.btc15m.strata import remaining_bucket, volatility_bucket
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -78,14 +78,31 @@ def test_local_gap_or_conflict_is_unresolved_not_no(extra, drop, reason):
     assert (result.outcome, result.value_e2, result.reason, result.evidence_id) == (None, None, reason, None)
 
 
+def official(**kw):
+    return OfficialUnavailable(**{"ticker": "SYNBTC15M-1", "window_end_s": CLOSE, "source": "CF Benchmarks", "evidence_id": "notice-1", **kw})
+
+
 def test_only_official_evidence_confirms_no_for_missing_data():
     """G5-BTC-01：有可追溯的官方证据才按条款判 NO，与本地样本是否齐全无关。"""
     full = [tick(s, "70000") for s in range(CLOSE - 60, CLOSE + 1)]
     for ticks in (full, full[:-5]):
-        result = settle(ticks, CLOSE, 6_000_000, DEFAULT, official_unavailable_evidence="notice-1")
+        result = settle(ticks, CLOSE, 6_000_000, DEFAULT, ticker="SYNBTC15M-1", official=official())
         assert (result.outcome, result.value_e2, result.reason, result.evidence_id) == ("no", None, "official_data_unavailable", "notice-1")
+
+
+@pytest.mark.parametrize("wrong", [{"ticker": "SYNBTC15M-2"}, {"window_end_s": OPEN}, {"window_end_s": CLOSE + 900}])
+@pytest.mark.parametrize("complete", [True, False])
+def test_official_evidence_for_another_market_or_window_cannot_settle(wrong, complete):
+    """G5-BTC-03：错市场、错窗口的证据既不能判 NO，也不能被悄悄忽略。开盘窗口缺数影响的是目标价，不是本窗口。"""
+    full = [tick(s, "70000") for s in range(CLOSE - 60, CLOSE + 1)]
+    result = settle(full if complete else full[:-5], CLOSE, 6_000_000, DEFAULT, ticker="SYNBTC15M-1", official=official(**wrong))
+    assert (result.outcome, result.value_e2, result.reason) == (None, None, "official_evidence_mismatch")
+
+
+@pytest.mark.parametrize("bad", [{"source": "SOME_EXCHANGE"}, {"source": "local_recorder"}, {"evidence_id": " "}, {"ticker": ""}])
+def test_official_evidence_must_name_an_official_source(bad):
     with pytest.raises(ValueError):
-        settle(full, CLOSE, 6_000_000, DEFAULT, official_unavailable_evidence="")
+        official(**bad)
 
 
 @pytest.mark.parametrize("rounding,mode", [("half_up", ROUND_HALF_UP), ("half_even", ROUND_HALF_EVEN), ("down", ROUND_DOWN)])
