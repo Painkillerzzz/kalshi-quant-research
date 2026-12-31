@@ -11,11 +11,11 @@ from decimal import Decimal
 
 from kqr.catalog.types import ROUNDING_RULE, FeeVersion
 from kqr.core.canonical import digest, loads, utc_ns
-from kqr.core.visibility import Answer
+from kqr.core.visibility import Answer, _instant
 
 SERIES_PAGE = re.compile(r"/series/(?!fee_changes$)([A-Za-z0-9_.-]+)")
 SERIES_CHANGES, EVENT_CHANGES, EVENTS = "/series/fee_changes", "/events/fee_changes", "/events"
-CLOCK_GRACE_NS = 120 * 10**9  # 本机与服务端时钟之差。临近生效时从待生效列表消失，按已生效处理
+CLOCK_GRACE_NS = 120 * 10**9  # 本机与服务端时钟之差。临近生效时从待生效列表消失，按已生效处理。这是建模假设，尚无实测
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,10 @@ class FeeTable:
     """records 为任意次序的留存记录，只读其中的公开费率页。rejected 列出整页隔离的坏页。"""
 
     def __init__(self, records: Iterable[dict], schedule: FeeSchedule = CURRENT, *, max_poll_age_ns: int = 3600 * 10**9):
+        _instant(schedule.effective_from_ns, "effective_from_ns")
+        _instant(max_poll_age_ns, "max_poll_age_ns")
+        if max_poll_age_ns < 0:
+            raise ValueError("轮询时长上限不能为负")
         self.schedule, self.max_poll_age_ns = schedule, max_poll_age_ns
         self.rejected: list[dict] = []
         self._polled: dict[tuple, list[int]] = {}  # (环境, 种类, 对象) → 成功轮询的时刻
@@ -68,6 +72,8 @@ class FeeTable:
         self._seen: dict[tuple, list[_Statement]] = {}  # (环境, 层, 对象) → 现状页给出的陈述
         self._chain: dict[str, tuple[str, set]] = {}  # 环境 → 未走完的事件变更轮询：(下一游标, 已见编号)
         rows = [r for r in records if r["kind"] == "rest_page" and (r["path"] in (SERIES_CHANGES, EVENT_CHANGES, EVENTS) or SERIES_PAGE.fullmatch(r["path"]))]
+        for r in rows:
+            _instant(r["received_at_ns"], "received_at_ns")
         for rec in sorted(rows, key=lambda r: (r["received_at_ns"], r["ingest_seq"], r["raw_ref"])):
             try:
                 self._apply(rec)
@@ -170,6 +176,8 @@ class FeeTable:
 
     def fee_as_of(self, environment: str, series_ticker: str, event_ticker: str, trade_time_ns: int, decision_time_ns: int) -> Answer:
         """trade_time 可以晚于 decision_time：按决策时已公布的排期作答。"""
+        _instant(trade_time_ns, "trade_time_ns")
+        _instant(decision_time_ns, "decision_time_ns")
         series = self._known(environment, "series", series_ticker, decision_time_ns)
         event = self._known(environment, "event", event_ticker, decision_time_ns)
         here = _resolve(series, event, trade_time_ns)

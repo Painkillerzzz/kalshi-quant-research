@@ -2,6 +2,7 @@
 
 import json
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -235,3 +236,39 @@ def test_future_records_and_input_order_never_change_an_answer():
             for t in range(0, 24, 4):
                 q = ("synthetic", "SYN", "SYN-E", T0 + t * H, T0 + d * H)
                 assert whole.fee_as_of(*q) == mixed.fee_as_of(*q) == past.fee_as_of(*q)
+
+
+def test_an_announcement_is_unknown_before_it_is_received_and_applies_only_from_its_effective_time():
+    p = Polls().quiet(100 * S).quiet(200 * S, ("a", "quadratic", 2, 300 * S))
+    show = lambda trade, decided: (a := ask(p, trade * S, decided * S)).reason or a.value.multiplier  # noqa: E731
+    assert [show(400, d) for d in (99, 199, 200, 400)] == ["not_yet_available", "1", "2", "2"]
+    assert [show(t, 200) for t in (200, 299, 300)] == ["1", "1", "2"]
+    assert ask(p, 400 * S, 200 * S - 1).value.multiplier == "1"
+
+
+NOT_NS = [float("nan"), float("inf"), float("-inf"), True, 1.0, "1", None]
+
+
+@pytest.mark.parametrize("bad", NOT_NS, ids=repr)
+@pytest.mark.parametrize("series", ["SYN", "NEVER"])
+def test_only_integer_nanoseconds_are_accepted_in_queries(bad, series):
+    table = FeeTable(Polls().quiet(100 * S).rows, SCHEDULE)
+    for trade, decided in ((bad, T0 + H), (T0 + H, bad)):
+        with pytest.raises(ValueError, match="整数纳秒"):
+            table.fee_as_of("synthetic", series, "SYN-E", trade, decided)
+
+
+@pytest.mark.parametrize("bad", NOT_NS, ids=repr)
+def test_only_integer_nanoseconds_are_accepted_when_building(bad):
+    rows = Polls().quiet(100 * S).rows
+    with pytest.raises(ValueError, match="整数纳秒"):
+        FeeTable([*rows, {**rows[0], "received_at_ns": bad}], SCHEDULE)
+    with pytest.raises(ValueError, match="整数纳秒"):
+        FeeTable(rows, SCHEDULE, max_poll_age_ns=bad)
+    with pytest.raises(ValueError, match="整数纳秒"):
+        FeeTable(rows, replace(SCHEDULE, effective_from_ns=bad))
+
+
+def test_a_negative_poll_age_is_refused():
+    with pytest.raises(ValueError):
+        FeeTable([], SCHEDULE, max_poll_age_ns=-1)
