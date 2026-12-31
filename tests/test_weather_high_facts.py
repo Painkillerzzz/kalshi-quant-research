@@ -19,7 +19,7 @@ NY, H, DAY = STATIONS["KNYC"], 3600 * 10**9, date(2030, 1, 15)
 START, END = climate_day(NY, DAY)
 
 
-SYN = facts.Product("syn", "syn", 3 * H)
+SYN = facts.Product("syn", "syn", "v1", 0, None, ("0", "0"), 3 * H, 36 * H)
 
 
 def forecast(init, kelvin="280.15", step=3):
@@ -128,8 +128,11 @@ def test_a_contract_without_an_approved_mapping_blocks_the_event():
         forecast(START - 5 * H, step=6),
         replace(forecast(START - 5 * H), values=forecast(START - 5 * H, step=1).values[:4] + forecast(START - 5 * H).values[2:]),  # 前密后疏
         replace(forecast(START - 5 * H), values=forecast(START - 5 * H).values[:1]),  # 只有一点，看不出步长
+        replace(forecast(START - 5 * H), grid_point=("0", "0.25")),
+        replace(forecast(START - 5 * H), values=forecast(START - 5 * H).values[:-1]),  # 时效覆盖较短
+        replace(forecast(START - 5 * H), values=forecast(START - 5 * H).values[1:]),  # 不从初始化时刻开始
     ],
-    ids=["source", "model", "finer", "coarser", "mixed", "single"],
+    ids=["source", "model", "finer", "coarser", "mixed", "single", "grid", "shorter", "late_start"],
 )
 def test_runs_of_another_product_or_step_are_refused(run):
     init = START - 5 * H
@@ -146,7 +149,41 @@ def test_features_carry_the_declared_product_in_every_phase():
     assert [(f.phase, f.product) for f in got] == [(p, SYN.key) for p in ("before", "during", "after")]
 
 
-@pytest.mark.parametrize("bad", [("", "m", H), ("a/b", "m", H), ("a", "m:n", H), ("a", "m", 0), ("a", "m", 1.0)])
+def test_g5_wx_09_the_key_tells_registered_versions_apart():
+    others = [replace(SYN, version="v2"), replace(SYN, first_init_ns=1), replace(SYN, grid_point=("0", "1")), replace(SYN, step_ns=H), replace(SYN, last_lead_ns=48 * H)]
+    assert len({p.key for p in [SYN, *others]}) == 6
+    assert replace(SYN, until_init_ns=END).key == SYN.key  # 事后登记停用时刻，不使已有样本失效
+
+
+def test_g5_wx_09_runs_of_two_versions_are_never_mixed():
+    """两版同名、同步长、同网格，只有登记的起止时刻能分开。"""
+    change, d = START - 8 * H, START - H
+    old, new = replace(SYN, until_init_ns=change), replace(SYN, version="v2", first_init_ns=change)
+    rows = [fact(START - 11 * H), fact(START - 5 * H)]
+    ask = lambda rows, p: facts.features(Table(rows), "synthetic", NY, DAY, "W3", d, p)  # noqa: E731
+    assert ask(rows, new).run_id == str(START - 5 * H)  # 旧版批次不计
+    assert ask(rows, old) == mdl.Absent("product_mismatch")  # 旧版已停用，不退回旧版批次
+    assert ask(rows[:1], new) == mdl.Absent("no_visible_run") and ask(rows[:1], old).run_id == str(START - 11 * H)
+
+
+def test_g5_wx_10_a_long_outage_reads_no_more_than_the_outage_needs():
+    ancient = [fact(START - h * H) for h in range(24 * 10, 24 * 300, 6)]  # 停了约十天
+    q = Table(ancient)
+    out = facts.features(q, "synthetic", NY, DAY, "W3", START - H, SYN)
+    assert out == mdl.Absent("run_too_old") and out.source.evidence_ids == (ancient[0].evidence_id,)
+    assert max(q.read) < 50 and len(q.read) < 8
+    none = Table([])
+    assert facts.features(none, "synthetic", NY, DAY, "W3", START - H, SYN) == mdl.Absent("no_visible_run") and len(none.read) < 20
+
+
+SHAPE = (0, None, ("0", "0"))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [("", "m", "v", *SHAPE, H, H), ("a/b", "m", "v", *SHAPE, H, H), ("a", "m:n", "v", *SHAPE, H, H), ("a", "m", "", *SHAPE, H, H), ("a", "m", "v", *SHAPE, 0, H), ("a", "m", "v", *SHAPE, 1.0, H),
+     ("a", "m", "v", *SHAPE, 2 * H, 3 * H), ("a", "m", "v", *SHAPE, H, 0), ("a", "m", "v", -1, None, ("0", "0"), H, H), ("a", "m", "v", 5, 5, ("0", "0"), H, H)],
+)  # fmt: skip
 def test_a_product_needs_a_name_that_cannot_be_confused(bad):
     with pytest.raises((ValueError, TypeError)):
         facts.Product(*bad)

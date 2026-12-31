@@ -26,7 +26,7 @@ from kqr.models.weather_high.day import STATIONS, climate_day
 NY, H, S, LAST = STATIONS["KNYC"], 3600 * 10**9, 10**9, date(2030, 1, 15)
 FIELDS, HOURS = [("TMP", "2 m above ground")], list(range(31))
 SPOT = {"KNYC": (Decimal("44.9"), Decimal("-89"))}  # 合成网格每 45° 一点，只需落在某一格点附近
-GFS = facts.Product("noaa_gfs", "gfs_0p25", H)
+GFS = facts.Product("noaa_gfs", "gfs_0p25", "syn", 0, None, ("45", "270"), H, 30 * H)
 SLOTS = (-1, 9)
 DAYS = [LAST - timedelta(days=i) for i in range(8, -1, -1)]
 FIT = {"kind": "rolling", "window_days": "30", "shrink": "5", "prior_sd_f": "6", "min_samples": "5", "regimes": "W3", "confidence": "0.9"}
@@ -175,7 +175,7 @@ def test_g5_wx_08_another_product_beside_ours_neither_blocks_nor_fills_in():
 
     def ours(w):
         q = WeatherFacts(w.rows, w.blobs.__getitem__, SPOT, horizon=gfs.horizon(list(range(37)), FIELDS))
-        return facts.features(q, "synthetic", NY, LAST, "W3", d, GFS), q.audit
+        return facts.features(q, "synthetic", NY, LAST, "W3", d, replace(GFS, last_lead_ns=36 * H)), q.audit
 
     (a, _), (b, audit) = ours(alone), ours(both)
     assert isinstance(a, mdl.Features) and (a.rest_f, a.run_id, a.lead_h, a.product) == (b.rest_f, b.run_id, b.lead_h, b.product)
