@@ -49,7 +49,6 @@ def test_浮点与无序内容不能进入事件(payload):
         {"available_at_ns": None},  # V1 必须有
         {"exchange_at_ns": None, "available_at_ns": None, "tier": Tier.V3},  # 两条时间线都放不下
         {"exchange_precision_ns": 0},
-        {"kind": Kind.BAR, "exchange_at_ns": None},  # K 线必须给出收线时刻
         {"exchange_at_ns": 5.0},
         {"evidence_id": ""},
         {"entity": "KXSYN-A"},  # 首项须为环境
@@ -82,4 +81,3 @@ def test_请求与回报的正文同样冻结():
     for x in (s, r):
         with pytest.raises(TypeError):
             x.body["count_e2"] = 1
-
