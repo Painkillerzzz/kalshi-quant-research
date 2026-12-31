@@ -1,0 +1,61 @@
+# 报告输入格式 `report-input/1`
+
+看板与归因报告只读四份 JSON。格式由 [`src/kqr/report/inputs.py`](../src/kqr/report/inputs.py) 核对，字段集合须完全一致，可空字段显式写 `null`，不符即拒绝。缺一份时该页写“没有输入”，不显示零。
+
+| 输入 | 产出方 | 内容 |
+|---|---|---|
+| `quality` | G1 `kqr.build` | 原样使用，先核对 `build_sha256` 与 `report_sha256` |
+| `replay` | G4 回放 | 运行清单、证据等级区间、决策漏斗、可复现检查、排除的市场 |
+| `model` | 研究评估 | 各模型在各切分上的分数、置信区间、分层、可靠性分箱、尝试次数 |
+| `account` | G3 账本，订单与报价来自 OMS 和撮合 | 分录、订单、成交、结算、持仓估值、权益 |
+
+## 共同字段
+
+`schema_version`、`section`、`environment`（`synthetic`、`replay`、`paper`、`demo`、`prod`）、`run_id`、`evidence`、`alerts`。
+
+- `evidence`：`evidence_id`、`kind`、`ref`（段内位置、表键或文件名）、`sha256`。其他记录的 `evidence_id` 都必须在这里找到。
+- `alerts`：`kind`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成。
+
+数值沿用 [data-contracts.md](data-contracts.md) 第 1 节：价格 `_e4`，数量 `_e2`，金额 `_e6`。概率与分数用十进制文本。价格一律在 YES 轴，买 NO 也写 YES 轴价格，不再取补。
+
+## `account`
+
+- `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算与更正分录的 `cause_id` 等于 `settlement_id`。
+- `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
+- `fills.fee_e6` 是净费用。
+- `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
+- `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。
+- `lot_method` 目前只有 `fifo`，用于把平仓成交对应到开仓成交。
+
+## 归因
+
+净损益只取自分录：`realized_pnl` 与 `adjustment` 的贷方净额减 `fees` 的借方净额。归因从订单、成交、结算独立计算，用来解释净损益。
+
+设 `d = +1`（买 YES）或 `−1`（买 NO），`M` 为决策时中价，`T0`、`T1` 为决策时与到达时的对侧最优价，`p` 为成交价，均在 YES 轴。
+
+| 项 | 每张 | 计入净损益 |
+|---|---|---|
+| 到期支付差额 | `d(S − M开)`，`S` 为结算值 | 是 |
+| 提前退出 | `d(M平 − M开)` | 是 |
+| 点差 | `−d(T0 − M)`，开平仓各一次 | 是 |
+| 延迟 | `−d(T1 − T0)` | 是 |
+| 深度滑点 | `−d(p − T1)` | 是 |
+| 费用 | 每笔成交的净费用 | 是 |
+| 调整 | 账本 `adjustment` 科目 | 是 |
+| 无基准 | 开仓或平仓缺任一报价时，该批全部价差 | 是 |
+| 残差 | 账本净损益减以上各项 | 单列，非零即告警 |
+| 未成交机会 | `d(S − T0) × 未成交量`，未扣费用 | 否，备查 |
+| 资金占用 | 预留与持仓成本对时间的积分 | 否，备查 |
+
+到期与退出从**决策时中价**起算，所以点差、延迟、滑点各出现一次，合起来正好是从中价到成交价的距离。若从成交价起算再减去这三项，就会重复扣。
+
+未平仓部分不进入归因，另列成本与可清算价值的上下界。
+
+## 运行
+
+```bash
+PYTHONPATH=src python -m kqr.report --demo --out /tmp/report            # 全部合成
+PYTHONPATH=src python -m kqr.report --quality build.json --quality-environment prod --out <仓库之外的目录>
+```
+
+输出是静态 HTML，不启动服务，不含脚本、表单与外部资源。非合成数据拒绝写进任何 Git 工作区。
