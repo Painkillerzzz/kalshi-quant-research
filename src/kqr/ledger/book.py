@@ -579,14 +579,15 @@ class Book:
     def quote(self, intent: Intent, fees) -> int:
         """接受该意图会新增的占用，与实际冻结同一算法，不写入。费率未知时报错。"""
         self._usable()
-        if not covers_window(tuple(fees), intent.decided_at_ns, intent.valid_until_ns):
+        fees = tuple(fees)  # 只读一次：迭代器读完后再读会被当成没有费用
+        if not covers_window(fees, intent.decided_at_ns, intent.valid_until_ns):
             raise FeeUnknown(intent.intent_id)
         try:
             self._same_rates(fees)
         except _Isolate as e:
             raise FeeUnknown(e.detail) from None
         market = self._markets.get(intent.market.ticker) or _Market(intent.market, _Outcome())
-        return self._extra(market, _Order(Reserve(intent, tuple(fees), False, "-"), intent.count_e2))
+        return self._extra(market, _Order(Reserve(intent, fees, False, "-"), intent.count_e2))
 
     def shard(self, exchange_index: int) -> Shard:
         self._usable()
