@@ -1,0 +1,320 @@
+"""模拟交易所：委托到达、盘口与市场状态变化、撤单与查单。全部为合成数据。"""
+
+import pytest
+
+from kqr.book.types import Book, PublicTrade
+from kqr.ledger.types import CancelRequested, Fill, Intent, MarketRef, OrderClosed
+from kqr.replay.api import Event, Kind, Submission, Tier
+from kqr.sim.evidence import Grade
+from kqr.sim.taker import FillModel, PriceGrid
+from kqr.sim.venue import MarketRules, SimVenue
+
+T = "SYN-A"
+E = ("synthetic", T)
+RULES = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 1000)
+F1 = ((5400, 200), (5600, 300))
+
+
+def venue(**kw):
+    base = dict(data_environment="synthetic", rules=lambda ticker, at: RULES if ticker in (T, "SYN-B") else None,
+                grade=lambda ticker, at: Grade.C)
+    return SimVenue(**(base | kw))
+
+
+def event(kind, seq, payload=None, entity=E):
+    return Event("s", seq, kind, entity, seq, 1, seq, Tier.V1, f"ev-{seq}", payload)
+
+
+def book(seq, bids=(), asks=(), entity=E):
+    return event(Kind.BOOK, seq, Book(bids, asks, seq, seq, seq, "snap", "lane"), entity)
+
+
+def order(oid="o1", side="yes", limit=5500, count=400, tif="ioc", until=900, ticker=T):
+    intent = Intent("replay", oid, "s", MarketRef(ticker, "E", "S", 2, 1, "binary"), side, limit, count, tif, 0, until, ("x",), None)
+    return Submission(oid, ("synthetic", ticker), intent)
+
+
+def cancel(oid="o1", rid="c1"):
+    return Submission(rid, E, CancelRequested("replay", oid, "x"))
+
+
+def ready(asks=F1, bids=(), **kw):
+    v = venue(**kw)
+    v.on_event(book(1, bids, asks), 1)
+    return v
+
+
+def kinds(reports):
+    return [r.kind for r in reports]
+
+
+def closed(reports):
+    (r,) = [r for r in reports if isinstance(r.body, OrderClosed)]
+    return r.body.reason, r.body.filled_count_e2
+
+
+def fills(reports):
+    return [(r.body.yes_price_e4, r.body.count_e2) for r in reports if isinstance(r.body, Fill)]
+
+
+def test_F1_IOC_回报受理_成交_关闭():
+    v = ready()
+    out = v.on_submission(order(), 5)
+    assert kinds(out) == ["accepted", "fill", "closed"]
+    assert fills(out) == [(5400, 200)] and closed(out) == ("ioc_remainder", 200)
+    assert {r.occurred_at_ns for r in out} == {5}
+    f = out[1].body
+    assert (f.fill_id, f.role, f.environment, f.evidence_id) == (out[1].report_id, "taker", "replay", "ev-1")
+
+
+def test_F1_FOK_成零():
+    out = ready().on_submission(order(tif="fok"), 5)
+    assert kinds(out) == ["accepted", "closed"] and closed(out) == ("fok_unfilled", 0)
+
+
+def test_全部成交关闭原因为_filled():
+    assert closed(ready().on_submission(order(count=200), 5)) == ("filled", 200)
+
+
+def test_扫多档的成交有唯一先后且回报标识不重复():
+    v = ready()
+    out = [*v.on_submission(order("a", limit=5600, count=300), 5), *v.on_submission(order("b", limit=5600, count=100), 5)]
+    seqs = [(r.body.exec_at_ns, r.body.exec_seq) for r in out if r.kind == "fill"]
+    assert len(seqs) == 3 and seqs == sorted(set(seqs))
+    assert len({r.report_id for r in out}) == len(out)
+
+
+def test_后到的单不能再吃同一深度_补量后只有新增可用():
+    v = ready(asks=((5400, 200),))
+    v.on_submission(order("a", count=200), 5)
+    assert fills(v.on_submission(order("b", count=200), 6)) == []
+    v.on_event(book(7, asks=((5400, 50),)), 7)
+    v.on_event(book(8, asks=((5400, 90),)), 8)
+    assert fills(v.on_submission(order("c", count=200), 9)) == [(5400, 40)]
+
+
+def test_断档期间不成交_恢复后旧消耗仍在():
+    v = ready(asks=((5400, 200),))
+    v.on_submission(order("a", count=150), 2)
+    v.on_event(event(Kind.BOOK_INVALID, 3), 3)
+    assert closed(v.on_submission(order("b"), 4)) == ("ioc_remainder", 0)
+    assert closed(v.on_submission(order("c", tif="fok"), 4)) == ("fok_unfilled", 0)
+    assert v.record("b").cause == "book_invalid"
+    v.on_event(book(5, asks=((5400, 200),)), 5)
+    assert fills(v.on_submission(order("d", count=200), 6)) == [(5400, 50)]
+
+
+def test_从未有盘口时不成交():
+    v = venue()
+    assert closed(v.on_submission(order(), 5)) == ("ioc_remainder", 0)
+    assert v.record("o1").cause == "no_book"
+
+
+@pytest.mark.parametrize("asks,bids,cause", [(((5400, 1),), ((5400, 1),), "crossed_book"), (((5450, 1),), (), "off_grid_book")])
+def test_交叉或档位不合法的盘口不成交(asks, bids, cause):
+    v = ready(asks=asks, bids=bids)
+    assert closed(v.on_submission(order(), 5)) == ("ioc_remainder", 0)
+    assert v.record("o1").cause == cause
+
+
+@pytest.mark.parametrize("sub,at,cause,reason", [
+    (order(until=4), 5, "expired", "expired"),
+    (order(until=2000), 1000, "market_closed", "rejected"),
+    (order(limit=5550), 5, "invalid_price", "rejected"),
+    (order(tif="gtc"), 5, "gtc_disabled", "rejected"),
+    (order(ticker="SYN-X"), 5, "unknown_market", "rejected"),
+])
+def test_不受理的委托给出终态以便释放预留(sub, at, cause, reason):
+    v = ready()
+    out = v.on_submission(sub, at)
+    assert kinds(out) == ["rejected"] and closed(out) == (reason, 0)
+    assert v.record("o1").cause == cause
+
+
+def test_未开盘与数量步长():
+    late = MarketRules(RULES.grid, 100, 50, 1000)
+    v = ready(rules=lambda t, at: late)
+    v.on_submission(order("a"), 5)
+    v.on_submission(order("b", count=150), 60)
+    assert (v.record("a").cause, v.record("b").cause) == ("market_not_open", "invalid_count")
+
+
+def test_停牌期间拒单_恢复后可成交():
+    v = ready()
+    v.on_event(event(Kind.MARKET_HALT, 2), 2)
+    assert closed(v.on_submission(order("a"), 3)) == ("rejected", 0)
+    assert v.record("a").cause == "market_halted"
+    v.on_event(event(Kind.MARKET_OPEN, 4), 4)
+    assert fills(v.on_submission(order("b"), 5)) == [(5400, 200)]
+
+
+def test_提前关闭后拒单():
+    v = ready()
+    v.on_event(event(Kind.MARKET_CLOSE, 2), 2)
+    v.on_submission(order(), 3)
+    assert v.record("o1").cause == "market_closed"
+
+
+@pytest.mark.parametrize("g,filled", [(Grade.UNUSABLE, 0), (Grade.A, 0), (Grade.B, 200), (Grade.C, 200)])
+def test_低于_B_级不产生成交_记录带等级(g, filled):
+    v = ready(grade=lambda t, at: g)
+    v.on_submission(order(), 5)
+    assert (v.record("o1").filled_e2, v.record("o1").grade) == (filled, g)
+
+
+def test_B_级快照超龄不成交_C_级安静盘口不受限():
+    for g, cause in ((Grade.B, "book_stale"), (Grade.C, None)):
+        v = ready(grade=lambda t, at: g, max_snapshot_age_ns=10)
+        v.on_submission(order("a", count=100), 11)
+        v.on_submission(order("b", count=100), 12)
+        assert (v.record("a").cause, v.record("b").cause) == (None, cause)
+
+
+def test_记录保留到达时最优价与未成交拆分():
+    v = ready(bids=((5300, 70),), model=FillModel(depth_ppm=500_000))
+    v.on_submission(order(), 5)
+    r = v.record("o1")
+    assert (r.arrival_bid, r.arrival_ask, r.book_evidence_id, r.arrived_at_ns) == ((5300, 70), (5400, 200), "ev-1", 5)
+    assert (r.filled_e2, r.unfilled_depth_e2, r.unfilled_model_e2) == (100, 200, 100)
+
+
+def test_重发同一委托不再成交也不给出终态():
+    v = ready()
+    v.on_submission(order(count=100), 5)
+    out = v.on_submission(order(count=100), 6)
+    assert kinds(out) == ["duplicate"] and not isinstance(out[0].body, OrderClosed)
+    assert v.record("o1").filled_e2 == 100
+
+
+def test_撤单晚于成交时撤单被拒_原终态不变():
+    v = ready()
+    v.on_submission(order(), 5)
+    assert kinds(v.on_submission(cancel(), 6)) == ["cancel_rejected"]
+    assert v.record("o1").closed_reason == "ioc_remainder"
+
+
+def test_撤单先于委托到达时撤单被拒_委托照常执行():
+    v = ready()
+    assert kinds(v.on_submission(cancel(), 4)) == ["cancel_rejected"]
+    assert fills(v.on_submission(order(), 5)) == [(5400, 200)]
+
+
+# GTC 余量（默认关闭）
+
+def test_GTC_余量挂单_行情穿过也不假定成交_只标记():
+    v = ready(gtc="rest")
+    out = v.on_submission(order(tif="gtc"), 5)
+    assert kinds(out) == ["accepted", "fill", "rested"]
+    assert v.on_event(book(6, asks=((5500, 900),)), 6) == ()
+    r = v.record("o1")
+    assert (r.filled_e2, r.open_e2, r.maker_unmodeled, r.closed_reason) == (200, 200, True, None)
+    out = v.on_submission(cancel(), 7)
+    assert closed(out) == ("cancelled", 200) and out[0].request_id == "o1"
+    assert kinds(v.on_submission(cancel(rid="c2"), 8)) == ["cancel_rejected"]
+
+
+def test_挂单期间断档也标记为无法判断():
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc"), 5)
+    assert not v.record("o1").maker_unmodeled
+    v.on_event(event(Kind.BOOK_INVALID, 6), 6)
+    assert v.record("o1").maker_unmodeled
+
+
+@pytest.mark.parametrize("price,block,marked", [(5600, False, False), (5500, False, True), (5400, True, False)])
+def test_公开成交触及挂单价时标记_大宗不计(price, block, marked):
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc"), 5)
+    v.on_event(event(Kind.TRADE, 6, PublicTrade("t", T, price, 10, "no", block, 0, 6, "x")), 6)
+    assert v.record("o1").maker_unmodeled is marked
+
+
+@pytest.mark.parametrize("steps,reason,cause", [
+    ([(Kind.MARKET_CLOSE, 6)], "cancelled", "market_closed"),
+    ([(Kind.MARKET_HALT, 6), (Kind.MARKET_OPEN, 7)], "cancelled", "market_resumed"),
+    ([(Kind.TRADE, 901)], "expired", "expired"),
+])
+def test_挂单因收盘_恢复交易_到期而关闭(steps, reason, cause):
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc"), 5)
+    out = [r for kind, at in steps for r in v.on_event(event(kind, at), at)]
+    assert closed(out) == (reason, 200) and v.record("o1").cause == cause
+
+
+def test_到达计划收盘时刻挂单关闭():
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc", until=5000), 5)
+    out = v.on_event(event(Kind.TRADE, 1000), 1000)
+    assert closed(out) == ("cancelled", 200)
+
+
+def test_停牌期间仍可撤单():
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc"), 5)
+    v.on_event(event(Kind.MARKET_HALT, 6), 6)
+    assert closed(v.on_submission(cancel(), 7)) == ("cancelled", 200)
+
+
+def test_不与自己的挂单成交():
+    v = ready(asks=(), bids=((5300, 100), (5200, 100)), gtc="rest")
+    v.on_submission(order("a", limit=5300, tif="gtc", count=50), 5)
+    out = v.on_submission(order("b", side="no", limit=5200, count=100), 6)
+    assert fills(out) == [] and v.record("b").cause == "self_trade_prevented"
+
+
+# 试算
+
+def test_试算逐个前缀给分且不改状态():
+    v = ready(asks=((5400, 200),))
+    events = [book(6, asks=((5500, 100),)), book(6, asks=(), entity=("synthetic", "SYN-B")), event(Kind.BOOK_INVALID, 7)]
+    scores = v.preview(order(count=200), events, 7)
+    assert scores == ((200, -200 * 5400), (100, -100 * 5500), (100, -100 * 5500), (0, 0))
+    assert fills(v.on_submission(order(count=200), 7)) == [(5400, 200)]
+
+
+def test_试算计入已消耗深度_且与实际提交一致():
+    v = ready(bids=((5300, 100), (5200, 100)))
+    v.on_submission(order("a", side="no", limit=5300, count=60), 5)
+    sub = order("b", side="no", limit=5200, count=200)
+    assert v.preview(sub, [], 6) == ((140, 40 * 5300 + 100 * 5200),)
+    assert sum(c for _, c in fills(v.on_submission(sub, 6))) == 140
+
+
+def test_试算撤单与不受理的委托为最低分():
+    v = ready()
+    assert v.preview(cancel(), [book(6)], 6) == ((0, 0), (0, 0))
+    assert v.preview(order(limit=5550), [], 6) == ((0, 0),)
+
+
+# 边界
+
+def test_拒绝时间倒退_错环境与真实环境():
+    v = ready()
+    v.on_event(book(5), 5)
+    with pytest.raises(ValueError):
+        v.on_event(book(4), 4)
+    with pytest.raises(ValueError):
+        v.on_event(book(6, entity=("prod", T)), 6)
+    bad = order()
+    for env in ("prod", "demo"):
+        intent = Intent(**{f: getattr(bad.body, f) for f in bad.body.__dataclass_fields__} | {"environment": env})
+        with pytest.raises(ValueError):
+            v.on_submission(Submission("x", E, intent), 7)
+
+
+def test_请求的市场须与委托一致():
+    with pytest.raises(ValueError):
+        ready().on_submission(Submission("o1", ("synthetic", "SYN-B"), order().body), 5)
+
+
+def test_设定完整写入清单():
+    v = venue(model=FillModel(500_000, 250_000, 1, 2), gtc="rest", max_snapshot_age_ns=9)
+    assert dict(v.config) == {"depth_ppm": 500_000, "participation_ppm": 250_000, "adverse_ticks": 1, "delay_multiplier": 2,
+                              "gtc": "rest", "max_snapshot_age_ns": 9, "data_environment": "synthetic"}
+
+
+def test_相同输入得到相同回报():
+    def go():
+        v = ready(gtc="rest")
+        return [*v.on_submission(order(tif="gtc"), 5), *v.on_submission(order("b", limit=5600), 6), *v.on_submission(cancel(), 7)]
+    assert go() == go()
