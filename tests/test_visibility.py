@@ -196,3 +196,22 @@ def test_enum_members_must_be_plain_scalars():
     for bad in (Leaky.LEVELS, Tagged.A):
         with pytest.raises(ValueError):
             fact(10, 1, bad)
+
+
+def test_mixed_order_keys_within_one_entity_are_refused_and_traced():
+    a, b, c = (Fact(E, order, "v", ref, 10, "V1", 0) for order, ref in (((1, 0), "int"), (("1", 0), "text"), ((1,), "short")))
+    for other in (b, c):
+        for rows in ([a, other], [other, a]):
+            with pytest.raises(ValueError, match="synthetic.*(int.*(text|short)|(text|short).*int)"):
+                FactTable(rows)
+    with pytest.raises(ValueError):
+        FactTable([a, Fact(E, ("x",), "v", "unproven", None, "V3", 0)])  # 未证实的也用同一键模式，否则审计排序会失败
+    FactTable([a, Fact(("synthetic", "y"), ("1",), "v", "r", 10, "V1", 0)])  # 不同实体可以各用各的模式
+
+
+def test_nested_order_keys_sort_the_same_in_any_input_order():
+    rows = [Fact(E, ((i % 3, str(i % 2)), i), i, str(i), 10 + i, "V1", 0) for i in range(12)]
+    want = FactTable(rows)
+    for seed in range(5):
+        got = FactTable(random.Random(seed).sample(rows, len(rows)))
+        assert all(got.as_of(E, t, max_age_ns=None) == want.as_of(E, t, max_age_ns=None) and got.each_as_of(E, t) == want.each_as_of(E, t) for t in range(9, 23))
