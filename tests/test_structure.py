@@ -281,8 +281,9 @@ def test_one_leg_with_a_mismatched_fee_removes_only_its_baskets():
     assert report["unusable"] == {TICKERS[0]: "fee_version_mismatch"} and report["baskets"]
 
 
-def test_fee_without_evidence_cannot_certify():
-    b = basket(run(fees={FEE.fee_version_id: replace(FEE, evidence_url="")}, exclusions=excluded(*ALL_KINDS)), *YES_SET)
+@pytest.mark.parametrize("url", ["", " ", "\t\n", None])
+def test_fee_without_evidence_cannot_certify(url):
+    b = basket(run(fees={FEE.fee_version_id: replace(FEE, evidence_url=url)}, exclusions=excluded(*ALL_KINDS)), *YES_SET)
     assert b["blocking"] == ["fee_unverified"]
 
 
@@ -294,8 +295,36 @@ def test_every_leg_keeps_its_book_and_fee_evidence():
                    "fee_status": "verified", "fee_evidence": "synthetic:fee-schedule"}  # fmt: skip
 
 
-def test_book_without_evidence_is_unusable():
-    assert run({TICKERS[0]: replace(book(), evidence_id=None)})["unusable"] == {TICKERS[0]: "no_evidence"}
+@pytest.mark.parametrize("ref", ["", " ", "\t\n", None])
+def test_book_without_evidence_is_unusable(ref):
+    assert run({TICKERS[0]: replace(book(), evidence_id=ref)})["unusable"] == {TICKERS[0]: "no_evidence"}
+
+
+# 数量步长
+
+
+def in_hundreds(books):
+    return basket(run(books, contracts=[c | {"count_step_e2": 100} for c in WEATHER]), *YES_SET)
+
+
+def test_halved_exit_depth_is_rounded_down_level_by_level():
+    """两档各 1 张，减半后每档不足一步，不能凑成一张。"""
+    leg = in_hundreds({TICKERS[0]: book(bids=[(1000, 100), (900, 100)])})["paths"]["single_leg"][0]
+    assert leg["exit_e6"]["stressed"] is None and leg["exit_e6"]["visible"] > leg["hold_worst_e6"]
+
+
+def test_halved_exit_keeps_whole_steps_of_each_level():
+    leg = in_hundreds({TICKERS[0]: book(bids=[(1000, 300), (900, 500)])})["paths"]["single_leg"][0]
+    fills = [(900, 100), (800, 200)]
+    got = sum(p * n for p, n in fills) - fill_fees(fills, "0.07", 100, sell=True)
+    assert leg["exit_e6"]["stressed"] - leg["hold_worst_e6"] == got
+
+
+def test_visible_depth_below_one_step_is_not_pooled():
+    split = in_hundreds({TICKERS[0]: book(asks=[(1500, 150), (1600, 150)], bids=[(1000, 50), (900, 50)])})
+    assert split["count_e2"] == 200
+    assert split["gross_e6"] == 1500 * 100 + 1600 * 100 + 5 * 1500 * 200
+    assert split["paths"]["single_leg"][0]["exit_e6"]["visible"] is None
 
 
 # 价格网格

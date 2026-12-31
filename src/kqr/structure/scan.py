@@ -16,7 +16,7 @@ from math import lcm
 
 from kqr.core.canonical import fixed, utc_ns
 from kqr.structure.costs import buy_cost, sale_proceeds, take
-from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, leg_payouts, state_matrix, strikes, worst_payout
+from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
@@ -65,7 +65,7 @@ def _book_problem(c: dict, answer, now: int) -> str | None:
         return answer.reason
     if answer.available_at_ns is None or answer.available_at_ns > now:
         return "not_yet_available"
-    if not answer.evidence_id:
+    if blank(answer.evidence_id):
         return "no_evidence"
     bids, asks = answer.value.bids, answer.value.asks
     for levels, sign in ((bids, -1), (asks, 1)):
@@ -89,13 +89,17 @@ class _Leg:
         def own(p):
             return p if side == "yes" else ONE_E4 - p
 
+        def whole(n):
+            """每档各自取整步；不同档的零头不能凑成一步。"""
+            return n // self.step * self.step
+
         # 撤出恶化一档：卖 YES 时 YES 价下移，卖 NO 即买回 YES 时 YES 价上移
-        worse = [(next_price(ranges, p, up=side == "no"), n // 2) for p, n in leave]
-        self.levels = [(own(p), n) for p, n in entry]
+        worse = [(next_price(ranges, p, up=side == "no"), whole(n // 2)) for p, n in leave]
+        self.levels = [(own(p), whole(n)) for p, n in entry if whole(n)]
         self.exits = {
             "none": [],
             "stressed": [(own(p), n) for p, n in worse if p is not None and n],
-            "visible": [(own(p), n) for p, n in leave],
+            "visible": [(own(p), whole(n)) for p, n in leave if whole(n)],
         }
         self.depth = sum(n for _, n in self.levels)
 
@@ -109,7 +113,7 @@ class _Leg:
         key = (count, scenario)
         if key not in self._exits:
             levels = self.exits[scenario]
-            sold = min(count, sum(n for _, n in levels)) // self.step * self.step
+            sold = min(count, sum(n for _, n in levels))
             self._exits[key] = (sale_proceeds(take(levels, sold), self._rate, self._precisions), count - sold)
         return self._exits[key]
 
@@ -317,7 +321,7 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
             report["skipped"].append(head | {"no_depth": [leg.ticker for leg in basket.legs if leg.depth < basket.step]})
             continue
         head["legs"] = [x | inputs[x["ticker"]] for x in head["legs"]]
-        fee_verified = all(x["fee_status"] == "verified" and x["fee_evidence"] for x in head["legs"])
+        fee_verified = all(x["fee_status"] == "verified" and not blank(x["fee_evidence"]) for x in head["legs"])
         report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), fee_verified))
     report["counts"] = dict(sorted(Counter(b["verdict"] for b in report["baskets"]).items()))
     return report

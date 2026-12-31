@@ -28,6 +28,11 @@ class State:
     yes: tuple[int, ...]  # 各合约 YES 是否兑付
 
 
+def blank(ref) -> bool:
+    """出处是否等于没有写。所有出处与证据标识共用此规则。"""
+    return not isinstance(ref, str) or not ref.strip()
+
+
 @dataclass(frozen=True)
 class Evidence:
     """排除某一种情形的依据。只证明 claim 这一项，只对注明的环境、条款原文与时段有效。
@@ -51,9 +56,6 @@ class Evidence:
 
     def problem(self, kind: str, environment: str, terms_sha256: str, value_step: Fraction) -> str | None:
         """依据本身能否证明 kind。时效另见 timing。"""
-        def blank(x):
-            return not isinstance(x, str) or not x.strip()
-
         if self.claim != kind:
             return f"依据证明的是 {self.claim}"
         if (self.environment, self.terms_sha256) != (environment, terms_sha256):
