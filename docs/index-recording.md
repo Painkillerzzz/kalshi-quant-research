@@ -11,9 +11,10 @@
 | 历史 | [REST 转发](https://docs.kalshi.com/cfbenchmarks/rest-passthrough.md)，账户须另行开通；每次请求 50 个读取令牌。[上游说明](https://docs.cfbenchmarks.com/api/rest/historical-values)：`timestamp` 是时段起点，须取整到时段；数据至多在时段结束一小时后齐全 | **实测**可用，覆盖范围待探测 |
 | 费用 | 两份文档均未提到单独收费 | 文档 |
 | 留存 | [Developer Agreement](https://assets.kalshi.com/Kalshi-Developer-Agreement.pdf) 3.1：只可为便利自己在 Kalshi 的交易而存储，不得以任何方式分享给第三方 | 文档 |
-| 指数方条款 | [CF Benchmarks](https://www.cfbenchmarks.com/legal/terms-of-service)：使用与分发其数据须取得许可，未经书面许可不得存储或传播 | 经交易所取得的数据是否另需许可**未见说明**，由负责人判断 |
+| 指数方条款 | [CF Benchmarks 条款](https://www.cfbenchmarks.com/legal/terms-of-service)：使用与分发须取得许可，未经书面许可不得存储或传播 | 文档 |
+| 转发数据的使用声明 | CF Benchmarks 与 Kalshi 的 [2024 年许可协议](https://cftc.gov/filings/ptc/ptc12112410972.pdf)附表 6 要求 Kalshi 向用户声明：访问数据只为便利自己交易相关合约；未经书面许可，不得以任何形式（含电子与录制）复制 | 文档；该声明现行版本及它与上述 3.1 如何衔接，**未核清** |
 
-因此数据只在录制机器内部留存，不进仓库、不进 PR、不转交。若频道被拒或需要付费，停在这里，不以其他现货指数代替。
+**在取得书面许可或负责人据此单独授权之前，不启动录制、探测或回补。** 获准之后，数据也只在录制机器内部留存，不进仓库、不进 PR、不转交。若频道被拒或需要付费，停在这里，不以其他现货指数代替。
 
 ## 自检
 
