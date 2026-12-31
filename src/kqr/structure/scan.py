@@ -9,16 +9,19 @@
 """
 
 from collections import Counter
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, is_dataclass
 from decimal import Decimal
 from fractions import Fraction
 from itertools import product
 from math import lcm
+from typing import Literal, get_args, get_origin, get_type_hints
 
+from kqr.book.types import Book
 from kqr.catalog.contracts import as_row
 from kqr.catalog.types import ROUNDING_RULE, Contract, ContractDefinition, FeeVersion, PriceRange
 from kqr.core.canonical import digest
-from kqr.core.visibility import Answer
+from kqr.core.strict import _fits
+from kqr.core.visibility import Answer, _instant
 from kqr.structure.costs import buy_cost, sale_proceeds, take
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
@@ -34,15 +37,36 @@ def fee_content_id(version: FeeVersion) -> str:
     return digest({f.name: getattr(version, f.name) for f in fields(version) if f.name not in NOT_FEE_CONTENT})
 
 
-def _answer_problem(answer: Answer | None, missing: str, now: int) -> str | None:
-    """三类时点查询共用：当时不可见或说不清出处的答案一律不用。"""
+def _typed(value, kind) -> bool:
+    """逐层核对声明的类型。上游类型构造时不核对，而 NaN 与任何数比较都为假，会绕过后面的每一次比较。"""
+    if get_origin(kind) is Literal:
+        return type(value) is str and value in get_args(kind)
+    if is_dataclass(value):
+        return _fits(value, kind) and all(_typed(getattr(value, name), hint) for name, hint in get_type_hints(type(value)).items())
+    if type(value) is tuple and any(map(is_dataclass, value)):
+        return _fits(value, kind) and all(_typed(v, type(v)) for v in value)
+    return _fits(value, kind)
+
+
+def _answer_problem(answer: Answer | None, kind: type, missing: str, now: int) -> str | None:
+    """三类时点查询共用：当时不可见、没有可见时间证据、说不清出处或内容类型不符的答案一律不用。"""
     if answer is None:
         return missing
+    if not isinstance(answer, Answer):
+        return "malformed"
     if answer.reason is not None:
         return answer.reason
-    if answer.available_at_ns is None or answer.available_at_ns > now:
+    if answer.available_at_ns is None:
         return "not_yet_available"
-    return "no_evidence" if blank(answer.evidence_id) else None
+    if type(answer.available_at_ns) is not int:
+        return "invalid_time"
+    if answer.available_at_ns > now:
+        return "not_yet_available"
+    if answer.tier not in ("V1", "V2"):
+        return "unproven_tier"
+    if blank(answer.evidence_id):
+        return "no_evidence"
+    return None if _typed(answer.value, kind) else "malformed"
 
 
 def _contract_problem(ticker: str, c: Contract) -> str | None:
@@ -55,8 +79,8 @@ def _contract_problem(ticker: str, c: Contract) -> str | None:
         return "not_binary"
     if d.strike_status != "known":
         return "strike_pending"
-    if c.payout_model != "binary_1usd":
-        return "unsupported_payout"
+    if d.count_step_e2 <= 0 or not d.price_ranges or any(r.step_e4 <= 0 for r in d.price_ranges):
+        return "bad_grid"
     if c.comparison != d.strike_type:
         return "comparison_mismatch"
     low, high = strikes(c)
@@ -70,7 +94,7 @@ def _taker_rate(fee: FeeVersion) -> Decimal:
 
 
 def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisions: tuple[int, ...]) -> str | None:
-    if problem := _answer_problem(answer, "no_fee", now):
+    if problem := _answer_problem(answer, FeeVersion, "no_fee", now):
         return f"fee_{problem}" if problem != "no_fee" else problem
     fee = answer.value
     if fee_content_id(fee) != fee.fee_version_id:
@@ -104,8 +128,13 @@ def next_price(ranges: tuple[PriceRange, ...], price: int, *, up: bool) -> int |
 
 
 def _book_problem(d: ContractDefinition, answer: Answer | None, now: int) -> str | None:
-    if problem := _answer_problem(answer, "no_book", now):
+    if problem := _answer_problem(answer, Book, "no_book", now):
         return problem
+    book = answer.value
+    if max(book.changed_at_ns, book.proved_at_ns) > now:
+        return "future_book"
+    if book.changed_at_ns > min(answer.available_at_ns, book.proved_at_ns):
+        return "inconsistent_book_times"
     bids, asks = answer.value.bids, answer.value.asks
     for levels, sign in ((bids, -1), (asks, 1)):
         prices = [sign * p for p, _ in levels]
@@ -260,11 +289,14 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
 
     时效由查询方按 max_age 判定，这里再次核对可见时刻、出处与内容摘要。precisions_e6 在账户类别确认前保留两种。
     """
-    if not contracts or not precisions_e6:
-        raise ValueError("缺少合约或账户精度")
+    _instant(decision_ns, "decision_ns")
+    if not contracts or not precisions_e6 or any(type(q) is not int or q <= 0 for q in precisions_e6):
+        raise ValueError("缺少合约，或账户精度不是正整数")
+    if type(value_step) is not Fraction or value_step <= 0:
+        raise ValueError("value_step 须为正分数")
     unusable, defined = {}, []
     for ticker, answer in sorted(contracts.items()):
-        problem = _answer_problem(answer, "no_contract", decision_ns) or _contract_problem(ticker, answer.value)
+        problem = _answer_problem(answer, Contract, "no_contract", decision_ns) or _contract_problem(ticker, answer.value)
         if problem:
             unusable[ticker] = problem
         else:
@@ -335,7 +367,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         if low <= 0 or any(min(sum(row) - row[j] for row in payouts["grid"]) >= low for j in range(len(picked))):
             continue
         sides = {side for _, side in picked}
-        whole = len(picked) == len(defined)
+        whole = len(picked) == len(contracts)  # 有合约不可用时，其余各腿不称为全套
         shape = "mixed" if len(sides) > 1 else "yes_set" if whole and sides == {"yes"} else "no_set" if whole else f"{sides.pop()}_subset"
         head = {"legs": [{"ticker": definitions[i].ticker, "side": side} for i, side in picked], "shape": shape}
         bad = [x["ticker"] for x in head["legs"] if x["ticker"] in unusable]

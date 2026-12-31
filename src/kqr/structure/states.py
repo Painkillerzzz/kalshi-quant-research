@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from kqr.catalog.types import Contract
+from kqr.core.strict import strict
 
 ONE_E4 = 10_000
 
@@ -36,6 +37,7 @@ def blank(ref) -> bool:
 
 
 @dataclass(frozen=True)
+@strict
 class Evidence:
     """排除某一种情形的依据。只证明 claim 这一项，只对注明的环境、条款原文与时段有效。
 

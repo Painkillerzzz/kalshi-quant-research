@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from fractions import Fraction
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -341,7 +342,7 @@ def test_event_override_is_charged_but_cannot_certify_until_the_definition_catch
     assert settled["verdict"] == "arbitrage"
 
 
-@pytest.mark.parametrize("url", ["", " ", "\t\n", None])
+@pytest.mark.parametrize("url", ["", " ", "\t\n"])
 def test_fee_without_evidence_cannot_certify(url):
     fee = refee(evidence_url=url)
     b = basket(run(fees=fee, contracts=every(fee_version_id=fee.fee_version_id), exclusions=excluded(*ALL_KINDS)), *YES_SET)
@@ -547,7 +548,9 @@ def test_missing_book_is_reported():
 @pytest.mark.parametrize("change, reason", [
     ({"strike_status": "pending", "cap_strike": None}, "strike_pending"),
     ({"market_type": "scalar"}, "not_binary"),
-    ({"payout_model": "scalar"}, "unsupported_payout"),
+    ({"payout_model": "scalar"}, "malformed"),
+    ({"count_step_e2": 0}, "bad_grid"),
+    ({"price_ranges": (PriceRange(0, 10_000, 0),)}, "bad_grid"),
     ({"strike_type": "less_or_equal"}, "comparison_mismatch"),
     ({"floor_strike": "40"}, "bad_strikes"),
     ({"close_time_ns": NOW}, "not_open"),
@@ -571,6 +574,114 @@ def test_unusable_contract_answer(answer, reason):
     contracts = {c.definition.ticker: answered(c) for c in WEATHER} | {TICKERS[0]: answer}
     report = scan(contracts, {t: book() for t in TICKERS}, {t: answered(FEE) for t in TICKERS}, decision_ns=NOW, precisions_e6=(100,))
     assert report["unusable"] == {TICKERS[0]: reason} and report["event"]["complete_on_grid"] is False and report["baskets"]
+
+
+# 时刻、可见等级与内容类型
+
+NAN, INF = float("nan"), float("inf")
+BAD_TIMES = [(NAN, "invalid_time"), (INF, "invalid_time"), (-INF, "invalid_time"), (True, "invalid_time"), (float(NOW), "invalid_time"), (NOW + 1, "not_yet_available")]
+BAD_ANSWERS = [({"available_at_ns": t}, why) for t, why in BAD_TIMES] + [({"tier": t}, "unproven_tier") for t in ("V3", None, "", "v1")]
+BAD_BOOKS = [({"changed_at_ns": NOW + 1, "proved_at_ns": NOW + 1}, "future_book"), ({"proved_at_ns": NOW + 1}, "future_book"),
+             ({"changed_at_ns": NOW - 1, "proved_at_ns": NOW - 2}, "inconsistent_book_times")] + [
+    ({name: bad}, "malformed") for name in ("changed_at_ns", "proved_at_ns", "event_time_ns") for bad in (NAN, INF, True)
+] + [({"asks": ((NAN, 1000),)}, "malformed"), ({"asks": ((1500, True),)}, "malformed"), ({"bids": [(1000, 1000)]}, "malformed")]  # fmt: skip
+BAD_FEES = [({"effective_from_ns": NAN}, "fee_malformed"), ({"effective_to_ns": NAN}, "fee_malformed"), ({"effective_to_ns": INF}, "fee_malformed"),
+            ({"account_precision_e6": True}, "fee_malformed"), ({"status": "certain"}, "fee_malformed"), ({"evidence_url": None}, "fee_malformed")]  # fmt: skip
+
+
+def without_first(kind, answer):
+    """只换掉第一腿的某一类答案，其余全部可用且给足排除依据。"""
+    given = {
+        "contracts": {c.definition.ticker: answered(c) for c in WEATHER},
+        "books": {t: book() for t in TICKERS},
+        "fees": {t: answered(FEE) for t in TICKERS},
+    }
+    if answer is not None:
+        given[kind][TICKERS[0]] = answer
+    return scan(**given, decision_ns=NOW, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
+
+
+def first_answer(kind):
+    return {"contracts": answered(WEATHER[0]), "books": book(), "fees": answered(FEE)}[kind]
+
+
+@cache
+def untouched():
+    return without_first(None, None)
+
+
+def assert_only_first_leg_dropped(report, reason):
+    keep = [b for b in untouched()["baskets"] if all(x["ticker"] != TICKERS[0] for x in b["legs"])]
+    assert report["unusable"] == {TICKERS[0]: reason}
+    assert keep and report["baskets"] == keep
+
+
+@pytest.mark.parametrize("change, reason", BAD_ANSWERS)
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_untrusted_answer_removes_only_its_own_baskets(kind, change, reason):
+    report = without_first(kind, replace(first_answer(kind), **change))
+    assert_only_first_leg_dropped(report, f"fee_{reason}" if kind == "fees" else reason)
+
+
+@pytest.mark.parametrize("change, reason", BAD_BOOKS)
+def test_book_contents_must_agree_with_the_answer(change, reason):
+    a = book()
+    assert_only_first_leg_dropped(without_first("books", replace(a, value=replace(a.value, **change))), reason)
+
+
+def test_book_changed_after_it_was_available_is_inconsistent():
+    a = book()
+    assert_only_first_leg_dropped(without_first("books", replace(a, available_at_ns=NOW - 1)), "inconsistent_book_times")
+
+
+@pytest.mark.parametrize("change, reason", BAD_FEES)
+def test_fee_contents_are_type_checked(change, reason):
+    assert_only_first_leg_dropped(without_first("fees", answered(replace(FEE, **change))), reason)
+
+
+@pytest.mark.parametrize("field", ["open_time_ns", "close_time_ns", "latest_expiration_time_ns"])
+@pytest.mark.parametrize("bad", [NAN, INF, True])
+def test_definition_times_are_type_checked(field, bad):
+    broken = replace(WEATHER[0], definition=replace(WEATHER[0].definition, **{field: bad}))
+    assert_only_first_leg_dropped(without_first("contracts", answered(broken)), "malformed")
+
+
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_answer_holding_something_else_is_malformed(kind):
+    reason = "fee_malformed" if kind == "fees" else "malformed"
+    assert_only_first_leg_dropped(without_first(kind, answered("text")), reason)
+    assert_only_first_leg_dropped(without_first(kind, "text"), reason)
+
+
+@pytest.mark.parametrize("tier", ["V1", "V2"])
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_answer_visible_at_the_decision_instant_is_accepted(kind, tier):
+    report = without_first(kind, replace(first_answer(kind), tier=tier))
+    assert report["unusable"] == {} and basket(report, *YES_SET)["verdict"] == "arbitrage"
+
+
+def test_quiet_book_proved_after_its_last_change_is_accepted():
+    a = book(at=NOW - 10)
+    assert without_first("books", replace(a, value=replace(a.value, proved_at_ns=NOW)))["unusable"] == {}
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, -INF, True, float(NOW), None, str(NOW)])
+def test_invalid_decision_time_is_refused(bad):
+    with pytest.raises(ValueError):
+        run(decision_ns=bad)
+
+
+@pytest.mark.parametrize("kw", [{"precisions_e6": (True,)}, {"precisions_e6": (NAN,)}, {"precisions_e6": (0,)}, {"value_step": NAN}, {"value_step": Fraction(0)}])
+def test_invalid_settings_are_refused(kw):
+    with pytest.raises(ValueError):
+        run(**kw)
+
+
+@pytest.mark.parametrize("field", ["valid_from_ns", "valid_to_ns", "verified_at_ns"])
+@pytest.mark.parametrize("bad", [NAN, INF, True])
+def test_exclusion_times_are_type_checked(field, bad):
+    with pytest.raises(ValueError):
+        proof("no_data", **{field: bad})
 
 
 def test_no_usable_contract_still_reports_why():
