@@ -135,7 +135,12 @@ class MidProbability:
         bid, ask = request.feature("yes_bid_e4"), request.feature("yes_ask_e4")
         if reason := bid.reason or ask.reason:
             return Abstention.answer(request, reason)
-        quote = Quote(int(bid.value), int(ask.value), True, max(_visible_at(bid), _visible_at(ask)), bid.evidence_ids[0])
+        # 两侧须出自同一份快照：较新的一侧不能刷新过期的另一侧，也不能拼出从未同时存在的盘口
+        if (bid.evidence_ids, bid.tier, _visible_at(bid)) != (ask.evidence_ids, ask.tier, _visible_at(ask)):
+            return Abstention.answer(request, "quote_sides_differ", bid.evidence_ids + ask.evidence_ids)
+        if any(not f.value.is_integer() or not 0 < f.value < 10_000 for f in (bid, ask)):
+            return Abstention.answer(request, "invalid_quote_price", bid.evidence_ids)
+        quote = Quote(int(bid.value), int(ask.value), True, _visible_at(bid), bid.evidence_ids[0])
         e = self.core.predict(window, quote, request.decision_time_ns)
         if e.reason:
             return Abstention.answer(request, e.reason)

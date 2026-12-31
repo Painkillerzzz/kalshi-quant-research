@@ -11,7 +11,7 @@ from kqr.models.btc15m.baselines import MarketMid, Quote, RandomWalk
 from kqr.models.btc15m.inputs import IndexTick, Strike, Window15m
 from kqr.models.btc15m.paths import PathSimulation
 from kqr.models.btc15m.settlement import Convention
-from kqr.models.interface import Abstention, MarketTerms, PredictionRequest
+from kqr.models.interface import Abstention, Feature, MarketTerms, PredictionRequest
 
 S = 10**9
 OPEN, CLOSE = 1_800_000_000, 1_800_000_900
@@ -165,6 +165,35 @@ def test_mid_abstains_with_the_book_reason(quote, reason):
     got = model.predict(req)
     got.check(req)
     assert got.reason == reason
+
+
+def side(name, price, evidence="q", available_at_ns=at(OPEN + 9), tier="V1"):
+    return Feature(name, price, None, (evidence,), available_at_ns, tier)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("other", [{"evidence": "old", "available_at_ns": at(OPEN + 2)}, {"evidence": "old"}, {"available_at_ns": at(OPEN + 8)}, {"tier": "V2"}])
+def test_quote_sides_from_different_snapshots_are_not_combined(other, swap):
+    """G5-BTC-06：较新的一侧不能刷新过期的另一侧；证据、时刻、等级任一不同都放弃。"""
+    bid, ask = ({}, other) if swap else (other, {})
+    t = at(OPEN + 12)
+    req = request((side("yes_bid_e4", 5400.0, **bid), side("yes_ask_e4", 5600.0, **ask)), t)
+    got = MidProbability(MarketMid(max_age_ns=5 * S), fit_time_ns=0).predict(req)
+    got.check(req)
+    assert got.reason == "quote_sides_differ"
+
+
+@pytest.mark.parametrize("bid,ask", [(5400.5, 5600.0), (5400.0, 5600.5), (0.0, 5600.0), (5400.0, 10_000.0)])
+def test_prices_off_the_grid_are_not_truncated(bid, ask):
+    req = request((side("yes_bid_e4", bid), side("yes_ask_e4", ask)), at(OPEN + 10))
+    assert MidProbability(MarketMid(max_age_ns=5 * S), fit_time_ns=0).predict(req).reason == "invalid_quote_price"
+
+
+def test_quote_age_limit_is_inclusive_to_the_nanosecond():
+    model, seen = MidProbability(MarketMid(max_age_ns=5 * S), fit_time_ns=0), at(OPEN + 9)
+    features = side("yes_bid_e4", 5400.0), side("yes_ask_e4", 5600.0)
+    assert model.predict(request(features, seen + 5 * S)).p_yes("SYN-1") == 0.55
+    assert model.predict(request(features, seen + 5 * S + 1)).reason == "quote_stale"
 
 
 def test_card_identifies_parameters_including_adapter_settings():
