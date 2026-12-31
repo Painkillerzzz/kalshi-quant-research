@@ -18,7 +18,7 @@ from pathlib import Path
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
-from kqr.core.canonical import loads
+from kqr.core.canonical import FIXED, loads
 from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.live import _keep_awake, _until_signal
 from kqr.ingest.rest import Endpoint, ReadClient, RequestFailed, RequestRefused, Response
@@ -29,6 +29,32 @@ from kqr.standard.continuity import whole
 CHANNEL, CHANNEL_5HZ = "cfbenchmarks_value", "cfbenchmarks_value_5hz"
 INDEX = "BRTI"
 HISTORY_PATH = "/cfbenchmarks/history/values"
+AHEAD_MS = 60_000  # 源时间最多可以比本机时钟快多少；签名本来就要求本机误差在 30 秒内
+CHECK_WAIT_S = 15.0
+CHECK_POINTS = 3
+
+
+def reading(message: dict) -> tuple[int, str, dict]:
+    """一条推送里的 (源时间毫秒, 数值原文, 上游数据)。缺字段、内外层指数不符或数值不可读时抛 ValueError。录制与报告共用此规则。"""
+    try:
+        body = message["msg"]
+        data = loads(body["data"])
+        at, value = data["time"], data["value"]
+        value = value if isinstance(value, str) else str(value) if whole(value) else format(value, "f")
+        if body["index_id"] != INDEX or data["id"] != INDEX or not whole(at) or not whole(body["received_at"]) or not FIXED.fullmatch(value):
+            raise ValueError("推送内容不合格")
+    except (KeyError, TypeError, RecursionError) as e:
+        raise ValueError("推送内容不合格") from e
+    return at, value, data
+
+
+def advance(message: dict, last_ms: int) -> int:
+    """读得出且源时间比 last_ms 新时返回该源时间，否则返回 last_ms。远在将来的时间不可信，不予采用，以免此后的正常推送都显得陈旧。"""
+    try:
+        at = reading(message)[0]
+    except ValueError:
+        return last_ms
+    return at if last_ms < at <= time.time_ns() // 10**6 + AHEAD_MS else last_ms
 
 
 class IndexClient(ReadClient):
@@ -56,8 +82,8 @@ def _connect(client: ReadClient):
     return _NoRedirect(url, additional_headers=headers, logger=_quiet, proxy=None, open_timeout=10, close_timeout=2)
 
 
-def _subscription(channel: str, index_id: str) -> dict:
-    return {"channels": [channel], "index_ids": [index_id]}
+def _subscription(channel: str) -> dict:
+    return {"channels": [channel], "index_ids": [INDEX]}
 
 
 def _message(text: str | bytes) -> tuple[str | None, dict, dict]:
@@ -82,19 +108,20 @@ def _raise_if_ended(kind: str | None, body: dict) -> None:
 class IndexFeed:
     """冗余连接各自录制，去重留给离线处理。无论何种断线都一直重试；只有写盘失败与权限证明失效才终止。
 
-    是否正常只看有没有收到该指数的推送：订阅得到确认并不说明该指数可用。
+    是否正常只看有没有读得出、且源时间向前推进的推送。订阅得到确认、收到坏帧或重发的旧值都不算；原帧照样留存。
     """
 
-    def __init__(self, store: SegmentStore, client: IndexClient, *, channel: str = CHANNEL, index_id: str = INDEX, copies: int = 2, stall_s: float = 15.0, flush_interval_s: float = 0.2,
+    def __init__(self, store: SegmentStore, client: IndexClient, *, channel: str = CHANNEL, copies: int = 2, stall_s: float = 15.0, flush_interval_s: float = 0.2,
                  seal_s: float = 900.0, base_delay_s: float = 0.5, max_delay_s: float = 30.0, rejected_retry_s: float = 300.0):  # fmt: skip
         if client.endpoint.environment != store.environment:
             raise ValueError("客户端与存储的环境不一致")
         client.websocket()  # 权限未证明时在启动前就拒绝
-        self.store, self.client, self.channel, self.index_id = store, client, channel, index_id
-        self.names = [f"{index_id}#{c}" for c in "abcd"[:copies]]
+        self.store, self.client, self.channel = store, client, channel
+        self.names = [f"{INDEX}#{c}" for c in "abcd"[:copies]]
         self.stall_s, self.flush_interval_s, self.seal_s = stall_s, flush_interval_s, seal_s
         self.base_delay_s, self.max_delay_s, self.rejected_retry_s = base_delay_s, max_delay_s, rejected_retry_s
-        self._alive: set[str] = set()  # 本次连接已收到推送的各路
+        self._alive: set[str] = set()  # 本次连接已有新数据的各路
+        self._latest = dict.fromkeys(self.names, 0)  # 各路已见的最新源时间，跨连接保留
         self._told: set[str] = set()  # 已提示中断、尚未恢复的各路
 
     async def run(self) -> None:
@@ -145,7 +172,7 @@ class IndexFeed:
         def note(kind: str, **extra) -> None:
             self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": time.time_ns(), **extra})
 
-        params = _subscription(self.channel, self.index_id)
+        params = _subscription(self.channel)
         note("ws_open", subscription=params, subscription_id=name)
         reason = "cancelled"
         try:
@@ -160,10 +187,11 @@ class IndexFeed:
                 else:
                     text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
                     note("ws_frame", raw=text)
-                    kind, _, body = _message(text)
+                    kind, message, body = _message(text)
                     _raise_if_ended(kind, body)
-                    if kind == self.channel and body.get("index_id") == self.index_id:
-                        last = now()
+                    latest = advance(message, self._latest[name]) if kind == self.channel else self._latest[name]
+                    if latest > self._latest[name]:
+                        self._latest[name], last = latest, now()
                         self._alive.add(name)
                         if name in self._told:
                             self._told.discard(name)
@@ -183,13 +211,13 @@ class IndexFeed:
                 self.store.flush()
 
 
-async def _check(client: IndexClient, channel: str, out: Callable[[str], None], *, wait_s: float = 15.0) -> None:
+async def _check(client: IndexClient, channel: str, out: Callable[[str], None]) -> None:
     """核对频道权限、可用列表与实际推送，再试历史接口。只报有无与条数，不报数值。"""
-    listed, ticks = None, 0
+    listed, received, usable, latest, wait_s = None, 0, 0, 0, CHECK_WAIT_S
     try:
         async with _connect(client) as ws, asyncio.timeout(wait_s):
-            await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": _subscription(channel, INDEX)}))
-            while listed is None or ticks < 3:
+            await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": _subscription(channel)}))
+            while listed is None or usable < CHECK_POINTS:
                 kind, message, body = _message(await ws.recv())
                 _raise_if_ended(kind, body)
                 if kind == "subscribed":
@@ -200,15 +228,18 @@ async def _check(client: IndexClient, channel: str, out: Callable[[str], None], 
                     if INDEX not in listed:
                         raise CaptureStopped(f"{INDEX} 不在可用列表中（列表共 {len(listed)} 个）")
                     out(f"{INDEX} 在可用列表中（列表共 {len(listed)} 个）")
-                elif kind == channel and body.get("index_id") == INDEX:
-                    ticks += 1
+                elif kind == channel:
+                    received += 1
+                    newer = advance(message, latest)
+                    usable, latest = usable + (newer > latest), newer
     except TimeoutError:
-        raise CaptureStopped(f"{wait_s:g} 秒内可用列表{'未' if listed is None else '已'}返回，收到 {ticks} 条推送") from None
+        access = "未取得可用列表" if listed is None else "已授权，但没有足够的可用数据"
+        raise CaptureStopped(f"{access}：{wait_s:g} 秒内收到 {received} 条推送，其中有效且源时间递增的 {usable} 条") from None
     except InvalidStatus as e:
         raise CaptureStopped(f"handshake_{e.response.status_code}") from None
     except _Ended as e:
         raise CaptureStopped(str(e)) from None
-    out(f"收到 {INDEX} 推送")
+    out(f"{INDEX} 数据可用：{usable} 条推送有效且源时间递增")
     hour = int(time.time()) // 3600 * 3600
     for label, at in (("上一小时", hour), ("30 天前", hour - 30 * 86_400)):
         out(f"历史接口，{label}：{await asyncio.to_thread(_history, client, at)}")

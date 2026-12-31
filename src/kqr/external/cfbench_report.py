@@ -14,7 +14,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from kqr.core.canonical import FIXED, loads
-from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, INDEX
+from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, INDEX, reading
 from kqr.ingest.segments import SegmentReader, StoreFailed
 from kqr.standard.continuity import whole
 
@@ -30,21 +30,16 @@ class Tick:
     exchange_ms: int
     received_at_ns: int
     quarter: tuple[str, int] | None  # 整刻钟前最后一分钟的 (均值, 已计入的秒数)
+    bad_quarter: bool  # 附带了均值但读不出
     extra: tuple[str, ...]  # 上游附加的字段名，例如更正标记
 
 
 def _tick(record: dict, msg: dict) -> Tick:
-    body = msg["msg"]
-    data = loads(body["data"])
-    value, at = data["value"], data["time"]
-    value = value if isinstance(value, str) else format(value, "f") if not isinstance(value, bool | int) else str(value)
-    if data["id"] != INDEX or not whole(at) or not whole(body["received_at"]) or not FIXED.fullmatch(value):
-        raise ValueError
-    q = body.get("last_60s_windowed_average_15min")
-    if q is not None and not (FIXED.fullmatch(q["value"]) and whole(q["window_size"])):
-        raise ValueError
-    return Tick(record["connection_instance_id"], at, value, body["received_at"], record["received_at_ns"], (q["value"], q["window_size"]) if q else None,
-                tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
+    at, value, data = reading(msg)
+    q = msg["msg"].get("last_60s_windowed_average_15min")
+    sound = isinstance(q, dict) and isinstance(q.get("value"), str) and FIXED.fullmatch(q["value"]) and whole(q.get("window_size"))
+    return Tick(record["connection_instance_id"], at, value, msg["msg"]["received_at"], record["received_at_ns"], (q["value"], q["window_size"]) if sound else None,
+                q is not None and not sound, tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
 
 
 def read(root: Path) -> Iterator[tuple[str, object]]:
@@ -75,7 +70,7 @@ def _gaps(seconds: set[int]) -> list[dict]:
     return [{"from_s": a + 1, "seconds": b - a - 1} for a, b in zip(ordered, ordered[1:]) if b - a > 1]
 
 
-def _quarters(values: dict[int, set[str]], averages: dict[int, set[str]]) -> dict:
+def _quarters(values: dict[int, set[Fraction]], averages: dict[int, set[Fraction]]) -> dict:
     """用录到的逐秒值复算整刻钟均值。收盘秒含或不含各算一次；样本不是恰好 60 个或有冲突时算不完整。"""
     out = {"quarters": len(averages), "incomplete": 0, "close_inclusive": 0, "close_exclusive": 0}
     for close, given in averages.items():
@@ -83,8 +78,8 @@ def _quarters(values: dict[int, set[str]], averages: dict[int, set[str]]) -> dic
         if len(given) != 1 or any(len(v) != 1 for v in whole_window):
             out["incomplete"] += 1
             continue
-        samples = [Fraction(next(iter(v))) for v in whole_window]
-        target = Fraction(next(iter(given)))
+        samples = [next(iter(v)) for v in whole_window]
+        target = next(iter(given))
         for name, window in (("close_inclusive", samples[:60]), ("close_exclusive", samples[1:])):
             out[name] += abs(sum(window) / 60 - target) <= Fraction(1, 10**8)
     return out
@@ -93,7 +88,7 @@ def _quarters(values: dict[int, set[str]], averages: dict[int, set[str]]) -> dic
 def report(root: Path, against: Path | None = None) -> dict:
     opened, last_seq, values, averages = {}, {}, {}, {}
     decimals, extra, local, exchange = Counter(), Counter(), [], []
-    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, seq_gaps=0)
+    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, seq_gaps=0)
     for kind, x in read(root):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
@@ -107,14 +102,15 @@ def report(root: Path, against: Path | None = None) -> dict:
             n["ticks"] += 1
             if x.source_ms not in values:
                 n["off_grid"] += x.source_ms % SECOND_MS != 0
-            values.setdefault(x.source_ms, set()).add(x.value)
+            values.setdefault(x.source_ms, set()).add(Fraction(x.value))  # 按数值比较：100.2 与 100.20 不是冲突
             decimals[str(len(x.value.partition(".")[2]))] += 1
             extra.update(x.extra)
             local.append(x.received_at_ns // 10**6 - x.source_ms)
             exchange.append(x.exchange_ms - x.source_ms)
             n["replayed_after_open"] += x.source_ms * 10**6 < opened.get(x.connection, 0) - 10**9
+            n["unreadable_averages"] += x.bad_quarter
             if x.quarter and x.quarter[1] == 60 and x.source_ms % QUARTER_MS == 0:
-                averages.setdefault(x.source_ms, set()).add(x.quarter[0])
+                averages.setdefault(x.source_ms, set()).add(Fraction(x.quarter[0]))
     gaps = _gaps({t // SECOND_MS for t in values})
     out = {
         "connections": len(opened), **n, "distinct_times": len(values), "conflicts": sum(len(v) > 1 for v in values.values()),
@@ -128,7 +124,7 @@ def report(root: Path, against: Path | None = None) -> dict:
             if kind == "tick":
                 fast.setdefault(x.source_ms, set()).add(Fraction(x.value))
         common = values.keys() & fast.keys()
-        out["against"] = {"common_times": len(common), "equal": sum({Fraction(v) for v in values[t]} == fast[t] for t in common)}
+        out["against"] = {"common_times": len(common), "equal": sum(values[t] == fast[t] for t in common)}
     return out
 
 

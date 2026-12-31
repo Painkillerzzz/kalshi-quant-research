@@ -49,8 +49,9 @@ def tick(ms, value="100.25", *, seq=1, late=40, channel=CHANNEL, quarter=None, i
 
 class Exchange:
     def __init__(self):
-        self.scopes, self.listed, self.ticks = ["read"], ["BRTI", "ETHUSD_RTI"], 3
+        self.scopes, self.listed, self.ticks, self.pace_s = ["read"], ["BRTI", "ETHUSD_RTI"], 3, 0
         self.shakes, self.commands, self.rest, self.sockets, self.sent = 0, [], [], [], []
+        self.frame = lambda i, now, channel: tick(now + i * 1000, seq=i + 1, channel=channel)  # 第 i 条推送
         self.refuse = lambda n: None  # 第 n 次握手 → 状态码或 None
         self.reply = lambda n: None  # 第 n 次订阅 → 代替确认的消息或 None
         self.history = lambda q: (200, {"data": {"serverTime": "x", "payload": [{"time": 1, "value": "777.77"}, {"time": 2, "value": "777.78"}]}})
@@ -93,8 +94,9 @@ class Exchange:
                     await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": 1}}))
                     now = time.time_ns() // 10**9 * 1000
                     for i in range(self.ticks):
-                        self.sent.append(json.dumps(tick(now + i * 1000, seq=i + 1, channel=channel), indent=i))  # 各条空白不同，改写即看得出
+                        self.sent.append(json.dumps(self.frame(i, now, channel), indent=i % 5))  # 各条空白不同，改写即看得出
                         await ws.send(self.sent[-1])
+                        await asyncio.sleep(self.pace_s)
                 elif c["params"].get("action") == "indexlist":
                     await ws.send(json.dumps({"id": c["id"], "type": f"{CHANNEL}_indexlist", "sid": 1, "seq": 9, "msg": {"index_ids": self.listed}}))
 
@@ -168,6 +170,53 @@ def test_unlisted_index_stalls_instead_of_looking_healthy(tmp_path, keys, capsys
     ex.ticks = 0
     record(ex, keys, tmp_path / "d", lambda: ex.shakes == 7, stall_s=0.03)
     assert alerts(capsys) == [("capture_interrupted", "stalled")]
+
+
+def broken(i, now, channel):
+    """内层缺数据、内层是别的指数、数值不可读、时间在很久以后。外层都写着 BRTI。"""
+    t = tick(now + i * 1000, seq=i + 1)
+    data = [None, {"id": "ETHUSD_RTI", "time": now + i * 1000, "value": "1"}, {"id": "BRTI", "time": now + i * 1000, "value": "n/a"}, {"id": "BRTI", "time": now + 10**9, "value": "1"}][i % 4]
+    t["msg"] |= {"data": json.dumps(data)} if data else {}
+    if data is None:
+        del t["msg"]["data"]
+    return t
+
+
+FROZEN = time.time_ns() // 10**9 * 1000
+
+
+def stale(i, now, channel):
+    return tick(FROZEN - i * 1000, seq=i + 1)  # 首条之后都不比之前的新
+
+
+@pytest.mark.parametrize("frame", [broken, stale])
+def test_useless_frames_do_not_count_as_healthy(tmp_path, keys, capsys, frame):
+    """持续有推送，但读不出新的点：照样算停滞，原帧仍全部留存。"""
+    ex = Exchange()
+    ex.frame, ex.ticks, ex.pace_s = frame, 60, 0.01
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 8, stall_s=0.05)
+    assert {r["reason"] for r in rows if r["kind"] == "ws_close"} >= {"stalled"}
+    assert alerts(capsys) == [("capture_interrupted", "stalled")]
+    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
+    assert ex.sent[0] in raw and ex.sent[1] in raw
+
+
+def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, keys, capsys):
+    ex = Exchange()
+    ex.frame = lambda i, now, channel: tick(FROZEN + i * 1000 + (60_000 - 5_000 if ex.shakes >= 8 else 0), seq=i + 1)
+    record(ex, keys, tmp_path / "d", lambda: ex.shakes == 9, stall_s=0.03)
+    assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
+
+
+@pytest.mark.parametrize("frame", [broken, stale])
+def test_check_separates_access_from_usable_data(keys, capsys, monkeypatch, frame):
+    monkeypatch.setattr("kqr.external.cfbench.CHECK_WAIT_S", 0.3)
+    ex = Exchange()
+    ex.frame, ex.ticks = frame, 8
+    assert cli(ex, "--key-dir", keys, "--check") == 1
+    got = capsys.readouterr()
+    assert "BRTI 在可用列表中" in got.out and "数据可用" not in got.out
+    assert "已授权" in got.err and "收到 8 条推送" in got.err
 
 
 def test_disconnect_resumes(tmp_path, keys):
@@ -263,7 +312,7 @@ def test_check_reports_access_without_values_and_writes_nothing(tmp_path, keys, 
     before = sorted(tmp_path.rglob("*"))
     assert cli(Exchange(), "--key-dir", keys, "--check") == 0
     out = capsys.readouterr().out
-    assert "恰为 read" in out and "BRTI 在可用列表中" in out and "收到 BRTI 推送" in out and out.count("2 个点") == 2
+    assert "恰为 read" in out and "BRTI 在可用列表中" in out and "BRTI 数据可用" in out and out.count("2 个点") == 2
     assert "777" not in out and "100.25" not in out and KEY_ID not in out
     assert sorted(tmp_path.rglob("*")) == before
 
@@ -344,6 +393,21 @@ def test_report_finds_which_window_reproduces_the_quarter_average(tmp_path, endp
     assert q == {"quarters": 1, "incomplete": 0, "close_inclusive": int(endpoint == "close_inclusive"), "close_exclusive": int(endpoint == "close_exclusive")}
     q = report(store_of(tmp_path / "e", frames[:30] + frames[31:]))["quarter_average"]
     assert q["incomplete"] == 1 and q["close_inclusive"] == q["close_exclusive"] == 0
+
+
+def test_equal_values_written_differently_are_not_a_conflict(tmp_path):
+    values = {s: 100 + s for s in range(-60, 1)}
+    average = f"{sum(values[s] for s in range(-59, 1)) / 60:.8f}"
+    one = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, quarter=(average, 60) if s == 0 else None)) for s, v in values.items()]
+    two = [(at, tick(CLOSE + s * 1000, f"{v}.00", seq=s + 61, quarter=(average + "0", 60) if s == 0 else None)) for (at, _), (s, v) in zip(one, values.items())]
+    r = report(store_of(tmp_path / "d", one, two))
+    assert r["conflicts"] == 0 and r["decimals"] == {"0": 61, "2": 61}
+    assert r["quarter_average"] == {"quarters": 1, "incomplete": 0, "close_inclusive": 1, "close_exclusive": 0}
+
+
+def test_a_bad_average_does_not_discard_the_value(tmp_path):
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE, quarter=("n/a", 60)))]))
+    assert r["ticks"] == 1 and r["unreadable_averages"] == 1 and r["unreadable"] == 0 and r["quarter_average"]["quarters"] == 0
 
 
 def test_report_compares_with_the_fast_channel(tmp_path, capsys):
