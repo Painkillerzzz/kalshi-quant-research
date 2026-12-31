@@ -598,7 +598,7 @@ def test_a_market_moving_from_the_live_to_the_historical_listing_keeps_what_was_
     assert ask(c, 0).available_at_ns == T0 and len(c.definitions) == 1 and len(c.unproven(ENV, BTC)) == 2 and c.rejected == []
 
 
-@pytest.mark.parametrize("bad", [{"strike_type": ["greater"]}, {"strike_type": {"a": 1}}, {"rules_primary": "BRTI \ud800"}], ids=["比较方式为数组", "比较方式为对象", "文本含孤立代理项"])
+@pytest.mark.parametrize("bad", [{"strike_type": ["greater"]}, {"strike_type": {"a": 1}}], ids=["比较方式为数组", "比较方式为对象"])
 def test_a_field_of_the_wrong_kind_stops_only_that_market(bad):
     t = Tape()
     t.markets(0, common(btc()), common(high(kind="greater")) | {"ticker": "SYNBTC-OTHER", "event_ticker": "SYNBTC-OTHER"} | bad, known(ticker="SYNBTC-Z-00", event_ticker=btc()["event_ticker"]))
@@ -651,3 +651,13 @@ def test_a_row_without_a_series_prefix_is_not_attributed_by_the_request(path, as
         assert ask(c, 100, max_age_ns=50 * S).reason == "stale"
     beside = ask(c, bad, f"{asked}-Z") if path == "/markets" else c.unproven(ENV, f"{asked}-Z")[0]
     assert beside.evidence_id == ref
+
+
+def test_a_page_with_text_that_cannot_be_encoded_is_set_aside_whole():
+    """统一入口 loads 拒绝含孤立代理项的正文，同页其余行也不取用；此前所知不变，龄期不更新。"""
+    t = Tape()
+    t.markets(0, known())
+    ref = t.markets(100, known("61000", updated_time="2030-01-01T14:50:00Z"), common(btc()) | {"ticker": "SYNBTC-Z", "rules_primary": "BRTI \ud800"})
+    c = table(t.rows)
+    assert strike(ask(c, 100)) == "60000" and ask(c, 100, max_age_ns=50 * S).reason == "stale"
+    assert ask(c, 100, "SYNBTC-Z").reason == "not_yet_available" and [r["raw_ref"] for r in c.rejected] == [ref]

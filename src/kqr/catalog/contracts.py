@@ -246,8 +246,6 @@ class ContractTable:
             d = self._define(env, row, t, url, terms, now)
         except DefinitionInvalid as e:
             return _Seen(None, "unsupported", str(e)), None
-        except UnicodeEncodeError:
-            return _Seen(None, "unsupported", "文本不是合法 Unicode"), None
         a = self._approved.get((env, d.series_ticker, t.fingerprint, terms))
         mapped = a is not None and a.status == "mapped"
         if mapped:
