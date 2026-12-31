@@ -57,7 +57,7 @@ def made():
 
 @pytest.fixture
 def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets"):
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400):
         if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
             if not (tmp_path / "i").exists():
                 shutil.copytree(made[hours], tmp_path / "i")
@@ -70,8 +70,8 @@ def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
             if index is None:
                 made[hours] = shutil.copytree(tmp_path / "i", tmp_path_factory.mktemp("made") / "i")
         with SegmentStore(tmp_path / "c", environment=env) as s:
-            for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):
-                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": {}, "received_at_ns": n + 1, "raw": json.dumps({"markets": page, "cursor": ""})})
+            for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):  # path 可逐页给出；第 n 页在 since 之后 n 秒收到
+                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path if isinstance(path, str) else path[n], "params": {}, "received_at_ns": (since + n) * 10**9, "raw": json.dumps({"markets": page, "cursor": ""})})
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
         before()
@@ -222,7 +222,7 @@ def test_a_segment_sealed_while_reading_stops_the_run(check, tmp_path, monkeypat
 def test_an_unreadable_page_blocks_the_verdict(check, frozen, tmp_path):
     def spoil():
         with SegmentStore(tmp_path / "c", environment="synthetic") as s:
-            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets", "params": {}, "received_at_ns": 99, "raw": "{"})
+            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets", "params": {}, "received_at_ns": (FIRST + 90000) * 10**9, "raw": "{"})
 
     code, out, _ = check([contract(e) for e in ENDS], *frozen, before=spoil)
     assert code == 3 and out["skipped"] == {"unreadable_page": 1} and out["agrees_with_every_contract"] and out["covers_every_quarter"]
@@ -361,6 +361,32 @@ def test_going_back_from_the_final_result_or_changing_it_is_a_conflict(check, la
     a, *rest = (contract(e) for e in ENDS)
     code, out, _ = check([[a, *rest], [{**a, **later}], *([[a]] if restored else [])], path=path)
     assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
+
+
+LAST = FIRST + 3600 + 5  # 四份合约中最晚的结算时刻
+
+
+@both
+@pytest.mark.parametrize(("since", "code"), [(LAST - 1, 3), (LAST, 0), (LAST + 1, 0)])
+def test_a_page_cannot_report_a_settlement_that_has_not_happened(check, since, code, path):
+    """本机时钟偏慢也会这样，不留余量：过后再采一次即可。"""
+    got, out, _ = check([contract(e) for e in ENDS], path=path, since=since)
+    assert (got, out["skipped"], out["sample_complete"]) == (code, {"not_final": 1} if code else {}, not code)
+
+
+def test_the_same_settlement_seen_again_after_it_happened_is_accepted(check):
+    rows = [contract(e) for e in ENDS]
+    assert check([rows, rows], since=LAST - 1)[0] == 0
+
+
+@pytest.mark.parametrize("paths", [("/markets", "/historical/markets") * 2, ("/historical/markets", "/markets") * 2])
+@pytest.mark.parametrize("texts", [("05Z", "05.000Z", "05+00:00", "05.000000000+00:00"), ("05.25Z", "05.250Z", "05.250000+00:00", "05.25+00:00")])
+def test_both_sources_interleaved_count_each_settlement_once(check, paths, texts):
+    """两个接口交错给出同一终态，时刻的写法不同但相等。"""
+    rows = [contract(e) for e in ENDS]
+    pages = [[{**c, "settlement_ts": c["settlement_ts"].replace("05Z", t)} for c in rows] for t in texts]
+    code, out, _ = check(pages, path=paths)
+    assert (code, out["contracts"], out["anomaly_denominator"], out["skipped"]) == (0, 4, 4, {})
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
