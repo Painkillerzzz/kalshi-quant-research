@@ -8,7 +8,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from kqr.ledger.types import (
-    CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, LedgerEntry, MarketRef,
+    CancelRequested, CashMove, CloseCorrected, Determination, FeeTerms, Fill, FillBooking, Intent, LedgerEntry, MarketRef,
     OrderClosed, Reserve, Reviewed, SettlementPaid, Statement, decode, encode, own_price_e4,
 )
 
@@ -145,3 +145,11 @@ def test_facts_written_by_the_first_version_stay_readable():
     rows = json.loads((ROOT / "research/examples/ledger_facts.synthetic.json").read_text())
     assert [decode(r) for r in rows] == FACTS
     assert [wired(decode(r)) for r in rows] == rows
+
+
+def test_close_correction_round_trip_and_required_review():
+    fact = CloseCorrected("synthetic", "I1", 1, 200, "已查单", "ev")
+    assert decode(wired(fact)) == fact
+    for patch in ({"revision": 0}, {"note": ""}, {"filled_count_e2": -1}):
+        with pytest.raises(ValueError):
+            replace(fact, **patch)

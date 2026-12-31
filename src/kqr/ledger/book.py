@@ -13,7 +13,7 @@ from math import ceil
 from ..core.canonical import digest
 from .fees import FeeUnknown, charge, covers_window, model_fee, rate
 from .types import (
-    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, Determination, FillBooking, FillPosting, Intent, LedgerEntry,
+    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, CloseCorrected, Determination, FillBooking, FillPosting, Intent, LedgerEntry,
     OrderClosed, Reserve, Reviewed, SettlementPaid, Statement, encode, own_price_e4,
 )
 
@@ -58,7 +58,8 @@ class OrderView:
 
 
 class _Order:
-    def __init__(self, request: Reserve, approved: int):
+    def __init__(self, request: Reserve, approved: int, seq: int = 0):
+        self.seq = seq  # 提交次序，决定平仓额度的分配
         intent = request.intent
         self.intent, self.approved = intent, approved
         roles = ("taker", "maker") if intent.tif == "gtc" else ("taker",)
@@ -66,6 +67,7 @@ class _Order:
         self.rate = max((rate(t, r) for t in request.fees for r in roles), default=Fraction(0))
         self.own_limit = own_price_e4(intent.outcome_side, intent.limit_yes_e4)
         self.reserved, self.booked, self.final, self.cancel_requested = 0, 0, None, False
+        self.revision = 0  # 终态更正的修订号
         self.fill_ids: set[str] = set()
 
     @property
@@ -224,6 +226,8 @@ def _identity(fact) -> tuple[str, str]:
             key = fact.fill.fill_id
         case CancelRequested() | OrderClosed():
             key = fact.intent_id
+        case CloseCorrected():
+            key = f"{fact.intent_id}#{fact.revision}"
         case Determination() | SettlementPaid():
             key = f"{fact.ticker}#{fact.revision}"
         case CashMove():
@@ -331,7 +335,7 @@ class Book:
         try:
             if not covers_window(r.fees, i.decided_at_ns, i.valid_until_ns):
                 return Result("rejected", "unknown_fee")
-            order = _Order(r, i.count_e2)
+            order = _Order(r, i.count_e2, len(self._orders))
         except FeeUnknown:
             return Result("rejected", "unknown_fee")
         self._same_rates(r.fees)
@@ -395,16 +399,32 @@ class Book:
 
     def _on_OrderClosed(self, c: OrderClosed, at: int) -> Result:
         o = self._order_of(c.intent_id)
-        if c.filled_count_e2 < o.booked:
-            raise _Isolate("closed_below_booked", f"{c.intent_id}: {c.filled_count_e2} < {o.booked}")
-        n, whole = c.filled_count_e2, c.filled_count_e2 == o.approved
-        if (
-            n > o.approved or n % o.intent.market.count_step_e2 or c.reason == "filled" and not whole
-            or n and (c.reason in ("rejected", "fok_unfilled") or o.intent.tif == "fok" and not whole)
-        ):
+        n = c.filled_count_e2
+        if c.reason == "filled" and n != o.approved or c.reason in ("rejected", "fok_unfilled") and n:
             raise _Isolate("closed_count_invalid", f"{c.intent_id}: {c.reason} {n} / {o.approved}")
-        o.final = c.filled_count_e2
-        self._commit(self._markets[o.intent.market.ticker], at, c.evidence_id)
+        return self._finish(o, c, at)
+
+    def _on_CloseCorrected(self, c: CloseCorrected, at: int) -> Result:
+        o = self._order_of(c.intent_id)
+        if o.final is None:
+            raise _Isolate("order_not_final", c.intent_id)
+        if c.revision < o.revision:
+            return Result("applied", "superseded")
+        result = self._finish(o, c, at)
+        o.revision = c.revision
+        return result
+
+    def _finish(self, o: _Order, c, at: int) -> Result:
+        n = c.filled_count_e2
+        if n < o.booked:
+            raise _Isolate("closed_below_booked", f"{c.intent_id}: {n} < {o.booked}")
+        if n > o.approved or n % o.intent.market.count_step_e2 or o.intent.tif == "fok" and n not in (0, o.approved):
+            raise _Isolate("closed_count_invalid", f"{c.intent_id}: {n} / {o.approved}")
+        o.final = n
+        market = self._markets[o.intent.market.ticker]
+        if o not in market.orders:
+            market.orders = sorted([*market.orders, o], key=lambda x: x.seq)  # 曾因到齐移出，上调后重新占用
+        self._commit(market, at, c.evidence_id)
         return Result("applied")
 
     def _on_Determination(self, d: Determination, at: int) -> Result:
@@ -644,6 +664,8 @@ class Book:
                 out.append(f"order_not_final: {name}")
             elif o.remaining:
                 out.append(f"missing_fills: {name}")
+            if o.revision:
+                out.append(f"close_corrected: {name}")
         for t, m in sorted(self._markets.items()):
             if any(_order_key(a)[:2] == _order_key(b)[:2] for a, b in zip(m.fills, m.fills[1:])):
                 out.append(f"ambiguous_execution_order: {t}")
