@@ -671,18 +671,21 @@ def _read_sealed(root: Path, name: str):
     return read_sealed(name, stored, packed)
 
 
-def read_sealed(name: str, stored: bytes, packed: bool):
-    """由段文件存放的字节逐条给出记录，先按段名核对整段。"""
+def read_sealed(name: str, stored: bytes, packed: bool, sized=None):
+    """由段文件存放的字节逐条给出记录，先按段名核对整段。sized 接收原文的字节数。"""
     if packed:  # 边还原边核对，只留解析结果，不同时持有原文
-        h, rows = hashlib.sha256(), []
+        h, rows, size = hashlib.sha256(), [], 0
         for line, row in _unpacked(stored, True):
             h.update(line)
+            size += len(line)
             rows.append(row)
         found = h.hexdigest()
     else:
-        found, rows = sha256(stored), (json.loads(x) for x in stored.splitlines())
+        found, rows, size = sha256(stored), (json.loads(x) for x in stored.splitlines()), len(stored)
     if found != name:
         raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
+    if sized:
+        sized(size)
     header, *body = rows
     del stored, rows
     if header.get("format") != FORMAT:

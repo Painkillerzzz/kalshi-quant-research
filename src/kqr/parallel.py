@@ -1,7 +1,10 @@
 """重建时读取全部段的多进程实现。结果与 judge_frames、quality_report 等单进程函数逐项相同，与进程数无关。
 
-全量只读两遍：第一遍逐段核对并抽出摘要，第二遍按订阅分组推进状态。各段、各组互不依赖，因此可以分给多个进程；
-汇总一律按段的先后与订阅的先后进行。只有出现重复键的段才会多读一次。
+逻辑上分两个阶段：先逐段核对并抽出摘要，再按订阅分组推进状态。各段、各组互不依赖，因此可以分给多个进程；
+汇总一律按段的先后与订阅的先后进行。
+
+这不等于每段恰好读两次。第二阶段每组各读一次所属段，几组共用的段读几次；序号倒退、疑似重复、损坏区间终点落在段内的段
+还各要多读一次。实际次数记在 Scan.reads。
 """
 
 import json
@@ -9,7 +12,7 @@ import lzma
 import multiprocessing
 import re
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
@@ -26,7 +29,7 @@ FRAME = re.compile(rb'\{"kind":"ws_frame",[^{}\\]*?"connection_instance_id":"([^
 
 
 class Pool:
-    """按提交次序给出结果；未取走的结果至多积压两倍进程数，因此内存与段数无关。jobs 为 1 时在本进程内执行同一批函数。"""
+    """按提交次序给出结果；未取走的结果至多积压两倍进程数。jobs 为 1 时在本进程内执行同一批函数。"""
 
     def __init__(self, jobs: int):
         if type(jobs) is not int or jobs < 1:
@@ -59,6 +62,7 @@ class Pool:
 class Part:
     """一段的摘要。"""
 
+    size: tuple  # 存放的字节数与原文的字节数
     stored: str  # 核对时所读文件的摘要，再次读取时据此确认没有变化
     evidence: tuple  # 见 evidence.summary
     others: list  # 推送帧以外的全部记录
@@ -79,13 +83,16 @@ def _stored(root: Path, name: str) -> tuple[bytes, bool]:
 
 def scan(root: Path, name: str, start: int, end: int) -> Part:
     stored, packed = _stored(root, name)
-    out = Part(sha256(stored), (), [], [], {}, set(), None, [], {}, False)
+    out = Part((len(stored), 0), sha256(stored), (), [], [], {}, set(), None, [], {}, False)
     low = high = None
+
+    def sized(n):
+        out.size = len(stored), n
 
     def rows():
         nonlocal low, high
         counts = None
-        for rec in read_sealed(name, stored, packed):
+        for rec in read_sealed(name, stored, packed, sized):
             at, c = rec.get("received_at_ns") or 0, rec.get("connection_instance_id")
             low, high = (at, at) if low is None else (min(low, at), max(high, at))
             if rec["kind"] == "ws_frame":
@@ -167,6 +174,7 @@ class Scan:
         self._sinks = others, trades
         self._parts = {}  # 段名 → 去掉记录本身的摘要
         self._connections = Connections()
+        self.reads = Counter()  # 段名 → 读取次数，含核对那一次
 
     def evidence(self):
         """供 verify_evidence 逐段核对；同时完成第一遍。"""
@@ -183,6 +191,7 @@ class Scan:
                         self._connections.arrived(c, n)
             part.others = part.trades = part.steps = None
             self._parts[name] = part
+            self.reads[name] += 1
             yield name, part.evidence
 
     def verdicts(self) -> FrameVerdicts:
@@ -195,6 +204,7 @@ class Scan:
             limits = {s: highest[s] for s, (first, _, _) in part.streams.items() if s in highest and first <= highest[s]}
             if limits:
                 flagged.append((self.reader.root, name, part.stored, limits))
+                self.reads[name] += 1
             suspects |= part.suspects
             for s, (_, _, top) in part.streams.items():
                 highest[s] = max(highest.get(s, top), top)
@@ -208,6 +218,7 @@ class Scan:
             keys = {k for s, (_, low, top) in part.streams.items() for k in by_stream.get(s, ()) if low <= k[4] <= top}
             if keys:
                 tasks.append((self.reader.root, name, part.stored, keys))
+                self.reads[name] += 1
         groups = {}
         for rows in self.pool.map(_collect, tasks):
             for key, row in rows:
@@ -225,7 +236,8 @@ class Scan:
             for e in ends[: bisect_right(ends, low - 1)]:
                 following[e] = min(following[e], low)
             if inside := [e for e in ends if low <= e < high]:
-                times = [r.get("received_at_ns") or 0 for r in self.reader.segment(name)]
+                times = [r.get("received_at_ns") or 0 for r in _again(self.reader.root, name, part.stored, part.frames)]
+                self.reads[name] += 1
                 for e in inside:
                     following[e] = min(following[e], min(t for t in times if t > e))
         windows = [(d["name"], self.start, self.end) if d["start_ns"] is None else (d["name"], d["start_ns"], following[d["end_ns"]]) for d in damages]
@@ -248,5 +260,11 @@ class Scan:
         # 没有自己的连接但有连接打开的段也要读：别路的连接打开时可能取代自己
         tasks = [(self.reader.root, [(n, p.stored) for n, p in self._parts.items() if p.opens or not mine.isdisjoint(p.frames)], mine, connections, frozenset(planned), spots, slim, start, end)
                  for _, mine in groups if mine]  # fmt: skip
+        self.reads.update(name for t in tasks for name, _ in t[1])
         found = dict(x for lanes in self.pool.map(_advance, tasks) for x in lanes)
         return [found[i] for i in sorted(found)]
+
+    def effort(self) -> dict:
+        """实际读取量。随进程数与分组而变，因此不进报告。期间恰被压缩替换的段会多核对一次，这里不计。"""
+        size = lambda i: sum(n * self._parts[name].size[i] for name, n in self.reads.items())  # noqa: E731
+        return {"segments": len(self._parts), "reads": dict(sorted(Counter(self.reads.values()).items())), "stored_bytes": size(0), "content_bytes": size(1)}

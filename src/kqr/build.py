@@ -69,13 +69,13 @@ def _plan_source(plan: dict, reader) -> dict:
     return {"sha256": digest(body), "source": source, "universe_verified": False}
 
 
-def build(root: Path, plan: dict, *, batch: int = 200_000, jobs: int = 1) -> dict:
-    """batch 为逐笔归并在内存中的条数，jobs 为进程数，都只影响耗时、内存与临时文件，不影响结果。出错时不留临时文件。"""
+def build(root: Path, plan: dict, *, batch: int = 200_000, jobs: int = 1, effort=None) -> dict:
+    """batch 为逐笔归并在内存中的条数，jobs 为进程数，都只影响耗时、内存与临时文件，不影响结果。effort 接收实际读取量。出错时不留临时文件。"""
     with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch, Pool(jobs) as pool:
-        return _build(root, plan, batch, Path(scratch), pool)
+        return _build(root, plan, batch, Path(scratch), pool, effort)
 
 
-def _build(root: Path, plan: dict, batch: int, scratch: Path, pool: Pool) -> dict:
+def _build(root: Path, plan: dict, batch: int, scratch: Path, pool: Pool, effort) -> dict:
     scans = []
 
     def first_pass(reader):
@@ -122,6 +122,8 @@ def _build(root: Path, plan: dict, batch: int, scratch: Path, pool: Pool) -> dic
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"]), "pages": {s: len(p) for s, p in v["pages"].items()}} for k, v in sorted(verify_runs(others.records()).items())},
         "quality": quality_report(reader.records, plan, damaged, verdicts, others.records, scan),
     }
+    if effort:
+        effort(scan.effort())
     return {**out, "build_sha256": digest(out)}
 
 
@@ -163,13 +165,15 @@ def main(argv=None) -> int:
         plan = json.loads(a.plan.read_text())
         if a.weather_config:
             plan["weather"] = {"environment": a.environment, "config": json.loads(a.weather_config.read_text())}
-        result = build(a.data_dir, plan, jobs=a.jobs)
+        efforts = []
+        result = build(a.data_dir, plan, jobs=a.jobs, effort=efforts.append)
         _publish(a.out, json.dumps(result, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
     except (StoreFailed, BrokenProcessPool, ValueError, KeyError, TypeError, OSError) as e:
         print(f"重建中止：{type(e).__name__}: {e}", file=sys.stderr)
         return 1
     if unlisted := result["external"].get("unlisted_products"):
         print(f"警告：{len(unlisted)} 份日报没有对应的产品列表，可能由早期版本采集，该目录的日报覆盖未知", file=sys.stderr)
+    print(f"读取量：{json.dumps(efforts[0])}", file=sys.stderr)
     t = result["quality"]["total"]
     print(f"build_sha256={result['build_sha256']} coverage_ppm={t['coverage_ppm']} unknown_gap_ns={t['unknown_gap_ns']} damaged={len(result['damaged'])}")
     return 0
