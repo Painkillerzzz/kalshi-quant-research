@@ -27,6 +27,7 @@ from kqr.standard.trades import merge_trades
 def build(root: Path, plan: dict) -> dict:
     evidence = verify_evidence(root)
     reader = evidence.reader
+    damaged = [d for d in reader.damaged_spans() if f"damaged/{d['name']}" in evidence.files]  # 与已核对的快照同一边界
     bad_pages = []
     definitions, observations = merge_markets(reader.records(), bad_pages)
     verdicts = judge_frames(ordered(reader.records))
@@ -42,7 +43,7 @@ def build(root: Path, plan: dict) -> dict:
     out = {
         "segments": reader.segments,
         "evidence_sha256": digest(evidence.files),
-        "damaged": reader.damaged_spans(),
+        "damaged": damaged,
         "tables_sha256": {
             "definitions": digest(pairs(definitions)),
             "observations": digest([{**o, "key": list(o["key"])} for o in observations]),
@@ -51,11 +52,11 @@ def build(root: Path, plan: dict) -> dict:
             "trade_conflicts": digest([{**e, "key": list(e["key"])} for e in trades.conflicts]),
             "batches": digest(batches),
         },
-        "counts": {"definitions": len(definitions), "trades": len(trades.facts), "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
+        "counts": {"definitions": len(definitions), "trades": len(trades.facts), "trade_evidence": len(trades.evidence), "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
         "rejected_records": bad_pages + trades.rejected,
         "external": weather_coverage(reader.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"])} for k, v in sorted(verify_runs(reader.records()).items())},
-        "quality": quality_report(reader.records, plan, reader.damaged_spans(), verdicts),
+        "quality": quality_report(reader.records, plan, damaged, verdicts),
     }
     return {**out, "build_sha256": digest(out)}
 
