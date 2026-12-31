@@ -7,7 +7,7 @@ from datetime import date
 import pytest
 
 from kqr.catalog.rules import climate_window
-from kqr.catalog.types import Contract, ContractDefinition, DailyHighRule, PriceRange
+from kqr.catalog.types import AverageRule, Contract, ContractDefinition, DailyHighRule, PriceRange
 from kqr.core.visibility import Answer
 from kqr.external.types import ForecastRun, ForecastValue, StationObservation, WeatherQuery
 from kqr.models.weather_high import facts
@@ -132,3 +132,50 @@ def test_day_bounds_agree_with_the_contract_rule(station, day):
 def test_query_signature_matches_the_upstream_type(name):
     """模型层不能导入上游类型，因此在这里核对签名没有分叉。"""
     assert inspect.signature(getattr(facts.WeatherQuery, name)) == inspect.signature(getattr(WeatherQuery, name))
+
+
+def test_g5_wx_04_answers_must_match_the_requested_station_and_time():
+    d, init = START + 10 * H, START - 5 * H
+    run, seen = forecast(init), [reading(t) for t in range(START + H // 2, d, H)]
+
+    def ask(value=run, key=init, readings=seen):
+        q = Query([], readings)
+        q.runs = ((key, Answer(value, None, "run-1", init + 2 * H, "V1")),)
+        return facts.features(q, "synthetic", NY, DAY, "W3", d)
+
+    def swapped(**kw):
+        at, a = seen[4]
+        return [*seen[:4], (at, replace(a, value=replace(a.value, **kw))), *seen[5:]]
+
+    assert isinstance(ask(), mdl.Features)
+    refused = [
+        ask(replace(run, station="KMDW")),
+        ask(replace(run, initialized_at_ns=init - 6 * H)),
+        ask(key=init + H),
+        ask(readings=swapped(station="KMDW")),
+        ask(readings=swapped(observed_at_ns=START - H)),
+        ask(readings=swapped(observed_at_ns=seen[4][0] + 1)),
+    ]
+    assert refused == [mdl.Absent("facts_mismatch")] * 6
+    assert [x.source.evidence_ids for x in refused] == [("run-1",)] * 3 + [(seen[4][1].evidence_id,)] * 3
+
+
+def test_g5_wx_04_an_older_mismatched_run_is_not_ignored():
+    old, new = START - 11 * H, START - 5 * H
+    q = Query([(old, Answer(replace(forecast(old), station="KMDW"), None, "a", old + H, "V1")), (new, Answer(forecast(new), None, "b", new + H, "V1"))], [])
+    assert facts.features(q, "synthetic", NY, DAY, "W3", START - H) == mdl.Absent("facts_mismatch")
+
+
+def test_g5_wx_04_readings_outside_the_requested_range_are_refused():
+    d, init = START + 10 * H, START - 5 * H
+    q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], [])
+    q.observations_as_of = lambda *a, **k: (reading(START - 5 * H),)
+    assert facts.features(q, "synthetic", NY, DAY, "W3", d) == mdl.Absent("facts_mismatch")
+
+
+def test_g5_wx_05_other_kinds_of_rule_are_unsupported():
+    average = AverageRule("m", "B1", "BRTI", 60, 2, "unverified", "unverified", "no", "CF")
+    with pytest.raises(facts.Unsupported):
+        event(replace(PAIR[0], rule=average, market_day=None))
+    with pytest.raises(facts.Unsupported):
+        event(PAIR[0], replace(PAIR[1], rule=average, market_day=None))

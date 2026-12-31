@@ -22,6 +22,9 @@ class WeatherQuery(Protocol):
     def observations_as_of(self, environment: str, station: str, start_ns: int, end_ns: int, decision_time_ns: int, *, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]: ...
 
 
+RULE_FIELDS = ("station", "standard_utc_offset_s", "unit", "day_boundary", "regime")  # 日最高温规则特有的结构
+
+
 class Unsupported(ValueError):
     """合约映射超出模型的假设。"""
 
@@ -46,6 +49,8 @@ def event(answers: Sequence[Answer]) -> Event:
     if len(shared) != 1:
         raise Unsupported("合约为空，或分属不同事件、观测日、规则")
     environment, series, ticker, day, rule = shared.pop()
+    if not all(hasattr(rule, name) for name in RULE_FIELDS):
+        raise Unsupported(f"{type(rule).__name__} 不是日最高温规则")
     station = STATIONS.get(rule.station)
     if station is None or rule.standard_utc_offset_s != station.standard_offset_h * 3600:
         raise Unsupported(f"站点 {rule.station} 不在首批，或标准时差不符")
@@ -61,9 +66,16 @@ def event(answers: Sequence[Answer]) -> Event:
 
 
 def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, *, min_tier: str = "V2", max_step_ns: int = 3 * core.HOUR) -> core.Features | core.Absent:  # fmt: skip
-    """max_step_ns 须与训练时相同：时效步长不同的批次误差分布不同，不能混用。"""
+    """max_step_ns 只排除更粗的步长，不能证明批次步长一致。"""
     start, end = climate_day(station, day)
     found = query.forecasts_as_of(environment, station.code, decision_ns, min_tier=min_tier)
+    first = min(start, civil_day(station, day)[0])
+    seen = query.observations_as_of(environment, station.code, first, end, decision_ns, min_tier=min_tier)
+    for key, a, at in [*((k, a, a.value.initialized_at_ns) for k, a in found if a.ok), *((k, a, a.value.observed_at_ns) for k, a in seen if a.ok)]:
+        if a.value.station != station.code or at != key:
+            return _mismatch(a, decision_ns)
+    if outside := next((a for k, a in seen if not first <= k < end), None):
+        return _mismatch(outside, decision_ns)
     if found and decision_ns < end and not (newest := max(found, key=lambda x: x[0])[1]).ok:
         return core.Absent("forecast_conflict", core.Source("inputs", (newest.evidence_id, *newest.related_evidence), newest.available_at_ns, newest.tier))  # 不退回旧批次
     runs = [
@@ -71,7 +83,12 @@ def features(query: WeatherQuery, environment: str, station: Station, day: date,
         for _, a in found
         if a.ok
     ]
-    seen = query.observations_as_of(environment, station.code, min(start, civil_day(station, day)[0]), end, decision_ns, min_tier=min_tier)
     # 冲突的读数按没有温度处理，由断档规则决定是否放弃
     readings = [Obs(at, a.value.temperature_c if a.ok else None, a.available_at_ns, a.tier, a.evidence_id) for at, a in seen]
     return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=max_step_ns)
+
+
+def _mismatch(a: Answer, decision_ns: int) -> core.Absent:
+    """答案与所问的站点或时刻不符。整次放弃，不剔除该条后继续，否则等于悄悄换用别的输入。"""
+    known = a.available_at_ns is not None and a.available_at_ns <= decision_ns
+    return core.Absent("facts_mismatch", core.Source("inputs", (a.evidence_id,), a.available_at_ns, a.tier) if known else None)
