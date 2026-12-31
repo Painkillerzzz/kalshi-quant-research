@@ -2,20 +2,21 @@
 
 候选只由结算状态矩阵决定：在通常刻度的每个状态下都有兑付、且去掉任何一腿都会降低最低兑付的买入组合。
 结论分三档：
-  arbitrage       每个未被证据排除的结算情形与执行路径，在费用上界下净额都为正
+  arbitrage       每个未被已核验证据排除的结算情形与执行路径，在费用上界下净额都为正
   relative_value  通常刻度下净额为正，但至少有一种情形或路径不为正，逐项列在 blocking
   no_edge         通常刻度下净额就不为正
 扫描没有任何下单入口，结论也不是收益。各组合共享同一份深度，不可相加。
 """
 
 from collections import Counter
+from dataclasses import asdict
 from fractions import Fraction
 from itertools import product
 from math import lcm
 
 from kqr.core.canonical import fixed, utc_ns
 from kqr.structure.costs import buy_cost, sale_proceeds, take
-from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, Evidence, leg_payouts, state_matrix, strikes, worst_payout
+from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
@@ -40,12 +41,20 @@ def _definition_problem(c: dict, template: dict | None) -> str | None:
     return None
 
 
-def _tick(ranges: list[dict], price: int) -> int | None:
-    """价格所在网格的步长；不在网格上返回 None。"""
+def _segments(ranges: list[dict], price: int):
+    """价格所在的网格段；两段的共用端点同时属于两段。"""
     for r in ranges:
         start, end, step = (fixed(r[k], 4) for k in ("start", "end", "step"))
         if start <= price <= end and (price - start) % step == 0:
-            return step
+            yield start, end, step
+
+
+def next_price(ranges: list[dict], price: int, *, up: bool) -> int | None:
+    """YES 轴上相邻的下一个合法价位。端点处按移动方向选段；到达 0 或 1 美元时返回 None。"""
+    for start, end, step in _segments(ranges, price):
+        if price < end if up else price > start:
+            moved = price + step if up else price - step
+            return moved if 0 < moved < ONE_E4 else None
     return None
 
 
@@ -56,12 +65,14 @@ def _book_problem(c: dict, answer, now: int) -> str | None:
         return answer.reason
     if answer.available_at_ns is None or answer.available_at_ns > now:
         return "not_yet_available"
+    if not answer.evidence_id:
+        return "no_evidence"
     bids, asks = answer.value.bids, answer.value.asks
     for levels, sign in ((bids, -1), (asks, 1)):
         prices = [sign * p for p, _ in levels]
         if any(a >= b for a, b in zip(prices, prices[1:])) or any(not 0 < p < ONE_E4 or n <= 0 for p, n in levels):
             return "malformed_book"
-        if any(_tick(c["price_ranges"], p) is None for p, _ in levels):
+        if any(not any(_segments(c["price_ranges"], p)) for p, _ in levels):
             return "off_price_grid"
     return "crossed_book" if bids and asks and bids[0][0] >= asks[0][0] else None
 
@@ -78,10 +89,12 @@ class _Leg:
         def own(p):
             return p if side == "yes" else ONE_E4 - p
 
+        # 撤出恶化一档：卖 YES 时 YES 价下移，卖 NO 即买回 YES 时 YES 价上移
+        worse = [(next_price(ranges, p, up=side == "no"), n // 2) for p, n in leave]
         self.levels = [(own(p), n) for p, n in entry]
         self.exits = {
             "none": [],
-            "stressed": [(own(p) - _tick(ranges, p), n // 2) for p, n in leave if own(p) > _tick(ranges, p) and n // 2],
+            "stressed": [(own(p), n) for p, n in worse if p is not None and n],
             "visible": [(own(p), n) for p, n in leave],
         }
         self.depth = sum(n for _, n in self.levels)
@@ -180,17 +193,27 @@ class _Basket:
         return {"scenarios": scenarios, "single_leg": single}
 
 
-def _check_exclusions(exclusions, contract):
-    for kind, e in exclusions.items():
+def _apply_exclusions(exclusions, contract, value_step, now) -> tuple[dict, set, set]:
+    """返回 (逐项留痕, 已核验而生效的情形, 仅作假设的情形)。依据与所证事项不符时报错，时效不符时不生效。"""
+    trace, verified, assumed, clauses = {}, set(), set(), set()
+    for kind, e in sorted(exclusions.items()):
         if kind not in (*SETTLEMENT_KINDS, EXECUTION_KIND):
             raise ValueError(f"未知情形: {kind}")
-        if not isinstance(e, Evidence) or not e.ref or (e.environment, e.terms_sha256) != (contract["environment"], contract["terms_sha256"]):
-            raise ValueError(f"{kind} 的排除依据与本事件的环境或条款不符")
+        problem = e.problem(kind, contract["environment"], contract["terms_sha256"], value_step)
+        if problem:
+            raise ValueError(f"{kind} 的排除依据无效: {problem}")
+        if (e.ref, e.locator) in clauses:
+            raise ValueError(f"{kind} 的排除依据与另一项引用同一条款")
+        clauses.add((e.ref, e.locator))
+        late = e.timing(now)
+        if not late:
+            (verified if e.status == "verified" else assumed).add(kind)
+        trace[kind] = asdict(e) | {"applied": late or e.status}
+    return trace, verified, assumed
 
 
 def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
     """books 为 {ticker: 时点查询的答案}，时效由查询方按 max_age 判定。precisions_e6 在账户类别确认前保留两种。"""
-    exclusions = exclusions or {}
     if not contracts or not precisions_e6:
         raise ValueError("缺少合约或账户精度")
     for field in SHARED:
@@ -198,7 +221,8 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
             raise ValueError(f"合约的 {field} 不一致，不能放在同一状态矩阵")
     if len({c["ticker"] for c in contracts}) != len(contracts):
         raise ValueError("合约重复")
-    _check_exclusions(exclusions, contracts[0])
+    trace, proven, assumed = _apply_exclusions(exclusions or {}, contracts[0], value_step, decision_ns)
+    hypothetical = contracts[0]["environment"] == "synthetic"
 
     by_key = {(t["environment"], t["series_ticker"], t["template_fingerprint"]): t for t in templates}
     unusable, defined, used = {}, [], []
@@ -218,7 +242,7 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
 
     report = {"decision_ns": decision_ns, "environment": contracts[0]["environment"], "event_ticker": contracts[0]["event_ticker"],
               "terms_sha256": contracts[0]["terms_sha256"], "precisions_e6": list(precisions_e6), "value_step": str(value_step),
-              "exclusions": {k: exclusions[k].ref for k in sorted(exclusions)}, "unusable": unusable,
+              "exclusions": trace, "hypothetical": hypothetical, "unusable": unusable,
               "event": None, "timing": None, "counts": {}, "baskets": [], "skipped": []}  # fmt: skip
     if not defined:
         return report
@@ -243,12 +267,16 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
         "max_lock_seconds": lock // 10**9,
     }
 
-    verified = {}
+    inputs = {}
     for c in defined:
         fee = fees.get(c["fee_version_id"])
         if not utc_ns(c["open_time"]) <= decision_ns < utc_ns(c["close_time"]):
             problem = "not_open"
-        elif fee is None or not fee.covers(decision_ns):
+        elif fee is None:
+            problem = "no_fee"
+        elif fee.fee_version_id != c["fee_version_id"]:
+            problem = "fee_version_mismatch"
+        elif not fee.covers(decision_ns):
             problem = "no_fee"
         else:
             problem = _book_problem(c, books.get(c["ticker"]), decision_ns)
@@ -257,7 +285,11 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
         else:
             if not 0 <= Fraction(fee.taker_rate) < 1:
                 raise ValueError("费率须在 [0, 1)，否则单位成本不随价格单调")
-            verified[c["ticker"]] = fee.status == "verified"
+            answer = books[c["ticker"]]
+            inputs[c["ticker"]] = {
+                "definition_sha256": c["definition_sha256"], "book_evidence_id": answer.evidence_id, "book_available_at_ns": answer.available_at_ns,
+                "fee_version_id": fee.fee_version_id, "taker_rate": fee.taker_rate, "fee_status": fee.status, "fee_evidence": fee.evidence_url,
+            }  # fmt: skip
 
     legs = {}
     for choice in product((None, "yes", "no"), repeat=len(defined)):
@@ -278,17 +310,20 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
             if (i, side) not in legs:
                 c = defined[i]
                 legs[i, side] = _Leg(c, side, books[c["ticker"]].value, fees[c["fee_version_id"]].taker_rate, precisions_e6)
-        basket = _Basket([legs[p] for p in picked], payouts, exclusions)
+        picked_legs = [legs[p] for p in picked]
+        basket, scenario = (_Basket(picked_legs, payouts, kinds) for kinds in (proven, proven | assumed))
         sizes = basket.sizes()
         if not sizes:
             report["skipped"].append(head | {"no_depth": [leg.ticker for leg in basket.legs if leg.depth < basket.step]})
             continue
-        report["baskets"].append(head | _judge(basket, sizes, max(precisions_e6), all(verified[x["ticker"]] for x in head["legs"])))
+        head["legs"] = [x | inputs[x["ticker"]] for x in head["legs"]]
+        fee_verified = all(x["fee_status"] == "verified" and x["fee_evidence"] for x in head["legs"])
+        report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), fee_verified))
     report["counts"] = dict(sorted(Counter(b["verdict"] for b in report["baskets"]).items()))
     return report
 
 
-def _judge(basket: _Basket, sizes: list[int], slack: int, fee_verified: bool) -> dict:
+def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, fee_verified: bool) -> dict:
     n = len(basket.legs)
     # 净额除舍入外是数量的凹函数，最大值在某一档用尽处
     strict, size = max((basket.strict(s, slack, only_sign=True), -s) for s in sizes)
@@ -308,7 +343,8 @@ def _judge(basket: _Basket, sizes: list[int], slack: int, fee_verified: bool) ->
         "fee_upper_e6": sum(c.fee_upper for c in costs),
         "net_by_state_e6": nets,
         "hold_partial_worst_e6": held,
-        "floor_net_e6": floor,
+        "floor_net_e6": floor,  # 只采信已核验的依据
+        "conditional_floor_net_e6": scenario.strict(size, slack),  # 另外采信仅作假设的依据
     }
     if nets["grid"] <= 0:
         return {"verdict": "no_edge"} | out
@@ -318,4 +354,5 @@ def _judge(basket: _Basket, sizes: list[int], slack: int, fee_verified: bool) ->
         blocking.append("fee_unverified")
     verdict = "relative_value" if blocking else "arbitrage"
     relies_on = [k for k in failing if k in basket.excluded]
-    return {"verdict": verdict, "blocking": blocking, "relies_on": relies_on} | out | {"paths": basket.paths(size)}
+    assumes = [k for k in blocking if k in scenario.excluded]
+    return {"verdict": verdict, "blocking": blocking, "relies_on": relies_on, "assumes": assumes} | out | {"paths": basket.paths(size)}

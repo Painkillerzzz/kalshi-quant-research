@@ -1,6 +1,6 @@
 """上游接口的本地替身，字段名与各自负责方一致，合入后整文件删除。
 
-Answer、Book 对应 kqr.core.visibility 与 kqr.book.types；FeeTerms 对应 kqr.ledger.types。扫描只用这里列出的字段。
+Answer、Book 对应 kqr.core.visibility 与 kqr.book.types；FeeTerms 对应 kqr.catalog.types.FeeVersion 与 kqr.ledger.types.FeeTerms。扫描只用这里列出的字段。
 """
 
 from dataclasses import dataclass
@@ -29,6 +29,7 @@ class FeeTerms:
     effective_from_ns: int
     effective_to_ns: int | None
     status: str  # verified 或 scenario
+    evidence_url: str
 
     def covers(self, at_ns: int) -> bool:
         return self.effective_from_ns <= at_ns and (self.effective_to_ns is None or at_ns < self.effective_to_ns)

@@ -28,7 +28,7 @@ def main() -> None:
 
     books = {t: Answer(Book(levels(b["bids"]), levels(b["asks"])), None, b["evidence_id"], utc_ns(b["available_at"])) for t, b in doc["books"].items()}
     fee = doc["fee"]
-    terms = FeeTerms(fee["fee_version_id"], fee["taker_rate"], utc_ns(fee["effective_from"]), None, fee["status"])
+    terms = FeeTerms(fee["fee_version_id"], fee["taker_rate"], utc_ns(fee["effective_from"]), None, fee["status"], fee["evidence_url"])
     report = scan(contracts, books, templates=templates, fees={terms.fee_version_id: terms}, decision_ns=utc_ns(doc["decision_at"]))
     print(json.dumps(report, ensure_ascii=False, indent=1))
 

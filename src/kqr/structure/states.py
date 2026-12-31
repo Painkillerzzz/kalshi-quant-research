@@ -30,11 +30,56 @@ class State:
 
 @dataclass(frozen=True)
 class Evidence:
-    """排除某种情形的依据，只对注明的环境与条款原文有效。"""
+    """排除某一种情形的依据。只证明 claim 这一项，只对注明的环境、条款原文与时段有效。
 
+    历史频数不是依据：没见过小数最终值，不等于规则不允许。
+    """
+
+    claim: str
     environment: str
     terms_sha256: str
-    ref: str
+    ref: str  # 文件或公告
+    locator: str  # 具体条款。同一条款不能证明两件事
+    valid_from_ns: int
+    valid_to_ns: int
+    status: str  # verified 须由他人独立核验；assumed 只用于条件情景，不升级结论
+    verified_by: str | None = None
+    verified_at_ns: int | None = None
+    value_step: str | None = None  # off_grid 必填：规则写明的结算精度或取整刻度
+    endpoints_verified: bool = False  # off_grid 必须为真：取整后的端点归属已逐一核对
+    mechanism: str | None = None  # non_atomic 必填：保证多腿同时成交的执行机制
+
+    def problem(self, kind: str, environment: str, terms_sha256: str, value_step: Fraction) -> str | None:
+        """依据本身能否证明 kind。时效另见 timing。"""
+        def blank(x):
+            return not isinstance(x, str) or not x.strip()
+
+        if self.claim != kind:
+            return f"依据证明的是 {self.claim}"
+        if (self.environment, self.terms_sha256) != (environment, terms_sha256):
+            return "环境或条款版本不符"
+        if blank(self.ref) or blank(self.locator):
+            return "没有指明出处"
+        if self.valid_to_ns <= self.valid_from_ns:
+            return "有效时段为空"
+        if self.status not in ("verified", "assumed"):
+            return "核验状态未知"
+        if self.status == "verified" and (blank(self.verified_by) or self.verified_at_ns is None):
+            return "没有核验人或核验时间"
+        if kind == "off_grid" and (self.value_step is None or Fraction(self.value_step) != value_step or self.endpoints_verified is not True):
+            return "没有证明结算精度与端点归属"
+        if kind == EXECUTION_KIND and blank(self.mechanism):
+            return "没有给出执行机制"
+        return None
+
+    def timing(self, decision_ns: int) -> str | None:
+        if decision_ns < self.valid_from_ns:
+            return "not_yet_effective"
+        if decision_ns >= self.valid_to_ns:
+            return "expired"
+        if self.status == "verified" and self.verified_at_ns > decision_ns:
+            return "verified_after_decision"
+        return None
 
 
 def strikes(contract: dict) -> tuple[Fraction | None, Fraction | None]:
