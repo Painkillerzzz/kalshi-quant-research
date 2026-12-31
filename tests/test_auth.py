@@ -26,6 +26,7 @@ from websockets.asyncio.server import serve
 
 import kqr.core.durable as durable
 from kqr.catalog.markets import PageError
+from kqr.core.canonical import utc_ns
 from kqr.ingest.auth import KeyRefused, load_signer
 from kqr.ingest.live import Live, LiveConfig, due, main
 from kqr.ingest.rest import WS_PATH, Endpoint, ReadClient, RequestRefused
@@ -714,14 +715,21 @@ def test_g1_37_output_without_progress_returns_at_once(monkeypatch):
     assert [json.loads(x)["alert"] for x in raw.data.decode().splitlines()] == ["a", "b", "b", "b"] and not ws._backlog
 
 
-def test_g1_37_blocked_pipe_never_stalls_recording(tmp_path, keys, monkeypatch):
+def _plain(writer):
+    """没有 buffer 属性、只有文件描述符的文本流。"""
+    return type("Plain", (), {"fileno": lambda self: writer, "write": lambda self, s: os.write(writer, s.encode()), "flush": lambda self: None, "detach": lambda self: None})()
+
+
+@pytest.mark.parametrize("layers", ["有缓冲", "无缓冲", "只有描述符"])
+def test_g1_37_blocked_pipe_never_stalls_recording(tmp_path, keys, monkeypatch, layers):
     """真实的阻塞管道，对端不读：两路照常录制并封段，能正常停止；积压溢出的条数在恢复后可见，已写出的内容不重复。"""
     import io
 
     import kqr.ingest.ws as ws
 
     reader, writer = os.pipe()
-    stream = io.TextIOWrapper(io.BufferedWriter(io.FileIO(writer, "w")), encoding="utf-8")
+    raw = io.FileIO(writer, "w")  # python -u 时标准错误即为文本层直接套在它上面
+    stream = {"有缓冲": lambda: io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8"), "无缓冲": lambda: io.TextIOWrapper(raw, encoding="utf-8", write_through=True), "只有描述符": lambda: _plain(writer)}[layers]()
     monkeypatch.setattr(ws.sys, "stderr", stream)
     ex, slowest = Exchange(), [0.0]
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
@@ -773,27 +781,53 @@ def without_space(capsys, free):
     return [x for x in alerts if x != "disk_low"]
 
 
+def merges(live, late=0.0):
+    """记下每个系列处理完的目录查询次数；late 为响应取回后迟多久才交给主循环。只有处理完才算数，收到请求不算。"""
+    done, listing, refresh = {s: 0 for s in live.config.series}, live._list, live._refresh
+
+    def slowly(series):
+        pages = listing(series)
+        time.sleep(late)
+        return pages
+
+    async def counted(series):
+        await refresh(series)
+        done[series] += 1
+
+    live._list, live._refresh = slowly, counted
+    return done
+
+
+async def settled(done, series, rounds):
+    """再处理完若干次。首次可能在此之前已发出请求，不计入。"""
+    seen = done[series]
+    await until(lambda: done[series] > seen + rounds)
+
+
+@pytest.mark.parametrize("late", [0, 0.06], ids=["即时", "延迟"])
 @pytest.mark.parametrize("bad", ["", '{"markets": [', "[]", '{"markets": [], "cursor": ""}', '{"markets": [{"ticker": "SYNB-1-T"}], "cursor": ""}', "[" * 100_000])
 @pytest.mark.parametrize("free", [5e9, 50e9], ids=["小卷", "充足"])
-def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, monkeypatch, bad, free):
+def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, monkeypatch, bad, free, late):
+    """坏目录期间各路不变；其后目录变空，时钟推进到原定收盘与保留期之后，仅到期的系列退出。"""
     limited(monkeypatch, free)
-    ex = Exchange()
-    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2"], -60, 600))
+    ex, now = Exchange(), [time.time_ns()]
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2"], -60, 7200))
 
     async def steps(live):
         await until(lambda: ex.subscribed() == 4)
-        tasks = {n: t for n, (*_, t) in live.lanes.items()}
-        ex.spoil, seen = lambda series, body: bad if series == "SYNB" else body, len(ex.rest)
-        await until(lambda: len(ex.rest) >= seen + 12)
-        ex.spoil, seen = lambda series, body: body, len(ex.rest)
-        await until(lambda: len(ex.rest) >= seen + 12)
-        assert {n: t for n, (*_, t) in live.lanes.items()} == tasks and not any(t.done() for t in tasks.values())
-        ex.spoil = lambda series, body: '{"markets": [], "cursor": ""}' if series == "SYNB" else body
-        await until(lambda: live._absent.get("SYNB"))  # 空目录已生效；此前发出的正常响应若后到，会把下面改的时间盖回去
-        for r in live._known["SYNB"].values():  # 真正到期：原定收盘已过保留期
-            r["close_time"] = iso(time.time_ns() - 60 * NS)
-        await until(lambda: set(live.lanes) == {"SYNW-D#a", "SYNW-D#b"})
-        assert not any(t.done() for n, t in tasks.items() if n.startswith("SYNW"))
+        live.public.clock = lambda: now[0]
+        tasks, done = {n: t for n, (*_, t) in live.lanes.items()}, merges(live, late)
+        for spoil in (lambda series, body: bad if series == "SYNB" else body, lambda series, body: body, lambda series, body: '{"markets": [], "cursor": ""}' if series == "SYNB" else body):
+            ex.spoil = spoil
+            await settled(done, "SYNB", 3)
+            assert {n: t for n, (*_, t) in live.lanes.items()} == tasks and not any(t.done() for t in tasks.values())
+        close = max(utc_ns(r["close_time"]) for r in ex.rows if r["ticker"].startswith("SYNB"))
+        now[0] = close + NS  # 已收盘，仍在 2 秒保留期内
+        await settled(done, "SYNB", 1)
+        assert set(live.lanes) == set(tasks)
+        now[0] = close + 2 * NS
+        await settled(done, "SYNB", 1)
+        assert set(live.lanes) == {"SYNW-D#a", "SYNW-D#b"} and not any(t.done() for n, t in tasks.items() if n.startswith("SYNW"))
 
     root = live_run(tmp_path, keys, ex, steps)
     assert sorted(opened(root)) == ["SYNB-1#a", "SYNB-1#b", "SYNW-D#a", "SYNW-D#b"]
@@ -1017,6 +1051,37 @@ def test_g1_39_busy_directory_and_foreign_files_are_left_alone(tmp_path):
     SegmentStore(root, environment="synthetic").close()
     after = everything(root)
     assert [after[str(p)] == before[str(p)] for p in (root / "readme.txt", root / "sealed" / "mine.txt", root / "writer.lock")] == [True] * 3 and after[str(root / "sealed")][0] & 0o077 == 0
+
+
+@pytest.mark.parametrize("part,name", [("blobs", "a" * 64), ("sealed", "b" * 64 + ".jsonl"), ("sealed", "b" * 64 + ".jsonl.xz"), ("open", "0" * 36 + "-7.jsonl"), ("damaged", "0" * 36 + "-7.jsonl")])
+@pytest.mark.parametrize("kind", ["hardlink", "symlink", "directory"])
+def test_g1_39_member_shared_with_outside_is_refused_untouched(tmp_path, part, name, kind):
+    """名字像本系统的成员，其实与目录外的文件是同一个，或类型不对：拒绝，内外的内容与权限都不变。"""
+    root, outside = tmp_path / "d", tmp_path / "outside"
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "note"})
+    outside.write_text("precious")
+    outside.chmod(0o644)
+    root.chmod(0o755)
+    target = root / part / name
+    {"hardlink": lambda: os.link(outside, target), "symlink": lambda: target.symlink_to(outside), "directory": target.mkdir}[kind]()
+    before = everything(root), everything(outside)
+    with pytest.raises(StoreFailed, match="未改动任何内容"):
+        SegmentStore(root, environment="synthetic")
+    assert (everything(root), everything(outside)) == before
+
+
+def test_g1_39_wide_root_is_tightened_only_with_the_lock(tmp_path):
+    """已有写进程占用时，过宽的根目录权限也不改；取得锁后才收紧。"""
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic"):
+        root.chmod(0o755)
+        before = everything(root)
+        with pytest.raises(StoreFailed, match="另一个写进程"):
+            SegmentStore(root, environment="synthetic")
+        assert everything(root) == before
+    SegmentStore(root, environment="synthetic").close()
+    assert root.stat().st_mode & 0o777 == 0o700
 
 
 def test_directory_of_another_user_is_refused(tmp_path, monkeypatch):

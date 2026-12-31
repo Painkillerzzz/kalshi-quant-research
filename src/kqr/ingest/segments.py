@@ -188,36 +188,84 @@ _BACKUP_FILES = re.compile(r"manifest-\d+\.sqlite3(-wal|-shm|-journal)?|backup-\
 _MEMBERS = re.compile(r"[0-9a-f]{64}(\.jsonl(\.xz)?)?|[0-9a-f-]{36}-\d+\.jsonl|[0-9a-f-]{36}\.(tmp|packing)")
 
 
-def own_directory(path: Path, *, backup: bool = False) -> None:
-    """确认或新建只许所有者进入的目录。先只读核对，全部符合才动手；须在写入任何数据之前调用。
+def _lstat(path: Path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:  # 目录正被另一个进程使用，列出后恰好换下
+        return None
 
-    已有的非空目录须认得出是本系统的：子目录与文件类型都对、属于当前用户、没有链接，并且有本系统的标志文件，或除本系统的成员外别无他物。
-    认不出的一律拒绝，不论权限宽窄，也不改动它。认得出的目录里若有别的文件，不碰。
+
+def _recognised(path: Path, *, backup: bool = False) -> None:
+    """只读核对。已有的非空目录须认得出是本系统的，认不出的一律拒绝，不论权限宽窄。
+
+    子目录与文件的类型都对、属于当前用户，文件没有别的链接（否则改权限会连带改到目录以外）；并且有本系统的标志文件，或除本系统的成员外别无他物。
     """
     mine = _BACKUP_FILES if backup else _STORE_FILES
     sign = re.compile(r"backup-\d+\.json") if backup else re.compile(r"writer\.lock|manifest\.sqlite3")
-    if os.path.lexists(path):
-        top = path.lstat()
-        if not stat.S_ISDIR(top.st_mode):
-            raise StoreFailed(f"{path} 不是真实目录")
-        if top.st_uid != os.geteuid():
-            raise StoreFailed(f"{path} 不属于当前用户")
-        signed, strange = False, []
-        for p in path.iterdir():
-            s, part, file = p.lstat(), p.name in PARTS, bool(mine.fullmatch(p.name))
-            if not (part or file):
-                strange.append(p.name)
-                continue
-            if not (stat.S_ISDIR(s.st_mode) if part else stat.S_ISREG(s.st_mode)) or s.st_uid != os.geteuid() or file and s.st_nlink != 1:
-                raise StoreFailed(f"{path} 中的 {p.name} 类型不对、是链接，或不属于当前用户；未改动任何内容")
+    if not os.path.lexists(path):
+        return
+    top = path.lstat()
+    if not stat.S_ISDIR(top.st_mode):
+        raise StoreFailed(f"{path} 不是真实目录")
+    if top.st_uid != os.geteuid():
+        raise StoreFailed(f"{path} 不属于当前用户")
+
+    def sound(p: Path, s, *, directory: bool = False) -> None:
+        right = stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode) and s.st_nlink == 1
+        if not right or s.st_uid != os.geteuid():
+            raise StoreFailed(f"{path} 中的 {p.relative_to(path)} 类型不对、是链接或另有链接，或不属于当前用户；未改动任何内容")
+
+    signed, strange, parts = False, [], []
+    for p in path.iterdir():
+        if (s := _lstat(p)) is None:
+            continue
+        if p.name in PARTS:
+            sound(p, s, directory=True)
+            parts.append(p)
+        elif mine.fullmatch(p.name):
+            sound(p, s)
             signed = signed or bool(sign.fullmatch(p.name))
-        if strange and not (signed and (path / "sealed").is_dir()):
-            raise StoreFailed(f"{path} 不是本系统的目录（其中有 {strange[0][:40]}）；未改动任何内容，请另选空目录或不存在的路径")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            strange.append(p.name)
+    if strange and not (signed and (path / "sealed").is_dir()):
+        raise StoreFailed(f"{path} 不是本系统的目录（其中有 {strange[0][:40]}）；未改动任何内容，请另选空目录或不存在的路径")
+    if not backup:  # 备份目录里的成员只新增，不改动
+        for p in (p for d in parts for p in d.iterdir() if _MEMBERS.fullmatch(p.name)):
+            if s := _lstat(p):
+                sound(p, s)
+
+
+def _owner_only(path: Path) -> None:
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
         path.chmod(0o700)
         if stat.S_IMODE(path.stat().st_mode) & 0o077:
             raise StoreFailed(f"{path} 所在的文件系统不支持权限控制，不能存放原始数据")
+
+
+def own_directory(path: Path) -> None:
+    """确认或新建只许所有者进入的备份目录。先只读核对，全部符合才动手；须在写入任何数据之前调用。"""
+    _recognised(path, backup=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _owner_only(path)
+
+
+def claim_directory(root: Path):
+    """核对或新建数据目录并取得写锁，返回锁。取得锁之前不改动已有的任何内容，权限也不例外；取得之后再核对一次，然后收紧。"""
+    _recognised(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = lock_file(root / "writer.lock")
+    if lock is None:
+        raise StoreFailed("另一个写进程正在使用该目录")
+    try:
+        _recognised(root)
+        _owner_only(root)
+        for d in PARTS:
+            (root / d).mkdir(mode=0o700, exist_ok=True)
+        _tighten(root)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 def lock_file(path: Path, *, wait: bool = False):
@@ -315,13 +363,7 @@ class SegmentStore:
         self.root, self.environment, self._fault, self._clock = Path(root), environment, fault, clock
         self.recorder_instance_id = str(uuid.uuid4())
         self._config = config or {}
-        own_directory(self.root)
-        self._lock = lock_file(self.root / "writer.lock")
-        if self._lock is None:
-            raise StoreFailed("另一个写进程正在使用该目录")
-        for d in PARTS:
-            (self.root / d).mkdir(mode=0o700, exist_ok=True)
-        _tighten(self.root)
+        self._lock = claim_directory(self.root)
         os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
         self._file = None

@@ -942,7 +942,7 @@ def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persiste
     assert stops == ([("bad", "CaptureStopped")] if persistent else []) and len(seen) == (3 if persistent else 2)
 
 
-BAD_ACKS = [{"sid": [2]}, {"sid": True}, {"sid": "2"}, {"sid": None}, {}, {"id": [1]}, {"id": True}, {"id": "2"}, {"id": 999}, {"channel": ["trade"]}]
+BAD_ACKS = [{"sid": [2]}, {"sid": True}, {"sid": "2"}, {"sid": None}, {}, {"id": [1]}, {"id": True}, {"id": "2"}, {"id": 999}, {"id": None}, {"channel": ["trade"]}, {"sid": 1}]
 
 
 @pytest.mark.parametrize("later", [False, True], ids=["不补正确确认", "期限内补上"])
@@ -957,7 +957,7 @@ def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, ba
             if c["cmd"] != "subscribe":
                 continue
             channel = c["params"]["channels"][0]
-            good = {"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": c["id"]}}
+            good = {"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": c["id"]}}  # 盘口的标识为 1
             if channel == "orderbook_delta":
                 await ws.send(json.dumps(good))
                 await ws.send(json.dumps(snapshot(1, M1, c["id"])))
@@ -978,3 +978,55 @@ def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, ba
     assert len([r for r in rows if r["kind"] == "ws_open"]) == 1 and len(sent) == 2 and set(sent) <= {r.get("raw") for r in rows}
     down = [(r["channel"], r["reason"]) for r in rows if r.get("event") == "channel_degraded"]
     assert down == ([] if later else [("trade", "ack_timeout"), ("market_lifecycle_v2", "ack_timeout")])
+
+
+@pytest.mark.parametrize("ident", ["空值", "省略", "相符"])
+@pytest.mark.parametrize("later", [False, True], ids=["不补正确确认", "期限内补上"])
+def test_g1_54_book_acknowledgement_with_null_id_is_not_an_answer(tmp_path, ident, later):
+    """盘口确认明确带空的命令 ID：留证，不算确认，到期重连；期限内补上则照常。字段完全省略仍可接受。在线与重算结论一致。"""
+    shakes, seq = [], [0, 0]
+
+    async def server(ws):
+        shakes.append(1)
+        async for text in ws:
+            c = json.loads(text)
+            if c["cmd"] != "subscribe":
+                seq[0] += 1
+                await ws.send(json.dumps(snapshot(seq[0], M1, seq[1])))
+                continue
+            channel = c["params"]["channels"][0]
+            good = {"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": c["id"]}}
+            if channel != "orderbook_delta":
+                await ws.send(json.dumps(good))
+                continue
+            seq[:] = 1, c["id"]
+            await ws.send(json.dumps({"空值": {**good, "id": None}, "省略": {k: v for k, v in good.items() if k != "id"}, "相符": good}[ident]))
+            if later:
+                await ws.send(json.dumps(good))
+            if later or ident != "空值":
+                await ws.send(json.dumps(snapshot(1, M1, c["id"])))
+
+    async def go(store):
+        async with serve(server, "127.0.0.1", 0) as srv:
+            r = Recorder(store, [M1], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=0.1, max_protocol_failures=99, snapshot_interval_s=0.05, **FAST)
+            task = asyncio.ensure_future(r.run())
+            refused = ident == "空值" and not later
+            for _ in range(1000):
+                await asyncio.sleep(0.01)
+                if len(shakes) > 1 or not refused and r.state.sid is not None and r.state.markets[M1].book:
+                    break
+            await asyncio.sleep(0 if refused else 0.2)  # 超过确认期限，仍须是同一条连接
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return refused
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        refused = asyncio.run(go(s))
+    rows = list(SegmentReader(tmp_path / "d").records())
+    assert ("subscribe_ack_timeout" in {r["reason"] for r in rows if r["kind"] == "ws_close"}) == refused and (len(shakes) > 1) == refused
+    q = quality_report(rows, {**window(rows), "markets": {M1: [list(window(rows).values())]}})
+    assert (q["markets"][M1]["time_ns"]["valid"] == 0) == refused
+    replay = Continuity([M1], 0)
+    for r in rows:
+        replay.feed(r)
+    assert ("ack_mismatch" in {q["reason"] for q in replay.quarantine}) == (ident == "空值")

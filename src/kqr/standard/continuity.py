@@ -222,7 +222,7 @@ class Continuity:
         if not self._admissible(rec, msg, kind, body):
             return
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
-            return self._acknowledged(rec, msg.get("id"), body.get("sid"))
+            return self._acknowledged(rec, msg, body.get("sid"))
         if kind == "error" and whole(body.get("code")) and body["code"] in ENDS_SUBSCRIPTION:
             if whole(msg.get("id")) and self.book_command is not None and msg["id"] != self.book_command:
                 return  # 其他频道的命令出错，与盘口无关
@@ -262,14 +262,14 @@ class Continuity:
         self.good_ns, self.good_ref = self._previous_good
         self._lost(rec, "unreadable_frame")
 
-    def _acknowledged(self, rec: dict, command: object, sid: object) -> None:
+    def _acknowledged(self, rec: dict, msg: dict, sid: object) -> None:
         """确认只完成一次订阅建立，在线与重算共用此规则。
 
-        带命令 ID 时必须等于盘口订阅命令；不带 ID 时仅在本连接尚无确认时接受。
+        带命令 ID 时（包括空值）必须是整数，且等于盘口订阅命令；完全没有该字段时仅在本连接尚无确认时接受。
         原样再次确认不改变任何状态，尤其不重置序号。同一命令给出不同 sid 时，本连接不再可信。
         标识不是整数的确认不算确认，录制端按未确认超时处理。
         """
-        if command is not None and self.book_command is not None and (not whole(command) or command != self.book_command):
+        if "id" in msg and (not whole(msg["id"]) or self.book_command is not None and msg["id"] != self.book_command):
             return self._isolate(rec, "ack_mismatch")
         if not self.acknowledged:
             if not whole(sid):

@@ -92,7 +92,7 @@ def backup(root: Path, dest: Path, member: Callable[[str, bool, float, float], N
     """
     root, dest = Path(root), Path(dest)
     _apart(root, dest)
-    own_directory(dest, backup=True)
+    own_directory(dest)
     for part in NAMES:
         (dest / part).mkdir(mode=0o700, exist_ok=True)
         real_directory(dest / part)
