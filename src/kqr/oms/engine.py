@@ -31,7 +31,6 @@ LIVE = frozenset(_LIVE)
 RESTING = frozenset({"OPEN", "PARTIAL"})
 ENDED = frozenset({"CLOSING", "FILLED", "CANCELED"})
 
-_REASON_APART = "close_reason:"  # order_mismatch 的细分：数量相同而原因不同
 AMBIGUOUS_CODES = frozenset({"order_in_progress", "order_already_exists"})
 ALERT_KINDS = frozenset({
     "unknown_order", "unknown_order_overdue", "fills_missing", "cancel_unconfirmed", "duplicate_external_order", "order_resurfaced", "order_mismatch",
@@ -453,7 +452,7 @@ class Oms:
         done = order.booked_e2 >= declared_e2 and order.aligned(declared_e2)
         if order.ledger_closed_e2 == declared_e2 and not order.aligned(declared_e2):
             self._alert("order_mismatch", evidence_id, market=intent.market.ticker, intent_id=intent.intent_id,
-                        detail=f"{_REASON_APART}{order.ledger_reason}->{order.reason_for(declared_e2)}")
+                        detail=f"close_reason:{order.ledger_reason}->{order.reason_for(declared_e2)}")
         if order.booked_e2 > declared_e2:
             self._alert("fill_after_close", evidence_id, market=intent.market.ticker, intent_id=intent.intent_id)
         state = "CLOSING" if not done else "FILLED" if declared_e2 == order.count_e2 else "CANCELED"
@@ -751,8 +750,9 @@ class Oms:
             raise Refused("告警不存在、已解除，或只能由查证解除")
         if alert["kind"] == "ledger_failed":
             raise Refused("账本已作废，本库不能恢复交易，须查明原因后另建")
-        needs_end = alert["kind"] in ("order_resurfaced", "duplicate_external_order") or alert["detail"].startswith(_REASON_APART)
-        if needs_end and self.order(alert["intent_id"]).state in LIVE:
+        order = self._orders.get(alert["intent_id"])
+        apart = order is not None and order.state == "CLOSING" and not order.aligned(order.declared_e2)
+        if alert["kind"] in ("order_resurfaced", "duplicate_external_order") and order.state in LIVE or alert["kind"] == "order_mismatch" and apart:
             raise Refused("订单仍可能在场或终态未对齐，须先了结")
         with self._tx():
             self.store.close_alert(alert_id, {

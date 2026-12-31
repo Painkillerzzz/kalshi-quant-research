@@ -2,6 +2,8 @@
 
 import dataclasses
 import json
+import re
+import sqlite3
 from contextlib import contextmanager
 from itertools import permutations
 from types import SimpleNamespace
@@ -13,11 +15,12 @@ from kqr.catalog.fees import FeeTable
 from kqr.catalog.types import FeeVersion
 from kqr.core.visibility import Answer
 from kqr.ledger.types import CancelRequested, CashMove, Determination, Fill, Intent, MarketRef, OrderClosed, Reviewed, SettlementPaid
-from kqr.oms.engine import LIVE, Oms, Refused, Timing
+from kqr.oms.engine import LIVE, Oms, Order, Refused, Timing
 from kqr.oms.ledger_account import LedgerAccount
 from kqr.oms.ports import AccountFailed, Scopes, VenueOrder
 from kqr.oms.replay_account import ReplayAccount
 from kqr.oms.risk import LIMITS, RiskConfig
+from kqr.oms.store import FORMAT, UnsupportedFormat
 from kqr.replay.api import Event, Kind, LatencyModel, Report, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
@@ -466,6 +469,45 @@ def test_rejected_then_reappeared_then_cancelled_needs_a_human(make):
         assert oms.alerts() == {}
 
 
+def dump(path):
+    db = sqlite3.connect(path)
+    try:
+        return "\n".join(db.iterdump())
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("patch,state", [({"count_e2": 200}, "FILLED"), ({}, "CANCELED")])
+def test_older_format_is_refused_at_startup_untouched(make, tmp_path, patch, state):
+    """G6-OMS-10：旧库的订单没有终态原因。启动即拒绝，不等到处理回报才出错；旧库内容不变。"""
+    account = make()
+    run(market()[:1], dataclasses.replace(chain_intent(), **patch), account=account)
+    assert account.oms.order("i1").state == state
+    account.close()
+    new = dump(account.path)
+    old = re.sub(r'"(closed_reason|closed_evidence_id|ledger_reason|ledger_evidence_id)":(null|"[^"]*"),', "", new)
+    old = old.replace(f"""INSERT INTO "oms_meta" VALUES('format','{FORMAT}');\n""", "")
+    assert "ledger_reason" not in old and "'format'" not in old
+    account.path = tmp_path / "old.db"
+    db = sqlite3.connect(account.path)
+    db.executescript(old)
+    db.close()
+    before = dump(account.path)
+    for _ in range(2):
+        with pytest.raises(UnsupportedFormat, match="另建"):
+            with reopened(account):
+                pass
+    assert dump(account.path) == before
+
+
+def test_order_fields_are_tied_to_the_format():
+    """订单字段有增减时须提高 FORMAT，否则旧库会被误读。"""
+    assert FORMAT == "2" and " ".join(f.name for f in dataclasses.fields(Order)) == (
+        "intent allow_reduce state count_e2 reason epoch order_id booked_e2 seen_e2 declared_e2 ledger_closed_e2 closed_reason closed_evidence_id "
+        "ledger_reason ledger_evidence_id cancel_requested since_ns sent_at_ns absent_checks absent_since_ns"
+    )
+
+
 def test_reason_given_later_than_the_guess_needs_a_human(w):
     """对方先前没给原因，账本按撤单记；后来说是过期。订单退回待更正，不静默分裂。"""
     w.venue.depth["SYN-A"] = 0
@@ -678,7 +720,11 @@ def test_second_different_terminal_needs_a_human(w):
     w.venue.cancel("X1", "SYN-A", 0)
     w.oms.on_order(closed(300, "first"))
     w.oms.on_order(closed(400, "second"))
-    assert w.oms.order("i1").state == "CLOSING" and w.accounts[-1].state.order("i1").final_e2 == 300 and "order_mismatch" in w.alerts()
+    assert w.oms.order("i1").state == "CLOSING" and w.accounts[-1].state.order("i1").final_e2 == 300 and w.alerts() == ["order_mismatch"]
+    w.start(sync=False)
+    (alert_id,) = w.oms.alerts()
+    with pytest.raises(Refused):  # 更正前不能先清掉告警
+        w.oms.clear(alert_id, "reviewer", "checked", "t")
     w.oms.on_fills(fills)
     w.oms.correct_close("i1", "reviewer", "checked", "t")
     assert w.oms.order("i1").state == "CANCELED"
