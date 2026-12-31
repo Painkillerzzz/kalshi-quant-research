@@ -1,0 +1,742 @@
+"""G2 盘口重建：断档失效与恢复、标准层输出、按决策时刻查询。全部为合成数据。"""
+
+import json
+import random
+from bisect import bisect_right
+
+import pyarrow.parquet as pq
+import pytest
+from helpers import Tape
+
+from kqr.book.build import main, write_books
+from kqr.book.store import BookStore, StoreInvalid
+from kqr.ingest.segments import SegmentStore
+from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.trades import merge_trades
+
+M1, M2 = "SYN-M1", "SYN-M2"
+S = 10**9
+LEVELS = {"yes": [["0.4000", "10.00"]], "no": [["0.5000", "5.00"]]}
+
+
+class Books(Tape):
+    """双侧盘口。unified 与订阅元数据一致：NO 侧以 YES 价还是 NO 价报出。"""
+
+    def open(self, t, conn="c1", markets=(M1, M2), sub="a", unified=False):
+        self.add(t, "ws_open", conn, subscription={"market_tickers": list(markets), "use_yes_price": unified}, subscription_id=sub, book_command_id=1)
+        self.frame(t, {"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 1}}, conn)
+        return self
+
+    def snap(self, t, seq, m=M1, conn="c1", levels=LEVELS):
+        body = {"market_ticker": m, "clock": seq, **{f"{k}_dollars_fp": v for k, v in levels.items() if v}}
+        return self.frame(t, {"type": "orderbook_snapshot", "sid": 1, "seq": seq, "msg": body}, conn)
+
+    def delta(self, t, seq, m=M1, conn="c1", d="1.00", price="0.4000", side="yes", **extra):
+        body = {"market_ticker": m, "clock": seq, "price_dollars": price, "delta_fp": d, "side": side, "ts_ms": int(t * 1000), **extra}
+        return self.frame(t, {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": body}, conn)
+
+    def trade(self, t, trade_id, seq, m=M1, conn="c1", price="0.4100", count="2.00", **extra):
+        body = {"trade_id": trade_id, "market_ticker": m, "yes_price_dollars": price, "count_fp": count, "taker_outcome_side": "yes", "ts_ms": int(t * 1000), **extra}
+        return self.frame(t, {"type": "trade", "sid": 2, "seq": seq, "msg": body}, conn)
+
+    def rest_trades(self, t, ids, path="/markets/trades"):
+        rows = [{"trade_id": i, "ticker": M1, "yes_price_dollars": "0.4100", "count_fp": "2.00", "taker_outcome_side": "yes", "created_time": "1970-01-01T00:00:05Z"} for i in ids]
+        rec = self.add(t, "rest_page", None, path=path, params={}, raw=json.dumps({"trades": rows}), raw_sha256="0" * 64)
+        rec["source"] = "kalshi_rest"
+        return rec
+
+
+@pytest.fixture
+def store(tmp_path):
+    n = iter(range(10**6))
+
+    def make(tape, damages=(), rows=None):
+        out = tmp_path / str(next(n))
+        write_books(tape.rows if rows is None else rows, out, damages)
+        return BookStore(out)
+
+    return make
+
+
+TIES = 1000  # 同一纳秒收到的记录依次推迟 1 纳秒；查询放在整批之后
+
+
+def ask(s, t, m=M1, max_age=None, tier="V2"):
+    return s.as_of(("synthetic", "book", m), int(t * S) + TIES, max_age_ns=None if max_age is None else int(max_age * S), min_tier=tier)
+
+
+def why(answer):
+    return answer.reason, answer.detail
+
+
+# ---- 建簿与时点 ----
+
+
+def test_book_at_each_decision_time_uses_only_what_had_arrived(store):
+    t = Books().open(0)
+    snap = t.snap(1, 1)
+    d1 = t.delta(2, 2)
+    t.delta(3, 3, d="-11.00")
+    s = store(t)
+    assert why(ask(s, -1)) == ("not_yet_available", None)
+    assert why(ask(s, 0.5)) == ("invalid_book", "awaiting_snapshot")
+    first = ask(s, 1)
+    assert (first.value.bids, first.value.asks) == (((4000, 1000),), ((5000, 500),))
+    assert (first.evidence_id, first.available_at_ns, first.tier) == (snap["raw_ref"], S, "V1")
+    second = ask(s, 2.9)
+    assert second.value.bids == ((4000, 1100),) and second.evidence_id == d1["raw_ref"] and second.value.snapshot_ref == snap["raw_ref"]
+    assert ask(s, 3).value.bids == () and ask(s, 3).value.asks == ((5000, 500),)
+
+
+def test_bids_descend_and_asks_ascend(store):
+    t = Books().open(0)
+    t.snap(1, 1, levels={"yes": [["0.1000", "1.00"], ["0.3000", "2.00"], ["0.2000", "3.00"]], "no": [["0.1000", "1.00"], ["0.4000", "2.00"]]})
+    v = ask(store(t), 1).value
+    assert v.bids == ((3000, 200), (2000, 300), (1000, 100)) and v.asks == ((6000, 200), (9000, 100))
+
+
+def test_later_and_never_give_the_same_reason(store):
+    t = Books().open(0, markets=(M1,))
+    t.snap(1, 1)
+    s = store(t)
+    assert ask(s, 0 - 1) == ask(s, 5, m="SYN-NEVER")
+
+
+def test_age_counts_from_last_proof_of_continuity_not_last_change(store):
+    """M1 安静，M2 的帧证明同一订阅连续。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.snap(1, 2, M2)
+    t.delta(50, 3, M2)
+    s = store(t)
+    a = ask(s, 55, max_age=10)
+    assert a.ok and a.value.changed_at_ns == 1 * S and a.value.proved_at_ns == 50 * S
+    assert why(ask(s, 61, max_age=10)) == ("stale", None)
+    assert why(ask(s, 49, max_age=10)) == ("stale", None)
+
+
+def test_crossed_book_is_not_tradable(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2, price="0.5500")
+    t.delta(3, 3, price="0.5500", d="-1.00")
+    s = store(t)
+    assert why(ask(s, 2)) == ("invalid_book", "crossed_book") and ask(s, 3).ok
+
+
+# ---- D2 断档、重连、旧连接 ----
+
+
+def test_d2_gap_invalidates_every_market_and_each_waits_for_its_own_snapshot(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.snap(1, 2, M2)
+    t.delta(5, 4, M2)
+    t.snap(7, 5, M1)
+    t.delta(8, 6, M2)
+    t.snap(9, 7, M2)
+    s = store(t)
+    assert ask(s, 4.9).ok and ask(s, 4.9, M2).ok
+    assert why(ask(s, 5)) == why(ask(s, 5, M2)) == ("invalid_book", "awaiting_snapshot")
+    assert ask(s, 7).ok and why(ask(s, 8, M2)) == ("invalid_book", "awaiting_snapshot") and ask(s, 9, M2).ok
+    assert ask(s, 9, M2).value.bids == ((4000, 1000),)
+
+
+def test_d2_reconnect_resets_and_late_frames_of_the_old_connection_are_isolated(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.open(10, "c2")
+    late = t.delta(11, 2, d="100.00")
+    t.snap(12, 1, conn="c2")
+    late2 = t.delta(13, 3, d="100.00")
+    t.delta(14, 2, conn="c2")
+    s = store(t)
+    assert ask(s, 9).ok and why(ask(s, 10)) == ("invalid_book", "awaiting_snapshot") and not ask(s, 11).ok
+    assert ask(s, 13).value.bids == ((4000, 1000),) and ask(s, 14).value.bids == ((4000, 1100),)
+    assert {late["raw_ref"], late2["raw_ref"]} <= {r["raw_ref"] for r in s.table("quarantine")}
+
+
+def test_closed_connection_invalidates_when_known(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.add(20, "ws_close", reason="closed_1006")
+    s = store(t)
+    assert ask(s, 19).ok and why(ask(s, 20)) == ("invalid_book", "connection_closed")
+
+
+def test_redundant_subscription_takes_over_without_mixing_deltas(store):
+    t = Books().open(0, "c1", sub="a").open(0, "c2", sub="b")
+    t.snap(1, 1, conn="c1")
+    t.snap(1, 1, conn="c2")
+    t.delta(2, 2, conn="c1")
+    t.delta(2, 2, conn="c2")
+    t.delta(5, 9, conn="c1")
+    s = store(t)
+    assert ask(s, 2).value.lane != ask(s, 5).value.lane
+    assert ask(s, 2).value.bids == ask(s, 5).value.bids == ((4000, 1100),)
+
+
+def test_determined_market_is_closed_not_empty(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.frame(5, {"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
+    t.snap(6, 2, levels={})
+    s = store(t)
+    assert ask(s, 5).ok and why(ask(s, 6)) == ("invalid_book", "book_closed") == why(ask(s, 100))
+
+
+def test_sudden_empty_snapshot_is_not_an_empty_book(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.snap(5, 2, levels={})
+    t.delta(9, 3)
+    s = store(t)
+    assert why(ask(s, 5)) == ("invalid_book", "empty_unexplained")
+    assert ask(s, 9).value.bids == ((4000, 100),) and ask(s, 9).value.asks == ()
+
+
+def test_conflicting_frame_counts_only_once_the_conflict_has_arrived(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2)
+    t.delta(4, 2, d="9.00")
+    s = store(t)
+    assert ask(s, 3).value.bids == ((4000, 1100),) and why(ask(s, 4)) == ("invalid_book", "awaiting_snapshot")
+
+
+def test_exact_redelivery_changes_nothing(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2)
+    t.delta(3, 2, ts_ms=2000)
+    assert ask(store(t), 3).value.bids == ((4000, 1100),)
+
+
+@pytest.mark.parametrize("bad", [{"d": "-99.00"}, {"d": 1}, {"price": "1.0000"}, {"side": "maybe"}, {"d": "9" * 30 + ".00"}])
+def test_impossible_delta_invalidates_only_that_market(store, bad):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.snap(1, 2, M2)
+    t.delta(3, 3, **bad)
+    t.delta(4, 4, M2)
+    t.snap(6, 5)
+    s = store(t)
+    assert why(ask(s, 3)) == ("invalid_book", "awaiting_snapshot") and ask(s, 4, M2).value.bids == ((4000, 1100),) and ask(s, 6).ok
+
+
+def test_oversized_snapshot_is_rejected_without_stopping_the_rebuild(store):
+    t = Books().open(0)
+    t.snap(1, 1, levels={"yes": [["0.4000", "9" * 30]]})
+    t.snap(2, 2)
+    s = store(t)
+    assert not ask(s, 1).ok and ask(s, 2).ok
+
+
+@pytest.mark.parametrize("ts", [None, True, 1.5, "7", 10**30])
+def test_unusable_source_time_is_left_empty(store, ts):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2, ts_ms=ts)
+    v = ask(store(t), 2)
+    assert v.ok and v.value.event_time_ns is None
+
+
+def test_damaged_segment_blocks_until_a_new_snapshot(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.open(30, "c2")
+    t.snap(31, 1, conn="c2")
+    s = store(t, damages=[{"name": "x-3.jsonl", "start_ns": 10 * S, "end_ns": 20 * S}])
+    assert ask(s, 9).ok and why(ask(s, 10)) == why(ask(s, 29)) == ("invalid_book", "damaged_segment")
+    assert why(ask(s, 30)) == ("invalid_book", "awaiting_snapshot") and ask(s, 31).ok
+
+
+def test_damaged_segment_after_the_last_record_still_blocks(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    assert why(ask(store(t, damages=[{"name": "x-3.jsonl", "start_ns": 10 * S, "end_ns": 20 * S}]), 15)) == ("invalid_book", "damaged_segment")
+
+
+def test_damage_of_unknown_extent_refuses_to_build(tmp_path):
+    with pytest.raises(ValueError, match="时段未知"):
+        write_books(Books().open(0).rows, tmp_path / "o", [{"name": "x", "start_ns": None, "end_ns": None}])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_damage_is_placed_by_sequence_even_when_the_clock_stepped_back(store):
+    t = Books().open(55)
+    t.snap(56, 1)
+    t.open(58, "c2")
+    s = store(t, damages=[{"name": "x-3.jsonl", "start_ns": 50 * S, "end_ns": 52 * S}])
+    assert why(ask(s, 57)) == ("invalid_book", "damaged_segment") == why(s.certified_as_of(M1, 57 * S))
+
+
+def test_clock_stepping_back_never_makes_a_frame_visible_early(store):
+    t = Books().open(0)
+    t.snap(10, 1)
+    t.delta(5, 2)
+    s = store(t)
+    assert ask(s, 9).reason and ask(s, 10).value.bids == ((4000, 1100),)
+
+
+def test_one_clock_for_every_kind_of_record(store):
+    """REST 页先在 20 秒收到，其后时钟回拨：盘口与逐笔都不得早于 20 秒可见。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.rest_trades(20, ["A"])
+    t.delta(12, 2)
+    t.trade(12, "B", 1)
+    s = store(t)
+    assert ask(s, 15).value.bids == ((4000, 1000),) and ask(s, 20).value.bids == ((4000, 1100),)
+    assert s.trades_as_of(M1, 15 * S) == () and len(s.trades_as_of(M1, 21 * S)) == 2
+
+
+def test_backfilled_page_out_of_order_does_not_break_partitions(store):
+    t = Books().open(0)
+    t.trade(3700, "A", 1)
+    t.rest_trades(3590, ["H"], path="/historical/trades")
+    t.trade(3701, "B", 2)
+    t.rest_trades(7300, ["I"], path="/historical/trades")
+    assert [x.trade_id for x in store(t).trades_as_of(M1, 10**4 * S)] == ["A", "B"]
+
+
+@pytest.mark.parametrize("raw", ['{"type":"x","v":1e99999999999999999999}', "[" * 200_000, '{"type":"orderbook_delta","sid":1,"seq":2e99999999999999999999}'])
+def test_frame_that_defeats_the_parser_breaks_the_book_not_the_rebuild(store, raw):
+    t = Books().open(0)
+    t.snap(1, 1)
+    bad = t.frame(2, raw)
+    t.snap(3, 2)
+    s = store(t)
+    assert ask(s, 1).ok and not ask(s, 2).ok and ask(s, 3).ok and bad["raw_ref"] in {r["raw_ref"] for r in s.table("quarantine")}
+
+
+def test_subscription_number_too_large_to_store_is_never_a_book(store):
+    t = Books()
+    t.add(0, "ws_open", subscription={"market_tickers": [M1], "use_yes_price": True}, subscription_id="a", book_command_id=1)
+    t.frame(0, {"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 2**64}})
+    t.frame(1, {"type": "orderbook_snapshot", "sid": 2**64, "seq": 1, "msg": {"market_ticker": M1, "yes_dollars_fp": [["0.4000", "1.00"]]}})
+    assert not ask(store(t), 1).ok
+
+
+GOOD = {"market_tickers": [M1], "use_yes_price": True}
+
+
+@pytest.mark.parametrize("bad", [
+    {"subscription": None}, {"subscription": {}}, {"subscription": {**GOOD, "market_tickers": M1}}, {"subscription": {**GOOD, "market_tickers": [M1, None]}},
+    {"subscription": {**GOOD, "market_tickers": []}}, {"subscription": {**GOOD, "use_yes_price": "false"}}, {"subscription": {"market_tickers": [M1]}},
+    {"subscription": GOOD, "subscription_id": ""}, {"subscription": GOOD, "subscription_id": 1}, {"subscription": GOOD, "received_at_ns": None}, {"subscription": GOOD, "received_at_ns": -1},
+])  # fmt: skip
+def test_recorder_metadata_that_cannot_be_trusted_stops_the_rebuild(tmp_path, bad):
+    t = Books()
+    t.add(0, "ws_open", **bad)
+    with pytest.raises(ValueError, match="字段不合法"):
+        write_books(t.rows, tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- D3 逐笔 ----
+
+
+def test_d3_same_time_price_size_with_two_ids_plus_a_repeat_is_two_trades(store):
+    t = Books().open(0)
+    t.trade(5, "A", 1)
+    t.trade(5, "B", 2)
+    t.trade(6, "A", 3, ts_ms=5000)
+    t.rest_trades(7, ["A"])
+    s = store(t)
+    got = s.trades_as_of(M1, 100 * S)
+    assert [(x.trade_id, x.available_at_ns) for x in got] == [("A", 5 * S), ("B", 5 * S + 1)]  # 同一纳秒收到的，按采集次序推迟 1 纳秒
+    assert len(list(s.table("trade_evidence"))) == 4
+
+
+def test_trade_disputed_later_was_visible_before_the_dispute(store):
+    t = Books().open(0)
+    t.trade(5, "A", 1)
+    t.trade(9, "A", 2, price="0.4200")
+    s = store(t)
+    assert len(s.trades_as_of(M1, 8 * S)) == 1 and s.trades_as_of(M1, 9 * S) == ()
+
+
+def test_same_trade_id_in_two_markets_is_disputed_in_both(store):
+    t = Books().open(0)
+    t.trade(5, "A", 1)
+    t.trade(9, "A", 2, m=M2)
+    s = store(t)
+    assert len(s.trades_as_of(M1, 8 * S)) == 1 and s.trades_as_of(M1, 9 * S) == s.trades_as_of(M2, 9 * S) == ()
+
+
+def test_trade_frame_conflict_withdraws_only_from_when_it_is_known(store):
+    t = Books().open(0)
+    t.trade(5, "A", 1)
+    t.trade(9, "B", 1)
+    t.rest_trades(12, ["A"])
+    s = store(t)
+    ids = lambda at: [x.trade_id for x in s.trades_as_of(M1, at * S)]  # noqa: E731
+    assert (ids(8), ids(9), ids(12)) == (["A"], [], ["A"])
+
+
+def test_backfilled_trades_have_no_visible_time(store):
+    t = Books().open(0)
+    t.rest_trades(7, ["A"], path="/historical/trades")
+    s = store(t)
+    assert s.trades_as_of(M1, 100 * S) == () and [r["visibility_tier"] for r in s.table("trade_evidence")] == ["V3"]
+
+
+@pytest.mark.parametrize("bad", [{"ts_ms": 123.5}, {"ts_ms": True}, {"ts_ms": None}, {"ts_ms": "5"}, {"ts_ms": 10**30}, {"count": "9" * 30}, {"price": "x"}, {"m": "\ud800"}, {"trade_id": "\ud800"}])
+def test_bad_trade_is_quarantined_between_good_ones(store, bad):
+    t = Books().open(0)
+    t.trade(1, "A", 1)
+    row = t.trade(2, **{"trade_id": "X", "seq": 2, **bad})
+    t.trade(3, "B", 3)
+    s = store(t)
+    assert [x.trade_id for x in s.trades_as_of(M1, 9 * S)] == ["A", "B"]
+    assert row["raw_ref"] in {r["raw_ref"] for r in s.table("quarantine")}
+
+
+def test_block_trades_are_marked_and_since_bounds_the_window(store):
+    t = Books().open(0)
+    t.trade(1, "A", 1)
+    t.trade(2, "B", 2, is_block_trade=True)
+    s = store(t)
+    assert [x.is_block_trade for x in s.trades_as_of(M1, 9 * S)] == [False, True]
+    assert [x.trade_id for x in s.trades_as_of(M1, 9 * S, since_ns=2 * S)] == ["B"]
+
+
+# ---- D5 方向 ----
+
+
+def test_d5_native_no_bid_and_unified_axis_give_one_and_the_same_book(store):
+    """NO 买 0.37 即 YES 卖 0.63；统一轴订阅直接报 0.63，不得再次反转。"""
+    t = Books().open(0, "c1", sub="a", unified=False).open(0, "c2", sub="b", unified=True)
+    yes = [["0.6000", "3.00"]]
+    t.snap(1, 1, conn="c1", levels={"yes": yes, "no": [["0.3700", "4.00"]]})
+    t.snap(1, 1, conn="c2", levels={"yes": yes, "no": [["0.6300", "4.00"]]})
+    t.delta(2, 2, conn="c1", side="no", price="0.3700", d="1.50")
+    t.delta(2, 2, conn="c2", side="no", price="0.6300", d="1.50")
+    t.add(3, "ws_close", "c1", reason="x")
+    s = store(t)
+    native, unified = ask(s, 2).value, ask(s, 3).value
+    assert native.lane != unified.lane
+    assert (native.bids, native.asks) == (unified.bids, unified.asks) == (((6000, 300),), ((6300, 550),))
+    rows = [(r["book_side"], r["yes_price_e4"], r["source_price_scale"], r["price_raw"]) for r in s.table("book_deltas")]
+    assert rows == [("ask", 6300, "no_leg", "0.3700"), ("ask", 6300, "yes_leg", "0.6300")]
+
+
+# ---- 事后判定与撮合 ----
+
+
+def test_matching_refuses_a_book_later_shown_wrong_while_the_strategy_still_saw_it(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.snap(10, 2, levels={"yes": [["0.4000", "7.00"]], "no": LEVELS["no"]})
+    t.delta(12, 3)
+    s = store(t)
+    assert ask(s, 5).value.bids == ((4000, 1000),)
+    assert why(s.certified_as_of(M1, 5 * S)) == ("invalid_book", "snapshot_mismatch")
+    assert s.certified_as_of(M1, 11 * S).value.bids == ((4000, 700),)
+    assert why(s.certified_as_of(M1, 12 * S)) == ("invalid_book", "unproven_tail")
+
+
+def test_matching_checks_the_very_subscription_whose_book_it_uses(store):
+    """a 路事后证明有错，b 路始终可信：撮合改用 b 路的簿，不能拿 b 路的结论为 a 路担保。"""
+    t = Books().open(0, "c1", sub="a").open(0, "c2", sub="b")
+    t.snap(1, 1, conn="c1")
+    t.snap(1, 1, conn="c2", levels={"yes": [["0.4000", "7.00"]]})
+    t.snap(10, 2, conn="c1", levels={"yes": [["0.4000", "7.00"]]})
+    t.snap(10, 2, conn="c2", levels={"yes": [["0.4000", "7.00"]]})
+    s = store(t)
+    assert ask(s, 5).value.bids == ((4000, 1000),) and s.certified_as_of(M1, 5 * S).value.bids == ((4000, 700),)
+
+
+def path(s, a=-1, b=1000, m=M1):
+    return [(c.cause or c.book.bids, c.exchange_at_ns, c.available_at_ns) for c in s.exchange_changes(m, a * S, b * S)]
+
+
+def test_exchange_line_orders_by_source_time_and_dates_a_gap_from_the_last_proof(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2, ts_ms=4000)
+    t.delta(6, 3, ts_ms=4500)
+    t.delta(9, 5, ts_ms=8000)
+    t.snap(12, 6)
+    t.delta(20, 7, M2)
+    s = store(t)
+    assert path(s) == [
+        (((4000, 1000),), None, 1 * S),
+        (((4000, 1100),), 4 * S, 5 * S),
+        ("sequence_gap", 4_500_000_000, 9 * S),
+        (((4000, 1000),), None, 12 * S),
+        ("unproven_tail", 20 * S, 20 * S + 1),
+    ]
+    every = list(s.exchange_changes(M1, -S, 1000 * S))
+    assert [c.seq for c in every] == [0, 1, 2, 3, 4] and list(s.exchange_changes(M1, 4 * S, 5 * S)) == every[1:3]
+    assert {c.exchange_precision_ns for c in every if c.book and c.exchange_at_ns} == {10**6}
+
+
+def test_exchange_line_omits_the_whole_stretch_a_snapshot_disproved(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    t.snap(10, 3, levels={"yes": [["0.4000", "7.00"]]})
+    t.delta(12, 4)
+    t.delta(13, 5, M2)
+    s = store(t)
+    assert [x[0] for x in path(s)] == [((4000, 700),), ((4000, 800),), "unproven_tail"]
+
+
+def test_disproof_within_the_same_nanosecond_or_after_a_clock_step_still_disproves(store):
+    right = {"yes": [["0.4000", "7.00"]], "no": LEVELS["no"]}
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(10, 2)
+    t.snap(10, 3, levels=right)
+    t.delta(20, 4, M2)
+    assert path(store(t))[0][0] == ((4000, 700),)
+    t = Books().open(0, "c1", sub="a").open(0, "c2", sub="b")
+    t.snap(1, 1)
+    t.delta(20, 1, M2, "c2")  # b 路，随后时钟回拨
+    t.delta(11, 2)
+    t.snap(12, 3, levels=right)
+    t.delta(30, 4, M2)
+    s = store(t)
+    assert path(s)[0][0] == ((4000, 700),) and {why(s.certified_as_of(M1, at * S)) for at in (5, 12, 19)} == {("invalid_book", "snapshot_mismatch")}
+
+
+def test_exchange_line_uses_the_longest_proven_subscription_only(store):
+    t = Books().open(0, "c1", sub="a").open(0, "c2", sub="b")
+    t.snap(1, 1, conn="c1")
+    t.snap(1, 1, conn="c2")
+    t.add(3, "ws_close", "c1", reason="x")
+    t.delta(8, 2, conn="c2")
+    t.delta(9, 3, M2, conn="c2")
+    assert [x[0] for x in path(store(t))] == [((4000, 1000),), ((4000, 1100),), "unproven_tail"]
+
+
+def test_exchange_line_ends_when_any_subscription_learns_the_market_closed(store):
+    t = Books().open(0, "c1", sub="a").open(0, "c2", sub="b")
+    t.snap(1, 1, conn="c1")
+    t.snap(1, 1, conn="c2")
+    t.frame(5, {"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}}, "c1")
+    t.snap(6, 2, levels={}, conn="c1")
+    t.delta(8, 2, conn="c2")
+    t.delta(9, 3, M2, conn="c2")
+    s = store(t)
+    assert path(s) == [(((4000, 1000),), None, S + 1), ("book_closed", 6 * S, 6 * S)] and why(ask(s, 8)) == ("invalid_book", "book_closed")
+
+
+def test_exchange_line_of_a_closed_or_crossed_or_unknown_market(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2, price="0.5500")
+    t.delta(3, 3, price="0.5500", d="-1.00")
+    t.frame(5, {"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
+    t.snap(6, 4, levels={})
+    s = store(t)
+    assert [x[0] for x in path(s)] == [((4000, 1000),), "crossed_book", ((4000, 1000),), "book_closed"] and path(s, m="SYN-X") == []
+
+
+def test_update_times_cover_every_change_of_the_answer(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(2, 2)
+    t.delta(5, 4, M2)
+    t.snap(6, 5)
+    s = store(t)
+    assert s.update_times(M1, 0, 100 * S) == (0, S, 2 * S, 5 * S, 6 * S) and s.update_times(M1, S, 5 * S) == (S, 2 * S)
+
+
+# ---- 性质：随机流 ----
+
+
+def noisy(seed):
+    """两路冗余、两个市场，随机注入断号、重复、冲突、非法增量、错误快照、断线、清空、判定与逐笔。"""
+    r, t, truth = random.Random(seed), Books(), {m: {("yes", "0.4000"): 1000, ("no", "0.5000"): 500} for m in (M1, M2)}
+    lanes, at, n = {"a": None, "b": None}, 0.0, 0
+    text = lambda x: f"{x // 100}.{x % 100:02d}"  # noqa: E731
+    levels = lambda m, off=0: {s: [[p, text(c + off)] for (k, p), c in truth[m].items() if k == s and c + off > 0] for s in ("yes", "no")}  # noqa: E731
+    for step in range(160):
+        at += r.choice([0, 0, 0.5, 1, 3])
+        for sub, c in lanes.items():
+            if c is None or r.random() < 0.03:
+                n += 1
+                if c and r.random() < 0.5:
+                    t.add(at, "ws_close", c["conn"], reason="x")
+                c = lanes[sub] = {"conn": f"c{n}", "seq": 0, "tseq": 0, "due": [M1, M2]}
+                t.open(at, c["conn"], sub=sub)
+        m = r.choice((M1, M2))
+        side, price = r.choice([("yes", "0.4000"), ("yes", "0.3900"), ("no", "0.5000"), ("no", "0.4900")])
+        change = r.choice([100, 250, -100])
+        if truth[m].get((side, price), 0) + change < 0:
+            change = 100
+        truth[m][side, price] = truth[m].get((side, price), 0) + change
+        for c in lanes.values():
+            x = r.random()
+            c["seq"] += 2 if x < 0.02 else 1
+            sent = t.delta(at, c["seq"], m, c["conn"], text(change) if change > 0 else "-" + text(-change), price, side) if x > 0.05 else t.delta(at, c["seq"], m, c["conn"], "-999.00")
+            if r.random() < 0.02:
+                t.frame(at, sent["raw"], c["conn"])
+            if r.random() < 0.02:
+                t.delta(at, c["seq"], m, c["conn"], "3.00")
+            if c["due"] or r.random() < 0.08:
+                k = c["due"].pop() if c["due"] else r.choice((M1, M2))
+                c["seq"] += 1
+                t.snap(at, c["seq"], k, c["conn"], {} if r.random() < 0.05 else levels(k, 100 if r.random() < 0.1 else 0))
+            if r.random() < 0.15:
+                c["tseq"] += r.choice([0, 1, 1, 1])
+                t.trade(at, f"T{step // 3}", max(c["tseq"], 1), m if r.random() < 0.1 else M1, c["conn"], count=r.choice(["2.00", "2.00", "2.00", "3.00"]), ts_ms=1)
+        if r.random() < 0.004:
+            t.frame(at, {"type": "market_lifecycle_v2", "sid": 3, "seq": step + 1, "msg": {"market_ticker": m, "event_type": "determined"}}, lanes["a"]["conn"])
+    return t
+
+
+def everything(s, at):
+    return [ask(s, at, m, age) for m in (M1, M2) for age in (None, 2)] + [s.trades_as_of(m, int(at * S) + TIES) for m in (M1, M2)]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_rewriting_the_future_never_changes_the_past(store, seed):
+    t = noisy(seed)
+    full = store(t)
+    times = sorted({r["received_at_ns"] / S for r in t.rows})
+    r = random.Random(seed)
+    for cut in r.sample(times, 6):
+        known = [x for x in t.rows if x["received_at_ns"] <= cut * S]
+        other = noisy(seed + 1000).rows  # 换成另一条完全不同的后续
+        later = [{**x, "ingest_seq": len(known) + i, "raw_ref": f"o:{i}", "received_at_ns": x["received_at_ns"] + int(cut * S) + 10**6} for i, x in enumerate(other)]
+        alone, changed = store(t, rows=known), store(t, rows=known + later)
+        for at in [x for x in times if x <= cut][-25:]:
+            assert everything(full, at) == everything(alone, at) == everything(changed, at)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_exchange_line_agrees_with_the_certified_view(store, seed):
+    """同一路上，交易所线给出的每份簿都出现在事后有效的时段内，失效之后没有遗漏恢复。"""
+    s = store(noisy(seed))
+    for m in (M1, M2):
+        changes = list(s.exchange_changes(m, -S, 10**9 * S))
+        assert [c.seq for c in changes] == list(range(len(changes)))
+        assert all(a.book or b.book for a, b in zip(changes, changes[1:]))
+        for c in changes:
+            if c.book:
+                seen = s.certified_as_of(m, c.available_at_ns)  # 空快照事后由增量证实仍在交易的，当时不可用，事后可用
+                assert (seen.ok or seen.detail == "empty_unexplained") and c.book.changed_at_ns == c.available_at_ns
+            else:
+                assert c.exchange_at_ns <= c.available_at_ns
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_every_usable_book_equals_an_independent_fold_of_its_own_connection(store, seed):
+    t = noisy(seed)
+    s, by_ref, usable = store(t), {r["raw_ref"]: r for r in t.rows}, 0
+    for at in sorted({r["received_at_ns"] / S for r in t.rows}):
+        for m in (M1, M2):
+            a = ask(s, at, m)
+            if not a.ok:
+                continue
+            usable += 1
+            base, last = by_ref[a.value.snapshot_ref], by_ref[a.evidence_id]
+            assert base["connection_instance_id"] == last["connection_instance_id"]
+            book, seqs = {}, set()
+            for rec in t.rows[base["ingest_seq"] : last["ingest_seq"] + 1]:
+                msg = json.loads(rec["raw"]) if rec["kind"] == "ws_frame" and rec["connection_instance_id"] == base["connection_instance_id"] else {}
+                if msg.get("sid") != 1 or msg["seq"] in seqs:
+                    continue
+                seqs.add(msg["seq"])
+                if msg["msg"]["market_ticker"] != m:
+                    continue
+                if msg["type"] == "orderbook_snapshot":
+                    book = {(k, p): round(float(c) * 100) for k in ("yes", "no") for p, c in msg["msg"].get(f"{k}_dollars_fp", [])}
+                else:
+                    key = msg["msg"]["side"], msg["msg"]["price_dollars"]
+                    book[key] = book.get(key, 0) + round(float(msg["msg"]["delta_fp"]) * 100)
+            want = lambda k: {(round(float(p) * 10**4) if k == "yes" else 10**4 - round(float(p) * 10**4), c) for (x, p), c in book.items() if x == k and c}  # noqa: E731
+            assert set(a.value.bids) == want("yes") and set(a.value.asks) == want("no")
+            assert seqs == set(range(min(seqs), max(seqs) + 1))  # 所依据的一段没有断号
+    assert usable > 50
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_final_trades_agree_with_the_single_merge_path(store, seed):
+    t = noisy(seed)
+    facts = merge_trades(t.rows, judge_frames(ordered(t.rows))).facts
+    facts = dict(facts() if callable(facts) else facts)
+    s = store(t)
+    got = {x.trade_id: (x.yes_price_e4, x.count_e2) for m in (M1, M2) for x in s.trades_as_of(m, 10**18)}
+    assert got == {k[2]: (f["yes_price_e4"], f["count_e2"]) for k, f in facts.items()} and got
+
+
+# ---- 标准层输出 ----
+
+
+def test_same_input_gives_identical_bytes_whatever_the_order_of_reading(tmp_path):
+    t = noisy(3)
+    shuffled = t.rows[:]
+    random.Random(1).shuffle(shuffled)
+    a, b = (write_books(rows, tmp_path / n) for rows, n in ((t.rows, "a"), (shuffled, "b")))
+    assert a == b and a["files"]
+    files = sorted(p.relative_to(tmp_path / "a") for p in (tmp_path / "a").rglob("*") if p.is_file())
+    assert files and all((tmp_path / "a" / f).read_bytes() == (tmp_path / "b" / f).read_bytes() for f in files)
+
+
+def test_answers_carry_across_hourly_partitions(store):
+    t = Books().open(3590)
+    t.snap(3595, 1)
+    t.delta(3605, 2)
+    t.snap(3605, 3, M2)
+    t.delta(7300, 4, M2)
+    s = store(t)
+    assert ask(s, 3604).value.bids == ((4000, 1000),) and ask(s, 7300, max_age=1).value.bids == ((4000, 1100),)
+    assert {f.split("/")[-2] for f in s.manifest["files"] if f.startswith("book_deltas/")} == {"hour=01", "hour=02"}
+
+
+def test_tampered_or_missing_file_is_refused(tmp_path):
+    t = Books().open(0)
+    t.snap(1, 1)
+    out = tmp_path / "o"
+    m = write_books(t.rows, out)
+    target = out / next(f for f in m["files"] if f.startswith("book_snapshots/"))
+    data = target.read_bytes()
+    target.chmod(0o600)
+    target.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(StoreInvalid):
+        BookStore(out)
+    target.unlink()
+    with pytest.raises(StoreInvalid):
+        BookStore(out)
+
+
+def test_query_for_another_environment_or_kind_is_refused(store):
+    s = store(Books().open(0))
+    with pytest.raises(ValueError):
+        s.as_of(("prod", "book", M1), 0, max_age_ns=None)
+    assert s.as_of(("synthetic", "forecast", M1), 0, max_age_ns=None).reason == "unsupported"
+    for wrong in ({"max_age_ns": -1}, {"max_age_ns": None, "min_tier": "V3"}):
+        with pytest.raises(ValueError):
+            s.as_of(("synthetic", "book", M1), 0, **wrong)
+
+
+def test_failed_build_leaves_nothing_behind(tmp_path):
+    t = Books().open(0)
+    t.snap(1, 1)
+    with pytest.raises(ValueError):
+        write_books([*t.rows, {**t.rows[-1], "ingest_seq": 99, "environment": "demo"}], tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_command_line_builds_from_sealed_segments_and_never_overwrites(tmp_path, capsys):
+    t = Books().open(1)
+    t.snap(2, 1)
+    t.delta(3, 2)
+    data, out = tmp_path / "data", tmp_path / "out"
+    with SegmentStore(data, environment="synthetic") as store:
+        for i, r in enumerate(t.rows):
+            store.append({k: v for k, v in r.items() if k not in ("ingest_seq", "raw_ref", "environment")})
+            if i == 2:
+                store.seal()
+    assert main(["--data-dir", str(data), "--out", str(out)]) == 0
+    s = BookStore(out)
+    a = ask(s, 3)
+    assert a.value.bids == ((4000, 1100),) and a.evidence_id.split(":")[0] in s.manifest["segments"] and len(s.manifest["segments"]) == 2
+    assert pq.read_table(out / next(f for f in s.manifest["files"] if f.startswith("book_deltas/"))).num_rows == 1
+    assert main(["--data-dir", str(data), "--out", str(out)]) == 1 and "不覆盖" in capsys.readouterr().err
+    assert main(["--data-dir", str(data), "--out", str(data / "sealed" / "x")]) == 1

@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import json
+import tracemalloc
 from http import HTTPStatus
 from pathlib import Path
 
@@ -7,8 +9,9 @@ import pytest
 from helpers import Tape, delta, http_server, snapshot
 from websockets.asyncio.server import serve
 
+from kqr.core.canonical import sha256
 from kqr.ingest.rest import RequestRefused
-from kqr.ingest.segments import SegmentStore
+from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
 from kqr.standard.continuity import Continuity, judge_frames, ordered, rebuild
 from kqr.standard.trades import merge_trades
@@ -157,14 +160,49 @@ def stored(tmp_path, *frames, rest=None):
             s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets/trades", "received_at_ns": 2, "raw": json.dumps(rest)})
         s.seal()
         rows = list(s.records())
-    a, b = merge_trades(rows), merge_trades(rows[::-1])
-    assert a == b  # 正反序一致
-    return {k[2]: v for k, v in a.facts.items()}, a
+    a = merge_trades(rows)
+    for other in (merge_trades(rows[::-1]), merge_trades(rows, batch=1)):  # 正反序一致，与批大小无关
+        assert list(other.facts()) == list(a.facts()) and other.evidence_sha256 == a.evidence_sha256 and other.conflicts == a.conflicts
+    return {k[2]: v for k, v in a.facts()}, a
 
 
 def test_d3_trades_counted_once_across_transports(tmp_path):
     facts, m = stored(tmp_path, trade("t1", 1), trade("t2", 2), rest=REST_T1)
-    assert set(facts) == {"t1", "t2"} and len(m.evidence) == 3 and not m.conflicts and not m.affected_subscriptions
+    assert set(facts) == {"t1", "t2"} and m.evidence_count == 3 and not m.conflicts and not m.affected_subscriptions
+
+
+def test_escaped_trade_type_is_still_a_trade(tmp_path):
+    with SegmentStore(tmp_path, environment="synthetic") as s:
+        s.append({"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "c1", "received_at_ns": 1, "raw": json.dumps(trade("t1", 1)).replace('"trade"', '"tr\\u0061de"')})
+        s.seal()
+        assert len(list(merge_trades(list(s.records())).facts())) == 1
+
+
+def test_trade_merge_memory_does_not_grow_with_trades():
+    """成交与证据都不得留在内存里：每多一笔只允许增加排序批次的读取缓冲，远低于一笔成交本身。"""
+
+    def peak(n):
+        def records():
+            for i in range(n):
+                tid, price = f"t{i * 7919 % n:06}", "0.5500" if i % 1000 else "0.5600"
+                for lane in (0, 1):  # 两路冗余；每千笔有一笔两路内容不同
+                    raw = json.dumps(trade(tid, i + 1, price=price if lane else "0.5500"))
+                    yield {"kind": "ws_frame", "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": f"c{lane}", "received_at_ns": 1,
+                           "ingest_seq": 2 * i + lane, "raw_ref": f"r:{2 * i + lane}", "raw": raw, "raw_sha256": sha256(raw)}  # fmt: skip
+
+        gc.collect()
+        tracemalloc.start()
+        m = merge_trades(records, batch=1000)
+        ids = 0
+        for (_, _, tid), fact in m.facts():
+            ids += 1
+            assert fact["yes_price_e4"] == 5500
+        top = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert ids == n - n // 1000 and m.evidence_count == 2 * n and len(m.conflicts) == 2 * (n // 1000)
+        return top
+
+    assert (peak(6000) - peak(2000)) / 4000 < 150
 
 
 def test_g1_05_conflicting_frames_certify_nothing(tmp_path):
@@ -175,7 +213,7 @@ def test_g1_05_conflicting_frames_certify_nothing(tmp_path):
 
 def test_g1_05_independent_rest_evidence_still_certifies(tmp_path):
     facts, m = stored(tmp_path, trade("t1", 1, price="0.9900"), trade("t2", 1), rest=REST_T1)
-    assert set(facts) == {"t1"} and facts["t1"]["yes_price_e4"] == 5500 and len(m.evidence) == 3 and len(m.conflicts) == 2
+    assert set(facts) == {"t1"} and facts["t1"]["yes_price_e4"] == 5500 and m.evidence_count == 3 and len(m.conflicts) == 2
 
 
 def test_g1_03_same_trade_id_in_another_market_is_quarantined(tmp_path):
@@ -401,7 +439,7 @@ def test_a6_ws_redirect_refused(tmp_path):
         async def go():
             async with serve(lambda ws: None, "127.0.0.1", 0, process_request=redirect) as srv:
                 s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1])
-                with s:
+                with s, pytest.raises(CaptureStopped, match="handshake_302"):
                     await asyncio.wait_for(r.run(max_connections=1), 10)
 
         asyncio.run(go())
@@ -543,7 +581,122 @@ def test_g1_06_other_channel_error_only_degrades(tmp_path):
     assert degraded == {"trade": "rejected_10", "market_lifecycle_v2": "rejected_10"} and reasons(rows) == ["closed_1000"]
 
 
+def test_g1_41_partial_degradation_is_visible_retried_and_recovers(tmp_path, capsys):
+    """同一连接上 M1 正常、M2 长时无快照后恢复，成交频道先被拒后接受：不重连，M2 的缺口如实保留。"""
+    asked = {"trade": 0, "M2": 0}
+
+    async def go():
+        async def handler(ws):
+            seq = 0
+            async for text in ws:
+                c = json.loads(text)
+                p = c["params"]
+                if c["cmd"] == "subscribe" and p["channels"] == ["trade"]:
+                    asked["trade"] += 1
+                    ok = asked["trade"] > 2
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": "trade", "sid": 7}} if ok else {"id": c["id"], "type": "error", "msg": {"code": 10}}))
+                elif c["cmd"] == "subscribe":
+                    book = p["channels"] == ["orderbook_delta"]
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": p["channels"][0], "sid": 1 if book else 9}}))
+                    if book:
+                        seq += 1
+                        await ws.send(json.dumps(snapshot(seq, M1)))
+                elif M2 in p["market_tickers"]:
+                    asked["M2"] += 1
+                    if asked["M2"] > 4:
+                        seq += 1
+                        await ws.send(json.dumps(snapshot(seq, M2)))
+
+        async with serve(handler, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], snapshot_timeout_s=0.05, degraded_retry_s=0.05)
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(8):
+                while asked["trade"] < 3 or r._down or asked["M2"] < 5 or r.state.markets[M2].book is None:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            s.close()
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path).records())
+    assert sum(r["kind"] == "ws_open" for r in rows) == 1
+    events = [r["event"] for r in rows if r["kind"] == "ws_event"]
+    assert sorted(set(events)) == ["channel_degraded", "channel_recovered", "snapshot_abandoned", "snapshot_recovered"] and events.count("snapshot_recovered") == events.count("channel_recovered") == 1
+    alerts = [json.loads(x) for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+    assert sorted(x["alert"] for x in alerts) == ["channel_degraded", "channel_recovered", "markets_degraded", "snapshot_recovered"]
+    assert [M2 in x["reason"] and M1 not in x["reason"] for x in alerts if x["alert"] == "markets_degraded"] == [True]
+    first = next(r["received_at_ns"] for r in rows if "orderbook_snapshot" in r.get("raw", "") and M2 in r["raw"])
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"])
+    assert not any(r["state"] == "valid" and r["start_ns"] < first for r in out if r["market"] == M2)
+
+
 def test_backoff_is_capped_without_huge_powers(tmp_path):
     s, r = recorder(tmp_path, 1, max_delay_s=2.0)
     with s:
         assert 1.0 <= r._backoff(10**9) <= 2.0
+
+
+OK = {"type": "ok", "seq": 1}
+LISTED = [{"channel": "orderbook_delta", "sid": 1}, {"channel": "trade", "sid": 7}]
+
+
+@pytest.mark.parametrize("reply,listed,recovers", [
+    (lambda i: {**OK, "id": i, "sid": 7}, None, True),
+    (lambda i: {"type": "ok", "id": i}, LISTED, True),
+    (lambda i: {"type": "error", "id": i, "msg": {"code": 6}}, LISTED, True),
+    (lambda i: {**OK, "id": i, "sid": [7]}, LISTED, True),
+    (lambda i: {"type": "ok", "id": i}, LISTED[:1], False),
+    (lambda i: {"type": "ok", "id": i}, [{"channel": "trade", "sid": True}, {"channel": ["trade"], "sid": 7}, "x"], False),
+    (lambda i: {"type": "ok", "id": i}, {"channel": "trade"}, False),
+    (lambda i: {**OK, "id": i, "sid": 1}, LISTED[:1], False),
+    (lambda i: {**OK, "id": 999, "sid": 7}, LISTED, False),
+    (lambda i: {**OK, "id": [i], "sid": 7}, LISTED, False),
+    (lambda i: {"type": "subscribed", "id": i, "msg": {"channel": "trade", "sid": [7]}}, LISTED, False),
+    (lambda i: {"type": "subscribed", "id": i, "msg": {"channel": "trade", "sid": 1}}, LISTED, False),
+], ids=["ok带标识", "ok无标识而已列出", "旧错误码而已列出", "坏标识而已列出", "未列出", "列表不合格", "列表不是数组", "标识是盘口的", "错ID", "坏ID", "确认坏标识", "确认用盘口标识"])  # fmt: skip
+def test_g1_41_lost_first_acknowledgement(tmp_path, capsys, reply, listed, recovers):
+    """首次确认丢失而服务端已订阅。能判明才恢复，恰好报一次；判不明就保持降级继续重试。盘口始终是同一条连接。"""
+    tries, lists = [], []
+
+    async def go():
+        async def handler(ws):
+            async for text in ws:
+                c = json.loads(text)
+                if c["cmd"] == "list_subscriptions":
+                    lists.append(c["id"])
+                    await ws.send(json.dumps({"id": c["id"], "type": "ok", "msg": listed}))
+                elif c["cmd"] == "subscribe" and c["params"]["channels"] == ["trade"]:
+                    tries.append(c["id"])
+                    if len(tries) > 1:
+                        for _ in range(2):  # 同一回应送达两次
+                            await ws.send(json.dumps(reply(c["id"])))
+                elif c["cmd"] == "subscribe":
+                    book = c["params"]["channels"] == ["orderbook_delta"]
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": c["params"]["channels"][0], "sid": 1 if book else 9}}))
+                    if book:
+                        await ws.send(json.dumps(snapshot(1, M1)))
+                        await ws.send(json.dumps(snapshot(2, M2)))
+
+        async with serve(handler, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], ack_timeout_s=0.05, degraded_retry_s=0.02)
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(8):
+                while len(tries) < (2 if recovers else 4) or recovers and r._down:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.15)
+            assert bool(r._down) is not recovers
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            s.close()
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path).records())
+    events = [r["event"] for r in rows if r["kind"] == "ws_event" and r["event"].startswith("channel_")]
+    assert sum(r["kind"] == "ws_open" for r in rows) == 1 and events.count("channel_recovered") == recovers and events[0] == "channel_degraded"
+    alerts = [json.loads(x)["alert"] for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+    assert alerts == ["channel_degraded"] + ["channel_recovered"] * recovers
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"])
+    if '"seq": 1, "id"' in json.dumps(reply(1)) and '"sid": 1' in json.dumps(reply(1)):
+        return  # 这条回应自称占用盘口的 1 号序号，与快照冲突，盘口理应失效重取
+    assert {s["cause"] for s in out} <= {None, "not_connected", "awaiting_snapshot", "connection_closed"} and any(s["state"] == "valid" for s in out)

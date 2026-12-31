@@ -5,6 +5,7 @@ import signal
 import pytest
 from helpers import child
 
+import kqr.ingest.segments as segments
 from kqr.ingest.segments import SegmentStore, StoreFailed
 
 
@@ -112,8 +113,8 @@ def test_a2b_power_loss_tail_is_cut_and_original_kept(tmp_path, tail):
 
 def test_flush_syncs_before_returning(tmp_path, monkeypatch):
     s, synced = open_store(tmp_path), []
-    real = os.fsync
-    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(os.fstat(fd).st_size), real(fd)))
+    real = segments.sync
+    monkeypatch.setattr(segments, "sync", lambda fd: (synced.append(os.fstat(fd).st_size), real(fd)))
     s.append(note(0))
     s.flush()
     assert synced[-1] == s._path.stat().st_size > 0
@@ -127,7 +128,7 @@ def test_write_failure_stops_capture(tmp_path, monkeypatch):
     def full(fd):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(os, "fsync", full)
+    monkeypatch.setattr(segments, "sync", full)
     with pytest.raises(StoreFailed):
         s.flush()
     monkeypatch.undo()

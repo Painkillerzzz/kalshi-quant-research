@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, adopted_segment, read_regular
+from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, adopted_segment, read_regular, segment_names
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -57,7 +57,7 @@ def registered(manifest: Path) -> dict[str, dict]:
 @dataclass(frozen=True)
 class Evidence:
     reader: SegmentReader
-    files: dict[str, str]  # 本次快照的必需文件 → 摘要
+    files: dict[str, str]  # 本次快照的必需文件 → 摘要。段一律记原文名与原文摘要，与是否压缩存放无关
     unregistered: list[str]  # 已封但尚未登记的段：封段与登记之间中断，或列目录时刚封好。下次启动会接管
 
 
@@ -79,7 +79,7 @@ def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str]
                 raise StoreFailed(f"接管原件 {n} 已受损，无法核对；原件须保留")
         if segment is None and first <= following:
             continue
-        now = {p.stem for p in (root / "sealed").glob("*.jsonl")} if now is None else now
+        now = segment_names(root) if now is None else now
         if segment is not None and segment not in now:
             raise StoreFailed(f"接管原件 {n} 的有效内容没有对应的已封段，段已缺失；原件须保留")
         if first > following and now == set(reader.segments):

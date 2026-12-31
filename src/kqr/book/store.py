@@ -1,0 +1,243 @@
+"""盘口标准层的只读查询，实现 types.BookView。
+
+每个答案由决策时刻之前的行折叠而来，之后的行只被读入，不参与任何结论。
+"""
+
+import hashlib
+import json
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
+from kqr.book.types import Book, BookChange, PublicTrade
+from kqr.core.canonical import digest
+from kqr.core.visibility import Answer
+
+
+class StoreInvalid(RuntimeError):
+    pass
+
+
+class _Series:
+    """按可见时刻排列的行。"""
+
+    def __init__(self, rows: list[dict]):
+        self.rows = rows
+        self.times = [r["available_at_ns"] for r in rows]
+
+    def upto(self, at: int) -> int:
+        return bisect_right(self.times, at)
+
+
+class _LaneBook:
+    """一路订阅中的一个市场。"""
+
+    def __init__(self, lane: str, states: list[dict], snapshots: list[dict], deltas: list[dict], certified: list[dict], proofs: list[int]):
+        self.lane, self.states, self.proofs = lane, _Series(states), proofs
+        self.events = _Series(sorted(snapshots + deltas, key=lambda r: r["ingest_seq"]))
+        self.bases = [i for i, r in enumerate(self.events.rows) if "levels" in r]
+        self.certified = certified
+        self._starts = [s["start_ns"] for s in certified]
+        self._done, self._levels = 0, {}  # 上次折叠到的位置与结果。向后查询时接着折叠，结果与从快照重算相同
+
+    def state(self, at: int) -> dict | None:
+        n = self.states.upto(at)
+        return self.states.rows[n - 1] if n else None
+
+    def certificate(self, at: int) -> dict | None:
+        n = bisect_right(self._starts, at)
+        return self.certified[n - 1] if n and at < self.certified[n - 1]["end_ns"] else None
+
+    def book(self, at: int) -> tuple[Book, str]:
+        return self.fold(self.events.upto(at), at)
+
+    def fold(self, n: int, at: int) -> tuple[Book, str]:
+        """前 n 条快照与增量之后的簿，自最近一份快照起算。"""
+        base = self.bases[bisect_left(self.bases, n) - 1]
+        start = self._done if base < self._done <= n else base
+        levels = self._levels if start != base else {}
+        for r in self.events.rows[start:n]:
+            if "levels" in r:
+                levels = {(x["book_side"], x["yes_price_e4"]): x["count_e2"] for x in r["levels"]}
+            else:
+                key = r["book_side"], r["yes_price_e4"]
+                levels[key] = levels.get(key, 0) + r["count_e2"]
+                if not levels[key]:
+                    del levels[key]
+        self._done, self._levels = n, levels
+        last = self.events.rows[n - 1]
+        side = lambda name: ((p, c) for (s, p), c in levels.items() if s == name)  # noqa: E731
+        book = Book(tuple(sorted(side("bid"), reverse=True)), tuple(sorted(side("ask"))), last["available_at_ns"],
+                    self.proofs[bisect_right(self.proofs, at) - 1], last["event_time_ns"], self.events.rows[base]["raw_ref"], self.lane)  # fmt: skip
+        return book, last["raw_ref"]
+
+    def proven_ns(self) -> int:
+        return sum(s["end_ns"] - s["start_ns"] for s in self.certified if s["state"] == "valid")
+
+    def changes(self, closed: dict | None) -> Iterator[BookChange]:
+        """交易所线：只含事后有效的时段，时段之间记一次失效。closed 为任一路最早得知收盘的区间，自此终止。"""
+        seq, standing = 0, False  # standing：上一条给出了簿
+        spans = self.certified
+        if closed:
+            until = closed["start_ns"]
+            spans = [{**s, "end_ns": min(s["end_ns"], until)} for s in spans if s["start_ns"] < until] + [{**closed, "end_ns": until}]
+        for s in spans:
+            if s["state"] == "valid":
+                for i in range(bisect_left(self.events.times, s["start_ns"]), bisect_left(self.events.times, s["end_ns"])):
+                    book, ref = self.fold(i + 1, self.events.times[i])
+                    if not (ok := not crossed(book)) and not standing:
+                        continue
+                    at = book.event_time_ns
+                    yield BookChange(seq, book if ok else None, None if ok else "crossed_book", at, 1 if at is None else 10**6, book.changed_at_ns, ref)
+                    seq, standing = seq + 1, ok
+            elif standing:
+                yield self._broken(seq, s)
+                seq, standing = seq + 1, False
+
+    def _broken(self, seq: int, s: dict) -> BookChange:
+        """失效从最后可证明的一刻起，得知则在当时的状态改变之时；直到被后来的快照推翻才知道的，以那份快照为准。"""
+        start, known = s["start_ns"], s["end_ns"]
+        for i in range(bisect_left(self.states.times, start), len(self.states.rows)):
+            if self.states.rows[i]["state"] != "valid":
+                known = min(known, self.states.times[i])
+                break
+        n = self.events.upto(start)
+        last = self.events.rows[n - 1] if n else None
+        if last and last["available_at_ns"] == start and last["event_time_ns"] is not None:
+            return BookChange(seq, None, s["cause"], min(last["event_time_ns"], start), 10**6, known, s["evidence_ref"])
+        return BookChange(seq, None, s["cause"], start, 1, known, s["evidence_ref"])
+
+
+def crossed(book: Book) -> bool:
+    return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
+
+
+class BookStore:
+    def __init__(self, root: Path):
+        """打开时核对清单与每个文件的摘要。"""
+        self.root = Path(root)
+        try:
+            self.manifest = json.loads((self.root / "manifest.json").read_text())
+            stated = {k: v for k, v in self.manifest.items() if k != "books_sha256"}
+            if self.manifest["schema_version"] != SCHEMA_VERSION or digest(stated) != self.manifest["books_sha256"]:
+                raise StoreInvalid("清单的版本或摘要不符")
+            for name, sha in self.manifest["files"].items():
+                with open(self.root / name, "rb") as f:
+                    if hashlib.file_digest(f, "sha256").hexdigest() != sha:
+                        raise StoreInvalid(f"{name} 与清单不符")
+        except (OSError, ValueError, KeyError) as e:
+            raise StoreInvalid(f"标准层缺失或不可读：{type(e).__name__}: {e}") from None
+        self.environment = self.manifest["environment"]
+        self._books, self._proofs, self._trades, self._disputes = {}, {}, {}, None
+
+    # ---- 查询 ----
+
+    def as_of(self, entity: tuple[str, ...], decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+        if entity[0] != self.environment:
+            raise ValueError(f"本库为 {self.environment}，不回答 {entity[0]}")
+        if min_tier not in ("V1", "V2"):
+            raise ValueError("没有可见时间证据的事实不能按时点查询")
+        if max_age_ns is not None and max_age_ns < 0:
+            raise ValueError("龄期上限不能为负")
+        if len(entity) != 3 or entity[1] != "book":
+            return Answer(reason="unsupported")
+        return self._answer(entity[2], decision_time_ns, max_age_ns, False)
+
+    def certified_as_of(self, market: str, at_ns: int) -> Answer:
+        return self._answer(market, at_ns, None, True)
+
+    def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
+        lanes = self._lanes(market)
+        if lanes:
+            closed = min((s for b in lanes for s in b.certified if s["state"] == "not_open"), key=lambda s: s["start_ns"], default=None)
+            for c in min(lanes, key=lambda b: (-b.proven_ns(), b.lane)).changes(closed):
+                if start_ns <= (c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns) < end_ns:
+                    yield c
+
+    def update_times(self, market: str, start_ns: int, end_ns: int) -> tuple[int, ...]:
+        times = set()
+        for b in self._lanes(market):
+            times.update(b.states.times, b.events.times, b._starts)
+        return tuple(sorted(t for t in times if start_ns <= t < end_ns))
+
+    def trades_as_of(self, market: str, decision_time_ns: int, *, since_ns: int | None = None) -> tuple[PublicTrade, ...]:
+        seen = {}
+        series = self._trade_series(market)
+        for r in series.rows[: series.upto(decision_time_ns)]:  # 已含同一编号出现在其他市场的证据
+            if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > decision_time_ns:
+                seen.setdefault(r["trade_id"], []).append(r)
+        out = []
+        for rows in seen.values():
+            if len({(r["market"], r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"]) for r in rows}) > 1:
+                continue  # 同一编号内容不同，当时已有争议
+            r = rows[0]
+            if r["market"] != market:
+                continue
+            if since_ns is None or r["available_at_ns"] >= since_ns:
+                out.append(PublicTrade(r["trade_id"], market, r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"], r["available_at_ns"], r["raw_ref"]))
+        return tuple(out)
+
+    def table(self, name: str) -> Iterator[dict]:
+        """逐行读出一张表，供审计。"""
+        for part in sorted(f for f in self.manifest["files"] if f.startswith(f"{name}/")):
+            yield from pq.read_table(self.root / part, schema=SCHEMAS[name]).to_pylist()
+
+    # ---- 内部 ----
+
+    def _answer(self, market: str, at: int, max_age: int | None, certified: bool) -> Answer:
+        """各路按名称的固定次序取第一路可用的，不随到达快慢切换。任一路证明收盘，该市场即已收盘。"""
+        known = [(b, s) for b in self._lanes(market) if (s := b.state(at))]
+        if not known:
+            return Answer(reason="not_yet_available")
+        blocked = lambda s, detail, reason="invalid_book": Answer(reason=reason, detail=detail, evidence_id=s["evidence_ref"], available_at_ns=s["available_at_ns"], tier="V1")  # noqa: E731
+        if closed := [s for _, s in known if s["state"] == "not_open"]:
+            return blocked(min(closed, key=lambda s: s["ingest_seq"]), "book_closed")
+        refused = []
+        for b, s in known:
+            if s["state"] != "valid":
+                continue
+            if certified and ((c := b.certificate(at)) is None or c["state"] != "valid"):
+                refused.append(blocked(s, c["cause"] if c else "outside_records"))
+                continue
+            book, ref = b.book(at)
+            if max_age is not None and at - book.proved_at_ns > max_age:
+                refused.append(Answer(reason="stale", evidence_id=ref, available_at_ns=book.changed_at_ns, tier="V1"))
+            elif crossed(book):
+                refused.append(Answer(reason="invalid_book", detail="crossed_book", evidence_id=ref, available_at_ns=book.changed_at_ns, tier="V1"))
+            else:
+                return Answer(book, None, ref, book.changed_at_ns, "V1")
+        if refused:
+            return refused[0]
+        last = max((s for _, s in known), key=lambda s: s["ingest_seq"])
+        return blocked(last, last["cause"])
+
+    def _read(self, table: str, column: str, value: str) -> list[dict]:
+        parts = [p for p in self.manifest[f"{column}s"].get(value, []) if p.startswith(f"{table}/")]
+        return [r for p in parts for r in pq.read_table(self.root / p / "part-0.parquet", schema=SCHEMAS[table], filters=[(column, "=", value)]).to_pylist()]
+
+    def _lanes(self, market: str) -> list[_LaneBook]:
+        if market not in self._books:
+            by_lane = {}
+            for i, table in enumerate(("book_states", "book_snapshots", "book_deltas", "certified_intervals")):
+                for r in self._read(table, "market", market):
+                    by_lane.setdefault(r["lane"], ([], [], [], []))[i].append(r)
+            self._books[market] = [_LaneBook(lane, *rows, self._lane_proofs(lane)) for lane, rows in sorted(by_lane.items())]
+        return self._books[market]
+
+    def _lane_proofs(self, lane: str) -> list[int]:
+        if lane not in self._proofs:
+            self._proofs[lane] = [r["available_at_ns"] for r in self._read("book_proofs", "lane", lane)]
+        return self._proofs[lane]
+
+    def _trade_series(self, market: str) -> _Series:
+        if market not in self._trades:
+            own = self._read("trade_evidence", "market", market)
+            ids = {r["trade_id"] for r in own}
+            if self._disputes is None:
+                self._disputes = list(self.table("trade_disputes"))
+            own += [r for r in self._disputes if r["trade_id"] in ids and r["market"] != market]
+            self._trades[market] = _Series(sorted((r for r in own if r["available_at_ns"] is not None), key=lambda r: r["ingest_seq"]))
+        return self._trades[market]

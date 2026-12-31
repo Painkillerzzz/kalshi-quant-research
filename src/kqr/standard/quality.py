@@ -142,11 +142,12 @@ def _by_hour(anomalies: list[tuple], start: int, end: int) -> dict:
     return {m: [{"hour_ns": h, **n} for h, n in sorted(hours.items())] for m, hours in out.items()}
 
 
-def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: FrameVerdicts | None = None) -> dict:
+def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: FrameVerdicts | None = None, others=None) -> dict:
     """plan: {"start_ns", "end_ns", "markets": {名称: [[开始, 结束], …]}, "maintenance": [[开始, 结束], …]}。
 
     计划开盘时段来自目录与日历，不从收到的数据推断；从未订阅的计划市场全程记为缺口。
     verdicts 为同一批记录已有的帧判定。读取次数固定，不随订阅数、损坏段数增长。
+    others 给出时，每次调用都产出推送帧以外的全部记录，抽检只读它。
     """
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
@@ -156,7 +157,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     connections, windows = _survey(source, damages, start, end)
     anomalies = _by_hour(verdicts.anomalies, start, end)
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
-    spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks(source()).items()}
+    spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks((others or source)()).items()}
     outcomes, closes, resumed = {}, [], []
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection = {c["connection"]: c for c in connections}
