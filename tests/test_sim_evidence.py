@@ -1,6 +1,7 @@
 import pytest
 
-from kqr.sim.evidence import Claim, ClaimRefused, Grade, Interval, by_grade, require, scenario_band
+from kqr.sim.evidence import SCENARIOS, Claim, ClaimRefused, Grade, Interval, by_grade, require, scenario_band
+from kqr.sim.taker import FillModel, standard_scenarios
 
 BASE = dict(market="SYN-A", start_ns=0, end_ns=10, book="continuous", trades=True, receive_times=True, rules_known=True,
             fee_status="verified", bars_and_labels=True, visibility="V1", book_valid=True)
@@ -71,7 +72,12 @@ def test_同一市场的区间重叠时拒绝汇总():
 
 
 def test_情景区间须齐全():
-    full = {"base": 10, "delay_x2": 7, "depth_half": 6, "adverse_tick": 8, "joint": -3}
+    full = {"base": 10, "latency_x2": 7, "visible_size_half": 6, "worse_one_tick": 8, "joint": -3}
     assert scenario_band(full) == (-3, 10)
-    with pytest.raises(ClaimRefused):
-        scenario_band({"base": 10, "joint": 1})
+    for name in full:
+        with pytest.raises(ClaimRefused):
+            scenario_band({k: v for k, v in full.items() if k != name})
+
+
+def test_成交假设的情景与报告要求的情景同名():
+    assert tuple(standard_scenarios(FillModel())) == SCENARIOS

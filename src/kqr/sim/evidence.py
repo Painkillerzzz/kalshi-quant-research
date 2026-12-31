@@ -38,7 +38,7 @@ LOWEST: dict[Claim, Grade | None] = {
     Claim.REAL_PRIORITY: None,
     Claim.NO_IMPACT_FILL: None,
 }
-SCENARIOS = ("base", "delay_x2", "depth_half", "adverse_tick", "joint")
+SCENARIOS = ("base", "latency_x2", "visible_size_half", "worse_one_tick", "joint")
 
 
 class ClaimRefused(ValueError):
