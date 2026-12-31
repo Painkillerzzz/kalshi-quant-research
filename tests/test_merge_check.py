@@ -15,7 +15,7 @@ ENV = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_
 
 @pytest.fixture
 def repo(tmp_path):
-    """master 上 check.py 要求 api.py 的 VALUE 为 1。PR 1 改坏接口，PR 2 叠在其上修复，PR 3 与 PR 1 冲突。"""
+    """master 上 check.py 要求 api.py 的 VALUE 为 1。PR 1 改坏接口，PR 2 叠在其上修复，PR 3 与 PR 1 冲突，PR 4 只加无关文件。"""
     origin = tmp_path / "origin"
     origin.mkdir()
 
@@ -35,6 +35,12 @@ def repo(tmp_path):
     for n, start, text in (("1", "master", "VALUE = 2\n"), ("2", "pr1", "VALUE = 1  # 修复\n"), ("3", "master", "VALUE = 1  # 另改\n")):
         heads[n] = commit(f"pr{n}", [start], text)
         git("update-ref", f"refs/pull/{n}/head", heads[n])
+    git("checkout", "-q", "-B", "pr4", "master")
+    (origin / "note.txt").write_text("无关\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "pr4")
+    heads["4"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/pull/4/head", heads["4"])
     git("checkout", "-q", "master")
 
     def run(prs, step=None, base=heads["base"]):
@@ -56,6 +62,15 @@ def test_ci_merge_01_later_fix_cannot_vouch_for_an_earlier_break(repo):
     assert steps == [{"step": k, "pr": n, "os": system} for k, n in ((1, "1"), (2, "2")) for system in ("ubuntu-latest", "macos-latest")]
     (first, first_ok), (second, second_ok) = run(prs, 1), run(prs, 2)
     assert first.returncode == second.returncode == 0 and not first_ok and second_ok  # 第 1 步自己失败，第 2 步通过也不能替它放行
+
+
+def test_middle_failure_is_not_hidden_by_the_last_step(repo):
+    """三项队列：第 2 项改坏、第 3 项修复。第 2 步不得含第 3 项，自己失败。"""
+    heads, run = repo
+    prs = f"4:{heads['4']} 1:{heads['1']} 2:{heads['2']}"
+    (first, first_ok), (second, second_ok), (third, third_ok) = (run(prs, k) for k in (1, 2, 3))
+    assert [first_ok, second_ok, third_ok] == [True, False, True]
+    assert heads["2"] not in second.stdout and heads["2"] in third.stdout and len({r.stdout.split()[-1] for r in (first, second, third)}) == 3
 
 
 def test_stale_base_wrong_head_and_conflict_are_refused(repo):
