@@ -1,0 +1,274 @@
+"""概率模型接口。BTC、天气与各基准共用同一套类型，评估与策略只依赖这里。
+
+三条不变量由类型保证：
+- 请求里没有标签字段，特征的可用时刻不晚于决策时刻，模型因此看不到未来；
+- 同一事件的全部市场由同一份状态分布给出概率，不会各算各的而互相矛盾；
+- 异常结算是单独的状态，既不算进 YES，也不算进 NO。
+
+概率用二进制浮点。价格、数量、金额仍一律用整数定点，不经过这里。
+"""
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal
+from types import MappingProxyType
+from typing import Protocol
+
+from kqr.core.canonical import digest
+
+TOLERANCE = 1e-9
+PROVEN = ("V1", "V2")
+
+
+def _probability(p: float) -> bool:
+    return isinstance(p, (int, float)) and math.isfinite(p) and 0 <= p <= 1
+
+
+def _visibility(tier: str | None, available_at_ns: int | None, assumed_at_ns: int | None) -> None:
+    """V1、V2 有可用时刻；V3 没有，只能给出探索时假定的时刻，两者不可混用。"""
+    if tier in PROVEN:
+        ok = available_at_ns is not None and assumed_at_ns is None
+    else:
+        ok = tier == "V3" and available_at_ns is None and assumed_at_ns is not None
+    if not ok:
+        raise ValueError("可见档位与时刻不符")
+
+
+@dataclass(frozen=True)
+class Feature:
+    """有值必有证据，缺失必有原因，二者恰居其一。"""
+
+    name: str
+    value: float | None
+    reason: str | None = None
+    evidence_ids: tuple[str, ...] = ()
+    available_at_ns: int | None = None
+    tier: str | None = None
+    assumed_at_ns: int | None = None  # 仅 V3
+
+    def __post_init__(self):
+        if not self.name or (self.value is None) != bool(self.reason):
+            raise ValueError(f"特征 {self.name!r} 须恰有取值与缺失原因之一")
+        if self.value is not None:
+            if not math.isfinite(self.value) or not self.evidence_ids:
+                raise ValueError(f"特征 {self.name} 的取值不是有限数，或没有证据")
+            _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
+
+
+@dataclass(frozen=True)
+class MarketTerms:
+    """模型计算概率所需的合约条款，取自决策时可见的定义版本。行权价保留原文。"""
+
+    ticker: str
+    definition_sha256: str
+    strike_type: str
+    floor_strike_raw: str | None
+    cap_strike_raw: str | None
+    strike_unit: str
+    close_time_ns: int
+
+    def __post_init__(self):
+        if not (self.ticker and self.definition_sha256 and self.strike_type):
+            raise ValueError("合约条款不完整")
+
+
+@dataclass(frozen=True)
+class PredictionRequest:
+    environment: str
+    series_ticker: str
+    event_ticker: str
+    markets: tuple[MarketTerms, ...]  # 该事件的全部市场，不能只挑其中几个
+    decision_time_ns: int
+    feature_version: str
+    features: tuple[Feature, ...]
+    exploratory: bool = False  # 为真时允许 V3 特征，结果只供探索
+
+    def __post_init__(self):
+        if not (self.environment and self.series_ticker and self.event_ticker and self.feature_version and self.markets):
+            raise ValueError("请求不完整")
+        if len({m.ticker for m in self.markets}) != len(self.markets) or len({f.name for f in self.features}) != len(self.features):
+            raise ValueError("市场或特征重名")
+        for f in self.features:
+            if f.tier == "V3" and not self.exploratory:
+                raise ValueError(f"特征 {f.name} 没有可见时间证据，只能用于探索")
+            seen = f.assumed_at_ns if f.tier == "V3" else f.available_at_ns
+            if seen is not None and seen > self.decision_time_ns:
+                raise ValueError(f"特征 {f.name} 在决策之后才可用")
+
+    @property
+    def tickers(self) -> frozenset[str]:
+        return frozenset(m.ticker for m in self.markets)
+
+    def feature(self, name: str) -> Feature:
+        return next(f for f in self.features if f.name == name)
+
+    def digest(self) -> str:
+        row = asdict(self)
+        row["markets"] = list(row["markets"])
+        row["features"] = [f | {"value": None if f["value"] is None else repr(float(f["value"])), "evidence_ids": list(f["evidence_ids"])} for f in row["features"]]
+        return digest(row)
+
+
+@dataclass(frozen=True)
+class ModelCard:
+    model_id: str
+    model_version: str
+    calibration_version: str  # 未校准写 raw
+    feature_version: str
+    fit_time_ns: int  # 拟合所用信息的截止时刻，不是程序运行的时刻
+    params_digest: str | None = None
+    training_digest: str | None = None  # 训练样本集合的摘要；无需训练的基准为空
+    training_samples: int = 0
+    exploratory: bool = False  # 训练中用过 V3 数据
+
+    def __post_init__(self):
+        if not (self.model_id and self.model_version and self.calibration_version and self.feature_version):
+            raise ValueError("模型标识不完整")
+        if (self.training_digest is None) != (self.training_samples == 0):
+            raise ValueError("训练样本摘要与样本数须同时给出")
+
+
+@dataclass(frozen=True)
+class State:
+    """一种结算状态。同一状态可令多个市场同时为 YES；不令任何市场为 YES 的普通状态也须列出。
+
+    规则写明按 NO 支付的情形（例如指数缺失）是普通状态；支付无法由规则事先确定的才是异常结算。
+    """
+
+    name: str
+    probability: float
+    yes_markets: tuple[str, ...] = ()
+    abnormal: bool = False
+
+    def __post_init__(self):
+        if not self.name or not _probability(self.probability):
+            raise ValueError(f"状态 {self.name!r} 的概率不在 0 到 1 之间")
+        if self.abnormal and self.yes_markets:
+            raise ValueError("异常结算的支付未知，不能指定 YES 市场")
+
+
+@dataclass(frozen=True)
+class Prediction:
+    card: ModelCard
+    event_ticker: str
+    decision_time_ns: int
+    states: tuple[State, ...]
+    intervals: Mapping[str, tuple[float, float]]  # 各市场 P(YES) 的下界与上界，不含异常结算
+    interval_level: str  # 区间的名义覆盖率，十进制文本
+    evidence_ids: tuple[str, ...]
+    strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签，例如波动档位；剩余时间由评估统一计算
+    quality_flags: tuple[str, ...] = ()  # 例如日界不确定；带标记的样本单列，不剔除
+
+    def __post_init__(self):
+        object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
+        object.__setattr__(self, "strata", MappingProxyType(dict(self.strata)))
+        if len({s.name for s in self.states}) != len(self.states):
+            raise ValueError("状态重名")
+        if sum(s.abnormal for s in self.states) != 1:
+            raise ValueError("须恰有一个异常结算状态，概率可以为零")
+        if abs(math.fsum(s.probability for s in self.states) - 1) > TOLERANCE:
+            raise ValueError("各状态概率之和不为一")
+        if not 0 < Decimal(self.interval_level) < 1:
+            raise ValueError("区间覆盖率须在 0 与 1 之间")
+        if missing := {m for s in self.states for m in s.yes_markets} - set(self.intervals):
+            raise ValueError(f"缺少概率区间: {sorted(missing)}")
+        for m, (low, high) in self.intervals.items():
+            if not (_probability(low) and _probability(high) and low - TOLERANCE <= self.p_yes(m) <= high + TOLERANCE):
+                raise ValueError(f"{m} 的概率不在自己的区间内")
+
+    def p_yes(self, ticker: str) -> float:
+        if ticker not in self.intervals:
+            raise KeyError(ticker)
+        return math.fsum(s.probability for s in self.states if ticker in s.yes_markets)
+
+    def p_no(self, ticker: str) -> float:
+        if ticker not in self.intervals:
+            raise KeyError(ticker)
+        return math.fsum(s.probability for s in self.states if not s.abnormal and ticker not in s.yes_markets)
+
+    @property
+    def p_abnormal(self) -> float:
+        return next(s.probability for s in self.states if s.abnormal)
+
+    def p_yes_given_normal(self, ticker: str) -> float:
+        """以正常结算为条件。评估只在正常结算的样本上打分，用的是这个值。"""
+        yes, no = self.p_yes(ticker), self.p_no(ticker)
+        if yes + no == 0:
+            raise ValueError("异常结算概率为一，条件概率无定义")
+        return yes / (yes + no)
+
+    def check(self, request: PredictionRequest) -> None:
+        """核对这份预测确实回答了这个请求。"""
+        if (self.event_ticker, self.decision_time_ns, self.card.feature_version) != (request.event_ticker, request.decision_time_ns, request.feature_version):
+            raise ValueError("预测与请求的事件、决策时刻或特征版本不符")
+        if set(self.intervals) != request.tickers:
+            raise ValueError("预测须恰好覆盖请求中的全部市场")
+        if self.card.fit_time_ns > request.decision_time_ns:
+            raise ValueError("模型在决策之后才拟合")
+        if self.card.exploratory and not request.exploratory:
+            raise ValueError("用未证实数据训练的模型只能用于探索")
+
+
+@dataclass(frozen=True)
+class Abstention:
+    """不给概率。不得用 0.5 代替；评估把它计入覆盖率分母。"""
+
+    reason: str
+    evidence_ids: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not self.reason:
+            raise ValueError("放弃须有原因")
+
+
+class ProbabilityModel(Protocol):
+    card: ModelCard
+
+    def predict(self, request: PredictionRequest) -> Prediction | Abstention: ...
+
+
+# ---- 以下只在训练与评估中使用，不会出现在请求里 ----
+
+
+@dataclass(frozen=True)
+class Label:
+    ticker: str
+    result: str  # yes、no 或 scalar
+    evidence_id: str
+    tier: str
+    available_at_ns: int | None  # 结果可知的时刻，不是合约到期时刻
+    assumed_at_ns: int | None = None  # 仅 V3
+
+    def __post_init__(self):
+        if not (self.ticker and self.evidence_id) or self.result not in ("yes", "no", "scalar"):
+            raise ValueError("标签不完整或结果未知")
+        _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
+
+    def known_at_ns(self, *, exploratory: bool = False) -> int | None:
+        return self.assumed_at_ns if self.tier == "V3" and exploratory else self.available_at_ns
+
+
+@dataclass(frozen=True)
+class TrainingExample:
+    request: PredictionRequest
+    labels: tuple[Label, ...]
+    group_id: str  # 同一赛事、同一站日或同一合约的样本取同一个值，切分时不拆开
+
+    def __post_init__(self):
+        if not self.group_id or sorted(x.ticker for x in self.labels) != sorted(self.request.tickers):
+            raise ValueError("缺少分组，或标签与市场不是一一对应")
+        for x in self.labels:
+            if x.known_at_ns(exploratory=True) <= self.request.decision_time_ns:
+                raise ValueError(f"{x.ticker} 的结果在决策时已知")
+
+    def known_at_ns(self, *, exploratory: bool = False) -> int | None:
+        """最后一个标签可知的时刻；任一标签没有时间证据则为空，不能用于认证训练。"""
+        times = [x.known_at_ns(exploratory=exploratory) for x in self.labels]
+        return None if None in times else max(times)
+
+
+class ModelTrainer(Protocol):
+    def fit(self, examples: Sequence[TrainingExample], *, fit_time_ns: int, params: Mapping[str, str], seed: int) -> ProbabilityModel:
+        """样本已由切分模块按 fit_time_ns 过滤；返回模型的 card.fit_time_ns 须等于此值。"""
+        ...

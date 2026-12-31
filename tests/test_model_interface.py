@@ -1,0 +1,178 @@
+"""概率模型接口：标签与未来信息在类型上不可达，多分桶输出必须联合一致。"""
+
+import ast
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from kqr.models import interface
+from kqr.models.interface import Abstention, Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
+
+T = 1_000
+CARD = ModelCard("syn", "1", "raw", "f1", fit_time_ns=500, training_digest=None, exploratory=False)
+
+
+def market(ticker, kind="greater", floor="1", cap=None):
+    return MarketTerms(ticker, "sha-" + ticker, kind, floor, cap, "degF", close_time_ns=2_000)
+
+
+def request(*tickers, features=(), exploratory=False):
+    return PredictionRequest("synthetic", "SYN-S", "SYN-E", tuple(market(t) for t in tickers), T, "f1", tuple(features), exploratory)
+
+
+def predict(states, intervals, **kw):
+    fields = {"card": CARD, "event_ticker": "SYN-E", "decision_time_ns": T, "states": tuple(states), "intervals": intervals, "interval_level": "0.90", "evidence_ids": ()}
+    return Prediction(**(fields | kw))
+
+
+def test_bucket_probabilities_come_from_one_distribution():
+    """两桶加空隙加异常结算：NO 的概率不含异常结算，三者之和为一。"""
+    p = predict(
+        [State("a", 0.5, ("A",)), State("b", 0.3, ("B",)), State("gap", 0.05, ()), State("abnormal", 0.15, abnormal=True)],
+        {"A": (0.4, 0.6), "B": (0.2, 0.4)},
+    )
+    assert p.p_yes("A") == 0.5
+    assert p.p_no("A") == pytest.approx(0.35)
+    assert p.p_abnormal == 0.15
+    p.check(request("A", "B"))
+
+
+def test_nested_thresholds_share_states():
+    """“高于 40”包含“高于 50”，同一状态可令多个市场同时为 YES，因此概率天然单调。"""
+    p = predict([State("40s", 0.3, ("GT40",)), State("50+", 0.6, ("GT40", "GT50")), State("abnormal", 0.1, abnormal=True)], {"GT40": (0.8, 1.0), "GT50": (0.5, 0.7)})
+    assert p.p_yes("GT40") == pytest.approx(0.9)
+    assert p.p_yes("GT50") == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize(
+    "states, intervals, message",
+    [
+        ([State("a", 0.5, ("A",)), State("x", 0.4, abnormal=True)], {"A": (0.4, 0.6)}, "之和"),
+        ([State("a", 1.0, ("A",))], {"A": (0.9, 1.0)}, "异常结算"),
+        ([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.1, 0.2)}, "区间"),
+        ([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {}, "区间"),
+        ([State("a", 0.5, ("A",)), State("a", 0.4, ()), State("x", 0.1, abnormal=True)], {"A": (0.4, 0.6)}, "状态"),
+    ],
+)
+def test_inconsistent_distributions_are_rejected(states, intervals, message):
+    with pytest.raises(ValueError, match=message):
+        predict(states, intervals)
+
+
+@pytest.mark.parametrize("p", [float("nan"), -0.1, 1.1])
+def test_state_probability_must_be_a_probability(p):
+    with pytest.raises(ValueError):
+        State("a", p, ("A",))
+
+
+def test_abnormal_state_cannot_name_a_yes_market():
+    with pytest.raises(ValueError):
+        State("x", 0.1, ("A",), abnormal=True)
+
+
+def test_prediction_must_cover_exactly_the_requested_markets():
+    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)})
+    p.check(request("A"))
+    for bad in (request("A", "B"), dataclasses.replace(request("A"), decision_time_ns=T + 1), dataclasses.replace(request("A"), feature_version="f2")):
+        with pytest.raises(ValueError):
+            p.check(bad)
+
+
+def test_model_fitted_after_the_decision_cannot_answer():
+    late = dataclasses.replace(CARD, fit_time_ns=T + 1)
+    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)}, card=late)
+    with pytest.raises(ValueError, match="拟合"):
+        p.check(request("A"))
+
+
+def test_exploratory_model_cannot_answer_a_certified_request():
+    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)}, card=dataclasses.replace(CARD, exploratory=True))
+    p.check(request("A", exploratory=True))
+    with pytest.raises(ValueError, match="探索"):
+        p.check(request("A"))
+
+
+def test_request_rejects_features_from_the_future():
+    ok = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=T, tier="V1")
+    assert request("A", features=[ok]).feature("x").value == 1.5
+    with pytest.raises(ValueError, match="决策之后"):
+        request("A", features=[dataclasses.replace(ok, available_at_ns=T + 1)])
+
+
+def test_unproven_features_only_enter_exploratory_requests():
+    f = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=None, tier="V3", assumed_at_ns=T)
+    assert request("A", features=[f], exploratory=True).feature("x").value == 1.5
+    with pytest.raises(ValueError, match="探索"):
+        request("A", features=[f])
+    with pytest.raises(ValueError, match="决策之后"):
+        request("A", features=[dataclasses.replace(f, assumed_at_ns=T + 1)], exploratory=True)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"value": None},
+        {"value": 1.0, "reason": "stale"},
+        {"value": float("nan"), "evidence_ids": ("e",), "available_at_ns": 1, "tier": "V1"},
+        {"value": 1.0, "evidence_ids": (), "available_at_ns": 1, "tier": "V1"},
+        {"value": 1.0, "evidence_ids": ("e",), "available_at_ns": 1, "tier": "V3"},
+        {"value": 1.0, "evidence_ids": ("e",), "available_at_ns": None, "tier": "V3"},
+    ],
+)
+def test_feature_is_either_evidenced_or_missing_with_a_reason(fields):
+    with pytest.raises(ValueError):
+        Feature("x", **fields)
+
+
+def test_example_knows_when_its_last_label_became_known():
+    labels = (Label("A", "yes", "e1", "V1", 3_000), Label("B", "no", "e2", "V1", 3_500))
+    ex = TrainingExample(request("A", "B"), labels, "g")
+    assert ex.known_at_ns() == 3_500
+    unproven = dataclasses.replace(ex, labels=(labels[0], Label("B", "no", "e2", "V3", None, assumed_at_ns=4_000)))
+    assert unproven.known_at_ns() is None
+    assert unproven.known_at_ns(exploratory=True) == 4_000
+
+
+def test_example_needs_one_label_per_market_known_after_the_decision():
+    with pytest.raises(ValueError, match="标签"):
+        TrainingExample(request("A", "B"), (Label("A", "yes", "e1", "V1", 3_000),), "g")
+    with pytest.raises(ValueError, match="决策"):
+        TrainingExample(request("A"), (Label("A", "yes", "e1", "V1", T),), "g")
+
+
+def test_request_type_has_no_label_fields():
+    names = {f.name for t in (PredictionRequest, MarketTerms, Feature) for f in dataclasses.fields(t)}
+    assert not names & {"result", "label", "labels", "settlement_value", "expiration_value", "settlement_ts", "volume", "open_interest"}
+
+
+def test_abstention_requires_a_reason():
+    with pytest.raises(ValueError):
+        Abstention("")
+
+
+def test_probability_given_normal_settlement_excludes_the_abnormal_state():
+    p = predict([State("a", 0.6, ("A",)), State("b", 0.2, ()), State("x", 0.2, abnormal=True)], {"A": (0.5, 0.7)}, strata={"vol": "high"})
+    assert p.p_yes_given_normal("A") == pytest.approx(0.75)
+    assert p.strata["vol"] == "high"
+    with pytest.raises(TypeError):
+        p.strata["vol"] = "low"
+
+
+def test_request_digest_changes_with_any_input():
+    f = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=T, tier="V1")
+    base = request("A", features=[f]).digest()
+    assert base == request("A", features=[f]).digest()
+    others = [request("A", features=[dataclasses.replace(f, value=1.5000000001)]), request("A", features=[dataclasses.replace(f, evidence_ids=("e2",))]), request("B", features=[f])]
+    assert base not in {o.digest() for o in others}
+
+
+def test_models_depend_only_on_core():
+    """模型拿不到采集、数据库或网络；反向依赖会让回放与策略绕进研究层。"""
+    root = Path(interface.__file__).parent
+    for f in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names] if isinstance(node, ast.Import) else []
+            for n in names:
+                assert not n.startswith("kqr.") or n.startswith(("kqr.core", "kqr.models")), f"{f.name} 引用了 {n}"
+                assert n.split(".")[0] not in {"sqlite3", "duckdb", "socket", "urllib", "http", "websockets", "requests"}, f"{f.name} 引用了 {n}"
