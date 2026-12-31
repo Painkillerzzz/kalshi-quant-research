@@ -91,20 +91,23 @@ class Valuation:
     tier: str | None = None
     fee_version_id: str | None = None
     fee_status: str | None = None
+    fee_evidence_id: str | None = None
+    fee_available_at_ns: int | None = None
 
     def __post_init__(self):
         if self.basis == "quote":
-            if None in (self.evidence_id, self.available_at_ns, self.tier, self.fee_version_id, self.fee_status):
-                raise ValueError("报价估值须写明证据、可用时刻、档位与费率版本")
-            if self.available_at_ns > self.at_ns:
-                raise ValueError("估值使用了当时尚不可见的报价")
+            fee = self.fee_version_id, self.fee_status, self.fee_evidence_id, self.fee_available_at_ns
+            if None in (self.evidence_id, self.available_at_ns, self.tier, *fee):
+                raise ValueError("报价估值须写明报价与费率各自的证据、可用时刻与版本")
+            if max(self.available_at_ns, self.fee_available_at_ns) > self.at_ns:
+                raise ValueError("估值使用了当时尚不可见的报价或费率")
 
 
 @dataclass(frozen=True)
 @strict
 class TradingRun:
     ledger_digest: str  # 只覆盖账本事实
-    input_digest: str  # 覆盖评估的全部输入：事实、盘口、撮合记录、估值时刻与费率、分组
+    input_digest: str  # 覆盖评估的全部输入：事实、回放清单与记录、撮合记录、估值时刻与依据、分组
     start_ns: int
     end_ns: int
     equity: tuple[EquityPoint, ...]

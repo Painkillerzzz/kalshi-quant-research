@@ -1,15 +1,22 @@
-"""模拟撮合 → 账本 → 交易评估。金额均为手算，费率取零以便核对，另有一例含费用。全部为合成数据。"""
+"""回放调度器 → 模拟撮合 → 账本 → 交易评估，全程用正式实现。金额均为手算，费率取零以便核对，另有含费用的例子。全部为合成数据。"""
 
+import json
 from dataclasses import replace
 
 import pytest
 
 from kqr.book.types import Book as Quotes
+from kqr.catalog.types import FeeVersion
+from kqr.core.canonical import sha256
+from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
-from kqr.ledger.types import CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
-from kqr.replay.api import Event, Kind, Submission, Tier
+from kqr.ledger.fees import ROUNDING_RULE, terms_from_version
+from kqr.ledger.types import CancelRequested, CashMove, Determination, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
+from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
+from kqr.replay.baselines import FixedIntents, NeverTrade
+from kqr.replay.engine import ReplayConfig, lines, replay
 from kqr.research.experiment import Resampling
-from kqr.research.export import export_run
+from kqr.research.export import Source, export_run
 from kqr.research.trading import evaluate, metrics
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import FillModel, PriceGrid
@@ -17,55 +24,114 @@ from kqr.sim.venue import MarketRules, SimVenue
 
 ENV, H = "synthetic", 3_600 * 10**9
 D, USD = 24 * H, 10**6
-FREE = FeeTerms("F0", "0", "0", 0, None, "verified")
-FEES = FeeTerms("F7", "0.07", "0.0175", 0, None, "verified")
+RULES = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, -D, 10 * D)
 ASKS = ((5000, 200), (6000, 100))
 
 
-class World:
-    """把撮合回报逐条送入账本，并留下送达的事实。没有延迟。"""
+def version(name, taker="0", maker="0", since=-D, until=None, status="verified"):
+    return FeeVersion(name, "series", "SYN", "quadratic", "1", taker, maker, "1", since, until, ROUNDING_RULE, None, "https://example.invalid/fees", status, None)
 
-    def __init__(self, fee=FREE, exit_fee=FREE, grade=Grade.C, verified=True, cash=1000 * USD, **venue):
-        rules = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 10 * D)
-        self.venue = SimVenue(data_environment=ENV, rules=lambda t, at: rules, grade=lambda t, at: grade, **venue)
-        self.book, self.fee, self.facts, self.events, self.n = Book(ENV, 100, verified), fee, [], [], 0
-        self.exit_fee = exit_fee
-        if cash:
-            self.fact(CashMove(ENV, "D0", "external_flow", 0, cash, "ev-dep"), 0)
 
-    def fact(self, fact, at):
+FREE, FEES = version("F0"), version("F7", "0.07", "0.0175")
+
+
+class Fees:
+    """每条为 (费率版本, 公布时刻)，后公布的优先。公布之前查不到。"""
+
+    def __init__(self, *rows, tier="V1"):
+        self.rows, self.tier = [r if isinstance(r, tuple) else (r, -D) for r in rows], tier
+
+    def fee_as_of(self, environment, series, event, trade_ns, decision_ns):
+        for v, known in reversed(self.rows):
+            if known <= decision_ns and v.effective_from_ns <= trade_ns and (v.effective_to_ns is None or trade_ns < v.effective_to_ns):
+                return Answer(v, None, f"fee-{v.fee_version_id}", known, self.tier)
+        return Answer(reason="not_yet_available")
+
+
+class Account:
+    """最薄的接入：预留即批准。留下送入账本的事实与时刻。"""
+
+    def __init__(self, world):
+        self.w, self.config, self.facts = world, {}, []
+        self.book = Book(ENV, 100, world.verified)
+        self.waiting = list(world.moves)
+
+    def apply(self, fact, at):
         self.facts.append((fact, at))
         return self.book.apply(fact, at)
 
-    def event(self, at, kind, payload=None, ticker="A", seen=None, tier=Tier.V1):
+    def view(self, now):
+        while self.waiting and self.waiting[0][1] <= now:
+            self.apply(*self.waiting.pop(0))
+
+    def on_intents(self, intents, now):
+        ok, no = [], []
+        for i in intents:
+            if isinstance(i, CancelRequested):
+                self.apply(i, now)
+                ok.append(Submission(f"cancel:{i.intent_id}", (ENV, "A"), i))
+                continue
+            r = self.apply(Reserve(i, (self.w.terms,), True, f"i-{i.intent_id}"), now)
+            if r.status == "applied":
+                ok.append(Submission(i.intent_id, (ENV, i.market.ticker), replace(i, count_e2=r.approved_count_e2)))
+            else:
+                no.append((i.intent_id, r.reason))
+        return GateResult(tuple(ok), tuple(no))
+
+    def on_report(self, report, now):
+        if self.w.deliver and isinstance(report.body, Fill):
+            self.apply(FillBooking(report.body, self.w.terms), now)
+        elif self.w.deliver and isinstance(report.body, OrderClosed):
+            self.apply(report.body, now)
+
+    def on_account_event(self, event, now):
+        self.apply(event.payload, now)
+
+
+class World:
+    """写好行情、意图与结算，再整体回放一次。意图须在整点决定；默认没有延迟。"""
+
+    def __init__(self, fee=FREE, fees=None, grade=lambda t, at: Grade.C, verified=True, cash=1000 * USD, latency=(0, 0, 0), policy=TiePolicy.ADVERSE_FIRST, **venue):
+        self.terms, self.fees = terms_from_version(fee, 100), fees or Fees(fee)
+        self.grade, self.verified, self.policy, self.settings, self.latency = grade, verified, policy, venue, latency
+        self.moves = [(CashMove(ENV, "D0", "external_flow", 0, cash, "ev-dep"), 0)] if cash else []
+        self.events, self.plan, self.n, self.deliver, self.done = [], {}, 0, True, None
+
+    def venue(self):
+        return SimVenue(data_environment=ENV, rules=lambda t, at: RULES, grade=self.grade, **self.settings)
+
+    def event(self, at, kind, payload=None, ticker="A", seen=None, tier=Tier.V1, stream="s"):
         self.n += 1
-        e = Event(f"s-{ticker}", self.n, kind, (ENV, ticker), at, 1, at if seen is None and tier is not Tier.V3 else seen, tier, f"q{self.n}", payload)
-        self.events.append(e)
-        self.venue.on_event(e, at)
+        available = at if seen is None and tier is not Tier.V3 else seen
+        self.events.append(Event(f"{stream}-{ticker}", self.n, kind, (ENV, ticker), at, 1, available, tier, f"q{self.n}", payload))
 
     def show(self, at, asks=ASKS, bids=(), **kw):
-        self.event(at, Kind.BOOK, Quotes(bids, asks, self.n, at, at, "snap", "lane"), **kw)
+        self.event(at, Kind.BOOK, Quotes(bids, asks, 0, at, at, "snap", "lane"), **kw)
 
-    def order(self, name, at, side="yes", limit=6000, count=100, ticker="A", tif="ioc", deliver=True):
-        intent = Intent(ENV, name, "S", MarketRef(ticker, f"EV-{ticker}", "SYN", 0, 1, "binary_1usd"), side, limit, count, tif, at, at + H, ("x",), None)
-        got = self.fact(Reserve(intent, (self.fee,), True, f"i-{name}"), at)
-        if got.status == "applied":
-            sent = replace(intent, count_e2=got.approved_count_e2)
-            for r in self.venue.on_submission(Submission(name, (ENV, ticker), sent), at):
-                if deliver and isinstance(r.body, Fill):
-                    self.fact(FillBooking(r.body, self.fee), at)
-                elif deliver and isinstance(r.body, OrderClosed):
-                    self.fact(r.body, at)
+    def order(self, name, at, side="yes", limit=6000, count=100, ticker="A", tif="ioc", until=None):
+        intent = Intent(ENV, name, "S", MarketRef(ticker, f"EV-{ticker}", "SYN", 0, 1, "binary_1usd"), side, limit, count, tif, at, until or at + H, ("x",), None)
+        self.plan.setdefault(at, []).append(intent)
 
     def settle(self, at, value, ticker="A", revision=0, pay=True):
-        self.fact(Determination(ENV, ticker, revision, value, at, "ev-r"), at)
+        self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, stream="life")
         if pay:
-            self.fact(SettlementPaid(ENV, ticker, revision, at, "ev-p"), at)
+            self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, stream="life")
 
-    def export(self, days=2, **kw):
-        args = dict(start_ns=0, end_ns=days * D, group_of=lambda m: m.event_ticker, events=self.events, records=self.venue.records(),
-                    exit_fee=lambda t, at: self.exit_fee, max_quote_age_ns=10 * D)
-        return export_run(self.book, self.facts, **(args | kw))
+    def go(self):
+        if self.done is None:
+            config = ReplayConfig(ENV, 0, 3 * D, H, LatencyModel(*self.latency), self.policy, 1, {}, {}, "test")
+            strategy = FixedIntents(self.plan, config.decision_times()) if self.plan else NeverTrade()
+            account = Account(self)
+            result = replay(config, self.events, {}, strategy, self.venue(), account)
+            self.done = result, config, account.book, account.facts
+        return self.done
+
+    def export(self, days=2, facts=None, **kw):
+        result, config, book, mine = self.go()
+        source = {k: kw.pop(k) for k in ("result", "config", "events", "venue", "grade", "fees") if k in kw}
+        base = Source(result, config, tuple(self.events), self.venue(), self.grade, self.fees)
+        args = dict(start_ns=0, end_ns=days * D, group_of=lambda m: m.event_ticker, max_quote_age_ns=10 * D)
+        return export_run(book, mine if facts is None else facts, replace(base, **source), **(args | kw))
 
 
 def report(run):
@@ -96,7 +162,7 @@ def test_fees_are_inside_cost_and_net():
     w.order("a", 2 * H, count=100)  # 1 × 0.50，费 0.07 × 0.25 = 0.0175
     w.settle(D, 0)
     (p,) = w.export().positions
-    assert (p.cost_e6, p.net_e6) == (517_500, -517_500) and w.book.net_pnl_e6() == -517_500
+    assert (p.cost_e6, p.net_e6) == (517_500, -517_500) and w.go()[2].net_pnl_e6() == -517_500
 
 
 def test_open_position_is_marked_at_liquidation_value():
@@ -157,7 +223,7 @@ def test_correction_announced_but_not_paid_keeps_the_position_open():
 
 def test_deposits_are_flows_not_profit():
     w = World()
-    w.fact(CashMove(ENV, "D1", "external_flow", 0, 50 * USD, "ev-dep"), D + H)
+    w.moves.append((CashMove(ENV, "D1", "external_flow", 0, 50 * USD, "ev-dep"), D + H))
     run = w.export()
     assert [p.external_flow_e6 for p in run.equity][0] == 1000 * USD and run.equity[-1].external_flow_e6 == 1050 * USD
     assert report(run).net_total_e6 == 0
@@ -215,7 +281,8 @@ def test_reduced_orders_keep_the_original_request():
 def test_lost_reports_are_an_issue_not_a_missing_order():
     w = World()
     w.show(H)
-    w.order("a", 2 * H, deliver=False)
+    w.order("a", 2 * H)
+    w.deliver = False
     run = w.export()
     (o,) = run.orders
     assert (o.filled_e2, o.unfilled_reason) == (0, "fill_not_booked")
@@ -223,10 +290,10 @@ def test_lost_reports_are_an_issue_not_a_missing_order():
 
 
 def test_weak_evidence_and_unmodeled_makers_cannot_be_certified():
-    w = World(grade=Grade.B, gtc="rest")
+    w = World(grade=lambda t, at: Grade.B, gtc="rest")
     w.show(H)
-    w.order("a", 2 * H, limit=4500, tif="gtc")
-    w.show(2 * H, asks=((4500, 100),))
+    w.order("a", 2 * H, limit=4500, tif="gtc", until=2 * D)
+    w.show(3 * H, asks=((4500, 100),))
     run = w.export()
     assert set(run.issues) == {"evidence_below_c: a", "maker_unmodeled: a", "order_not_final: a"}
     assert run.orders[0].visible is None
@@ -247,9 +314,8 @@ def test_facts_must_be_the_ones_behind_the_ledger():
     w.order("a", 2 * H)
     w.settle(D, 0)
     whole = w.export()
-    w.facts = w.facts[:-1]
     with pytest.raises(ValueError, match="账本"):
-        w.export()
+        w.export(facts=w.go()[3][:-1])
     assert whole.ledger_digest
 
 
@@ -265,7 +331,7 @@ def test_facts_outside_the_period_are_refused(kw, match):
 
 def test_adjustments_cannot_be_attributed():
     w = World()
-    w.fact(CashMove(ENV, "X", "adjustment", 0, -USD, "ev"), H)
+    w.moves.append((CashMove(ENV, "X", "adjustment", 0, -USD, "ev"), H))
     with pytest.raises(ValueError, match="调整"):
         w.export()
 
@@ -273,50 +339,140 @@ def test_adjustments_cannot_be_attributed():
 def swap(events, i, asks=None, bids=None):
     """只换某个盘口事件的内容，证据号不变。"""
     p = events[i].payload
-    return [*events[:i], replace(events[i], payload=replace(p, asks=asks or p.asks, bids=bids or p.bids)), *events[i + 1:]]
+    return (*events[:i], replace(events[i], payload=replace(p, asks=asks or p.asks, bids=bids or p.bids)), *events[i + 1:])
 
 
-def test_books_must_be_the_ones_the_matching_saw():
-    """改动最优档、改动没有吃到的次档、缺失，都不能通过。"""
-    w = World()
-    w.show(H)
-    w.order("a", 2 * H, count=100)
-    for events in ([], swap(w.events, 0, ((5000, 300), (6000, 100))), swap(w.events, 0, ((5000, 200), (6000, 900)))):
-        with pytest.raises(ValueError, match="盘口"):
-            w.export(events=events)
+def forged(w, change=lambda t: None, manifest=None):
+    """改动回放记录并重新求摘要，使摘要本身不露破绽。"""
+    r = w.go()[0]
+    trace = json.loads(json.dumps(r.trace))
+    for t in trace:
+        change(t)
+    m = r.manifest | (manifest or {})
+    return replace(r, trace=tuple(trace), trace_sha256=sha256(lines(trace)), manifest=m, manifest_sha256=sha256(lines([m])))
 
 
-def test_each_booked_fill_must_match_one_consumed_level():
-    w = World()
+def traded(**kw):
+    w = World(**kw)
     w.show(H)
     w.order("a", 2 * H, count=300)
-    (r,) = w.venue.records()
-    first, second = r.result.takes
-    wrong = [
-        replace(first, count_e2=100), replace(first, yes_price_e4=4900),  # 成交与记录不符
-        replace(first, level_public_e2=900), replace(first, level_consumed_before_e2=10),  # 记录与盘口路径不符
+    return w
+
+
+def test_inputs_must_be_the_ones_in_the_manifest():
+    """改动最优档、没有吃到的次档、缺事件、换撮合设定、换环境，都不能通过。"""
+    w = traded()
+    other = tuple(replace(e, entity=("demo", "A")) for e in w.events)  # 另一个环境的同名市场
+    changes = [
+        {"events": ()}, {"events": swap(w.events, 0, ((5000, 300), (6000, 100)))}, {"events": swap(w.events, 0, ((5000, 200), (6000, 900)))},
+        {"venue": SimVenue(data_environment=ENV, rules=lambda t, at: RULES, grade=w.grade, model=FillModel(depth_ppm=500_000))},
+        {"config": replace(w.go()[1], tie_policy=TiePolicy.ADVERSE_LAST)},
+        {"events": (*w.events, *other)},
     ]  # fmt: skip
-    for take in wrong:
-        with pytest.raises(ValueError, match="没有对应|盘口路径|合计"):
-            w.export(records=[replace(r, result=replace(r.result, takes=(take, second)))])
-    with pytest.raises(ValueError, match="没有撮合记录"):
-        w.export(records=[])
+    for kw in changes:
+        with pytest.raises(ValueError, match="清单|环境"):
+            w.export(**kw)
+    with pytest.raises(ValueError, match="摘要不符"):
+        w.export(result=replace(w.go()[0], trace=w.go()[0].trace[:-1]))
 
 
-def test_consumption_is_inherited_across_books_not_reset_by_id():
-    """公开量先吃掉 150，收缩到 50 再回到 90：只有新增的 40 可用。记录若当作没有消耗过，须拒绝。"""
+def book_at(t, evidence):
+    if t["type"] == "report" and t["report"]["kind"] == "fill":
+        t["report"]["body"]["evidence_id"] = evidence
+
+
+@pytest.mark.parametrize("later", [
+    lambda w: w.show(3 * H),  # 内容相同、之后才出现的盘口
+    lambda w: (w.event(H + 1, Kind.BOOK_INVALID), w.show(3 * H)),  # 断档期间到达，引用断档之后恢复的盘口
+])  # fmt: skip
+def test_an_order_cannot_be_matched_to_a_book_that_did_not_exist_yet(later):
+    w = World()
+    w.show(H)
+    later(w)
+    w.order("a", 2 * H, count=300)
+    with pytest.raises(ValueError, match="到达与回报"):
+        w.export(result=forged(w, lambda t: t.update(at_ns=t["at_ns"] + 1) if t["type"] == "arrival" else None))
+    if w.go()[2].postings():
+        with pytest.raises(ValueError, match="到达与回报"):
+            w.export(result=forged(w, lambda t: book_at(t, f"q{w.n}")))
+
+
+@pytest.mark.parametrize("stop, reason", [(Kind.BOOK_INVALID, "book_invalid"), (Kind.MARKET_HALT, "market_halted"), (Kind.MARKET_CLOSE, "market_closed")])
+def test_fills_claimed_during_a_gap_or_after_close_are_refused(stop, reason):
+    """真实到达时已断档、停牌或收盘；把没有这一事件时的成交记录搬过来，不能通过。"""
+    open_, shut = traded(), traded()
+    shut.event(H + 5, stop)
+    (o,) = shut.export().orders
+    assert (o.filled_e2, o.visible, o.unfilled_reason) == (0, (), reason)
+    result, _, book, facts = open_.go()
+    claimed = replace(result, manifest=shut.go()[0].manifest, manifest_sha256=shut.go()[0].manifest_sha256)
+    shut.done = claimed, shut.done[1], book, facts
+    with pytest.raises(ValueError, match="到达与回报"):
+        shut.export()
+
+
+@pytest.mark.parametrize("policy, filled", [(TiePolicy.ADVERSE_FIRST, 50), (TiePolicy.ADVERSE_LAST, 200)])
+def test_same_instant_order_follows_the_registered_policy(policy, filled):
+    """盘口缩减与请求到达同刻：两种规则各自可复算，互换则拒绝。"""
+    w, other = (World(policy=p) for p in (policy, next(p for p in TiePolicy if p != policy)))
+    for x in (w, other):
+        x.show(H, asks=((5000, 200),))
+        x.show(2 * H, asks=((5000, 50),))
+        x.order("a", 2 * H, limit=5000, count=200)
+    assert w.export().orders[0].filled_e2 == filled
+    _, _, book, facts = other.go()
+    swapped = replace(other.go()[0], manifest=w.go()[0].manifest, manifest_sha256=w.go()[0].manifest_sha256)
+    w.done = swapped, w.done[1], book, facts
+    with pytest.raises(ValueError, match="到达与回报"):
+        w.export()
+
+
+def test_booked_facts_must_come_from_delivered_reports():
+    w = traded(latency=(0, 0, 5))
+    w.settle(D, 10_000)
+    facts = w.go()[3]
+    at = next(i for i, (f, _) in enumerate(facts) if isinstance(f, FillBooking))
+    fill, when = facts[at]
+
+    def rebuilt(new):
+        """账本与事实一起伪造，彼此相符。"""
+        book = Book(ENV, 100, True)
+        for f, t in new:
+            book.apply(f, t)
+        w.done = w.done[0], w.done[1], book, new
+        return w.export()
+
+    cheaper = FillBooking(replace(fill.fill, yes_price_e4=4900), fill.fee)
+    for new, match in (
+        ([*facts[:at], (cheaper, when), *facts[at + 1:]], "回报"),
+        ([*facts[:at], (fill, when - 1), *facts[at + 1:]], "回报"),
+        ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "事件"),
+        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "预留"),
+    ):  # fmt: skip
+        with pytest.raises(ValueError, match=match):
+            rebuilt(new)
+    assert rebuilt(facts).orders[0].filled_e2 == 300
+
+
+def test_a_used_venue_or_another_grade_source_is_refused():
+    w = traded()
+    used = w.venue()
+    used.on_submission(Submission("x", (ENV, "A"), w.plan[2 * H][0]), 2 * H)
+    with pytest.raises(ValueError, match="尚未用过"):
+        w.export(venue=used)
+    with pytest.raises(ValueError, match="证据等级"):
+        w.export(grade=lambda t, at: Grade.B)
+
+
+def test_consumption_is_inherited_across_books():
+    """公开量先吃掉 150，收缩到 50 再回到 90：只有新增的 40 可用。"""
     w = World()
     w.show(H, asks=((5000, 200),))
     w.order("a", 2 * H, count=150)
     w.show(3 * H, asks=((5000, 50),))
     w.show(4 * H, asks=((5000, 90),))
     w.order("b", 5 * H, count=100)
-    run = w.export()
-    assert [o.takes for o in run.orders] == [((5000, 150, 0),), ((5000, 40, 50),)]
-    a, b = w.venue.records()
-    reset = replace(b, result=replace(b.result, takes=(replace(b.result.takes[0], level_consumed_before_e2=0),)))
-    with pytest.raises(ValueError, match="盘口路径"):
-        w.export(records=[a, reset])
+    assert [o.takes for o in w.export().orders] == [((5000, 150, 0),), ((5000, 40, 50),)]
 
 
 def test_orders_at_different_limits_are_checked_level_by_level():
@@ -327,6 +483,15 @@ def test_orders_at_different_limits_are_checked_level_by_level():
     run = w.export()
     assert [o.takes for o in run.orders] == [((5000, 80, 0),), ((5000, 20, 80),), ((5100, 80, 0),)]
     assert report(run).max_participation == 1.0
+
+
+def test_cancelled_resting_orders_are_replayed_too():
+    w = World(gtc="rest", latency=(1, 2, 3))
+    w.show(H, asks=((5000, 50),))
+    w.order("a", 2 * H, limit=5000, count=100, tif="gtc", until=D)
+    w.plan[4 * H] = [CancelRequested(ENV, "a", "user")]
+    (o,) = w.export().orders
+    assert (o.filled_e2, o.unfilled_reason) == (50, "user")
 
 
 # 估值的证据
@@ -350,23 +515,60 @@ def test_valuations_carry_their_evidence():
 
 def test_a_scenario_exit_fee_blocks_certification():
     """入场已核实，期末持仓只用情景费率估值：账本没有新事实，仍不得给出置信下界。"""
-    w = held(exit_fee=replace(FREE, fee_version_id="G", status="scenario"))
+    w = held(fees=Fees((replace(FREE, effective_to_ns=4 * H), -D), version("G", since=4 * H, status="scenario")))
+    w.terms = terms_from_version(replace(FREE, effective_to_ns=4 * H), 100)
     run = w.export()
-    assert w.book.certification_issues() == [] and run.issues == ("scenario_exit_fee: G",)
+    assert w.go()[2].certification_issues() == [] and run.issues == ("scenario_exit_fee: G",)
     r = report(run)
     assert not r.certifiable and "net_daily_mean_lower_e6" not in metrics(r) and r.daily_mean.lower is not None
     assert "net_daily_mean_lower_e6" in metrics(report(held().export()))
 
 
 def test_a_known_fee_version_cannot_carry_other_content():
+    w = held()
     with pytest.raises(ValueError, match="费率版本"):
-        held(exit_fee=replace(FREE, taker_rate="0.01")).export()
+        w.export(fees=Fees(FREE, (version("F0", "0.01"), 3 * H)))
 
 
-@pytest.mark.parametrize("fee", [None, replace(FREE, effective_to_ns=3 * H)])
-def test_without_an_applicable_exit_fee_the_low_bound_is_zero(fee):
-    v = last(held(exit_fee=fee).export())
-    assert (v.basis, v.low_e6, v.high_e6, v.fee_version_id) == ("exit_fee_unknown", 0, 1_000_000, None)
+def test_an_exit_fee_counts_only_once_announced():
+    """费率自 4 时起生效，6 时才公布：5 时估值没有可用费率，7 时才有，且须带证据。"""
+    old = replace(FREE, effective_to_ns=4 * H)
+    w = held(fees=Fees(old, (version("N", since=4 * H), 6 * H)))
+    w.terms = terms_from_version(old, 100)
+    at = {v.at_ns: v for v in w.export(marks=(5 * H, 7 * H)).valuations}
+    assert (at[5 * H].basis, at[5 * H].low_e6, at[5 * H].high_e6) == ("exit_fee_not_yet_available", 0, 1_000_000)
+    assert (at[7 * H].low_e6, at[7 * H].fee_evidence_id, at[7 * H].fee_available_at_ns) == (400_000, "fee-N", 6 * H)
+
+
+@pytest.mark.parametrize("change", [{"available_at_ns": 10 * D}, {"available_at_ns": None}, {"evidence_id": None}, {"tier": "V3"}])
+def test_fee_answers_without_visible_evidence_are_refused(change):
+    class Broken(Fees):
+        def fee_as_of(self, *a):
+            return replace(super().fee_as_of(*a), **change)
+
+    with pytest.raises(ValueError, match="证据"):
+        held().export(fees=Broken(FREE))
+
+
+def test_an_entry_fee_nobody_announced_is_an_issue():
+    """入账自称已核实，成交送达时却查不到这份公告。"""
+    run = held().export(fees=Fees((FREE, 5 * H)))
+    assert run.issues == ("fee_unproven: F0",)
+
+
+def test_fee_status_is_judged_at_each_use():
+    """同一版本后来公布了终点不算变化；核实状态后来降级则列为问题。"""
+    ending, doubtful = replace(FREE, effective_to_ns=9 * D), replace(FREE, status="scenario")
+    assert held().export(fees=Fees(FREE, (ending, 3 * H))).issues == ()
+    assert held().export(fees=Fees(FREE, (doubtful, 3 * H))).issues == ("scenario_exit_fee: F0",)
+    assert set(held().export(fees=Fees(doubtful)).issues) == {"fee_unproven: F0", "scenario_exit_fee: F0"}
+
+
+@pytest.mark.parametrize("low", [Grade.B, Grade.A, Grade.UNUSABLE])
+def test_a_weak_final_quote_blocks_certification(low):
+    """入场时证据为 C 级，期末估值时行情降级。"""
+    run = held(grade=lambda t, at: Grade.C if at < D else low).export()
+    assert run.issues == ("valuation_below_c: A",) and "net_daily_mean_lower_e6" not in metrics(report(run))
 
 
 def test_quotes_count_only_once_visible():
@@ -377,7 +579,8 @@ def test_quotes_count_only_once_visible():
     assert (at[3 * H], at[10 * H]) == (400_000, 100_000)
     w = held()
     w.show(3 * H, bids=((9000, 500),), tier=Tier.V3)
-    assert last(w.export()).evidence_id == "q1"
+    run = w.export()
+    assert last(run).evidence_id == "q1" and run.issues == ("valuation_below_c: A",)
 
 
 def test_a_late_older_book_does_not_replace_a_newer_one():
@@ -404,11 +607,13 @@ def test_input_digest_covers_what_the_ledger_digest_does_not():
     w = held()
     w.show(3 * H, bids=((4000, 500), (3000, 100)))
     base = w.export()
+    wider = held()
+    wider.show(3 * H, bids=((4000, 500), (3000, 101)))
     changed = [
-        w.export(events=swap(w.events, 1, bids=((4000, 500), (3000, 101)))),  # 只改没有用到的次档
+        wider.export(),  # 只有没有用到的次档不同
         w.export(marks=(9 * H,)),
         w.export(group_of=lambda m: "other"),
-        w.export(exit_fee=lambda t, at: replace(FREE, fee_version_id="G")),
+        w.export(fees=Fees(FREE, (version("G"), 5 * H))),
         w.export(max_quote_age_ns=9 * D),
     ]
     assert {r.ledger_digest for r in changed} == {base.ledger_digest}
@@ -420,8 +625,8 @@ def test_input_digest_covers_what_the_ledger_digest_does_not():
 
 
 def test_a_fill_at_the_first_instant_is_not_hidden_in_the_opening_value():
-    w = World(fee=FEES, exit_fee=FEES)
-    w.show(0)
+    w = World(fee=FEES)
+    w.show(-H)
     w.order("a", 0, count=100)
     w.settle(D, 0)
     run = w.export()
@@ -443,16 +648,12 @@ def test_facts_at_the_end_and_on_the_day_boundary():
 
 def test_a_late_fill_report_is_booked_when_delivered():
     """前一天成交、次日才送达：净值与持仓都从送达时起算，合计一致。"""
-    w = World(fee=FEES, exit_fee=FEES)
+    w = World(fee=FEES, latency=(0, 0, 23 * H))
     w.show(H)
-    w.order("a", 2 * H, count=100, deliver=False)
-    (r,) = w.venue.records()
-    fill = Fill(ENV, "a:2", "a", "A", "yes", 5000, 100, "taker", 2 * H, 1, "q1")
-    w.fact(FillBooking(fill, FEES), D + H)
-    w.fact(OrderClosed(ENV, "a", 100, "filled", "ev"), D + H)
+    w.order("a", 2 * H, count=100)
     run = w.export()
     assert report(run).daily_net_e6 == (0, -517_500) and run.positions[0].opened_at_ns == D + H
-    assert run.issues == () and r.filled_e2 == 100
+    assert run.issues == ()
 
 
 def test_extra_marks_expose_intraday_troughs_and_do_not_change_the_result():
