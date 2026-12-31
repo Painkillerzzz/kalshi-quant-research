@@ -11,7 +11,7 @@ from kqr.book.types import Book, Level, PublicTrade
 from kqr.ledger.types import CancelRequested, Fill, Intent, OrderClosed
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.sim.evidence import Grade
-from kqr.sim.taker import Consumed, FillModel, Match, Order, PriceGrid, match
+from kqr.sim.taker import Consumed, FillModel, InvalidBook, Match, Order, PriceGrid, check_book, match
 
 ORDER_ENVIRONMENTS = ("replay", "paper", "synthetic")
 NO_FILL = (0, 0)
@@ -88,8 +88,12 @@ class _Market:
             if not isinstance(event.payload, Book):
                 raise ValueError("BOOK 事件须携带完整盘口")
             self.book, self.book_at_ns, self.evidence_id = event.payload, at_ns, event.evidence_id
-            self.invalid = None
-            self.consumed.observe(self.book.bids, self.book.asks)
+            try:
+                check_book(self.book.bids, self.book.asks)
+                self.consumed.observe(self.book.bids, self.book.asks)
+                self.invalid = None
+            except InvalidBook as e:
+                self.invalid = e.cause
         elif event.kind is Kind.BOOK_INVALID:
             self.invalid = "book_invalid"
         elif event.kind in (Kind.MARKET_OPEN, Kind.MARKET_HALT, Kind.MARKET_CLOSE):
@@ -102,7 +106,7 @@ class _Market:
 
     def touched(self, event: Event) -> list[str]:
         """这一事件后，无法断定仍未成交的挂单。"""
-        if event.kind is Kind.BOOK_INVALID:
+        if self.invalid and event.kind in (Kind.BOOK, Kind.BOOK_INVALID):
             return list(self.resting)
         if event.kind is Kind.TRADE and isinstance(event.payload, PublicTrade) and not event.payload.is_block_trade:
             low = high = event.payload.yes_price_e4
@@ -262,24 +266,23 @@ class SimVenue:
             else None)
         if refusal:
             return _Outcome(grade, nothing, refusal, refused=True)
-        if problem := self._book_problem(market, rules, grade, at_ns):
+        if problem := self._book_problem(market, grade, at_ns):
             return _Outcome(grade, nothing, problem)
         order = Order(intent.outcome_side, intent.limit_yes_e4, intent.count_e2, intent.tif)
         barrier = market.barrier(order.side)
-        result = match(order, market.book.bids, market.book.asks, market.consumed, rules.grid, rules.count_step_e2, self._model, barrier)
+        try:
+            result = match(order, market.book.bids, market.book.asks, market.consumed, rules.grid, rules.count_step_e2,
+                           self._model, barrier)
+        except InvalidBook as e:
+            return _Outcome(grade, nothing, e.cause)
         crosses = barrier is not None and (barrier <= order.limit_yes_e4 if order.side == "yes" else barrier >= order.limit_yes_e4)
         return _Outcome(grade, result, "self_trade_prevented" if crosses and result.unfilled_e2 else None)
 
-    def _book_problem(self, market: _Market, rules: MarketRules, grade: Grade, at_ns: int) -> str | None:
+    def _book_problem(self, market: _Market, grade: Grade, at_ns: int) -> str | None:
         if market.invalid:
             return market.invalid
-        bids, asks = market.book.bids, market.book.asks
         if grade is Grade.B and self._max_age is not None and at_ns - market.book_at_ns > self._max_age:
             return "book_stale"
-        if bids and asks and bids[0][0] >= asks[0][0]:
-            return "crossed_book"
-        if not all(rules.grid.contains(price) for price, _ in (*bids, *asks)):
-            return "off_grid_book"
         return None
 
     def _score(self, intent: Intent, market: _Market, at_ns: int) -> tuple[int, int]:

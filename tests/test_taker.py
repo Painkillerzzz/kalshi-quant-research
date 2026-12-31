@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from kqr.sim.taker import Consumed, FillModel, Order, PriceGrid, match, standard_scenarios
+from kqr.sim.taker import Consumed, FillModel, InvalidBook, InvalidOrder, Order, PriceGrid, match, standard_scenarios
 
 CENT = PriceGrid(((0, 10_000, 100),))
 TAPERED = PriceGrid(((0, 1000, 10), (1000, 9000, 100), (9000, 10_000, 10)))
@@ -169,6 +169,31 @@ def test_不越过自己在对侧的挂单():
     assert got(run(side="no", bids=((5300, 100), (5200, 100)), limit=5000, barrier=5300)) == []
 
 
+# PM 复审反例 G4-SIM-05：恶化后的成交价也不得触及自己的挂单
+
+@pytest.mark.parametrize("side,asks,bids,limit,barrier", [
+    ("yes", ((5400, 100),), (), 5600, 5500),  # 恶化后等于挂单价
+    ("yes", ((5400, 100),), (), 5700, 5450),  # 恶化后穿过挂单价
+    ("no", (), ((4600, 100),), 4400, 4500),
+    ("no", (), ((4600, 100),), 4300, 4550),
+])
+@pytest.mark.parametrize("tif", ["ioc", "fok"])
+def test_恶化后触及或穿过自有挂单则不成交且不消耗(side, asks, bids, limit, barrier, tif):
+    consumed = Consumed()
+    r = run(tif, side=side, asks=asks, bids=bids, limit=limit, barrier=barrier, count=100, consumed=consumed, model=FillModel(adverse_ticks=1))
+    assert got(r) == [] and (r.unfilled_depth_e2, r.unfilled_model_e2) == (0, 100)
+    consumed.record(side, r)
+    assert consumed.get(side, 5400 if side == "yes" else 4600) == 0
+
+
+@pytest.mark.parametrize("side,asks,bids,limit,barrier,paid", [
+    ("yes", ((5400, 100), (5500, 100)), (), 5700, 5600, 5500), ("no", (), ((4600, 100), (4500, 100)), 4300, 4400, 4500)])
+def test_恶化后仍严格优于自有挂单的档位照常成交_FOK_不足不消耗(side, asks, bids, limit, barrier, paid):
+    kw = dict(side=side, asks=asks, bids=bids, limit=limit, barrier=barrier, count=200, model=FillModel(adverse_ticks=1))
+    assert got(run("ioc", **kw)) == [(paid, 100)]
+    assert got(run("fok", **kw)) == []
+
+
 @pytest.mark.parametrize("kw", [{"depth_ppm": 0}, {"depth_ppm": 1_000_001}, {"participation_ppm": -1}, {"participation_ppm": 0.5},
                                 {"adverse_ticks": -1}, {"delay_multiplier": 0}])
 def test_成交模型参数越界被拒(kw):
@@ -179,13 +204,113 @@ def test_成交模型参数越界被拒(kw):
 def test_标准压力情景逐项加压并含联合情景():
     base = FillModel(depth_ppm=800_000, participation_ppm=250_000)
     s = standard_scenarios(base)
-    assert list(s) == ["base", "delay_x2", "depth_half", "adverse_tick", "joint"]
+    assert list(s) == ["base", "latency_x2", "visible_size_half", "worse_one_tick", "joint"]
     assert s["base"] == base
-    assert s["delay_x2"] == FillModel(800_000, 250_000, 0, 2)
-    assert s["depth_half"] == FillModel(400_000, 250_000, 0, 1)
-    assert s["adverse_tick"] == FillModel(800_000, 250_000, 1, 1)
+    assert s["latency_x2"] == FillModel(800_000, 250_000, 0, 2)
+    assert s["visible_size_half"] == FillModel(400_000, 250_000, 0, 1)
+    assert s["worse_one_tick"] == FillModel(800_000, 250_000, 1, 1)
     assert s["joint"] == FillModel(400_000, 250_000, 1, 2)
     assert len({m.digest() for m in s.values()}) == 5
+
+
+# PM 复审反例：G4-SIM-02 定点与网格，G4-SIM-03 盘口形状
+
+@pytest.mark.parametrize("ranges", [((0, 10_000, 100.0),), ((0, 10_000.0, 100),), ((False, 10_000, 100),), ((0, 10_000, True),),
+                                    [(0, 10_000, 100)], ([0, 10_000, 100],)])
+def test_网格只接受严格整数与不可变元组(ranges):
+    with pytest.raises(ValueError):
+        PriceGrid(ranges)
+
+
+@pytest.mark.parametrize("price,ticks", [(5550, 0), (5550, 1), (5500.0, 0), (0, 1), (5500, 1.0)])
+def test_移动前先核对原价与档数_零档也不例外(price, ticks):
+    with pytest.raises(ValueError):
+        CENT.shift(price, ticks)
+
+
+@pytest.mark.parametrize("tif", ["ioc", "fok", "gtc"])
+def test_数量不是步长倍数的委托被拒(tif):
+    with pytest.raises(InvalidOrder):
+        run(tif, asks=((5400, 200),), count=150, step=100)
+
+
+def test_限价不在网格上的委托被拒():
+    with pytest.raises(InvalidOrder):
+        run(asks=F1_ASKS, limit=5550)
+
+
+@pytest.mark.parametrize("step", [0, -1, 1.0, True])
+def test_数量步长须为正整数(step):
+    with pytest.raises(ValueError):
+        run(asks=F1_ASKS, step=step)
+
+
+def test_消耗收缩到非步长数量后_成交仍是步长倍数():
+    consumed = Consumed()
+    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed, step=100))
+    consumed.observe((), ((5400, 150),))
+    assert got(run(asks=((5400, 400),), count=400, consumed=consumed, step=100)) == [(5400, 200)]
+
+
+DUPLICATE = ((4000, 100), (4000, 100))
+BAD_ASKS = [DUPLICATE, ((4100, 100), (4000, 100)), ((4000, 0),), ((4000, -5),), ((4000, 1.0),), ((4000, True),), ((4000.0, 100),),
+            ((0, 100),), ((10_000, 100),), ((4000,),), ((4050, 100),)]
+
+
+@pytest.mark.parametrize("tif", ["ioc", "fok"])
+@pytest.mark.parametrize("asks", BAD_ASKS)
+def test_非法盘口拒撮且不改变消耗(asks, tif):
+    consumed = Consumed()
+    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed))
+    with pytest.raises(InvalidBook):
+        run(tif, asks=asks, limit=4000, count=200, consumed=consumed)
+    assert consumed.get("yes", 4000) == 60
+
+
+@pytest.mark.parametrize("bids", [((4000, 100), (4000, 100)), ((3900, 100), (4000, 100))])
+def test_另一侧或买盘非法同样拒撮(bids):
+    for side in ("yes", "no"):
+        with pytest.raises(InvalidBook):
+            run(side=side, bids=bids, asks=((4100, 100),), limit=4000, count=100)
+
+
+def test_买卖价交叉或相等时拒撮():
+    for ask in (4000, 3900):
+        with pytest.raises(InvalidBook) as e:
+            run(bids=((4000, 100),), asks=((ask, 100),))
+        assert e.value.cause == "crossed_book"
+
+
+@pytest.mark.parametrize("asks", BAD_ASKS[:-1])
+def test_非法盘口不能收缩消耗(asks):
+    consumed = Consumed()
+    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed))
+    with pytest.raises(InvalidBook):
+        consumed.observe((), asks)
+    assert consumed.get("yes", 4000) == 60
+
+
+def test_单一合法百档_IOC_成百_FOK_成零():
+    asks = ((4000, 100),)
+    assert got(run("ioc", asks=asks, limit=4000, count=200)) == [(4000, 100)]
+    assert got(run("fok", asks=asks, limit=4000, count=200)) == []
+
+
+def test_随机盘口的每笔成交都在网格与步长上():
+    rng = random.Random(11)
+    for _ in range(300):
+        step, consumed = rng.choice((1, 7, 100)), Consumed()
+        model = FillModel(rng.randint(1, 1_000_000), rng.randint(1, 1_000_000), rng.randint(0, 2))
+        for _ in range(4):
+            prices = sorted(rng.sample([p for p in range(10, 10_000, 10) if TAPERED.contains(p)], 8))
+            bids = tuple((p, rng.randint(1, 5000)) for p in reversed(prices[:4]))
+            asks = tuple((p, rng.randint(1, 5000)) for p in prices[4:])
+            consumed.observe(bids, asks)
+            side = rng.choice(("yes", "no"))
+            r = run(rng.choice(("ioc", "fok")), bids=bids, asks=asks, side=side, limit=rng.choice(prices), count=step * rng.randint(1, 90),
+                    consumed=consumed, model=model, grid=TAPERED, step=step)
+            assert all(TAPERED.contains(t.yes_price_e4) and t.count_e2 > 0 and t.count_e2 % step == 0 for t in r.takes)
+            consumed.record(side, r)
 
 
 # 随机对照

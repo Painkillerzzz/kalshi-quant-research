@@ -104,13 +104,22 @@ def test_断档期间不成交_恢复后旧消耗仍在():
     assert fills(v.on_submission(order("d", count=200), 6)) == [(5400, 50)]
 
 
+def test_非法盘口不改变已消耗深度_恢复后仍计入():
+    v = ready(asks=((5400, 200),))
+    v.on_submission(order("a", count=150), 2)
+    v.on_event(book(3, asks=((5400, 10), (5400, 10))), 3)
+    v.on_event(book(4, asks=((5400, 200),)), 4)
+    assert fills(v.on_submission(order("b", count=200), 5)) == [(5400, 50)]
+
+
 def test_从未有盘口时不成交():
     v = venue()
     assert closed(v.on_submission(order(), 5)) == ("ioc_remainder", 0)
     assert v.record("o1").cause == "no_book"
 
 
-@pytest.mark.parametrize("asks,bids,cause", [(((5400, 1),), ((5400, 1),), "crossed_book"), (((5450, 1),), (), "off_grid_book")])
+@pytest.mark.parametrize("asks,bids,cause", [(((5400, 1),), ((5400, 1),), "crossed_book"), (((5450, 1),), (), "off_grid_book"),
+                                             (((5400, 1), (5400, 1)), (), "malformed_book")])
 def test_交叉或档位不合法的盘口不成交(asks, bids, cause):
     v = ready(asks=asks, bids=bids)
     assert closed(v.on_submission(order(), 5)) == ("ioc_remainder", 0)
@@ -259,6 +268,13 @@ def test_不与自己的挂单成交():
     v = ready(asks=(), bids=((5300, 100), (5200, 100)), gtc="rest")
     v.on_submission(order("a", limit=5300, tif="gtc", count=50), 5)
     out = v.on_submission(order("b", side="no", limit=5200, count=100), 6)
+    assert fills(out) == [] and v.record("b").cause == "self_trade_prevented"
+
+
+def test_恶化后触及自己的挂单同样不成交():
+    v = ready(asks=((5400, 100),), gtc="rest", model=FillModel(adverse_ticks=1))
+    v.on_submission(order("a", side="no", limit=5500, tif="gtc", count=50), 5)
+    out = v.on_submission(order("b", limit=5600, count=100), 6)
     assert fills(out) == [] and v.record("b").cause == "self_trade_prevented"
 
 
