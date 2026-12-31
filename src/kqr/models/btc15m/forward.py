@@ -31,9 +31,12 @@ class Remaining:
 
 
 def visible_values(ticks: list[IndexTick], t_ns: int, since_s: int) -> tuple[dict, dict]:
+    """先按可见性过滤，再核对来源：此后才可见或没有可见证据的记录，不能影响这一刻的结果。"""
+    visible = [x for x in ticks if x.available_at_ns is not None and x.available_at_ns <= t_ns]
+    require_settlement_index(visible)
     values, ids = {}, {}
-    for x in ticks:
-        if x.available_at_ns is None or x.available_at_ns > t_ns or not since_s <= x.second <= t_ns // SECOND:
+    for x in visible:
+        if not since_s <= x.second <= t_ns // SECOND:
             continue
         if values.setdefault(x.second, x.value) != x.value:
             raise Missing("index_conflict")
@@ -89,7 +92,6 @@ class IndexModel:
         return config_version(self)
 
     def predict(self, market: Window15m, ticks: list[IndexTick], decision_ns: int) -> Estimate:
-        require_settlement_index(ticks)
         base = {"ticker": market.ticker, "decision_ns": decision_ns, "model": type(self).__name__, "version": self.version}
         try:
             return Estimate(**base, **self._solve(market, ticks, decision_ns))

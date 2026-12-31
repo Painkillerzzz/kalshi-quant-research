@@ -14,7 +14,7 @@ import pytest
 from kqr.models.btc15m.baselines import MarketMid, Quote, RandomWalk
 from kqr.models.btc15m.inputs import IndexTick, Strike, Window15m
 from kqr.models.btc15m.paths import PathSimulation, block_sums
-from kqr.models.btc15m.settlement import CONVENTIONS, DEFAULT, Convention, settle, threshold, window_seconds
+from kqr.models.btc15m.settlement import CONVENTIONS, DEFAULT, Convention, foreign_sources, settle, threshold, window_seconds
 from kqr.models.btc15m.strata import remaining_bucket, volatility_bucket
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -67,10 +67,25 @@ def test_half_cent_outcome_depends_on_unverified_rounding():
     assert got == {"half_up": "yes", "half_even": "no", "down": "no"}
 
 
-def test_missing_second_settles_no_with_reason():
-    ticks = [tick(s, "70000") for s in range(CLOSE - 60, CLOSE + 1) if s != CLOSE - 7]
+@pytest.mark.parametrize("extra,drop,reason", [
+    ([], CLOSE - 7, "local_incomplete"),
+    ([tick(CLOSE - 7, "1.00", evidence_id="x")], None, "local_conflict"),
+])
+def test_local_gap_or_conflict_is_unresolved_not_no(extra, drop, reason):
+    """G5-BTC-01：本地少一秒或同秒两个值，只说明我们算不出来；官方仍可能完整且判 YES。"""
+    ticks = [tick(s, "70000") for s in range(CLOSE - 60, CLOSE + 1) if s != drop] + extra
     result = settle(ticks, CLOSE, 6_000_000, DEFAULT)
-    assert (result.outcome, result.value_e2, result.reason) == ("no", None, "data_incomplete")
+    assert (result.outcome, result.value_e2, result.reason, result.evidence_id) == (None, None, reason, None)
+
+
+def test_only_official_evidence_confirms_no_for_missing_data():
+    """G5-BTC-01：有可追溯的官方证据才按条款判 NO，与本地样本是否齐全无关。"""
+    full = [tick(s, "70000") for s in range(CLOSE - 60, CLOSE + 1)]
+    for ticks in (full, full[:-5]):
+        result = settle(ticks, CLOSE, 6_000_000, DEFAULT, official_unavailable_evidence="notice-1")
+        assert (result.outcome, result.value_e2, result.reason, result.evidence_id) == ("no", None, "official_data_unavailable", "notice-1")
+    with pytest.raises(ValueError):
+        settle(full, CLOSE, 6_000_000, DEFAULT, official_unavailable_evidence="")
 
 
 @pytest.mark.parametrize("rounding,mode", [("half_up", ROUND_HALF_UP), ("half_even", ROUND_HALF_EVEN), ("down", ROUND_DOWN)])
@@ -160,6 +175,22 @@ def test_future_ticks_do_not_change_past_predictions(model):
     assert before.probability is not None
     assert model.predict(market(), [*disturbed, late], t) == before
     assert model.predict(market(), [x for x in ticks if x.available_at_ns <= t], t) == before
+
+
+@pytest.mark.parametrize("model", [RandomWalk(vol_window_s=300), PathSimulation(vol_window_s=300, history_s=600, block_s=10, paths=200)])
+@pytest.mark.parametrize("available_at_ns", [None, at(OPEN + 700) + 1])
+def test_invisible_foreign_source_does_not_change_past_predictions(model, available_at_ns):
+    """G5-BTC-02：追加 V3 或未来才可见的异源记录，过去的预测与摘要逐字段不变。"""
+    ticks, t = walk(OPEN - 600, OPEN + 700), at(OPEN + 700)
+    before = model.predict(market(), ticks, t)
+    foreign = tick(OPEN + 690, "1.00", index_id="SOME_EXCHANGE_SPOT", available_at_ns=available_at_ns)
+    assert before.probability is not None and before.input_digest
+    assert model.predict(market(), [*ticks, foreign], t) == before
+
+
+def test_batch_audit_reports_foreign_sources_regardless_of_visibility():
+    foreign = tick(OPEN, "1.00", index_id="SOME_EXCHANGE_SPOT", available_at_ns=None, evidence_id="bad")
+    assert foreign_sources([*walk(OPEN, OPEN + 5), foreign]) == {"SOME_EXCHANGE_SPOT": ("bad",)}
 
 
 def test_prediction_does_not_depend_on_input_order_and_records_inputs():

@@ -31,9 +31,11 @@ DEFAULT = Convention("half_up", "close_inclusive")
 
 @dataclass(frozen=True)
 class Settlement:
-    outcome: str
+    """outcome 为空表示本地不可复算：保留原因，计入覆盖分母，不得当作标签。"""
+    outcome: str | None  # yes、no 或空
     value_e2: int | None
     reason: str | None = None
+    evidence_id: str | None = None  # 官方确认数据不可得或不完整的证据
 
 
 def window_seconds(close_s: int, endpoint: str) -> range:
@@ -55,24 +57,44 @@ def round_e2(mean: Fraction, rounding: str) -> int:
     return (cents + (Fraction(1, 2) if rounding == "half_up" else 0)).__floor__()
 
 
-def require_settlement_index(ticks) -> None:
+def foreign_sources(ticks) -> dict[str, tuple[str, ...]]:
+    """整批质量检查：非结算指数的来源及其证据，不论何时可见。只供数据核查，不参与任何时点的推断。"""
+    out = {}
     for t in ticks:
         if t.index_id != SETTLEMENT_INDEX:
-            raise ValueError(f"{t.index_id!r} 不是结算指数 {SETTLEMENT_INDEX}，只能作特征")
+            out.setdefault(t.index_id, []).append(t.evidence_id)
+    return {k: tuple(sorted(v)) for k, v in out.items()}
+
+
+def require_settlement_index(ticks) -> None:
+    """时点推断只能传入当时已可见的记录，否则后来的数据会改变过去的结果。"""
+    if bad := foreign_sources(ticks):
+        raise ValueError(f"{sorted(bad)} 不是结算指数 {SETTLEMENT_INDEX}，只能作特征")
 
 
 def mean_of(values: list[Decimal]) -> Fraction:
     return sum(map(Fraction, values), Fraction(0)) / len(values)
 
 
-def settle(ticks: list[IndexTick], close_s: int, strike_e2: int, convention: Convention) -> Settlement:
-    """事后判定。样本缺失或同秒冲突时按条款判 NO，并注明原因，不与正常的 NO 混淆。"""
+def settle(ticks: list[IndexTick], close_s: int, strike_e2: int, convention: Convention, *,
+           official_unavailable_evidence: str | None = None) -> Settlement:
+    """事后复算。
+
+    条款规定的“数据不可得或不完整则判 NO”说的是结算源，不是本地采集。本地缺秒或同秒冲突只说明这里算不出来，
+    官方仍可能完整且判 YES。只有给出可追溯的官方证据，才按该条款判 NO。
+    """
+    if official_unavailable_evidence is not None:
+        if not official_unavailable_evidence.strip():
+            raise ValueError("官方缺数须有可追溯的证据标识")
+        return Settlement("no", None, "official_data_unavailable", official_unavailable_evidence)
     require_settlement_index(ticks)
     seen = {}
     for t in ticks:
         seen.setdefault(t.second, set()).add(t.value)
     needed = [seen.get(s, set()) for s in window_seconds(close_s, convention.endpoint)]
-    if any(len(v) != 1 for v in needed):
-        return Settlement("no", None, "data_incomplete" if any(not v for v in needed) else "data_conflict")
+    if any(not v for v in needed):
+        return Settlement(None, None, "local_incomplete")
+    if any(len(v) > 1 for v in needed):
+        return Settlement(None, None, "local_conflict")
     value = round_e2(mean_of([next(iter(v)) for v in needed]), convention.rounding)
     return Settlement("yes" if value >= strike_e2 else "no", value)
