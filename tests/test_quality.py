@@ -30,8 +30,8 @@ def plan(end, markets=(M1, M2), start=0, maintenance=(), opened=None):
             "markets": {m: [[a * S, b * S] for a, b in (opened or [(start, end)])] for m in markets}}  # fmt: skip
 
 
-def opened(tape, t, conn="c1", markets=(M1, M2)):
-    tape.add(t, "ws_open", conn, subscription={"market_tickers": list(markets)})
+def opened(tape, t, conn="c1", markets=(M1, M2), sub=None):
+    tape.add(t, "ws_open", conn, subscription={"market_tickers": list(markets)}, **({"subscription_id": sub} if sub else {}))
     tape.frame(t, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}, conn)
     for i, m in enumerate(markets, 1):
         tape.snap(t, i, m, conn)
@@ -131,8 +131,8 @@ def single(end=100):
 
 
 def interleaved(other):
-    """c1 每 10 秒一帧，始终连续；other 在各时刻向 c2 写入。"""
-    tape = opened(Tape(), 0)
+    """c1 每 10 秒一帧，始终连续；other 在各时刻向另一个声明为冗余的订阅写入。"""
+    tape = opened(Tape(), 0, sub="a")
     for i, t in enumerate(range(10, 101, 10), 3):
         for act in other.get(t, []):
             act(tape, t)
@@ -140,16 +140,17 @@ def interleaved(other):
     return tape
 
 
-def b_open(tape, t):
-    tape.add(t, "ws_open", "c2", subscription={"market_tickers": [M1, M2]})
-    tape.frame(t, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}, "c2")
+def b_open(tape, t, conn="c2", sub="b"):
+    """只打开连接，没有快照。"""
+    opened(tape, t, conn, sub=sub)
+    del tape.rows[-2:]
 
 
 @pytest.mark.parametrize("other", [
     {30: [b_open]},  # 一直没有快照
     {30: [b_open], 40: [lambda x, t: x.snap(t, 1, M1, "c2")], 50: [lambda x, t: x.delta(t, 9, M1, "c2")]},  # 断号
-    {30: [b_open], 40: [lambda x, t: x.snap(t, 1, M1, "c2")], 60: [lambda x, t: x.add(t, "ws_close", "c2", reason="x")], 70: [b_open]},
-    {30: [lambda x, t: opened(x, t, "c2")], 40: [lambda x, t: x.delta(t, 3, M1, "c2", d="99.00")]},  # 同 sid、同 seq、不同内容
+    {30: [b_open], 40: [lambda x, t: x.snap(t, 1, M1, "c2")], 60: [lambda x, t: x.add(t, "ws_close", "c2", reason="x")], 70: [lambda x, t: b_open(x, t, "c3")]},
+    {30: [lambda x, t: opened(x, t, "c2", sub="b")], 40: [lambda x, t: x.delta(t, 3, M1, "c2", d="99.00")]},  # 同 sid、同 seq、不同内容
 ])  # fmt: skip
 def test_g1_13_second_connection_cannot_hurt_a_healthy_one(other):
     r = quality_report(interleaved(other).rows, plan(100))
@@ -157,7 +158,7 @@ def test_g1_13_second_connection_cannot_hurt_a_healthy_one(other):
 
 
 def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
-    tape = opened(opened(Tape(), 0), 5, "c2")
+    tape = opened(opened(Tape(), 0, sub="a"), 5, "c2", sub="b")
     for i, t in enumerate(range(10, 101, 10), 3):
         if t <= 50:
             tape.delta(t, i, M1)
@@ -168,7 +169,7 @@ def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
         if t == 50:
             tape.add(51, "ws_close", "c1", reason="x")
         if t == 70:
-            opened(tape, 70, "c3")
+            opened(tape, 70, "c3", sub="a")
             tape.delta(100, 3, M1, "c3")
     r = quality_report(sorted(tape.rows, key=lambda x: x["ingest_seq"]), plan(100))
     assert seconds(r) == [("valid", None, 0, 50), ("gap", "connection_closed", 50, 70), ("valid", None, 70, 100)]
@@ -176,7 +177,7 @@ def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
 
 def test_g1_13_increments_are_never_stitched_across_connections():
     """c1 断在 seq 4，缺的那一帧只有 c2 收到；c2 没有快照，因此两边都不能证明。"""
-    tape = opened(Tape(), 0)
+    tape = opened(Tape(), 0, sub="a")
     b_open(tape, 1)
     tape.delta(10, 3, M1)
     tape.delta(20, 4, M1, "c2")
@@ -204,9 +205,54 @@ def test_g1_13_reconnect_keeps_state_and_isolates_late_frames():
     assert seconds(r, M2) == [("valid", None, 0, 20), ("gap", "connection_closed", 20, 30), ("resync", "awaiting_snapshot", 30, 42), ("valid", None, 42, 50)]
 
 
+def late_tape(a, b, markets=(M1, M2)):
+    """A 第 10 秒收到 seq 3，无关闭记录；B 第 20 秒打开、30 秒收到快照；第 25 秒到达 A 的 seq 4。"""
+    tape = opened(Tape(), 0, sub=a)
+    tape.delta(10, 3, M1)
+    b_open(tape, 20, sub=b)
+    tape.rows[-2]["subscription"] = {"market_tickers": list(markets)}
+    tape.delta(25, 4, M1)
+    tape.snap(30, 1, M1, "c2")
+    tape.delta(40, 2, M1, "c2")
+    return tape
+
+
+@pytest.mark.parametrize("a,b,reason", [("p", "p", "same_subscription"), (None, None, "identity_undeclared"), ("p", None, "identity_undeclared"), (None, "p", "identity_undeclared")])
+@pytest.mark.parametrize("markets", [(M1, M2), (M1,)])
+def test_g1_13_late_frame_does_not_prove_the_old_connection_alive(a, b, reason, markets):
+    r = quality_report(late_tape(a, b, markets).rows, plan(40))
+    assert seconds(r) == [("valid", None, 0, 10), ("gap", "recorder_killed", 10, 20), ("resync", "awaiting_snapshot", 20, 30), ("valid", None, 30, 40)]
+    assert r["late_connections"] == [{"connection": "c1", "superseded_by": "c2", "late_frames": 1, "reason": reason}]
+
+
+def test_g1_13_declared_redundancy_lets_the_old_connection_testify():
+    r = quality_report(late_tape("a", "b").rows, plan(40))
+    assert seconds(r)[0] == ("valid", None, 0, 25) and seconds(r)[-1] == ("valid", None, 30, 40) and r["late_connections"] == []
+
+
+def test_g1_13_late_conflicting_frame_still_revokes():
+    """迟到帧不能作证，但与旧帧同键异文时，旧帧的证据仍须撤回。"""
+    tape = late_tape("p", "p")
+    late = next(x for x in tape.rows if x["received_at_ns"] == 25 * S)
+    late["raw"] = late["raw"].replace('"seq": 4', '"seq": 3').replace("1.00", "9.00")
+    late["raw_sha256"] = sha256(late["raw"])
+    assert seconds(quality_report(tape.rows, plan(40))) == [
+        ("gap", "sequence_conflict", 0, 20), ("resync", "awaiting_snapshot", 20, 30), ("valid", None, 30, 40),
+    ]  # fmt: skip
+
+
+def test_g1_13_undeclared_connections_on_other_markets_are_untouched():
+    tape = opened(Tape(), 0, markets=(M1,))
+    opened(tape, 5, "c2", markets=(M2,))
+    tape.delta(20, 2, M1)
+    tape.delta(20, 2, M2, "c2")
+    r = quality_report(tape.rows, plan(20))
+    assert seconds(r) == [("valid", None, 0, 20)] and seconds(r, M2)[-1] == ("valid", None, 5, 20)
+
+
 def test_g1_13_proven_close_holds_for_every_subscription():
-    tape = opened(Tape(), 0)
-    opened(tape, 1, "c2")
+    tape = opened(Tape(), 0, sub="a")
+    opened(tape, 1, "c2", sub="b")
     tape.frame(10, {"type": "market_lifecycle_v2", "sid": 9, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
     tape.snap(20, 3, M1, yes=())
     for i, t in enumerate((20, 30), 3):
@@ -444,6 +490,51 @@ def test_g1_12_silently_ignored_cursor_is_not_a_chain():
     assert r["problems"] == ["cursor_ignored:/markets"]
 
 
+BAD = [{}, {"cursor": None}, {"cursor": False}, {"cursor": 0}]
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("side", ["/markets", "/historical/markets"])
+def test_g1_12_only_an_empty_string_ends_a_side(tmp_path, side, bad):
+    """坏页在中间出现：采集端不推进到下一侧，且原文留证；离线端据已有记录判为不完整；下一次采集正常完成。"""
+    ex, broken = Exchange("ABC", "XYZ"), [True]
+
+    def respond(path, q, n):
+        status, headers, body = ex.respond(path, q, n)
+        if path == side and "cursor" in q and broken[0]:
+            body = {"markets": body["markets"], **bad}
+        return status, headers, body
+
+    with http_server(respond) as (port, seen):
+        with SegmentStore(tmp_path, environment="synthetic") as s, pytest.raises(PaginationError):
+            capture_series(s, client(port), "SYN")
+        paths = [p.removeprefix("/trade-api/v2") for _, p, _, _ in seen]
+        assert paths[-1] == side and paths.count(side) == 2
+        broken[0] = False
+        with SegmentStore(tmp_path, environment="synthetic") as s:
+            capture_series(s, client(port), "SYN")
+    old, new = verify_runs(SegmentReader(tmp_path).records()).values()
+    assert {f"incomplete:{side}", f"no_end_evidence:{side}"} <= set(old["problems"]) and not old["chain_complete"]
+    assert new["chain_complete"] and new["tickers"] == [f"SYN-{x}" for x in "ABCXYZ"]
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("at,side", [(2, "/markets"), (3, "/historical/markets")])
+def test_g1_12_existing_bad_records_are_never_complete(at, side, bad):
+    """其余一切正常，包括首尾切点与另一侧。"""
+    rows = run_rows(("cut", T0), *LIVE, *PAST, ("cut", T0))
+    assert proof(rows)["chain_complete"]
+    rows[at]["raw"] = json.dumps({"markets": json.loads(rows[at]["raw"])["markets"], **bad})
+    assert proof(rows)["problems"] == [f"incomplete:{side}", f"no_end_evidence:{side}"]
+
+
+@pytest.mark.parametrize("raw", ["", "[]", "{}", '{"markets": null, "cursor": ""}', '{"markets": [1], "cursor": ""}'])
+def test_g1_12_unreadable_page_is_a_finding_not_a_crash(raw):
+    rows = run_rows(("cut", T0), *LIVE, *PAST, ("cut", T0))
+    rows[2]["raw"] = raw
+    assert "incomplete:/markets" in proof(rows)["problems"]
+
+
 def test_utc_ns_is_exact():
     assert utc_ns("1970-01-01T00:00:01.000000001Z") == 10**9 + 1 and utc_ns("1970-01-01T01:00:00+01:00") == 0
 
@@ -665,6 +756,38 @@ def test_g1_10_adopted_and_damaged_originals_are_required(tmp_path):
         victim.unlink()
         with pytest.raises(StoreFailed):
             backup(copy, tmp_path / f"{part}-bak")
+
+
+@pytest.mark.parametrize("part", ["adopted", "damaged"])
+@pytest.mark.parametrize("name", ["note.json", "x.jsonl", ".hidden"])
+def test_g1_10_foreign_file_is_refused_at_the_source(filled, tmp_path, part, name):
+    (filled / part / name).write_text("{}")
+    with pytest.raises(StoreFailed, match="不属于"):
+        build(filled, plan(20))
+    with pytest.raises(StoreFailed, match="不属于"):
+        backup(filled, tmp_path / "bak")
+    assert not list((tmp_path / "bak").glob("*.*"))
+    (filled / part / name).unlink()
+    restore(backup(filled, tmp_path / "bak"), tmp_path / "back")
+    assert build(tmp_path / "back", plan(20)) == build(filled, plan(20))
+
+
+def test_g1_10_catalog_the_restore_side_rejects_is_never_published(filled, tmp_path, monkeypatch):
+    monkeypatch.setattr(backup_module, "member_ok", lambda name: False)
+    with pytest.raises(StoreFailed):
+        backup(filled, tmp_path / "bak")
+    assert not list((tmp_path / "bak").glob("*.*"))
+
+
+@pytest.mark.parametrize("part", ["sealed", "adopted", "damaged", "blobs"])
+def test_g1_10_special_files_fail_at_once(filled, tmp_path, part):
+    names = {"sealed": "0" * 64 + ".jsonl", "blobs": next((filled / "blobs").iterdir()).name}
+    target = filled / part / names.get(part, "0" * 8 + "-0000-0000-0000-" + "0" * 12 + "-1.jsonl")
+    target.unlink(missing_ok=True)
+    os.mkfifo(target)
+    for action in (lambda: build(filled, plan(20)), lambda: backup(filled, tmp_path / "bak")):
+        with pytest.raises(StoreFailed):
+            action()
 
 
 # ---- G1-11 写入范围 ----

@@ -8,7 +8,7 @@ import json
 import uuid
 
 from kqr.core.canonical import loads, utc_ns
-from kqr.ingest.rest import PaginationError, ReadClient, RequestRefused, paginate
+from kqr.ingest.rest import PaginationError, ReadClient, RequestRefused, next_cursor, paginate
 from kqr.ingest.segments import SegmentStore
 
 SIDES = ("/markets", "/historical/markets")
@@ -68,14 +68,34 @@ def verify_runs(records) -> dict[str, dict]:
         if rec["kind"] != "rest_page" or "run_id" not in rec:
             continue
         run = runs.setdefault(rec["run_id"], {"series": rec["series"], "filters": set(), "steps": []})
-        body, params = loads(rec["raw"]), {k: v for k, v in rec["params"].items() if v is not None}
+        params = {k: v for k, v in rec["params"].items() if v is not None}
         if rec["path"] == CUTOFF:
-            run["steps"].append((rec["ingest_seq"], CUTOFF, None, body.get("market_settled_ts"), ()))
+            run["steps"].append((rec["ingest_seq"], CUTOFF, None, _settled(rec["raw"]), ()))
         elif rec["path"] in SIDES:
             cursor = params.pop("cursor", None)
             run["filters"].add((rec["series"], json.dumps(params, sort_keys=True)))
-            run["steps"].append((rec["ingest_seq"], rec["path"], cursor, body.get("cursor") or None, tuple(m["ticker"] for m in body["markets"])))
+            run["steps"].append((rec["ingest_seq"], rec["path"], cursor, *_page(rec["raw"])))
     return {run_id: _prove(run) for run_id, run in runs.items()}
+
+
+def _settled(raw: str) -> str | None:
+    try:
+        return loads(raw)["market_settled_ts"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _page(raw: str) -> tuple:
+    """(下一游标, 市场)。None 表示明确结束，False 表示坏页：既没有后续，也不能证明结束。"""
+    try:
+        body = loads(raw)
+        tickers = tuple(m["ticker"] for m in body["markets"])
+    except (ValueError, KeyError, TypeError):
+        return False, ()
+    try:
+        return next_cursor(body), tickers
+    except PaginationError:
+        return False, tickers
 
 
 def _prove(run: dict) -> dict:
@@ -102,6 +122,7 @@ def _prove(run: dict) -> dict:
     if len(filters) > 1 or any(set(p) != {"series_ticker", "limit"} or p["series_ticker"] != run["series"] or s != run["series"] for s, p in filters):
         problems.append("filter_changed")
     problems += [f"incomplete:{s}" for s in SIDES if not chains[s] or chains[s][-1][3] is not None]
+    problems += [f"no_end_evidence:{s}" for s in SIDES if chains[s] and chains[s][-1][3] is False]
     live, past = chains[SIDES[0]], chains[SIDES[1]]
     if live and past and past[0][0] < live[-1][0]:
         problems.append("historical_before_live_finished")

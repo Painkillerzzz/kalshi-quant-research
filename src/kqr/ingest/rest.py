@@ -174,6 +174,14 @@ class Page:
     checkpoint: dict
 
 
+def next_cursor(body: dict) -> str | None:
+    """下一页游标；空字符串是唯一的结束证据，返回 None。字段缺失或不是字符串时报错，不当成末页。"""
+    cursor = body.get("cursor")
+    if not isinstance(cursor, str):
+        raise PaginationError("响应没有合法的 cursor，无法判断是否为末页")
+    return cursor or None
+
+
 def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: str, resume: dict | None = None) -> Iterator[Page]:
     """逐页产出。
 
@@ -202,7 +210,7 @@ def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: st
         if first is None and keys:
             first = keys[0]
         yield Page(r, rows, {"cursor": cursor, "first_key": first, "page_key": keys[0] if keys else None})
-        nxt = body.get("cursor") or None
+        nxt = next_cursor(body)  # 坏页已先交给调用方留证
         if nxt is None:
             return
         if nxt in seen_cursors or nxt == cursor:

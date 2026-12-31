@@ -59,30 +59,40 @@ def _joined(spans: list[dict]) -> list[dict]:
     return out
 
 
-def _lanes(source) -> list[tuple[tuple, set]]:
-    """把连接归入逻辑订阅：(市场集合, 先后使用它的连接)。
+def _same_subscription(a: dict, b: dict) -> bool:
+    """后开的连接是否取代先开的。都声明了 subscription_id 时以它为准；有一方未声明则无法判定，市场有交集就按取代处理。"""
+    if a["id"] is not None and b["id"] is not None:
+        return a["id"] == b["id"]
+    return not a["markets"].isdisjoint(b["markets"])
 
-    新连接打开时，同一市场集合中若有已结束的连接（有关闭记录，或此后再无任何记录），视为它的下一代，沿用其状态；
-    若都仍在产出，则是并行订阅，另开一路，各自独立建簿。
-    """
-    ends, opened = {}, []
+
+def _connections(source) -> list[dict]:
+    """按打开顺序列出连接、其声明的逻辑订阅，以及被取代之后仍到达的帧数。"""
+    opened = {}
     for rec in source():
         c = rec.get("connection_instance_id")
         if rec["kind"] == "ws_open":
-            opened.append((rec["ingest_seq"], c, tuple(sorted(rec["subscription"]["market_tickers"]))))
-            ends[c] = [rec["ingest_seq"], False]
-        elif c in ends and not ends[c][1]:
-            ends[c] = [rec["ingest_seq"], rec["kind"] == "ws_close"]  # 关闭之后的迟到帧不延长寿命
-    lanes = []
-    for seq, c, markets in opened:
-        free = [lane for lane in lanes if lane["markets"] == markets and lane["end"] < seq]
-        if free:
-            lane = max(free, key=lambda x: x["end"])
-        else:
-            lanes.append(lane := {"markets": markets, "connections": set()})
-        lane["connections"].add(c)
-        lane["end"] = ends[c][0]
-    return [(lane["markets"], lane["connections"]) for lane in lanes]
+            new = {"connection": c, "id": rec.get("subscription_id"), "markets": frozenset(rec["subscription"]["market_tickers"]), "superseded_by": None, "late_frames": 0}
+            for old in opened.values():
+                if old["superseded_by"] is None and _same_subscription(old, new):
+                    old["superseded_by"] = c
+            opened[c] = new
+        elif rec["kind"] == "ws_frame" and c in opened and opened[c]["superseded_by"] is not None:
+            opened[c]["late_frames"] += 1
+    return list(opened.values())
+
+
+def _lane_records(source, lane: dict, by_connection: dict):
+    """一个逻辑订阅的记录。被别处的连接取代时，在该时刻插入取代标记，其后旧连接的帧即被隔离。"""
+    for rec in source():
+        c = rec.get("connection_instance_id")
+        if c in lane:
+            yield rec
+        elif rec["kind"] == "ws_open":
+            for old in lane:
+                if by_connection[old]["superseded_by"] == c:
+                    yield {**rec, "kind": "ws_superseded", "connection_instance_id": old}
+                    break
 
 
 def _damage_window(damage: dict, source, start: int, end: int) -> tuple[int, int]:
@@ -102,11 +112,15 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
     if not start < end:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
-    for markets, connections in _lanes(source):
-        wanted = [m for m in markets if m in layers]
+    connections = _connections(source)
+    by_connection, lanes = {c["connection"]: c for c in connections}, {}
+    for c in connections:
+        lanes.setdefault((c["id"], c["markets"]), []).append(c["connection"])
+    for (_, markets), lane in lanes.items():
+        wanted = [m for m in sorted(markets) if m in layers]
         if not wanted:
             continue
-        spans, _ = rebuild(lambda c=connections: (r for r in source() if r.get("connection_instance_id") in c), list(markets), start, end)
+        spans, _ = rebuild(lambda x=lane: _lane_records(source, x, by_connection), sorted(markets), start, end)
         for m in wanted:
             layers[m].append([{k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")} for s in spans if s["market"] == m and s["start_ns"] < s["end_ns"]])
     windows = [(d["name"], *_damage_window(d, source, start, end)) for d in damages]
@@ -143,7 +157,12 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
     for r in result.values():
         for k, v in r["lost_ns"].items():
             lost[k] = lost.get(k, 0) + v
-    report = {"start_ns": start, "end_ns": end, "total": _summary(totals, lost), "markets": result}
+    late = [
+        {"connection": c["connection"], "superseded_by": c["superseded_by"], "late_frames": c["late_frames"],
+         "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
+        for c in connections if c["late_frames"]
+    ]  # fmt: skip
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

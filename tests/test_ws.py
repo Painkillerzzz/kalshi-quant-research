@@ -375,6 +375,7 @@ def test_recorder_against_mock_server(tmp_path):
     subs = [c for c in commands if c.get("params", {}).get("channels") == ["orderbook_delta"]]
     assert len(subs) == 2 and all(c["params"]["use_yes_price"] is True for c in subs)
     assert [r["kind"] for r in rows].count("ws_open") == 2 == len({r["connection_instance_id"] for r in rows})
+    assert {r["subscription_id"] for r in rows if r["kind"] == "ws_open"} == {"primary"}  # 重连不换逻辑身份
     c = Continuity([M1, M2], rows[0]["received_at_ns"])
     for r in rows:
         c.feed(r)

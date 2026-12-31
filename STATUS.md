@@ -5,11 +5,11 @@
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | G0 | 设计已通过，未合并 | PM 对 `c265f18a4f81faf49a151a8e0f4527b28ae85574` 的结论为通过（设计阶段） |
-| G1 | 进行中 | PR-02 离线部分已通过，PM 结论覆盖 `2ed3c92570dfe2e0b9152b70a1200bd7965de890`。`raw-segment/1` 已冻结为读写基线。PR-03 第一批首审（`ec277b97a5d32b202b5c69a2725a067473b34955`）退回修改，G1-10 至 G1-13 已修订，待复审；认证连接与真实录制未做，G1 未整体验收 |
+| G1 | 进行中 | PR-02 离线部分已通过，PM 结论覆盖 `2ed3c92570dfe2e0b9152b70a1200bd7965de890`。`raw-segment/1` 已冻结为读写基线。PR-03 第一批二审（`e1c1a714224565b57cf04606dd82b1dbb84c439a`）退回修改，G1-10、G1-12、G1-13 的剩余问题已修订，待复审；认证连接与真实录制未做，G1 未整体验收 |
 | G2–G7 | 待开始 | — |
 
 - 基线：`8d617a17bcc6a851bb269f03b2ea6b1e8c02bf46`（`master`，仅 `README.md`、`AGENTS.md`、`.gitignore`）
-- 最近一次审核：`ec277b97a5d32b202b5c69a2725a067473b34955`，PR-03 第一批退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/3#issuecomment-8252342539)
+- 最近一次审核：`e1c1a714224565b57cf04606dd82b1dbb84c439a`，PR-03 第一批退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/3#issuecomment-8252571643)
 - 下一个可交付成果：PR-03 第二批，周期性快照核对与天气定时采集
 
 ## 阻塞

@@ -3,15 +3,13 @@
 重建、备份、恢复共用。段中记载的对象摘要只说明当时收到过什么，不能证明现在还读得回来。
 """
 
-import os
 import re
 import sqlite3
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse
+from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, read_regular
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -23,16 +21,10 @@ NAMES = {
 }
 
 
-def read_regular(path: Path) -> bytes:
-    """只读普通文件，不跟随链接。上级目录须由调用方核对。"""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise StoreFailed(f"文件缺失或不可读: {path.parent.name}/{path.name[:12]}（{type(e).__name__}）") from None
-    with open(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise StoreFailed(f"不是普通文件: {path.parent.name}/{path.name[:12]}")
-        return f.read()
+def member_ok(name: str) -> bool:
+    """快照成员的唯一命名规则，生成与消费目录清单时共用。"""
+    part, _, base = name.partition("/")
+    return part in NAMES and NAMES[part].fullmatch(base) is not None
 
 
 def real_directory(path: Path) -> None:
@@ -85,7 +77,6 @@ def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
 
     needed, following = {}, 0
     for name in reader.segments:
-        read_regular(root / "sealed" / f"{name}.jsonl")
         files[f"sealed/{name}.jsonl"], count = name, 0
         for rec in reader.segment(name):
             if rec["ingest_seq"] != following:
@@ -101,6 +92,8 @@ def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
         if lost := sorted(set(known[part]) - present):
             raise StoreFailed(f"{part} 中登记的原文件缺失: {lost[0]}")
         for name in sorted(present):
+            if not member_ok(f"{part}/{name}"):
+                raise StoreFailed(f"{part} 中有不属于本系统的文件: {name[:40]}，请先移走")
             data = read_regular(root / part / name)
             row = known[part].get(name)
             if part == "damaged":

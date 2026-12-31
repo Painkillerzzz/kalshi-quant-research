@@ -56,6 +56,10 @@ class Continuity:
         kind = rec["kind"]
         if kind == "ws_open":
             self._opened(rec)
+        elif kind == "ws_superseded":  # 重算时由后继连接的打开推出，不是段内记录
+            if rec["connection_instance_id"] == self.current:
+                self._break("recorder_killed")
+                self.current = None
         elif rec.get("connection_instance_id") != self.current or self.current is None:
             if kind == "ws_frame":
                 self._isolate(rec, "late_from_closed_connection")

@@ -13,8 +13,8 @@ import uuid
 from pathlib import Path
 
 from kqr.core.canonical import digest, sha256
-from kqr.ingest.evidence import NAMES, SHA, read_regular, real_directory, verify_evidence
-from kqr.ingest.segments import StoreFailed
+from kqr.ingest.evidence import NAMES, SHA, member_ok, real_directory, verify_evidence
+from kqr.ingest.segments import StoreFailed, read_regular
 
 FORMAT = "backup/1"
 
@@ -87,6 +87,7 @@ def backup(root: Path, dest: Path) -> Path:
         catalog = {"format": FORMAT, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}
         path, tmp = dest / f"backup-{stamp}.json", dest / f"{uuid.uuid4()}.tmp"
         data = json.dumps({**catalog, "catalog_sha256": digest(catalog)}, indent=1, sort_keys=True).encode()
+        _checked(data)  # 恢复端不接受的清单不得发布
         _write(tmp, data, sha256(data))
         os.replace(tmp, path)
     except BaseException as e:
@@ -98,10 +99,10 @@ def backup(root: Path, dest: Path) -> Path:
     return path
 
 
-def _catalog(path: Path) -> dict:
-    """读取并核对目录清单的结构、自身摘要与每个成员的名称。通过之后才会用到其中的任何路径。"""
+def _checked(data: bytes) -> dict:
+    """核对目录清单的结构、自身摘要与每个成员的名称。通过之后才会用到其中的任何路径。"""
     try:
-        catalog = json.loads(read_regular(path))
+        catalog = json.loads(data)
         claimed = catalog.pop("catalog_sha256")
         files = catalog["files"]
         ok = (
@@ -112,7 +113,7 @@ def _catalog(path: Path) -> dict:
         )
         for name, expected in files.items():
             part, _, base = name.partition("/")
-            ok = ok and part in NAMES and NAMES[part].fullmatch(base) and (part in ("adopted", "damaged") or base.removesuffix(".jsonl") == expected)
+            ok = ok and member_ok(name) and (part in ("adopted", "damaged") or base.removesuffix(".jsonl") == expected)
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise StoreFailed(f"目录清单无法解析: {type(e).__name__}") from None
     if not ok:
@@ -127,7 +128,7 @@ def restore(catalog_path: Path, root: Path) -> None:
     """
     catalog_path, root = Path(catalog_path), Path(root)
     source = catalog_path.parent
-    catalog = _catalog(catalog_path)
+    catalog = _checked(read_regular(catalog_path))
     _apart(source, root)
     if root.is_symlink() or root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise StoreFailed("恢复目标须不存在，或是空目录")
