@@ -4,6 +4,7 @@ import random
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum
 
 import pytest
 
@@ -144,3 +145,54 @@ def test_each_returns_the_latest_visible_revision_of_every_slot():
     assert show(30, since=2, until=5) == [(2, None, None), (3, "c", None)]
     assert show(12, min_tier="V1") == [(1, "a", None), (2, None, None)]
     assert show(40, since=2, until=3) == [(2, None, "conflict")]
+
+
+NOT_INSTANTS = (float("nan"), float("inf"), float("-inf"), 200.0, True, Decimal(200), "200", None)
+
+
+def test_only_integer_nanoseconds_are_accepted_so_no_query_can_reach_the_future():
+    first, second = fact(100, 1, "first"), fact(200, 2, "second")
+    table = FactTable([first, second])
+    assert table.as_of(E, 199, max_age_ns=None).value == "first" and table.as_of(E, 200, max_age_ns=None).value == "second"
+    for t in NOT_INSTANTS:
+        with pytest.raises(ValueError):
+            table.as_of(E, t, max_age_ns=None)
+        with pytest.raises(ValueError):
+            table.as_of(("synthetic", "unknown"), t, max_age_ns=None)  # 没有数据时同样拒收
+        with pytest.raises(ValueError):
+            table.each_as_of(E, t)
+        with pytest.raises(ValueError):
+            Fact(E, (1,), "v", "r", 100, "V1", t)
+        with pytest.raises(ValueError):
+            Fact(E, (t if t != "200" else 2.0,), "v", "r", 100, "V1", 0)
+        if t is not None:
+            with pytest.raises(ValueError):
+                table.as_of(E, 200, max_age_ns=t)
+            with pytest.raises(ValueError):
+                Fact(E, (1,), "v", "r", t, "V1", 0)
+        if t is not None and t != "200":
+            for bound in ("since", "until"):
+                with pytest.raises(ValueError):
+                    table.each_as_of(E, 200, **{bound: t})
+
+
+class Side(Enum):
+    YES = "yes"
+
+
+class Leaky(Enum):
+    LEVELS = [1]
+
+
+class Tagged(Enum):
+    A = "a"
+
+    def __init__(self, _):
+        self.notes = []
+
+
+def test_enum_members_must_be_plain_scalars():
+    assert fact(10, 1, Side.YES).value is Side.YES
+    for bad in (Leaky.LEVELS, Tagged.A):
+        with pytest.raises(ValueError):
+            fact(10, 1, bad)
