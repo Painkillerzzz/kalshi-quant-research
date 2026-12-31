@@ -20,12 +20,12 @@ from kqr.ledger.types import FillBooking, MarketRef, Reserve
 from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import plain
-from kqr.research.experiment import BASE, RELATIVE, Trial, evidence_names
+from kqr.research.experiment import BASE, RELATIVE, Trial, evidence_names, required_scenarios
 from kqr.research.export import Source, export_run
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
 from kqr.research.splits import Window, folds
-from kqr.research.stress import STANDARD, Stress
+from kqr.research.stress import Stress
 from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
 from kqr.research.verdict import Verdict
 from kqr.sim.taker import FillModel
@@ -82,6 +82,11 @@ class Protocol:
         if type(self.opening_cash_e6) is not int or self.opening_cash_e6 <= 0 or not self.group_rule:
             raise ValueError("期初资金须为正整数，并写明分组规则")
 
+    @property
+    def digest(self) -> str:
+        """口径的身份。加跑的情景只供诊断，不改变任何登记情景的结果，不计入；输入数据的版本另写在每次运行的摘要里。"""
+        return digest({"opening_cash_e6": self.opening_cash_e6, "max_quote_age_ns": self.max_quote_age_ns, "group_rule": self.group_rule, "tie_policy": str(self.tie_policy)})
+
 
 @dataclass(frozen=True)
 class Outcome:
@@ -111,7 +116,7 @@ class OutOfSample:
             raise ValueError("登记的延迟全为零，延迟加倍没有意义")
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol = fees, dict(inputs), protocol
-        names = dict.fromkeys((*STANDARD, *(c.scenario for c in e.criteria), *protocol.extra_scenarios))
+        names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
         self._scenarios = {name: Stress.parse(name) for name in names}
         self._folds = folds(e.split)
         for f in self._folds:
@@ -184,7 +189,7 @@ class OutOfSample:
         plan = {k: plain(getattr(setup, k)) for k in setup.__dataclass_fields__ if k != "fees"} | {
             "stress": asdict(self._scenarios[scenario]), "max_quote_age_ns": p.max_quote_age_ns, "group_rule": p.group_rule, "scenarios": list(self._scenarios),
         }
-        return Trial(self._e.experiment_id, dict(params), phase, fold, scenario, seed, code_commit, digest(plan), "started", self._e.scope.exploratory)
+        return Trial(self._e.experiment_id, dict(params), phase, fold, scenario, seed, code_commit, digest(plan), "started", self._e.scope.exploratory, protocol_digest=p.digest)
 
     def _no_trade(self, *args) -> _Cell:
         cell = self._run(NO_TRADE, BASE, *args, attempts=1)
@@ -195,13 +200,14 @@ class OutOfSample:
 
     def _run(self, role, scenario, window, cutoff, params, seed, code_commit, attempts) -> _Cell:
         e, p = self._e, self._protocol
-        setup = self._setup(role, scenario, window, cutoff, params, seed, code_commit)
-        done = self._launch(setup)
+        # 交给 launch 的一份用后即弃，此后只用运行前另行生成的一份，前者被改写也不影响核对
+        given, setup = (self._setup(role, scenario, window, cutoff, params, seed, code_commit) for _ in range(2))
+        fees = given.fees
+        done = self._launch(given)
         run = export_run(
             done.book, done.facts, done.source, start_ns=window.start_ns, end_ns=window.end_ns, group_of=p.group_of, max_quote_age_ns=p.max_quote_age_ns,
         )  # fmt: skip
-        # 用另一份新建的设定核对，交给 launch 的那份即使被改写也不影响结果
-        self._check(setup, self._setup(role, scenario, window, cutoff, params, seed, code_commit), done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
+        self._check(setup, fees, done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
         if any(x.external_flow_e6 != setup.opening_cash_e6 for x in run.equity) or run.equity[0].equity_low_e6 != setup.opening_cash_e6:
             raise ValueError("期初资金与设定不符，或中途另有出入金")
         self._check_fees(setup, done, run)
@@ -215,7 +221,7 @@ class OutOfSample:
             evidence |= {f"forecast:{n}": digest(_flat(done.forecasts[n])) for n in names}
         return _Cell(report, found, evidence, result.manifest)
 
-    def _check(self, given: Setup, setup: Setup, done: Completed) -> None:
+    def _check(self, setup: Setup, fees: FeeQuery, done: Completed) -> None:
         source, c = done.source, done.source.config
         wanted = {
             "environment": setup.environment, "start_ns": setup.start_ns, "step_ns": setup.step_ns, "latency": setup.latency, "tie_policy": setup.tie_policy, "seed": setup.seed,
@@ -224,7 +230,7 @@ class OutOfSample:
         wrong = [k for k, v in wanted.items() if plain(getattr(c, k)) != plain(v)]
         venue = source.result.manifest["venue"]["config"]
         wrong += [k for k, v in asdict(setup.fill).items() if venue.get(k) != v]
-        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not given.fees)
+        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not fees)
         if wrong:
             raise ValueError(f"回放没有采用给定的设定: {wrong}")
         if any(t >= setup.end_ns for x in source.events for t in (x.exchange_at_ns, x.available_at_ns) if t is not None):

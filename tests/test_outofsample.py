@@ -15,8 +15,9 @@ from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.research.experiment import BASE, Experiment, evidence_names
 from kqr.research.export import Source
-from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
+from kqr.research.outofsample import CANDIDATE, NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
+from kqr.research.stress import Stress
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -203,12 +204,55 @@ def test_the_callers_own_objects_are_detached(registry):
     assert {r["params"]["size"] for r in finished(registry)} == {"100"}
 
 
-def test_a_replaced_field_in_the_setup_is_still_caught(registry):
-    def swap(setup, parts):
-        object.__setattr__(setup, "inputs", {"extra": "v2"})
-        parts["config"] = replace(parts["config"], inputs=setup.inputs)
-    with pytest.raises(ValueError, match="inputs"):
-        go(desk(registry, Lab(change=swap)))
+def swap_inputs(setup, parts):
+    object.__setattr__(setup, "inputs", {"extra": "v2"})
+    parts["config"] = replace(parts["config"], inputs=setup.inputs)
+
+
+def swap_cash(setup, parts):
+    object.__setattr__(setup, "opening_cash_e6", 2 * CASH)
+    move, at = parts["world"].moves[0]
+    parts["world"].moves[0] = replace(move, amount_e6=2 * CASH), at
+
+
+def swap_fees(setup, parts):
+    object.__setattr__(setup, "fees", Fees(FREE))
+    parts["fees"] = setup.fees
+
+
+def swap_scenario(setup, parts):
+    """改称另一情景，想借用它的费率版本。"""
+    object.__setattr__(setup, "scenario", "fee=2")
+    object.__setattr__(setup, "fees", Stress(fee="2").fees(Fees(FREE)))
+    parts["fees"] = setup.fees
+
+
+@pytest.mark.parametrize("roles", [(NO_TRADE,), (CANDIDATE,), (NO_TRADE, CANDIDATE)])
+@pytest.mark.parametrize("swap, match", [(swap_inputs, "inputs"), (swap_cash, "期初资金"), (swap_fees, "fees"), (swap_scenario, "fees")])
+def test_a_replaced_field_in_the_setup_is_still_caught(registry, roles, swap, match):
+    """G5-EVAL-17：接入方整体替换字段并相应改动自己的运行，对照与候选互相一致也不行。"""
+    lab = Lab(change=lambda s, p: swap(s, p) if s.role in roles else None)
+    d = desk(registry, lab, extra_scenarios=("fee=2",))
+    with pytest.raises(ValueError, match=match):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+    lab.change = lambda s, p: None
+    assert len(go(d)) == 12
+    assert {s.opening_cash_e6 for s in lab.setups[-10:]} == {CASH}
+
+
+def test_another_protocol_is_another_attempt_and_cannot_borrow_the_blind(registry):
+    e, code = experiment(), {"seed": 1, "code_commit": CODE}
+    a, b, c = (desk(registry, Lab(ask=lambda d: 5000 - 100 * (d % 2)), e, **kw) for kw in ({}, {"max_quote_age_ns": 2 * D}, {"opening_cash_e6": 2 * CASH}))
+    go(a)
+    go(desk(registry, Lab(), e, extra_scenarios=("ticks=2",)))  # 加跑诊断情景不算另一套口径
+    assert registry.attempts(e.family_id) == 1
+    for other in (b, c):
+        with pytest.raises(BlindRefused, match="口径"):
+            other.blind({"size": "100"}, **code)
+    go(b)
+    assert registry.attempts(e.family_id) == 2
+    assert b.blind({"size": "100"}, **code).attempts == 2
 
 
 def test_series_and_fee_versions_must_be_registered(registry):

@@ -6,6 +6,7 @@
 """
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from decimal import Decimal
@@ -15,6 +16,7 @@ from typing import get_args, get_origin, get_type_hints
 from kqr.core.canonical import FIXED, digest
 from kqr.core.strict import strict
 
+DIGEST = re.compile("[0-9a-f]{64}")
 KINDS = ("forecast", "trading")  # forecast 只比较概率，没有成本与成交，不能晋级
 EFFECTS = ("promote", "reject")
 OPS = {"gt": Decimal.__gt__, "ge": Decimal.__ge__, "lt": Decimal.__lt__, "le": Decimal.__le__}
@@ -302,7 +304,14 @@ def evidence_names(experiment: Experiment, scenario: str) -> tuple[str, ...]:
 
 
 def missing_evidence(experiment: Experiment, scenario: str, found: Mapping[str, str | None]) -> tuple[str, ...]:
-    return tuple(n for n in evidence_names(experiment, scenario) if not found.get(n))
+    """缺少的，或不是 SHA-256 摘要的。任意文本不能充当证据；摘要能否复核仍取决于来源，这里不判断。"""
+    return tuple(n for n in evidence_names(experiment, scenario) if not DIGEST.fullmatch(found.get(n) or ""))
+
+
+def required_scenarios(experiment: Experiment) -> tuple[str, ...]:
+    """盲测之前每一轮都须跑完的情景：标准引用的，交易实验另含五个固定情景。"""
+    fixed = (BASE, *SINGLE_STRESS, JOINT_STRESS) if experiment.kind == "trading" else (BASE,)
+    return tuple(dict.fromkeys((*fixed, *(c.scenario for c in experiment.criteria))))
 
 
 @dataclass(frozen=True)
@@ -321,6 +330,7 @@ class Trial:
     status: str
     exploratory: bool = False  # 任一输入为 V3 即为真
     ledger_digest: str | None = None  # 收益只能来自统一账本
+    protocol_digest: str | None = None  # 登记之外、会改变结果的评估口径。不同口径算不同的尝试，盲测只能沿用完成了测试的那一套
     evidence: dict[str, str] | None = None  # 账本摘要之外的证据，至少含 evidence_names 所列
     metrics: dict[str, str] | None = None  # 十进制文本；盲测结果不写在这里
     failure: str | None = None
@@ -354,6 +364,8 @@ class Trial:
             raise ValueError("参数不在登记的网格内")
         if self.exploratory and not experiment.scope.exploratory:
             raise ValueError("用过未证实输入的运行只能登记在探索实验下")
+        if experiment.kind == "trading" and not DIGEST.fullmatch(self.protocol_digest or ""):
+            raise ValueError("交易实验的尝试须写明评估口径的摘要")
         if experiment.kind == "trading" and self.status == "completed" and self.phase != "train" and (missing := missing_evidence(experiment, self.scenario, {**(self.evidence or {}), "ledger_digest": self.ledger_digest})):
             raise ValueError(f"交易结果须引用账本摘要与其余证据，缺少 {missing}")
 

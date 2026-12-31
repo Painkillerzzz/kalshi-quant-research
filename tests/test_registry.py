@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kqr.research.experiment import Experiment, Trial, evidence_names
+from kqr.research.experiment import Experiment, Trial, evidence_names, required_scenarios
 from kqr.research.registry import BlindRefused, Registry, Scored
 from kqr.research.splits import folds
 from kqr.research.stats import required_blocks
@@ -64,10 +64,12 @@ def reg(tmp_path):
         yield r
 
 
-def run_tests(reg, e, **kw):
+def run_tests(reg, e, skip=(), **kw):
     for f in folds(e.split):
-        n = reg.begin(started(e, fold=f.index, **kw))
-        reg.finish(n, trial(e, fold=f.index, **kw))
+        for s in required_scenarios(e):
+            if (f.index, s) not in skip:
+                n = reg.begin(started(e, fold=f.index, scenario=s, **kw))
+                reg.finish(n, trial(e, fold=f.index, scenario=s, **kw))
 
 
 def test_trials_require_prior_registration(reg):
@@ -330,6 +332,52 @@ def test_terms_are_fixed_in_the_log_before_the_evaluator_runs(reg, tmp_path):
         return with_blocks(99)(terms)
 
     assert reg.blind(started(e, params={}, phase="blind", fold=None), evaluate).outcome == "meets_criteria"
+
+
+def test_the_blind_needs_the_tests_of_its_own_protocol(reg):
+    """G5-EVAL-18：甲口径的测试不能替乙口径开封，两套口径算两次尝试；被拒不消耗机会。"""
+    a, b = "a" * 64, "b" * 64
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e, protocol_digest=a)
+    assert reg.attempts(e.family_id) == 1
+    with pytest.raises(BlindRefused, match="口径"):
+        reg.blind(started(e, phase="blind", fold=None, protocol_digest=b), passing)
+    assert reg._bodies("blind_open") == []
+    run_tests(reg, e, protocol_digest=b)
+    assert reg.attempts(e.family_id) == 2
+    assert reg.blind(started(e, phase="blind", fold=None, protocol_digest=b), passing).outcome == "meets_criteria"
+    with pytest.raises(BlindRefused, match="已使用"):
+        reg.blind(started(e, phase="blind", fold=None, protocol_digest=a), passing)
+
+
+@pytest.mark.parametrize("scenario", required_scenarios(Experiment.from_dict(ROWS["experiments"][0])))
+def test_a_failed_required_scenario_blocks_the_blind(reg, scenario):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e, skip={(1, scenario)})
+    n = reg.begin(started(e, fold=1, scenario=scenario))
+    reg.finish(n, trial(e, fold=1, scenario=scenario, status="failed", ledger_digest=None, evidence=None, metrics=None, failure="中断"))
+    with pytest.raises(BlindRefused, match=f"第 1 轮 {scenario}"):
+        reg.blind(started(e, phase="blind", fold=None), passing)
+    assert reg._bodies("blind_open") == []
+
+
+@pytest.mark.parametrize("bad", [None, "", "variant-a", "A" * 64])
+def test_a_trading_attempt_states_its_protocol(reg, bad):
+    e = experiment()
+    reg.register(e)
+    with pytest.raises(ValueError, match="口径"):
+        reg.begin(started(e, protocol_digest=bad))
+
+
+@pytest.mark.parametrize("bad", ["x", "E" * 64, "e" * 63, " " + "e" * 64])
+def test_evidence_must_look_like_a_digest(reg, bad):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    got = reg.blind(started(e, phase="blind", fold=None), lambda terms: {k: Scored(v.metrics, PROOF | {"trace_sha256": bad}) for k, v in passing(terms).items()})
+    assert got.outcome == "insufficient_evidence" and "trace_sha256@base" in got.missing
 
 
 def test_the_seal_tells_apart_equal_scores_from_different_evidence(tmp_path):

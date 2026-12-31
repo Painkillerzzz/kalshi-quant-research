@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.research.experiment import BASE, Experiment, Trial, missing_evidence
+from kqr.research.experiment import BASE, Experiment, Trial, missing_evidence, required_scenarios
 from kqr.research.splits import folds
 from kqr.research.verdict import Terms, Verdict, judge, terms
 
@@ -100,9 +100,9 @@ class Registry:
             self._append("finish", str(attempt), trial.as_dict())
 
     def attempts(self, family_id: str) -> int:
-        """族内实际试过多少种配置。换种子、换代码都算新的一次，轮次与压力情景不另算。"""
+        """族内实际试过多少种配置。换种子、换代码、换评估口径都算新的一次，轮次与压力情景不另算。"""
         ids = {e.experiment_id for e in self._family(family_id)}
-        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
+        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"], t["protocol_digest"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
 
     def multiplicity(self, family_id: str) -> int:
         """多重检验校正用的次数：实际尝试与登记网格总数取大。"""
@@ -120,10 +120,10 @@ class Registry:
             raise BlindRefused("阶段须为盲测")
         with self._write():
             e = self._checked(trial)
-            done = {t["fold"] for t in self._bodies("finish") if t["status"] == "completed" and t["phase"] == "test" and t["scenario"] == BASE
-                    and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit"))}  # fmt: skip
-            if done != {f.index for f in folds(e.split)}:
-                raise BlindRefused("同一参数、种子与代码须先完成全部轮次的测试")
+            done = {(t["fold"], t["scenario"]) for t in self._bodies("finish") if t["status"] == "completed" and t["phase"] == "test"
+                    and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit", "protocol_digest"))}  # fmt: skip
+            if absent := [(f.index, s) for f in folds(e.split) for s in required_scenarios(e) if (f.index, s) not in done]:
+                raise BlindRefused(f"同一参数、种子、代码与评估口径须先完成全部轮次与必跑情景的测试，尚缺 {len(absent)} 项，例如第 {absent[0][0]} 轮 {absent[0][1]}")
             prior = 0
             for used in map(self.experiment, (b["trial"]["experiment_id"] for b in self._bodies("blind_open"))):
                 if used.split.blind_start_ns < e.split.blind_end_ns and e.split.blind_start_ns < used.split.blind_end_ns:
@@ -223,7 +223,7 @@ class _Transaction:
 
 
 def _with_evidence(e: Experiment, verdict: Verdict, evidence: Mapping[str, Mapping[str, str]]) -> Verdict:
-    missing = tuple(f"{n}@{s}" for s in dict.fromkeys((BASE, *(c.scenario for c in e.criteria))) for n in missing_evidence(e, s, evidence.get(s, {})))
+    missing = tuple(f"{n}@{s}" for s in required_scenarios(e) for n in missing_evidence(e, s, evidence.get(s, {})))
     if not missing:
         return verdict
     rejected = verdict.outcome == "rejected"
