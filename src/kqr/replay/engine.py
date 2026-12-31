@@ -1,0 +1,289 @@
+"""回放调度器。时间只由事件推进，不读系统时钟；相同清单得到逐字节相同的记录。
+
+同一时刻的处理次序：已确定发生的行情 → 请求到达 → 回报与结算送达 → 决策。
+"""
+
+import heapq
+import json
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+
+import kqr
+from kqr.core.canonical import digest, sha256
+from kqr.core.visibility import Answer
+from kqr.replay.api import (
+    ENVIRONMENTS,
+    Account,
+    AsOf,
+    Clock,
+    Decision,
+    Event,
+    Kind,
+    LatencyModel,
+    Report,
+    Strategy,
+    Submission,
+    TiePolicy,
+    Venue,
+    frozen,
+)  # fmt: skip
+from kqr.replay.timeline import EntityQueue, account_line, by_stream, exchange_line
+
+MARKET, ARRIVAL, DELIVERY, DECISION = range(4)
+
+
+def plain(value):
+    """转为可写成 JSON 的内容，用于记录与摘要。"""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: plain(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, Mapping):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    if isinstance(value, StrEnum):
+        return str(value)
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if value is None or isinstance(value, (str, int)):
+        return value
+    raise TypeError(f"{type(value).__name__} 不能写入回放记录")
+
+
+def lines(rows: Iterable) -> str:
+    return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
+
+
+def source_sha256() -> str:
+    """本次运行所用源码的摘要。提交号不能反映未提交的改动。"""
+    root = Path(kqr.__file__).parent
+    return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sorted(root.rglob("*.py"))})
+
+
+@dataclass(frozen=True)
+class ReplayConfig:
+    environment: str
+    start_ns: int  # 决策时刻为 start、start+step……，不含 end。此前的事件用于预热，此后的照常处理完
+    end_ns: int
+    step_ns: int
+    latency: LatencyModel
+    tie_policy: TiePolicy
+    seed: int
+    params: Mapping
+    inputs: Mapping[str, str]  # 每个可见数据源的输入摘要，键与 sources 相同
+    code_version: str
+
+    def __post_init__(self):
+        if self.environment not in ENVIRONMENTS:
+            raise ValueError("环境缺失或未知")
+        if self.step_ns <= 0 or self.end_ns <= self.start_ns or not self.code_version:
+            raise ValueError("决策时段或代码版本不合法")
+        object.__setattr__(self, "tie_policy", TiePolicy(self.tie_policy))
+        object.__setattr__(self, "params", frozen(self.params))
+        object.__setattr__(self, "inputs", frozen(self.inputs))
+
+    def decision_times(self) -> range:
+        return range(self.start_ns, self.end_ns, self.step_ns)
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    manifest: dict
+    manifest_sha256: str
+    trace: tuple[dict, ...]
+    trace_sha256: str
+    outcome_sha256: str  # 只含意图、拒绝与回报，用于比较两种同刻规则的结论
+    stats: dict = field(default_factory=dict)
+
+    def write(self, directory: Path) -> None:
+        """写入新目录；已存在则拒绝，不覆盖旧运行。"""
+        directory.mkdir(parents=True)
+        summary = {"manifest_sha256": self.manifest_sha256, "trace_sha256": self.trace_sha256, "outcome_sha256": self.outcome_sha256, "stats": self.stats}
+        (directory / "manifest.json").write_text(lines([self.manifest]), encoding="utf-8")
+        (directory / "trace.jsonl").write_text(lines(self.trace), encoding="utf-8")
+        (directory / "result.json").write_text(lines([summary]), encoding="utf-8")
+
+
+def _visible_state(sources: Mapping[str, AsOf], environment: str, now_ns: int, stress_ns: int):
+    """绑定当前时刻的查询。用闭包而不是属性保存数据源，策略对象上没有可取用的句柄。"""
+    known_ns = now_ns - stress_ns
+
+    class State:
+        __slots__ = ()
+
+        def as_of(self, entity, *, max_age_ns, min_tier="V2"):
+            if entity[0] != environment:
+                raise ValueError("不得查询其他环境")
+            if max_age_ns is not None and max_age_ns < stress_ns:
+                return Answer(reason="stale")  # 任何内容都至少已有这么老
+            return sources[entity[1]].as_of(entity, known_ns, max_age_ns=None if max_age_ns is None else max_age_ns - stress_ns, min_tier=min_tier)
+
+        def trades(self, market, *, since_ns=None):
+            return sources["book"].trades_as_of(market, known_ns, since_ns=since_ns)
+
+    return State()
+
+
+def _quote(book, evidence_id, at_ns, reason=None) -> dict:
+    side = lambda levels: levels[0][0] if levels else None  # noqa: E731
+    return {"yes_bid_e4": side(book.bids) if book else None, "yes_ask_e4": side(book.asks) if book else None,
+            "evidence_id": evidence_id, "at_ns": at_ns, "reason": reason}  # fmt: skip
+
+
+class _Run:
+    def __init__(self, config, events, sources, strategy, venue, account):
+        self.c, self.sources, self.strategy, self.venue, self.account = config, sources, strategy, venue, account
+        self.stats: Counter = Counter()
+        self.trace: list[dict] = []
+        self.heap: list[tuple] = []
+        self.order = self.sent = 0
+        self.applied: set[int] = set()
+        self.last_book: dict = {}
+        reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
+        streams = by_stream(events)
+        line = exchange_line(streams, reverse, self.stats)
+        queues: dict = {}
+        for p in line:
+            queues.setdefault(p.event.entity, []).append(p)
+            self.push(p.settled_ns, MARKET, p)
+        self.queues = {k: EntityQueue(v) for k, v in queues.items()}
+        for at, e in account_line(streams, config.latency.feed_stress_ns, reverse, self.stats):
+            self.push(at, DELIVERY, e)
+        for i, at in enumerate(config.decision_times()):
+            self.push(at, DECISION, i)
+
+    def push(self, at_ns: int, phase: int, item) -> None:
+        self.order += 1
+        heapq.heappush(self.heap, (at_ns, phase, self.order, item))
+
+    def log(self, at_ns: int, type_: str, **body) -> None:
+        self.trace.append({"seq": len(self.trace), "at_ns": at_ns, "type": type_, **body})
+
+    def seeded(self, *parts) -> int:
+        return int(digest([self.c.seed, *parts])[:16], 16)
+
+    def jitter(self, *parts) -> int:
+        return self.seeded("jitter", *parts) % (self.c.latency.jitter_ns + 1)
+
+    def go(self) -> None:
+        handlers = {MARKET: self.market, ARRIVAL: self.arrival, DELIVERY: self.delivery, DECISION: self.decision}
+        while self.heap:
+            at, phase, _, item = heapq.heappop(self.heap)
+            handlers[phase](at, item)
+
+    # 交易所线
+
+    def market(self, at_ns, placed) -> None:
+        if id(placed) in self.applied:
+            return
+        self.applied.add(id(placed))
+        e = placed.event
+        if e.kind in (Kind.BOOK, Kind.BOOK_INVALID):
+            self.last_book[e.entity] = _quote(e.payload if e.kind is Kind.BOOK else None, e.evidence_id, at_ns, None if e.kind is Kind.BOOK else "invalid_book")
+        self.reports(self.venue.on_event(e, at_ns), at_ns)
+
+    def arrival(self, at_ns, item) -> None:
+        submission, decision_quote = item
+        queue = self.queues.get(submission.entity)
+        tied = queue.undecided(at_ns, self.applied) if queue else []
+        position = 0
+        if tied:
+            scores = list(self.venue.preview(submission, tuple(p.event for p in tied), at_ns))
+            if len(scores) != len(tied) + 1:
+                raise ValueError("撮合试算的位置数不符")
+            pick = min if self.c.tie_policy is TiePolicy.ADVERSE_FIRST else max
+            position = scores.index(pick(scores))
+            self.stats["tied_arrivals"] += 1
+            self.stats["tie_sensitive_arrivals"] += min(scores) != max(scores)
+        for p in tied[:position]:
+            self.market(at_ns, p)
+        self.log(
+            at_ns, "arrival", request_id=submission.request_id, entity=list(submission.entity), decision_quote=decision_quote,
+            arrival_quote=self.last_book.get(submission.entity),
+            tie={"candidates": len(tied), "position": position, "evidence_ids": [p.event.evidence_id for p in tied]},
+        )  # fmt: skip
+        self.reports(self.venue.on_submission(submission, at_ns), at_ns)
+
+    def reports(self, reports, at_ns) -> None:
+        for r in reports:
+            if r.occurred_at_ns != at_ns:
+                raise ValueError(f"回报 {r.report_id} 的时刻与交易所线不符")
+            self.sent += 1  # 只数已发生的回报，抖动因此与未来的输入无关
+            self.push(at_ns + self.c.latency.report_ns + self.jitter("report", r.report_id, self.sent), DELIVERY, r)
+
+    # 本方
+
+    def delivery(self, at_ns, item) -> None:
+        if isinstance(item, Report):
+            self.account.on_report(item, at_ns)
+            self.log(at_ns, "report", report=plain(item))
+        else:
+            self.account.on_account_event(item, at_ns)
+            self.log(at_ns, "account_event", kind=str(item.kind), entity=list(item.entity), evidence_id=item.evidence_id)
+
+    def decision(self, at_ns, index) -> None:
+        state = _visible_state(self.sources, self.c.environment, at_ns, self.c.latency.feed_stress_ns)
+        account = self.account.view(at_ns)  # 账户出错须终止运行，不能算作策略放弃
+        try:
+            d = self.strategy.decide(Clock(at_ns, index, self.seeded("decision", index)), state, account, self.c.params)
+            if not isinstance(d, Decision):
+                raise TypeError("策略没有返回 Decision")
+        except Exception as e:  # noqa: BLE001 策略异常按放弃处理，不中断运行
+            d = Decision.abstain(f"strategy_error:{type(e).__name__}")
+            self.stats["strategy_errors"] += 1
+        if not d.intents:
+            self.log(at_ns, "decision", index=index, reason=d.reason, intents=[])
+            return
+        self.log(at_ns, "decision", index=index, reason=None, intents=plain(d.intents))
+        gate = self.account.on_intents(d.intents, at_ns)
+        self.log(at_ns, "gate", submissions=plain(gate.submissions), rejections=plain(gate.rejections))
+        for s in gate.submissions:
+            if s.entity[0] != self.c.environment:
+                raise ValueError("请求的环境与运行不符")
+            delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s.request_id, index)
+            self.push(at_ns + delay, ARRIVAL, (s, self.decision_quote(state, s, at_ns)))
+
+    def decision_quote(self, state, submission: Submission, at_ns) -> dict | None:
+        if "book" not in self.sources:
+            return None
+        a = state.as_of((submission.entity[0], "book", submission.entity[1]), max_age_ns=None)
+        return _quote(a.value, a.evidence_id, at_ns, a.reason)
+
+
+def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account) -> ReplayResult:
+    events = sorted(events, key=lambda e: (e.stream, e.source_seq))
+    if any(e.entity[0] != config.environment for e in events):
+        raise ValueError("输入混有其他环境的事件")
+    if set(sources) != set(config.inputs):
+        raise ValueError("可见数据源与输入摘要不一一对应")
+    run = _Run(config, events, sources, strategy, venue, account)
+    manifest = {
+        **{k: plain(getattr(config, k)) for k in config.__dataclass_fields__},
+        "strategy": {"id": strategy.strategy_id, "version": strategy.version, "config": plain(strategy.config)},
+        **{k: {"type": f"{type(v).__module__}.{type(v).__qualname__}", "config": plain(v.config)} for k, v in (("venue", venue), ("account", account))},
+        "events_sha256": sha256(lines(plain(e) for e in events)),
+        "event_count": len(events),
+        "stream_order": sorted({e.stream for e in events}, reverse=config.tie_policy is TiePolicy.ADVERSE_LAST),
+        "source_sha256": source_sha256(),
+        "schema": "replay-manifest/1",
+    }
+    run.go()
+    outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "report")]
+    return ReplayResult(manifest, sha256(lines([manifest])), tuple(run.trace), sha256(lines(run.trace)), sha256(lines(outcome)), dict(sorted(run.stats.items())))
+
+
+@dataclass(frozen=True)
+class TieSensitivity:
+    results: Mapping[TiePolicy, ReplayResult]
+
+    @property
+    def identical(self) -> bool:
+        return len({r.outcome_sha256 for r in self.results.values()}) == 1
+
+
+def tie_sensitivity(run: Callable[[TiePolicy], ReplayResult]) -> TieSensitivity:
+    """两种同刻规则各跑一遍。run 须每次新建撮合、账户与策略，否则第二次会接着第一次的状态。"""
+    return TieSensitivity({p: run(p) for p in TiePolicy})

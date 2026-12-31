@@ -1,0 +1,374 @@
+"""回放调度：两条时间线、延迟、同刻排序、可复现。时间单位在用例里一律为毫秒。"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, book, buy, ev, visible_books
+
+from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
+from kqr.replay.baselines import FixedIntents, NeverTrade
+from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
+from kqr.replay.timeline import book_events
+
+SHA = "0" * 64
+LATENCY = LatencyModel(compute_ns=10 * MS, send_ns=40 * MS, report_ns=30 * MS)
+
+
+class Script:
+    """按决策时刻执行给定函数，并记下看到的内容。"""
+
+    strategy_id, version, config = "script", "1", {}
+
+    def __init__(self, act=lambda *a: Decision.abstain("watch")):
+        self.act, self.seen = act, []
+
+    def decide(self, clock, state, account, params):
+        a = state.as_of((ENV, "book", MARKET[1]), max_age_ns=None)
+        self.seen.append((clock.now_ns // MS, a.evidence_id, account))
+        return self.act(clock, state, account, params)
+
+
+def config(**kw):
+    base = dict(environment=ENV, start_ns=1000 * MS, end_ns=1001 * MS, step_ns=1000 * MS, latency=LATENCY, tie_policy=TiePolicy.ADVERSE_FIRST,
+                seed=7, params={}, inputs={"book": SHA}, code_version="test")  # fmt: skip
+    return ReplayConfig(**{**base, **kw})
+
+
+def run(events, strategy=None, cfg=None, venue=None, account=None, sources=None):
+    venue, account = venue or StubVenue(), account or StubAccount()
+    strategy = strategy or fixed(1000)
+    r = replay(cfg or config(), events, sources or {"book": visible_books(events)}, strategy, venue, account)
+    return r, venue, account
+
+
+def fixed(ms, **kw):
+    return FixedIntents({ms * MS: (buy(**kw),)}, config(end_ns=10_000 * MS).decision_times())
+
+
+def rows(r, kind):
+    return [t for t in r.trace if t["type"] == kind]
+
+
+def filled(r):
+    return [t["report"]["body"]["count_e2"] for t in rows(r, "report")]
+
+
+# 两条时间线与延迟
+
+
+def test_请求按计算与发单延迟到达并对到达时刻的簿成交():
+    """决策时可见 0.50；到达前交易所已变为 0.58，本方尚未收到。成交必须用 0.58。"""
+    events = [ev(1, 100, book((5000, 500))), ev(2, 1020, book((5800, 500)))]
+    r, venue, account = run(events)
+    (arrival,), (report,) = rows(r, "arrival"), rows(r, "report")
+    assert arrival["at_ns"] == 1050 * MS
+    assert report["report"]["body"]["cost_e6"] == 100 * 5800
+    assert report["at_ns"] == 1080 * MS and report["report"]["occurred_at_ns"] == 1050 * MS
+    assert arrival["decision_quote"] == {"yes_bid_e4": 4000, "yes_ask_e4": 5000, "evidence_id": "ws:1", "at_ns": 1000 * MS, "reason": None}
+    assert arrival["arrival_quote"]["yes_ask_e4"] == 5800 and arrival["arrival_quote"]["evidence_id"] == "ws:2"
+
+
+def test_策略只看到已送达的行情():
+    s = Script()
+    events = [ev(1, 900, book((5000, 1)), seen=1000), ev(2, 950, book((5100, 1)), seen=1001)]
+    run(events, s)
+    assert s.seen == [(1000, "ws:1", 10_000_000)]  # 恰在决策时刻送达的可见，晚一毫秒的不可见
+
+
+def test_成交在回报送达之前不影响策略所见账户():
+    s = Script(lambda c, *a: Decision.submit(buy()) if c.decision_index == 0 else Decision.abstain("done"))
+    events = [ev(1, 100, book((5000, 500)))]
+    run(events, s, config(end_ns=1090 * MS, step_ns=40 * MS))
+    assert s.seen == [(1000, "ws:1", 10_000_000), (1040, "ws:1", 10_000_000), (1080, "ws:1", 9_500_000)]
+
+
+def test_压力情景推迟行情且龄期一并计入():
+    ages = []
+
+    def act(clock, state, *_):
+        q = (ENV, "book", MARKET[1])
+        ages.extend(state.as_of(q, max_age_ns=ms * MS).reason for ms in (10, 109, 110))
+        return Decision.abstain("watch")
+
+    s = Script(act)
+    events = [ev(1, 800, book((5000, 1)), seen=890), ev(2, 850, book((5100, 1)), seen=950)]
+    run(events, s, config(latency=replace(LATENCY, feed_stress_ns=100 * MS)))
+    assert s.seen[0][1] == "ws:1"
+    assert ages == ["stale", "stale", None]
+
+
+def test_策略不能查询其他环境():
+    s = Script(lambda c, state, *_: state.as_of(("prod", "book", "X"), max_age_ns=None))
+    r, *_ = run([], s)
+    assert rows(r, "decision")[0]["reason"] == "strategy_error:ValueError"
+
+
+# 同刻排序
+
+
+def test_同毫秒深度减少时默认按减少后成交_反向按减少前():
+    events = [ev(1, 100, book((5000, 100))), ev(2, 1050, book((5000, 20)))]
+    assert filled(run(events)[0]) == [20]
+    assert filled(run(events, cfg=config(tie_policy=TiePolicy.ADVERSE_LAST))[0]) == [100]
+
+
+def test_同毫秒深度增加时默认不得提前享用():
+    events = [ev(1, 100, book((5000, 20))), ev(2, 1050, book((5000, 100)))]
+    assert filled(run(events)[0]) == [20]
+    assert filled(run(events, cfg=config(tie_policy=TiePolicy.ADVERSE_LAST))[0]) == [100]
+
+
+def test_最差位置可以在同刻多条事件的中间():
+    events = [ev(1, 100, book((5000, 50))), ev(2, 1050, book((5000, 5))), ev(3, 1050, book((5000, 80)))]
+    r, venue, _ = run(events)
+    assert filled(r) == [5]
+    assert [c for _, c in venue.calls] == ["ws:1", "ws:2", "i1", "ws:3"]
+    assert rows(r, "arrival")[0]["tie"] == {"candidates": 2, "position": 1, "evidence_ids": ["ws:2", "ws:3"]}
+
+
+@pytest.mark.parametrize("ms,want", [(1049, [20]), (1051, [100])])
+def test_时间确定的事件不参与取舍(ms, want):
+    """精度一毫秒：1049 必在 1050 到达之前，1051 必在其后，两种规则结果相同。"""
+    events = [ev(1, 100, book((5000, 100))), ev(2, ms, book((5000, 20)))]
+    for policy in TiePolicy:
+        assert filled(run(events, cfg=config(tie_policy=policy))[0]) == want
+
+
+def test_请求落在毫秒中间时同毫秒的事件仍算先后未知():
+    lat = replace(LATENCY, send_ns=40 * MS + 400_000)
+    events = [ev(1, 100, book((5000, 100))), ev(2, 1050, book((5000, 20)))]
+    assert filled(run(events, cfg=config(latency=lat))[0]) == [20]
+    assert filled(run(events, cfg=config(latency=lat, tie_policy=TiePolicy.ADVERSE_LAST))[0]) == [100]
+
+
+def test_零延迟时同刻事件也参与取舍():
+    lat = LatencyModel(compute_ns=0, send_ns=0, report_ns=0)
+    events = [ev(1, 100, book((5000, 100))), ev(2, 1000, book((5000, 20)))]
+    assert [filled(run(events, cfg=config(latency=lat, tie_policy=p))[0]) for p in TiePolicy] == [[20], [100]]
+
+
+def test_其他市场的同刻事件不影响取舍():
+    other = (ENV, "KXSYN-B")
+    events = [ev(1, 100, book((5000, 100))), ev(2, 1050, book((5000, 1)), entity=other)]
+    r, *_ = run(events)
+    assert filled(r) == [100] and rows(r, "arrival")[0]["tie"]["candidates"] == 0
+
+
+def test_同一时刻的两张请求保持提交先后():
+    plan = {1000 * MS: (buy("a"), buy("b"))}
+    events = [ev(1, 100, book((5000, 50))), ev(2, 1050, book((5000, 5)))]
+    _, venue, _ = run(events, FixedIntents(plan, config().decision_times()))
+    assert [c for _, c in venue.calls if c in "ab"] == ["a", "b"]
+
+
+def test_缺来源时间的盘口在上下界之间一律视为先后未知():
+    """第二条没有来源时间，只知道不早于上一条、不晚于收到。请求在其间到达，取较差者。"""
+    events = [ev(1, 100, book((5000, 100))), ev(2, None, book((5000, 20)), seen=1200)]
+    r, *_ = run(events)
+    assert filled(r) == [20] and r.stats["untimed_events"] == 1
+    assert filled(run(events, cfg=config(tie_policy=TiePolicy.ADVERSE_LAST))[0]) == [100]
+
+
+def test_同源序号优先于来源时间且倒退被计数():
+    """序号 3 的来源时间比序号 2 早，先后仍按序号。"""
+    events = [ev(1, 100, book((5000, 1))), ev(2, 500, book((5000, 2))), ev(3, 400, book((5000, 3)))]
+    r, venue, _ = run(list(reversed(events)))
+    assert [c for _, c in venue.calls] == ["ws:1", "ws:2", "ws:3", "i1"]
+    assert r.stats["time_regressions"] == 1
+
+
+def test_撮合收到的时刻不倒退():
+    events = [ev(i, 1040 + i, book((5000, i + 1))) for i in range(20)]
+    _, venue, _ = run(events)
+    assert [t for t, _ in venue.calls] == sorted(t for t, _ in venue.calls)
+
+
+def test_断档自最后可证明点起即不成交_即使策略当时不知情():
+    events = [ev(1, 100, book((5000, 100))), ev(2, 990, kind=Kind.BOOK_INVALID, seen=3000)]
+    r, *_ = run(events)
+    assert rows(r, "arrival")[0]["decision_quote"]["yes_ask_e4"] == 5000
+    assert filled(r) == [0] and rows(r, "arrival")[0]["arrival_quote"]["yes_ask_e4"] is None
+
+
+def test_两种规则结论不同时给出区间标记():
+    def go(events):
+        return tie_sensitivity(lambda p: run(events, cfg=config(tie_policy=p))[0])
+
+    assert go([ev(1, 100, book((5000, 100)))]).identical
+    assert not go([ev(1, 100, book((5000, 100))), ev(2, 1050, book((5000, 20)))]).identical
+
+
+def test_断档期间按任一规则都不成交_恢复快照自收到起才有效():
+    events = [ev(1, 100, book((5000, 100))), ev(2, 990, kind=Kind.BOOK_INVALID, seen=1100), ev(3, None, book((5000, 100)), seen=1200)]
+    for policy in TiePolicy:
+        r, *_ = run(events, cfg=config(tie_policy=policy))
+        assert filled(r) == [0] and rows(r, "arrival")[0]["tie"]["candidates"] == 0
+
+
+def test_首份快照的生效不晚于其后第一条增量的来源时间():
+    events = [ev(1, None, book((5000, 7)), seen=1500), ev(2, 1040, book((5000, 9)), seen=1510)]
+    r, *_ = run(events)
+    assert filled(r) == [9] and "time_regressions" not in r.stats
+
+
+# 账户事件
+
+
+def test_结算事件按可见时刻只交给账户():
+    events = [ev(1, 100, book((5000, 100))),
+              ev(1, 2000, {"yes_value_e4": 10000}, kind=Kind.RESULT, stream="life", seen=2300),
+              ev(2, 2500, {}, kind=Kind.FUNDS_AVAILABLE, stream="life", seen=2600)]  # fmt: skip
+    r, venue, account = run(events)
+    assert account.log[-2:] == [(2300 * MS, "result", "life:1"), (2600 * MS, "funds_available", "life:2")]
+    assert not any(c.startswith("life") for _, c in venue.calls)
+
+
+def test_没有可见证据的结算不投递但要计数():
+    r, _, account = run([ev(1, 2000, {}, kind=Kind.RESULT, tier=Tier.V3)])
+    assert r.stats["undelivered_account_events"] == 1
+    assert not any(k == "result" for _, k, _ in account.log)
+
+
+# 输入校验
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [ev(1, 1, book()), ev(1, 2, book())],  # 同源序号重复
+        [ev(1, 1, book(), entity=("prod", "KXSYN-A"))],  # 混入其他环境
+    ],
+)
+def test_先后或环境不清的输入被拒绝(events):
+    with pytest.raises(ValueError):
+        run(events, sources={"book": visible_books([])})
+
+
+def test_每个可见数据源都要有输入摘要():
+    with pytest.raises(ValueError):
+        run([], cfg=config(inputs={"other": SHA}))
+
+
+def test_固定意图的时刻不在决策表上时拒绝():
+    with pytest.raises(ValueError):
+        FixedIntents({1500 * MS: (buy(),)}, config().decision_times())
+
+
+def test_撮合回报的时刻不符即终止():
+    class Bad(StubVenue):
+        def on_submission(self, s, at_ns):
+            return [replace(x, occurred_at_ns=at_ns - 1) for x in super().on_submission(s, at_ns)]
+
+    with pytest.raises(ValueError):
+        run([ev(1, 100, book((5000, 100)))], venue=Bad())
+
+
+# 策略与基准
+
+
+def test_永不交易不产生请求与现金变动():
+    r, venue, account = run([ev(1, 100, book((5000, 100)))], NeverTrade(), config(end_ns=5000 * MS))
+    assert account.cash_e6 == 10_000_000 and account.log == []
+    assert [d["reason"] for d in rows(r, "decision")] == ["never_trade"] * 4
+
+
+@pytest.mark.parametrize("bad", [lambda *a: 1 / 0, lambda *a: None])
+def test_策略异常按放弃处理并留痕(bad):
+    r, *_ = run([], Script(bad), config(end_ns=3000 * MS))
+    assert [d["reason"].split(":")[0] for d in rows(r, "decision")] == ["strategy_error"] * 2
+
+
+def test_账户出错时终止而不是当作放弃():
+    class Broken(StubAccount):
+        def view(self, now_ns):
+            raise RuntimeError("恒等式不成立")
+
+    with pytest.raises(RuntimeError):
+        run([], account=Broken())
+
+
+# 可复现
+
+
+def causal_events(tail):
+    return [ev(i, 100 + 200 * i, book((5000 + i, 100))) for i in range(10)] + [ev(10 + i, 2300 + i, b) for i, b in enumerate(tail)]
+
+
+def test_未来数据改变不影响此前的任何记录():
+    s = lambda: fixed(1000)  # noqa: E731
+    cfg = config(end_ns=4000 * MS, latency=replace(LATENCY, jitter_ns=9 * MS))
+    a = run(causal_events([book((9000, 1))]), s(), cfg)[0]
+    b = run(causal_events([None, book((100, 9999)), book()]), s(), cfg)[0]
+    cut = lambda r: [t for t in r.trace if t["at_ns"] < 2300 * MS]  # noqa: E731
+    assert cut(a) == cut(b) and len(cut(a)) >= 4
+    assert a.manifest["events_sha256"] != b.manifest["events_sha256"]
+
+
+def test_清单随任一冻结项改变():
+    events = [ev(1, 100, book((5000, 100)))]
+    base = run(events)[0].manifest_sha256
+    assert run(events)[0].manifest_sha256 == base
+    changed = [{"seed": 8}, {"tie_policy": TiePolicy.ADVERSE_LAST}, {"latency": replace(LATENCY, report_ns=1)}, {"params": {"x": 1}},
+               {"code_version": "other"}, {"inputs": {"book": "1" * 64}}]  # fmt: skip
+    assert len({run(events, cfg=config(**c))[0].manifest_sha256 for c in changed} | {base}) == len(changed) + 1
+
+
+def test_撮合账户与策略的参数都进清单():
+    events = [ev(1, 100, book((5000, 100)))]
+    venue = StubVenue(config={"haircut_bp": 5000})
+    runs = [run(events), run(events, venue=venue), run(events, account=StubAccount(cash_e6=1)), run(events, fixed(1000, count=1))]
+    assert runs[1][0].manifest["venue"]["config"] == {"haircut_bp": 5000}
+    assert len({r[0].manifest_sha256 for r in runs}) == 4
+
+
+def test_写出的清单与记录可核对且不覆盖旧运行(tmp_path):
+    r, *_ = run([ev(1, 100, book((5000, 100)))])
+    r.write(tmp_path / "a")
+    assert hashlib.sha256((tmp_path / "a/manifest.json").read_bytes()).hexdigest() == r.manifest_sha256
+    assert hashlib.sha256((tmp_path / "a/trace.jsonl").read_bytes()).hexdigest() == r.trace_sha256
+    with pytest.raises(FileExistsError):
+        r.write(tmp_path / "a")
+
+
+def test_抖动由种子决定且不超过上限():
+    lat = replace(LATENCY, jitter_ns=5 * MS)
+    at = lambda seed: rows(run([ev(1, 100, book((5000, 100)))], cfg=config(latency=lat, seed=seed))[0], "arrival")[0]["at_ns"]  # noqa: E731
+    got = [at(s) for s in range(8)]
+    assert got == [at(s) for s in range(8)] and len(set(got)) > 1
+    assert all(1050 * MS <= t <= 1055 * MS for t in got)
+
+
+CHILD = """
+import sys; sys.path[:0] = {path!r}
+from test_replay_engine import *
+r = run([ev(i, 900 + 37 * i, book((5000 + i, 40))) for i in range(9)], fixed(1000), config(end_ns=3000 * MS, latency=replace(LATENCY, jitter_ns=9 * MS)))[0]
+print(json.dumps([r.manifest_sha256, r.trace_sha256]))
+"""
+
+
+def test_不同进程与散列种子得到相同结果():
+    here = Path(__file__).parent
+    code = CHILD.format(path=[str(here), str(here.parent / "src")])
+    out = {subprocess.run([sys.executable, "-B", "-c", code], env={**os.environ, "PYTHONHASHSEED": s}, capture_output=True, text=True, check=True).stdout for s in "12"}
+    assert len(out) == 1 and len(json.loads(out.pop())) == 2
+
+
+# 接入盘口模块
+
+
+def test_盘口变化转为交易所线事件():
+    """盘口模块的 BookChange：book 为空即断档，cause 为原因。"""
+    row = lambda **kw: SimpleNamespace(**{"exchange_precision_ns": MS, "cause": None, **kw})  # noqa: E731
+    changes = [row(seq=1, book=book((5000, 3)), exchange_at_ns=None, available_at_ns=9 * MS, evidence_id="a"),
+               row(seq=2, book=None, cause="connection_closed", exchange_at_ns=20 * MS, available_at_ns=30 * MS, evidence_id="b")]  # fmt: skip
+    a, b = book_events(MARKET, changes)
+    assert (a.kind, a.payload.asks, a.exchange_at_ns, a.tier) == (Kind.BOOK, ((5000, 3),), None, Tier.V1)
+    assert (b.kind, b.payload, b.source_seq) == (Kind.BOOK_INVALID, {"cause": "connection_closed"}, 2)
+    assert a.stream == b.stream and a.stream != next(iter(book_events((ENV, "KXSYN-B"), changes))).stream
