@@ -1,17 +1,22 @@
-"""备份与恢复。备份可在录制期间进行：只复制不可变文件，SQLite 用在线备份。"""
+"""备份与恢复。备份可在录制期间进行：只复制不可变文件，SQLite 用在线备份。
+
+先由清单与段内引用算出应有的文件集合并逐个核对，再复制，最后写目录清单。没有目录清单的备份视为未完成。
+"""
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 
-from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed
+from kqr.core.canonical import digest, sha256
+from kqr.ingest.evidence import NAMES, SHA, read_regular, real_directory, verify_evidence
+from kqr.ingest.segments import StoreFailed
 
-# 顺序有意义：先列段再列对象。对象先于引用它的记录落盘，因此列出的段所引用的对象必然已存在。
-PARTS = ("sealed", "adopted", "damaged", "blobs")
+FORMAT = "backup/1"
 
 
 def _sync(path: Path) -> None:
@@ -22,85 +27,130 @@ def _sync(path: Path) -> None:
         os.close(fd)
 
 
-def _copy(source: Path, target: Path) -> str:
-    """返回内容摘要。目标已存在且相同则跳过，不同则报错。"""
-    data = source.read_bytes()
-    name = sha256(data)
-    if source.parent.name in ("sealed", "blobs") and source.stem != name:
-        raise StoreFailed(f"源文件 {source.name[:12]} 摘要不符，停止备份")
-    if target.exists():
-        if sha256(target.read_bytes()) != name:
-            raise StoreFailed(f"备份中已有同名但内容不同的文件 {target.name[:12]}")
-        return name
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.unlink(missing_ok=True)
-    with open(tmp, "wb") as f:
+def _write(target: Path, data: bytes, expected: str) -> None:
+    """写入、落盘、读回核对。只新建，不覆盖，也不跟随链接。"""
+    with open(target, "xb") as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, target)
-    return name
+    if sha256(read_regular(target)) != expected:
+        raise StoreFailed(f"写入后读回不符: {target.name[:12]}")
+
+
+def _copy(source: Path, target: Path, expected: str) -> None:
+    """目标已存在且相同则跳过，不同则报错。"""
+    data = read_regular(source)
+    if sha256(data) != expected:
+        raise StoreFailed(f"源文件 {source.name[:12]} 摘要不符")
+    if os.path.lexists(target):
+        if sha256(read_regular(target)) != expected:
+            raise StoreFailed(f"备份中已有同名但内容不同的文件 {target.name[:12]}")
+        return
+    tmp = target.with_name(f"{uuid.uuid4()}.tmp")
+    try:
+        _write(tmp, data, expected)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _apart(a: Path, b: Path) -> None:
+    a, b = a.resolve(), b.resolve()
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        raise ValueError("数据目录与备份目录不能相互包含")
 
 
 def backup(root: Path, dest: Path) -> Path:
-    """增量备份。返回本次目录清单的路径；清单最后写入，没有清单的备份视为未完成。"""
+    """增量备份。返回本次目录清单的路径。源目录缺证据时不写目录清单。"""
     root, dest = Path(root), Path(dest)
-    stamp = f"{time.time_ns()}"
+    _apart(root, dest)
     dest.mkdir(parents=True, exist_ok=True)
-    if dest.resolve().is_relative_to(root.resolve()):
-        raise ValueError("备份不能放在数据目录之内")
-    db = dest / f"manifest-{stamp}.sqlite3"
-    source, target = sqlite3.connect(f"file:{root / 'manifest.sqlite3'}?mode=ro", uri=True), sqlite3.connect(db)
-    try:
-        source.backup(target)
-    finally:
-        source.close()
-        target.close()
-    _sync(db)
-    files = {}
-    for part in PARTS:
+    for part in NAMES:
         (dest / part).mkdir(exist_ok=True)
-        for p in sorted((root / part).iterdir()):
-            if p.suffix != ".tmp":
-                files[f"{part}/{p.name}"] = _copy(p, dest / part / p.name)
-        _sync(dest / part)
-    catalog = {"format": "backup/1", "manifest": db.name, "manifest_sha256": sha256(db.read_bytes()), "files": files}
-    path = dest / f"backup-{stamp}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(catalog, indent=1, sort_keys=True))
-    _sync(tmp)
-    os.replace(tmp, path)
+        real_directory(dest / part)
+    stamp = f"{time.time_ns()}"
+    db = dest / f"manifest-{stamp}.sqlite3"
+    read_regular(root / "manifest.sqlite3")
+    try:
+        source, target = sqlite3.connect(f"{(root / 'manifest.sqlite3').absolute().as_uri()}?mode=ro", uri=True), sqlite3.connect(db)
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        _sync(db)
+        evidence = verify_evidence(root, db)
+        for name, expected in evidence.files.items():
+            _copy(root / name, dest / name, expected)
+        for part in NAMES:
+            _sync(dest / part)
+        catalog = {"format": FORMAT, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}
+        path, tmp = dest / f"backup-{stamp}.json", dest / f"{uuid.uuid4()}.tmp"
+        data = json.dumps({**catalog, "catalog_sha256": digest(catalog)}, indent=1, sort_keys=True).encode()
+        _write(tmp, data, sha256(data))
+        os.replace(tmp, path)
+    except BaseException as e:
+        db.unlink(missing_ok=True)
+        if isinstance(e, sqlite3.Error):
+            raise StoreFailed(f"清单备份失败: {e}") from e
+        raise
     _sync(dest)
     return path
 
 
+def _catalog(path: Path) -> dict:
+    """读取并核对目录清单的结构、自身摘要与每个成员的名称。通过之后才会用到其中的任何路径。"""
+    try:
+        catalog = json.loads(read_regular(path))
+        claimed = catalog.pop("catalog_sha256")
+        files = catalog["files"]
+        ok = (
+            catalog["format"] == FORMAT
+            and claimed == digest(catalog)
+            and re.fullmatch(r"manifest-\d+\.sqlite3", catalog["manifest"])
+            and all(SHA.fullmatch(d) for d in (catalog["manifest_sha256"], *files.values()))
+        )
+        for name, expected in files.items():
+            part, _, base = name.partition("/")
+            ok = ok and part in NAMES and NAMES[part].fullmatch(base) and (part in ("adopted", "damaged") or base.removesuffix(".jsonl") == expected)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise StoreFailed(f"目录清单无法解析: {type(e).__name__}") from None
+    if not ok:
+        raise StoreFailed("目录清单的格式、摘要或成员名称不合法")
+    return catalog
+
+
 def restore(catalog_path: Path, root: Path) -> None:
-    """恢复到空目录。任一文件缺失或摘要不符即中止，不留下看似可用的目录。"""
+    """恢复到空目录。全部核对通过后才改名发布，失败不留下可用目录。
+
+    暂存目录每次不同名，因此上次中断的残留既不会挡住重试，也不会被当成结果；其中的 SQLite 清单最后写入。
+    """
     catalog_path, root = Path(catalog_path), Path(root)
-    catalog, dest = json.loads(catalog_path.read_text()), catalog_path.parent
-    if catalog.get("format") != "backup/1":
-        raise StoreFailed("备份格式未知")
-    if root.exists() and any(root.iterdir()):
-        raise StoreFailed("恢复目标不为空")
-    work = root.with_name(root.name + ".restoring")
-    if work.exists():
-        raise StoreFailed(f"存在未完成的恢复目录 {work.name}，请先检查")
-    for part in (*PARTS, "open"):
-        (work / part).mkdir(parents=True)
-    wanted = {**catalog["files"], catalog["manifest"]: catalog["manifest_sha256"]}
-    for name, digest in wanted.items():
-        source = dest / name
-        if not source.is_file() or sha256(source.read_bytes()) != digest:
-            shutil.rmtree(work)
-            raise StoreFailed(f"备份文件缺失或损坏: {name[:24]}")
-        target = work / ("manifest.sqlite3" if name == catalog["manifest"] else name)
-        shutil.copyfile(source, target)
-        if name.startswith(("sealed/", "blobs/")):
-            target.chmod(0o444)
-        _sync(target)
-    for _ in SegmentReader(work).records():
-        pass
-    if root.exists():
-        root.rmdir()
-    os.replace(work, root)
+    source = catalog_path.parent
+    catalog = _catalog(catalog_path)
+    _apart(source, root)
+    if root.is_symlink() or root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise StoreFailed("恢复目标须不存在，或是空目录")
+    for part in NAMES:
+        real_directory(source / part)
+    work = root.with_name(f".{root.name}.restoring-{uuid.uuid4()}")
+    work.mkdir()
+    try:
+        for part in (*NAMES, "open"):
+            (work / part).mkdir()
+        for name, expected in catalog["files"].items():
+            _copy(source / name, work / name, expected)
+            if name.startswith(("sealed/", "blobs/")):
+                (work / name).chmod(0o444)
+        _copy(source / catalog["manifest"], work / "manifest.sqlite3", catalog["manifest_sha256"])
+        if verify_evidence(work).files != catalog["files"]:
+            raise StoreFailed("恢复出的文件集合与目录清单不符")
+        for part in (*NAMES, "open", "."):
+            _sync(work / part)
+        os.replace(work, root)  # 目标若已被他人写入，改名失败
+    except BaseException as e:
+        shutil.rmtree(work, ignore_errors=True)
+        if isinstance(e, OSError):
+            raise StoreFailed(f"恢复失败: {e}") from e
+        raise
     _sync(root.parent)

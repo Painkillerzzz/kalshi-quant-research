@@ -7,7 +7,7 @@
 import json
 import uuid
 
-from kqr.core.canonical import loads
+from kqr.core.canonical import loads, utc_ns
 from kqr.ingest.rest import PaginationError, ReadClient, RequestRefused, paginate
 from kqr.ingest.segments import SegmentStore
 
@@ -56,43 +56,67 @@ def _walk(store, client, series, state, stream, save, pages_per_segment, limit) 
 
 
 def verify_runs(records) -> dict[str, dict]:
-    """由已封记录证明每次采集是否覆盖完整，不信任检查点。
+    """由已封记录证明每次采集走完了一条真实发生的链，不信任检查点。
 
-    problems 为空才算完整：两侧游标链各自从头连到尾，历史侧在实时侧走完之后开始，切点没有倒退。
+    按采集序号重放：接在链尾的页延长链，重取链中某页则丢弃其后的旧分支，两者都不是即为断链。
+    problems 为空时 chain_complete 为真，含义是：开始时已存在的市场至少出现一次。这依赖两条假设：
+    市场只从实时迁往历史；游标翻页期间，未迁移的市场不会从未读部分移到已读部分。
+    分页不是静态快照，因此 universe_verified 恒为假，市场全集须另行独立核对。
     """
     runs = {}
     for rec in records:
         if rec["kind"] != "rest_page" or "run_id" not in rec:
             continue
-        run = runs.setdefault(rec["run_id"], {"series": rec["series"], "cutoffs": [], "tickers": set(), **{s: {} for s in SIDES}})
-        body = loads(rec["raw"])
+        run = runs.setdefault(rec["run_id"], {"series": rec["series"], "filters": set(), "steps": []})
+        body, params = loads(rec["raw"]), {k: v for k, v in rec["params"].items() if v is not None}
         if rec["path"] == CUTOFF:
-            run["cutoffs"].append((rec["ingest_seq"], body.get("market_settled_ts")))
+            run["steps"].append((rec["ingest_seq"], CUTOFF, None, body.get("market_settled_ts"), ()))
         elif rec["path"] in SIDES:
-            # 重放同一页时以最后一次为准
-            run[rec["path"]][rec["params"].get("cursor")] = (rec["ingest_seq"], body.get("cursor") or None)
-            run["tickers"] |= {m["ticker"] for m in body["markets"]}
-    out = {}
-    for run_id, run in runs.items():
-        problems, walked = [], {}
-        for side in SIDES:
-            cursor, seqs = None, []
-            while cursor in run[side] and len(seqs) <= len(run[side]):
-                seq, cursor = run[side][cursor]
-                seqs.append(seq)
-                if cursor is None:
-                    break
-            walked[side] = seqs
-            if not seqs or cursor is not None:
-                problems.append(f"incomplete:{side}")
-        live, past = walked[SIDES[0]], [seq for seq, _ in run[SIDES[1]].values()]
-        if live and past and min(past) < max(live):
-            problems.append("historical_before_live_finished")
-        times = [t for _, t in run["cutoffs"]]
-        last_page = max((seq for s in SIDES for seq, _ in run[s].values()), default=-1)
-        if len(times) < 2 or run["cutoffs"][-1][0] < last_page or None in times:
-            problems.append("cutoff_not_bracketed")
-        elif any(b < a for a, b in zip(times, times[1:])):
-            problems.append("cutoff_moved_back")
-        out[run_id] = {"series": run["series"], "problems": problems, "tickers": sorted(run["tickers"]), "cutoff_moved": len(set(map(json.dumps, times))) > 1}
-    return out
+            cursor = params.pop("cursor", None)
+            run["filters"].add((rec["series"], json.dumps(params, sort_keys=True)))
+            run["steps"].append((rec["ingest_seq"], rec["path"], cursor, body.get("cursor") or None, tuple(m["ticker"] for m in body["markets"])))
+    return {run_id: _prove(run) for run_id, run in runs.items()}
+
+
+def _prove(run: dict) -> dict:
+    problems, chains, cutoffs, observed = [], {s: [] for s in SIDES}, [], set()
+    for step in sorted(run["steps"]):
+        seq, path, cursor, following, tickers = step
+        if path == CUTOFF:
+            cutoffs.append((seq, following))
+            continue
+        observed.update(tickers)
+        chain = chains[path]
+        if cursor is None:
+            chain[:] = [step]
+        elif chain and chain[-1][3] == cursor:
+            chain.append(step)
+        elif at := next((i for i, s in enumerate(chain) if s[2] == cursor), None):
+            chain[at:] = [step]
+        else:
+            problems.append(f"broken_chain:{path}")
+            continue
+        if len(chain) > 1 and chain[0][4] and chain[0][4][0] in tickers:
+            problems.append(f"cursor_ignored:{path}")  # 服务端会把失效游标静默当成第一页
+    filters = [(series, json.loads(params)) for series, params in run["filters"]]
+    if len(filters) > 1 or any(set(p) != {"series_ticker", "limit"} or p["series_ticker"] != run["series"] or s != run["series"] for s, p in filters):
+        problems.append("filter_changed")
+    problems += [f"incomplete:{s}" for s in SIDES if not chains[s] or chains[s][-1][3] is not None]
+    live, past = chains[SIDES[0]], chains[SIDES[1]]
+    if live and past and past[0][0] < live[-1][0]:
+        problems.append("historical_before_live_finished")
+    pages = [s[0] for s in (*live, *past)]
+    if not pages or not cutoffs or cutoffs[0][0] > min(pages) or cutoffs[-1][0] < max(pages):
+        problems.append("cutoff_not_bracketed")
+    try:
+        times = [utc_ns(t) for _, t in cutoffs]
+    except (ValueError, TypeError, AttributeError):
+        times = []
+        problems.append("cutoff_unreadable")
+    if any(b < a for a, b in zip(times, times[1:])):
+        problems.append("cutoff_moved_back")
+    problems = sorted(set(problems))
+    return {
+        "series": run["series"], "problems": problems, "chain_complete": not problems, "universe_verified": False, "cutoff_moved": len(set(times)) > 1,
+        "tickers": sorted({t for s in (*live, *past) for t in s[4]}), "observed": sorted(observed),
+    }  # fmt: skip

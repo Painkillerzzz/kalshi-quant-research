@@ -40,6 +40,14 @@ PYTHONPATH=src .venv/bin/python -m kqr.ingest --environment prod --series <系�
 
 同一目录只允许一个写进程、一个环境。中断后重跑即从检查点续传。
 
+## 离线重建
+
+由原始段重建质量报告，不联网，不改动采集目录。输出须是采集目录之外的新文件：
+
+```bash
+PYTHONPATH=src .venv/bin/python -m kqr.build --data-dir <目录> --plan <计划> --out <报告>
+```
+
 ## 使用边界
 
 仓库公开，只接受代码、工程规范与合成夹具，不接受真实行情样本、凭据或账户信息。规则见 [AGENTS.md](AGENTS.md)。本仓库未授予开源许可，非投资建议。

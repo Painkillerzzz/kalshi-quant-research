@@ -1,14 +1,19 @@
 import itertools
 import json
+import os
 import random
+import shutil
+import sqlite3
 
 import pytest
 from helpers import Tape, delta, http_server, market, snapshot
 from test_rest import client, pages
 
 from kqr.build import build, main
+from kqr.core.canonical import digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
 from kqr.external.capture import ObjectClient, capture_batch
+from kqr.ingest import backup as backup_module
 from kqr.ingest.backup import backup, restore
 from kqr.ingest.catalog import capture_series, verify_runs
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
@@ -111,6 +116,105 @@ def test_changing_subscriptions_hand_over_per_market():
     assert seconds(r, M1)[-1] == ("gap", "connection_closed", 20, 40)
 
 
+# ---- G1-13 并行订阅 ----
+
+
+def healthy(tape, times, conn, first=3):
+    for i, t in enumerate(times, first):
+        tape.delta(t, i, M1, conn)
+
+
+def single(end=100):
+    tape = opened(Tape(), 0)
+    healthy(tape, range(10, end + 1, 10), "c1")
+    return quality_report(tape.rows, plan(end))["total"]["time_ns"]
+
+
+def interleaved(other):
+    """c1 每 10 秒一帧，始终连续；other 在各时刻向 c2 写入。"""
+    tape = opened(Tape(), 0)
+    for i, t in enumerate(range(10, 101, 10), 3):
+        for act in other.get(t, []):
+            act(tape, t)
+        tape.delta(t, i, M1)
+    return tape
+
+
+def b_open(tape, t):
+    tape.add(t, "ws_open", "c2", subscription={"market_tickers": [M1, M2]})
+    tape.frame(t, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}, "c2")
+
+
+@pytest.mark.parametrize("other", [
+    {30: [b_open]},  # 一直没有快照
+    {30: [b_open], 40: [lambda x, t: x.snap(t, 1, M1, "c2")], 50: [lambda x, t: x.delta(t, 9, M1, "c2")]},  # 断号
+    {30: [b_open], 40: [lambda x, t: x.snap(t, 1, M1, "c2")], 60: [lambda x, t: x.add(t, "ws_close", "c2", reason="x")], 70: [b_open]},
+    {30: [lambda x, t: opened(x, t, "c2")], 40: [lambda x, t: x.delta(t, 3, M1, "c2", d="99.00")]},  # 同 sid、同 seq、不同内容
+])  # fmt: skip
+def test_g1_13_second_connection_cannot_hurt_a_healthy_one(other):
+    r = quality_report(interleaved(other).rows, plan(100))
+    assert r["total"]["time_ns"] == single() and r["markets"][M1]["lost_ns"] == {}
+
+
+def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
+    tape = opened(opened(Tape(), 0), 5, "c2")
+    for i, t in enumerate(range(10, 101, 10), 3):
+        if t <= 50:
+            tape.delta(t, i, M1)
+        if t <= 30 or t >= 80:
+            tape.delta(t, i, M1, "c2")
+        if t == 30:
+            tape.add(31, "ws_close", "c2", reason="x")
+        if t == 50:
+            tape.add(51, "ws_close", "c1", reason="x")
+        if t == 70:
+            opened(tape, 70, "c3")
+            tape.delta(100, 3, M1, "c3")
+    r = quality_report(sorted(tape.rows, key=lambda x: x["ingest_seq"]), plan(100))
+    assert seconds(r) == [("valid", None, 0, 50), ("gap", "connection_closed", 50, 70), ("valid", None, 70, 100)]
+
+
+def test_g1_13_increments_are_never_stitched_across_connections():
+    """c1 断在 seq 4，缺的那一帧只有 c2 收到；c2 没有快照，因此两边都不能证明。"""
+    tape = opened(Tape(), 0)
+    b_open(tape, 1)
+    tape.delta(10, 3, M1)
+    tape.delta(20, 4, M1, "c2")
+    tape.delta(30, 5, M1)
+    tape.delta(40, 6, M1)
+    tape.delta(40, 5, M1, "c2")
+    r = quality_report(tape.rows, plan(40))
+    assert r["markets"][M1]["time_ns"]["valid"] == 10 * S
+
+
+def test_g1_13_reconnect_keeps_state_and_isolates_late_frames():
+    """收盘证据在第一代连接，空快照在第二代；第一代关闭后的迟到帧不起作用。"""
+    tape = opened(Tape(), 0)
+    tape.frame(10, {"type": "market_lifecycle_v2", "sid": 9, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
+    tape.delta(20, 3, M2)
+    tape.add(21, "ws_close", reason="x")
+    tape.add(30, "ws_open", "c2", subscription={"market_tickers": [M1, M2]})
+    tape.frame(30, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}, "c2")
+    tape.snap(40, 1, M1, "c2", yes=())
+    tape.delta(41, 4, M2)
+    tape.snap(42, 2, M2, "c2")
+    tape.delta(50, 3, M2, "c2")
+    r = quality_report(tape.rows, plan(50))
+    assert seconds(r)[-1] == ("not_open", "book_closed", 40, 50)
+    assert seconds(r, M2) == [("valid", None, 0, 20), ("gap", "connection_closed", 20, 30), ("resync", "awaiting_snapshot", 30, 42), ("valid", None, 42, 50)]
+
+
+def test_g1_13_proven_close_holds_for_every_subscription():
+    tape = opened(Tape(), 0)
+    opened(tape, 1, "c2")
+    tape.frame(10, {"type": "market_lifecycle_v2", "sid": 9, "seq": 1, "msg": {"market_ticker": M1, "event_type": "determined"}})
+    tape.snap(20, 3, M1, yes=())
+    for i, t in enumerate((20, 30), 3):
+        tape.delta(t, i, M2, "c2")
+    r = quality_report(tape.rows, plan(30))
+    assert seconds(r) == [("valid", None, 0, 20), ("not_open", "book_closed", 20, 30)]
+
+
 @pytest.mark.parametrize("damage,lost", [((22, 24), (22, 30)), ((None, None), (0, 40))])
 def test_damaged_segment_is_never_valid(damage, lost):
     """损坏段覆盖的时段到下一条已封记录为止；范围未知时整个报告时段不可认证。"""
@@ -139,7 +243,7 @@ def test_damage_on_disk_reaches_the_report(tmp_path):
     SegmentStore(tmp_path, environment="synthetic", clock=lambda: next(clock)).close()
     (d,) = SegmentReader(tmp_path).damaged_spans()
     assert (d["start_ns"], d["end_ns"]) == (100 * S, 104 * S)
-    r = build(SegmentReader(tmp_path), plan(200, start=90))
+    r = build(tmp_path, plan(200, start=90))
     assert seconds(r["quality"]) == [("gap", "never_subscribed", 90, 100), ("gap", "damaged_segment", 100, 200)]
 
 
@@ -264,9 +368,84 @@ def test_a1_proof_rejects_missing_or_misordered_evidence(tmp_path):
     assert [r["path"] for r in rows] == ["/historical/cutoff", "/markets", "/markets", "/historical/markets", "/historical/markets", "/historical/cutoff"]
     assert problems(rows) == []
     assert problems(rows[:2] + rows[3:]) == ["incomplete:/markets"] and problems(rows[:4] + rows[5:]) == ["incomplete:/historical/markets"]
+    assert problems(rows[:1] + rows[2:]) == ["broken_chain:/markets", "incomplete:/markets"]
     assert problems(rows[:-1]) == ["cutoff_not_bracketed"]
-    assert problems([{**r, "ingest_seq": -1} if i == 3 else r for i, r in enumerate(rows)]) == ["historical_before_live_finished"]
+    assert problems([{**r, "ingest_seq": 1.5} if i == 3 else r for i, r in enumerate(rows)]) == ["historical_before_live_finished"]
     assert problems([{**r, "raw": '{"market_settled_ts":"2029-01-01T00:00:00Z"}'} if i == 5 else r for i, r in enumerate(rows)]) == ["cutoff_moved_back"]
+
+
+# ---- G1-12 真实发生的链 ----
+
+
+def run_rows(*steps):
+    """步骤：("cut", 时间) 或 (侧, 游标, 下一游标, 市场…)。"""
+    out = []
+    for n, (side, *x) in enumerate(steps):
+        rec = {"kind": "rest_page", "ingest_seq": n, "run_id": "r", "series": "SYN"}
+        if side == "cut":
+            out.append({**rec, "path": "/historical/cutoff", "params": {}, "raw": json.dumps({"market_settled_ts": x[0]})})
+            continue
+        cursor, following, *names = x
+        params = {"series_ticker": "SYN", "limit": 1, "cursor": cursor}
+        body = {"markets": [{"ticker": t} for t in names], "cursor": following}
+        out.append({**rec, "path": {"L": "/markets", "H": "/historical/markets"}[side], "params": params, "raw": json.dumps(body)})
+    return out
+
+
+def proof(rows):
+    return verify_runs(rows)["r"]
+
+
+T0, T1 = "2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z"
+LIVE, PAST = [("L", None, "a", "A"), ("L", "a", "", "B")], [("H", None, "", "X")]
+
+
+def test_g1_12_first_cutoff_must_precede_the_live_side():
+    assert proof(run_rows(("cut", T0), *LIVE, *PAST, ("cut", T0)))["problems"] == []
+    assert proof(run_rows(*LIVE, ("cut", T0), *PAST, ("cut", T1)))["problems"] == ["cutoff_not_bracketed"]
+
+
+def test_g1_12_pages_out_of_real_order_do_not_chain():
+    r = proof(run_rows(("cut", T0), *LIVE[::-1], *PAST, ("cut", T0)))
+    assert not r["chain_complete"] and "broken_chain:/markets" in r["problems"]
+
+
+def test_g1_12_old_branch_counts_as_observed_only():
+    r = proof(run_rows(("cut", T0), LIVE[0], ("L", "a", "b", "B"), ("L", "b", "", "OLD"), ("cut", T0), ("L", "a", "", "B"), *PAST, ("cut", T0)))
+    assert r["chain_complete"] and r["tickers"] == ["A", "B", "X"] and r["observed"] == ["A", "B", "OLD", "X"]
+    # 旧分支曾走到尽头，不能替未走完的新分支作证
+    r = proof(run_rows(("cut", T0), *LIVE, ("cut", T0), ("L", None, "a", "A"), *PAST, ("cut", T0)))
+    assert r["problems"] == ["incomplete:/markets"]
+
+
+def test_g1_12_plain_retry_of_a_page_is_fine():
+    r = proof(run_rows(("cut", T0), LIVE[0], LIVE[1], ("cut", T0), LIVE[1], *PAST, ("cut", T1)))
+    assert r["chain_complete"] and r["cutoff_moved"] and not r["universe_verified"]
+
+
+@pytest.mark.parametrize("a,b,bad", [
+    ("2030-01-01T00:00:00Z", "2030-01-01T00:00:00.5Z", None), ("2030-01-01T00:00:00.5Z", "2030-01-01T00:00:00Z", "cutoff_moved_back"),
+    ("2030-01-01T00:00:00.000000001Z", "2030-01-01T00:00:00.000000002Z", None), ("2030-01-01T02:00:00+02:00", "2030-01-01T00:00:00Z", None),
+    ("2030-01-01T00:00:00", "2030-01-01T00:00:00Z", "cutoff_unreadable"), (None, "2030-01-01T00:00:00Z", "cutoff_unreadable"),
+])  # fmt: skip
+def test_g1_12_cutoffs_compare_as_times(a, b, bad):
+    assert proof(run_rows(("cut", a), *LIVE, *PAST, ("cut", b)))["problems"] == ([bad] if bad else [])
+
+
+@pytest.mark.parametrize("change", [{"series_ticker": "OTHER"}, {"status": "open"}, {"limit": 2}])
+def test_g1_12_every_page_keeps_series_and_filters(change):
+    rows = run_rows(("cut", T0), *LIVE, *PAST, ("cut", T0))
+    rows[2]["params"] |= change
+    assert proof(rows)["problems"] == ["filter_changed"]
+
+
+def test_g1_12_silently_ignored_cursor_is_not_a_chain():
+    r = proof(run_rows(("cut", T0), LIVE[0], ("L", "a", "", "A"), *PAST, ("cut", T0)))
+    assert r["problems"] == ["cursor_ignored:/markets"]
+
+
+def test_utc_ns_is_exact():
+    assert utc_ns("1970-01-01T00:00:01.000000001Z") == 10**9 + 1 and utc_ns("1970-01-01T01:00:00+01:00") == 0
 
 
 def test_g1_09_switching_source_between_pages_is_refused(tmp_path):
@@ -312,12 +491,12 @@ def filled(tmp_path):
 
 
 def test_b3_b7_rebuild_twice_and_from_backup(filled, tmp_path):
-    first = build(SegmentReader(filled), plan(20))
-    assert build(SegmentReader(filled), plan(20)) == first
+    first = build(filled, plan(20))
+    assert build(filled, plan(20)) == first
     assert first["counts"] == {"definitions": 1, "trades": 0, "trade_conflicts": 0, "batches": 1}
     catalog = backup(filled, tmp_path / "bak")
     restore(catalog, tmp_path / "back")
-    assert build(SegmentReader(tmp_path / "back"), plan(20)) == first
+    assert build(tmp_path / "back", plan(20)) == first
     with SegmentStore(tmp_path / "back", environment="synthetic") as a, SegmentStore(filled, environment="synthetic") as b:
         for table in ("raw_segments", "checkpoints", "record_index", "adoptions", "damages"):
             assert a.db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall() == b.db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
@@ -349,11 +528,232 @@ def test_b7_damaged_backup_is_refused(filled, tmp_path, part, how):
         victim.write_bytes(data)
     with pytest.raises(StoreFailed):
         restore(catalog, tmp_path / "back")
-    assert not (tmp_path / "back").exists() and not list(tmp_path.glob("*.restoring"))
-    if part != "manifest":
-        with pytest.raises((StoreFailed, AssertionError)):
+    assert not (tmp_path / "back").exists() and not list(tmp_path.glob("*restoring*"))
+    if part == "manifest":
+        return
+    if how == "flip":  # 备份盘上已被改动的文件不得被静默沿用或覆盖
+        with pytest.raises(StoreFailed):
             backup(filled, tmp_path / "bak")
-            assert how == "flip"  # 被删的文件会在下次备份时补齐，被改的必须报错
+        assert len(list((tmp_path / "bak").glob("backup-*.json"))) == 1
+    else:  # 被删的文件由下次备份补齐
+        restore(backup(filled, tmp_path / "bak"), tmp_path / "again")
+        assert build(tmp_path / "again", plan(20)) == build(filled, plan(20)) and victim.exists()
+
+
+# ---- G1-10 原始证据齐全 ----
+
+
+def drop_blob(root):
+    next((root / "blobs").iterdir()).unlink()
+
+
+def change_blob(root):
+    p = next((root / "blobs").iterdir())
+    p.chmod(0o644)
+    p.write_bytes(b"BODY")
+
+
+def drop_last_segment(root):
+    (root / "sealed" / f"{SegmentReader(root).segments[-1]}.jsonl").unlink()
+
+
+def drop_segment_and_row(root):
+    """清单由段文件重建过，已不记得少了哪一段；序号断开仍可发现。"""
+    (root / "sealed" / f"{SegmentReader(root).segments[2]}.jsonl").unlink()
+    for p in root.glob("manifest.sqlite3*"):
+        p.unlink()
+    SegmentStore(root, environment="synthetic").close()
+
+
+def drop_manifest(root):
+    (root / "manifest.sqlite3").unlink()
+
+
+def link_blob(root):
+    p = next((root / "blobs").iterdir())
+    p.rename(root.parent / "elsewhere")
+    p.symlink_to(root.parent / "elsewhere")
+
+
+@pytest.mark.parametrize("harm", [drop_blob, change_blob, drop_last_segment, drop_segment_and_row, drop_manifest, link_blob])
+def test_g1_10_missing_evidence_is_refused_before_publishing(filled, tmp_path, harm):
+    harm(filled)
+    with pytest.raises(StoreFailed):
+        build(filled, plan(20))
+    with pytest.raises(StoreFailed):
+        backup(filled, tmp_path / "bak")
+    left = [p for p in (tmp_path / "bak").iterdir() if p.is_file()] if (tmp_path / "bak").exists() else []
+    assert left == []
+    (tmp_path / "plan.json").write_text(json.dumps(plan(20)))
+    assert main(["--data-dir", str(filled), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "out.json")]) == 1
+    assert not (tmp_path / "out.json").exists()
+
+
+def rewrite(catalog, change, sign=True):
+    c = json.loads(catalog.read_text())
+    c.pop("catalog_sha256")
+    old = digest(c)
+    change(c)
+    catalog.write_text(json.dumps({**c, "catalog_sha256": digest(c) if sign else old}))
+
+
+@pytest.mark.parametrize("sign", [True, False])
+@pytest.mark.parametrize("part", ["sealed/", "blobs/"])
+def test_g1_10_catalog_missing_an_entry_is_refused(filled, tmp_path, part, sign):
+    catalog = backup(filled, tmp_path / "bak")
+    rewrite(catalog, lambda c: c["files"].pop(next(n for n in c["files"] if n.startswith(part))), sign)
+    with pytest.raises(StoreFailed):
+        restore(catalog, tmp_path / "back")
+    assert not (tmp_path / "back").exists() and not list(tmp_path.glob("*restoring*"))
+
+
+def test_g1_10_shared_object_reads_back_after_restore(filled, tmp_path):
+    refs = [r["blob_sha256"] for r in SegmentReader(filled).records() if r["kind"] == "external_object"]
+    assert len(refs) == 2 and len(set(refs)) == 1
+    restore(backup(filled, tmp_path / "bak"), tmp_path / "back")
+    with SegmentStore(tmp_path / "back", environment="synthetic") as s:
+        assert s.blob(refs[0]) == b"body"
+
+
+def test_g1_10_sealing_while_copying(filled, tmp_path, monkeypatch):
+    copy, calls = backup_module._copy, []
+    with SegmentStore(filled, environment="synthetic") as s:
+
+        def slow(*a):
+            if not calls:
+                s.append({"kind": "external_object", "blob_sha256": s.put_blob(b"new"), "size_bytes": 3, "received_at_ns": 1})
+                s.seal()
+            calls.append(a)
+            copy(*a)
+
+        monkeypatch.setattr(backup_module, "_copy", slow)
+        before = len(SegmentReader(filled).segments)
+        catalog = backup(filled, tmp_path / "bak")
+    restore(catalog, tmp_path / "back")
+    assert len(SegmentReader(tmp_path / "back").segments) == before == len(SegmentReader(filled).segments) - 1
+
+
+def test_g1_10_sealed_but_unregistered_segment_is_adoptable(filled, tmp_path):
+    db = sqlite3.connect(filled / "manifest.sqlite3")
+    last = SegmentReader(filled).segments[-1]
+    with db:
+        db.execute("DELETE FROM raw_segments WHERE sha256=?", (last,))
+    db.close()
+    restore(backup(filled, tmp_path / "bak"), tmp_path / "back")
+    with SegmentStore(tmp_path / "back", environment="synthetic") as s:
+        assert s.db.execute("SELECT 1 FROM raw_segments WHERE sha256=?", (last,)).fetchone()
+
+
+def test_g1_10_adopted_and_damaged_originals_are_required(tmp_path):
+    root = tmp_path / "data"
+    for n, tail in enumerate((b'{"half', b'BAD\n{"kind":"note","ingest_seq":9}\n')):
+        s = SegmentStore(root, environment="synthetic")
+        s.append({"kind": "note", "raw": f"r{n}", "received_at_ns": 1})
+        s.flush()
+        path = s._path
+        s._file.close()
+        s.db.close()
+        s._lock.close()
+        with open(path, "ab") as f:
+            f.write(tail)
+    SegmentStore(root, environment="synthetic").close()
+    for part in ("adopted", "damaged"):
+        copy = tmp_path / part
+        shutil.copytree(root, copy)
+        restore(backup(copy, tmp_path / f"{part}-bak"), tmp_path / f"{part}-back")
+        (victim,) = (copy / part).iterdir()
+        victim.unlink()
+        with pytest.raises(StoreFailed):
+            backup(copy, tmp_path / f"{part}-bak")
+
+
+# ---- G1-11 写入范围 ----
+
+
+def tree(root):
+    return sorted((str(p), p.is_symlink(), p.read_bytes() if p.is_file() else None) for p in root.rglob("*"))
+
+
+@pytest.mark.parametrize("target", ["data/manifest.sqlite3", "data/new.json", "data/sealed/new.json", "alias/new.json", "plan.json", "link.json", "gone/new.json"])
+def test_g1_11_report_never_lands_on_inputs(filled, tmp_path, target):
+    (tmp_path / "plan.json").write_text(json.dumps(plan(20)))
+    (tmp_path / "alias").symlink_to(filled / "blobs")
+    (tmp_path / "link.json").symlink_to(tmp_path / "outside")
+    before = tree(tmp_path)
+    assert main(["--data-dir", str(filled), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / target)]) == 1
+    assert tree(tmp_path) == before
+
+
+def test_g1_11_report_refuses_relocated_segments(filled, tmp_path):
+    (filled / "sealed").rename(tmp_path / "other")
+    (filled / "sealed").symlink_to(tmp_path / "other")
+    (tmp_path / "plan.json").write_text(json.dumps(plan(20)))
+    before = tree(tmp_path)
+    assert main(["--data-dir", str(filled), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "other" / "r.json")]) == 1
+    assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["../outside", "sealed/../../outside", "/tmp/outside", "writer.lock", "open/x.jsonl", "blobs/x/y", "sealed/x.jsonl", "manifest.sqlite3"])
+def test_g1_11_illegal_member_is_refused(filled, tmp_path, name):
+    catalog = backup(filled, tmp_path / "bak")
+    (tmp_path / "outside").write_bytes(b"evil")
+    rewrite(catalog, lambda c: c["files"].update({name: sha256(b"evil")}))
+    before = tree(tmp_path)
+    with pytest.raises(StoreFailed):
+        restore(catalog, tmp_path / "back")
+    assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("text", ["", "[]", "{}", '{"format":"backup/1","files":[],"catalog_sha256":"x"}', '{"catalog_sha256":1,"files":{"a":1}}'])
+def test_g1_11_malformed_catalog_is_refused(tmp_path, text):
+    (tmp_path / "bak").mkdir()
+    (tmp_path / "bak" / "c.json").write_text(text)
+    with pytest.raises(StoreFailed):
+        restore(tmp_path / "bak" / "c.json", tmp_path / "back")
+
+
+@pytest.mark.parametrize("what", ["member", "directory", "catalog", "target"])
+def test_g1_11_links_are_refused(filled, tmp_path, what):
+    catalog = backup(filled, tmp_path / "bak")
+    victim = {"member": next((tmp_path / "bak" / "blobs").iterdir()), "directory": tmp_path / "bak" / "sealed", "catalog": catalog, "target": tmp_path / "back"}[what]
+    if what == "target":
+        (tmp_path / "moved").mkdir()
+    else:
+        victim.rename(tmp_path / "moved")
+    victim.symlink_to(tmp_path / "moved")
+    before = tree(tmp_path)
+    with pytest.raises(StoreFailed):
+        restore(catalog, tmp_path / "back")
+    assert tree(tmp_path) == before
+    if what in ("member", "directory"):
+        with pytest.raises(StoreFailed):
+            backup(filled, tmp_path / "bak")
+
+
+def test_g1_11_interrupted_restore_leaves_no_result_and_can_retry(filled, tmp_path, monkeypatch):
+    catalog = backup(filled, tmp_path / "bak")
+    monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)  # 被强杀时来不及清理
+    monkeypatch.setattr(backup_module, "verify_evidence", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        restore(catalog, tmp_path / "back")
+    assert not (tmp_path / "back").exists() and list(tmp_path.glob(".back.restoring-*"))
+    monkeypatch.undo()
+    restore(catalog, tmp_path / "back")
+    assert build(tmp_path / "back", plan(20)) == build(filled, plan(20))
+
+
+def test_g1_11_target_filled_meanwhile_is_kept(filled, tmp_path, monkeypatch):
+    catalog, verify = backup(filled, tmp_path / "bak"), backup_module.verify_evidence
+
+    def slow(root):
+        (tmp_path / "back").mkdir()
+        (tmp_path / "back" / "mine").write_text("x")
+        return verify(root)
+
+    monkeypatch.setattr(backup_module, "verify_evidence", slow)
+    with pytest.raises(StoreFailed):
+        restore(catalog, tmp_path / "back")
+    assert os.listdir(tmp_path / "back") == ["mine"] and not list(tmp_path.glob("*restoring*"))
 
 
 def test_b7_restore_needs_an_empty_target(filled, tmp_path):

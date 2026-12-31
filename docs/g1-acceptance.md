@@ -60,7 +60,13 @@ B2、B4 的真实数据部分、B5、B6、B8 需要真实认证环境，由所�
 | 第二批（离线） | B4 的周期性快照核对，天气定时采集 |
 | 所有者环境 | B2 的真实覆盖率，B5、B6、B8 |
 
-大样本复跑：`python tools/bench_rebuild.py --frames 210000`。离线重建：`python -m kqr.build --data-dir <目录> --plan <计划> --out <报告>`。
+大样本复跑：`.venv/bin/python tools/bench_rebuild.py --frames 210000`。离线重建：`PYTHONPATH=src .venv/bin/python -m kqr.build --data-dir <目录> --plan <计划> --out <报告>`。
+
+重建、备份、恢复之前都核对原始证据：清单登记的段、接管与损坏的原文件、记录引用的对象，缺一即拒绝。报告只能写到采集目录之外的新文件。
+
+目录采集的 `chain_complete` 只说明链条完整，即开始时已存在的市场至少出现一次。它假设市场只从实时迁往历史，且翻页期间未迁移的市场不会移到已读部分。`universe_verified` 恒为假，市场全集须另行核对。
+
+B6 之前补全流程基准（G1-14）：多种市场组合、成交、目录、天气与损坏段混合，记录耗时、峰值内存与读取量，并按市场和时段输出重复与冲突数。
 
 ## 反例与阶段
 

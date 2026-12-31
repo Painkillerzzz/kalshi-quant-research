@@ -10,7 +10,8 @@ KNOWN_CAUSES = {
     "unreadable_frame", "resubscribed", "server_error_10", "server_error_25", "unsubscribed", "ack_conflict", "inconsistent_book",
     "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail",
 }  # fmt: skip
-RANK = {"valid": 0, "not_open": 1, "resync": 2, "gap": 3}
+# 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
+RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
 
 
 def _span(start: int, end: int, state: str, cause: str | None, ref: str) -> dict:
@@ -43,7 +44,7 @@ def _best(layers: list[list[dict]], start: int, end: int) -> list[dict]:
             while layer[at[i]]["end_ns"] <= a:
                 at[i] += 1
             options.append(layer[at[i]])
-        pick = min(options, key=lambda s: RANK[s["state"]])
+        pick = min(options, key=lambda s: (RANK[s["state"]], s["cause"] == "not_connected"))
         out.append({**pick, "start_ns": a, "end_ns": b})
     return out
 
@@ -58,13 +59,30 @@ def _joined(spans: list[dict]) -> list[dict]:
     return out
 
 
-def _groups(source) -> dict[tuple, set]:
-    """订阅的市场集合 → 使用过它的连接。"""
-    out = {}
+def _lanes(source) -> list[tuple[tuple, set]]:
+    """把连接归入逻辑订阅：(市场集合, 先后使用它的连接)。
+
+    新连接打开时，同一市场集合中若有已结束的连接（有关闭记录，或此后再无任何记录），视为它的下一代，沿用其状态；
+    若都仍在产出，则是并行订阅，另开一路，各自独立建簿。
+    """
+    ends, opened = {}, []
     for rec in source():
+        c = rec.get("connection_instance_id")
         if rec["kind"] == "ws_open":
-            out.setdefault(tuple(sorted(rec["subscription"]["market_tickers"])), set()).add(rec["connection_instance_id"])
-    return out
+            opened.append((rec["ingest_seq"], c, tuple(sorted(rec["subscription"]["market_tickers"]))))
+            ends[c] = [rec["ingest_seq"], False]
+        elif c in ends and not ends[c][1]:
+            ends[c] = [rec["ingest_seq"], rec["kind"] == "ws_close"]  # 关闭之后的迟到帧不延长寿命
+    lanes = []
+    for seq, c, markets in opened:
+        free = [lane for lane in lanes if lane["markets"] == markets and lane["end"] < seq]
+        if free:
+            lane = max(free, key=lambda x: x["end"])
+        else:
+            lanes.append(lane := {"markets": markets, "connections": set()})
+        lane["connections"].add(c)
+        lane["end"] = ends[c][0]
+    return [(lane["markets"], lane["connections"]) for lane in lanes]
 
 
 def _damage_window(damage: dict, source, start: int, end: int) -> tuple[int, int]:
@@ -84,7 +102,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
     if not start < end:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
-    for markets, connections in _groups(source).items():
+    for markets, connections in _lanes(source):
         wanted = [m for m in markets if m in layers]
         if not wanted:
             continue

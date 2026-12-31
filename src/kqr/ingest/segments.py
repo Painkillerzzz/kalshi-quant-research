@@ -347,9 +347,12 @@ class SegmentReader:
             raise StoreFailed("不是数据目录")
         found = []
         for p in (self.root / "sealed").glob("*.jsonl"):
-            with open(p, "rb") as f:
-                f.readline()
-                found.append((json.loads(f.readline())["ingest_seq"], p))
+            try:
+                with open(p, "rb") as f:
+                    f.readline()
+                    found.append((json.loads(f.readline())["ingest_seq"], p))
+            except (OSError, ValueError, KeyError, TypeError):
+                raise StoreFailed(f"段文件 {p.name[:12]} 不可读或内容损坏") from None
         self._paths = [p for _, p in sorted(found)]
 
     @property
@@ -364,6 +367,9 @@ class SegmentReader:
     def records(self):
         for p in self._paths:
             yield from _read_sealed(p)
+
+    def segment(self, name: str):
+        return _read_sealed(self.root / "sealed" / f"{name}.jsonl")
 
     def damaged_spans(self) -> list[dict]:
         """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。"""
