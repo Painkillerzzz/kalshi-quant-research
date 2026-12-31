@@ -119,6 +119,8 @@ def _visible_state(sources: Mapping[str, AsOf], environment: str, now_ns: int, s
         def as_of(self, entity, *, max_age_ns, min_tier="V2"):
             if entity[0] != environment:
                 raise ValueError("不得查询其他环境")
+            if max_age_ns is not None and type(max_age_ns) is not int:
+                raise TypeError("龄期上限须为整数")  # 下面的减法会把布尔变成整数，绕过数据源自己的核验
             if max_age_ns is not None and max_age_ns < stress_ns:
                 return Answer(reason="stale")  # 任何内容都至少已有这么老
             return sources[entity[1]].as_of(entity, known_ns, max_age_ns=None if max_age_ns is None else max_age_ns - stress_ns, min_tier=min_tier)

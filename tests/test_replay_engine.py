@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -437,3 +438,20 @@ def test_决策报价遇冲突时记录触发证据与对方证据():
 def test_配置中的时刻与种子只接受整数(name, bad):
     with pytest.raises(TypeError):
         config(**{name: bad})
+
+
+@pytest.mark.parametrize("age", [float("nan"), float("inf"), 1.0, True])
+def test_策略以非整数龄期查询时拒绝而不是得到答案(age):
+    s = Script(lambda c, state, *_: Decision.abstain(str(state.as_of((ENV, "book", MARKET[1]), max_age_ns=age).ok)))
+    r, *_ = run([ev(1, 100, book((5000, 1)))], s)
+    assert rows(r, "decision")[0]["reason"].startswith("strategy_error:")
+
+
+def test_可变枚举不能作为事实或载荷进入回放():
+    class Loose(Enum):
+        X = [1]
+
+    with pytest.raises((TypeError, ValueError)):
+        fact(1, {"levels": Loose.X}, "A", 900)
+    with pytest.raises(TypeError):
+        ev(1, 100, {"levels": Loose.X}, kind=Kind.TRADE)
