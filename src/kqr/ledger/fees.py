@@ -85,6 +85,40 @@ def terms_over(lookup, start_ns: int, end_ns: int) -> tuple[FeeTerms, ...]:
         at = terms.effective_to_ns
 
 
+@dataclass(frozen=True)
+class FeeSegment:
+    """一段费率与证明它的公告，出自同一次查询。"""
+
+    terms: FeeTerms
+    evidence_id: str
+    available_at_ns: int  # 该公告何时为本系统所知
+    decided_at_ns: int  # 查询所用的决策时刻
+    status_reason: str | None  # scenario 的原因
+
+
+def fee_segments_as_of(query, environment: str, series: str, event: str, start_ns: int, end_ns: int, decided_at_ns: int, precision_e6: int) -> tuple[FeeSegment, ...]:
+    """按决策时刻已公布的公告，从合约目录（`FeeQuery`）查出 [start, end] 的费率及证据。任何一段查不到、有冲突或不认识即返回空。"""
+    out: list[FeeSegment] = []
+
+    def lookup(at):
+        answer = query.fee_as_of(environment, series, event, at, decided_at_ns)
+        if answer.reason:
+            return None
+        terms = terms_from_version(answer.value, precision_e6)
+        out.append(FeeSegment(terms, answer.evidence_id, answer.available_at_ns, decided_at_ns, answer.value.status_reason))
+        return terms
+
+    try:
+        return tuple(out) if terms_over(lookup, start_ns, end_ns) else ()
+    except FeeUnknown:
+        return ()
+
+
+def terms_as_of(query, environment: str, series: str, event: str, start_ns: int, end_ns: int, decided_at_ns: int, precision_e6: int) -> tuple[FeeTerms, ...]:
+    """同 `fee_segments_as_of`，只取费率，供报价与预留使用。"""
+    return tuple(s.terms for s in fee_segments_as_of(query, environment, series, event, start_ns, end_ns, decided_at_ns, precision_e6))
+
+
 def covers_window(terms: tuple[FeeTerms, ...], start_ns: int, end_ns: int) -> bool:
     """各段须首尾相接覆盖整段时间。互相重叠时不知该用哪一段，同样视为未知。"""
     ordered = sorted(terms, key=lambda t: t.effective_from_ns)
