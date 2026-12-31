@@ -235,14 +235,17 @@ class ContractTable:
         series = self._series.get((env, row["_series"]))
         if series is None:
             return _Seen(None, "not_yet_available", "series"), None
-        terms = self._terms.get((env, series["contract_terms_url"]))
+        url = series["contract_terms_url"]
+        terms = self._terms.get((env, url)) if isinstance(url, str) else None
         if terms is None:
             return _Seen(None, "not_yet_available", "terms"), None
         try:
             t = template(row, series)
-            d = self._define(env, row, t, series["contract_terms_url"], terms, now)
+            d = self._define(env, row, t, url, terms, now)
         except DefinitionInvalid as e:
             return _Seen(None, "unsupported", str(e)), None
+        except UnicodeEncodeError:
+            return _Seen(None, "unsupported", "文本不是合法 Unicode"), None
         a = self._approved.get((env, d.series_ticker, t.fingerprint, terms))
         mapped = a is not None and a.status == "mapped"
         if mapped:

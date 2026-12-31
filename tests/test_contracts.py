@@ -596,3 +596,28 @@ def test_a_market_moving_from_the_live_to_the_historical_listing_keeps_what_was_
     c = table(t.rows)
     assert [ask(c, at).value for at in (0, 150, 250, 500)] == [before.value] * 4
     assert ask(c, 0).available_at_ns == T0 and len(c.definitions) == 1 and len(c.unproven(ENV, BTC)) == 2 and c.rejected == []
+
+
+@pytest.mark.parametrize("bad", [{"strike_type": ["greater"]}, {"strike_type": {"a": 1}}, {"rules_primary": "BRTI \ud800"}], ids=["比较方式为数组", "比较方式为对象", "文本含孤立代理项"])
+def test_a_field_of_the_wrong_kind_stops_only_that_market(bad):
+    t = Tape()
+    t.markets(0, common(btc()), common(high(kind="greater")) | {"ticker": "SYNBTC-OTHER", "event_ticker": "SYNBTC-OTHER"} | bad, known(ticker="SYNBTC-Z-00", event_ticker=btc()["event_ticker"]))
+    t.markets(1, known() | bad, path="/historical/markets")
+    c = table(t.rows)
+    assert ask(c, 1).ok and ask(c, 1, "SYNBTC-Z-00").ok and ask(c, 1, "SYNBTC-OTHER").reason == "unsupported"
+
+
+def test_a_frame_with_a_comparison_of_the_wrong_kind_stops_the_market():
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(5, "metadata_updated", strike_type=["greater"])
+    assert ask(table(t.rows), 5).reason == "unsupported"
+
+
+@pytest.mark.parametrize("url", [["x"], {"a": 1}, 1, "", None])
+def test_a_series_without_a_readable_terms_address_never_unlocks_its_markets(url):
+    t = Tape()
+    t.markets(0, known())
+    t.page(5, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index", contract_terms_url=url))
+    c = table(t.rows)
+    assert ask(c, 0).ok and (ask(c, 5).reason, ask(c, 5).detail) == ("not_yet_available", "terms")
