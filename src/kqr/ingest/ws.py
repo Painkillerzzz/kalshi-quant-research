@@ -47,9 +47,13 @@ class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
     def __init__(self, store: SegmentStore, markets: list[str], *, port: int, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
-                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, base_delay_s=0.5, max_delay_s=30.0, clock=time.time_ns):
+                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, base_delay_s=0.5, max_delay_s=30.0, clock=time.time_ns, subscription_id="primary"):
+        """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。"""
+        if not subscription_id:
+            raise ValueError("必须给出逻辑订阅标识")
         if store.environment != "synthetic":
             raise RequestRefused("认证录制尚未实现，拒绝以公开模式冒充")
+        self.subscription_id = subscription_id
         self.store, self.markets, self.url, self.clock = store, markets, synthetic_url(port), clock
         self.flush_interval_s, self.ack_timeout_s, self.snapshot_timeout_s = flush_interval_s, ack_timeout_s, snapshot_timeout_s
         self.max_snapshot_requests, self.max_protocol_failures = max_snapshot_requests, max_protocol_failures
@@ -95,7 +99,7 @@ class Recorder:
     async def _session(self, ws) -> _EndSession | None:
         connection = str(uuid.uuid4())
         params = {"channels": ["orderbook_delta"], "market_tickers": self.markets, "use_yes_price": True}
-        self._record("ws_open", connection, subscription=params, book_command_id=self._command + 1)
+        self._record("ws_open", connection, subscription=params, subscription_id=self.subscription_id, book_command_id=self._command + 1)
         reason = "cancelled"
         try:
             await self._pump(ws, connection, params)

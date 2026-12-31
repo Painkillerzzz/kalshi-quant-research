@@ -63,6 +63,7 @@ class Response:
     params: dict
     text: str
     received_at_ns: int
+    endpoint: Endpoint
 
     def json(self):
         return loads(self.text)
@@ -122,7 +123,7 @@ class ReadClient:
             status, retry_after, body = self._once(target, path, signer, endpoint)
             if status == 200:
                 try:
-                    return Response(path, params, body.decode("utf-8"), self.clock())
+                    return Response(path, params, body.decode("utf-8"), self.clock(), endpoint)
                 except UnicodeDecodeError:
                     raise RequestFailed(f"GET {path} 返回非 UTF-8 内容", status) from None
             if status is not None and 300 <= status < 400:
@@ -173,12 +174,22 @@ class Page:
     checkpoint: dict
 
 
+def next_cursor(body: dict) -> str | None:
+    """下一页游标；空字符串是唯一的结束证据，返回 None。字段缺失或不是字符串时报错，不当成末页。"""
+    cursor = body.get("cursor")
+    if not isinstance(cursor, str):
+        raise PaginationError("响应没有合法的 cursor，无法判断是否为末页")
+    return cursor or None
+
+
 def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: str, resume: dict | None = None) -> Iterator[Page]:
     """逐页产出。
 
     服务端会把损坏的游标静默当成第一页，所以首条主键重现、游标重复、整页无新内容都视为错误。
     续传时重放最后一页，并要求该页仍含当时的首条，否则游标已失效。
     """
+    if resume and resume["cursor"] is None:
+        resume = None  # 断在第一页等于尚未开始；首页内容会随时间变化，不能要求与当时一致
     cursor = resume["cursor"] if resume else None
     first = resume["first_key"] if resume else None
     replay = resume["page_key"] if resume else None
@@ -199,7 +210,7 @@ def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: st
         if first is None and keys:
             first = keys[0]
         yield Page(r, rows, {"cursor": cursor, "first_key": first, "page_key": keys[0] if keys else None})
-        nxt = body.get("cursor") or None
+        nxt = next_cursor(body)  # 坏页已先交给调用方留证
         if nxt is None:
             return
         if nxt in seen_cursors or nxt == cursor:

@@ -10,7 +10,7 @@ from websockets.asyncio.server import serve
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
-from kqr.standard.continuity import Continuity, audit_frames, rebuild
+from kqr.standard.continuity import Continuity, judge_frames, ordered, rebuild
 from kqr.standard.trades import merge_trades
 
 M1, M2 = "SYN-M1", "SYN-M2"
@@ -74,8 +74,8 @@ def test_a3_n13_connections_do_not_collide_and_late_frames_are_isolated():
     assert c.markets[M1].book == {("yes", 4000): 600}
     assert [q["raw_ref"] for q in c.quarantine] == [late["raw_ref"]]
     assert got[M1][-1] == ("valid", 13, 15)
-    audit = audit_frames(tape.rows)
-    assert len(audit.kept) == sum(r["kind"] == "ws_frame" for r in tape.rows) and not audit.conflicts
+    v = judge_frames(ordered(tape.rows))
+    assert not v.duplicates and not v.conflicts
 
 
 def test_duplicate_and_conflicting_sequence():
@@ -88,7 +88,7 @@ def test_duplicate_and_conflicting_sequence():
     tape.delta(7, 3, M1, d="2.00")  # 同序号不同内容
     c = Continuity([M1, M2], 0)
     assert intervals(tape, 8, state=c)[M2][-1][0] == "resync" and c.need_snapshot
-    assert len(audit_frames(tape.rows).conflicts) == 3  # 重复送达的两份与冲突的一份全部保全
+    assert len(judge_frames(ordered(tape.rows)).conflicts) == 3  # 重复送达的两份与冲突的一份全部保全
 
 
 def test_n7_empty_snapshot_after_determination_is_closed_not_zero_depth():
@@ -375,6 +375,7 @@ def test_recorder_against_mock_server(tmp_path):
     subs = [c for c in commands if c.get("params", {}).get("channels") == ["orderbook_delta"]]
     assert len(subs) == 2 and all(c["params"]["use_yes_price"] is True for c in subs)
     assert [r["kind"] for r in rows].count("ws_open") == 2 == len({r["connection_instance_id"] for r in rows})
+    assert {r["subscription_id"] for r in rows if r["kind"] == "ws_open"} == {"primary"}  # 重连不换逻辑身份
     c = Continuity([M1, M2], rows[0]["received_at_ns"])
     for r in rows:
         c.feed(r)

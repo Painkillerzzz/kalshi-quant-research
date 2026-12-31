@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from kqr.core.canonical import fixed, loads
-from kqr.standard.continuity import audit_frames
+from kqr.standard.continuity import judge_frames, ordered
 
 
 def _fact(t: dict, ticker: str, ts_ms: int) -> dict:
@@ -56,26 +56,25 @@ def merge_trades(records) -> TradeMerge:
 
     结果与读入顺序无关。
     """
-    records = list(records)
-    audit = audit_frames(records)
+    source = ordered(records)
+    verdicts = judge_frames(source)
     seen, evidence, conflicts = {}, [], []
-
-    def rows(source, reason):
-        for rec in source:
-            for trade_id, fact in _from_record(rec):
-                key = ("kalshi", rec["environment"], trade_id)
-                yield {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact, "conflict": reason}
-
-    for row in rows(audit.conflicts, "frame_conflict"):
-        evidence.append(row)
-        conflicts.append(row)
-    for row in rows([*audit.kept, *(r for r in records if r["kind"] == "rest_page")], None):
-        evidence.append(row)
-        seen.setdefault(row["key"], []).append(row)
+    for rec in source():
+        if rec["raw_ref"] in verdicts.duplicates:
+            continue
+        reason = "frame_conflict" if rec["raw_ref"] in verdicts.conflicts else None
+        for trade_id, fact in _from_record(rec):
+            key = ("kalshi", rec["environment"], trade_id)
+            row = {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact, "conflict": reason}
+            evidence.append(row)
+            if reason:
+                conflicts.append(row)
+            else:
+                seen.setdefault(key, []).append(row)
     facts = {}
     for key, group in seen.items():
         if all(r["content"] == group[0]["content"] for r in group):
             facts[key] = group[0]["content"]
         else:
             conflicts += [{**r, "conflict": "content_conflict"} for r in group]
-    return TradeMerge(facts, evidence, conflicts, audit.affected)
+    return TradeMerge(facts, evidence, conflicts, verdicts.affected)

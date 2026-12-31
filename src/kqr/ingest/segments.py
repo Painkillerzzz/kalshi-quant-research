@@ -10,13 +10,14 @@ import fcntl
 import json
 import os
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
 
 from kqr.core.canonical import sha256
 
-FORMAT = "raw-segment/1"  # 尚未冻结。/0 为早期试验格式，缺清单索引，明确拒读
+FORMAT = "raw-segment/1"  # 已冻结，不兼容的变更须换版本。/0 为早期试验格式，明确拒读
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_segments(
@@ -36,6 +37,23 @@ CREATE TABLE IF NOT EXISTS damages(
 
 class StoreFailed(RuntimeError):
     """写盘失败后存储不可再用，必须停采。"""
+
+
+def open_regular(path: Path):
+    """只打开普通文件，不跟随链接，遇到管道等特殊文件立即失败而不是阻塞。上级目录须由调用方核对。"""
+    try:
+        f = open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    except OSError as e:
+        raise StoreFailed(f"文件缺失或不可读: {path.parent.name}/{path.name[:12]}（{type(e).__name__}）") from None
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        f.close()
+        raise StoreFailed(f"不是普通文件: {path.parent.name}/{path.name[:12]}")
+    return f
+
+
+def read_regular(path: Path) -> bytes:
+    with open_regular(path) as f:
+        return f.read()
 
 
 def _dump(record: dict) -> bytes:
@@ -323,16 +341,59 @@ class SegmentStore:
 
     def records(self):
         """按采集顺序读出全部已封记录。"""
-        rows = self.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq").fetchall()
-        for (name,) in rows:
-            data = (self.root / "sealed" / f"{name}.jsonl").read_bytes()
-            if sha256(data) != name:
-                raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
-            header, *body = (json.loads(x) for x in data.splitlines())
-            for i, rec in enumerate(body, 1):
-                yield {
-                    **rec,
-                    "environment": header["environment"],
-                    "recorder_instance_id": header["recorder_instance_id"],
-                    "raw_ref": f"{name}:{i}",
-                }
+        for (name,) in self.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq").fetchall():
+            yield from _read_sealed(self.root / "sealed" / f"{name}.jsonl")
+
+
+def _read_sealed(path: Path):
+    name, data = path.stem, read_regular(path)
+    if sha256(data) != name:
+        raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
+    header, *body = (json.loads(x) for x in data.splitlines())
+    if header.get("format") != FORMAT:
+        raise StoreFailed(f"段文件 {name[:12]} 的格式为 {header.get('format')}，本版本只读 {FORMAT}")
+    for i, rec in enumerate(body, 1):
+        yield {**rec, "environment": header["environment"], "recorder_instance_id": header["recorder_instance_id"], "raw_ref": f"{name}:{i}"}
+
+
+class SegmentReader:
+    """只读访问，不取写锁，不依赖 SQLite，不改动目录。供离线重建与备份核对使用。"""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        if not (self.root / "sealed").is_dir():
+            raise StoreFailed("不是数据目录")
+        found = []
+        for p in (self.root / "sealed").glob("*.jsonl"):
+            try:
+                with open_regular(p) as f:
+                    f.readline()
+                    found.append((json.loads(f.readline())["ingest_seq"], p))
+            except (OSError, ValueError, KeyError, TypeError):
+                raise StoreFailed(f"段文件 {p.name[:12]} 不可读或内容损坏") from None
+        self._paths = [p for _, p in sorted(found)]
+
+    @property
+    def segments(self) -> list[str]:
+        return [p.stem for p in self._paths]
+
+    @property
+    def unsealed(self) -> int:
+        """尚未封段的文件数。其内容不参与重建。"""
+        return len(list((self.root / "open").glob("*.jsonl")))
+
+    def records(self):
+        for p in self._paths:
+            yield from _read_sealed(p)
+
+    def segment(self, name: str):
+        return _read_sealed(self.root / "sealed" / f"{name}.jsonl")
+
+    def damaged_spans(self) -> list[dict]:
+        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。"""
+        out = []
+        for p in sorted((self.root / "damaged").glob("*.jsonl")):
+            rows = [r for x in read_regular(p).split(b"\n") if (r := _parse(x))]
+            times = [t for r in rows for t in (r.get("opened_at_ns"), r.get("received_at_ns")) if t is not None]
+            out.append({"name": p.name, "start_ns": min(times, default=None), "end_ns": max(times, default=None)})
+        return out
