@@ -15,12 +15,12 @@ RS = Resampling(0, 1, 1000, 7)
 CARD = ModelCard("m", "1", "raw", "f1", fit_time_ns=0)
 
 
-def case(i, p, result, *, day=0, hour=1, close=10, abnormal=0.0, strata=None, flags=(), reason=None):
+def case(i, p, result, *, day=0, hour=1, close=10, abnormal=0.0, strata=None, flags=(), reason=None, env="synthetic", tier="V1", exploratory=False):
     event = f"E{i}"
     t = int(day * D + hour * H)
     m = MarketTerms(event + "-A", "sha", "greater", "1", None, "degF", day * D + close * H, "def", "V1", -(10**18))
-    req = PredictionRequest("synthetic", "S", event, (m,), t, "f1", ())
-    ex = TrainingExample(req, (Label(m.ticker, result, "e", "V1", day * D + 20 * H),), event)
+    req = PredictionRequest(env, "S", event, (m,), t, "f1", (), exploratory)
+    ex = TrainingExample(req, (Label(m.ticker, result, "e", tier, None if tier == "V3" else day * D + 20 * H, day * D + 20 * H if tier == "V3" else None),), event)
     if reason:
         return ex, Abstention.answer(req, reason)
     y = p * (1 - abnormal)
@@ -128,3 +128,38 @@ def test_a_group_is_never_split_across_resampling_days():
         for hour in (-2, 3):
             pairs.append(case(d, 0.7, "yes", day=d, hour=hour))
     assert run(pairs).days == 10
+
+
+def test_environments_are_never_mixed():
+    """G5-EVAL-01：两个环境的 ticker 与时刻可以完全相同，混在一起会互相覆盖。"""
+    a, b = [case(1, 0.9, "yes"), case(2, 0.9, "yes", day=1)], [case(1, 0.1, "no", env="demo"), case(2, 0.1, "no", day=1, env="demo")]
+    for pairs in (a + b, b + a):
+        with pytest.raises(ValueError, match="环境"):
+            score(pairs)
+    with pytest.raises(ValueError, match="环境"):
+        compare(score(a), score(b), RS, alpha=0.05)
+
+
+def test_input_order_changes_nothing():
+    rng = random.Random(6)
+    a = [case(i, rng.random(), rng.choice(["yes", "no"]), day=i % 20) for i in range(300)]
+    b = [(ex, case(i, 0.37, ex.labels[0].result, day=i % 20)[1]) for i, (ex, _) in enumerate(a)]
+    assert compare(score(a), score(b), RS, alpha=0.05) == compare(score(a[::-1]), score(b[::-1]), RS, alpha=0.05)
+    assert run(a) == run(a[::-1])
+
+
+@pytest.mark.parametrize("kw", [{"tier": "V3"}, {"exploratory": True}])
+def test_unproven_labels_or_inputs_cannot_enter_a_certified_comparison(kw):
+    """G5-EVAL-02：请求是认证的，标签却没有时间证据，分数同样只供探索。"""
+    clean = [case(1, 0.9, "yes"), case(2, 0.9, "yes", day=1)]
+    mixed = [clean[0], case(2, 0.9, "yes", day=1, **kw)]
+    assert score(mixed).exploratory and not score(clean).exploratory
+    assert run(mixed).exploratory
+    for x, y in ((mixed, mixed), (clean, mixed), (mixed, clean)):
+        with pytest.raises(ValueError, match="探索"):
+            compare(score(x), score(y), RS, alpha=0.05)
+    assert compare(score(mixed), score(mixed), RS, alpha=0.05, exploratory=True).exploratory
+
+
+def test_unproven_label_counts_even_when_the_model_abstained():
+    assert score([case(1, None, "yes", reason="stale", tier="V3")]).exploratory

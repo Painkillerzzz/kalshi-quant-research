@@ -22,7 +22,7 @@ def strict(cls):
         hints = _hints(type(self))
         for f in fields(self):
             if not _fits(getattr(self, f.name), hints[f.name]):
-                raise ValueError(f"{type(self).__name__}.{f.name} 应为 {hints[f.name]}，实为 {getattr(self, f.name)!r:.80}")
+                raise ValueError(f"{type(self).__name__}.{f.name} 应为 {hints[f.name]}，实为 {_show(getattr(self, f.name))}")
         if rules is not None:
             rules(self)
 
@@ -31,11 +31,25 @@ def strict(cls):
     return cls
 
 
+def _show(value) -> str:
+    try:
+        return repr(value)[:80]
+    except ValueError:  # 超过解释器允许转成文本的位数
+        return type(value).__name__
+
+
+def _finite(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # 整数超出浮点范围
+        return False
+
+
 def _fits(value, kind) -> bool:
     if kind in (int, str, bool, date, NoneType):
         return type(value) is kind
     if kind is float:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and _finite(value)
     if is_dataclass(kind):
         return isinstance(value, kind)
     origin, args = get_origin(kind), get_args(kind)

@@ -46,21 +46,25 @@ class Row:
 
 @dataclass(frozen=True)
 class ScoreSet:
+    environment: str  # 不同环境的 ticker 与时刻可以相同，因此一份分数只含一个环境
     rows: tuple[Row, ...]
     total: int  # 应答的市场数，含放弃与异常结算
     skipped: Mapping[str, int]
-    exploratory: bool  # 任一请求用了未证实的输入
+    exploratory: bool  # 任一请求的输入或任一标签没有时间证据
 
 
 def score(pairs: Iterable[tuple[TrainingExample, Prediction | Abstention]]) -> ScoreSet:
-    rows, skipped, seen, exploratory = [], Counter(), set(), False
+    rows, skipped, seen, exploratory, environments = [], Counter(), set(), False, set()
     for example, answer in pairs:
         request = example.request
         answer.check(request)
-        exploratory |= request.exploratory
+        environments.add(request.environment)
+        exploratory |= request.exploratory or any(x.tier == "V3" for x in example.labels)
         results = {x.ticker: x.result for x in example.labels}
         for m in request.markets:
-            key = (request.environment, m.ticker, request.decision_time_ns)
+            key = (m.ticker, request.decision_time_ns)
+            if len(environments) > 1:
+                raise ValueError(f"不同环境不能一起打分: {sorted(environments)}")
             if key in seen:
                 raise ValueError(f"{m.ticker} 的同一次决策重复打分")
             seen.add(key)
@@ -74,7 +78,10 @@ def score(pairs: Iterable[tuple[TrainingExample, Prediction | Abstention]]) -> S
                 labels = (*(f"{k}:{v}" for k, v in sorted(answer.strata.items())), *(f"flag:{f}" for f in answer.quality_flags))
                 p = min(1.0, answer.p_yes_given_normal(m.ticker))
                 rows.append(Row(m.ticker, example.group_id, request.decision_time_ns, m.close_time_ns - request.decision_time_ns, p, int(results[m.ticker] == "yes"), labels))
-    return ScoreSet(tuple(rows), len(seen), skipped, exploratory)
+    if not environments:
+        raise ValueError("没有可打分的样本")
+    rows.sort(key=lambda r: (r.decision_time_ns, r.ticker))  # 结果与输入顺序无关
+    return ScoreSet(environments.pop(), tuple(rows), len(seen), skipped, exploratory)
 
 
 @dataclass(frozen=True)
@@ -137,7 +144,12 @@ class Comparison:
     log_loss_diff: Interval
 
 
-def compare(model: ScoreSet, baseline: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1) -> Comparison:
+def compare(model: ScoreSet, baseline: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1, exploratory: bool = False) -> Comparison:
+    """任一方含未证实的输入或标签时，须显式声明探索，否则拒绝比较。"""
+    if model.environment != baseline.environment:
+        raise ValueError("双方来自不同环境")
+    if (model.exploratory or baseline.exploratory) and not exploratory:
+        raise ValueError("含未证实输入或标签的分数只能用于探索")
     a, b = ({(r.ticker, r.decision_time_ns): r for r in s.rows} for s in (model, baseline))
     keys = [k for k in a if k in b]
     if any((a[k].outcome, a[k].group_id) != (b[k].outcome, b[k].group_id) for k in keys):

@@ -45,12 +45,14 @@ class OrderOutcome:
     intent_id: str
     requested_e2: int
     filled_e2: int
-    available_e2: int  # 到达时限价以内的可见深度，未经折扣
+    available_e2: int | None  # 到达时限价以内的可见深度，未经折扣；成交不受可见深度约束的机制（例如挂单）写空，表示不可估
     unfilled_reason: str | None
 
     def __post_init__(self):
-        if not 0 <= self.filled_e2 <= self.requested_e2 or self.requested_e2 == 0 or self.available_e2 < 0:
+        if not 0 <= self.filled_e2 <= self.requested_e2 or self.requested_e2 == 0:
             raise ValueError("成交量须在零与请求量之间")
+        if self.available_e2 is not None and not self.filled_e2 <= self.available_e2:
+            raise ValueError("成交量超出可见深度")
         if self.filled_e2 == 0 and not self.unfilled_reason:
             raise ValueError("零成交须有原因")
 
@@ -88,8 +90,9 @@ class TradingReport:
     open_positions: int
     fill_rate: float | None  # 按数量，分母含被拒绝的意图
     unfilled: Mapping[str, int]
+    depth_unknown: int  # 可见深度不可估的意图数；不为零时参与率与容量都不给出
     max_participation: float | None
-    capacity_e2: int  # 按参与率上限可成交的数量合计，忽略自身冲击，是上界
+    capacity_e2: int | None  # 各意图按参与率上限可成交的数量合计。忽略自身冲击，且多个意图可能重复计入同一深度，是上界
     mean_occupied_e6: float
     peak_occupied_e6: int
     return_on_occupied_capital: float | None  # 整个时段，不年化
@@ -117,6 +120,7 @@ def evaluate(run: TradingRun, resampling: Resampling, *, alpha: float, attempts:
         groups[p.group_id] += p.net_e6
     gross = sum(map(abs, groups.values()))
     requested = sum(o.requested_e2 for o in run.orders)
+    unknown = sum(o.available_e2 is None for o in run.orders)
     mean_occupied, peak_occupied = _occupancy(run)
     closed = [p.closed_at_ns - p.opened_at_ns for p in run.positions if p.closed_at_ns is not None]
     return TradingReport(
@@ -127,8 +131,9 @@ def evaluate(run: TradingRun, resampling: Resampling, *, alpha: float, attempts:
         open_positions=sum(p.closed_at_ns is None for p in run.positions),
         fill_rate=sum(o.filled_e2 for o in run.orders) / requested if requested else None,
         unfilled=Counter(o.unfilled_reason for o in run.orders if o.unfilled_reason),
-        max_participation=max((o.filled_e2 / o.available_e2 for o in run.orders if o.available_e2), default=None),
-        capacity_e2=sum(int(Fraction(max_participation) * o.available_e2) for o in run.orders),
+        depth_unknown=unknown,
+        max_participation=None if unknown else max((o.filled_e2 / o.available_e2 for o in run.orders if o.available_e2), default=None),
+        capacity_e2=None if unknown else sum(int(Fraction(max_participation) * o.available_e2) for o in run.orders),
         mean_occupied_e6=mean_occupied, peak_occupied_e6=peak_occupied,
         return_on_occupied_capital=total / mean_occupied if mean_occupied else None,
         mean_holding_ns=sum(closed) / len(closed) if closed else None,

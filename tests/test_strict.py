@@ -9,7 +9,7 @@ import pytest
 
 from kqr.core.strict import strict
 from kqr.models import interface
-from kqr.models.interface import Feature, Label, MarketTerms, ModelCard, PredictionRequest, Target, TrainingExample
+from kqr.models.interface import Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, Target, TrainingExample
 from kqr.research import experiment
 
 BAD_TIMES = [math.nan, math.inf, -math.inf, True, False, 100.0, "100"]
@@ -104,3 +104,19 @@ def test_dates_are_accepted_but_datetimes_are_not():
     for bad in (datetime.datetime(2026, 1, 1), "2026-01-01"):
         with pytest.raises(ValueError):
             Day(bad)
+
+
+@pytest.mark.parametrize("bad", [10**400, -(10**400)])
+def test_integers_too_large_for_a_float_are_rejected_with_a_diagnosis(bad):
+    """G5-MOD-04：转换溢出须报字段名，而不是抛出 OverflowError。"""
+    with pytest.raises(ValueError, match="Feature.value"):
+        feature(value=bad)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, 10**400, True])
+def test_non_finite_numbers_nested_in_intervals_are_rejected(bad):
+    states = (State("yes", 0.5, ("A",)), State("no", 0.5), State("x", 0.0, abnormal=True))
+    card = ModelCard("m", "1", "raw", "f", fit_time_ns=0)
+    for interval in ((bad, 1.0), (0.0, bad)):
+        with pytest.raises(ValueError, match="Prediction.intervals"):
+            Prediction.answer(request(), card=card, states=states, intervals={"A": interval}, interval_level=None, evidence_ids=())

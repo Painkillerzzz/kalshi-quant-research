@@ -129,3 +129,17 @@ def test_ledger_exports_must_be_exact_integers(bad):
     ):
         with pytest.raises(ValueError):
             build()
+
+
+@pytest.mark.parametrize("filled, available", [(1, 0), (101, 100)])
+def test_fills_beyond_visible_depth_are_refused(filled, available):
+    """G5-EVAL-03：吃单撮合受可见深度限制，超出即数据有误。"""
+    with pytest.raises(ValueError, match="深度"):
+        OrderOutcome("a", 200, filled, available, None)
+
+
+def test_fills_without_a_depth_limit_are_marked_as_not_estimable():
+    orders = (OrderOutcome("a", 100, 50, None, None), OrderOutcome("b", 100, 20, 100, None))
+    r = ev(make([M, M], orders=orders))
+    assert (r.depth_unknown, r.max_participation, r.capacity_e2) == (1, None, None)
+    assert r.fill_rate == pytest.approx(0.35)
