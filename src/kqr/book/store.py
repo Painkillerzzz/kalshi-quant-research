@@ -7,16 +7,16 @@ import hashlib
 import json
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from itertools import islice
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
-from kqr.book.types import Book, BookChange, PublicTrade
+from kqr.book.types import Book, BookChange, BookWindow, PublicTrade
 from kqr.core.bounds import Seen, bounds
-from kqr.core.canonical import digest
+from kqr.core.canonical import ListDigest, digest
 from kqr.core.visibility import Answer, _instant
 
 
@@ -131,7 +131,7 @@ class BookStore:
             self.manifest = json.loads((self.root / "manifest.json").read_text())
             stated = {k: v for k, v in self.manifest.items() if k != "books_sha256"}
             if self.manifest["schema_version"] != SCHEMA_VERSION or digest(stated) != self.manifest["books_sha256"]:
-                raise StoreInvalid("清单的版本或摘要不符")
+                raise StoreInvalid(f"清单的版本或摘要不符。版本须为 {SCHEMA_VERSION}，旧版须由原始段重建")
             for name, sha in self.manifest["files"].items():
                 with open(self.root / name, "rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:
@@ -163,16 +163,31 @@ class BookStore:
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         _window(start_ns, end_ns)  # 不写成生成器，使不合法的窗口在调用时即被拒绝
-        return self._exchange_changes(market, start_ns, end_ns)
+        first, stop = (bisect_left(self._bounds(market), t, key=lambda x: x[0]) for t in (start_ns, end_ns))
+        return self._dated(market, first, stop)
 
-    def _exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
+    def window(self, market: str, start_ns: int, end_ns: int) -> tuple[BookWindow, tuple[BookChange, ...]]:
+        """供独立回放的一段：自带预热，对 [start_ns, end_ns) 内到达的请求，结果与全段回放相同。连同可核验的裁窗清单给出。"""
+        _window(start_ns, end_ns)
+        if end_ns <= start_ns:
+            raise ValueError("窗口终点须晚于起点")
+        spans = self._bounds(market)
+        first = max(bisect_right(spans, start_ns, key=lambda x: x[1]) - 1, 0)  # 上界不减，更早的都已确定被它取代
+        changes = tuple(self._dated(market, first, bisect_left(spans, end_ns, key=lambda x: x[0])))
+        line = ListDigest()
+        for c in self._line(market):
+            line.add((c.seq, c.cause, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, c.evidence_id, *spans[c.seq]))
+        return BookWindow(self.manifest["books_sha256"], market, start_ns, end_ns, first, len(changes), line.count, line.hexdigest(), digest([asdict(c) for c in changes])), changes
+
+    def _bounds(self, market: str) -> list[tuple[int, int]]:
         if market not in self._spans:
             self._spans[market] = bounds(Seen(c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, "book" if c.book else "invalid") for c in self._line(market))
-        spans = self._spans[market]
-        for c in islice(self._line(market), bisect_left(spans, end_ns, key=lambda x: x[0])):
-            first, settled = spans[c.seq]
-            if first >= start_ns:
-                yield replace(c, earliest_ns=first, settled_ns=settled)
+        return self._spans[market]
+
+    def _dated(self, market: str, first: int, stop: int) -> Iterator[BookChange]:
+        for c in islice(self._line(market), first, stop):
+            earliest, settled = self._bounds(market)[c.seq]
+            yield replace(c, earliest_ns=earliest, settled_ns=settled)
 
     def _line(self, market: str) -> Iterator[BookChange]:
         if lanes := self._lanes(market):

@@ -1,5 +1,6 @@
 """进程在每个关键位置被 SIGKILL，另加随机故障序列。"""
 
+import json
 import random
 import signal
 import subprocess
@@ -32,6 +33,38 @@ def test_killed_process_recovers_with_at_most_one_order(tmp_path, where, state, 
     assert w.external() == external and w.venue.submits == [] and w.accounts[-1].positions() == position
     assert w.reserved() == (1000 * UNIT if state == "UNKNOWN" else 0)
     oms.close()
+
+
+def test_restart_with_new_limits_keeps_old_decisions_and_never_resends(tmp_path):
+    """G6-OMS-02：未知订单在场时重启，旧决策的摘要不变，新决策引用新摘要，未知订单不重发。"""
+    child = subprocess.run([sys.executable, str(CHILD), str(tmp_path), "before_request"], capture_output=True, text=True)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    w = World(tmp_path)
+
+    def decisions():
+        rows = w.oms.store.db.execute("SELECT intent_id, body FROM oms_events WHERE kind='risk_decision' ORDER BY seq")
+        return [(i, json.loads(b)) for i, b in rows]
+
+    def restart(new_intent):
+        before = decisions() if w.oms else None
+        w.start(sync=False)
+        assert before is None or decisions() == before
+        w.oms.sync()
+        w.oms.tick()
+        assert w.oms.submit(intent("i1")).state == "UNKNOWN"  # 同一意图再次提交也只返回原单
+        assert w.oms.submit(intent(new_intent)).state == "REFUSED"
+        assert w.venue.submits == [] and w.external() == 0 and w.reserved() == 1000 * UNIT
+        return w.oms.risk.digest
+
+    same = restart("i2")
+    original = decisions()[0]
+    assert original[0] == "i1" and original[1]["outcome"] == "approve" and original[1]["risk_digest"] == same
+    assert restart("i3") == same
+    w.limits["order_e6"] = 1
+    new = restart("i4")
+    assert new != same and decisions()[0] == original
+    assert [(i, d["risk_digest"]) for i, d in decisions()] == [("i1", same), ("i2", same), ("i3", same), ("i4", new)]
+    w.oms.close()
 
 
 @pytest.mark.parametrize("seed", range(25))
