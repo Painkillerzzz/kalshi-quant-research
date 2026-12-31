@@ -13,7 +13,7 @@ from math import ceil
 from ..core.canonical import digest
 from .fees import FeeUnknown, charge, covers_window, model_fee, rate
 from .types import (
-    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, CloseCorrected, Determination, FillBooking, FillPosting, Intent, LedgerEntry,
+    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, CloseCorrected, Determination, Fill, FillBooking, FillPosting, Intent, LedgerEntry,
     OrderClosed, Reserve, Reviewed, SettlementPaid, Statement, encode, own_price_e4,
 )
 
@@ -700,6 +700,24 @@ class Book:
             "orders": {k: asdict(self.order(k)) for k in sorted(self._orders)},
             "fills": {k: replace(p, entry_id="-") for k, p in self.postings().items()},
         }
+
+    def outcomes(self) -> dict[str, tuple[tuple[Determination, ...], tuple[SettlementPaid, ...]]]:
+        """各市场已接受的（结果, 到账），各按修订号排列，含没有本人交易的市场；被隔离的事实不在其中。
+
+        到账可能先于结果出现，此时不能当作已结算。入账采用两者都有的最大修订号，最新公布值是结果的最大修订号，二者可能不同。
+        """
+        self._usable()
+        return {t: tuple(tuple(v for _, v in sorted(rows.items())) for rows in (o.known, o.paid)) for t, o in sorted(self._outcomes.items()) if o.known or o.paid}
+
+    def accepted_fills(self) -> dict[str, tuple[Fill, FillPosting]]:
+        """已入账的成交原文与它当前有效的入账明细。更正重记后明细换新，原文不变；被隔离的不在其中。"""
+        self._usable()
+        return {b.fill.fill_id: (b.fill, m.booked[b.fill.fill_id][0]) for _, m in sorted(self._markets.items()) for b in m.fills}
+
+    def intents(self) -> dict[str, Intent]:
+        """已预留过的委托原文，数量为申请数量；批准数量见 `order()`。"""
+        self._usable()
+        return {k: o.intent for k, o in sorted(self._orders.items())}
 
     def audit(self) -> None:
         """从头读一遍分录，独立于运行中的累计值核对全部恒等式。不符即作废。"""
