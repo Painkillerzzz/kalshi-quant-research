@@ -7,12 +7,17 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]  # 录制机器可能是任一种
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - run: $(ls -d /opt/hostedtoolcache/Python/3.13.*/x64/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
       - run: .venv/bin/python tools/check_g0.py
-      - run: timeout 120 .venv/bin/python -B -m pytest
+      - run: .venv/bin/python -B -m pytest
+        timeout-minutes: 4

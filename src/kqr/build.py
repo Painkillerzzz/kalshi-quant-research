@@ -6,14 +6,17 @@
 """
 
 import argparse
+import gzip
 import json
 import os
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 from kqr.catalog.markets import merge_markets
-from kqr.core.canonical import digest
+from kqr.core.canonical import ListDigest, digest
+from kqr.core.durable import sync
 from kqr.external.batches import assess, plan_from_record
 from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
@@ -24,15 +27,58 @@ from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
 
-def build(root: Path, plan: dict) -> dict:
+class _Others:
+    """推送帧以外的全部记录，抽出一次存成临时文件。真实录制中它们不到百分之一，目录、天气与抽检各自重读时不必再过一遍帧。"""
+
+    def __init__(self, path: Path, records):
+        self._path = path
+        with gzip.open(path, "xt", compresslevel=1, encoding="ascii") as f:
+            f.writelines(json.dumps(r) + "\n" for r in records if r["kind"] != "ws_frame")
+
+    def records(self):
+        with gzip.open(self._path, "rt", encoding="ascii") as f:
+            yield from map(json.loads, f)
+
+
+def _plan_source(plan: dict, reader) -> dict:
+    """计划的摘要与来源写进报告。带来源的计划必须带摘要且与内容相符；目录与录制来自不同环境的也拒绝。手写的计划没有来源，如实为空。
+
+    这只防意外改动；来源是否真实，要用原目录独立复算。
+
+    报告中的 catalog_runs 是录制目录自己的目录页，不能证明分母的来源。
+    """
+    body = {k: v for k, v in plan.items() if k not in ("plan_sha256", "weather")}  # 天气要求在生成计划之后另给
+    source = plan.get("source")
+    if "source" in plan and "plan_sha256" not in plan:
+        raise ValueError("计划带有来源却没有摘要，无法核对是否改动过")
+    if plan.get("plan_sha256", digest(body)) != digest(body):
+        raise ValueError("计划与其摘要不符，生成后被改动过")
+    recorded = next((r["environment"] for r in reader.records()), None)
+    if source and recorded and source["environment"] != recorded:
+        raise ValueError(f"计划的目录来自 {source['environment']}，录制数据来自 {recorded}")
+    return {"sha256": digest(body), "source": source, "universe_verified": False}
+
+
+def build(root: Path, plan: dict, *, batch: int = 200_000) -> dict:
+    """batch 为逐笔归并在内存中的条数，只影响内存与临时文件，不影响结果。出错时不留临时文件。"""
+    with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch:
+        return _build(root, plan, batch, Path(scratch))
+
+
+def _build(root: Path, plan: dict, batch: int, scratch: Path) -> dict:
     evidence = verify_evidence(root)
     reader = evidence.reader
+    origin = _plan_source(plan, reader)
     damaged = [d for d in reader.damaged_spans() if f"damaged/{d['name']}" in evidence.files]  # 与已核对的快照同一边界
+    others = _Others(scratch / "others.gz", reader.records())
     bad_pages = []
-    definitions, observations = merge_markets(reader.records(), bad_pages)
+    definitions, observations = merge_markets(others.records(), bad_pages)
     verdicts = judge_frames(ordered(reader.records))
-    trades = merge_trades(reader.records, verdicts)
-    external = [r for r in reader.records() if r["kind"] in ("batch_plan", "external_object")]
+    facts = ListDigest()
+    with merge_trades(reader.records, verdicts, batch) as trades:
+        for key, fact in trades.facts():
+            facts.add([list(key), fact])
+    external = [r for r in others.records() if r["kind"] in ("batch_plan", "external_object")]
     judged = [(key, b) for key in sorted({plan_from_record(r).batch for r in external if r["kind"] == "batch_plan"}) for b in assess(external, key)]
     batches = [
         {"batch": list(key), "tier": b.visibility_tier, "available_at_ns": b.available_at_ns, "missing": list(b.missing), "blocked": b.blocked,
@@ -41,22 +87,23 @@ def build(root: Path, plan: dict) -> dict:
     ]  # fmt: skip
     pairs = lambda d: [[list(k), v] for k, v in sorted(d.items())]  # noqa: E731
     out = {
+        "plan": origin,
         "segments": reader.segments,
         "evidence_sha256": digest(evidence.files),
         "damaged": damaged,
         "tables_sha256": {
             "definitions": digest(pairs(definitions)),
             "observations": digest([{**o, "key": list(o["key"])} for o in observations]),
-            "trades": digest(pairs(trades.facts)),
-            "trade_evidence": digest([{**e, "key": list(e["key"])} for e in trades.evidence]),
+            "trades": facts.hexdigest(),
+            "trade_evidence": trades.evidence_sha256,
             "trade_conflicts": digest([{**e, "key": list(e["key"])} for e in trades.conflicts]),
             "batches": digest(batches),
         },
-        "counts": {"definitions": len(definitions), "trades": len(trades.facts), "trade_evidence": len(trades.evidence), "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
+        "counts": {"definitions": len(definitions), "trades": facts.count, "trade_evidence": trades.evidence_count, "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
         "rejected_records": bad_pages + trades.rejected,
-        "external": weather_coverage(reader.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
-        "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"])} for k, v in sorted(verify_runs(reader.records()).items())},
-        "quality": quality_report(reader.records, plan, damaged, verdicts),
+        "external": weather_coverage(others.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
+        "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"]), "pages": {s: len(p) for s, p in v["pages"].items()}} for k, v in sorted(verify_runs(others.records()).items())},
+        "quality": quality_report(reader.records, plan, damaged, verdicts, others.records),
     }
     return {**out, "build_sha256": digest(out)}
 
@@ -77,7 +124,7 @@ def _publish(out: Path, text: str) -> None:
         with open(tmp, "x") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            sync(f.fileno())
         os.link(tmp, out)
     finally:
         tmp.unlink(missing_ok=True)

@@ -10,7 +10,7 @@ from helpers import Tape, delta, http_server, market, snapshot
 from test_rest import client, pages
 
 from kqr.build import build, main
-from kqr.core.canonical import digest, sha256, utc_ns
+from kqr.core.canonical import ListDigest, digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
 from kqr.external.capture import ObjectClient, capture_batch
 from kqr.ingest import backup as backup_module
@@ -1022,6 +1022,15 @@ def test_g1_29_damage_after_missing_segments_is_not_mistaken_for_a_race(tmp_path
         db.executescript(SCHEMA)
     with pytest.raises(StoreFailed, match="其间的段缺失"):
         verify_evidence(root)
+
+
+def test_list_digest_equals_the_digest_of_the_whole_list():
+    items = [{"b": 1, "a": None}, ["中", 1.0, ""], 3, "x"]
+    for n in range(len(items) + 1):
+        d = ListDigest()
+        for x in items[:n]:
+            d.add(x)
+        assert d.hexdigest() == digest(items[:n]) and d.count == n
 
 
 def orphan(root, n, tail=b'{"half', records=1):
