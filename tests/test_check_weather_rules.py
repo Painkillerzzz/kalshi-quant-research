@@ -5,7 +5,9 @@ import importlib.util
 import json
 from dataclasses import replace
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -27,7 +29,7 @@ def markets(days=DAYS):
     for d in days:
         code, short, long, value = d.strftime("%y%b%d").upper(), f"{d:%b} {d.day}, {d.year}", f"{d:%B %d, %Y}", FINAL[d]
         for name, kind, floor, cap, yes in (("L", "less", None, 80, value < 80), ("B1", "between", 80, 81, 80 <= value <= 81), ("B2", "between", 82, 83, 82 <= value <= 83), ("G", "greater", 83, None, value > 83)):
-            out.append({**high(code, long, short, kind, floor, cap, expiration_value=f"{value}.00", result="yes" if yes else "no"), "ticker": f"SYNHIGH-{code}-{name}"})
+            out.append({**high(code, long, short, kind, floor, cap, expiration_value=f"{value}.00", result="yes" if yes else "no"), "ticker": f"SYNHIGH-{code}-{name}", "settlement_ts": f"{d + timedelta(1)}T12:00:00Z"})
     return out
 
 
@@ -43,15 +45,41 @@ def texts(skip=(), **changed):
     return [p for d, v in FINAL.items() if d not in skip for p in (product(d, v - 1, formal=False), product(d, changed.get(f"d{d.day}", v)))]
 
 
+def metar(day, hhmm, celsius):
+    """celsius 为文字时按整数正文书写，没有精确组；为 None 时缺测。"""
+    if celsius is None or isinstance(celsius, str):
+        return f"KTST {day:%d}{hhmm}Z AUTO 00000KT 10SM CLR {'M' if celsius is None else celsius + '/10'} A3000 RMK AO2 $"
+    tenths = round(celsius * 10)
+    return f"KTST {day:%d}{hhmm}Z AUTO 00000KT 10SM CLR 20/10 A3000 RMK AO2 SLP101 T{int(tenths < 0)}{abs(tenths):03}0100 $"
+
+
+def seen(day, hhmm, celsius):
+    return {"station": "TST", "valid": f"{day} {hhmm[:2]}:{hhmm[2:]}", "metar": metar(day, hhmm, celsius)}
+
+
 def obs(*extra, skip=()):
-    """标准时每小时 51 分一次，平时 60 度，15 时达到当日最高。"""
+    """标准时每小时 51 分一次，平时 15 度，15 时达到当日最高。"""
     out = []
     for d in (DAYS[0] - timedelta(1), *DAYS):
         for h in range(24):
             if (d, h) not in skip:
-                utc = f"{d + timedelta(h + 5 >= 24)} {(h + 5) % 24:02}:51"
-                out.append({"station": "TST", "valid": utc, "tmpf": f"{FINAL.get(d, 60) if h == 15 else 60}.00"})
-    return out + [{"station": "TST", "valid": t, "tmpf": v} for t, v in extra]
+                peak = (FINAL[d] - 32) / 1.8 if h == 15 and d in FINAL else 15
+                out.append(seen(d + timedelta(h + 5 >= 24), f"{(h + 5) % 24:02}51", peak))
+    return out + [seen(*x) for x in extra]
+
+
+API, CUTOFF = "https://example.invalid/trade-api/v2", "2030-07-03T00:00:00Z"  # 前一天的合约已移到历史接口，其余在现行接口
+
+
+def page(source, rows, start="", cursor="", at=None, **asked):
+    query = {"series_ticker": "SYNHIGH", "limit": 1000} | ({"cursor": start} if start else {}) | asked
+    return {"url": f"{API}{source}?{urlencode(query)}", "fetched_ns": at or (2 if source == tool.PAST else 1), "cursor": cursor, "markets": rows}
+
+
+def paged(rows):
+    """按结算时刻分到两个接口；现行接口取一页，历史接口取两页。"""
+    old, new = ([m for m in rows if (m["settlement_ts"] < CUTOFF) == past] for past in (True, False))
+    return [page(tool.LIVE, new), page(tool.PAST, old[:2], cursor="a/b="), page(tool.PAST, old[2:], start="a/b=")]
 
 
 @pytest.fixture(autouse=True)
@@ -61,8 +89,9 @@ def registered(monkeypatch):
     monkeypatch.setattr(tool, "APPROVALS", tuple(replace(weather, series_ticker="SYNHIGH", template_fingerprint=f, rule=rule) for f in sorted({fp(m) for m in markets()})))
 
 
-def check(rows=None, reports=None, observed=None, first=DAYS[0], last=DAYS[-1]):
-    return tool.check("SYNHIGH", SERIES, markets() if rows is None else rows, "".join(texts() if reports is None else reports), obs() if observed is None else observed, EAST, first, last)
+def check(rows=None, reports=None, observed=None, first=DAYS[0], last=DAYS[-1], pages=None):
+    pages = paged(markets() if rows is None else rows) if pages is None else pages
+    return tool.check("SYNHIGH", SERIES, pages, tool.utc_ns(CUTOFF), "".join(texts() if reports is None else reports), obs() if observed is None else observed, EAST, first, last)
 
 
 def test_complete_evidence_covers_the_boundary_and_both_sides():
@@ -71,7 +100,7 @@ def test_complete_evidence_covers_the_boundary_and_both_sides():
     edges = {g["comparison"]: {k: v["count"] for k, v in g["at_or_next_to_strike"].items()} for g in out["fingerprints"].values()}
     assert edges["less"] == {"cap-1..0:yes": 1, "cap:no": 1, "cap+0..1:no": 1} and edges["greater"] == {"floor+0..1:yes": 1}
     assert edges["between"] == {"floor-1..0:no": 2, "floor:yes": 1, "floor+0..1:yes": 1, "cap-1..0:yes": 1, "cap:yes": 1, "cap+0..1:no": 1}
-    assert out["day_boundary"] == {"summer_days": 4, "compared": 4, "rules_out_civil_day": [], "rules_out_standard_day": [], "above_under_both": []}
+    assert out["day_boundary"] == {"summer_days": 4, "compared": 4, "observations_missing": 0, "rules_out_civil_day": [], "rules_out_standard_day": [], "above_under_both": []}
 
 
 # ---- 重复与冲突 ----
@@ -126,6 +155,45 @@ def test_days_outside_the_range_are_only_counted():
     assert (out["status"], out["contracts"], out["outside_range"]) == ("complete", 8, 8)
 
 
+# ---- 分页 ----
+
+
+def without(n):
+    return lambda p: p.pop(n)
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    (lambda p: p[0].update(cursor="more"), "page_missing:/markets"),  # 末页仍有 cursor，而已见的桶都齐
+    (lambda p: p[2].update(cursor="more"), "page_missing:/historical/markets"),
+    (lambda p: p[2].update(cursor="a/b="), "cursor_loop"),
+    (lambda p: p.append(page(tool.PAST, [], start="far")), "page_unlinked"),
+    (lambda p: p.append(page(tool.LIVE, [])), "page_repeated"),
+    (lambda p: p.append({**page(tool.LIVE, []), "url": API + "/events?series_ticker=SYNHIGH"}), "other_endpoint"),
+    (lambda p: p.append(page(tool.LIVE, [], start="x", series_ticker="OTHER")), "other_request"),
+    (lambda p: p.append(page(tool.LIVE, [], start="x", status="settled")), "other_request"),
+    (lambda p: p[0].update(fetched_ns=9), "history_fetched_before_live"),
+])  # fmt: skip
+def test_pages_not_proven_complete_are_a_gap_even_when_every_bucket_is_there(change, why):
+    pages = paged(markets())
+    change(pages)
+    out = check(pages=pages)
+    assert out["status"] == "incomplete" and out["gaps"] == {"pages_unproven": [why]}
+
+
+def test_a_skipped_inner_page_is_a_gap():
+    live, one, two = paged(markets())
+    one, middle = {**one, "cursor": "m"}, page(tool.PAST, [], start="m", cursor="a/b=")
+    assert check(pages=[live, one, middle, two])["status"] == "complete" and check(pages=[two, middle, one, live])["status"] == "complete"
+    assert check(pages=[live, one, two])["gaps"] == {"pages_unproven": ["page_missing:/historical/markets", "page_unlinked"]}
+
+
+def test_both_sources_are_needed_and_each_contract_must_be_in_its_own():
+    live, *past = paged(markets())
+    assert check(pages=past)["gaps"]["pages_unproven"] == ["page_missing:/markets"]
+    everything = [page(tool.LIVE, markets()), page(tool.PAST, [])]
+    assert check(pages=everything)["gaps"] == {"not_in_expected_source": 4}  # 首日的四份已过分界，应在历史接口
+
+
 # ---- 日报 ----
 
 
@@ -160,14 +228,39 @@ def test_a_report_whose_kind_or_time_is_unclear_is_a_gap(bad):
 # ---- 观测与日界 ----
 
 
-def test_only_an_observation_above_the_final_value_rules_out_a_day_boundary():
-    # 04:30Z 是夏令时次日 0:30，标准时当日 23:30
-    out = check(observed=obs(("2030-07-02 04:30", "84.0")))
+NEXT = DAYS[1]
+LATE, NIGHT = (NEXT, "0430"), (DAYS[0], "0430")  # 04:30Z 是夏令时当日 0:30，标准时前一日 23:30
+
+
+def test_an_observation_above_the_final_value_under_one_boundary_rules_that_one_out():
+    out = check(observed=obs((*LATE, 28.9)))  # 84.0 度，高于前后两天的最终值
     assert out["status"] == "contradicted" and out["contradictions"] == {"rules_out_standard_day": ["2030-07-01"]} and out["day_boundary"]["rules_out_civil_day"] == ["2030-07-02"]
-    out = check(observed=obs(("2030-07-01 04:30", "79.6")))
+    out = check(observed=obs((*NIGHT, 26.5)))  # 最低可能 79.61 度，最终值 79
     assert out["status"] == "complete" and out["day_boundary"]["rules_out_civil_day"] == ["2030-07-01"]
-    out = check(observed=obs(("2030-07-01 04:30", "79.5"), ("2030-07-01 12:00", "M")))
-    assert out["status"] == "complete" and out["day_boundary"]["rules_out_civil_day"] == []
+    out = check(observed=obs((*NIGHT, 26.4), (*NIGHT, None)))  # 最低可能 79.43 度，不足以排除
+    assert out["status"] == "complete" and out["day_boundary"]["rules_out_civil_day"] == [] and out["day_boundary"]["observations_missing"] == 1
+
+
+def test_an_observation_above_the_final_value_under_both_boundaries_is_unexplained():
+    out = check(observed=obs((DAYS[0], "1800", 28.0)))
+    assert (out["status"], out["gaps"], out["contradictions"], out["day_boundary"]["above_under_both"]) == ("unexplained", {}, {}, ["2030-07-01"])
+
+
+@pytest.mark.parametrize(("celsius", "low"), [(21.0, "69.71"), (-1.7, "28.85"), ("21", "68.9"), ("M05", "22.1"), (None, None)])
+def test_a_reading_is_the_lowest_value_the_message_allows(celsius, low):
+    """整数摄氏度换算出的华氏值有近一度误差，不能当精确值用。"""
+    assert tool.reading(metar(DAYS[0], "1800", celsius)) == (None if low is None else Decimal(low))
+
+
+def test_a_whole_degree_message_does_not_contradict_a_value_within_its_precision():
+    assert check(observed=obs((DAYS[0], "1800", "26")))["status"] == "complete"  # 26 度换算为 78.8，实际在 77.9 与 79.7 之间
+    assert check(observed=obs((DAYS[0], "1800", "27")))["status"] == "unexplained"  # 至少 79.7，高于 79.5
+
+
+@pytest.mark.parametrize("bad", ["KOTH 011800Z AUTO CLR 20/10 A3000 RMK AO2 T02000100", "KTST 011800Z AUTO CLR 99/10 A3000 RMK AO2", ""])
+def test_an_invalid_message_is_a_gap_apart_from_a_missing_reading(bad):
+    out = check(observed=[*obs(), {"station": "TST", "valid": "2030-07-01 18:00", "metar": bad}])
+    assert out["status"] == "incomplete" and out["gaps"] == {"invalid_observations": 1} and out["day_boundary"]["observations_missing"] == 0
 
 
 def test_missing_observations_are_a_gap():
@@ -197,17 +290,17 @@ def test_contradictory_results_and_final_values_are_named():
 
 @pytest.fixture
 def manifest(tmp_path):
-    rows, observed = markets(), obs()
+    pages = paged(markets())
     files = {
-        "series": [json.dumps({"series": SERIES})], "markets": [json.dumps({"markets": rows[:9], "cursor": "x"}), json.dumps({"markets": rows[9:], "cursor": ""})],
-        "reports": ["".join(texts())], "observations": ["station,valid,tmpf\n" + "".join(f"{r['station']},{r['valid']},{r['tmpf']}\n" for r in observed)],
+        "cutoff": [json.dumps({"market_settled_ts": CUTOFF})], "series": [json.dumps({"series": SERIES})], "markets": [json.dumps({"markets": p["markets"], "cursor": p["cursor"]}) for p in pages],
+        "reports": ["".join(texts())], "observations": ["station,valid,metar\n" + "".join(f"{r['station']},{r['valid']},{r['metar']}\n" for r in obs())],
     }  # fmt: skip
     out = {}
-    for role, pages in files.items():
+    for role, parts in files.items():
         out[role] = []
-        for n, text in enumerate(pages):
+        for n, text in enumerate(parts):
             (tmp_path / f"{role}{n}").write_bytes(text.encode())
-            out[role].append({"path": f"{role}{n}", "url": f"https://example.invalid/{role}?{n}", "fetched_at": "2030-07-06T00:00:00Z", "sha256": hashlib.sha256(text.encode()).hexdigest()})
+            out[role].append({"path": f"{role}{n}", "url": pages[n]["url"] if role == "markets" else "https://example.invalid/", "fetched_at": "2030-07-06T00:00:00Z", "sha256": hashlib.sha256(text.encode()).hexdigest()})
     out = {k: v if k == "markets" else v[0] for k, v in out.items()}
 
     def run(change=lambda m: None):
@@ -222,7 +315,7 @@ def manifest(tmp_path):
 def test_command_line_records_the_frozen_inputs(manifest, capsys):
     assert manifest() == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["status"] == "complete" and [(i["role"], i.get("rows"), i.get("more_pages")) for i in out["inputs"]] == [("series", None, None), ("markets", 9, True), ("markets", 7, False), ("reports", None, None), ("observations", None, None)]
+    assert out["status"] == "complete" and [(i["role"], i.get("rows"), i.get("more_pages")) for i in out["inputs"]] == [("cutoff", None, None), ("series", None, None), ("markets", 12, False), ("markets", 2, True), ("markets", 2, False), ("reports", None, None), ("observations", None, None)]
 
 
 def test_a_dropped_page_is_diagnostic_only(manifest, capsys):
