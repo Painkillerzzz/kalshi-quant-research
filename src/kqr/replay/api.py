@@ -5,7 +5,7 @@
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
@@ -16,18 +16,31 @@ Entity = tuple[str, ...]  # 首项为环境，与可见性查询一致；市场�
 
 
 def frozen(value):
-    """深层冻结。拒绝浮点与集合：前者不得进入价格与数量，后者没有稳定顺序。"""
+    """深层冻结并与原输入脱钩。拒绝浮点与集合：前者不得进入价格与数量，后者没有稳定顺序。
+
+    数据类不改写其字段，所以要求它本身及全部字段已经不可变，否则拒绝。
+    """
     if isinstance(value, Mapping):
         if not all(isinstance(k, str) for k in value):
             raise TypeError("键必须是文本")
         return MappingProxyType({k: frozen(v) for k, v in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(frozen(v) for v in value)
+    _require_immutable(value)
+    return value
+
+
+def _require_immutable(value) -> None:
     if value is None or isinstance(value, (str, int, Decimal)):
-        return value
-    if is_dataclass(value) and not isinstance(value, type) and value.__dataclass_params__.frozen:
-        return value
-    raise TypeError(f"{type(value).__name__} 不能进入回放")
+        return
+    if type(value) is tuple:
+        for v in value:
+            _require_immutable(v)
+    elif is_dataclass(value) and not isinstance(value, type) and value.__dataclass_params__.frozen:
+        for f in fields(value):
+            _require_immutable(getattr(value, f.name))
+    else:
+        raise TypeError(f"{type(value).__name__} 不能进入回放")
 
 
 def _entity(value) -> None:
