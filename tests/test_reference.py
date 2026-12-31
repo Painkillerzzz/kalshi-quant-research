@@ -80,7 +80,10 @@ def pdf(objects=("<< /Type /Catalog >>",), prev="", tail="%%EOF\n", root="1 0 R"
 ROOT = "<< /Type /Catalog >>"
 CUT = {
     "对象缺结束符": pdf(close="\n"), "对象缺主体": pdf([""]), "字典未闭合": pdf(["<< /Type /Catalog /X << >>"]), "字典未打开": pdf(["/Type /Catalog >>"]), "根对象不是目录": pdf(["<< /Type /Pages >>"]),
-    "第二个对象缺结束符": pdf([ROOT, "<< /A 1 >>"]).replace("<< /A 1 >>\nendobj", "<< /A 1 >>\n      "), "第二个对象缺主体": pdf([ROOT, " "]),
+    "目录在字符串里": pdf(["(/Type /Catalog)"]), "目录在注释里": pdf(["<< /A 1 % /Type /Catalog\n >>"]), "目录在嵌套字典里": pdf(["<< /A << /Type /Catalog >> >>"]), "目录是别的键的值": pdf(["<< /A /Type /B /Catalog >>"]),
+    "目录在数组里": pdf(["[/Type /Catalog]"]), "目录键重复": pdf(["<< /Type /Catalog /Type /Pages >>"]), "根引用在注释里": PDF.replace("/Root 1 0 R", "% /Root 1 0 R\n"),
+    "根引用在嵌套字典里": PDF.replace("/Root 1 0 R", "/A << /Root 1 0 R >>"), "流长在注释里": pdf([ROOT, "<< % /Length 4\n >>\nstream\n1234\nendstream"]), "流长在嵌套字典里": pdf([ROOT, "<< /A << /Length 4 >> >>\nstream\n1234\nendstream"]),
+    "嵌套过深": pdf([ROOT, "[" * 5000 + "]" * 5000]), "第二个对象缺结束符": pdf([ROOT, "<< /A 1 >>"]).replace("<< /A 1 >>\nendobj", "<< /A 1 >>\n      "), "第二个对象缺主体": pdf([ROOT, " "]),
     "主体有两个值": pdf([ROOT, "1 2"]), "未知词": pdf([ROOT, "<< /A what >>"]), "字符串未闭合": pdf([ROOT, "(a"]), "吞并下一对象": pdf([ROOT, "<< >>", "<< >>"]).replace("<< >>\nendobj", "<< >>\n      ", 1),
     "流缺结束标记": pdf([ROOT, "<< /Length 4 >>\nstream\n1234\n"]), "流长不符": pdf([ROOT, "<< /Length 9 >>\nstream\n1234\nendstream"]), "流长未给": pdf([ROOT, "<< >>\nstream\n1234\nendstream"]),
     "流长所指对象不是数字": pdf([ROOT, "<< /Length 1 0 R >>\nstream\n1234\nendstream"]),
@@ -126,8 +129,9 @@ def test_one_bad_document_does_not_stop_the_next(tmp_path):
 
 
 @pytest.mark.parametrize("body", [pdf(tail="%%EOF"), pdf(tail="%%EOF\r\n"), pdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /T (a\\)b>>(c) << endobj) /H <4e> >>"]),
-                                  pdf([ROOT, "<< /Length 4 >>\nstream\n1>>4\nendstream", "<< /Length 4 0 R >>\nstream\r\n12\n4\nendstream", "4", "[1 0 R (x)]"])],
-                         ids=["无换行", "回车换行", "两个对象", "流与间接长度"])  # fmt: skip
+                                  pdf([ROOT, "<< /Length 4 >>\nstream\n1>>4\nendstream", "<< /Length 4 0 R >>\nstream\r\n12\n4\nendstream", "4", "[1 0 R (x)]"]),
+                                  pdf(["<< /A << /Type /X >> % /Type /Y\n /Type/Catalog /S (/Type /Z) >>"])],
+                         ids=["无换行", "回车换行", "两个对象", "流与间接长度", "顶层目录另有干扰"])  # fmt: skip
 def test_structurally_complete_terms_are_kept_as_structure_checked_only(tmp_path, body):
     with http_server(site(pdf=(200, {}, body))) as (port, _):
         failed, rows = run(tmp_path, port)

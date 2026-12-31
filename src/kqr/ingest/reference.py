@@ -23,105 +23,118 @@ from kqr.ingest.segments import SegmentStore, StoreFailed
 NS = 10**9
 TERMS_HOST = "assets.kalshi.com"
 PDF_TAIL = re.compile(rb"startxref\s+(\d{1,10})\s+%%EOF\s*\Z")
-PDF_TABLE = re.compile(rb"xref\s+((?:\d+ \d+\s*[\r\n]+(?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)+)trailer\s*<<(.*?)>>\s*startxref\b", re.S)
+PDF_TABLE = re.compile(rb"xref\s+((?:\d+ \d+\s*[\r\n]+(?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)+)trailer\b")
 PDF_SECTION = re.compile(rb"(\d+) (\d+)\s*[\r\n]+((?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)")
-PDF_TOKEN = re.compile(rb"\s+|%[^\r\n]*|<<|>>|<[0-9A-Fa-f\s]*>|[\[\]]|/[^\s<>\[\]()/%{}]*|[^\s<>\[\]()/%{}]+", re.S)
-PDF_ATOM = re.compile(rb"/.*|<.*>|[+-]?(?:\d+\.?\d*|\.\d+)|true|false|null|R", re.S)
-PDF_LENGTH = re.compile(rb"/Length\s+(\d{1,10})(?:\s+(\d+)\s+R\b)?")
+PDF_TOKEN = re.compile(rb"(?:\s+|%[^\r\n]*)*(<<|>>|<[0-9A-Fa-f\s]*>|[\[\](]|/[^\s<>\[\]()/%{}]*|[^\s<>\[\]()/%{}]+)")
+PDF_ATOM = re.compile(rb"/.*|<.*>|[+-]?(?:\d+\.?\d*|\.\d+)|true|false|null", re.S)
+PDF_DEPTH = 50
 TERMS_URL = re.compile(rf"https://{re.escape(TERMS_HOST)}((?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+)")
 
 
-def _string(data: bytes, at: int) -> int | None:
-    """圆括号字符串的结束位置。括号可嵌套，反斜杠转义下一字节。"""
-    depth = 0
-    for m in re.compile(rb"\\.|[()]", re.S).finditer(data, at):
-        depth += {b"(": 1, b")": -1}.get(m[0], 0)
-        if not depth:
-            return m.end()
-    return None
+class _Unverifiable(ValueError):
+    pass
 
 
-def _object(data: bytes, at: int, used: dict[int, tuple[int, int] | None]) -> bytes | None:
-    """从对象头之后读一个完整对象，返回流之前的部分。语法不合、缺主体、流长不符或没有结束符时返回空。"""
-    start, open_, whole = at, [], False
-    while at < len(data):
-        if data[at : at + 1] == b"(":
-            word, begin, at = b"()", at, _string(data, at)
-            if at is None:
-                return None
-        elif m := PDF_TOKEN.match(data, at):
-            word, begin, at = m[0], at, m.end()
+def _need(ok) -> None:
+    if not ok:
+        raise _Unverifiable
+
+
+def _token(data: bytes, at: int) -> tuple[bytes, int]:
+    m = PDF_TOKEN.match(data, at)
+    _need(m)
+    return m[1], m.end()
+
+
+def _value(data: bytes, at: int, depth: int = 0):
+    """读一个值，返回（值, 结束位置）。字典为 dict，数组为 list，引用为 (编号, 代次)，其余为原字节。"""
+    word, at = _token(data, at)
+    if word == b"(":
+        level = 1
+        for m in re.compile(rb"\\.|[()]", re.S).finditer(data, at):
+            level += {b"(": 1, b")": -1}.get(m[0], 0)
+            if not level:
+                return data[at - 1 : m.end()], m.end()
+        raise _Unverifiable
+    if word not in (b"<<", b"["):
+        _need(PDF_ATOM.fullmatch(word))
+        return word, at
+    _need(depth < PDF_DEPTH)
+    items, close = [], b">>" if word == b"<<" else b"]"
+    while (ahead := _token(data, at))[0] != close:
+        if ahead[0] == b"R":
+            _need(len(items) >= 2 and all(isinstance(x, bytes) and x.isdigit() for x in items[-2:]))
+            items[-2:] = [(int(items[-2]), int(items[-1]))]
+            at = ahead[1]
         else:
-            return None
-        if word.isspace() or word.startswith(b"%"):
-            continue
-        if whole:  # 主体只能是一个值，其后只能是结束符或流
-            head = data[start:begin]
-            return head if word == b"endobj" or word == b"stream" and _stream_ends(data, at, head, used) else None
-        if word in (b"<<", b"["):
-            open_.append(word)
-        elif word in (b">>", b"]"):
-            if not open_ or open_.pop() != {b">>": b"<<", b"]": b"["}[word]:
-                return None
-        elif word != b"()" and not PDF_ATOM.fullmatch(word):
-            return None
-        whole = not open_
-    return None
+            item, at = _value(data, at, depth + 1)
+            items.append(item)
+    if close == b"]":
+        return items, ahead[1]
+    keys = items[::2]
+    _need(len(items) % 2 == 0 and all(isinstance(k, bytes) and k.startswith(b"/") for k in keys) and len(set(keys)) == len(keys))
+    return dict(zip(keys, items[1::2])), ahead[1]
 
 
-def _stream_ends(data: bytes, at: int, head: bytes, used: dict[int, tuple[int, int] | None]) -> bool:
-    length, line = PDF_LENGTH.search(head), re.compile(rb"\r?\n").match(data, at)
-    if not length or not line:
-        return False
-    size = int(length[1])
-    if length[2]:
-        place = used.get(size)
-        far = place and re.compile(rb"%d\s+%d\s+obj\s+(\d{1,10})\s+endobj\b" % (size, int(length[2]))).match(data, place[0])
-        if not far:
-            return False
-        size = int(far[1])
-    return bool(re.compile(rb"\s*endstream\s+endobj\b").match(data, line.end() + size))
+def _object(data: bytes, place: tuple[int, int], number: int, used: dict[int, tuple[int, int] | None]):
+    """读交叉引用表所指的一个完整对象，返回它的值。流须长度相符，但不解码。"""
+    found = re.compile(rb"%d\s+%d\s+obj\b" % (number, place[1])).match(data, place[0])
+    _need(found)
+    value, at = _value(data, found.end())
+    word, at = _token(data, at)
+    if word == b"stream":
+        size, line = value.get(b"/Length") if isinstance(value, dict) else None, re.compile(rb"\r?\n").match(data, at)
+        if isinstance(size, tuple):
+            far = used.get(size[0])
+            _need(size[0] != number and far and far[1] == size[1])
+            size = _object(data, far, size[0], {})  # 长度须是直接的数字，不再追引用
+        _need(line and isinstance(size, bytes) and re.fullmatch(rb"\d{1,10}", size))
+        _need(re.compile(rb"\s*endstream\s+endobj\b").match(data, line.end() + int(size)))
+    else:
+        _need(word == b"endobj")
+    return value
 
 
 def pdf_problem(data: bytes) -> str | None:
     """核对首、尾、交叉引用表，以及表中每个对象都在所指位置且完整。只证明结构完整，内容仍须人工核定。
 
-    只认传统的交叉引用表。交叉引用流无法在此验证，一律按有问题处理。
+    只认传统的交叉引用表。交叉引用流及其他无法在此验证的写法，一律按有问题处理。
     """
     if not data.startswith(b"%PDF-"):
         return "不是 PDF"
     tail = PDF_TAIL.search(data, max(0, len(data) - 1024))
     if not tail:
         return "缺少完整尾部"
-    at, limit, used, root, first = int(tail[1]), tail.start(), {}, None, True
+    try:
+        used, root = _table(data, int(tail[1]), tail.start())
+    except _Unverifiable:
+        return "没有可验证的交叉引用表"
+    try:
+        found = {(n, place[1]): _object(data, place, n, used) for n, place in used.items() if place}
+    except _Unverifiable:
+        return "有对象不完整，或无法验证"
+    top = found.get(root) if isinstance(root, tuple) else None
+    return None if isinstance(top, dict) and top.get(b"/Type") == b"/Catalog" else "没有根对象"
+
+
+def _table(data: bytes, at: int | None, limit: int):
+    """沿 /Prev 读完各段交叉引用表，返回（编号 → 位置与代次，最新的根引用）。较新的条目优先。"""
+    used, newest = {}, None
     while at is not None:
         table = PDF_TABLE.match(data, at) if at < limit else None
-        if not table:
-            return "没有可验证的交叉引用表"
+        _need(table)
         for start, count, rows in PDF_SECTION.findall(table[1]):
-            if len(rows) != 20 * int(count):
-                return "交叉引用表条目数不符"
+            _need(len(rows) == 20 * int(count))
             for k in range(int(count)):
                 row = rows[20 * k : 20 * k + 20]
                 used.setdefault(int(start) + k, (int(row[:10]), int(row[11:16])) if row[17:18] == b"n" else None)
-        if first:
-            found = re.search(rb"/Root\s+(\d+)\s+(\d+)\s+R\b", table[2])
-            root, first = found and (int(found[1]), int(found[2])), False
-        previous = re.search(rb"/Prev\s+(\d{1,10})\b", table[2])
-        at, limit = int(previous[1]) if previous else None, at  # 只能指向更早的位置，不会成环
-    heads = {}
-    for number, place in used.items():
-        if not place:
-            continue
-        found = re.compile(rb"%d\s+%d\s+obj\b" % (number, place[1])).match(data, place[0])
-        if not found:
-            return "交叉引用表所指位置没有对应对象"
-        heads[number, place[1]] = _object(data, found.end(), used)
-        if heads[number, place[1]] is None:
-            return "有对象不完整，或无法验证"
-    if not re.search(rb"/Type\s*/Catalog\b", heads.get(root, b"")):
-        return "没有根对象"
-    return None
+        trailer, end = _value(data, table.end())
+        _need(isinstance(trailer, dict) and _token(data, end)[0] == b"startxref")
+        newest = trailer if newest is None else newest
+        previous = trailer.get(b"/Prev")
+        _need(previous is None or isinstance(previous, bytes) and re.fullmatch(rb"\d{1,10}", previous))
+        at, limit = None if previous is None else int(previous), at  # 只能指向更早的位置，不会成环
+    return used, newest.get(b"/Root")
 
 
 @dataclass(frozen=True)
