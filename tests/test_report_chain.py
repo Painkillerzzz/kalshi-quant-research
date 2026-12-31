@@ -22,7 +22,7 @@ from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Ti
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, lines, replay, tie_sensitivity
 from kqr.report.__main__ import render
-from kqr.report.adapt import OMS_STATES, _Evidence, _oms_alerts, account_section, blind, evaluation, model_section, replay_section
+from kqr.report.adapt import OMS_STATES, _Evidence, _oms_alerts, _state, account_section, blind, evaluation, model_section, replay_section
 from kqr.report.alerts import declared, from_account
 from kqr.report.attribution import attribute
 from kqr.report.inputs import ALERT_KINDS, SCENARIOS
@@ -200,13 +200,27 @@ def test_known_but_unpaid_result_values_the_position_exactly():
     assert p["value_low_e6"] == p["value_high_e6"] == 2_000_000 and s["settlements"][0]["paid_at_ns"] is None
 
 
-@pytest.mark.parametrize("cancel, state", [(False, "partially_filled"), (True, "canceled")])
-def test_resting_order_and_its_cancel(cancel, state):
+@pytest.mark.parametrize("last_ms, cancel, reason, source, ended_ms", [
+    (9500, True, "user", "venue_record", 3050), (9500, False, "market_closed", "venue_record", 5000), (4900, False, "expired", "venue_record", 4900),
+])  # fmt: skip
+def test_resting_order_ends_by_cancel_close_or_expiry(last_ms, cancel, reason, source, ended_ms):
+    """挂单到期与收盘由回放按时终结，不必等下一条行情，所以完整回放结束时没有仍在挂的单。"""
     later = {3000 * MS: (CancelRequested(ENV, "i1", "user"),)} if cancel else None
-    s, _, page = section([BOOK], intent(tif="gtc", valid_until_ns=9500 * MS), later=later, gtc="rest")
-    assert [o["state"] for o in s["orders"]] == [state] and s["orders"][0]["arrived_at_ns"] == 1050 * MS
-    assert (s["equity"][-1]["cash_reserved_e6"] > 0) != cancel
-    assert ("部分成交" in page) != cancel
+    s, _, page = section([BOOK], intent(tif="gtc", valid_until_ns=last_ms * MS), later=later, gtc="rest")
+    (o,) = s["orders"]
+    assert (o["state"], o["unfilled_reason"], o["unfilled_reason_source"], o["arrived_at_ns"]) == ("canceled", reason, source, 1050 * MS)
+    released = max(e["at_ns"] for e in s["entries"] if e["cause_type"] == "release")
+    assert ended_ms + 30 <= released / MS <= ended_ms + 31 and s["equity"][-1]["cash_reserved_e6"] == 0
+    assert f"{reason}（仅见于撮合记录，未核对）" in page
+
+
+def test_states_before_the_end_are_live():
+    """记录在终结之前截止时的三种在场状态。"""
+    r, ledger, venue = run([BOOK], intent(tif="gtc", valid_until_ns=4900 * MS), gtc="rest", account=Deaf())
+    resting = replace(venue.record("i1"), closed_reason=None, closed_at_ns=None, cause=None)
+    view = ledger.order("i1")
+    assert [_state(resting, view, n) for n in (0, 200)] == ["open", "partially_filled"]
+    assert _state(resting, replace(view, cancel_requested=True), 200) == "cancel_pending" and _state(venue.record("i1"), view, 200) == "unknown"
 
 
 def test_missing_reports_are_shown_as_unknown_or_closing_never_as_canceled():
@@ -521,7 +535,7 @@ def test_arrived_orders_are_never_counted_as_not_arrived():
     ghost = replace(b, intent=replace(b.intent, intent_id="ghost"))
     none = replace(b, result=run([event(1, 100, Kind.BOOK, depth())], intent("b", 100))[2].record("b").result)
     worse = replace(b, result=replace(b.result, takes=(replace(b.result.takes[0], yes_price_e4=5500),)))
-    bad = {"不对应": [(), (a,), (a, b, ghost)], "成交回报": [(a, none), (a, worse)], "终态": [(a, replace(b, closed_reason="ioc_remainder")), (a, replace(b, closed_reason=None))], "同一份委托": [(a, replace(b, arrived_at_ns=1))]}
+    bad = {"不对应": [(), (a,), (a, b, ghost)], "成交回报": [(a, none), (a, worse)], "终态": [(a, replace(b, closed_reason="ioc_remainder")), (a, replace(b, closed_reason=None)), (a, replace(b, closed_at_ns=b.closed_at_ns + 1))], "时刻或盘口证据": [(a, replace(b, book_evidence_id="elsewhere")), (a, replace(b, book_evidence_id=None))], "同一份委托": [(a, replace(b, arrived_at_ns=1))]}
     for why, sets in bad.items():
         for records in sets:
             with pytest.raises(ValueError, match=why):
@@ -536,6 +550,36 @@ def test_arrived_orders_are_never_counted_as_not_arrived():
 
 def cut(r, trace):
     return replace(r, trace=trace, trace_sha256=sha256(lines(trace)))
+
+
+def test_same_price_and_size_with_other_time_or_evidence_is_refused():
+    """回报一侧被改：价量相同，成交时刻、盘口证据或终态时刻不同。"""
+    r, _, venue = run([BOOK], intent())
+    for kind, change, why in (("fill", {"exec_at_ns": 1051 * MS}, "时刻或盘口证据"), ("fill", {"evidence_id": "elsewhere"}, "时刻或盘口证据"), ("closed", {}, "终态")):
+        trace = copy.deepcopy(list(r.trace))
+        report = next(t["report"] for t in trace if t["type"] == "report" and t["report"]["kind"] == kind)
+        report["body"] |= change
+        report["occurred_at_ns"] += kind == "closed"
+        with pytest.raises(ValueError, match=why):
+            funnel(cut(r, tuple(trace)), venue.records())
+
+
+def test_funnel_reason_says_where_it_came_from():
+    r, _, venue = run([BOOK], intent())
+    (rec,) = venue.records()
+    for record, want in ((rec, ("ioc_remainder", "venue_report")), (replace(rec, cause="rewritten"), ("rewritten", "venue_record"))):
+        s = replay_section(r, [record], (), run_id="r")
+        assert [(f["reason"], f["reason_source"]) for f in s["funnel"] if f["stage"] == "partially_filled"] == [want]
+    assert "rewritten（仅见于撮合记录，未核对）" in render(sections={"replay": s})["replay.html"]
+
+
+def test_reason_seen_only_in_the_venue_record_is_marked_unverified():
+    """记录侧改写原因时回报无从反驳，因此页面注明未核对；终态原因在回报里，注明已核对。"""
+    r, ledger, venue = run([BOOK], intent())
+    show = lambda rec: account_section(ledger, [rec], r.trace, run_id="x", end_ns=9000 * MS)["orders"][0]  # noqa: E731
+    (rec,) = venue.records()
+    assert (show(rec)["unfilled_reason"], show(rec)["unfilled_reason_source"]) == ("ioc_remainder", "venue_report")
+    assert (show(replace(rec, cause="rewritten"))["unfilled_reason"], show(replace(rec, cause="rewritten"))["unfilled_reason_source"]) == ("rewritten", "venue_record")
 
 
 def funnel(r, records):

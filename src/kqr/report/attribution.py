@@ -119,7 +119,7 @@ def _opportunities(orders, filled: dict, final: dict) -> list[dict]:
         else:
             d = _direction(o["side"])
             half = 2 * d * (s["yes_value_e4"] - (q["yes_ask_e4"] if d > 0 else q["yes_bid_e4"])) * left
-        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "model_e2": o["unfilled_model_e2"], "reason": o["unfilled_reason"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
+        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "model_e2": o["unfilled_model_e2"], "reason": o["unfilled_reason"], "reason_source": o["unfilled_reason_source"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
     return out
 
 

@@ -32,6 +32,7 @@ SCENARIOS = ("base", "latency_x2", "visible_size_half", "worse_one_tick", "joint
 V1_SCENARIOS = {"base": "base", "delay_x2": "latency_x2", "depth_half": "visible_size_half", "adverse_tick": "worse_one_tick", "joint": "joint"}  # 含义未变，只是改名
 LIVE_STATES = ("pending", "open", "partially_filled", "cancel_pending", "closing", "unknown")  # 仍可能占用预留，不算未成交机会
 ORDER_STATES = (*LIVE_STATES, "filled", "canceled", "rejected")
+REASON_SOURCES = {"venue_report": "回报已核对", "venue_record": "仅见于撮合记录，未核对", "order_management": "订单管理"}
 V1_ORDER_STATES = tuple(s for s in ORDER_STATES if s not in ("cancel_pending", "closing"))
 ACCOUNTS = ("cash_available", "cash_reserved", "position_cost", "fees", "settlement", "realized_pnl", "external_flow", "adjustment")
 CAUSES = ("fill", "fee", "reserve", "release", "settlement", "correction", "external_flow", "adjustment")
@@ -118,7 +119,7 @@ EVIDENCE = table(evidence_id=text, kind=text, ref=text, sha256=maybe(text))
 
 
 def _schemas(old: bool) -> dict:
-    """两个版本只差：告警的订单号与种类、情景名、两个订单状态、未到达交易所的订单可无等级。"""
+    """两个版本只差：告警的订单号与种类、原因来源、情景名、两个订单状态、未到达交易所的订单可无等级。"""
     ALERT = table(kind=one_of(*(V1_ALERT_KINDS if old else ALERT_KINDS)), **({} if old else {"order_id": maybe(text)}), severity=one_of("warning", "serious", "critical"), markets=many(text), start_ns=NS, end_ns=maybe(NS), effect=text, recovery_evidence_id=maybe(text), evidence_id=text)
     COMMON = {"schema_version": one_of(V1 if old else VERSION), **({} if old else {"converted_from": maybe(one_of(V1))}), "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
 
@@ -127,7 +128,7 @@ def _schemas(old: bool) -> dict:
         section=one_of("replay"),
         manifest=table(manifest_sha256=text, code_version=text, seed=integer(), same_time_order=text, latency=text, depth_haircut=text, start_ns=NS, end_ns=NS, evidence_id=text),
         spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of(*GRADES), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
-        funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), count=COUNT, evidence_id=text)),
+        funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), **({} if old else {"reason_source": maybe(one_of(*REASON_SOURCES))}), count=COUNT, evidence_id=text)),
         checks=many(table(name=text, status=one_of("pass", "fail", "not_run"), detail=text, evidence_id=text)),
         excluded=many(table(market=text, reason=text, evidence_id=text)),
     )
@@ -157,7 +158,7 @@ def _schemas(old: bool) -> dict:
         scenario_results=many(table(scenario=one_of(*(V1_SCENARIOS if old else SCENARIOS)), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
         entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
         orders=many(table(
-            order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*(V1_ORDER_STATES if old else ORDER_STATES)), unfilled_reason=maybe(text),
+            order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*(V1_ORDER_STATES if old else ORDER_STATES)), unfilled_reason=maybe(text), **({} if old else {"unfilled_reason_source": maybe(one_of(*REASON_SOURCES))}),
             unfilled_model_e2=COUNT, grade=one_of(*GRADES) if old else maybe(one_of(*GRADES)), maker_unmodeled=boolean,
             decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
         )),
@@ -190,9 +191,14 @@ def _from_v1(data: dict) -> dict:
     data = copy.deepcopy(data) | {"schema_version": VERSION, "converted_from": V1}
     for a in data["alerts"]:
         a["order_id"] = None
+    if data["section"] == "replay":
+        for f in data["funnel"]:
+            f["reason_source"] = None
     if data["section"] == "account":
         for r in (data, *data["scenario_results"]):
             r["scenario"] = V1_SCENARIOS[r["scenario"]]
+        for o in data["orders"]:
+            o["unfilled_reason_source"] = None
     return data
 
 
@@ -266,6 +272,8 @@ def _check_account(data):
         if q > orders[k]["qty_e2"]:
             _fail("account.fills", f"订单 {k} 的成交量超过委托量")
     for k, o in orders.items():
+        if o["unfilled_reason_source"] and not o["unfilled_reason"]:
+            _fail("account.orders", f"订单 {k} 有原因来源而没有原因")
         if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
             _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")
     pairs = [(r["scenario"], r["grade"]) for r in data["scenario_results"]]

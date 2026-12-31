@@ -80,10 +80,12 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
         r, o = records.get(name), managed.get(name)
         i, a = (r or o).intent, arrivals.get(request_of.get(name), {})
         qty = o.count_e2 or i.count_e2 if o else i.count_e2  # 被拒的订单批准数量为零，仍列出原委托量
-        reason = r and (r.cause or (r.closed_reason if r.closed_reason != "filled" else None))
+        reason, source = next(((v, s) for v, s in (
+            (o and o.reason, "order_management"), (r and r.cause, "venue_record"), (r and r.closed_reason != "filled" and r.closed_reason, "venue_report"),
+        ) if v), (None, None))  # fmt: skip
         orders.append({
             "order_id": name, "market": i.market.ticker, "side": i.outcome_side, "qty_e2": qty, "limit_yes_price_e4": i.limit_yes_e4,
-            "state": OMS_STATES[o.state] if o else _state(r, ledger.order(name), booked[name]), "unfilled_reason": o and o.reason or reason or None,
+            "state": OMS_STATES[o.state] if o else _state(r, ledger.order(name), booked[name]), "unfilled_reason": reason, "unfilled_reason_source": source,
             "unfilled_model_e2": min(r.unfilled_model_e2, qty - booked[name]) if r else 0, "grade": _grade(r.grade) if r else None, "maker_unmodeled": r.maker_unmodeled if r else False,
             "decided_at_ns": i.decided_at_ns, "arrived_at_ns": r and r.arrived_at_ns,
             "decision_quote": _quote(a.get("decision_quote"), seen, books), "arrival_quote": _quote(a.get("arrival_quote"), seen, books), "evidence_id": seen(f"intent:{name}", "intent", None, digest(_order_body(i))),
@@ -163,7 +165,7 @@ def _order_body(i) -> dict:
 def _records(records, trace) -> dict:
     """撮合记录与回放记录双向核对：到达的委托、成交与终态须一一对应，多一项、少一项或内容不同都拒绝。
 
-    请求按 request_id 区分委托与撤单。没有到达记录的委托才是真正未到达。撮合记录的 `cause` 不在回报里，无从核对。
+    请求按 request_id 区分委托与撤单。没有到达记录的委托才是真正未到达。撮合记录的 `cause` 不在回报里，无从核对，输出时注明来源。
     """
     out = {}
     for r in records:
@@ -182,7 +184,8 @@ def _records(records, trace) -> dict:
             body, asked = t["report"]["body"], requests.get(t["report"]["request_id"], {})
             if "outcome_side" not in asked or asked["intent_id"] != body["intent_id"]:
                 raise ValueError(f"回报 {t['report']['report_id']} 的委托与它答复的请求不同")
-            if t["report"]["kind"] != "fill" and closed.setdefault(body["intent_id"], body) != body:
+            end = body, t["report"]["occurred_at_ns"]
+            if t["report"]["kind"] != "fill" and closed.setdefault(body["intent_id"], end) != end:
                 raise ValueError(f"{body['intent_id']} 有两份不同的终态")
     if out.keys() != arrived.keys():
         raise ValueError(f"撮合记录与到达记录不对应: 只有到达 {sorted(arrived.keys() - out.keys())}，只有撮合记录 {sorted(out.keys() - arrived.keys())}")
@@ -196,8 +199,10 @@ def _records(records, trace) -> dict:
             raise ValueError(f"{name} 的撮合记录与回放记录不是同一份委托")
         if [(f["yes_price_e4"], f["count_e2"]) for f in fills.get(name, [])] != [(x.yes_price_e4, x.count_e2) for x in r.result.takes]:
             raise ValueError(f"{name} 的成交回报与撮合记录不符")
-        end = closed.get(name)
-        if (end and (end["reason"], end["filled_count_e2"])) != (r.closed_reason and (r.closed_reason, r.filled_e2)):
+        if any((f["exec_at_ns"], f["evidence_id"]) != (r.arrived_at_ns, r.book_evidence_id) for f in fills.get(name, [])):  # 只有到达即成交
+            raise ValueError(f"{name} 的成交时刻或盘口证据与撮合记录不同")
+        end, at = closed.get(name, (None, None))
+        if (end and (end["reason"], end["filled_count_e2"], at)) != (r.closed_reason and (r.closed_reason, r.filled_e2, r.closed_at_ns)):
             raise ValueError(f"{name} 的终态回报与撮合记录不符")
     return out
 
@@ -308,28 +313,29 @@ def _funnel(trace, records, ref) -> list[dict]:
     for t in trace:
         if t["type"] == "decision":
             asked = {i["intent_id"]: i["count_e2"] for i in t["intents"] if "outcome_side" in i}
-            n["decision", None] += 1
-            n["abstained", t["reason"]] += not t["intents"]
-            n["intent", None] += len(asked)
+            n["decision", None, None] += 1
+            n["abstained", t["reason"], None] += not t["intents"]
+            n["intent", None, None] += len(asked)
         elif t["type"] == "gate":
             for s in t["submissions"]:
                 if (name := s["body"]["intent_id"]) in asked and "outcome_side" in s["body"]:
-                    n["approved", None] += 1
-                    n["reduced", None] += s["body"]["count_e2"] < asked[name]
+                    n["approved", None, None] += 1
+                    n["reduced", None, None] += s["body"]["count_e2"] < asked[name]
                     n[_outcome(records.get(name))] += 1
             for name, why in t["rejections"]:
-                n["rejected", why] += name in asked
+                n["rejected", why, None] += name in asked
     order = ("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled")
-    rows = sorted((k for k, v in n.items() if v), key=lambda k: (order.index(k[0]), k[1] or ""))
-    return [{"stage": stage, "reason": why, "count": n[stage, why], "evidence_id": ref} for stage, why in rows]
+    rows = sorted((k for k, v in n.items() if v), key=lambda k: (order.index(k[0]), k[1] or "", k[2] or ""))
+    return [{"stage": stage, "reason": why, "reason_source": source, "count": n[stage, why, source], "evidence_id": ref} for stage, why, source in rows]
 
 
-def _outcome(record) -> tuple[str, str | None]:
+def _outcome(record) -> tuple[str, str | None, str | None]:
     if record is None:
-        return "unfilled", "not_arrived"
+        return "unfilled", "not_arrived", None
     if record.filled_e2 == record.intent.count_e2:
-        return "filled", None
-    return "partially_filled" if record.filled_e2 else "unfilled", record.cause or record.closed_reason or "still_open"
+        return "filled", None, None
+    stage = "partially_filled" if record.filled_e2 else "unfilled"
+    return (stage, record.cause, "venue_record") if record.cause else (stage, record.closed_reason, "venue_report") if record.closed_reason else (stage, "still_open", None)
 
 
 # ---- 模型 ----

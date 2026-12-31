@@ -5,7 +5,7 @@ from decimal import Decimal
 from kqr.report import alerts as al
 from kqr.report.attribution import attribute
 from kqr.report.html import SEVERITY, Book, diverging, document, e, equity, hours, legend, percent, reliability, scaled, section, strip, table, usd, when
-from kqr.report.inputs import ALERT_KINDS, GRADES, SCENARIOS
+from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS
 
 STATE = {"valid": ("有效", "good"), "gap": ("缺口", "critical"), "resync": ("等待快照", "warning"), "maintenance": ("维护", "ink2"), "not_open": ("未开盘", "track")}
 ITEM_NAMES = {
@@ -41,6 +41,10 @@ def _alerts(book: Book, items: list[dict]) -> str:
 def _sources(book: Book, data: dict) -> None:
     for x in data["evidence"]:
         book.record("evidence", x["evidence_id"], f"证据 {x['evidence_id']}", x)
+
+
+def _reason(reason, source) -> str:
+    return "—" if reason is None else e(f"{reason}（{REASON_SOURCES[source] if source else '来源未注明'}）")
 
 
 def _run(data: dict) -> str:
@@ -133,7 +137,7 @@ def replay(data: dict) -> dict[str, str]:
     tiles = [book.tile(f"{g} 级有效占比" if g != "lost" else "失效占比", percent(sums[g] * 1_000_000 // whole if whole else None), "该档时长 ÷（三档有效 + 失效），失效含盘口失效与输入不足，留在分母", every, note) for g, note in (("C", "可复现的撮合估计"), ("B", "只报情景区间"), ("A", "只报概率表现"), ("lost", "期间不成交"))]
     failed = [c for c in data["checks"] if c["status"] == "fail"]
     tiles.append(book.tile("未通过的检查", str(len(failed)), "状态为 fail 的可复现检查数", [("evidence", c["evidence_id"]) for c in data["checks"]] or [("manifest", "run")], f"未运行 {sum(c['status'] == 'not_run' for c in data['checks'])}"))
-    funnel = [[e(STAGES[f["stage"]]), e(f["reason"] or "—"), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
+    funnel = [[e(STAGES[f["stage"]]), e(f["reason"] or "—") + (e(f"（{REASON_SOURCES[f['reason_source']]}）") if f["reason_source"] else ""), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
     status = {"pass": ("good", "通过"), "fail": ("critical", "未通过"), "not_run": ("warning", "未运行")}
     checks = [[e(c["name"]), f'<span style="color:var(--{status[c["status"]][0]})">{SEVERITY[status[c["status"]][0]][1]}</span> {status[c["status"]][1]}', e(c["detail"]), book.link(("evidence", c["evidence_id"]), "查看")] for c in data["checks"]]
     body = f'<div class="tiles">{"".join(tiles)}</div>' + _alerts(book, al.declared(data) + al.from_replay(data))
@@ -257,13 +261,13 @@ def account(data: dict) -> dict[str, str]:
         full, own = {**r["items_half"], "residual": r["residual_half"]}, [("entry", x["entry_id"]) for x in data["entries"] if (known.get(x["cause_id"]) and _market(data, x["cause_id"]) == m) or (m is None and x["cause_id"] not in known)]
         by_market.append([e(m or "未归属市场"), *(usd(full[k]) for k in shown), book.metric(f"净损益 {m or '未归属市场'}", usd(r["net_half"]), "该市场的分录净损益", own)])
     body += section("分市场归因", table(["市场", *(ITEM_NAMES[k] for k in shown), "净损益"], by_market, range(1, len(shown) + 2)))
-    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], e(o["unfilled_reason"] or "—"), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
+    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], _reason(o["unfilled_reason"], o["unfilled_reason_source"]), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
     body += section("未了结订单", table(["订单", "市场", "方向", "张数", "状态", "原因", "决策时刻"], live, (3,)), note="撤单未确认、成交未到齐与未知的订单都继续占用预留，不算撤销，也不算未成交机会。")
     missed = []
     for o in a["opportunities"]:
         src = [("order", o["order_id"])] + ([("settlement", o["settlement_id"])] if o["settlement_id"] else [])
         value = book.metric(f"未成交机会 {o['order_id']}", usd(o["half"]) if o["half"] is not None else "未知", "（结算值 − 决策时对侧价）× 未成交量，未扣费用，不计入净损益", src)
-        missed.append([book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), scaled(o["unfilled_e2"], 2), scaled(o["model_e2"], 2), e(o["reason"] or "—"), value, e(o["unknown"] or "")])
+        missed.append([book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), scaled(o["unfilled_e2"], 2), scaled(o["model_e2"], 2), _reason(o["reason"], o["reason_source"]), value, e(o["unknown"] or "")])
     body += section("未成交机会", table(["订单", "市场", "未成交张数", "其中因假设", "原因", "若按决策时报价成交（美元）", "说明"], missed, (2, 3, 5)), note="备查，不计入净损益，也未扣除费用。“因假设”指被深度折扣、参与率或此前消耗挡住，公开盘口上本来有量。")
     held = [[book.link(("position", p["market"]), p["market"]), p["side"].upper(), scaled(p["qty_e2"], 2), scaled(p["cost_e6"], 6), scaled(p["value_low_e6"], 6), scaled(p["value_high_e6"], 6), when(p["at_ns"])] for p in data["positions"]]
     body += section("未平仓", table(["市场", "方向", "张数", "成本", "可清算下界", "可清算上界", "估值时刻"], held, (2, 3, 4, 5)), note="用对侧可执行深度估值，不用中价。缺报价时上下界拉开。")
