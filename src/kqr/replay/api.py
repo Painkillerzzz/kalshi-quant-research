@@ -49,6 +49,8 @@ class Tier(StrEnum):
 
 
 class Kind(StrEnum):
+    """只含推动交易所线或账户的事件。K 线、预报、指数等只影响策略的内容不生成事件，一律经可见性查询取得。"""
+
     # 交易所线：改变撮合所见的市场
     BOOK = "book"  # 快照与增量不分：payload 是这次变化之后的完整盘口，建簿只在盘口模块做一次
     BOOK_INVALID = "book_invalid"  # exchange_at_ns 为缺口起点，available_at_ns 为发现时刻；直到下一条 BOOK 都不成交
@@ -61,13 +63,9 @@ class Kind(StrEnum):
     FUNDS_AVAILABLE = "funds_available"
     RESULT_CORRECTION = "result_correction"
     FEE_CORRECTION = "fee_correction"
-    # 只有策略线
-    BAR = "bar"  # exchange_at_ns 为收线时刻，未完成的 K 线不得生成事件
-    EXTERNAL = "external"
 
 
 ACCOUNT_ONLY = frozenset({Kind.RESULT, Kind.FUNDS_AVAILABLE, Kind.RESULT_CORRECTION, Kind.FEE_CORRECTION})
-VISIBLE_ONLY = frozenset({Kind.BAR, Kind.EXTERNAL})
 
 
 @dataclass(frozen=True)
@@ -78,7 +76,7 @@ class Event:
     source_seq: int
     kind: Kind
     entity: Entity
-    exchange_at_ns: int | None  # 来源时间；缺失时为空，不以接收时间冒充
+    exchange_at_ns: int | None  # 来源时间；缺失时为空，不以接收时间冒充，调度器只把 available_at_ns 当作上界
     exchange_precision_ns: int  # 来源时间的精度，毫秒时间戳为 1_000_000：真实时刻在 [t, t+精度) 内
     available_at_ns: int | None  # V1 已含真实接收延迟，V2 已含保守延迟，调度器都不再叠加
     tier: Tier
@@ -98,7 +96,7 @@ class Event:
             raise ValueError("缺少来源或证据标识")
         if (self.available_at_ns is None) != (self.tier is Tier.V3):
             raise ValueError("可见档位与可用时刻不符")
-        if self.exchange_at_ns is None and (self.available_at_ns is None or self.kind is Kind.BAR):
+        if self.exchange_at_ns is None and self.available_at_ns is None:
             raise ValueError("缺少可用于排序的时刻")
         object.__setattr__(self, "payload", frozen(self.payload))
 
@@ -193,6 +191,7 @@ class Strategy(Protocol):
 
     strategy_id: str
     version: str
+    config: Mapping  # 影响结果的全部设定，原样写入运行清单
 
     def decide(self, clock: Clock, state: VisibleState, account: object, params: Mapping) -> Decision: ...
 
@@ -236,7 +235,12 @@ class GateResult:
 
 
 class Venue(Protocol):
-    """模拟交易所，由撮合实现。只在交易所线上被调用，不接触策略。"""
+    """模拟交易所，由撮合实现。只在交易所线上被调用，不接触策略。传入的 at_ns 不倒退。
+
+    来源时间只到毫秒，所以事件在其精度区间结束时才无条件生效；区间内有请求到达时，由调度器决定先后。
+    """
+
+    config: Mapping  # 影响结果的全部参数，例如参与率上限与深度折扣，原样写入运行清单
 
     def on_event(self, event: Event, at_ns: int) -> Sequence[Report]: ...
 
@@ -251,7 +255,9 @@ class Venue(Protocol):
 
 
 class Account(Protocol):
-    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用。"""
+    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用，now_ns 不倒退。"""
+
+    config: Mapping  # 影响结果的全部参数，例如初始资金与限额，原样写入运行清单
 
     def view(self, now_ns: int) -> object:
         """交给策略的只读快照。"""
