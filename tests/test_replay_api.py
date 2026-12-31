@@ -151,3 +151,10 @@ def test_有效盘口原样往返且与原始字典脱钩():
     assert e.payload == book and e.payload.asks == ((5400, 200), (5600, 300))
     with pytest.raises(TypeError):
         event(payload=Book({5000: 1000}, raw, 1, 1, None, "snap", "lane"))
+
+
+def test_延迟倍数放大本方各段延迟而不动行情():
+    lat = LatencyModel(compute_ns=1, send_ns=2, report_ns=3, jitter_ns=4, feed_stress_ns=5)
+    assert lat.scaled(2) == LatencyModel(compute_ns=2, send_ns=4, report_ns=6, jitter_ns=8, feed_stress_ns=5)
+    with pytest.raises(ValueError):
+        lat.scaled(0)

@@ -5,7 +5,7 @@
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
@@ -141,6 +141,12 @@ class LatencyModel:
     def __post_init__(self):
         for name in self.__dataclass_fields__:
             _int(name, getattr(self, name), 0)
+
+    def scaled(self, multiplier: int) -> "LatencyModel":
+        """压力情景的延迟倍数。只放大本方的计算、发单、回报与抖动，行情延迟已是实测，不放大。"""
+        _int("multiplier", multiplier, 1)
+        own = {name: getattr(self, name) * multiplier for name in ("compute_ns", "send_ns", "report_ns", "jitter_ns")}
+        return replace(self, **own)
 
 
 class TiePolicy(StrEnum):
