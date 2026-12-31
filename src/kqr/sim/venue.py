@@ -85,8 +85,6 @@ class _Market:
     def apply(self, event: Event, at_ns: int) -> str | None:
         """返回使全部挂单关闭的原因。"""
         if event.kind is Kind.BOOK:
-            if not isinstance(event.payload, Book):
-                raise ValueError("BOOK 事件须携带完整盘口")
             self.book, self.book_at_ns, self.evidence_id = event.payload, at_ns, event.evidence_id
             try:
                 check_book(self.book.bids, self.book.asks)
@@ -166,8 +164,9 @@ class SimVenue:
     # Venue
 
     def on_event(self, event: Event, at_ns: int) -> Sequence[Report]:
-        ticker = self._ticker(event.entity)
-        self._advance(at_ns)
+        self._check_time(at_ns)
+        ticker = self._check_event(event)
+        self._now = at_ns
         market = self._markets.setdefault(ticker, _Market())
         out = self._sweep(ticker, market, at_ns)
         cause = market.apply(event, at_ns)
@@ -180,7 +179,7 @@ class SimVenue:
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
         ticker, body = self._ticker(submission.entity), submission.body
         self._check(submission, at_ns)
-        self._advance(at_ns)
+        self._now = at_ns
         market = self._markets.setdefault(ticker, _Market())
         out = self._sweep(ticker, market, at_ns)
         if isinstance(body, CancelRequested):
@@ -192,14 +191,17 @@ class SimVenue:
                                         Note(body.intent_id, "already_closed" if known else "unknown_order")))
         elif body.intent_id in self._records:
             # 不给终态：否则重发会让账本误释放原委托的预留
-            out.append(self._report(submission.request_id, submission.entity, at_ns, "duplicate", Note(body.intent_id)))
+            out.append(self._report(submission.request_id, submission.entity, at_ns, "duplicate",
+                                    Note(body.intent_id, None if body == self._records[body.intent_id].intent else "content_differs")))
         else:
             out += self._execute(submission, market, at_ns)
         return tuple(out)
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
-        """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。"""
+        """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。核对与提交相同，但不推进时钟。"""
         self._check(submission, at_ns)
+        for event in events:
+            self._check_event(event)
         body = submission.body
         if not isinstance(body, Intent) or body.intent_id in self._records:
             return (NO_FILL,) * (len(events) + 1)
@@ -225,20 +227,28 @@ class SimVenue:
 
     def _check(self, submission: Submission, at_ns: int) -> None:
         """接入错误直接报错，不改变任何状态；市场规则导致的拒单另给回报。"""
-        body = submission.body
+        self._check_time(at_ns)
+        body, ticker = submission.body, self._ticker(submission.entity)
         if not isinstance(body, (Intent, CancelRequested)):
             raise ValueError(f"不支持的请求: {type(body).__name__}")
         if body.environment not in ORDER_ENVIRONMENTS:
             raise ValueError(f"模拟交易所不接受 {body.environment} 环境的请求")
-        if isinstance(body, Intent) and body.market.ticker != submission.entity[1]:
+        known = self._records.get(body.intent_id)
+        if isinstance(body, Intent) and body.market.ticker != ticker or known and known.intent.market.ticker != ticker:
             raise ValueError("请求的市场与委托不一致")
         if isinstance(body, Intent) and at_ns < body.decided_at_ns:
             raise ValueError(f"委托在决策之前到达: {at_ns} < {body.decided_at_ns}")
 
-    def _advance(self, at_ns: int) -> None:
+    def _check_time(self, at_ns: int) -> None:
+        if type(at_ns) is not int:
+            raise ValueError(f"时刻须为整数: {at_ns!r}")
         if self._now is not None and at_ns < self._now:
             raise ValueError(f"时间倒退: {at_ns} < {self._now}")
-        self._now = at_ns
+
+    def _check_event(self, event: Event) -> str:
+        if event.kind is Kind.BOOK and not isinstance(event.payload, Book):
+            raise ValueError("BOOK 事件须携带完整盘口")
+        return self._ticker(event.entity)
 
     def _due(self, ticker: str, market: _Market, at_ns: int) -> list[tuple[str, str]]:
         if not market.resting:

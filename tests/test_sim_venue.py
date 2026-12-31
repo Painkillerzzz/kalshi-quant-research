@@ -1,5 +1,7 @@
 """模拟交易所：委托到达、盘口与市场状态变化、撤单与查单。全部为合成数据。"""
 
+import copy
+
 import pytest
 
 from kqr.book.types import Book, PublicTrade
@@ -369,6 +371,60 @@ def test_决策之前到达的委托被拒且不留痕_决策时刻起正常评�
     assert v.record("o1") is None and v.record("old").closed_reason is None
     assert v.preview(early, [], 101) == ((200, -200 * 5400),)
     assert fills(v.on_submission(early, 101)) == [(5400, 200)]
+
+
+def snapshot_state(v):
+    markets = {t: vars(m) | {"consumed": vars(m.consumed)} for t, m in v._markets.items()}
+    return copy.deepcopy((v._now, markets, v._records, v._report_count, v._exec_seq))
+
+
+def test_时间倒退时提交与试算都被拒_当前时刻可重复试算且不改状态():
+    v = ready(gtc="rest")
+    v.on_submission(order("old", tif="gtc", limit=5300, count=10), 5)
+    v.on_event(book(110, asks=F1), 110)
+    sub, before = order(count=200, decided=90), snapshot_state(v)
+    for call in (lambda: v.preview(sub, [], 100), lambda: v.preview(sub, [book(111)], 109), lambda: v.on_submission(sub, 100),
+                 lambda: v.preview(cancel("old"), [], 100), lambda: v.on_submission(cancel("old"), 100)):
+        with pytest.raises(ValueError):
+            call()
+    assert v.preview(sub, [], 110) == v.preview(sub, [], 110) == ((200, -200 * 5400),)
+    assert v.preview(sub, [], 500) == ((200, -200 * 5400),)  # 试算较晚时刻也不推进时钟
+    assert snapshot_state(v) == before
+    assert fills(v.on_submission(sub, 110)) == [(5400, 200)]
+
+
+@pytest.mark.parametrize("bad", [event(Kind.BOOK, 50), book(50, entity=("prod", T))])
+def test_非法事件在提交与试算中都报错且不改状态(bad):
+    v = ready()
+    before = snapshot_state(v)
+    for call in (lambda: v.on_event(bad, 50), lambda: v.preview(order(), [bad], 50)):
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
+
+
+@pytest.mark.parametrize("at", [5.0, True, None])
+def test_时刻须为严格整数(at):
+    v = ready()
+    for call in (lambda: v.on_event(book(6), at), lambda: v.on_submission(order(), at), lambda: v.preview(order(), [], at)):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_撤单发到别的市场时报错_不谎称已关闭():
+    v = ready(gtc="rest")
+    v.on_submission(order(tif="gtc"), 5)
+    with pytest.raises(ValueError):
+        v.on_submission(Submission("c1", ("synthetic", "SYN-B"), CancelRequested("replay", "o1", "x")), 6)
+    assert v.record("o1").open_e2 == 200
+
+
+def test_同一标识换了内容仍不成交_但写明内容不同():
+    v = ready()
+    v.on_submission(order(count=100), 5)
+    out = v.on_submission(order(count=50), 6)
+    assert kinds(out) == ["duplicate"] and out[0].body.cause == "content_differs"
+    assert v.on_submission(order(count=100), 7)[0].body.cause is None
 
 
 def test_请求的市场须与委托一致():
