@@ -7,7 +7,9 @@
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from itertools import pairwise
 
+from kqr.core.bounds import Seen, bounds
 from kqr.replay.api import ACCOUNT_ONLY, Entity, Event, Kind, Tier
 
 
@@ -35,28 +37,25 @@ def exchange_line(streams: dict[str, list[Event]], reverse: bool, stats: Counter
     names = list(streams)[::-1] if reverse else list(streams)
     for rank, name in enumerate(names):
         rows = [e for e in streams[name] if e.kind not in ACCOUNT_ONLY]
-        spans, latest = [], None
-        for e in reversed(rows):  # 后一条的上界也是前一条的上界
-            at, width = (e.available_at_ns, 1) if e.exchange_at_ns is None else (e.exchange_at_ns, e.exchange_precision_ns)
-            latest = (at, at + width) if latest is None else (min(latest[0], at), min(latest[1], at + width))
-            spans.append(latest)
-        floor, blind = None, True  # blind：此前没有盘口，或已断档
-        for e, (known, until) in zip(rows, reversed(spans), strict=True):
+        given = {e.earliest_ns is not None for e in rows}
+        if len(given) > 1:
+            raise ValueError(f"{name} 只有部分事件给出时刻范围")
+        effect = {Kind.BOOK: "book", Kind.BOOK_INVALID: "invalid"}
+        spans = (
+            [(e.earliest_ns, e.settled_ns) for e in rows]
+            if True in given
+            else bounds(Seen(e.exchange_at_ns, e.exchange_precision_ns, e.available_at_ns, effect.get(e.kind)) for e in rows)
+        )
+        if any(b[0] < a[0] or b[1] < a[1] for a, b in pairwise(spans)):
+            raise ValueError(f"{name} 给出的时刻范围与次序矛盾")
+        for e, (earliest, settled) in zip(rows, spans, strict=True):
             if e.exchange_at_ns is None:
                 stats["untimed_events"] += 1
-                # 断档期间不成交：恢复用的快照只在有证据存在时才算有，不能借“先后未知”提前到缺口之内
-                earliest = known if blind else floor
             else:
-                earliest = e.exchange_at_ns
-                if e.available_at_ns is not None and e.available_at_ns < earliest:
+                if e.exchange_at_ns < earliest:  # 与次序矛盾，已顺延
+                    stats["time_regressions"] += 1
+                if e.available_at_ns is not None and e.available_at_ns < e.exchange_at_ns:
                     stats["available_before_source_time"] += 1
-            if floor is not None and earliest < floor:
-                stats["time_regressions"] += 1
-                earliest = floor
-            floor = earliest
-            blind = e.kind is Kind.BOOK_INVALID or blind and e.kind is not Kind.BOOK
-            # 序号与来源时间矛盾时，以序号为准顺延
-            settled = max(until, earliest + 1, out[-1].settled_ns if out and out[-1].event.stream == name else until)
             out.append(Placed(e, earliest, settled, rank))
     out.sort(key=lambda p: (p.settled_ns, p.rank, p.event.source_seq))
     return out
@@ -104,4 +103,4 @@ def book_events(entity: Entity, changes: Iterable) -> Iterator[Event]:
     """盘口模块 exchange_changes 的逐条转换。它只来自前向录制，所以档位恒为 V1。"""
     for c in changes:
         kind, payload = (Kind.BOOK, c.book) if c.book is not None else (Kind.BOOK_INVALID, {"cause": c.cause})
-        yield Event(f"book:{entity[1]}", c.seq, kind, entity, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, Tier.V1, c.evidence_id, payload)
+        yield Event(f"book:{entity[1]}", c.seq, kind, entity, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, Tier.V1, c.evidence_id, payload, c.earliest_ns, c.settled_ns)

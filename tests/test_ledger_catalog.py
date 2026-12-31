@@ -1,0 +1,199 @@
+"""合约目录的费率表直接接到账本：公告 → 费率区间 → 报价、预留、成交。均为合成公告。"""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from kqr.catalog.fees import FeeTable
+from kqr.core.visibility import Answer
+from kqr.ledger.book import Book
+from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of
+from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
+from test_fees import SCHEDULE, T0, H, Polls
+
+ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
+HALF = ("a", "quadratic", 0.5, 3 * H)  # 有效期中间乘数由 1 降为 0.5
+
+
+def terms(polls, start=START, end=END, decided=START, schedule=SCHEDULE, precision=100, series="SYN"):
+    return terms_as_of(FeeTable(polls.rows, schedule), ENV, series, "SYN-E", start, end, decided, precision)
+
+
+def intent(tif="ioc", start=START, end=END):
+    return Intent(ENV, "O1", "S", MarketRef("SYN-E-A", "SYN-E", "SYN", 0, 1, "binary_1usd"), "yes", 5500, 400, tif, start, end, ("sig",), None)
+
+
+def funded():
+    b = Book(ENV, 100, True)
+    b.apply(CashMove(ENV, "D", "external_flow", 0, 100_000_000, "ev"), T0)
+    return b
+
+
+def test_announced_change_splits_the_window_and_is_reserved_at_the_higher_rate():
+    fees = terms(Polls().quiet(H).quiet(2 * H, HALF))
+    assert [(t.effective_from_ns, t.effective_to_ns, float(t.taker_rate)) for t in fees] == [(T0 + H, T0 + 3 * H, 0.07), (T0 + 3 * H, None, 0.035)]
+    b, i = funded(), intent()
+    quoted = b.quote(i, fees)
+    assert b.apply(Reserve(i, fees, False, "ev"), START).status == "applied"
+    # 4 × 0.55，费用 0.07 × 4 × 0.55 × 0.45，缓冲 401 步
+    assert quoted == b.order("O1").reserved_e6 == 2_200_000 + 69_300 + 40_100
+    # 换费率后成交，按成交时刻那一段计费，不算异常
+    late = T0 + 3 * H
+    (fee,) = terms(Polls().quiet(H).quiet(2 * H, HALF), late, late, late)
+    assert b.apply(FillBooking(Fill(ENV, "F1", "O1", "SYN-E-A", "yes", 5500, 400, "taker", late, 1, "ev"), fee), late).status == "applied"
+    assert b.postings()["F1"].trade_fee_e6 == 34_650 and not b.incidents() and not any("fee" in x for x in b.certification_issues())
+
+
+def test_change_announced_after_the_decision_is_not_used():
+    p = Polls().quiet(H).quiet(2 * H + 1, HALF)
+    assert [float(t.taker_rate) for t in terms(p)] == [0.07]
+    assert [float(t.taker_rate) for t in terms(p, decided=START + 1)] == [0.07, 0.035]
+
+
+def test_doubtful_fees_can_be_computed_but_never_certified():
+    fees = terms(Polls().quiet(H), schedule=replace(SCHEDULE, confirmed_series=frozenset()))
+    b = funded()
+    assert b.apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+    assert b.certification_issues()[0] == f"scenario_fee: {fees[0].fee_version_id}"
+
+
+@pytest.mark.parametrize("polls", [
+    Polls(),  # 没有任何公告
+    Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H)),  # 后半段费用类型不支持
+    Polls().quiet(H).quiet(2 * H, HALF, ("b", "quadratic", 2, 3 * H)),  # 同一时刻两条公告互相矛盾
+])  # fmt: skip
+def test_any_unknown_stretch_leaves_no_terms_and_no_order(polls):
+    fees, b = terms(polls), funded()
+    assert fees == () and not covers_window(fees, START, END)
+    assert b.apply(Reserve(intent(), fees, False, "ev"), START).reason == "unknown_fee" and b.shard(0).reserved_e6 == 0
+
+
+def test_window_before_the_first_known_statement_is_unknown():
+    assert terms(Polls().quiet(H), start=T0 + H - 1) == () and terms(Polls().quiet(H), start=T0 + H) != ()
+
+
+def test_unproven_maker_multiplier_allows_taker_orders_only():
+    p = Polls().quiet(H)
+    p.series(2 * H, "quadratic_with_maker_fees")
+    fees = terms(p)
+    assert fees[0].maker_rate is None
+    assert funded().apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+    assert funded().apply(Reserve(intent("gtc"), fees, False, "ev"), START).reason == "unknown_fee"
+
+
+def test_rate_that_returns_to_an_earlier_value_shares_its_version_without_conflict():
+    p = Polls().quiet(H).quiet(2 * H, HALF, ("b", "quadratic", 1, 3 * H + 10**9))
+    fees = terms(p)
+    assert len(fees) == 3 and fees[0].fee_version_id == fees[2].fee_version_id != fees[1].fee_version_id
+    assert funded().apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+
+
+def test_segments_carry_the_announcement_behind_each_rate():
+    p = Polls().quiet(H).quiet(2 * H, HALF)
+    table = FeeTable(p.rows, SCHEDULE)
+    got = fee_segments_as_of(table, ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert tuple(s.terms for s in got) == terms(p)
+    for s in got:  # 与逐刻直接查询同源
+        a = table.fee_as_of(ENV, "SYN", "SYN-E", max(s.terms.effective_from_ns, START), START)
+        assert (s.evidence_id, s.available_at_ns, s.status_reason) == (a.evidence_id, a.available_at_ns, None)
+    assert [s.available_at_ns - T0 for s in got] == [H, 2 * H] and len({s.evidence_id for s in got}) == 2
+    assert all(s.decided_at_ns == START for s in got)
+
+
+def test_same_rate_from_another_announcement_keeps_its_own_evidence():
+    """数值相同而来源不同，费率版本号相同，证据与知晓时刻不同。"""
+    late = Polls().quiet(H + 1)
+    late.rows = [r | {"raw_ref": f"other-{r['raw_ref']}"} for r in late.rows]
+    a, b = (fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)[0] for p in (Polls().quiet(H), late))
+    assert a.terms.fee_version_id == b.terms.fee_version_id and a.terms.taker_rate == b.terms.taker_rate
+    assert (a.evidence_id, a.available_at_ns) != (b.evidence_id, b.available_at_ns) and a.terms.effective_from_ns != b.terms.effective_from_ns
+
+
+def test_doubtful_segment_says_why_and_unknown_window_gives_nothing():
+    (s,) = fee_segments_as_of(FeeTable(Polls().quiet(H).rows, replace(SCHEDULE, confirmed_series=frozenset())), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.terms.status, s.status_reason) == ("scenario", "series_not_confirmed")
+    gone = Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H))
+    assert fee_segments_as_of(FeeTable(gone.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
+
+
+def test_each_segment_is_queried_exactly_once():
+    calls = []
+
+    class Query:
+        def fee_as_of(self, *a):
+            calls.append(a)
+            return FeeTable(Polls().quiet(H).quiet(2 * H, HALF).rows, SCHEDULE).fee_as_of(*a)
+
+    assert len(fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)) == len(calls) == 2
+
+
+@pytest.mark.parametrize("patch,version", [
+    ({"evidence_id": None}, {}),
+    ({"evidence_id": ""}, {}),
+    ({"available_at_ns": None}, {}),
+    ({"available_at_ns": START + 1}, {}),  # 晚一纳秒才可知
+    ({"available_at_ns": True}, {}),
+    ({"available_at_ns": -1}, {}),
+    ({"available_at_ns": float(START)}, {}),
+    ({"value": None}, {}),
+    ({"tier": "V3"}, {}),  # V3 没有可证的可见时间，所填时刻是伪造的（G3-FEE-08）
+    ({"tier": "V3", "available_at_ns": None}, {}),
+    ({"tier": None}, {}),
+    ({"tier": "V9"}, {}),
+    ({"tier": ["V1"]}, {}),
+    ({}, {"status": "certified"}),
+    ({}, {"scope_ticker": "OTHER"}),
+    ({}, {"scope": "event"}),  # 事件层却给出系列代码
+    ({}, {"scope": "market"}),
+    ({}, {"effective_from_ns": START + 1}),  # 所给区间不含所问时刻
+    ({}, {"effective_to_ns": START}),
+])  # fmt: skip
+@pytest.mark.parametrize("read", [fee_segments_as_of, terms_as_of])
+def test_answer_that_breaks_the_query_contract_is_refused_loudly(read, patch, version):
+    """换用别的查询实现时，不合约定的答案不得当作费率，也不得悄悄当作“未知”（G3-FEE-07）。"""
+
+    class Query:
+        def fee_as_of(self, *a):
+            good = FeeTable(Polls().quiet(H).rows, SCHEDULE).fee_as_of(*a)
+            fake = SimpleNamespace(**vars(good) | {"value": replace(good.value, **version)} | patch)
+            return fake
+
+    with pytest.raises(ValueError, match="费率答案"):
+        read(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+
+
+def test_answer_known_exactly_at_the_decision_is_accepted():
+    p = Polls().quiet(H).quiet(2 * H, HALF)
+    assert [s.available_at_ns for s in fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)][-1] == START
+
+
+@pytest.mark.parametrize("read", [fee_segments_as_of, terms_as_of])
+@pytest.mark.parametrize("patch", [{"tier": "V3"}, {"evidence_id": None}, {"available_at_ns": START + 1}])
+def test_one_bad_answer_in_a_later_segment_spoils_the_whole_window(read, patch):
+    class Query:
+        def fee_as_of(self, env, series, event, at, decided):
+            a = FeeTable(Polls().quiet(H).quiet(2 * H, HALF).rows, SCHEDULE).fee_as_of(env, series, event, at, decided)
+            return a if at < T0 + 3 * H else SimpleNamespace(**vars(a) | patch)
+
+    with pytest.raises(ValueError, match="费率答案"):
+        read(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+
+
+@pytest.mark.parametrize("tier", ["V1", "V2"])
+def test_trusted_tier_is_carried_with_the_segment(tier):
+    class Query:
+        def fee_as_of(self, *a):
+            return replace(FeeTable(Polls().quiet(2 * H).rows, SCHEDULE).fee_as_of(*a), tier=tier)
+
+    (s,) = fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.tier, s.available_at_ns) == (tier, START)  # 恰在决策时刻可知
+
+
+@pytest.mark.parametrize("reason", ["not_yet_available", "conflict", "unsupported"])
+def test_unavailable_answer_stays_unavailable_whatever_else_it_carries(reason):
+    class Query:
+        def fee_as_of(self, *_):
+            return Answer(None, reason, evidence_id="e", available_at_ns=START, tier="V1")
+
+    assert fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == terms_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
