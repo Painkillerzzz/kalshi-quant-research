@@ -854,3 +854,18 @@ def test_quote_and_reserve_agree_when_the_rate_changes_at_the_edge(ends):
         b, r = book(deposit()), reserve("O1", fees=order)
         quoted = b.quote(r.intent, order)
         assert feed(b, r)[0].status == "applied" and quoted == b.order("O1").reserved_e6 == alone
+
+
+@pytest.mark.parametrize("fees", [(FEES,), rates(500, 500, "0.14")], ids=["单段", "跨版本"])
+@pytest.mark.parametrize("wrap", [iter, list, lambda x: (t for t in x)], ids=["迭代器", "列表", "生成器"])
+def test_quote_reads_the_fees_once(fees, wrap):
+    """只能读一次的输入不得被当成零费率（G3-QUOTE-01）。"""
+    b, r = book(deposit()), reserve("O1", fees=fees)
+    quoted = b.quote(r.intent, wrap(fees))
+    feed(b, r)
+    assert quoted == b.order("O1").reserved_e6 > 4 * 550_000 + 4 * 10_000
+
+
+def test_quote_detects_conflicting_rates_from_an_iterator():
+    with pytest.raises(FeeUnknown):
+        book(deposit()).quote(reserve("O1").intent, iter((EARLY, LATE)))

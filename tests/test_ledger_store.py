@@ -266,6 +266,8 @@ def test_correction_after_released_cash_was_spent_stops_the_run_for_good(path):
     stored = conn.execute("SELECT * FROM ledger_facts ORDER BY seq").fetchall(), rows(conn)
     assert json.loads(stored[0][-1][2]) == encode(fix) and stored[0][-1][3] == "failed"  # 修订本身已留存
     for _ in range(2):
+        conn.close()
+        conn = connect(path)  # 关闭再打开，不沿用原连接（G3-RESTART-01）
         s = LedgerStore(conn, ENV, 100, True)
         assert s.book.certification_issues() == [f"failed: 分户 2 可用现金为负: {left - need}"]
         for fact in (fix, reserve("O3", m=market("SYN-C"), count=1), deposit(mid="D9"), fill("F1", "O1")):
@@ -274,3 +276,4 @@ def test_correction_after_released_cash_was_spent_stops_the_run_for_good(path):
         with pytest.raises(BookFailed):
             s.book.quote(reserve("O3").intent, reserve("O3").fees)
     assert (conn.execute("SELECT * FROM ledger_facts ORDER BY seq").fetchall(), rows(conn)) == stored
+    assert [row[3] for row in stored[0]].count("failed") == 1
