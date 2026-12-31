@@ -280,6 +280,19 @@ def test_a_copy_with_a_long_tail_is_a_conflict(check, frozen, swap, key):
     assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
 
 
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+@pytest.mark.parametrize("tail", [".", "..0"])
+@pytest.mark.parametrize("copies", ["only", "after", "before"])
+def test_a_malformed_number_is_never_tidied_into_a_valid_one(check, frozen, key, tail, copies):
+    """在正常数值后多写一点东西：单独出现时不可用，与正常副本并存时是冲突，都不得算作比过。"""
+    a, *rest = (contract(e) for e in ENDS)
+    odd = {**a, key: f"{Decimal(str(a[key])):.2f}{tail}"}
+    code, out, _ = check({"only": [odd, *rest], "after": [[a, *rest], [odd]], "before": [[odd], [a, *rest]]}[copies], *frozen)
+    assert (code, out["compared"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, False, None)
+    assert (out["unusable"], out["skipped"]) == (({"unexpected_precision": 1}, {}) if copies == "only" else ({}, {"published_conflict": 1}))
+
+
 @pytest.mark.parametrize("digits", [6, 28])
 @pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
 def test_trailing_zeros_do_not_make_another_value(check, digits, key):
@@ -290,7 +303,7 @@ def test_trailing_zeros_do_not_make_another_value(check, digits, key):
 
 @pytest.mark.parametrize(("value", "text"), [
     (None, ""), ("60000.00", "60000"), ("60000", "60000"), (60000, "60000"), ("0.10", "0.1"), (Decimal("60000.10" + LONG), "60000.10" + LONG), (Decimal("6E+4"), "60000"),
-    ("6E4", "6E4"), ("60000.", "60000."), (" 60000.10", " 60000.1"), ("x.0", "x"), (True, "True"),
+    ("6E4", "6E4"), ("60000.", "60000."), ("60000.10.", "60000.10."), ("60000..0", "60000..0"), (" 60000.10", " 60000.10"), ("60000.10\n", "60000.10\n"), ("1_0.10", "1_0.10"), ("x.0", "x.0"), (".10", ".10"), (True, "True"), ([1.0], "[1.0]"),
 ])  # fmt: skip
 def test_numbers_are_compared_as_text(value, text):
     assert tool.number(value) == text

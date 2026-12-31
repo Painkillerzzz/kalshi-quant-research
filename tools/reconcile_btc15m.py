@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
-from kqr.core.canonical import utc_ns  # noqa: E402
+from kqr.core.canonical import FIXED, utc_ns  # noqa: E402
 from kqr.external.cfbench_history import HOUR, read  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
@@ -44,10 +44,10 @@ def second(text) -> int | None:
 def number(value) -> str:
     """公布数字的原文，只去掉小数末尾的零；60000 与 60000.00 是同一个值。
 
-    按文本处理，不用 Decimal 运算：运算先舍入到上下文精度，超长的非零尾数会在核对之前消失。写法不合规的由复算判为不可用。
+    按文本处理，不用 Decimal 运算：运算先舍入到上下文精度，超长的非零尾数会在核对之前消失。先认出整段是合规的定点文本才去零，其余原样保留，由复算判为不可用。
     """
     text = "" if value is None else format(value, "f") if isinstance(value, Decimal) else str(value)
-    return text.rstrip("0").rstrip(".") if text.partition(".")[2] else text
+    return text.rstrip("0").rstrip(".") if FIXED.fullmatch(text) and "." in text else text
 
 
 def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
