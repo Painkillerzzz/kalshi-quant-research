@@ -42,11 +42,16 @@ def _iso_ms(text: str) -> int:
     return int(whole.replace(microsecond=0).timestamp()) * 1000 + whole.microsecond // 1000
 
 
+def may_trade(rec: dict) -> bool:
+    """推送帧是否可能是成交。其余帧不必解析。"""
+    return rec["kind"] == "ws_frame" and ('"trade"' in rec["raw"] or "\\u" in rec["raw"])
+
+
 def _from_record(rec: dict):
     if rec["kind"] == "rest_page" and rec["path"] in ("/markets/trades", "/historical/trades"):
         for t in loads(rec["raw"])["trades"]:
             yield _identified(t["trade_id"], t["ticker"], t), _fact(t, t["ticker"], _iso_ms(t["created_time"]))
-    elif rec["kind"] == "ws_frame" and ('"trade"' in rec["raw"] or "\\u" in rec["raw"]):  # 其余帧不可能是成交，不必解析
+    elif may_trade(rec):
         try:
             msg = loads(rec["raw"])
         except ValueError:

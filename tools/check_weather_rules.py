@@ -41,7 +41,7 @@ LIVE, PAST = "/markets", "/historical/markets"
 def reports(text: str, location: str, zone: ZoneInfo) -> tuple[dict[date, list[tuple[datetime, bool, str, bool]]], int]:
     """气候日 → 按签发时刻排序的 (签发时刻, 是否正式, 最高温原文, 是否更正)。认不出的份数另计。
 
-    签发时刻取报头的 UTC 日时，更正版会沿用正文里的旧时刻。正式指正文写 YESTERDAY 且在气候日之后签发；写 TODAY 且当天签发的是初步报告；其余组合不猜。
+    签发时刻取报头的 UTC 日时，更正版会沿用正文里的旧时刻。正式指正文写 YESTERDAY 且在气候日之后签发；写 TODAY 且在站点当地当天签发的是初步报告；其余组合不猜。
     """
     out, unreadable = defaultdict(list), 0
     for part in re.split(r"(?m)^(?=CDUS\d\d )", text)[1:]:
@@ -55,7 +55,8 @@ def reports(text: str, location: str, zone: ZoneInfo) -> tuple[dict[date, list[t
             issued = next(d for d in (near + timedelta(n) for n in range(-1, 8)) if d.day == int(head[1]))
             at = datetime.combine(issued, time(int(head[2]), int(head[3])), UTC)
             formal = high[1] == "YESTERDAY"
-            if formal != (at.astimezone(zone).date() > climate):
+            local = at.astimezone(zone).date()
+            if not (local > climate if formal else local == climate):
                 raise ValueError
         except (TypeError, ValueError, KeyError, StopIteration):
             unreadable += 1

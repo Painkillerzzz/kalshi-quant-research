@@ -238,6 +238,16 @@ def test_a_final_value_taken_from_a_later_correction_is_a_contradiction():
     assert out["status"] == "contradicted" and out["contradictions"] == {"differs_from_first_formal": ["2030-07-02"]}
 
 
+@pytest.mark.parametrize(("at", "seen_as"), [
+    ((DAYS[1] - timedelta(1), "2030"), 1), ((DAYS[1], "0359"), 1),  # 前一天签发；UTC 已到当天而当地还是前一天
+    ((DAYS[1], "0401"), 0), ((DAYS[1] + timedelta(1), "0359"), 0),  # 当地当天的首尾
+    ((DAYS[1] + timedelta(1), "0401"), 1),
+])  # fmt: skip
+def test_a_report_for_today_must_be_issued_on_that_local_day(at, seen_as):
+    out = check(reports=[*texts(), product(DAYS[1], 70, formal=False, at=at)])
+    assert (out["status"], out["gaps"]) == (("incomplete", {"unreadable_reports": 1}) if seen_as else ("complete", {}))
+
+
 def test_two_different_first_reports_of_the_same_moment_are_ambiguous():
     assert check(reports=[*texts(), product(DAYS[0], 85, mark=" CCA")])["gaps"] == {"first_formal_ambiguous": ["2030-07-01"]}
 
