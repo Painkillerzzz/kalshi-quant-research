@@ -1,0 +1,145 @@
+"""账本落盘：与调用方同一事务，重启逐字节重建，单写。"""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from kqr.ledger.book import BookFailed
+from kqr.ledger.store import LedgerStore, connect, transaction
+from kqr.ledger.types import CashMove
+from test_ledger_book import ENV, USD, closed, deposit, fill, market, reserve, settle
+
+FACTS = [deposit(), reserve("O1"), fill("F2", "O1", 5500, 100, at=101), fill("F1", "O1", 5400, 200, at=100), closed("O1", 300)]
+
+
+def rows(conn):
+    return [r[0] for r in conn.execute("SELECT body FROM ledger_entries ORDER BY seq")]
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "ledger.sqlite"
+
+
+def fill_up(conn, facts=FACTS):
+    s = LedgerStore(conn, ENV, 100, True)
+    for i, f in enumerate(facts):
+        with transaction(conn):
+            s.apply(f, s.book.last_at_ns + 1)
+    return s
+
+
+def test_reopen_rebuilds_identical_state(path):
+    conn = connect(path)
+    s = fill_up(conn)
+    want, journal = s.book.snapshot(), rows(conn)
+    conn.close()
+    conn = connect(path)
+    again = LedgerStore(conn, ENV, 100, True)
+    assert again.book.snapshot() == want and rows(conn) == journal
+    assert [json.loads(r) for r in journal] == [e.to_row() for e in again.book.entries]
+    with transaction(conn):
+        assert again.apply(FACTS[2], 99).status == "duplicate"
+    assert rows(conn) == journal
+
+
+def test_reservation_commits_or_rolls_back_with_the_callers_own_rows(path):
+    conn = connect(path)
+    conn.execute("CREATE TABLE oms(intent_id TEXT)")
+    s = LedgerStore(conn, ENV, 100, True)
+    with transaction(conn):
+        s.apply(deposit(), 1)
+    with pytest.raises(RuntimeError, match="落盘前"), transaction(conn):
+        conn.execute("INSERT INTO oms VALUES('O1')")
+        s.apply(reserve("O1"), 2)
+        raise RuntimeError("落盘前崩溃")
+    # 内存已经超前，必须拒绝继续使用
+    with pytest.raises(RuntimeError, match="回滚"):
+        s.apply(reserve("O2"), 3)
+    s = LedgerStore(conn, ENV, 100, True)
+    assert s.book.order("O1") is None and s.book.shard(2).reserved_e6 == 0
+    assert conn.execute("SELECT count(*) FROM oms").fetchone() == (0,)
+
+
+def test_apply_outside_a_transaction_is_refused(path):
+    conn = connect(path)
+    s = LedgerStore(conn, ENV, 100, True)
+    with transaction(conn):
+        s.apply(deposit(), 1)
+    with pytest.raises(RuntimeError, match="事务"):
+        s.apply(reserve("O1"), 2)
+    assert s.book.order("O1") is None
+
+
+@pytest.mark.parametrize("config", [("paper", 100, True), (ENV, 10_000, True), (ENV, 100, False)])
+def test_configuration_cannot_change_under_an_existing_ledger(path, config):
+    conn = connect(path)
+    fill_up(conn)
+    with pytest.raises(ValueError, match="配置"):
+        LedgerStore(conn, *config)
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE ledger_entries SET body = replace(body, '1080000', '1080001')",
+    "DELETE FROM ledger_entries WHERE seq = (SELECT max(seq) FROM ledger_entries)",
+    "DELETE FROM ledger_facts WHERE seq = 2",
+])
+def test_history_is_append_only_and_tampering_is_detected(path, sql):
+    conn = connect(path)
+    fill_up(conn)
+    with pytest.raises(sqlite3.IntegrityError, match="只追加"):
+        conn.execute(sql)
+    conn.rollback()
+    for t in ("ledger_entries", "ledger_facts"):
+        for op in ("update", "delete"):
+            conn.execute(f"DROP TRIGGER {t}_{op}")
+    conn.execute(sql)
+    conn.commit()
+    with pytest.raises(BookFailed, match="不一致"):
+        LedgerStore(conn, ENV, 100, True)
+
+
+def test_failed_run_stays_failed_after_reopen(path):
+    conn = connect(path)
+    s = fill_up(conn, [deposit(2_309_300), reserve("O1"), fill("F1", "O1", 5500, 400), closed("O1", 400), *settle(10_000),
+                       reserve("O2", m=market("SYN-B"), limit=9000, count=430), settle(0, rev=1)[0]])
+    with pytest.raises(BookFailed), transaction(conn):
+        s.apply(settle(0, rev=1)[1], s.book.last_at_ns + 1)
+    again = LedgerStore(conn, ENV, 100, True)
+    assert again.book.failed and again.book.certification_issues()
+    with pytest.raises(BookFailed), transaction(conn):
+        again.apply(deposit(mid="D9"), 10**6)
+
+
+def test_second_writer_process_is_refused(path):
+    conn = connect(path)
+    fill_up(conn)
+    code = f"import sys; sys.path.insert(0, {str(Path(__file__).parents[1] / 'src')!r}); from kqr.ledger.store import connect; connect({str(path)!r})"
+    got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert got.returncode and "locked" in got.stderr
+
+
+def test_kill_mid_transaction_keeps_only_committed_facts(path):
+    code = f"""
+import os, sys
+sys.path[:0] = [{str(Path(__file__).parents[1] / 'src')!r}, {str(Path(__file__).parent)!r}]
+from test_ledger_store import *
+conn = connect({str(path)!r})
+s = fill_up(conn, FACTS[:2])
+conn.execute("BEGIN IMMEDIATE")
+s.apply(FACTS[2], 50)
+os._exit(9)
+"""
+    assert subprocess.run([sys.executable, "-c", code], timeout=30).returncode == 9
+    s = LedgerStore(connect(path), ENV, 100, True)
+    assert s.book.order("O1").booked_e2 == 0 and s.book.order("O1").reserved_e6 == 2_309_300
+
+
+def test_large_deposit_stays_exact(path):
+    conn = connect(path)
+    s = fill_up(conn, [CashMove(ENV, "D", "external_flow", 0, 10**12 * USD, "ev")])
+    assert s.book.shard(0).available_e6 == 10**18
