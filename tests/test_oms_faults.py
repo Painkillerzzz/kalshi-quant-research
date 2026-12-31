@@ -346,7 +346,7 @@ def test_failed_ledger_is_committed_and_halts_but_still_cancels(w):
     db = w.oms.store.db
 
     def fail(*_):
-        db.execute("INSERT INTO fa_fills VALUES ('marker','SYN-A','{}')")
+        db.execute("INSERT OR IGNORE INTO fa_fills VALUES ('marker','SYN-A','{}')")
         raise AccountFailed("identity broken")
 
     good = w.venue.trade("X1", 400)
