@@ -3,12 +3,12 @@
 import hashlib
 import importlib.util
 import json
+import sys
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
 
 import pytest
 from test_rules import SERIES, fp, high
@@ -19,7 +19,6 @@ spec = importlib.util.spec_from_file_location("check_weather_rules", Path(__file
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
-EAST = ZoneInfo("America/New_York")
 DAYS = [date(2030, 7, 1) + timedelta(n) for n in range(4)]
 FINAL = dict(zip(DAYS, (79, 80, 81, 84), strict=True))  # 低于 80；80 至 81；82 至 83；高于 83。各落在边界一侧或边界上
 
@@ -86,12 +85,13 @@ def paged(rows):
 def registered(monkeypatch):
     weather = next(a for a in APPROVALS if a.series_ticker == "KXHIGHNY")
     rule = replace(weather.rule, climate_code="CLITST", station="KTST")
+    monkeypatch.setitem(tool.ZONES, "KTST", "America/New_York")
     monkeypatch.setattr(tool, "APPROVALS", tuple(replace(weather, series_ticker="SYNHIGH", template_fingerprint=f, rule=rule) for f in sorted({fp(m) for m in markets()})))
 
 
 def check(rows=None, reports=None, observed=None, first=DAYS[0], last=DAYS[-1], pages=None):
     pages = paged(markets() if rows is None else rows) if pages is None else pages
-    return tool.check("SYNHIGH", SERIES, pages, tool.utc_ns(CUTOFF), "".join(texts() if reports is None else reports), obs() if observed is None else observed, EAST, first, last)
+    return tool.check("SYNHIGH", SERIES, pages, tool.utc_ns(CUTOFF), "".join(texts() if reports is None else reports), obs() if observed is None else observed, first, last)
 
 
 def test_complete_evidence_covers_the_boundary_and_both_sides():
@@ -269,6 +269,38 @@ def test_missing_observations_are_a_gap():
     assert check(observed=obs(skip={(DAYS[0], h) for h in range(5)}))["gaps"] == {"observations_incomplete": ["2030-07-01"]}
 
 
+def moved(start):
+    """把四天的合成样本整体移到另一个日期，返回 (合约, 日报, 观测) 的取法。"""
+    return [start + timedelta(n) for n in range(4)]
+
+
+@pytest.mark.parametrize(("start", "summer"), [(date(2030, 1, 7), 0), (date(2030, 11, 1), 3), (date(2030, 3, 8), 2), (date(2030, 7, 1), 4)])
+def test_days_with_two_different_boundaries_need_observations(monkeypatch, start, summer):
+    """2030 年夏令时为 3 月 10 日至 11 月 3 日。冬季两种日界相同，不需观测；换季日的民用日是 23 或 25 小时，不能简单平移一小时。"""
+    days = moved(start)
+    monkeypatch.setattr(sys.modules[__name__], "DAYS", days)
+    monkeypatch.setattr(sys.modules[__name__], "FINAL", dict(zip(days, FINAL.values(), strict=True)))
+    kw = {"rows": markets(days), "reports": texts(), "first": days[0], "last": days[-1], "pages": [page(tool.LIVE, markets(days)), page(tool.PAST, [])]}
+    monkeypatch.setattr(sys.modules[__name__], "CUTOFF", "2030-01-01T00:00:00Z")
+    out = check(observed=obs(), **kw)
+    assert (out["status"], out["timezone"], out["day_boundary"]["summer_days"]) == ("complete", "America/New_York", summer)
+    assert check(observed=[], **kw)["status"] == ("incomplete" if summer else "complete")
+
+
+def test_the_civil_day_follows_the_clock_on_the_day_it_changes():
+    zone, five = tool.ZoneInfo("America/New_York"), timedelta(hours=-5)
+    at = lambda d, t: tool.highs([seen(d, t, 20.0)], "KTST", five, zone)[:2]  # noqa: E731
+    fall, spring = date(2030, 11, 3), date(2030, 3, 10)
+    assert [list(x) for x in at(fall, "0430")] == [[fall - timedelta(1)], [fall]] and [list(x) for x in at(fall + timedelta(1), "0430")] == [[fall], [fall]]
+    assert [list(x) for x in at(spring, "0430")] == [[spring - timedelta(1)]] * 2 and [list(x) for x in at(spring + timedelta(1), "0430")] == [[spring], [spring + timedelta(1)]]
+
+
+def test_a_registered_offset_unlike_the_station_zone_is_refused(monkeypatch):
+    monkeypatch.setitem(tool.ZONES, "KTST", "America/Chicago")
+    with pytest.raises(ValueError):
+        check()
+
+
 def test_observations_of_another_station_are_refused():
     with pytest.raises(ValueError):
         check(observed=[{**r, "station": "LGA"} for r in obs()])
@@ -307,7 +339,7 @@ def manifest(tmp_path):
         listed = json.loads(json.dumps(out))
         change(listed)
         (tmp_path / "m.json").write_text(json.dumps(listed), "utf-8")
-        return tool.main(["--manifest", str(tmp_path / "m.json"), "--series", "SYNHIGH", "--timezone", "America/New_York", "--from", "2030-07-01", "--to", "2030-07-04"])
+        return tool.main(["--manifest", str(tmp_path / "m.json"), "--series", "SYNHIGH", "--from", "2030-07-01", "--to", "2030-07-04"])
 
     return run
 
@@ -320,6 +352,26 @@ def test_command_line_records_the_frozen_inputs(manifest, capsys):
 
 def test_a_dropped_page_is_diagnostic_only(manifest, capsys):
     assert manifest(lambda m: m["markets"].pop()) == 3 and json.loads(capsys.readouterr().out)["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("where", [0, 2])
+@pytest.mark.parametrize("cursor", [None, False, 0, NEVER := object()])
+def test_a_last_page_must_say_so_with_an_empty_string(manifest, tmp_path, capsys, where, cursor):
+    """缺字段、空值、false、0 都不等于末页，即使桶已齐全、摘要也已更新。"""
+    def change(m):
+        entry = m["markets"][where]
+        body = json.loads((tmp_path / entry["path"]).read_text())
+        body = {"markets": body["markets"]} | ({} if cursor is NEVER else {"cursor": cursor})
+        (tmp_path / entry["path"]).write_text(json.dumps(body))
+        entry["sha256"] = hashlib.sha256((tmp_path / entry["path"]).read_bytes()).hexdigest()
+
+    assert manifest(change) == 3 and json.loads(capsys.readouterr().out)["gaps"] == {"pages_unproven": ["cursor_invalid"]}
+
+
+def test_the_zone_cannot_be_chosen_by_the_caller(manifest, capsys):
+    assert manifest() == 0 and json.loads(capsys.readouterr().out)["timezone"] == "America/New_York"
+    with pytest.raises(SystemExit):
+        tool.main(["--timezone", "UTC"])
 
 
 @pytest.mark.parametrize("change", [lambda m: m["reports"].update(sha256="0" * 64), lambda m: m["reports"].pop("fetched_at"), lambda m: m["reports"].update(fetched_at="昨天"), lambda m: m["markets"].clear(), lambda m: m.pop("series")])

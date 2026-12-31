@@ -53,7 +53,7 @@
 
 由 `tools/check_weather_rules.py` 逐指纹计算，不含温度与价格。范围固定为市场日 2026-09-03 至 2026-12-30，两系列各 119 天、714 份，全部属于现行六个指纹。更早的合约文本不同，不计入。
 
-两系列的结论都是 `complete`：每天的合约都已结算，行权区间首尾相接、恰好覆盖全部温度，没有缺桶；两个接口都已沿 `cursor` 取到末页；每天有正式日报；夏令时的 59 天每天观测足够；重复收到的合约内容一致。它只说明样本完整且没有反例，不等于批准映射。
+两系列的结论都是 `complete`：每天的合约都已结算，行权区间首尾相接、恰好覆盖全部温度，没有缺桶；两个接口都已沿 `cursor` 取到末页；每天有正式日报；两种日界不同的 60 天每天观测足够；重复收到的合约内容一致。它只说明样本完整且没有反例，不等于批准映射。
 
 | 系列 | 指纹 | 份数 | 其中 YES | 下界：低 1 度内 / 相等 / 高 1 度内 | 上界：低 1 度内 / 相等 / 高 1 度内 | 相等的样本（省略系列前缀） |
 |---|---|---|---|---|---|---|
@@ -71,7 +71,7 @@
 | 最终值等于该站首个正式日报 | 119 / 119 天 | 119 / 119 天 |
 | 其中当天初步日报的数值与正式日报不同 | 14 天 | 7 天 |
 | 正式日报改过数值 | 0 天 | 0 天 |
-| 夏令时期间可比的天数 | 59 | 59 |
+| 两种日界不同且可比的天数（夏令时 59 天，加 11 月 1 日换季日） | 60 | 60 |
 | 观测排除民用日 | 1 天（2026-10-17） | 0 天 |
 | 观测排除标准时一日 | 0 天 | 0 天 |
 | 两种日界下观测都高于最终值 | 0 天 | 0 天 |
@@ -84,7 +84,7 @@
 
 以下均为公开数据，自行下载。原始文件与摘要只留在本地审计目录，不入库。
 
-1. 合约，依次取：`/historical/cutoff`、`/series/{系列}`、`/markets?series_ticker={系列}&limit=1000`、`/historical/markets?series_ticker={系列}&limit=1000`。后两者都沿 `cursor` 翻到空 `cursor` 为止，不加其他筛选条件。[历史接口](https://docs.kalshi.com/getting_started/historical_data)收分界时刻之前结算的合约，现行接口收其余；历史接口后取，免得合约在两次请求之间移走而两边都没有。
+1. 合约，依次取：`/historical/cutoff`、`/series/{系列}`、`/markets?series_ticker={系列}&limit=1000`、`/historical/markets?series_ticker={系列}&limit=1000`。后两者都沿 `cursor` 翻到值为空字符串为止（缺字段或其他空值不算末页），不加其他筛选条件。[历史接口](https://docs.kalshi.com/getting_started/historical_data)收分界时刻之前结算的合约，现行接口收其余；历史接口后取，免得合约在两次请求之间移走而两边都没有。
 2. 日报原文：IEM `https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CLINYC&sdate=2026-06-11T00:00Z&edate=2027-01-01T00:00Z&limit=9999&fmt=text&order=asc`，芝加哥用 `CLIMDW`。
 3. 观测：IEM `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?station=NYC&data=metar&year1=2026&month1=6&day1=10&year2=2026&month2=11&day2=3&tz=Etc/UTC&format=onlycomma&missing=M&report_type=3&report_type=4`，芝加哥用 `MDW`。
 
@@ -98,10 +98,10 @@
 ```
 
 ```
-python tools/check_weather_rules.py --manifest KXHIGHNY.json --series KXHIGHNY --timezone America/New_York --from 2026-09-03 --to 2026-12-30
+python tools/check_weather_rules.py --manifest KXHIGHNY.json --series KXHIGHNY --from 2026-09-03 --to 2026-12-30
 ```
 
-芝加哥用 `America/Chicago`。退出码 0 为 `complete`；3 为以下三种，只可作诊断：`contradicted` 有反例；`incomplete` 样本不全、有重复矛盾，或分页不能证明已取全；`unexplained` 有观测在两种日界下都高于最终值。
+时区由登记的站点决定，写在结果里，不能指定。退出码 0 为 `complete`；3 为以下三种，只可作诊断：`contradicted` 有反例；`incomplete` 样本不全、有重复矛盾，或分页不能证明已取全；`unexplained` 有观测在两种日界下都高于最终值。
 
 观测直接读 METAR 报文：有精确温度组（`T` 组，十分之一摄氏度）的用它，没有的只知道整数摄氏度，两者都取该精度所容许的最低值。下载方换算好的华氏列把整数摄氏度当精确值，会虚高近一度，不用。
 

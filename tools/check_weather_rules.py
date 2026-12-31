@@ -2,7 +2,7 @@
 
 输入由核对人自行下载并写进清单（见 research/rule-mapping-evidence.md），原始数据与摘要不入库；输出只有份数、日期与合约代码，不列温度与价格。
 结论依次为：contradicted 有反例；incomplete 样本不全，或无法证明已取全；unexplained 有观测在两种日界下都高于最终值，原因未明；complete 以上皆无。
-complete 要求：现行与历史两个接口都沿 cursor 取到末页，指定范围内每个市场日的合约都已结算、无重复矛盾、行权区间首尾相接且恰好覆盖全部温度，每天有正式日报，夏令时期间每天的观测足够。
+complete 要求：现行与历史两个接口都沿 cursor 取到末页，指定范围内每个市场日的合约都已结算、无重复矛盾、行权区间首尾相接且恰好覆盖全部温度，每天有正式日报，两种日界不同的日子（夏令时期间与换季日）观测足够。
 它不证明结算源的内部做法，也不等于批准映射。退出码：0 complete；3 其余三种，只可作诊断；1 输入不可用。
 """
 
@@ -34,6 +34,7 @@ MAXIMUM = re.compile(r"TEMPERATURE \(F\)[^\n]*\n\s*(YESTERDAY|TODAY)[^\n]*\n\s*M
 HALF, HOURS_NEEDED = Decimal("0.5"), 20
 EXACT = re.compile(r" T([01])(\d{3})[01]\d{3}(?= |$)")  # 报文附注里的精确温度，十分之一摄氏度
 WHOLE = re.compile(r" (M?)(\d\d)/(?:M?\d\d)?(?= |$)")  # 正文里的整数摄氏度
+ZONES = {"KNYC": "America/New_York", "KMDW": "America/Chicago"}  # 站点所在时区，不由调用者指定
 LIVE, PAST = "/markets", "/historical/markets"
 
 
@@ -77,9 +78,9 @@ def reading(metar: str) -> Decimal | None:
     return celsius * 9 / 5 + 32
 
 
-def highs(rows: Iterable[dict], station: str, offset: timedelta) -> tuple[dict[date, Decimal], dict[date, set[int]], Counter]:
-    """按固定时差归日的观测最高值、有观测的小时，以及缺测与无效的份数。观测有间隔，最高值只是真实最高温的下限。"""
-    top, hours, count = {}, defaultdict(set), Counter()
+def highs(rows: Iterable[dict], station: str, offset: timedelta, zone: ZoneInfo) -> tuple[dict[date, Decimal], dict[date, Decimal], dict[date, set[int]], Counter]:
+    """标准时一日与民用日各自的观测最高值、标准时一日内有观测的小时，以及缺测与无效的份数。观测有间隔，最高值只是真实最高温的下限。"""
+    standard, civil, hours, count = {}, {}, defaultdict(set), Counter()
     for r in rows:
         if r["station"] not in (station, station[1:]):
             raise ValueError("观测来自别的站点")
@@ -94,9 +95,10 @@ def highs(rows: Iterable[dict], station: str, offset: timedelta) -> tuple[dict[d
         if value is None:
             count["missing"] += 1
             continue
-        top[at.date()] = max(top.get(at.date(), value), value)
+        for top, day in ((standard, at.date()), (civil, (at - offset).astimezone(zone).date())):
+            top[day] = max(top.get(day, value), value)
         hours[at.date()].add(at.hour)
-    return top, hours, count
+    return standard, civil, hours, count
 
 
 def unproven(pages: list[dict], series: str) -> list[str]:
@@ -116,10 +118,12 @@ def unproven(pages: list[dict], series: str) -> list[str]:
             chains[path][start] = p
     for path, chain in chains.items():
         at, left = "", dict(chain)
-        while (page := left.pop(at, None)) is not None and (at := page["cursor"]):
+        while (page := left.pop(at, None)) is not None and (at := page["cursor"]) and isinstance(at, str):
             pass
+        if any(not isinstance(p["cursor"], str) for p in chain.values()):
+            why.add("cursor_invalid")  # 末页以空字符串表示；缺字段、false、0 都不能证明没有下一页
         if page is None:
-            why.add("cursor_loop" if at in chain else f"page_missing:{path}")
+            why.add("cursor_loop" if isinstance(at, str) and at in chain else f"page_missing:{path}")
         if left:
             why.add("page_unlinked")
     if chains[LIVE] and chains[PAST] and max(p["fetched_ns"] for p in chains[LIVE].values()) > min(p["fetched_ns"] for p in chains[PAST].values()):
@@ -151,13 +155,16 @@ def covers(ranges: list[tuple[str, str | None, str | None]]) -> bool:
     return Decimal(greater[0][0]) == edge - 1
 
 
-def check(series: str, source: dict, pages: list[dict], cutoff_ns: int, texts: str, rows: Iterable[dict], zone: ZoneInfo, first: date, last: date, samples: int = 3) -> dict:
+def check(series: str, source: dict, pages: list[dict], cutoff_ns: int, texts: str, rows: Iterable[dict], first: date, last: date, samples: int = 3) -> dict:
     """pages 每项含 url、fetched_ns、cursor、markets。cutoff_ns 之前结算的合约应在历史接口，其余在现行接口。[first, last] 为市场日，两端都含。"""
     known = {a.template_fingerprint: a.rule for a in APPROVALS if a.series_ticker == series and isinstance(a.rule, DailyHighRule)}
     if not known or len(set(known.values())) != 1:
         raise ValueError("该系列没有唯一的天气登记")
     rule = next(iter(known.values()))
+    zone = ZoneInfo(ZONES[rule.station])
     offset, span = timedelta(seconds=rule.standard_utc_offset_s), [first + timedelta(n) for n in range((last - first).days + 1)]
+    if any(datetime.combine(d, time(12), zone).utcoffset() - datetime.combine(d, time(12), zone).dst() != offset for d in span):
+        raise ValueError("登记的标准时差与站点时区不符")
     if not span:
         raise ValueError("市场日范围为空")
     markets, where = [m for p in pages for m in p["markets"]], defaultdict(set)
@@ -223,11 +230,12 @@ def check(series: str, source: dict, pages: list[dict], cutoff_ns: int, texts: s
 
     # 观测高过最终值半度以上，才能否定一种日界；低于最终值不说明问题
     rows, over = list(rows), {}
-    (standard, hours, readings), (civil, *_) = highs(rows, rule.station, offset), highs(rows, rule.station, offset + timedelta(hours=1))
-    summer = [d for d in span if datetime.combine(d, time(12), zone).dst()]
+    standard, civil, hours, readings = highs(rows, rule.station, offset, zone)
+    early = {d for d in (*span, last + timedelta(1)) if datetime.combine(d, time(), zone).dst()}  # 当天零点已是夏令时
+    summer = [d for d in span if d in early or d + timedelta(1) in early]  # 两种日界不同的日子，含春秋两个换季日
     for day in summer:
         # 标准时一日须基本齐全，且民用日独有的那一小时（前一天标准时 23 点）也要有
-        if len(hours[day]) < HOURS_NEEDED or 23 not in hours[day - timedelta(1)]:
+        if len(hours[day]) < HOURS_NEEDED or day in early and 23 not in hours[day - timedelta(1)]:
             days["observations_incomplete"].append(day)
         elif len(finals[day]) == 1:
             limit = next(iter(finals[day])) + HALF
@@ -244,7 +252,7 @@ def check(series: str, source: dict, pages: list[dict], cutoff_ns: int, texts: s
     lacking |= {"missing_fingerprints": sorted(known.keys() - groups.keys())} if known.keys() - groups.keys() else {}
     lacking |= dict(sorted(problems.items())) | ({"unreadable_reports": unreadable} if unreadable else {})
     return {
-        "series": series, "climate_code": rule.climate_code, "station": rule.station, "first_day": str(first), "last_day": str(last), "expected_days": len(span),
+        "series": series, "climate_code": rule.climate_code, "station": rule.station, "timezone": zone.key, "first_day": str(first), "last_day": str(last), "expected_days": len(span),
         "status": "contradicted" if against else "incomplete" if lacking else "unexplained" if boundary["above_under_both"] else "complete", "contradictions": against, "gaps": lacking,
         "contracts": sum(g["n"] for g in groups.values()), "outside_range": outside,
         "fingerprints": {f: {
@@ -277,7 +285,7 @@ def load(manifest: Path) -> tuple[dict, list[dict]]:
                 parsed[role] = utc_ns(json.loads(text)["market_settled_ts"])
             elif role == "markets":
                 page = json.loads(text, parse_float=Decimal)
-                parsed[role].append({"url": e["url"], "fetched_ns": fetched, "cursor": page.get("cursor") or "", "markets": page["markets"]})
+                parsed[role].append({"url": e["url"], "fetched_ns": fetched, "cursor": page.get("cursor"), "markets": page["markets"]})
                 about |= {"rows": len(page["markets"]), "more_pages": bool(page.get("cursor"))}
             else:
                 parsed[role] = text if role == "reports" else list(csv.DictReader(text.splitlines()))
@@ -289,13 +297,12 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--manifest", type=Path, required=True, help="输入清单（JSON）")
     p.add_argument("--series", required=True, help="系列代码，如 KXHIGHNY")
-    p.add_argument("--timezone", required=True, help="当地时区，如 America/New_York")
     p.add_argument("--from", dest="first", type=date.fromisoformat, required=True, help="首个市场日，含")
     p.add_argument("--to", dest="last", type=date.fromisoformat, required=True, help="末个市场日，含")
     a = p.parse_args(argv)
     try:
         parsed, inputs = load(a.manifest)
-        report = check(a.series, parsed["series"], parsed["markets"], parsed["cutoff"], parsed["reports"], parsed["observations"], ZoneInfo(a.timezone), a.first, a.last)
+        report = check(a.series, parsed["series"], parsed["markets"], parsed["cutoff"], parsed["reports"], parsed["observations"], a.first, a.last)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as e:
         print(f"输入不可用: {type(e).__name__}", file=sys.stderr)
         return 1
