@@ -762,6 +762,7 @@ def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, 
         await until(lambda: len(ex.rest) >= seen + 12)
         assert {n: t for n, (*_, t) in live.lanes.items()} == tasks and not any(t.done() for t in tasks.values())
         ex.spoil = lambda series, body: '{"markets": [], "cursor": ""}' if series == "SYNB" else body
+        await until(lambda: live._absent.get("SYNB"))  # 空目录已生效；此前发出的正常响应若后到，会把下面改的时间盖回去
         for r in live._known["SYNB"].values():  # 真正到期：原定收盘已过保留期
             r["close_time"] = iso(time.time_ns() - 60 * NS)
         await until(lambda: set(live.lanes) == {"SYNW-D#a", "SYNW-D#b"})

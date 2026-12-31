@@ -886,7 +886,7 @@ BAD_REPLIES = [
 @pytest.mark.parametrize("reply", BAD_REPLIES)
 def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persistent):
     """坏帧留证；只坏一次则重连后恢复，一直坏则在上限处明确停采并告警。健康的一路全程不断。"""
-    seen, sent, stops = [], [], []
+    seen, sent, stops, shown = [], [], [], []
 
     async def server(ws):
         first = json.loads(await ws.recv())
@@ -910,12 +910,20 @@ def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persiste
         await book_server(Rest())
 
     async def go(store):
+        append = store.append
+
+        def noted(record):
+            if record["kind"] == "ws_frame" and '"orderbook_snapshot"' in record["raw"] and M1 in record["raw"]:
+                shown.append(1)
+            return append(record)
+
+        store.append = noted
         async with serve(server, "127.0.0.1", 0) as srv:
             jobs = [("bad", [M1]), ("good", [M2])]
-            task = asyncio.ensure_future(record_all(store, jobs, port=srv.sockets[0].getsockname()[1], ack_timeout_s=0.05, max_protocol_failures=3, on_stop=lambda n, e: stops.append((n, type(e).__name__)), snapshot_interval_s=0.05, **FAST))
-            for _ in range(300):
+            task = asyncio.ensure_future(record_all(store, jobs, port=srv.sockets[0].getsockname()[1], ack_timeout_s=0.3, max_protocol_failures=3, on_stop=lambda n, e: stops.append((n, type(e).__name__)), snapshot_interval_s=0.05, **FAST))
+            for _ in range(1000):
                 await asyncio.sleep(0.01)
-                if stops if persistent else len(seen) > 1:
+                if stops if persistent else len(shown) > 1:  # 首份快照后的区间，要到下一份核对相符才算有效
                     break
             await asyncio.sleep(0.15)
             running = not task.done()
