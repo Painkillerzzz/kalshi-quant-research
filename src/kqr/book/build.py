@@ -30,24 +30,25 @@ def code_sha256() -> str:
 
 
 def _one_environment(records):
-    """逐条核对环境，返回 (来源, 已见环境)。"""
-    seen = set()
+    """逐条核对环境，返回 (来源, 已见环境, 已见的最晚接收时刻)。"""
+    seen, through = set(), [None]
 
     def source():
         for r in records() if callable(records) else sorted(records, key=lambda r: r["ingest_seq"]):
             seen.add(r["environment"])
             if len(seen) > 1:
                 raise ValueError(f"记录混有多个环境：{', '.join(sorted(seen))}")
+            through[0] = r["received_at_ns"] if through[0] is None else max(through[0], r["received_at_ns"])
             yield r
 
-    return source, seen
+    return source, seen, through
 
 
 def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> dict:
     """重建并发布到新目录，返回清单。先写在旁边的临时目录，全部成功后改名；失败不留半份输出。"""
     if os.path.lexists(out):
         raise ValueError("输出目录已存在，不覆盖")
-    source, environments = _one_environment(records)
+    source, environments, through = _one_environment(records)
     tmp = out.with_name(f".{uuid.uuid4()}.partial")
     tmp.mkdir(mode=0o700)
     writer, rows, places = TableWriter(tmp), {}, {}
@@ -59,7 +60,7 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
                 if kind in row:
                     places.setdefault(kind, {}).setdefault(row[kind], set()).add(part)
         manifest = {
-            "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "segments": [], **(inputs or {}), "damaged": list(damages),
+            "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "records_through_ns": through[0], "segments": [], **(inputs or {}), "damaged": list(damages),
             "code_sha256": code_sha256(), "pyarrow": pyarrow.__version__, "rows": dict(sorted(rows.items())), "files": writer.close(),
             **{f"{kind}s": {k: sorted(v) for k, v in sorted(places.get(kind, {}).items())} for kind in ("market", "lane")},
         }  # fmt: skip

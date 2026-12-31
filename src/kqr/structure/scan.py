@@ -9,8 +9,7 @@
 """
 
 from collections import Counter
-from dataclasses import asdict, fields, is_dataclass
-from decimal import Decimal
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from fractions import Fraction
 from itertools import product
 from math import lcm
@@ -18,18 +17,38 @@ from typing import Literal, get_args, get_origin, get_type_hints
 
 from kqr.book.types import Book
 from kqr.catalog.contracts import as_row
-from kqr.catalog.types import ROUNDING_RULE, Contract, ContractDefinition, FeeVersion, PriceRange
+from kqr.catalog.types import Contract, ContractDefinition, FeeVersion, PriceRange
 from kqr.core.canonical import digest
 from kqr.core.strict import _fits
 from kqr.core.visibility import Answer, _instant
+from kqr.ledger.fees import terms_from_version
+from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, sale_proceeds, take
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
 NEEDS = {"less": (False, True), "less_or_equal": (False, True), "greater": (True, False), "greater_or_equal": (True, False), "between": (True, True)}
-TAKER_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees"}  # taker 一侧公式相同
 NOT_FEE_CONTENT = {"fee_version_id", "effective_from_ns", "effective_to_ns", "account_precision_e6", "status", "status_reason"}
+
+
+@dataclass(frozen=True)
+class Query:
+    """认证路径的查询口径，写入报告。只由 query.scan_visible 建立。"""
+
+    book_mode: Literal["visible"]  # 只有一种：决策时刻可见。事后认证不是可选的口径
+    environment: str
+    max_contract_age_ns: int
+    max_book_age_ns: int
+    max_fee_poll_age_ns: int  # 由费率表核对，超过即为 scenario，不得认证
+
+    def __post_init__(self):
+        if self.book_mode != "visible":
+            raise ValueError("认证路径只接受决策时刻可见的盘口")
+        for name in ("max_contract_age_ns", "max_book_age_ns", "max_fee_poll_age_ns"):
+            _instant(getattr(self, name), name)
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} 不能为负")
 
 
 def fee_content_id(version: FeeVersion) -> str:
@@ -69,6 +88,12 @@ def _answer_problem(answer: Answer | None, kind: type, missing: str, now: int) -
     return None if _typed(answer.value, kind) else "malformed"
 
 
+def _age_problem(since: int | None, now: int, limit: int) -> str | None:
+    if type(since) is not int or since > now:
+        return "no_age_evidence"
+    return "stale" if now - since > limit else None
+
+
 def _contract_problem(ticker: str, c: Contract) -> str | None:
     d = c.definition
     if d.ticker != ticker:
@@ -89,8 +114,9 @@ def _contract_problem(ticker: str, c: Contract) -> str | None:
     return None
 
 
-def _taker_rate(fee: FeeVersion) -> Decimal:
-    return Decimal(fee.taker_coefficient) * Decimal(fee.multiplier)
+def _terms(fee: FeeVersion, precisions: tuple[int, ...]) -> FeeTerms:
+    """转为账户内核的费率。精度不属于费率内容，账户类别未确认时逐个候选另行代入。"""
+    return terms_from_version(fee, precisions[0] if fee.account_precision_e6 is None else fee.account_precision_e6)
 
 
 def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisions: tuple[int, ...]) -> str | None:
@@ -103,8 +129,9 @@ def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisi
         return "fee_scope_mismatch"
     if fee.effective_from_ns > now or fee.effective_to_ns is not None and now >= fee.effective_to_ns:
         return "fee_not_in_effect"
-    # 费率不小于 1 时单位成本不随价格单调，成本上界不成立
-    if fee.fee_type not in TAKER_FEE_TYPES or fee.rounding_rule != ROUNDING_RULE or not 0 <= _taker_rate(fee) < 1:
+    try:
+        _terms(fee, precisions)
+    except (ValueError, ArithmeticError):  # 类型、舍入规则或数值不受支持，由账户内核判定；费率须在 [0, 1)
         return "fee_unsupported"
     if fee.account_precision_e6 is not None and fee.account_precision_e6 not in precisions:
         return "fee_precision_mismatch"
@@ -148,9 +175,9 @@ def _book_problem(d: ContractDefinition, answer: Answer | None, now: int) -> str
 class _Leg:
     """一条买入腿：自己这一边的买入阶梯，与撤出时可卖给的阶梯。NO 的价格在此处换算一次，只用于记成本。"""
 
-    def __init__(self, definition, side, book, rate, precisions):
+    def __init__(self, definition, side, book, terms, precisions):
         self.ticker, self.side, self.step = definition.ticker, side, definition.count_step_e2
-        self._rate, self._precisions, self._costs, self._exits = rate, precisions, {}, {}
+        self._terms, self._precisions, self._costs, self._exits = terms, precisions, {}, {}
         ranges = definition.price_ranges
         entry, leave = (book.asks, book.bids) if side == "yes" else (book.bids, book.asks)
 
@@ -173,7 +200,7 @@ class _Leg:
 
     def cost(self, count):
         if count not in self._costs:
-            self._costs[count] = buy_cost(take(self.levels, count), self._rate, self._precisions, self.step)
+            self._costs[count] = buy_cost(take(self.levels, count), self._terms, self._precisions, self.step)
         return self._costs[count]
 
     def sell(self, count, scenario) -> tuple[int, int]:
@@ -182,7 +209,7 @@ class _Leg:
         if key not in self._exits:
             levels = self.exits[scenario]
             sold = min(count, sum(n for _, n in levels))
-            self._exits[key] = (sale_proceeds(take(levels, sold), self._rate, self._precisions), count - sold)
+            self._exits[key] = (sale_proceeds(take(levels, sold), self._terms, self._precisions), count - sold)
         return self._exits[key]
 
 
@@ -285,10 +312,16 @@ def _apply_exclusions(exclusions, environment, terms_sha256, value_step, now) ->
 
 
 def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
-    """三个参数均为 {ticker: 时点查询的答案}，依次来自 contract_as_of、盘口的 certified_as_of、fee_as_of（成交时刻取决策时刻）。
+    """诊断入口：三个参数均为 {ticker: 时点查询的答案}，由调用者直接给出。
 
-    时效由查询方按 max_age 判定，这里再次核对可见时刻、出处与内容摘要。precisions_e6 在账户类别确认前保留两种。
+    答案的来历无从核实，可能超龄或经过事后筛选，所以结果恒带 query_unspecified，不会认证。要认证须走 query.scan_visible。
+    precisions_e6 在账户类别确认前保留两种。
     """
+    return _scan(contracts, books, fees, decision_ns=decision_ns, query=None, precisions_e6=precisions_e6, exclusions=exclusions, value_step=value_step)
+
+
+def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
+    """不论谁来查询，这里都再次核对可见时刻、出处与内容摘要；有口径时另核对环境与龄期。"""
     _instant(decision_ns, "decision_ns")
     if not contracts or not precisions_e6 or any(type(q) is not int or q <= 0 for q in precisions_e6):
         raise ValueError("缺少合约，或账户精度不是正整数")
@@ -297,6 +330,8 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
     unusable, defined = {}, []
     for ticker, answer in sorted(contracts.items()):
         problem = _answer_problem(answer, Contract, "no_contract", decision_ns) or _contract_problem(ticker, answer.value)
+        if query and not problem:
+            problem = _age_problem(answer.age_from_ns, decision_ns, query.max_contract_age_ns)
         if problem:
             unusable[ticker] = problem
         else:
@@ -305,11 +340,13 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
     for name, values in [*shared.items(), ("rule", {c.rule for c in defined}), ("market_day", {c.market_day for c in defined})]:
         if len(values) > 1:
             raise ValueError(f"合约的 {name} 不一致，不能放在同一状态矩阵")
+    if query and shared["environment"] - {query.environment}:
+        raise ValueError(f"合约的环境与查询的环境 {query.environment} 不符")
     if len(defined) > MAX_LEGS:
         raise ValueError(f"合约超过 {MAX_LEGS} 个")
 
     about = {f: next(iter(shared[f]), None) for f in ("environment", "event_ticker", "terms_sha256")}
-    report = {"decision_ns": decision_ns, **about, "precisions_e6": list(precisions_e6), "value_step": str(value_step),
+    report = {"decision_ns": decision_ns, **about, "query": query and asdict(query), "precisions_e6": list(precisions_e6), "value_step": str(value_step),
               "exclusions": {}, "hypothetical": None, "unusable": unusable,
               "event": None, "timing": None, "counts": {}, "baskets": [], "skipped": []}  # fmt: skip
     if not defined:
@@ -347,6 +384,8 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         t = d.ticker
         problem = "not_open" if not d.open_time_ns <= decision_ns < d.close_time_ns else None
         problem = problem or _fee_problem(d, fees.get(t), decision_ns, precisions_e6) or _book_problem(d, books.get(t), decision_ns)
+        if query and not problem:
+            problem = _age_problem(books[t].value.proved_at_ns, decision_ns, query.max_book_age_ns)
         if problem:
             unusable[t] = problem
             continue
@@ -354,7 +393,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         inputs[t] = {
             "definition_sha256": d.definition_sha256, "definition_evidence_id": contract.evidence_id, "definition_available_at_ns": contract.available_at_ns,
             "book_evidence_id": book.evidence_id, "book_available_at_ns": book.available_at_ns,
-            "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": format(_taker_rate(version), "f"),
+            "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": _terms(version, precisions_e6).taker_rate,
             "fee_status": version.status, "fee_status_reason": version.status_reason, "fee_source": version.evidence_url,
             "fee_evidence_id": fee.evidence_id, "fee_available_at_ns": fee.available_at_ns,
         }  # fmt: skip
@@ -377,7 +416,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         for i, side in picked:
             if (i, side) not in legs:
                 d = definitions[i]
-                legs[i, side] = _Leg(d, side, books[d.ticker].value, inputs[d.ticker]["taker_rate"], precisions_e6)
+                legs[i, side] = _Leg(d, side, books[d.ticker].value, _terms(fees[d.ticker].value, precisions_e6), precisions_e6)
         picked_legs = [legs[p] for p in picked]
         basket, scenario = (_Basket(picked_legs, payouts, kinds) for kinds in (proven, proven | assumed))
         sizes = basket.sizes()
@@ -385,7 +424,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
             report["skipped"].append(head | {"no_depth": [leg.ticker for leg in basket.legs if leg.depth < basket.step]})
             continue
         head["legs"] = [x | inputs[x["ticker"]] for x in head["legs"]]
-        doubts = []
+        doubts = [] if query else ["query_unspecified"]
         if any(x["fee_status"] != "verified" or blank(x["fee_source"]) for x in head["legs"]):
             doubts.append("fee_unverified")
         if any(x["fee_version_id"] != x["definition_fee_version_id"] for x in head["legs"]):
