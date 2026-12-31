@@ -111,6 +111,8 @@ class Event:
         for name in ("exchange_at_ns", "available_at_ns", "earliest_ns", "settled_ns"):
             if getattr(self, name) is not None:
                 _int(name, getattr(self, name))
+        if not isinstance(self.stream, str) or not isinstance(self.evidence_id, str):
+            raise TypeError("来源与证据标识须为文本")
         if not self.stream or not self.evidence_id:
             raise ValueError("缺少来源或证据标识")
         if (self.available_at_ns is None) != (self.tier is Tier.V3):

@@ -4,6 +4,7 @@
 """
 
 import heapq
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from kqr.replay.timeline import ExchangeLine, Feed, account_line, by_stream
 
 MARKET, TIMER, ARRIVAL, DELIVERY, DECISION = range(5)
 SCHEMA = "replay-manifest/2"
+SHA256 = re.compile("[0-9a-f]{64}")
 
 
 def stream_order(streams: Iterable[str], tie_policy: str) -> list[str]:
@@ -40,16 +42,35 @@ def stream_order(streams: Iterable[str], tie_policy: str) -> list[str]:
     return sorted(streams, reverse=tie_policy == TiePolicy.ADVERSE_LAST)
 
 
+def _row_problem(row) -> str | None:
+    """bool 与 1 相等，摘要却不同，所以逐项认类型。零条的来源不列入清单。"""
+    if not isinstance(row, Mapping) or set(row) != {"count", "kinds", "sha256"}:
+        return "字段不符"
+    counts = row["kinds"]
+    if not isinstance(counts, Mapping) or not counts or not all(k in list(Kind) and type(n) is int and n > 0 for k, n in counts.items()):
+        return "事件种类或条数不合法"
+    if type(row["count"]) is not int or row["count"] != sum(counts.values()):
+        return "条数与分项之和不符"
+    if not isinstance(row["sha256"], str) or not SHA256.fullmatch(row["sha256"]):
+        return "摘要格式不对"
+    return None
+
+
 def manifest_problem(manifest: Mapping) -> str | None:
-    """清单中来源一节是否自相一致，没有问题则为空。只看清单本身，不能证明事件的内容。"""
-    if manifest.get("schema") != SCHEMA:
+    """清单中来源一节的格式是否正确、是否自相一致，没有问题则为空。只看清单本身，不能证明事件的内容。"""
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != SCHEMA:
         return f"清单格式不是 {SCHEMA}"
-    streams = manifest["streams"]
-    if digest(streams) != manifest["events_sha256"]:
+    streams, policy = manifest.get("streams"), manifest.get("tie_policy")
+    if not isinstance(streams, Mapping) or not all(isinstance(name, str) and name for name in streams):
+        return "清单没有合法的来源表"
+    for name, row in streams.items():
+        if problem := _row_problem(row):
+            return f"清单中来源 {name} 的{problem}"
+    if digest(streams) != manifest.get("events_sha256"):
         return "清单中各来源的摘要与汇总不符"
-    if any(t["count"] != sum(t["kinds"].values()) for t in streams.values()) or manifest["event_count"] != sum(t["count"] for t in streams.values()):
+    if type(manifest.get("event_count")) is not int or manifest["event_count"] != sum(t["count"] for t in streams.values()):
         return "清单中的事件条数与分项之和不符"
-    if manifest["tie_policy"] not in list(TiePolicy) or manifest["stream_order"] != stream_order(streams, manifest["tie_policy"]):
+    if policy not in list(TiePolicy) or manifest.get("stream_order") != stream_order(streams, policy):
         return "清单中的来源次序与同刻规则不符"
     return None
 
