@@ -189,9 +189,9 @@ class SimVenue:
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
         ticker, body = self._ticker(submission.entity), submission.body
         self._check(submission, at_ns)
-        rules, grade = self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
-        market = self._markets.setdefault(ticker, _Market())
-        self._now = at_ns
+        market = self._markets.get(ticker) or _Market()
+        rules, grade = self._terms(submission, market, at_ns)
+        self._now, self._markets[ticker] = at_ns, market
         out = self._sweep(market, rules, at_ns)
         if isinstance(body, CancelRequested):
             if body.intent_id in market.resting:
@@ -200,8 +200,8 @@ class SimVenue:
                 known = body.intent_id in self._records
                 out.append(self._report(submission.request_id, submission.entity, at_ns, "cancel_rejected",
                                         Note(body.intent_id, "already_closed" if known else "unknown_order")))
-        elif body.intent_id in self._records:
-            # 不给终态：否则重发会让账本误释放原委托的预留
+        elif grade is None:
+            # 重复请求。不给终态：否则重发会让账本误释放原委托的预留
             out.append(self._report(submission.request_id, submission.entity, at_ns, "duplicate",
                                     Note(body.intent_id, None if body == self._records[body.intent_id].intent else "content_differs")))
         else:
@@ -214,11 +214,10 @@ class SimVenue:
         for event in events:
             self._check_event(event)
         body = submission.body
-        if not isinstance(body, Intent) or body.intent_id in self._records:
+        market = (self._markets.get(self._ticker(submission.entity)) or _Market()).copy()
+        rules, grade = self._terms(submission, market, at_ns)
+        if grade is None:
             return (NO_FILL,) * (len(events) + 1)
-        ticker = self._ticker(submission.entity)
-        rules, grade = self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
-        market = self._markets.get(ticker, _Market()).copy()
         for intent_id, _ in self._due(market, rules, at_ns):
             del market.resting[intent_id]
         scores = [self._score(body, market, rules, grade, at_ns)]
@@ -262,6 +261,13 @@ class SimVenue:
         if event.kind is Kind.BOOK and not isinstance(event.payload, Book):
             raise ValueError("BOOK 事件须携带完整盘口")
         return self._ticker(event.entity)
+
+    def _terms(self, submission: Submission, market: _Market, at_ns: int) -> tuple[MarketRules | None, Grade | None]:
+        """撮合所需的规则与等级。撤单与重复请求不撮合：等级为空，规则只在有挂单待核对到期时查询。"""
+        ticker, body = self._ticker(submission.entity), submission.body
+        if isinstance(body, Intent) and body.intent_id not in self._records:
+            return self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
+        return self._rules_at(ticker, at_ns) if market.resting else None, None
 
     def _rules_at(self, ticker: str, at_ns: int) -> MarketRules | None:
         rules = self._rules(ticker, at_ns)
