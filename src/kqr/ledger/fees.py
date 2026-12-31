@@ -85,6 +85,19 @@ def terms_over(lookup, start_ns: int, end_ns: int) -> tuple[FeeTerms, ...]:
         at = terms.effective_to_ns
 
 
+def terms_as_of(query, environment: str, series: str, event: str, start_ns: int, end_ns: int, decided_at_ns: int, precision_e6: int) -> tuple[FeeTerms, ...]:
+    """按决策时刻已公布的公告，从合约目录（`FeeQuery`）查出整段时间的费率。任何一段查不到、有冲突或不认识即返回空。"""
+
+    def lookup(at):
+        answer = query.fee_as_of(environment, series, event, at, decided_at_ns)
+        return None if answer.reason else terms_from_version(answer.value, precision_e6)
+
+    try:
+        return terms_over(lookup, start_ns, end_ns)
+    except FeeUnknown:
+        return ()
+
+
 def covers_window(terms: tuple[FeeTerms, ...], start_ns: int, end_ns: int) -> bool:
     """各段须首尾相接覆盖整段时间。互相重叠时不知该用哪一段，同样视为未知。"""
     ordered = sorted(terms, key=lambda t: t.effective_from_ns)
