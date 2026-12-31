@@ -135,6 +135,8 @@ def _replace_strikes(text: str, market: dict) -> str:
 
 def _comparison(text: str, declared) -> str:
     """以文本为准；来源同时给出 strike_type 时两者必须一致。行权价待定期间来源可能不给。"""
+    if declared is not None and not isinstance(declared, str):
+        raise DefinitionInvalid("行权方式不是文字")
     found = [k for k, pattern in COMPARISONS.items() if re.search(pattern, text)]
     said = found[0] if len(found) == 1 else UNPARSED
     return said if declared in (None, "", said) else f"contradicts:{said}/{declared}"

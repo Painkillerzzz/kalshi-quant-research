@@ -1,0 +1,72 @@
+# 报告输入格式 `report-input/1`
+
+看板与归因报告只读四份 JSON。格式由 [`src/kqr/report/inputs.py`](../src/kqr/report/inputs.py) 核对，字段集合须完全一致，可空字段显式写 `null`，不符即拒绝。缺一份时该页写“没有输入”，不显示零。
+
+| 输入 | 产出方 | 内容 |
+|---|---|---|
+| `quality` | G1 `kqr.build` | 原样使用，先核对 `build_sha256` 与 `report_sha256` |
+| `replay` | G4 回放 | 运行清单、证据等级区间、决策漏斗、可复现检查、排除的市场 |
+| `model` | 研究评估 | 各模型在各切分上的分数、置信区间、分层、可靠性分箱、尝试次数 |
+| `account` | G3 账本，订单与报价来自 OMS 和撮合 | 分录、订单、成交、结算、持仓估值、权益 |
+
+## 共同字段
+
+`schema_version`、`section`、`environment`（`synthetic`、`replay`、`paper`、`demo`、`prod`）、`run_id`、`evidence`、`alerts`。
+
+- `evidence`：`evidence_id`、`kind`、`ref`（段内位置、表键或文件名）、`sha256`。其他记录的 `evidence_id` 都必须在这里找到。
+- `alerts`：`kind`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成。
+
+数值沿用 [data-contracts.md](data-contracts.md) 第 1 节：价格 `_e4`，数量 `_e2`，金额 `_e6`。概率与分数用十进制文本。价格一律在 YES 轴，买 NO 也写 YES 轴价格，不再取补。
+
+## `account`
+
+- `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
+- `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
+- `orders.grade` 是撮合给出的证据等级，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
+- `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
+- `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
+- `scenario` 是本次运行的情景，`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
+- `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
+- `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。
+- `lot_method` 目前只有 `fifo`，用于把平仓成交对应到开仓成交。
+
+## `model`
+
+- 每行带 `coverage`（打分数除以应答数）、`skipped`（未打分原因与数量）、`exploratory`、`effective`（有效样本数）。只看打分样本会掩盖放弃。
+- `attempts` 是同族累计尝试次数，`corrected_for` 是区间实际校正的次数，`alpha` 是显著性水平；上下界各为单侧水平 `alpha ÷ corrected_for`。
+- `comparison` 是模型减基准的成对比较。
+- `split` 为 `blind` 时只写 `verdict`，带任何分数、分层或分箱都会被拒绝。
+
+## 归因
+
+净损益只取自分录：`realized_pnl` 与 `adjustment` 的贷方净额减 `fees` 的借方净额。归因从订单、成交、结算独立计算，用来解释净损益。
+
+设 `d = +1`（买 YES）或 `−1`（买 NO），`M` 为决策时中价，`T0`、`T1` 为决策时与到达时的对侧最优价，`L` 为公开价位，`p` 为成交价，均在 YES 轴。
+
+| 项 | 每张 | 计入净损益 |
+|---|---|---|
+| 到期支付差额 | `d(S − M开)`，`S` 为结算值 | 是 |
+| 提前退出 | `d(M平 − M开)` | 是 |
+| 点差 | `−d(T0 − M)`，开平仓各一次 | 是 |
+| 延迟 | `−d(T1 − T0)` | 是 |
+| 深度滑点 | `−d(L − T1)` | 是 |
+| 压力假设 | `−d(p − L)`，不是真实滑点 | 是 |
+| 费用 | 每笔成交的净费用，加账本在标量结算时记入 `fees` 的舍入 | 是 |
+| 调整 | 账本 `adjustment` 科目 | 是 |
+| 无基准 | 开仓或平仓缺任一报价时，该批全部价差 | 是 |
+| 残差 | 账本净损益减以上各项 | 单列，非零即告警 |
+| 未成交机会 | `d(S − T0) × 未成交量`，未扣费用 | 否，备查 |
+| 资金占用 | 预留与持仓成本对时间的积分 | 否，备查 |
+
+到期与退出从**决策时中价**起算，所以点差、延迟、滑点与压力假设各出现一次，合起来正好是从中价到成交价的距离。若从成交价起算再减去这几项，就会重复扣。
+
+未平仓部分不进入归因，另列成本与可清算价值的上下界。
+
+## 运行
+
+```bash
+PYTHONPATH=src python -m kqr.report --demo --out /tmp/report            # 全部合成
+PYTHONPATH=src python -m kqr.report --quality build.json --quality-environment prod --out <仓库之外的目录>
+```
+
+输出是静态 HTML，不启动服务，不含脚本、表单与外部资源。非合成数据拒绝写进任何 Git 工作区。

@@ -16,7 +16,7 @@ G0 设计已通过 PM 审核，G1 的只读采集离线部分已通过，质量�
 | 撮合、费用、账本 | [docs/replay-and-ledger.md](docs/replay-and-ledger.md) |
 | 研究规则与晋级标准 | [docs/research-protocol.md](docs/research-protocol.md) |
 | 下一阶段如何验收 | [docs/g1-acceptance.md](docs/g1-acceptance.md) |
-| 规则映射 | [BTC 15 分钟](research/rule-mapping-btc15m.md)，[天气日最高温](research/rule-mapping-weather-high.md) |
+| 规则映射 | [BTC 15 分钟](research/rule-mapping-btc15m.md)，[天气日最高温](research/rule-mapping-weather-high.md)，[逐项证据](research/rule-mapping-evidence.md) |
 | 外部数据与开源项目 | [research/data-sources.md](research/data-sources.md)，[research/external-repos.md](research/external-repos.md) |
 | 计划、决策、风险 | [PLAN.md](PLAN.md)，[DECISIONS.md](DECISIONS.md)，[RISKS.md](RISKS.md) |
 
