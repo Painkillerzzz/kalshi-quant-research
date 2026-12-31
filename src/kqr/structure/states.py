@@ -6,6 +6,8 @@
 from dataclasses import dataclass
 from fractions import Fraction
 
+from kqr.catalog.types import Contract
+
 ONE_E4 = 10_000
 
 # 规则没有排除、因而必须计入的情形。off_grid 是数值状态，其余是结算方式。依据见 research/structure-scan.md。
@@ -84,17 +86,18 @@ class Evidence:
         return None
 
 
-def strikes(contract: dict) -> tuple[Fraction | None, Fraction | None]:
-    return tuple(None if contract[k] is None else Fraction(contract[k]) for k in ("floor_strike_raw", "cap_strike_raw"))
+def strikes(contract: Contract) -> tuple[Fraction | None, Fraction | None]:
+    d = contract.definition
+    return tuple(None if x is None else Fraction(x) for x in (d.floor_strike, d.cap_strike))
 
 
-def state_matrix(contracts: list[dict], value_step: Fraction = Fraction(1)) -> list[State]:
+def state_matrix(contracts: list[Contract], value_step: Fraction = Fraction(1)) -> list[State]:
     """value_step 是来源通常报告的最小刻度。条款按来源完整精度判定，所以刻度之外的值单列为 off_grid，不删除。"""
     bounds = [strikes(c) for c in contracts]
     cuts = sorted({x for pair in bounds for x in pair if x is not None})
 
     def state(label, x, on_grid):
-        yes = tuple(int(_TESTS[c["strike_type"]](x, *b)) for c, b in zip(contracts, bounds, strict=True))
+        yes = tuple(int(_TESTS[c.comparison](x, *b)) for c, b in zip(contracts, bounds, strict=True))
         return State(label, "grid" if on_grid else "off_grid", yes)
 
     out = [state(f"(-inf, {cuts[0]})", cuts[0] - 1, True)]

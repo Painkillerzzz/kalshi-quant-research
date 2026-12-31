@@ -9,47 +9,92 @@
 """
 
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, fields
+from decimal import Decimal
 from fractions import Fraction
 from itertools import product
 from math import lcm
 
-from kqr.core.canonical import fixed, utc_ns
+from kqr.catalog.contracts import as_row
+from kqr.catalog.types import ROUNDING_RULE, Contract, ContractDefinition, FeeVersion, PriceRange
+from kqr.core.canonical import digest
+from kqr.core.visibility import Answer
 from kqr.structure.costs import buy_cost, sale_proceeds, take
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
-SHARED_TEMPLATE = ("settlement_sources", "station_or_index", "observation_window")
 NEEDS = {"less": (False, True), "less_or_equal": (False, True), "greater": (True, False), "greater_or_equal": (True, False), "between": (True, True)}
+TAKER_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees"}  # taker 一侧公式相同
+NOT_FEE_CONTENT = {"fee_version_id", "effective_from_ns", "effective_to_ns", "account_precision_e6", "status", "status_reason"}
 
 
-def _definition_problem(c: dict, template: dict | None) -> str | None:
-    if c["market_type"] != "binary":
+def fee_content_id(version: FeeVersion) -> str:
+    """费率版本号即其内容摘要，由此识别版本号不变而内容被换的情况。"""
+    return digest({f.name: getattr(version, f.name) for f in fields(version) if f.name not in NOT_FEE_CONTENT})
+
+
+def _answer_problem(answer: Answer | None, missing: str, now: int) -> str | None:
+    """三类时点查询共用：当时不可见或说不清出处的答案一律不用。"""
+    if answer is None:
+        return missing
+    if answer.reason is not None:
+        return answer.reason
+    if answer.available_at_ns is None or answer.available_at_ns > now:
+        return "not_yet_available"
+    return "no_evidence" if blank(answer.evidence_id) else None
+
+
+def _contract_problem(ticker: str, c: Contract) -> str | None:
+    d = c.definition
+    if d.ticker != ticker:
+        raise ValueError(f"{ticker} 的答案是 {d.ticker} 的定义")
+    if digest({k: v for k, v in as_row(d).items() if k != "definition_sha256"}) != d.definition_sha256:
+        return "definition_content_mismatch"
+    if d.market_type != "binary":
         return "not_binary"
-    if c["strike_status"] != "known":
+    if d.strike_status != "known":
         return "strike_pending"
-    if template is None or template["mapping_status"] != "mapped":
-        return "needs_mapping"
-    if template["payout_model"] != "binary_1usd":
+    if c.payout_model != "binary_1usd":
         return "unsupported_payout"
-    if template["comparison"] != c["strike_type"]:
+    if c.comparison != d.strike_type:
         return "comparison_mismatch"
     low, high = strikes(c)
-    if (low is not None, high is not None) != NEEDS[c["strike_type"]] or c["strike_type"] == "between" and low > high:
+    if (low is not None, high is not None) != NEEDS[c.comparison] or c.comparison == "between" and low > high:
         return "bad_strikes"
     return None
 
 
-def _segments(ranges: list[dict], price: int):
+def _taker_rate(fee: FeeVersion) -> Decimal:
+    return Decimal(fee.taker_coefficient) * Decimal(fee.multiplier)
+
+
+def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisions: tuple[int, ...]) -> str | None:
+    if problem := _answer_problem(answer, "no_fee", now):
+        return f"fee_{problem}" if problem != "no_fee" else problem
+    fee = answer.value
+    if fee_content_id(fee) != fee.fee_version_id:
+        return "fee_content_mismatch"
+    if (fee.scope, fee.scope_ticker) not in (("series", d.series_ticker), ("event", d.event_ticker)):
+        return "fee_scope_mismatch"
+    if fee.effective_from_ns > now or fee.effective_to_ns is not None and now >= fee.effective_to_ns:
+        return "fee_not_in_effect"
+    # 费率不小于 1 时单位成本不随价格单调，成本上界不成立
+    if fee.fee_type not in TAKER_FEE_TYPES or fee.rounding_rule != ROUNDING_RULE or not 0 <= _taker_rate(fee) < 1:
+        return "fee_unsupported"
+    if fee.account_precision_e6 is not None and fee.account_precision_e6 not in precisions:
+        return "fee_precision_mismatch"
+    return None
+
+
+def _segments(ranges: tuple[PriceRange, ...], price: int):
     """价格所在的网格段；两段的共用端点同时属于两段。"""
     for r in ranges:
-        start, end, step = (fixed(r[k], 4) for k in ("start", "end", "step"))
-        if start <= price <= end and (price - start) % step == 0:
-            yield start, end, step
+        if r.start_e4 <= price <= r.end_e4 and (price - r.start_e4) % r.step_e4 == 0:
+            yield r.start_e4, r.end_e4, r.step_e4
 
 
-def next_price(ranges: list[dict], price: int, *, up: bool) -> int | None:
+def next_price(ranges: tuple[PriceRange, ...], price: int, *, up: bool) -> int | None:
     """YES 轴上相邻的下一个合法价位。端点处按移动方向选段；到达 0 或 1 美元时返回 None。"""
     for start, end, step in _segments(ranges, price):
         if price < end if up else price > start:
@@ -58,21 +103,15 @@ def next_price(ranges: list[dict], price: int, *, up: bool) -> int | None:
     return None
 
 
-def _book_problem(c: dict, answer, now: int) -> str | None:
-    if answer is None:
-        return "no_book"
-    if answer.reason is not None:
-        return answer.reason
-    if answer.available_at_ns is None or answer.available_at_ns > now:
-        return "not_yet_available"
-    if blank(answer.evidence_id):
-        return "no_evidence"
+def _book_problem(d: ContractDefinition, answer: Answer | None, now: int) -> str | None:
+    if problem := _answer_problem(answer, "no_book", now):
+        return problem
     bids, asks = answer.value.bids, answer.value.asks
     for levels, sign in ((bids, -1), (asks, 1)):
         prices = [sign * p for p, _ in levels]
         if any(a >= b for a, b in zip(prices, prices[1:])) or any(not 0 < p < ONE_E4 or n <= 0 for p, n in levels):
             return "malformed_book"
-        if any(not any(_segments(c["price_ranges"], p)) for p, _ in levels):
+        if any(not any(_segments(d.price_ranges, p)) for p, _ in levels):
             return "off_price_grid"
     return "crossed_book" if bids and asks and bids[0][0] >= asks[0][0] else None
 
@@ -80,10 +119,10 @@ def _book_problem(c: dict, answer, now: int) -> str | None:
 class _Leg:
     """一条买入腿：自己这一边的买入阶梯，与撤出时可卖给的阶梯。NO 的价格在此处换算一次，只用于记成本。"""
 
-    def __init__(self, contract, side, book, rate, precisions):
-        self.ticker, self.side, self.step = contract["ticker"], side, contract["count_step_e2"]
+    def __init__(self, definition, side, book, rate, precisions):
+        self.ticker, self.side, self.step = definition.ticker, side, definition.count_step_e2
         self._rate, self._precisions, self._costs, self._exits = rate, precisions, {}, {}
-        ranges = contract["price_ranges"]
+        ranges = definition.price_ranges
         entry, leave = (book.asks, book.bids) if side == "yes" else (book.bids, book.asks)
 
         def own(p):
@@ -197,13 +236,13 @@ class _Basket:
         return {"scenarios": scenarios, "single_leg": single}
 
 
-def _apply_exclusions(exclusions, contract, value_step, now) -> tuple[dict, set, set]:
+def _apply_exclusions(exclusions, environment, terms_sha256, value_step, now) -> tuple[dict, set, set]:
     """返回 (逐项留痕, 已核验而生效的情形, 仅作假设的情形)。依据与所证事项不符时报错，时效不符时不生效。"""
     trace, verified, assumed, clauses = {}, set(), set(), set()
     for kind, e in sorted(exclusions.items()):
         if kind not in (*SETTLEMENT_KINDS, EXECUTION_KIND):
             raise ValueError(f"未知情形: {kind}")
-        problem = e.problem(kind, contract["environment"], contract["terms_sha256"], value_step)
+        problem = e.problem(kind, environment, terms_sha256, value_step)
         if problem:
             raise ValueError(f"{kind} 的排除依据无效: {problem}")
         if (e.ref, e.locator) in clauses:
@@ -216,84 +255,77 @@ def _apply_exclusions(exclusions, contract, value_step, now) -> tuple[dict, set,
     return trace, verified, assumed
 
 
-def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
-    """books 为 {ticker: 时点查询的答案}，时效由查询方按 max_age 判定。precisions_e6 在账户类别确认前保留两种。"""
+def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
+    """三个参数均为 {ticker: 时点查询的答案}，依次来自 contract_as_of、盘口的 certified_as_of、fee_as_of（成交时刻取决策时刻）。
+
+    时效由查询方按 max_age 判定，这里再次核对可见时刻、出处与内容摘要。precisions_e6 在账户类别确认前保留两种。
+    """
     if not contracts or not precisions_e6:
         raise ValueError("缺少合约或账户精度")
-    for field in SHARED:
-        if len({c[field] for c in contracts}) > 1:
-            raise ValueError(f"合约的 {field} 不一致，不能放在同一状态矩阵")
-    if len({c["ticker"] for c in contracts}) != len(contracts):
-        raise ValueError("合约重复")
-    trace, proven, assumed = _apply_exclusions(exclusions or {}, contracts[0], value_step, decision_ns)
-    hypothetical = contracts[0]["environment"] == "synthetic"
-
-    by_key = {(t["environment"], t["series_ticker"], t["template_fingerprint"]): t for t in templates}
-    unusable, defined, used = {}, [], []
-    for c in contracts:
-        template = by_key.get((c["environment"], c["series_ticker"], c["template_fingerprint"]))
-        problem = _definition_problem(c, template)
+    unusable, defined = {}, []
+    for ticker, answer in sorted(contracts.items()):
+        problem = _answer_problem(answer, "no_contract", decision_ns) or _contract_problem(ticker, answer.value)
         if problem:
-            unusable[c["ticker"]] = problem
+            unusable[ticker] = problem
         else:
-            defined.append(c)
-            used.append(template)
-    for field in SHARED_TEMPLATE:
-        if any(t[field] != used[0][field] for t in used):
-            raise ValueError(f"规则模板的 {field} 不一致，各腿不是对同一数值判定")
+            defined.append(answer.value)
+    shared = {f: {getattr(c.definition, f) for c in defined} for f in SHARED}
+    for name, values in [*shared.items(), ("rule", {c.rule for c in defined}), ("market_day", {c.market_day for c in defined})]:
+        if len(values) > 1:
+            raise ValueError(f"合约的 {name} 不一致，不能放在同一状态矩阵")
     if len(defined) > MAX_LEGS:
         raise ValueError(f"合约超过 {MAX_LEGS} 个")
 
-    report = {"decision_ns": decision_ns, "environment": contracts[0]["environment"], "event_ticker": contracts[0]["event_ticker"],
-              "terms_sha256": contracts[0]["terms_sha256"], "precisions_e6": list(precisions_e6), "value_step": str(value_step),
-              "exclusions": trace, "hypothetical": hypothetical, "unusable": unusable,
+    about = {f: next(iter(shared[f]), None) for f in ("environment", "event_ticker", "terms_sha256")}
+    report = {"decision_ns": decision_ns, **about, "precisions_e6": list(precisions_e6), "value_step": str(value_step),
+              "exclusions": {}, "hypothetical": None, "unusable": unusable,
               "event": None, "timing": None, "counts": {}, "baskets": [], "skipped": []}  # fmt: skip
     if not defined:
         return report
+    trace, proven, assumed = _apply_exclusions(exclusions or {}, about["environment"], about["terms_sha256"], value_step, decision_ns)
+    hypothetical = about["environment"] == "synthetic"
+    report |= {"exclusions": trace, "hypothetical": hypothetical}
 
     # 按兑付区间在数轴上的先后排列，结果与输入顺序无关
-    first = {c["ticker"]: next((i for i, s in enumerate(state_matrix(defined, value_step)) if s.yes[j]), -1) for j, c in enumerate(defined)}
-    defined.sort(key=lambda c: (first[c["ticker"]], c["ticker"]))
+    unsorted = state_matrix(defined, value_step)
+    first = {c.definition.ticker: next((i for i, s in enumerate(unsorted) if s.yes[j]), -1) for j, c in enumerate(defined)}
+    defined.sort(key=lambda c: (first[c.definition.ticker], c.definition.ticker))
     states = state_matrix(defined, value_step)
     grid = {s.yes for s in states if s.kind == "grid"}
+    definitions = [c.definition for c in defined]
     report["event"] = {
-        "tickers": [c["ticker"] for c in defined],
+        "tickers": [d.ticker for d in definitions],
+        "rule": asdict(defined[0].rule),
+        "market_day": defined[0].market_day,
         "exclusive": all(sum(s.yes) <= 1 for s in states),
         "complete_on_grid": all(sum(y) >= 1 for y in grid),
         "uncovered": [s.label for s in states if not any(s.yes)],
         "states": [{"label": s.label, "kind": s.kind, "yes": list(s.yes)} for s in states],
     }
-    closes = [utc_ns(c["close_time"]) for c in defined]
-    lock = max(utc_ns(c["latest_expiration_time"]) + c["settlement_timer_seconds"] * 10**9 for c in defined) - decision_ns
+    closes = [d.close_time_ns for d in definitions]
+    lock = max(d.latest_expiration_time_ns + d.settlement_timer_seconds * 10**9 for d in definitions) - decision_ns
     report["timing"] = {
         "close_skew_seconds": (max(closes) - min(closes)) // 10**9,
-        "can_close_early": any(c["can_close_early"] for c in defined),
+        "can_close_early": any(d.can_close_early for d in definitions),
         "max_lock_seconds": lock // 10**9,
     }
 
     inputs = {}
-    for c in defined:
-        fee = fees.get(c["fee_version_id"])
-        if not utc_ns(c["open_time"]) <= decision_ns < utc_ns(c["close_time"]):
-            problem = "not_open"
-        elif fee is None:
-            problem = "no_fee"
-        elif fee.fee_version_id != c["fee_version_id"]:
-            problem = "fee_version_mismatch"
-        elif not fee.covers(decision_ns):
-            problem = "no_fee"
-        else:
-            problem = _book_problem(c, books.get(c["ticker"]), decision_ns)
+    for d in definitions:
+        t = d.ticker
+        problem = "not_open" if not d.open_time_ns <= decision_ns < d.close_time_ns else None
+        problem = problem or _fee_problem(d, fees.get(t), decision_ns, precisions_e6) or _book_problem(d, books.get(t), decision_ns)
         if problem:
-            unusable[c["ticker"]] = problem
-        else:
-            if not 0 <= Fraction(fee.taker_rate) < 1:
-                raise ValueError("费率须在 [0, 1)，否则单位成本不随价格单调")
-            answer = books[c["ticker"]]
-            inputs[c["ticker"]] = {
-                "definition_sha256": c["definition_sha256"], "book_evidence_id": answer.evidence_id, "book_available_at_ns": answer.available_at_ns,
-                "fee_version_id": fee.fee_version_id, "taker_rate": fee.taker_rate, "fee_status": fee.status, "fee_evidence": fee.evidence_url,
-            }  # fmt: skip
+            unusable[t] = problem
+            continue
+        contract, book, fee, version = contracts[t], books[t], fees[t], fees[t].value
+        inputs[t] = {
+            "definition_sha256": d.definition_sha256, "definition_evidence_id": contract.evidence_id, "definition_available_at_ns": contract.available_at_ns,
+            "book_evidence_id": book.evidence_id, "book_available_at_ns": book.available_at_ns,
+            "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": format(_taker_rate(version), "f"),
+            "fee_status": version.status, "fee_status_reason": version.status_reason, "fee_source": version.evidence_url,
+            "fee_evidence_id": fee.evidence_id, "fee_available_at_ns": fee.available_at_ns,
+        }  # fmt: skip
 
     legs = {}
     for choice in product((None, "yes", "no"), repeat=len(defined)):
@@ -305,15 +337,15 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
         sides = {side for _, side in picked}
         whole = len(picked) == len(defined)
         shape = "mixed" if len(sides) > 1 else "yes_set" if whole and sides == {"yes"} else "no_set" if whole else f"{sides.pop()}_subset"
-        head = {"legs": [{"ticker": defined[i]["ticker"], "side": side} for i, side in picked], "shape": shape}
+        head = {"legs": [{"ticker": definitions[i].ticker, "side": side} for i, side in picked], "shape": shape}
         bad = [x["ticker"] for x in head["legs"] if x["ticker"] in unusable]
         if bad:
             report["skipped"].append(head | {"unusable": bad})
             continue
         for i, side in picked:
             if (i, side) not in legs:
-                c = defined[i]
-                legs[i, side] = _Leg(c, side, books[c["ticker"]].value, fees[c["fee_version_id"]].taker_rate, precisions_e6)
+                d = definitions[i]
+                legs[i, side] = _Leg(d, side, books[d.ticker].value, inputs[d.ticker]["taker_rate"], precisions_e6)
         picked_legs = [legs[p] for p in picked]
         basket, scenario = (_Basket(picked_legs, payouts, kinds) for kinds in (proven, proven | assumed))
         sizes = basket.sizes()
@@ -321,13 +353,17 @@ def scan(contracts, books, *, templates, fees, decision_ns, precisions_e6=(100, 
             report["skipped"].append(head | {"no_depth": [leg.ticker for leg in basket.legs if leg.depth < basket.step]})
             continue
         head["legs"] = [x | inputs[x["ticker"]] for x in head["legs"]]
-        fee_verified = all(x["fee_status"] == "verified" and not blank(x["fee_evidence"]) for x in head["legs"])
-        report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), fee_verified))
+        doubts = []
+        if any(x["fee_status"] != "verified" or blank(x["fee_source"]) for x in head["legs"]):
+            doubts.append("fee_unverified")
+        if any(x["fee_version_id"] != x["definition_fee_version_id"] for x in head["legs"]):
+            doubts.append("fee_version_changed")  # 合约留档之后费率变过，或当时没有查到：可以计算，不得认证
+        report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), doubts))
     report["counts"] = dict(sorted(Counter(b["verdict"] for b in report["baskets"]).items()))
     return report
 
 
-def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, fee_verified: bool) -> dict:
+def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, doubts: list[str]) -> dict:
     n = len(basket.legs)
     # 净额除舍入外是数量的凹函数，最大值在某一档用尽处
     strict, size = max((basket.strict(s, slack, only_sign=True), -s) for s in sizes)
@@ -354,8 +390,7 @@ def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, fee
         return {"verdict": "no_edge"} | out
     if not blocking and floor <= 0:
         blocking.append("fee_rounding")
-    if not fee_verified:
-        blocking.append("fee_unverified")
+    blocking += doubts
     verdict = "relative_value" if blocking else "arbitrage"
     relies_on = [k for k in failing if k in basket.excluded]
     assumes = [k for k in blocking if k in scenario.excluded]

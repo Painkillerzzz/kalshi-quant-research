@@ -53,7 +53,21 @@
 | `relative_value` | `grid` 下净额为正，但有情形、路径、费用舍入或费率状态未过关，列在 `blocking` |
 | `no_edge` | `grid` 下净额就不为正 |
 
-盘口无效、交叉、未来才可见、证据标识为空或只有空白、不在价格网格上，或合约未映射、行权价未定、未开市、费率版本与合约所引用的不符时，该合约列入 `unusable`，受影响的组合列入 `skipped`，不从报告中消失。条款、单位、站点、观测窗不同的合约直接拒绝放进同一矩阵。每条腿都带盘口证据、合约定义摘要、费率版本、费率与出处。
+盘口无效、交叉、未来才可见、证据标识为空或只有空白、不在价格网格上，或合约未映射、行权价未定、未开市、费率不可用时，该合约列入 `unusable`，受影响的组合列入 `skipped`，不从报告中消失。条款、单位、站点、观测窗不同的合约直接拒绝放进同一矩阵。每条腿都带合约定义、盘口与费率三份答案的证据标识和可见时刻，以及费率版本与出处。
+
+## 输入
+
+三类输入都是按决策时刻查询得到的答案，扫描不自己读数据：`contract_as_of`、盘口的 `certified_as_of`、`fee_as_of`（成交时刻取决策时刻）。时效由查询方判定，扫描再核对一遍：
+
+| 核对 | 不符时 |
+|---|---|
+| 可见时刻不晚于决策，证据标识非空白 | 该合约不可用。费率公告晚于决策即 `fee_not_yet_available` |
+| 合约定义摘要、费率版本号由内容重新算出 | 不可用。费率版本号不变而内容被换即 `fee_content_mismatch` |
+| 费率属于该系列或该事件，在生效区间内，类型与舍入规则受支持 | 不可用 |
+| 费率 `verified` 且有出处 | 可计算，不认证，`fee_unverified` |
+| 与合约留档时的费率版本相同 | 可计算，不认证，`fee_version_changed` |
+
+费率版本号能发现内容被单独改动，不能证明公告本身属实。有人同时改内容和版本号时，只能靠原始证据复核。
 
 ## 手算样例
 
@@ -70,9 +84,7 @@
 ## 复现
 
 ```text
-PYTHONPATH=src python -m kqr.structure research/examples/structure_books.synthetic.json \
-  --contracts research/examples/contract_versions.synthetic.json \
-  --templates research/examples/rule_templates.synthetic.json
+PYTHONPATH=src python -m kqr.structure research/examples/structure_scan.synthetic.json
 ```
 
 测试在 `tests/test_structure.py`，其中一项用随机结果、随机部分成交与随机拆单的独立计算核对最低净额。
@@ -80,10 +92,10 @@ PYTHONPATH=src python -m kqr.structure research/examples/structure_books.synthet
 ## 已知限制
 
 - **非直接会员精度（0.01 美元）下几乎无法认证。** 若对手方以 0.01 张为单位逐笔成交，每笔都可能多付近一分钱，费用上界会远大于本金。账户类别确认前（RISKS.md R-05），`fee_upper` 主要反映这一点。
-- 费用、盘口查询、费率类型用本地替身（`local.py`、`costs.py`），账户内核与盘口类型合入后替换。
+- 逐笔费用用本地替身（`costs.fill_fees`），账户内核合入后替换；已用公开算例核对。
 - 各组合共用同一份深度，结果不可相加；不建模互斥抵押返还（D-09），按全额占用计算。
 - 只看一个决策时刻，不模拟各腿到达之间的盘口变化；延迟与竞争由回放阶段处理。
-- 盘口时效由查询方按最大龄期判定，扫描只拒绝无效或未来的答案。
+- 盘口时效由查询方按最大龄期判定，扫描不重复判断龄期。
 
 ## 可能的后续
 
