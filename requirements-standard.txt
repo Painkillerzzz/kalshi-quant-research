@@ -1,0 +1,6 @@
+# 标准层（Parquet）依赖。录制机器只装 requirements.txt，不需要本文件。哈希覆盖 Linux x86_64、aarch64 与 Apple 芯片的 macOS
+-r requirements.txt
+pyarrow==27.0.0 \
+    --hash=sha256:21cd19d77ca7c8a448bca363470416e146044a275e979388f403b976fc74817d \
+    --hash=sha256:dee9a41dd18eb05c77eb47b1886e3d69f4f9d5f68c20dede0afb53f8b875359f \
+    --hash=sha256:6b5e24acc271458145b55a89af2e4bd5dbceec6bd032bb44acd4714b83b0ecce
