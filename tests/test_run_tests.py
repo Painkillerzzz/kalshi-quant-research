@@ -1,0 +1,53 @@
+"""并行测试入口：任何一个文件失败、没有用例或放错位置，整体都不能算通过。"""
+
+import importlib.util
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOL = Path(__file__).parents[1] / "tools/run_tests.py"
+GOOD = "def test_ok():\n    pass\n"
+SKIPS = "import pytest\n@pytest.mark.skip\ndef test_marked():\n    pass\ndef test_inside():\n    pytest.skip()\n"
+# 会话被提前结束，返回码为 0，最后一项本应失败却没有执行
+CUT_SHORT = "import pytest\ndef test_first():\n    pass\ndef test_stop():\n    pytest.exit('stop', returncode=0)\ndef test_never_run():\n    assert False\n"
+
+
+@pytest.mark.parametrize(("files", "code", "why"), [
+    ({"test_a.py": GOOD, "test_b.py": GOOD}, 0, "2 个文件，收集 2 项，执行 2 项，跳过 0 项"),
+    ({"test_a.py": GOOD, "test_b.py": SKIPS}, 0, "收集 3 项，执行 1 项，跳过 2 项"),
+    ({"test_a.py": GOOD, "test_b.py": CUT_SHORT}, 1, "没有跑完 tests/test_b.py::test_never_run"),
+    ({"test_a.py": GOOD, "test_b.py": "def test_bad():\n    assert False\n"}, 1, "失败：['test_b.py']"),
+    ({"test_a.py": GOOD, "test_b.py": "x = 1\n"}, 1, "失败：['test_b.py']"),
+    ({"test_a.py": GOOD, "test_b.py": "import os\nos._exit(3)\n"}, 1, "失败：['test_b.py']"),
+    ({"test_a.py": GOOD, "test_b.py": "import os\ndef test_early():\n    os._exit(0)\n" + GOOD}, 1, "没有结束记录"),
+    ({"test_a.py": GOOD, "sub/test_b.py": GOOD}, 1, "须直接放在 tests/ 下"),
+    ({"test_a.py": GOOD, "b_test.py": GOOD}, 1, "须直接放在 tests/ 下"),
+    ({}, 1, "须直接放在 tests/ 下"),
+], ids=["all_pass", "skips", "cut_short", "one_fails", "no_cases", "crash", "early_zero_exit", "nested", "wrong_name", "empty"])  # fmt: skip
+def test_only_a_complete_pass_counts(tmp_path, files, code, why):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    shutil.copy(TOOL, tmp_path / "tools")
+    for name, text in files.items():
+        (tmp_path / "tests" / name).parent.mkdir(exist_ok=True)
+        (tmp_path / "tests" / name).write_text(text)
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
+    assert r.returncode == code and why in r.stdout, r.stdout + r.stderr
+    if code and "test_b.py" in files:
+        assert "失败：['test_b.py']" in r.stdout
+
+
+@pytest.mark.parametrize(("collected", "reports", "problem"), [
+    (["a", "a"], [], "重复选中 a"),
+    (["a"], [["a", "setup", "passed"], ["a", "call", "passed"]], "没有跑完 a"),
+    (["a"], [["a", w, "passed"] for w in ("setup", "call", "teardown")] * 2, "没有跑完 a"),
+    ([], [["b", "setup", "passed"]], "未选中却有结果 b"),
+], ids=["selected_twice", "no_teardown", "ran_twice", "unselected"])  # fmt: skip
+def test_every_selected_case_needs_exactly_one_full_result(collected, reports, problem):
+    spec = importlib.util.spec_from_file_location("run_tests", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert problem in tool.check(collected, reports)[1]

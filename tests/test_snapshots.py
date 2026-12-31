@@ -946,9 +946,10 @@ def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persiste
         append = store.append
 
         def noted(record):
-            if record["kind"] == "ws_frame" and '"orderbook_snapshot"' in record["raw"] and M1 in record["raw"]:
-                shown.append(1)
-            return append(record)
+            out = append(record)
+            if record["kind"] == "ws_frame" and '"orderbook_snapshot"' in record["raw"]:
+                shown.extend(m for m in (M1, M2) if m in record["raw"])
+            return out
 
         store.append = noted
         async with serve(server, "127.0.0.1", 0) as srv:
@@ -956,7 +957,7 @@ def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persiste
             task = asyncio.ensure_future(record_all(store, jobs, port=srv.sockets[0].getsockname()[1], ack_timeout_s=0.3, max_protocol_failures=3, on_stop=lambda n, e: stops.append((n, type(e).__name__)), snapshot_interval_s=0.05, **FAST))
             for _ in range(1000):
                 await asyncio.sleep(0.01)
-                if stops if persistent else len(shown) > 1:  # 首份快照后的区间，要到下一份核对相符才算有效
+                if shown.count(M2) > 1 and (stops if persistent else shown.count(M1) > 1):  # 首份快照后的区间，要到下一份核对相符才算有效
                     break
             await asyncio.sleep(0.15)
             running = not task.done()

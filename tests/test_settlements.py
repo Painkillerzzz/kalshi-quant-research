@@ -1,0 +1,504 @@
+"""结算标签：结果、支付与最终值各按收到时刻可知，更正另立修订，历史回补只作 V3。数据全部合成。"""
+
+import json
+import random
+
+import pytest
+
+from kqr.catalog.settlements import SettlementTable
+from kqr.core.canonical import sha256, utc_ns
+
+T0, S = utc_ns("2030-01-01T00:00:00Z"), 10**9
+
+
+def iso(t):
+    return f"2030-01-01T00:{t // 60:02}:{t % 60:02}Z"
+
+
+class Tape:
+    def __init__(self):
+        self.rows = []
+
+    def _add(self, t, raw, **kw):
+        n = len(self.rows)
+        self.rows.append({"environment": "synthetic", "received_at_ns": T0 + t * S, "ingest_seq": n, "raw_ref": f"r{n}", "raw": raw, "raw_sha256": sha256(raw), **kw})
+        return f"r{n}"
+
+    def page(self, t, *, ticker="SYN-E-1", updated=None, path="/markets", **kw):
+        row = {"ticker": ticker, "event_ticker": "SYN-E", "status": "finalized", "updated_time": iso(t if updated is None else updated), "strike_type": "greater", "floor_strike": 50,
+               "result": "yes", "settlement_value_dollars": "1.0000", "expiration_value": "51.00", "settlement_ts": iso(30), **kw}  # fmt: skip
+        return self._add(t, json.dumps({"markets": [{k: v for k, v in row.items() if v is not None}], "cursor": ""}), kind="rest_page", path=path, params={})
+
+    def frame(self, t, event, seq, *, sent=None, ticker="SYN-E-1", **kw):
+        msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": seq, "sending_ts_ms": (T0 // S + (t if sent is None else sent)) * 1000, "msg": {"market_ticker": ticker, "event_type": event, **kw}}
+        return self._add(t, json.dumps(msg), kind="ws_frame", connection_instance_id="c1")
+
+    def determined(self, t, seq=1, result="yes", value="1.0000", **kw):
+        return self.frame(t, "determined", seq, result=result, settlement_value=value, determination_ts=T0 // S + 20, **kw)
+
+
+OPEN = {"status": "active", "result": "", "settlement_value_dollars": None, "expiration_value": "", "settlement_ts": None}
+
+
+def known(tape, t, ticker="SYN-E-1"):
+    s = SettlementTable(tape.rows).known_at("synthetic", ticker, T0 + t * S)
+    return s and (s.revision, s.reason or s.result, s.yes_value_e4, s.final_value)
+
+
+def test_result_final_value_and_payment_are_each_known_only_once_received():
+    tape = Tape()
+    tape.page(10, **OPEN)
+    first = tape.determined(21)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    last = tape.page(40)
+    table = SettlementTable(tape.rows)
+    at = lambda t: table.known_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
+    assert at(10) is at(20) is None
+    a, b, c = at(21), at(31), at(40)
+    assert (a.revision, a.result, a.yes_value_e4, a.final_value, a.determined_at_ns, a.settled_at_ns, a.evidence_id, a.available_at_ns, a.tier) == (
+        0, "yes", 10_000, None, T0 + 20 * S, None, first, T0 + 21 * S, "V1")  # fmt: skip
+    assert (b.revision, b.settled_at_ns, b.final_value) == (0, T0 + 30 * S, None)
+    assert (c.revision, c.final_value, c.determined_at_ns, c.evidence_id, c.event_ticker) == (0, "51.00", T0 + 20 * S, last, "SYN-E")
+    assert table.history("synthetic", "SYN-E-1") == (a, b, c) and table.audit == ()
+
+
+def test_repeated_pages_add_nothing():
+    tape = Tape()
+    tape.page(40)
+    tape.page(50)
+    assert len(SettlementTable(tape.rows).history("synthetic", "SYN-E-1")) == 1
+
+
+def test_a_correction_is_a_new_revision_and_the_earlier_answer_stands():
+    tape = Tape()
+    tape.page(40)
+    tape.page(60, result="no", settlement_value_dollars="0.0000", expiration_value="50.00")
+    tape.page(80, result="scalar", settlement_value_dollars="0.4200", expiration_value=None)
+    assert [known(tape, t) for t in (40, 59, 60, 80)] == [(0, "yes", 10_000, "51.00"), (0, "yes", 10_000, "51.00"), (1, "no", 0, "50.00"), (2, "scalar", 4200, None)]
+
+
+def test_a_changed_final_value_alone_is_also_a_correction():
+    tape = Tape()
+    tape.page(40)
+    tape.page(60, expiration_value="52.00")
+    assert known(tape, 60) == (1, "yes", 10_000, "52.00")
+
+
+def test_a_withdrawn_result_is_not_reported_as_still_valid():
+    tape = Tape()
+    tape.page(40)
+    tape.page(60, **OPEN | {"status": "disputed"})
+    tape.page(80)
+    assert [known(tape, t) for t in (40, 60, 80)] == [(0, "yes", 10_000, "51.00"), (1, "withdrawn", None, None), (2, "yes", 10_000, "51.00")]
+
+
+def test_a_page_generated_before_the_result_does_not_withdraw_it():
+    tape = Tape()
+    tape.determined(21)
+    tape.page(22, updated=15, **OPEN)
+    tape.page(23, updated=None, **OPEN | {"updated_time": None})
+    assert known(tape, 30) == (0, "yes", 10_000, None)
+
+
+def test_same_frame_with_different_content_makes_the_result_unusable_until_a_new_page():
+    tape = Tape()
+    tape.determined(21, seq=7)
+    tape.determined(22, seq=7, sent=21)  # 原样重发
+    tape.determined(23, seq=7, result="no", value="0.0000")
+    tape.frame(24, "settled", 8, settled_ts=T0 // S + 30)
+    tape.page(40)
+    assert [known(tape, t)[:2] for t in (22, 23, 24, 40)] == [(0, "yes"), (1, "conflict"), (1, "conflict"), (2, "yes")]
+
+
+@pytest.mark.parametrize("updated", [20, 23, None], ids=["早于双方", "恰为后一帧", "没有更新时刻"])
+@pytest.mark.parametrize("first", [True, False], ids=["先有结果", "争议前无结果"])
+def test_only_a_page_proven_newer_than_the_dispute_lifts_it(updated, first):
+    tape = Tape()
+    tape.frame(21, "determined", 7, **({"result": "yes", "settlement_value": "1.0000"} if first else {"result": "?"}))
+    tape.determined(23, seq=7, result="no", value="0.0000")
+    before = [known(tape, t) for t in (20, 21, 22, 23)]
+    tape.page(30, **{"updated": updated} if updated else {"updated_time": None})
+    tape.page(50, updated=45)
+    assert [known(tape, t) for t in (20, 21, 22, 23)] == before
+    assert (known(tape, 49) or (0, None))[1] == ("conflict" if first else None) and known(tape, 50)[1] == "yes"
+
+
+def test_a_dispute_already_covered_by_a_newer_page_changes_nothing():
+    tape = Tape()
+    tape.determined(21, seq=7)
+    tape.page(40)
+    tape.determined(50, seq=7, sent=23, result="no", value="0.0000")
+    assert known(tape, 60) == (0, "yes", 10_000, "51.00")
+
+
+def reasons(tape):
+    return [x["reason"] for x in SettlementTable(tape.rows).audit]
+
+
+@pytest.mark.parametrize("late", ["帧", "页", "同刻的页"])
+def test_a_late_result_older_than_a_page_without_one_never_takes_effect(late):
+    tape = Tape()
+    tape.page(25, updated=20, **OPEN)
+    tape.determined(30, sent=10) if late == "帧" else tape.page(30, updated=10 if late == "页" else 20)
+    assert known(tape, 40) is None and reasons(tape) == ["superseded"]
+    tape.page(50, updated=45)
+    assert [known(tape, t) for t in (30, 49, 50)] == [None, None, (0, "yes", 10_000, "51.00")]
+
+
+def test_repeated_withdrawals_raise_the_mark_an_older_result_must_pass():
+    tape = Tape()
+    tape.page(20)
+    tape.page(30, **OPEN)
+    tape.page(50, **OPEN)
+    before = [known(tape, t) for t in range(0, 51, 10)]
+    tape.page(55, updated=40)
+    tape.determined(56, sent=45)
+    tape.page(60)
+    tape.page(65)
+    assert [known(tape, t) for t in range(0, 51, 10)] == before
+    assert [known(tape, t) for t in (29, 30, 56, 60, 65)] == [(0, "yes", 10_000, "51.00"), *[(1, "withdrawn", None, None)] * 2, *[(2, "yes", 10_000, "51.00")] * 2]
+    assert len(SettlementTable(tape.rows).history("synthetic", "SYN-E-1")) == 3 and reasons(tape) == ["superseded"] * 2
+
+
+def times(tape, t):
+    s = SettlementTable(tape.rows).known_at("synthetic", "SYN-E-1", T0 + t * S)
+    return s.revision, (s.settled_at_ns - T0) / S, s.evidence_id
+
+
+def test_an_older_settlement_time_never_replaces_a_newer_one():
+    tape = Tape()
+    new = tape.page(40, updated=38, settlement_ts=iso(35))
+    tape.page(50, updated=33, settlement_ts=iso(30))
+    tape.frame(51, "settled", 2, sent=32, settled_ts=T0 // S + 31)
+    assert times(tape, 40) == times(tape, 60) == (0, 35, new) and reasons(tape) == ["superseded"] * 2
+
+
+def test_a_newer_settlement_time_is_one_correction():
+    tape = Tape()
+    old = tape.page(40, settlement_ts=iso(30))
+    new = tape.page(50, settlement_ts=iso(35))
+    tape.page(60, settlement_ts=iso(35))
+    assert [times(tape, t) for t in (49, 50, 60)] == [(0, 30, old), (1, 35, new), (1, 35, new)]
+
+
+@pytest.mark.parametrize("page_first", [True, False])
+def test_seconds_and_fractions_of_the_same_moment_are_not_a_correction(page_first):
+    tape = Tape()
+    tape.determined(21)
+    page, frame = (lambda t: tape.page(t, settlement_ts="2030-01-01T00:00:30.25Z")), (lambda t: tape.frame(t, "settled", 2, settled_ts=T0 // S + 30))
+    (page if page_first else frame)(40)
+    (frame if page_first else page)(41)
+    assert times(tape, 60)[:2] == (0, 30.25) and reasons(tape) == []
+
+
+def at_second(x):
+    return f"2030-01-01T00:00:{x}Z"
+
+
+def test_two_exact_times_within_one_second_are_a_correction_only_in_source_order():
+    tape = Tape()
+    old = tape.page(40, settlement_ts=at_second("30.250"))
+    new = tape.page(50, settlement_ts=at_second("30.750"))
+    tape.page(55, settlement_ts=at_second("30.750"))
+    tape.page(60, updated=45, settlement_ts=at_second("30.250"))
+    last = tape.page(70, settlement_ts=at_second("30"))  # 页给出的整秒也是精确值
+    assert [times(tape, t) for t in (40, 49, 50, 55, 60, 70)] == [(0, 30.25, old)] * 2 + [(1, 30.75, new)] * 3 + [(2, 30, last)]
+    assert reasons(tape) == ["superseded"]
+
+
+def test_a_frame_in_whole_seconds_does_not_shield_a_page_value_from_a_correction():
+    tape = Tape()
+    tape.page(40, settlement_ts=at_second("30.250"))
+    tape.frame(60, "settled", 2, settled_ts=T0 // S + 30)
+    new = tape.page(61, updated=50, settlement_ts=at_second("30.750"))
+    assert times(tape, 61) == (1, 30.75, new)
+
+
+def test_a_frame_replaced_by_a_page_value_leaves_no_later_mark_behind():
+    tape = Tape()
+    tape.determined(21)
+    tape.frame(60, "settled", 2, settled_ts=T0 // S + 30)
+    tape.page(61, updated=50, settlement_ts=at_second("30.250"))
+    new = tape.page(62, updated=55, settlement_ts=at_second("30.750"))
+    assert times(tape, 61)[:2] == (0, 30.25) and times(tape, 62) == (1, 30.75, new)
+
+
+@pytest.mark.parametrize("how", ["更正", "撤回后恢复"])
+def test_a_settled_frame_from_before_a_correction_is_not_credited_to_the_new_result(how):
+    tape = Tape()
+    tape.determined(10)
+    if how == "更正":
+        tape.determined(40, seq=2, result="no", value="0.0000")
+    else:
+        tape.page(20, **OPEN)
+        tape.determined(40, seq=2)
+    before = [known(tape, t) for t in range(9, 42)]
+    late = tape.frame(41, "settled", 3, sent=30, settled_ts=T0 // S + 29)
+    table = SettlementTable(tape.rows)
+    now = table.known_at("synthetic", "SYN-E-1", T0 + 44 * S)
+    assert now.settled_at_ns is None and [(x["reason"], x["evidence_ref"]) for x in table.audit] == [("superseded", late)]
+    assert [known(tape, t) for t in range(9, 42)] == before
+    good = tape.frame(46, "settled", 4, sent=45, settled_ts=T0 // S + 44)
+    assert times(tape, 46) == (now.revision, 44, good)
+
+
+def test_a_missing_field_may_be_filled_by_a_slightly_older_page_but_not_across_a_correction():
+    tape = Tape()
+    tape.determined(21)
+    tape.page(22, updated=20)
+    assert known(tape, 22) == (0, "yes", 10_000, "51.00")
+    tape.determined(40, seq=3, result="no", value="0.0000")
+    tape.page(41, updated=19, result="no", settlement_value_dollars="0.0000", expiration_value="49.00")
+    assert known(tape, 41) == (1, "no", 0, None) and reasons(tape) == ["superseded"]
+
+
+def test_a_settled_frame_does_not_vouch_for_the_result():
+    tape = Tape()
+    tape.determined(21)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    tape.page(40, updated=30, result="no", settlement_value_dollars="0.0000", expiration_value="50.00")
+    assert known(tape, 40) == (1, "no", 0, "50.00")
+
+
+@pytest.mark.parametrize("bad", [
+    {"result": "maybe"}, {"settlement_value_dollars": None}, {"settlement_value_dollars": "0.0000"}, {"result": "no"}, {"result": "scalar", "settlement_value_dollars": "1.0001"},
+    {"settlement_value_dollars": 1}, {"result": 1}, {"settlement_ts": "soon"}, {"expiration_value": 51},
+], ids=str)  # fmt: skip
+def test_inconsistent_or_unknown_settlement_is_set_aside(bad):
+    tape = Tape()
+    ref = tape.page(40, **bad)
+    table = SettlementTable(tape.rows)
+    assert table.known_at("synthetic", "SYN-E-1", T0 + 99 * S) is None and [(x["evidence_ref"], x["ticker"]) for x in table.audit] == [(ref, "SYN-E-1")]
+
+
+def test_a_final_value_that_disagrees_with_the_result_is_flagged_but_the_exchange_result_stands():
+    tape = Tape()
+    tape.page(40, expiration_value="49.00")
+    table = SettlementTable(tape.rows)
+    assert known(tape, 40) == (0, "yes", 10_000, "49.00") and [x["reason"] for x in table.audit] == ["value_contradicts_result"]
+
+
+def test_backfill_is_never_known_at_any_time_but_listed_for_exploration():
+    tape = Tape()
+    ref = tape.page(40, path="/historical/markets")
+    table = SettlementTable(tape.rows)
+    assert table.known_at("synthetic", "SYN-E-1", T0 + 999 * S) is None and table.history("synthetic", "SYN-E-1") == ()
+    (x,) = table.unproven("synthetic", "SYN-E-1")
+    assert (x.result, x.final_value, x.tier, x.available_at_ns, x.settled_at_ns, x.evidence_id) == ("yes", "51.00", "V3", None, T0 + 30 * S, ref)
+
+
+def test_bad_pages_are_set_aside_whole():
+    tape = Tape()
+    tape._add(5, "oops", kind="rest_page", path="/markets", params={})
+    assert [x["reason"] for x in SettlementTable(tape.rows).audit] == ["正文不是合法 JSON"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, 1.0, "1", None], ids=repr)
+def test_only_integer_nanoseconds_are_accepted(bad):
+    tape = Tape()
+    tape.page(40)
+    with pytest.raises(ValueError, match="整数纳秒"):
+        SettlementTable(tape.rows).known_at("synthetic", "NEVER", bad)
+    with pytest.raises(ValueError, match="整数纳秒"):
+        SettlementTable([{**tape.rows[0], "received_at_ns": bad}])
+
+
+def test_future_records_never_change_what_was_known_and_input_order_is_irrelevant():
+    rng = random.Random(5)
+    for _ in range(30):
+        tape = Tape()
+        for seq in range(12):
+            t = rng.randrange(20, 90)
+            result, value = rng.choice((("yes", "1.0000"), ("no", "0.0000"), ("scalar", "0.5000")))
+            rng.choice((lambda: tape.determined(t, rng.randrange(6), result, value), lambda: tape.page(t, updated=max(0, t - rng.randrange(9)), result=result, settlement_value_dollars=value),
+                        lambda: tape.page(t, **OPEN), lambda: tape.page(t, path="/historical/markets"), lambda: tape.frame(t, "settled", seq + 9, settled_ts=T0 // S + 30)))()  # fmt: skip
+        whole = SettlementTable(rng.sample(tape.rows, len(tape.rows)))
+        for t in range(15, 95, 7):
+            now = T0 + t * S
+            past = SettlementTable([r for r in tape.rows if r["received_at_ns"] <= now])
+            assert past.known_at("synthetic", "SYN-E-1", now) == whole.known_at("synthetic", "SYN-E-1", now)
+
+
+def test_unreadable_settlement_after_a_known_one_stops_it():
+    tape = Tape()
+    tape.page(40)
+    tape.page(60, result="maybe")
+    tape.page(80)
+    assert [known(tape, t)[:2] for t in (59, 60, 80)] == [(0, "yes"), (1, "invalid"), (2, "yes")]
+
+
+def test_payment_or_conflict_frames_without_a_known_result_only_leave_a_trace():
+    tape = Tape()
+    tape.frame(10, "settled", 1, settled_ts=T0 // S + 5)
+    tape.frame(11, "deactivated", 2)
+    tape.determined(12, seq=2)
+    table = SettlementTable(tape.rows)
+    assert known(tape, 99) is None and [x["reason"] for x in table.audit] == ["no_result_yet", "conflicting_frame"]
+
+
+NO = {"result": "no", "value": "0.0000"}
+
+
+def redeliver(tape, i, t, conn=None, seq=None):
+    """把第 i 行原样再送一次；给出 conn 时，由另一条连接以自己的序号送来。"""
+    raw, name = tape.rows[i]["raw"], conn or tape.rows[i]["connection_instance_id"]
+    if seq is not None:
+        raw = json.dumps(json.loads(raw) | {"seq": seq})
+    return tape._add(t, raw, kind="ws_frame", connection_instance_id=name)
+
+
+def untimed(tape):
+    """去掉最后一帧的发出时刻。"""
+    row = tape.rows[-1]
+    raw = json.dumps({k: v for k, v in json.loads(row["raw"]).items() if k != "sending_ts_ms"})
+    row.update(raw=raw, raw_sha256=sha256(raw))
+
+
+def same_before_and_after(tape, add):
+    before = SettlementTable(tape.rows).history("synthetic", "SYN-E-1")
+    add()
+    assert SettlementTable(tape.rows).history("synthetic", "SYN-E-1") == before
+    return before[-1]
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["有发出时刻", "无发出时刻"])
+@pytest.mark.parametrize("conn", [None, "c2"], ids=["同一连接", "另一连接"])
+def test_redelivering_a_corrected_frame_changes_nothing(timed, conn):
+    tape = Tape()
+    for seq, kw in ((1, {}), (2, NO)):
+        tape.determined(20 + seq, seq, sent=21, **kw)
+        timed or untimed(tape)
+    if timed or conn is None:
+        last = same_before_and_after(tape, lambda: [redeliver(tape, i, 30 + i, conn, conn and 7 + i) for i in (0, 1, 0)])
+        assert (last.revision, last.result) == (1, "no")
+    else:  # 另一连接送来的旧内容，没有发出时刻就分不清新旧，只能停用
+        redeliver(tape, 0, 30, conn, 7)
+        assert known(tape, 29)[:2] == (1, "no") and known(tape, 30)[:2] == (2, "conflict")
+
+
+def test_redelivered_settled_frame_after_a_correction_changes_nothing():
+    tape = Tape()
+    tape.determined(21, 1)
+    tape.frame(21, "settled", 2, settled_ts=T0 // S + 20)
+    tape.determined(21, 3, **NO)
+    assert same_before_and_after(tape, lambda: [redeliver(tape, 1, 30), redeliver(tape, 1, 31, "c2", 9)]).settled_at_ns is None
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["有发出时刻", "无发出时刻"])
+def test_redelivering_either_side_of_a_conflict_keeps_it_stopped_and_cannot_undo_a_newer_page(timed):
+    tape = Tape()
+    for kw in ({}, NO):
+        tape.determined(21, 1, **kw)
+        timed or untimed(tape)
+    again = lambda t: lambda: [redeliver(tape, i, t) for i in (0, 1, 0)]  # noqa: E731
+    assert same_before_and_after(tape, again(25)).reason == "conflict"
+    tape.page(40)
+    assert same_before_and_after(tape, again(50)).result == "yes"
+
+
+def test_redelivery_without_a_sent_time_cannot_restore_a_withdrawn_result():
+    tape = Tape()
+    tape.determined(21)
+    untimed(tape)
+    tape.page(30, **OPEN)
+    assert same_before_and_after(tape, lambda: [redeliver(tape, 0, 35), redeliver(tape, 0, 36, "c2", 9)]).reason == "withdrawn"
+
+
+def test_two_recorders_hearing_the_same_same_instant_correction_agree():
+    tape = Tape()
+    tape.determined(21, 1)
+    redeliver(tape, 0, 21, "c2", 5)
+    tape.determined(22, 2, sent=21, **NO)
+    redeliver(tape, 2, 23, "c2", 6)
+    assert [s.result for s in SettlementTable(tape.rows).history("synthetic", "SYN-E-1")] == ["yes", "no"]
+    other = Tape()  # 更正先由后听到原结果的那条连接送来
+    other.determined(21, 1)
+    redeliver(other, 0, 21, "c2", 5)
+    other.determined(22, 6, sent=21, **NO)
+    other.rows[-1]["connection_instance_id"] = "c2"
+    assert known(other, 22)[:2] == (1, "no")
+
+
+@pytest.mark.parametrize("second", ["另一连接的帧", "目录页", "同刻两页"])
+def test_same_instant_contradictions_without_an_order_stop_until_a_newer_page(second):
+    tape = Tape()
+    no = {"result": "no", "settlement_value_dollars": "0.0000", "expiration_value": "50.00"}
+    if second == "同刻两页":
+        tape.page(21)
+    else:
+        tape.determined(21, 1)
+    if second == "另一连接的帧":
+        tape.determined(22, 9, sent=21, **NO)
+        tape.rows[-1]["connection_instance_id"] = "c2"
+    else:
+        tape.page(22, updated=21, **no)
+    assert known(tape, 22)[:2] == (1, "conflict")
+    tape.page(23, updated=21)
+    assert known(tape, 23)[:2] == (1, "conflict")
+    tape.page(40, **no)
+    assert known(tape, 40)[:2] == (2, "no")
+
+
+def test_same_instant_settlement_times_without_an_order_stop_too():
+    tape = Tape()
+    tape.determined(21, 1)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    tape.frame(32, "settled", 9, sent=31, settled_ts=T0 // S + 29)
+    tape.rows[-1]["connection_instance_id"] = "c2"
+    assert known(tape, 32)[:2] == (1, "conflict")
+
+
+@pytest.mark.parametrize("how", ["首个结果", "撤回之后", "只带结算时刻"])
+def test_after_a_page_without_a_result_a_frame_without_a_sent_time_proves_nothing(how):
+    tape = Tape()
+    if how == "撤回之后":
+        tape.determined(10)
+    tape.page(25, updated=20, **OPEN)
+    if how == "只带结算时刻":
+        tape.determined(26, 1)
+        late = tape.frame(30, "settled", 9, settled_ts=T0 // S + 15)
+        tape.rows[-1]["connection_instance_id"] = "c2"
+    else:
+        late = tape.determined(30, 5)
+    untimed(tape)
+    tape.page(50, updated=45, settlement_ts=None)
+    table = SettlementTable(tape.rows)
+    at = lambda t: table.known_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
+    assert table.audit == ({"environment": "synthetic", "ticker": "SYN-E-1", "reason": "superseded", "evidence_ref": late},)
+    if how == "只带结算时刻":
+        assert at(49) == at(29) and at(49).settled_at_ns is None
+    else:
+        assert at(30) == at(49) == at(25) and (at(49) is None or at(49).reason == "withdrawn")
+    assert (at(50).result, at(50).final_value) == ("yes", "51.00")
+
+
+def test_a_frame_without_a_sent_time_still_counts_when_nothing_has_denied_it():
+    tape = Tape()
+    tape.determined(21)
+    untimed(tape)
+    assert known(tape, 21)[:2] == (0, "yes")
+
+
+@pytest.mark.parametrize("bad", [{"strike_type": ["greater"]}, {"strike_type": {"a": 1}}, {"strike_type": 1}, {"floor_strike": [50]}, {"floor_strike": "50"}, {"expiration_value": "NaN"}])
+def test_a_field_unfit_for_the_strike_check_only_leaves_a_trace(bad):
+    tape = Tape()
+    tape.page(40, **bad)
+    body = json.loads(tape.rows[0]["raw"])
+    body["markets"].append(json.loads(tape.page(40, ticker="SYN-E-2") and tape.rows.pop()["raw"])["markets"][0])
+    tape.rows[0]["raw"] = json.dumps(body)
+    table = SettlementTable(tape.rows)
+    a, b = (table.known_at("synthetic", f"SYN-E-{n}", T0 + 40 * S) for n in (1, 2))
+    assert (a.result, a.yes_value_e4, b.result) == ("yes", 10_000, "yes")
+    assert [(x["ticker"], x["reason"]) for x in table.audit] == [("SYN-E-1", "value_not_comparable")]
+
+
+@pytest.mark.parametrize("sent", [["x"], {"a": 1}, "1893456021000", None, True])
+def test_an_unreadable_sent_time_counts_as_none(sent):
+    tape = Tape()
+    tape.determined(21)
+    raw = json.dumps(json.loads(tape.rows[0]["raw"]) | {"sending_ts_ms": sent})
+    tape.rows[0].update(raw=raw, raw_sha256=sha256(raw))
+    assert known(tape, 21)[:2] == (0, "yes")
+    tape.page(25, updated=22, **OPEN)
+    redeliver(tape, 0, 30, "c2", 5)
+    assert known(tape, 30)[:2] == (1, "withdrawn")
