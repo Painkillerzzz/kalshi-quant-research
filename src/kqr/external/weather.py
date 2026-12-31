@@ -37,7 +37,21 @@ def observation(raw: str, station: str, received_ns: int) -> Observation:
         return Observation(None, "invalid")
     if at > received_ns + CLOCK_TOLERANCE_NS:
         return Observation(at, "future")
-    return Observation(at, None, _celsius(p.get("temperature")), digest(p))
+    return Observation(at, None, _celsius(p.get("temperature")), digest(_typed(p)))
+
+
+def _typed(value):
+    """每个值都带上类型名，因此不同类型的原文绝不会得到相同编码：5 是温度，"5" 与 {"number": "5"} 都不是。
+
+    通用摘要会把 5 与 "5" 视为相同，那条规则已用于市场定义，不改。5 与 5.0、null 与缺字段仍视为相同。
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return ["object", {k: _typed(v) for k, v in value.items()}]
+    if isinstance(value, list):
+        return ["array", *(_typed(v) for v in value)]
+    return ["number" if isinstance(value, (int, Decimal)) and not isinstance(value, bool) else type(value).__name__, value]
 
 
 def _celsius(field) -> str | None:
