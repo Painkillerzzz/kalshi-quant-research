@@ -23,12 +23,19 @@ CREATE TABLE IF NOT EXISTS oms_alerts (alert_id INTEGER PRIMARY KEY, open INTEGE
 """
 
 
+FORMAT = "3"  # 日志与订单状态的格式。字段有变即提高，旧库不再接受
+
+
 class AlreadyRunning(RuntimeError):
     """同一事务库已有实例在运行。"""
 
 
 class Fenced(RuntimeError):
     """已有更新的实例接管，本实例不得再写。"""
+
+
+class UnsupportedFormat(RuntimeError):
+    """库由其他版本写入，缺少本版所需的事实。不猜测补齐，也不改动原库。"""
 
 
 class Corrupt(RuntimeError):
@@ -61,7 +68,9 @@ class Store:
     def _take_over(self, identity: dict[str, str]) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            for key, value in identity.items():
+            if self.meta("epoch") is not None and (found := self.meta("format")) != FORMAT:
+                raise UnsupportedFormat(f"事务库格式为 {found or '1'}，本版只支持 {FORMAT}。请保留原库，另建新库")
+            for key, value in {"format": FORMAT, **identity}.items():
                 if (known := self.meta(key)) not in (None, value):
                     raise ValueError(f"事务库属于 {key}={known}，不是 {value}")
                 self.set_meta(key, value)

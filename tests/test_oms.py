@@ -532,7 +532,7 @@ def test_package_has_no_network_or_credential_imports():
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []
             for name in names:
                 assert name.split(".")[0] in allowed, (f.name, name)
-                assert not name.startswith("kqr.") or name.startswith(("kqr.oms", "kqr.ledger", "kqr.core")), (f.name, name)
+                assert not name.startswith("kqr.") or name.startswith(("kqr.oms", "kqr.ledger", "kqr.core", "kqr.replay.api", "kqr.catalog.types")), (f.name, name)
 
 
 def test_limits_in_use_are_the_ones_logged(w):

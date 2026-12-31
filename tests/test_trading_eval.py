@@ -6,7 +6,7 @@ import random
 import pytest
 
 from kqr.research.experiment import Resampling
-from kqr.research.trading import EquityPoint, OrderOutcome, PositionOutcome, TradingRun, evaluate, metrics
+from kqr.research.trading import EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation, evaluate, metrics
 
 H = 3_600 * 10**9
 D = 24 * H
@@ -22,7 +22,14 @@ def make(daily, *, orders=(), hold=6 * H, cost=10 * M):
         pts.append(EquityPoint(d * D + 12 * H, eq, eq, 0))
         if x:
             pos.append(PositionOutcome(f"M{d}", f"G{d}", d * D + 12 * H - hold, d * D + 12 * H, cost, x))
-    return TradingRun("digest", 0, len(daily) * D, tuple(pts), tuple(pos), tuple(orders))
+    return TradingRun("digest", "inputs", 0, len(daily) * D, tuple(pts), tuple(pos), tuple(orders), (), ())
+
+
+def order(name, requested, filled, visible, *, market=None, book_id=None, reason=None, side="yes", before=0, takes=None):
+    """visible 为各档，或只有一档时的数量；默认各意图在不同市场，成交都在第一档。"""
+    levels = visible if visible is None or isinstance(visible, tuple) else ((5000, visible),) if visible else ()
+    takes = takes if takes is not None else ((5000, filled, before),) if filled else ()
+    return OrderOutcome(name, market or name, side, book_id or f"b-{name}" if levels else None, requested, filled, levels, takes, reason)
 
 
 def ev(run, **kw):
@@ -70,10 +77,10 @@ def test_positions_must_reconcile_with_equity():
 
 
 def test_fill_rate_and_capacity():
-    orders = (OrderOutcome("a", 400, 200, 1000, None), OrderOutcome("b", 100, 0, 0, "book_invalid"), OrderOutcome("c", 100, 100, 100, None))
+    orders = (order("a", 400, 200, 1000, reason="depth"), order("b", 100, 0, 0, reason="book_invalid"), order("c", 100, 100, 100))
     r = ev(make([M, M], orders=orders))
     assert r.fill_rate == pytest.approx(0.5)
-    assert r.unfilled == {"book_invalid": 1}
+    assert r.unfilled == {"book_invalid": 1, "depth": 1}
     assert r.max_participation == 1.0
     assert r.capacity_e2 == 550
 
@@ -114,7 +121,7 @@ def test_no_orders_and_no_trades_do_not_fake_a_rate():
     assert m["net_total_e6"] == "0"
 
 
-@pytest.mark.parametrize("change", [{"end_ns": D + 1}, {"start_ns": 1}, {"ledger_digest": ""}])
+@pytest.mark.parametrize("change", [{"end_ns": D + 1}, {"start_ns": 1}, {"ledger_digest": ""}, {"input_digest": ""}])
 def test_partial_days_and_missing_ledger_are_refused(change):
     with pytest.raises(ValueError):
         dataclasses.replace(make([M, M]), **change)
@@ -125,7 +132,7 @@ def test_ledger_exports_must_be_exact_integers(bad):
     for build in (
         lambda: EquityPoint(0, bad, 1, 0),
         lambda: PositionOutcome("M", "G", 0, 1, 1, bad),
-        lambda: OrderOutcome("a", 1, bad, 1, None),
+        lambda: order("a", 1, bad, 1),
     ):
         with pytest.raises(ValueError):
             build()
@@ -135,11 +142,75 @@ def test_ledger_exports_must_be_exact_integers(bad):
 def test_fills_beyond_visible_depth_are_refused(filled, available):
     """G5-EVAL-03：吃单撮合受可见深度限制，超出即数据有误。"""
     with pytest.raises(ValueError, match="深度"):
-        OrderOutcome("a", 200, filled, available, None)
+        order("a", 200, filled, available)
 
 
 def test_fills_without_a_depth_limit_are_marked_as_not_estimable():
-    orders = (OrderOutcome("a", 100, 50, None, None), OrderOutcome("b", 100, 20, 100, None))
+    orders = (order("a", 100, 50, None), order("b", 100, 20, 100))
     r = ev(make([M, M], orders=orders))
     assert (r.depth_unknown, r.max_participation, r.capacity_e2) == (1, None, None)
     assert r.fill_rate == pytest.approx(0.35)
+
+
+SAME = dict(market="M", book_id="b")
+
+
+def test_two_intents_cannot_both_use_the_same_depth():
+    """G5-EVAL-04：先后各 80，后者须承认先前的 80，承认后又超出公开的 100。"""
+    with pytest.raises(ValueError, match="重复使用"):
+        make([M, M], orders=(order("a", 100, 80, 100, **SAME), order("b", 100, 80, 100, **SAME)))
+    with pytest.raises(ValueError, match="超出可见深度"):
+        order("b", 100, 80, 100, before=80, **SAME)
+    r = ev(make([M, M], orders=(order("a", 100, 80, 100, **SAME), order("b", 100, 20, 100, before=80, **SAME))))
+    assert (r.max_participation, r.capacity_e2) == (1.0, 50)
+
+
+def test_a_wider_limit_does_not_lend_its_depth_to_the_first_level():
+    """两条限价 5000 各成交 80，第三条看到 5100 还有 100：合计 160 不超过 200，但第一档只有 100。"""
+    wide = order("c", 100, 0, ((5000, 100), (5100, 100)), reason="fill_model", **SAME)
+    with pytest.raises(ValueError, match="重复使用"):
+        make([M, M], orders=(order("a", 80, 80, 100, **SAME), order("b", 80, 80, 100, **SAME), wide))
+
+
+def test_one_level_shared_within_its_depth_is_kept():
+    r = ev(make([M, M], orders=(order("a", 150, 150, 200, **SAME), order("b", 150, 50, 200, before=150, **SAME))))
+    assert (r.max_participation, r.fill_rate) == (1.0, pytest.approx(2 / 3))
+
+
+def test_the_same_book_must_show_the_same_depth():
+    with pytest.raises(ValueError, match="前后不一"):
+        make([M, M], orders=(order("a", 10, 10, 100, **SAME), order("b", 10, 10, 120, before=10, **SAME)))
+
+
+def test_participation_is_measured_per_level():
+    o = order("a", 60, 60, ((5000, 50), (5100, 1000)), takes=((5000, 50, 0), (5100, 10, 0)))
+    assert ev(make([M, M], orders=(o,))).max_participation == 1.0
+
+
+def test_valuations_cannot_use_quotes_from_the_future():
+    with pytest.raises(ValueError, match="不可见"):
+        Valuation(10, "M", 0, 1, "quote", "e", 11, "V1", "F", "verified", "f", 1, "V1")
+    with pytest.raises(ValueError, match="不可见"):
+        Valuation(10, "M", 0, 1, "quote", "e", 1, "V1", "F", "verified", "f", 11, "V1")
+    with pytest.raises(ValueError, match="证据"):
+        Valuation(10, "M", 0, 1, "quote")
+
+
+def test_opposite_sides_and_later_books_are_separate_depth():
+    orders = (order("a", 100, 100, 100, market="M", book_id="b1"), order("b", 100, 100, 100, market="M", book_id="b1", side="no"), order("c", 100, 100, 100, market="M", book_id="b2"))
+    assert ev(make([M, M], orders=orders)).max_participation == 1.0
+
+
+def test_capacity_counts_each_price_level_once():
+    """同一价位两次所见 100 与 300，另有一次多看到一档 40：按 300 与 40 各计一次。"""
+    levels = [((5000, 100),), ((5000, 300),), ((5000, 200), (5100, 40))]
+    orders = [order(f"o{i}", 100, 10, x, market="M", book_id=f"b{i}") for i, x in enumerate(levels)]
+    assert ev(make([M, M], orders=orders)).capacity_e2 == 150 + 20
+
+
+def test_issues_withhold_the_lower_bound_but_keep_the_losses():
+    rng = random.Random(1)
+    run = make([int(rng.gauss(2, 1) * M) for _ in range(60)])
+    clean, flawed = metrics(ev(run)), metrics(ev(dataclasses.replace(run, issues=("scenario_fee: x",))))
+    assert clean.keys() - flawed.keys() == {"net_daily_mean_lower_e6"}
+    assert flawed["worst_loss_e6"] == clean["worst_loss_e6"]

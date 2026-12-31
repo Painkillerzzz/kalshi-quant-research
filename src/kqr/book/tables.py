@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 
 from kqr.core.durable import sync
 
-SCHEMA_VERSION = "book-tables/1"
+SCHEMA_VERSION = "book-tables/2"
 HOUR_NS = 3600 * 10**9
 BATCH = 20_000
 I, T = pa.int64(), pa.string()
