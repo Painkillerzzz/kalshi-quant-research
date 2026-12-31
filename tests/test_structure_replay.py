@@ -19,7 +19,7 @@ from kqr.ledger.types import CashMove, Determination, Intent, MarketRef, Settlem
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.sim.evidence import Grade
-from kqr.sim.taker import PriceGrid
+from kqr.sim.taker import FillModel, PriceGrid, standard_scenarios
 from kqr.sim.venue import MarketRules, SimVenue
 from kqr.structure.states import state_matrix
 
@@ -97,7 +97,7 @@ class Splitting(SimVenue):
         return out
 
 
-def play(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, policy=TiePolicy.ADVERSE_FIRST, precision=100, tick=100, venue_type=SimVenue):
+def play(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, policy=TiePolicy.ADVERSE_FIRST, precision=100, tick=100, venue_type=SimVenue, model=FillModel()):
     """changes 为（毫秒, 合约, 新盘口），3 秒后才为本方所见。返回（最终现金变动, 各腿成交量）。"""
     seqs, events = dict.fromkeys(TICKERS, 0), []
 
@@ -113,10 +113,10 @@ def play(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, 
         add(t, Kind.RESULT, NOW + 6000 * MS, NOW + 6100 * MS, Determination(ENV, t, 0, 10_000 * won, NOW + 6000 * MS, "r"), "life")
         add(t, Kind.FUNDS_AVAILABLE, NOW + 7000 * MS, NOW + 7100 * MS, SettlementPaid(ENV, t, 0, NOW + 7000 * MS, "p"), "life")
     seen = FactTable(Fact((ENV, "book", e.entity[1]), (e.source_seq,), e.payload, e.evidence_id, e.available_at_ns, "V1", e.available_at_ns) for e in events if e.kind is Kind.BOOK)
-    cfg = ReplayConfig(ENV, NOW, NOW + 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), policy, seed, {}, {"book": "0" * 64}, "test")
+    cfg = ReplayConfig(ENV, NOW, NOW + 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS * model.delay_multiplier, 30 * MS * model.delay_multiplier, jitter_ns=jitter * MS), policy, seed, {}, {"book": "0" * 64}, "test")
     account = Account(precision)
     rules = replace(RULES, grid=PriceGrid(((0, 10_000, tick),)))
-    replay(cfg, events, {"book": seen}, Basket(legs, books, count, leave), venue_type(data_environment=ENV, rules=lambda *_: rules, grade=lambda *_: Grade.C), account)
+    replay(cfg, events, {"book": seen}, Basket(legs, books, count, leave), venue_type(data_environment=ENV, rules=lambda *_: rules, grade=lambda *_: Grade.C, model=model), account)
     account.ledger.audit()
     free, held = cash(account.ledger)
     assert held == 0 and account.ledger.positions() == {}
@@ -214,6 +214,24 @@ def test_whole_and_shredded_fills_differ_only_by_rounding():
     assert 0 < whole - shredded <= b["fee_upper_e6"] - b["fee_e6"]
 
 
+def test_one_missing_leg_is_a_path_not_a_margin():
+    """一腿未成、其余拆单且改按深档成交。全成支出差分项相加守恒；路径下界另算，不能由它从情景净额推出。"""
+    books = {t: depth(asks=((900, 100), (1000, 900)), bids=()) for t in TICKERS}
+    b = basket(scan_of(books, exclusions=excluded("off_grid", "no_data", "split", "refund")), *YES_SET)
+    size, margin = b["count_e2"], b["full_fill_margin_e6"]
+    assert size == 1000
+    everyone = [(20, t, depth(asks=((1000, 2000),), bids=())) for t in TICKERS]
+    full = play(YES_SET, books, size, GRID[0].yes, everyone, venue_type=Splitting)[0]
+    grid = b["net_by_state_e6"]["grid"]
+    assert grid - sum(margin.values()) <= full <= grid - margin["price_move"]  # 变价已实际发生，拆单只再多付舍入
+
+    won = GRID[0].yes.index(1)
+    missing = [c if c[1] != TICKERS[won] else (20, c[1], depth(asks=(), bids=())) for c in everyone]
+    net, filled = play(YES_SET, books, size, GRID[0].yes, missing, venue_type=Splitting)
+    assert set(filled.values()) == {size} and set(TICKERS) - set(filled) == {TICKERS[won]}  # 恰是中奖的一腿没有成交
+    assert b["floor_net_e6"] <= net < 0 < grid - sum(margin.values())
+
+
 def test_floor_holds_for_random_moves_latency_and_partial_fills():
     """整点结算下，任意到达次序与盘口变化都不低于扫描给出的最低净额；不交易为零。"""
     rng, partial, below = random.Random(5), 0, 0
@@ -226,6 +244,23 @@ def test_floor_holds_for_random_moves_latency_and_partial_fills():
         partial += any(filled.get(t, 0) < b["count_e2"] for t in TICKERS)
         below += net < 0
     assert partial > 10 and below > 5  # 确实覆盖了部分成交与亏损
+
+
+@pytest.mark.parametrize("name", standard_scenarios(FillModel()))
+def test_floor_holds_under_each_stress_scenario(name):
+    """延迟加倍、可见量减半、恶化一档及联合：成交变少或变贵，持有到结算仍不低于扫描给出的最低净额。"""
+    rng, short, dearer = random.Random(11), 0, 0
+    for i in range(12):
+        books = {t: depth(asks=((p := rng.choice([800, 1100, 1300]), rng.randint(100, 900)), (p + 100 * rng.randint(1, 3), 1000))) for t in TICKERS}
+        b = basket(scan_of(books, exclusions=excluded("off_grid", "no_data", "split", "refund")), *YES_SET)
+        changes = [(60, t, depth(asks=((books[t].asks[-1][0], 2000),))) for t in TICKERS if rng.random() < 0.5]
+        yes = rng.choice(GRID).yes
+        base, stressed = (play(YES_SET, books, b["count_e2"], yes, changes, seed=i, model=m) for m in (FillModel(), standard_scenarios(FillModel())[name]))
+        assert b["floor_net_e6"] <= min(base[0], stressed[0])
+        short += sum(stressed[1].values()) < sum(base[1].values())
+        dearer += stressed != base
+    assert (dearer > 0) == (name != "base")  # 情景确实改变了结果
+    assert short > 0 or name in ("base", "latency_x2")
 
 
 def test_never_trading_beats_a_broken_basket():

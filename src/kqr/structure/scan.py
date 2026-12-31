@@ -455,7 +455,7 @@ def _judge(basket: _Basket, scenario: _Basket, sizes: list[int], slack: int, dou
         "gross_e6": sum(c.gross for c in costs),
         "fee_e6": sum(c.fee for c in costs),
         "fee_upper_e6": sum(c.fee_upper for c in costs),
-        "margin_e6": margin,  # 总支出上界比决策时阶梯多出的部分，按原因分列
+        "full_fill_margin_e6": margin,  # 各腿全部成交时，总支出上界比决策时阶梯多出的部分，按原因分列；与部分成交的路径下界无关
         "net_by_state_e6": nets,
         "hold_partial_worst_e6": held,
         "floor_net_e6": floor,  # 只采信已核验的依据

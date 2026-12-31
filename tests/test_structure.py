@@ -270,7 +270,7 @@ def test_negative_floor_names_its_cause(first, precision, blocking):
     b = basket(run(books, contracts=contracts, precisions_e6=(precision,), exclusions=excluded(*ALL_KINDS)), *YES_SET)
     assert b["count_e2"] == 1000 and b["net_by_state_e6"]["grid"] > 0
     assert (b["blocking"], b["verdict"]) == (blocking, "relative_value" if blocking else "arbitrage")
-    margin = b["margin_e6"]
+    margin = b["full_fill_margin_e6"]
     assert min(margin.values()) >= 0 and (margin["price_move"] > 0) == (len(first) > 1)
     assert b["floor_net_e6"] == b["net_by_state_e6"]["grid"] - sum(margin.values())
 
@@ -280,7 +280,7 @@ def test_causes_that_only_together_turn_the_floor_negative_are_both_named():
     contracts, books = coarse_steps([(1000, 900), (4400, 100)])
     contracts[0] = altered(contracts[0], count_step_e2=100, price_ranges=(PriceRange(0, 10_000, 10),))  # 分币价位使每笔都可能多付近一分
     b = basket(run(books, contracts=contracts, precisions_e6=(10_000,), exclusions=excluded(*ALL_KINDS)), *YES_SET)
-    grid, margin = b["net_by_state_e6"]["grid"], b["margin_e6"]
+    grid, margin = b["net_by_state_e6"]["grid"], b["full_fill_margin_e6"]
     assert grid - margin["price_move"] > 0 and grid - margin["fee_rounding"] > 0 > b["floor_net_e6"]
     assert b["blocking"] == ["price_move", "fee_rounding"]
 
