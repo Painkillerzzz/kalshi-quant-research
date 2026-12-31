@@ -8,7 +8,7 @@ from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, Submissi
 
 
 def event(**kw):
-    base = dict(stream="ws:a", source_seq=1, kind=Kind.BOOK_DELTA, entity=("synthetic", "KXSYN-A"), exchange_at_ns=5, exchange_precision_ns=1,
+    base = dict(stream="ws:a", source_seq=1, kind=Kind.BOOK, entity=("synthetic", "KXSYN-A"), exchange_at_ns=5, exchange_precision_ns=1,
                 available_at_ns=7, tier=Tier.V1, evidence_id="seg/1:1", payload={"levels": [[1, 2]]})  # fmt: skip
     return Event(**{**base, **kw})
 

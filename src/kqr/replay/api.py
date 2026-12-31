@@ -50,9 +50,8 @@ class Tier(StrEnum):
 
 class Kind(StrEnum):
     # 交易所线：改变撮合所见的市场
-    BOOK_SNAPSHOT = "book_snapshot"
-    BOOK_DELTA = "book_delta"
-    BOOK_INVALID = "book_invalid"  # exchange_at_ns 为缺口起点，available_at_ns 为发现时刻
+    BOOK = "book"  # 快照与增量不分：payload 是这次变化之后的完整盘口，建簿只在盘口模块做一次
+    BOOK_INVALID = "book_invalid"  # exchange_at_ns 为缺口起点，available_at_ns 为发现时刻；直到下一条 BOOK 都不成交
     TRADE = "trade"
     MARKET_OPEN = "market_open"
     MARKET_HALT = "market_halt"
@@ -177,9 +176,16 @@ class AsOf(Protocol):
 
 
 class VisibleState(Protocol):
-    """交给策略的可见状态，已绑定当前时刻：策略不能指定时刻，因此问不到未来。domain 如 book、contract、external。"""
+    """交给策略的可见状态，已绑定当前时刻：策略不能指定时刻，因此问不到未来。
 
-    def as_of(self, domain: str, entity: Entity, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+    查询实体为（环境, 类别, …），例如 ("synthetic", "book", ticker)，按类别分派到对应数据源。
+    """
+
+    def as_of(self, entity: Entity, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def trades(self, market: str, *, since_ns: int | None = None) -> Sequence[object]:
+        """截至当前时刻可见的公开逐笔。"""
+        ...
 
 
 class Strategy(Protocol):
