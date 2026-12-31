@@ -245,7 +245,7 @@ def plan(text: str | None = None) -> None:
     """阶段编号齐全，依赖只指向更早的阶段（因此无环），两张表的验收前置一致，G7 须单独批准。批准是否真实由人工核对。"""
     text = (ROOT / "PLAN.md").read_text(encoding="utf-8") if text is None else text
     lines = [line for line in text.splitlines() if re.match(r"\s*\|?\s*G\d+\b.*\|", line)]
-    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines]
+    rows = [[c.strip() for c in line.strip().removeprefix("|").removesuffix("|").split("|")] for line in lines]  # 只去首尾各一根竖线，空列照算
     widths = [5] * 8 + [4] * 8
     if bad := [line for line in lines if not re.fullmatch(r"\| G\d .*\|", line)] or [r[0] for r, w in zip(rows, widths) if len(r) != w]:
         return check(False, f"PLAN.md 阶段表有不合格的行（多余的空格、缺列或多列）：{bad[0]}")
@@ -254,10 +254,10 @@ def plan(text: str | None = None) -> None:
     stages, first, second = [f"G{n}" for n in range(8)], rows[:8], rows[8:]
     for name, table in (("阶段表", first), ("合入与验收表", second)):
         check([r[0].split()[0] for r in table] == stages, f"PLAN.md {name} 的阶段编号不是 G0 至 G7 各一行")
-    needs = lambda cell: set(re.findall(r"G\d", cell))  # noqa: E731
+    needs = lambda cell: {int(n) for n in re.findall(r"G(\d+)", cell)}  # noqa: E731  按完整编号，G10 不是 G1
     for a, b in zip(first, second):
         stage = a[0].split()[0]
-        check(all(d < stage for d in needs(a[2])), f"PLAN.md {stage} 依赖了自身或更晚的阶段")
+        check(all(d < int(stage[1:]) for d in needs(a[2])), f"PLAN.md {stage} 依赖了自身或更晚的阶段")
         check(needs(a[2]) == needs(b[3]), f"PLAN.md {stage} 的验收前置与依赖不一致")
     # 整格核对，不找子串：否定或含糊的说法都不算
     check(rows[7][1:3] == ["单独批准", "G5 晋级且 G6 通过"], "PLAN.md 阶段表的 G7 须为单独批准，且依赖 G5、G6")

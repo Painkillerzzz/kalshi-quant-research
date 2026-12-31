@@ -50,3 +50,18 @@ def test_plan_as_written_passes(found):
 ], ids=["两项依赖都删", "只删G6", "只删G5", "无需批准", "无须批准", "缺批准", "阶段表无需批准", "阶段表缺依赖", "G7可先做", "两表不一致", "依赖更晚阶段", "编号重复", "阶段表缺列", "验收表缺列", "行首空格", "格内多空格", "缺行首竖线", "多一行", "多一行两位编号"])  # fmt: skip
 def test_contradictions_are_reported(found, old, new):
     assert found(old, new)
+
+
+def test_trailing_empty_column_is_reported(found):
+    row = next(line for line in (ROOT / "PLAN.md").read_text(encoding="utf-8").splitlines() if line.startswith("| G4 回放 |"))
+    assert found(row, row + "|") and found(row, row + " |")
+
+
+def test_dependency_is_read_as_a_whole_number(found):
+    """两张表同时把 G1 写成 G10：两边一致，但指向不存在的更晚阶段。"""
+    text = (ROOT / "PLAN.md").read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if line.startswith("| G2")]
+    assert len(rows) == 2 and all("G1" in r for r in rows)
+    start, end = text.index(rows[0]), text.index(rows[1]) + len(rows[1])
+    both = text[start:end].replace(rows[0], rows[0].replace("G1", "G10")).replace(rows[1], rows[1].replace("G1", "G10"))
+    assert found(text[start:end], both) == ["PLAN.md G2 依赖了自身或更晚的阶段"]
