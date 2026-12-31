@@ -5,7 +5,8 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,11 +14,13 @@ from types import SimpleNamespace
 import pytest
 from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, book, buy, ev, visible_books
 
+from kqr.core.canonical import sha256
 from kqr.core.visibility import Fact, FactTable
 from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
-from kqr.replay.timeline import book_events
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import Feed, book_events
 
 SHA = "0" * 64
 LATENCY = LatencyModel(compute_ns=10 * MS, send_ns=40 * MS, report_ns=30 * MS)
@@ -495,3 +498,79 @@ def test_撮合到时仍不终结挂单则报错_不原地循环():
 
     with pytest.raises(ValueError, match="应已终结"):
         run([ev(1, 100, book((5000, 100)))], venue=Stuck())
+
+
+def test_事件摘要的快速算法与逐层转换逐字节相同():
+    @dataclass(frozen=True)
+    class Payload:
+        note: str
+        price: Decimal
+        side: TiePolicy
+        nested: object
+
+    odd = {"b": (1, (2, None, True)), "a": {"文": "换\n行\u2028", "d": Decimal("1E+3")}, "负": -(10**30)}
+    rows = [ev(1, 100, book((5000, 100), (5100, 7))), ev(2, 200), ev(3, None, book(), seen=300), ev(4, 400, odd, kind=Kind.TRADE),
+            ev(5, 500, Payload("引\"号", Decimal("0.10"), TiePolicy.ADVERSE_LAST, (1, ("二", None))), kind=Kind.TRADE), ev(6, 600, tier=Tier.V3)]  # fmt: skip
+    assert Tally(rows).row() == {"count": 6, "kinds": {"book": 2, "book_invalid": 2, "trade": 2}, "sha256": sha256(lines(plain(e) for e in rows))}
+    assert run(rows[:3])[0].manifest["streams"] == {"ws": Tally(rows[:3]).row()}
+
+
+def spanned(e, earliest=None, settled=None):
+    """补上由来源给出的时刻范围；这里的来源时间不倒退，范围即精度区间。"""
+    return replace(e, earliest_ns=e.exchange_at_ns if earliest is None else earliest * MS, settled_ns=e.exchange_at_ns + MS if settled is None else settled * MS)
+
+
+def ladder(stream, entity, start, n=400):
+    """每 7 毫秒一条，与请求到达时刻反复同刻。"""
+    return [spanned(ev(i, start + 7 * i, book((5000 + 100 * (i % 3), 50 + i % 5)), stream=stream, entity=entity)) for i in range(n)]
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_边读边放与一次读入逐字节相同_且只提前读到当前时刻(policy):
+    other = (ENV, "KXSYN-B")
+    a, b = ladder("a", MARKET, 100), ladder("b", other, 103)
+    small = [ev(1, 900, book((5000, 3)), stream="c"), ev(2, 1050, book((5100, 9)), stream="c"), ev(3, 1500, kind=Kind.RESULT, payload={"r": 1}, stream="c")]
+    read = []
+
+    def reading(rows):
+        for e in rows:
+            read.append(e.exchange_at_ns)
+            yield e
+
+    class Watching(StubVenue):
+        """每次被调用时，来源至多比当前时刻多读一条。"""
+
+        def on_event(self, event, at_ns):
+            assert sum(t > at_ns for t in read) <= 2
+            return super().on_event(event, at_ns)
+
+    plan = lambda: FixedIntents({t * MS: (buy(intent_id=f"i{t}"),) for t in range(1000, 2000, 100)}, config(end_ns=2000 * MS, step_ns=100 * MS).decision_times())  # noqa: E731
+    cfg = config(end_ns=2000 * MS, step_ns=100 * MS, tie_policy=policy)
+    books = {"book": visible_books([*a, *b])}
+    whole = replay(cfg, [*b, *small, *a], books, plan(), StubVenue(), StubAccount())
+    fed = replay(cfg, small, books, plan(), Watching(), StubAccount(), feeds=[Feed("b", other, reading(b)), Feed("a", MARKET, reading(a))])
+    assert (fed.trace, fed.stats, fed.outcome_sha256) == (whole.trace, whole.stats, whole.outcome_sha256)
+    assert whole.stats["tied_arrivals"] == 3 and fed.manifest["event_count"] == 803
+    assert {k: v for k, v in fed.manifest.items() if k != "venue"} == {k: v for k, v in whole.manifest.items() if k != "venue"}
+
+
+@pytest.mark.parametrize("bad", [
+    lambda r: [r[1], r[0]],  # 序号倒退
+    lambda r: [r[0], replace(r[1], earliest_ns=None, settled_ns=None)],
+    lambda r: [r[0], replace(r[1], stream="z")],
+    lambda r: [r[0], replace(r[1], entity=(ENV, "KXSYN-B"))],
+    lambda r: [r[0], spanned(r[1], 50, 60)],  # 范围倒退
+    lambda r: [r[0], replace(r[1], kind=Kind.RESULT, payload={})],
+])  # fmt: skip
+def test_流式来源不合约定即终止(bad):
+    rows = ladder("a", MARKET, 100, 2)
+    with pytest.raises(ValueError):
+        replay(config(), [], {"book": visible_books(rows)}, NeverTrade(), StubVenue(), StubAccount(), feeds=[Feed("a", MARKET, bad(rows))])
+
+
+def test_流式来源不得与其他来源同名或属于别的环境():
+    rows = ladder("a", MARKET, 100, 2)
+    go = lambda events, *feeds: replay(config(), events, {"book": visible_books(rows)}, NeverTrade(), StubVenue(), StubAccount(), feeds=feeds)  # noqa: E731
+    for events, feeds in ((rows, [Feed("a", MARKET, rows)]), ([], [Feed("a", MARKET, rows)] * 2), ([], [Feed("a", ("demo", "KXSYN-A"), rows)])):
+        with pytest.raises(ValueError):
+            go(events, *feeds)

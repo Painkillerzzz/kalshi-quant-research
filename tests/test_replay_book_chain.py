@@ -8,7 +8,7 @@ from kqr.ledger.types import Determination, SettlementPaid
 from kqr.replay.api import Kind, LatencyModel, TiePolicy
 from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
-from kqr.replay.timeline import book_events
+from kqr.replay.timeline import book_events, book_feed
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -29,11 +29,12 @@ def recorded_for(ticker, *steps):
     return t
 
 
-def run(books, policy=TiePolicy.ADVERSE_FIRST):
-    events = [*book_events((ENV, TICKER), books.exchange_changes(TICKER, 0, 10_000 * MS)), *SETTLED]
+def run(books, policy=TiePolicy.ADVERSE_FIRST, streamed=True):
+    changes = books.exchange_changes(TICKER, 0, 10_000 * MS)
+    events, feeds = (SETTLED, [book_feed((ENV, TICKER), changes)]) if streamed else ([*book_events((ENV, TICKER), changes), *SETTLED], [])
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64}, "test")
     account, venue = LedgerAccount(), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C)
-    r = replay(cfg, events, {"book": books}, FixedIntents({1000 * MS: (intent(),)}, cfg.decision_times()), venue, account)
+    r = replay(cfg, events, {"book": books}, FixedIntents({1000 * MS: (intent(),)}, cfg.decision_times()), venue, account, feeds=feeds)
     account.ledger.audit()
     return r, account.ledger, venue
 
@@ -73,3 +74,11 @@ def test_断号期间不成交且资金如数释放(store, policy):  # noqa: F81
     r, ledger, venue = run(store(broken), policy)
     assert venue.record("i1").filled_e2 == 0 and venue.record("i1").cause == "book_invalid"
     assert cash(ledger) == (CASH, 0)
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_标准层边读边放与一次读入的记录和清单逐字节相同(store, policy):  # noqa: F811
+    shrink = lambda t: t.delta(1.1, 2, TICKER, d="-1.50", price="0.4600", side="no", ts_ms=1050)  # noqa: E731
+    books = store(recorded(shrink, lambda t: quiet_until(t, 8, 3)))
+    a, b = run(books, policy)[0], run(books, policy, streamed=False)[0]
+    assert (a.manifest_sha256, a.trace_sha256, a.stats) == (b.manifest_sha256, b.trace_sha256, b.stats)

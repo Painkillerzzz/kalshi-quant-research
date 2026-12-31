@@ -4,12 +4,9 @@
 """
 
 import heapq
-import json
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
-from decimal import Decimal
-from enum import StrEnum
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import kqr
@@ -31,30 +28,10 @@ from kqr.replay.api import (
     Venue,
     frozen,
 )  # fmt: skip
-from kqr.replay.timeline import EntityQueue, account_line, by_stream, exchange_line
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import ExchangeLine, Feed, account_line, by_stream
 
 MARKET, TIMER, ARRIVAL, DELIVERY, DECISION = range(5)
-
-
-def plain(value):
-    """转为可写成 JSON 的内容，用于记录与摘要。"""
-    if is_dataclass(value) and not isinstance(value, type):
-        return {f.name: plain(getattr(value, f.name)) for f in fields(value)}
-    if isinstance(value, Mapping):
-        return {k: plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [plain(v) for v in value]
-    if isinstance(value, StrEnum):
-        return str(value)
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if value is None or isinstance(value, (str, int)):
-        return value
-    raise TypeError(f"{type(value).__name__} 不能写入回放记录")
-
-
-def lines(rows: Iterable) -> str:
-    return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
 
 
 def source_sha256() -> str:
@@ -138,23 +115,19 @@ def _quote(book, evidence_id, at_ns, reason=None, related=()) -> dict:
 
 
 class _Run:
-    def __init__(self, config, events, sources, strategy, venue, account):
+    def __init__(self, config, events, feeds, sources, strategy, venue, account):
         self.c, self.sources, self.strategy, self.venue, self.account = config, sources, strategy, venue, account
         self.stats: Counter = Counter()
         self.trace: list[dict] = []
         self.heap: list[tuple] = []
         self.order = self.sent = 0
-        self.applied: set[int] = set()
         self.last_book: dict = {}
         self.timers: set[int] = set()  # 已排定的挂单终结时刻
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
-        line = exchange_line(streams, reverse, self.stats)
-        queues: dict = {}
-        for p in line:
-            queues.setdefault(p.event.entity, []).append(p)
-            self.push(p.settled_ns, MARKET, p)
-        self.queues = {k: EntityQueue(v) for k, v in queues.items()}
+        self.digests = {name: Tally(rows) for name, rows in streams.items()}
+        self.line = ExchangeLine(streams, feeds, self.digests, reverse, self.stats)
+        self.wait()
         for at, e in account_line(streams, config.latency.feed_stress_ns, reverse, self.stats):
             self.push(at, DELIVERY, e)
         for i, at in enumerate(config.decision_times()):
@@ -181,19 +154,25 @@ class _Run:
 
     # 交易所线
 
-    def market(self, at_ns, placed) -> None:
-        if id(placed) in self.applied:
-            return
-        self.applied.add(id(placed))
-        e = placed.event
+    def wait(self) -> None:
+        """只排定最近的一次生效，其余留在来源里。"""
+        if (at := self.line.next_ns()) is not None:
+            self.push(at, MARKET, None)
+
+    def market(self, at_ns, _) -> None:
+        for p in self.line.settle(at_ns):
+            self.apply(at_ns, p)
+        self.wait()
+
+    def apply(self, at_ns, placed) -> None:
+        placed.applied, e = True, placed.event
         if e.kind in (Kind.BOOK, Kind.BOOK_INVALID):
             self.last_book[e.entity] = _quote(e.payload if e.kind is Kind.BOOK else None, e.evidence_id, at_ns, None if e.kind is Kind.BOOK else "invalid_book")
         self.reports(self.venue.on_event(e, at_ns), at_ns)
 
     def arrival(self, at_ns, item) -> None:
         submission, decision_quote = item
-        queue = self.queues.get(submission.entity)
-        tied = queue.undecided(at_ns, self.applied) if queue else []
+        tied = self.line.undecided(submission.entity, at_ns)
         position = 0
         if tied:
             scores = list(self.venue.preview(submission, tuple(p.event for p in tied), at_ns))
@@ -204,7 +183,7 @@ class _Run:
             self.stats["tied_arrivals"] += 1
             self.stats["tie_sensitive_arrivals"] += min(scores) != max(scores)
         for p in tied[:position]:
-            self.market(at_ns, p)
+            self.apply(at_ns, p)
         self.log(
             at_ns, "arrival", request_id=submission.request_id, entity=list(submission.entity), decision_quote=decision_quote,
             arrival_quote=self.last_book.get(submission.entity),
@@ -271,24 +250,27 @@ class _Run:
         return _quote(a.value, a.evidence_id, at_ns, a.reason, a.related_evidence)
 
 
-def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account) -> ReplayResult:
-    events = sorted(events, key=lambda e: (e.stream, e.source_seq))
-    if any(e.entity[0] != config.environment for e in events):
+def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account, *, feeds: Sequence[Feed] = ()) -> ReplayResult:
+    """量大的行情用 feeds 边读边放，其余（结算、开收盘等）放在 events。同样的内容用哪种方式给出，结果与清单都相同。"""
+    events = list(events)
+    if any(x.entity[0] != config.environment for x in (*events, *feeds)):
         raise ValueError("输入混有其他环境的事件")
     if set(sources) != set(config.inputs):
         raise ValueError("可见数据源与输入摘要不一一对应")
-    run = _Run(config, events, sources, strategy, venue, account)
+    run = _Run(config, events, feeds, sources, strategy, venue, account)
+    run.go()  # 先跑完：流式来源读尽之后才有摘要
+    streams = {name: t.row() for name, t in sorted(run.digests.items())}
     manifest = {
         **{k: plain(getattr(config, k)) for k in config.__dataclass_fields__},
         "strategy": {"id": strategy.strategy_id, "version": strategy.version, "config": plain(strategy.config)},
         **{k: {"type": f"{type(v).__module__}.{type(v).__qualname__}", "config": plain(v.config)} for k, v in (("venue", venue), ("account", account))},
-        "events_sha256": sha256(lines(plain(e) for e in events)),
-        "event_count": len(events),
-        "stream_order": sorted({e.stream for e in events}, reverse=config.tie_policy is TiePolicy.ADVERSE_LAST),
+        "streams": streams,
+        "events_sha256": digest(streams),
+        "event_count": sum(t["count"] for t in streams.values()),
+        "stream_order": sorted(streams, reverse=config.tie_policy is TiePolicy.ADVERSE_LAST),
         "source_sha256": source_sha256(),
-        "schema": "replay-manifest/1",
+        "schema": "replay-manifest/2",
     }
-    run.go()
     outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "report")]
     return ReplayResult(manifest, sha256(lines([manifest])), tuple(run.trace), sha256(lines(run.trace)), sha256(lines(outcome)), dict(sorted(run.stats.items())))
 
