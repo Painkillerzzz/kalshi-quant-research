@@ -208,6 +208,46 @@ def test_撤单先于委托到达时撤单被拒_委托照常执行():
     assert fills(v.on_submission(order(), 5)) == [(5400, 200)]
 
 
+# PM 审核 G4-SIM-06：重复请求、重启重放、撤单在途都只扣一次
+
+def cost(reports):
+    """按成交标识去重后的 YES 轴成本。"""
+    return sum(p * c for p, c in {r.body.fill_id: (r.body.yes_price_e4, r.body.count_e2) for r in reports if isinstance(r.body, Fill)}.values())
+
+
+STORM = [order("a", count=100), order("a", count=100), cancel("a", "c1"), order("b", count=300), order("a", count=100), cancel("b", "c2"), order("b", count=300)]
+
+
+def test_重复请求与在途撤单混合时深度与成本各扣一次():
+    v = ready()
+    out = [r for at, sub in enumerate(STORM, 5) for r in v.on_submission(sub, at)]
+    assert kinds(out).count("fill") == 2 and kinds(out).count("closed") == 2
+    assert kinds(out).count("duplicate") == 3 and kinds(out).count("cancel_rejected") == 2
+    assert cost(out) == 200 * 5400  # 公开量 200，两单合计不超过
+    assert cost([*out, *out]) == cost(out)  # 同一回报重复送达
+    assert fills(v.on_submission(order("z", count=100), 20)) == []
+
+
+def test_重启后按原顺序重放得到相同回报_续跑不重复成交():
+    def play(v, subs, start):
+        return [r for at, sub in enumerate(subs, start) for r in v.on_submission(sub, at)]
+    whole, before = ready(), ready()
+    full = play(whole, STORM, 5)
+    head = play(before, STORM[:4], 5)
+    after = ready()
+    assert play(after, STORM[:4], 5) == head
+    assert head + play(after, STORM[4:], 9) == full
+    assert after.records() == whole.records()
+
+
+def test_GTC_撤单在途时重发与重复撤单只关闭一次():
+    v = ready(gtc="rest")
+    subs = [order(tif="gtc"), order(tif="gtc"), cancel(), cancel(rid="c2"), order(tif="gtc")]
+    out = [r for at, sub in enumerate(subs, 5) for r in v.on_submission(sub, at)]
+    assert closed(out) == ("cancelled", 200) and cost(out) == 200 * 5400
+    assert kinds(out) == ["accepted", "fill", "rested", "duplicate", "closed", "cancel_rejected", "duplicate"]
+
+
 # GTC 余量（默认关闭）
 
 def test_GTC_余量挂单_行情穿过也不假定成交_只标记():

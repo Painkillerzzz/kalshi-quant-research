@@ -56,7 +56,7 @@ def test_F1_FOK_成零且不消耗深度():
     consumed = Consumed()
     r = run("fok", asks=F1_ASKS, consumed=consumed)
     assert r.takes == () and r.unfilled_e2 == 400
-    consumed.record("yes", r)
+    consumed.record("yes", r, object())
     assert got(run("ioc", asks=F1_ASKS, consumed=consumed)) == [(5400, 200)]
 
 
@@ -87,10 +87,20 @@ def test_委托拒绝畸形字段(kw):
 
 def test_同一流动性不能被第二张单再用():
     consumed = Consumed()
-    consumed.record("yes", run(asks=F1_ASKS, count=150, consumed=consumed))
+    consumed.record("yes", run(asks=F1_ASKS, count=150, consumed=consumed), object())
     second = run(asks=F1_ASKS, count=150, consumed=consumed)
     assert got(second) == [(5400, 50)]
     assert (second.takes[0].level_public_e2, second.takes[0].level_consumed_before_e2) == (200, 150)
+
+
+def test_同一请求重复确认只记一次_副本沿用已记标识():
+    consumed = Consumed()
+    r = run(asks=F1_ASKS, count=100, consumed=consumed)
+    for target in (consumed, consumed, consumed.copy()):
+        target.record("yes", r, "a")
+        assert target.get("yes", 5400) == 100
+    consumed.record("yes", r, "b")
+    assert consumed.get("yes", 5400) == 200
 
 
 def test_match_本身不改变已消耗量():
@@ -100,7 +110,7 @@ def test_match_本身不改变已消耗量():
 
 def test_公开量降到消耗量以下时消耗随之收缩_只有新增可用():
     consumed = Consumed()
-    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed))
+    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed), object())
     consumed.observe((), ((5400, 50),))
     assert got(run(asks=((5400, 50),), consumed=consumed)) == []
     consumed.observe((), ((5400, 120),))
@@ -109,21 +119,21 @@ def test_公开量降到消耗量以下时消耗随之收缩_只有新增可用(
 
 def test_公开量减少但仍高于消耗量时不归还():
     consumed = Consumed()
-    consumed.record("yes", run(asks=((5400, 200),), count=100, consumed=consumed))
+    consumed.record("yes", run(asks=((5400, 200),), count=100, consumed=consumed), object())
     consumed.observe((), ((5400, 150),))
     assert got(run(asks=((5400, 150),), consumed=consumed)) == [(5400, 50)]
 
 
 def test_两侧同价的消耗互不影响():
     consumed = Consumed()
-    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed))
+    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed), object())
     assert got(run(side="no", bids=((5400, 200),), limit=5400, count=200, consumed=consumed)) == [(5400, 200)]
 
 
 def test_副本与原件互不影响():
     consumed = Consumed()
     copy = consumed.copy()
-    copy.record("yes", run(asks=F1_ASKS))
+    copy.record("yes", run(asks=F1_ASKS), object())
     assert got(run(asks=F1_ASKS, consumed=consumed)) == [(5400, 200)]
 
 
@@ -139,7 +149,7 @@ def test_拆单不能绕过参与率():
     total = 0
     for _ in range(5):
         r = run(asks=((5400, 1000),), count=200, consumed=consumed, model=model)
-        consumed.record("yes", r)
+        consumed.record("yes", r, object())
         total += r.filled_e2
     assert total == 500
 
@@ -182,7 +192,7 @@ def test_恶化后触及或穿过自有挂单则不成交且不消耗(side, asks
     consumed = Consumed()
     r = run(tif, side=side, asks=asks, bids=bids, limit=limit, barrier=barrier, count=100, consumed=consumed, model=FillModel(adverse_ticks=1))
     assert got(r) == [] and (r.unfilled_depth_e2, r.unfilled_model_e2) == (0, 100)
-    consumed.record(side, r)
+    consumed.record(side, r, object())
     assert consumed.get(side, 5400 if side == "yes" else 4600) == 0
 
 
@@ -247,7 +257,7 @@ def test_数量步长须为正整数(step):
 
 def test_消耗收缩到非步长数量后_成交仍是步长倍数():
     consumed = Consumed()
-    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed, step=100))
+    consumed.record("yes", run(asks=((5400, 200),), count=200, consumed=consumed, step=100), object())
     consumed.observe((), ((5400, 150),))
     assert got(run(asks=((5400, 400),), count=400, consumed=consumed, step=100)) == [(5400, 200)]
 
@@ -261,7 +271,7 @@ BAD_ASKS = [DUPLICATE, ((4100, 100), (4000, 100)), ((4000, 0),), ((4000, -5),), 
 @pytest.mark.parametrize("asks", BAD_ASKS)
 def test_非法盘口拒撮且不改变消耗(asks, tif):
     consumed = Consumed()
-    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed))
+    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed), object())
     with pytest.raises(InvalidBook):
         run(tif, asks=asks, limit=4000, count=200, consumed=consumed)
     assert consumed.get("yes", 4000) == 60
@@ -284,7 +294,7 @@ def test_买卖价交叉或相等时拒撮():
 @pytest.mark.parametrize("asks", BAD_ASKS[:-1])
 def test_非法盘口不能收缩消耗(asks):
     consumed = Consumed()
-    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed))
+    consumed.record("yes", run(asks=((4000, 100),), limit=4000, count=60, consumed=consumed), object())
     with pytest.raises(InvalidBook):
         consumed.observe((), asks)
     assert consumed.get("yes", 4000) == 60
@@ -310,7 +320,7 @@ def test_随机盘口的每笔成交都在网格与步长上():
             r = run(rng.choice(("ioc", "fok")), bids=bids, asks=asks, side=side, limit=rng.choice(prices), count=step * rng.randint(1, 90),
                     consumed=consumed, model=model, grid=TAPERED, step=step)
             assert all(TAPERED.contains(t.yes_price_e4) and t.count_e2 > 0 and t.count_e2 % step == 0 for t in r.takes)
-            consumed.record(side, r)
+            consumed.record(side, r, object())
 
 
 # 随机对照
@@ -330,7 +340,7 @@ def test_随机路径_不超限_不越价_不重复消费_加压不更优():
             assert tif == "ioc" or r.filled_e2 in (0, count)
             assert all(t.yes_price_e4 <= limit for t in r.takes)
             assert got(r) == sorted(got(r))
-            consumed.record("yes", r)
+            consumed.record("yes", r, object())
             for t in r.takes:
                 taken[t.level_price_e4] = taken.get(t.level_price_e4, 0) + t.count_e2
         for price, count in asks:

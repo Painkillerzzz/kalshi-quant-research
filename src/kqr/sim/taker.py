@@ -4,7 +4,7 @@
 盘口两侧为 (yes_price_e4, count_e2) 元组，买盘从高到低，卖盘从低到高，与 `kqr.book.types.Book` 相同。
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 
 from kqr.core.canonical import digest, fixed
@@ -172,16 +172,21 @@ class Consumed:
 
     def __init__(self):
         self._taken: dict[tuple[str, int], int] = {}
+        self._recorded: set = set()
 
     def copy(self) -> "Consumed":
         other = Consumed()
-        other._taken = dict(self._taken)
+        other._taken, other._recorded = dict(self._taken), set(self._recorded)
         return other
 
     def get(self, side: str, price: int) -> int:
         return self._taken.get((side, price), 0)
 
-    def record(self, side: str, result: Match) -> None:
+    def record(self, side: str, result: Match, request_id: Hashable) -> None:
+        """确认采用一次撮合结果。同一请求只记一次，重复调用无效果。"""
+        if request_id in self._recorded:
+            return
+        self._recorded.add(request_id)
         for t in result.takes:
             self._taken[side, t.level_price_e4] = self.get(side, t.level_price_e4) + t.count_e2
 

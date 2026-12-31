@@ -1,15 +1,18 @@
 """盘口与公开逐笔的查询接口。只含类型，回放、撮合、特征与扫描都依赖它，不依赖实现。
 
-两个入口的答案可以不同，不得混用：
-- as_of       策略线。只由当时已收到的内容决定，事后才发现的错误不改写它。
-- matchable   撮合与认证。另要求所用的那份簿事后仍判定有效；断档、不一致与未经证明的尾段一律不成交。
+三个入口的答案可以不同，不得混用：
+- as_of              策略线。只由当时已收到的内容决定，事后才发现的错误不改写它。
+- exchange_changes   交易所线，供撮合。按来源时间给出每次变化；断档、不一致与未经证明的尾段记为失效，一律不成交。
+- certified_as_of    按可见时刻查询，另要求所用的那份簿事后仍判定有效，供扫描与认证，不供撮合：
+                     它看到的是我方已收到的簿，交易所此时可能已经变化。
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from kqr.core.visibility import Answer
+if TYPE_CHECKING:  # 只用于标注，因此与可见性模块的合入次序无关
+    from kqr.core.visibility import Answer
 
 Level = tuple[int, int]  # (yes_price_e4, count_e2)
 
@@ -42,18 +45,38 @@ class PublicTrade:
     evidence_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class BookChange:
+    """交易所线上的一次变化。book 为变化之后的完整盘口；为空表示自此失效，直到下一条有簿的变化。"""
+
+    seq: int  # 同一市场内严格递增，与查询窗口无关
+    book: Book | None
+    cause: str | None  # 失效原因
+    exchange_at_ns: int | None  # 来源时间。快照没有来源时间，为空，不以接收时间冒充
+    exchange_precision_ns: int  # 真实时刻在 [t, t+精度) 内
+    available_at_ns: int  # 我方得知的时刻。失效的得知时刻晚于其起点
+    evidence_id: str
+
+
 class BookView(Protocol):
     """答案的 value 为 Book。reason 为 invalid_book 时，detail 给出原因，例如 awaiting_snapshot、connection_closed、
-    damaged_segment、book_closed、empty_unexplained、crossed_book；matchable 另有 snapshot_mismatch、unproven_tail 等事后原因。"""
+    damaged_segment、book_closed、empty_unexplained、crossed_book；certified_as_of 与 exchange_changes 另有 snapshot_mismatch、unproven_tail 等事后原因。"""
 
-    def as_of(self, entity: tuple[str, ...], decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+    def as_of(self, entity: tuple[str, ...], decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> "Answer":
         """entity 为 (环境, "book", 市场)。"""
         ...
 
-    def matchable(self, market: str, at_ns: int) -> Answer: ...
+    def certified_as_of(self, market: str, at_ns: int) -> "Answer": ...
+
+    def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
+        """窗口按 exchange_at_ns 取，为空时按 available_at_ns。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
+
+        失效起点是最后可证明连续的时刻：该帧若为本市场的增量，取其来源时间；否则取收到时刻，与来源时间相差一次网络延迟。
+        """
+        ...
 
     def update_times(self, market: str, start_ns: int, end_ns: int) -> tuple[int, ...]:
-        """[start_ns, end_ns) 内盘口或其有效性可能改变的可见时刻，升序不重复。仅供调度推进，不得交给策略。"""
+        """[start_ns, end_ns) 内盘口或其有效性可能改变的可见时刻，升序不重复。龄期随时间自行增长，不在此列。仅供调度推进，不得交给策略。"""
         ...
 
     def trades_as_of(self, market: str, decision_time_ns: int, *, since_ns: int | None = None) -> tuple[PublicTrade, ...]:
