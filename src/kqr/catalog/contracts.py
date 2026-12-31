@@ -73,8 +73,10 @@ class ContractTable:
         self._templates: dict[tuple, dict] = {}
         self._series: dict[tuple, dict] = {}  # (环境, 系列) → 结算源与条款地址
         self._terms: dict[tuple, str] = {}  # (环境, 地址) → 摘要
+        self._belongs: dict[tuple, dict[str, dict]] = {}  # (环境, 事件) → 所称系列 → 出处（帧键，目录页为 None）→ 首个证据
+        self._forged: dict[tuple, str] = {}  # (环境, 事件) → 帧键矛盾而作废的首个证据；此后只认目录页
         self._markets: dict[tuple, _Market] = {}
-        self._frames: dict[tuple, tuple[str, str, str, int]] = {}  # 帧键 → (摘要, 引用, 合约, 发出时刻)
+        self._frames: dict[tuple, tuple[str, str, str, str | None, int]] = {}  # 帧键 → (摘要, 引用, 消息类型, 合约或事件, 发出时刻)
         self._disputes: dict[tuple, _Dispute] = {}
         self._facts: list[Fact] = []
         kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
@@ -114,11 +116,13 @@ class ContractTable:
             key = (env, rec["url"])
             if self._terms.get(key) != rec["blob_sha256"]:
                 self._terms[key] = rec["blob_sha256"]
-                self._refresh(rec, lambda s: s["contract_terms_url"] == rec["url"])
+                self._refresh(rec, lambda row, s: s["contract_terms_url"] == rec["url"])
         elif rec["kind"] == "ws_frame":
             self._frame(rec)
         elif m := SERIES_PAGE.fullmatch(rec["path"]):
             self._series_page(rec, m[1])
+        elif rec["path"] == "/events":
+            self._belong(rec, _loads(rec["raw"]).get("events"))
         elif rec["path"] in ("/markets", "/historical/markets"):
             rows, _ = market_rows(rec["raw"])
             asked = rec["params"].get("series_ticker")
@@ -141,13 +145,35 @@ class ContractTable:
         key = (rec["environment"], name)
         if self._series.get(key) != kept:
             self._series[key] = kept
-            self._refresh(rec, lambda s: s is kept)
+            self._refresh(rec, lambda row, s: s is kept)
+
+    def _belong(self, rec: dict, rows, frame: tuple | None = None) -> None:
+        """事件目录页与事件创建帧独立给出所属系列。市场页的事件代码前缀只是命名惯例，不足以放行。"""
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and all(isinstance(r.get(k), str) and r[k] for k in ("event_ticker", "series_ticker")) for r in rows):
+            raise _Unreadable("unreadable_events")
+        changed = set()
+        for row in rows:
+            said = self._belongs.setdefault((rec["environment"], row["event_ticker"]), {}).setdefault(row["series_ticker"], {})
+            if frame not in said:
+                if not said or frame is None:
+                    changed.add(row["event_ticker"])
+                said[frame] = rec["raw_ref"]
+        if changed:
+            self._refresh(rec, lambda row, s: row.get("event_ticker") in changed)
+
+    def _forge(self, rec: dict, frame: tuple, event: str, first_ref: str) -> None:
+        """同一帧键内容不同，双方都不能证明事件所属。该帧作废，此后须有目录页；其他出处所称的矛盾照旧。"""
+        key = (rec["environment"], event)
+        said = {name: {k: ref for k, ref in sources.items() if k != frame} for name, sources in self._belongs.get(key, {}).items()}
+        self._belongs[key] = {name: sources for name, sources in said.items() if sources}
+        self._forged.setdefault(key, first_ref)
+        self._refresh(rec, lambda row, s: row.get("event_ticker") == event)
 
     def _refresh(self, rec: dict, touched) -> None:
-        """系列或条款变化后，重新判定受影响的已知合约。不算看到市场，龄期不更新。"""
+        """系列、条款或事件归属变化后，重新判定受影响的已知合约。不算看到市场，龄期不更新。"""
         for (env, ticker), m in self._markets.items():
             series = self._series.get((env, m.row["_series"]))
-            if env == rec["environment"] and series is not None and touched(series):
+            if env == rec["environment"] and series is not None and touched(m.row, series):
                 self._emit(rec, env, ticker, m)
 
     def _page_row(self, rec: dict, row: dict, series: str) -> None:
@@ -183,30 +209,38 @@ class ContractTable:
             msg = _loads(rec["raw"])
         except _Unreadable:
             return  # 无法辨认的帧由质量报告统计；它不属于任何合约
-        if msg.get("type") != "market_lifecycle_v2":
+        kind, body = msg.get("type"), msg.get("msg")
+        if kind not in ("market_lifecycle_v2", "event_lifecycle"):
             return
-        body, ticker = msg.get("msg"), None
-        if not isinstance(body, dict) or not isinstance(ticker := body.get("market_ticker"), str) or not ticker:
-            raise _Unreadable("unreadable_frame")
+        name = body.get("market_ticker" if kind == "market_lifecycle_v2" else "event_ticker") if isinstance(body, dict) else None
+        name = name if isinstance(name, str) and name else None
+        if kind == "event_lifecycle" and not all(type(msg.get(k)) is int for k in ("sid", "seq")):
+            raise _Unreadable("unsequenced_frame")  # 没有帧键就查不出矛盾，不能作证
         env, key = rec["environment"], (rec["environment"], rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
         sent = msg.get("sending_ts_ms")
         sent = sent * 10**6 if type(sent) is int else rec["received_at_ns"]
-        if key in self._frames:
-            sha, first_ref, first_ticker, first_sent = self._frames[key]
+        if first := self._frames.get(key):
+            sha, first_ref, first_kind, first_name, first_sent = first
             if sha != rec["raw_sha256"]:
-                for t in {first_ticker, ticker}:
-                    self._distrust(rec, env, t, first_ref, max(sent, first_sent))
+                for k, n in sorted({(first_kind, first_name), (kind, name)} - {(first_kind, None), (kind, None)}):
+                    if k == "event_lifecycle":
+                        self._forge(rec, key, n, first_ref)
+                    else:
+                        self._distrust(rec, env, n, first_ref, max(sent, first_sent))
             return
+        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], kind, name, sent)
+        if name is None:
+            raise _Unreadable("unreadable_frame")
+        if kind == "event_lifecycle":
+            return self._belong(rec, [body], key)
         patch = _patch(body)
-        m = self._markets.get((env, ticker))
+        m = self._markets.get((env, name))
         if patch is not None and m is None:
             self.rejected.append({"raw_ref": rec["raw_ref"], "reason": "no_definition_yet"})
-        if patch is not None and m is not None:
-            if sent > m.updated_ns:  # 迟到的旧帧不能覆盖更新的目录页
-                m.patches.append((sent, patch))
-                m.seen_ns = rec["received_at_ns"]
-                self._emit(rec, env, ticker, m)
-        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], ticker, sent)
+        if patch is not None and m is not None and sent > m.updated_ns:  # 迟到的旧帧不能覆盖更新的目录页
+            m.patches.append((sent, patch))
+            m.seen_ns = rec["received_at_ns"]
+            self._emit(rec, env, name, m)
 
     def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str, until: int) -> None:
         """双方都不能作证。从看到矛盾起停用；尚无目录页时先记下，免得随后到达的旧页被当真。"""
@@ -234,6 +268,8 @@ class ContractTable:
         self._facts.append(Fact((env, "contract", ticker), _order(rec), seen, rec["raw_ref"], now, "V1", m.seen_ns))
 
     def _judge(self, env: str, row: dict, now: int) -> tuple[_Seen, ContractDefinition | None]:
+        if not isinstance(row.get("event_ticker"), str) or not row["event_ticker"]:
+            return _Seen(None, "unsupported", "缺少 event_ticker，或类型不符"), None
         series = self._series.get((env, row["_series"]))
         if series is None:
             return _Seen(None, "not_yet_available", "series"), None
@@ -256,6 +292,13 @@ class ContractTable:
         }  # fmt: skip
         if not mapped:
             return _Seen(None, "needs_mapping", f"terms:{terms}" if (env, d.series_ticker, t.fingerprint) in self._reviewed else t.fingerprint), d
+        said = self._belongs.get((env, d.event_ticker), {})
+        if others := [next(iter(sources.values())) for name, sources in said.items() if name != d.series_ticker]:
+            return _Seen(None, "conflict", "event_series", tuple(others)), d
+        if (forged := self._forged.get((env, d.event_ticker))) and None not in said.get(d.series_ticker, ()):
+            return _Seen(None, "conflict", "event_series", (forged,)), d
+        if not said:
+            return _Seen(None, "not_yet_available", "event_series"), d
         return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day)), d
 
     def _define(self, env: str, row: dict, t: Template, url: str, terms: str, now: int) -> ContractDefinition:

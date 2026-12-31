@@ -81,6 +81,12 @@ class _Market:
     status: Kind = Kind.MARKET_OPEN
     consumed: Consumed = field(default_factory=Consumed)
     resting: dict[str, Intent] = field(default_factory=dict)
+    ended: dict[str, tuple[Intent, int]] = field(default_factory=dict)
+    """已终结的挂单与最后有效时刻。其后才处理的行情可能发生在此之前。"""
+    ended_until_ns: int = -1
+    """`ended` 中最晚的有效时刻。能证明更晚的行情不必逐单核对。"""
+    floors: dict[str, int] = field(default_factory=dict)
+    """各来源最近一条行情真实时刻的下界，没有则无从证明。处理时刻是上界，不能用在这里；不同来源之间先后未知。"""
 
     def copy(self) -> "_Market":
         other = copy(self)
@@ -108,9 +114,12 @@ class _Market:
         return None
 
     def touched(self, event: Event) -> list[str]:
-        """这一事件后，无法断定仍未成交的挂单。"""
+        """这一事件后，无法断定未成交的挂单，含终结前可能已遇到该事件的。"""
+        orders, earliest = self.resting, self.floors.get(event.stream)
+        if earliest is None or earliest <= self.ended_until_ns:
+            orders = orders | {i: o for i, (o, last_ns) in self.ended.items() if earliest is None or earliest <= last_ns}
         if self.invalid and event.kind in (Kind.BOOK, Kind.BOOK_INVALID):
-            return list(self.resting)
+            return list(orders)
         if event.kind is Kind.TRADE and isinstance(event.payload, PublicTrade) and not event.payload.is_block_trade:
             low = high = event.payload.yes_price_e4
         elif event.kind is Kind.BOOK:
@@ -118,7 +127,7 @@ class _Market:
             high = self.book.bids[0][0] if self.book.bids else None
         else:
             return []
-        return [i for i, o in self.resting.items()
+        return [i for i, o in orders.items()
                 if (low is not None and low <= o.limit_yes_e4 if o.outcome_side == "yes" else high is not None and high >= o.limit_yes_e4)]
 
     def barrier(self, side: str) -> int | None:
@@ -138,7 +147,7 @@ class SimVenue:
     """`rules` 与 `grade` 按 (ticker, 时刻) 查询合约定义与证据等级；没有定义的市场一律拒单。
 
     `gtc="reject"` 为默认（决策 D-16）。`"rest"` 时余量挂单并占用预留，但不产生成交。
-    到期与收盘在该市场下一次被调用时处理，回报时刻即那次调用的时刻。
+    到期与收盘由调度器按 `next_deadline_ns` 到时调用 `on_time` 处理；在此之前该市场若有别的调用，也会先核对。
     """
 
     def __init__(self, *, data_environment: str, rules: Callable[[str, int], MarketRules | None], grade: Callable[[str, int], Grade],
@@ -182,8 +191,11 @@ class SimVenue:
         cause = market.apply(event, at_ns)
         if cause:
             out += [self._close(i, "cancelled", at_ns, cause) for i in list(market.resting)]
+        if event.exchange_at_ns is not None:
+            market.floors[event.stream] = event.exchange_at_ns  # 没有来源时间的不早于同源前一条，下界不变
         for intent_id in market.touched(event):
             self._records[intent_id] = replace(self._records[intent_id], maker_unmodeled=True)
+            market.ended.pop(intent_id, None)
         return tuple(out)
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
@@ -207,6 +219,23 @@ class SimVenue:
         else:
             out += self._execute(submission, market, rules, grade, at_ns)
         return tuple(out)
+
+    def next_deadline_ns(self) -> int | None:
+        """按此刻的市场规则推算。规则之后若改变收盘时刻，以下一次调用时查得的为准。"""
+        due = []
+        for ticker, market in self._markets.items():
+            if market.resting:
+                rules = self._rules_at(ticker, self._now)
+                close_ns = rules.close_ns if rules else self._now
+                due += [max(self._now, min(close_ns, o.valid_until_ns + 1)) for o in market.resting.values()]
+        return min(due, default=None)
+
+    def on_time(self, at_ns: int) -> Sequence[Report]:
+        """先查完各市场的规则再改状态：一处非法，其他市场也不先终结。"""
+        self._check_time(at_ns)
+        waiting = [(m, self._rules_at(t, at_ns)) for t, m in self._markets.items() if m.resting]
+        self._now = at_ns
+        return tuple(r for market, rules in waiting for r in self._sweep(market, rules, at_ns))
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。核对与提交相同，但不推进时钟。"""
@@ -288,7 +317,9 @@ class SimVenue:
                 for i, o in market.resting.items() if at_ns >= close_ns or at_ns > o.valid_until_ns]
 
     def _sweep(self, market: _Market, rules: MarketRules | None, at_ns: int) -> list[Report]:
-        return [self._close(i, "expired" if cause == "expired" else "cancelled", at_ns, cause)
+        close_ns = rules.close_ns if rules else at_ns
+        return [self._close(i, "expired" if cause == "expired" else "cancelled", at_ns, cause,
+                            last_ns=min(close_ns - 1, market.resting[i].valid_until_ns))
                 for i, cause in self._due(market, rules, at_ns)]
 
     def _evaluate(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> _Outcome:
@@ -359,10 +390,15 @@ class SimVenue:
             reason = {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
         return [*out, self._close(intent.intent_id, reason, at_ns, outcome.cause)]
 
-    def _close(self, intent_id: str, reason: str, at_ns: int, cause: str | None, kind: str = "closed") -> Report:
+    def _close(self, intent_id: str, reason: str, at_ns: int, cause: str | None, kind: str = "closed",
+               last_ns: int | None = None) -> Report:
         record = self._records[intent_id]
         ticker = record.intent.market.ticker
-        self._markets[ticker].resting.pop(intent_id, None)
+        market = self._markets[ticker]
+        if market.resting.pop(intent_id, None):
+            last_ns = at_ns if last_ns is None else last_ns
+            market.ended[intent_id] = record.intent, last_ns
+            market.ended_until_ns = max(market.ended_until_ns, last_ns)
         self._records[intent_id] = replace(record, cause=cause, open_e2=0, closed_reason=reason, closed_at_ns=at_ns)
         report_id = self._next_id(self._request_of[intent_id])
         return Report(report_id, self._request_of[intent_id], (self._env, ticker), at_ns, kind,

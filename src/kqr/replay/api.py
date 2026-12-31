@@ -97,6 +97,9 @@ class Event:
     tier: Tier
     evidence_id: str
     payload: object = None
+    # 来源按全序列推出的真实时刻范围 [earliest, settled)，见 kqr.core.bounds。截取一段输入时，段外的先后只剩这一处记录
+    earliest_ns: int | None = None
+    settled_ns: int | None = None
 
     def __post_init__(self):
         _entity(self.entity)
@@ -104,7 +107,7 @@ class Event:
         object.__setattr__(self, "tier", Tier(self.tier))
         _int("source_seq", self.source_seq)
         _int("exchange_precision_ns", self.exchange_precision_ns, 1)
-        for name in ("exchange_at_ns", "available_at_ns"):
+        for name in ("exchange_at_ns", "available_at_ns", "earliest_ns", "settled_ns"):
             if getattr(self, name) is not None:
                 _int(name, getattr(self, name))
         if not self.stream or not self.evidence_id:
@@ -113,6 +116,8 @@ class Event:
             raise ValueError("可见档位与可用时刻不符")
         if self.exchange_at_ns is None and self.available_at_ns is None:
             raise ValueError("缺少可用于排序的时刻")
+        if (self.earliest_ns is None) != (self.settled_ns is None) or self.earliest_ns is not None and self.settled_ns <= self.earliest_ns:
+            raise ValueError("时刻范围须成对给出且不为空")
         object.__setattr__(self, "payload", frozen(self.payload))
 
 
@@ -268,6 +273,14 @@ class Venue(Protocol):
     def on_event(self, event: Event, at_ns: int) -> Sequence[Report]: ...
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]: ...
+
+    def next_deadline_ns(self) -> int | None:
+        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。"""
+        ...
+
+    def on_time(self, at_ns: int) -> Sequence[Report]:
+        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。可能早于实际需要被调用，此时返回空。"""
+        ...
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """请求排在 events 每个前缀之后各会得到什么，返回 len(events)+1 个分数，越大对本方越有利。

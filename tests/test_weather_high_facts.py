@@ -7,8 +7,9 @@ from datetime import date
 import pytest
 
 from kqr.catalog.rules import climate_window
+from kqr.catalog.settlements import Settlement
 from kqr.catalog.types import AverageRule, Contract, ContractDefinition, DailyHighRule, PriceRange
-from kqr.core.visibility import Answer
+from kqr.core.visibility import Answer, Fact, FactTable
 from kqr.external.types import ForecastRun, ForecastValue, StationObservation, WeatherQuery
 from kqr.models.weather_high import facts
 from kqr.models.weather_high import model as mdl
@@ -18,8 +19,11 @@ NY, H, DAY = STATIONS["KNYC"], 3600 * 10**9, date(2030, 1, 15)
 START, END = climate_day(NY, DAY)
 
 
-def forecast(init, kelvin="280.15"):
-    values = tuple(ForecastValue(init + h * H, kelvin, "K") for h in range(0, 37, 3))
+SYN = facts.Product("syn", "syn", 3 * H)
+
+
+def forecast(init, kelvin="280.15", step=3):
+    values = tuple(ForecastValue(init + h * H, kelvin, "K") for h in range(0, 37, step))
     return ForecastRun("KNYC", "syn", "syn", str(init), init, "0" * 64, ("0", "0"), values)
 
 
@@ -43,7 +47,7 @@ class Query:
 def test_visible_facts_become_features():
     d, init = START + 10 * H, START - 5 * H
     q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], [reading(t) for t in range(START + H // 2, d, H)])
-    f = facts.features(q, "synthetic", NY, DAY, "W3", d, min_tier="V1")
+    f = facts.features(q, "synthetic", NY, DAY, "W3", d, SYN, min_tier="V1")
     assert (f.floor, f.tier) == (40, "V1") and f.rest_f == pytest.approx(44.6)
     assert {s.name: s.evidence_ids for s in f.sources}["rest_f"] == ("run-1",)
     assert set(q.asked) == {("synthetic", "KNYC", d, "V1")}
@@ -52,7 +56,7 @@ def test_visible_facts_become_features():
 def test_conflict_in_the_newest_run_does_not_fall_back_to_an_older_one():
     old, new = START - 11 * H, START - 5 * H
     q = Query([(old, Answer(forecast(old), None, "a", old + H, "V1")), (new, Answer(None, "conflict", "b", new + H, "V1", related_evidence=("c",)))], [])
-    out = facts.features(q, "synthetic", NY, DAY, "W3", START - H)
+    out = facts.features(q, "synthetic", NY, DAY, "W3", START - H, SYN)
     assert out == mdl.Absent("forecast_conflict") and out.source.evidence_ids == ("b", "c")
 
 
@@ -61,7 +65,7 @@ def test_conflicting_reading_counts_as_a_gap():
     seen = [reading(t) for t in range(START + H // 2, d, H)]
     seen[4] = (seen[4][0], Answer(None, "conflict", "x", d - 1, "V1"))
     q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], seen)
-    assert facts.features(q, "synthetic", NY, DAY, "W3", d) == mdl.Absent("observation_gap")
+    assert facts.features(q, "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("observation_gap")
 
 
 RULE = DailyHighRule("m", "W3", "CLINYC", "KNYC", -5 * 3600, "degF", "assumed_local_standard", "inferred", "TWC")
@@ -115,10 +119,37 @@ def test_a_contract_without_an_approved_mapping_blocks_the_event():
         facts.event([])
 
 
-def test_coarser_runs_can_be_refused_so_that_steps_are_not_mixed():
+@pytest.mark.parametrize(
+    "run",
+    [
+        replace(forecast(START - 5 * H), source="other"),
+        replace(forecast(START - 5 * H), model="other"),
+        forecast(START - 5 * H, step=1),
+        forecast(START - 5 * H, step=6),
+        replace(forecast(START - 5 * H), values=forecast(START - 5 * H, step=1).values[:4] + forecast(START - 5 * H).values[2:]),  # 前密后疏
+        replace(forecast(START - 5 * H), values=forecast(START - 5 * H).values[:1]),  # 只有一点，看不出步长
+    ],
+    ids=["source", "model", "finer", "coarser", "mixed", "single"],
+)
+def test_runs_of_another_product_or_step_are_refused(run):
     init = START - 5 * H
-    q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], [])
-    assert facts.features(q, "synthetic", NY, DAY, "W3", START - H, max_step_ns=H) == mdl.Absent("run_does_not_cover_day")
+    q = Query([(init, Answer(run, None, "run-1", init + 2 * H, "V1"))], [])
+    out = facts.features(q, "synthetic", NY, DAY, "W3", START - H, SYN)
+    assert out == mdl.Absent("product_mismatch") and out.source.evidence_ids == ("run-1",)
+
+
+def test_features_carry_the_declared_product_in_every_phase():
+    init = START - 5 * H
+    q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], [reading(t) for t in range(START + H // 2, END, H)])
+    q.observations_as_of = lambda env, st, a, b, t, *, min_tier="V2": tuple(r for r in q.readings if a <= r[0] < min(b, t))
+    got = [facts.features(q, "synthetic", NY, DAY, "W3", d, SYN) for d in (START - H, START + 10 * H, END + H)]
+    assert [(f.phase, f.product) for f in got] == [(p, SYN.key) for p in ("before", "during", "after")]
+
+
+@pytest.mark.parametrize("bad", [("", "m", H), ("a/b", "m", H), ("a", "m:n", H), ("a", "m", 0), ("a", "m", 1.0)])
+def test_a_product_needs_a_name_that_cannot_be_confused(bad):
+    with pytest.raises((ValueError, TypeError)):
+        facts.Product(*bad)
 
 
 @pytest.mark.parametrize("station", STATIONS.values(), ids=STATIONS)
@@ -141,7 +172,7 @@ def test_g5_wx_04_answers_must_match_the_requested_station_and_time():
     def ask(value=run, key=init, readings=seen):
         q = Query([], readings)
         q.runs = ((key, Answer(value, None, "run-1", init + 2 * H, "V1")),)
-        return facts.features(q, "synthetic", NY, DAY, "W3", d)
+        return facts.features(q, "synthetic", NY, DAY, "W3", d, SYN)
 
     def swapped(**kw):
         at, a = seen[4]
@@ -163,14 +194,14 @@ def test_g5_wx_04_answers_must_match_the_requested_station_and_time():
 def test_g5_wx_04_an_older_mismatched_run_is_not_ignored():
     old, new = START - 11 * H, START - 5 * H
     q = Query([(old, Answer(replace(forecast(old), station="KMDW"), None, "a", old + H, "V1")), (new, Answer(forecast(new), None, "b", new + H, "V1"))], [])
-    assert facts.features(q, "synthetic", NY, DAY, "W3", START - H) == mdl.Absent("facts_mismatch")
+    assert facts.features(q, "synthetic", NY, DAY, "W3", START - H, SYN) == mdl.Absent("facts_mismatch")
 
 
 def test_g5_wx_04_readings_outside_the_requested_range_are_refused():
     d, init = START + 10 * H, START - 5 * H
     q = Query([(init, Answer(forecast(init), None, "run-1", init + 2 * H, "V1"))], [])
     q.observations_as_of = lambda *a, **k: (reading(START - 5 * H),)
-    assert facts.features(q, "synthetic", NY, DAY, "W3", d) == mdl.Absent("facts_mismatch")
+    assert facts.features(q, "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("facts_mismatch")
 
 
 def test_g5_wx_05_other_kinds_of_rule_are_unsupported():
@@ -179,3 +210,146 @@ def test_g5_wx_05_other_kinds_of_rule_are_unsupported():
         event(replace(PAIR[0], rule=average, market_day=None))
     with pytest.raises(facts.Unsupported):
         event(PAIR[0], replace(PAIR[1], rule=average, market_day=None))
+
+
+class Table:
+    """以真实事实表作查询，记下每次读出的批次数。"""
+
+    def __init__(self, rows, readings=()):
+        self._t, self.read = FactTable(rows), []
+        self.observations_as_of = Query([], readings).observations_as_of
+
+    def forecasts_as_of(self, environment, station, decision_time_ns, *, since_ns=None, min_tier="V2"):
+        out = self._t.each_as_of((environment, "forecast", station), decision_time_ns, since=since_ns, min_tier=min_tier)
+        self.read.append(len(out))
+        return out
+
+
+def fact(init, run=None, name=None, late=2 * H):
+    return Fact(("synthetic", "forecast", "KNYC"), (init, 0), run or forecast(init), name or f"r{init}", init + late, "V1", init)
+
+
+def test_g5_wx_06_only_recent_runs_are_read_and_nothing_else_changes():
+    """长历史与只留有效窗口的短历史，特征、放弃原因与证据都相同。"""
+    recent = [fact(START - h * H) for h in (5, 11, 17)]
+    ancient = [fact(START - h * H) for h in range(53, 24 * 300, 6)]
+    d = START - H
+    wrong = replace(forecast(START - 11 * H), station="KMDW")
+    clash = [fact(START - 5 * H, forecast(START - 5 * H, "290.15"), "other")]
+    for rows, reason in [(recent, None), (recent + clash, "forecast_conflict"), ([recent[0], fact(START - 11 * H, wrong)], "facts_mismatch")]:
+        long, short = Table(ancient + rows), Table(rows)
+        a, b = (facts.features(q, "synthetic", NY, DAY, "W3", d, SYN) for q in (long, short))
+        assert a == b and getattr(a, "reason", None) == reason and long.read == short.read
+        assert (a.sources, max(long.read)) == (b.sources, 3) if reason is None else a.source == b.source
+
+
+def test_g5_wx_06_without_a_recent_run_the_full_history_still_gives_the_reason():
+    d = START - H
+    old = [fact(START - h * H) for h in (30, 36)]
+    out = facts.features(Table(old), "synthetic", NY, DAY, "W3", d, SYN)
+    assert out == mdl.Absent("run_too_old") and out.source.evidence_ids == (old[0].evidence_id,)
+    clash = fact(START - 30 * H, forecast(START - 30 * H, "290.15"), "other")
+    assert facts.features(Table([*old, clash]), "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("forecast_conflict")
+    wrong = fact(START - 36 * H, replace(forecast(START - 36 * H), station="KMDW"))
+    assert facts.features(Table([old[0], wrong]), "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("facts_mismatch")
+    assert facts.features(Table([]), "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("no_visible_run")
+
+
+def test_g5_wx_06_an_abnormal_run_too_old_to_be_used_does_not_block_forever():
+    edge, d = START - 25 * H, START - H  # 恰为 24 小时，仍在窗口内
+    bad = lambda init: fact(init, replace(forecast(init), station="KMDW"))  # noqa: E731
+    new = fact(START - 5 * H)
+    assert facts.features(Table([bad(edge), new]), "synthetic", NY, DAY, "W3", d, SYN) == mdl.Absent("facts_mismatch")
+    assert facts.features(Table([bad(edge - 1), new]), "synthetic", NY, DAY, "W3", d, SYN).run_id == str(START - 5 * H)
+
+
+# ---- 标签 ----
+
+KNOWN = END + 10 * H
+
+
+def settled(ticker, result, final="43", at=KNOWN, tier="V1", **kw):
+    at, settled_at = (None, at) if tier == "V3" else (at, at - H)
+    row = Settlement("synthetic", ticker, "E-1", 0, result, {"yes": 10000, "no": 0}.get(result), final, settled_at, settled_at, f"s-{ticker}", at, tier)
+    return replace(row, **kw)
+
+
+def test_label_needs_every_market_and_takes_the_latest_time():
+    e = event(*PAIR)
+    out = facts.label(e, [settled("A", "yes"), settled("B", "no", at=KNOWN + 5)])
+    assert (out.day.day, out.day.value, out.day.kind, out.day.known_at_ns, out.day.tier, out.day.regime) == (DAY, "43", "whole", KNOWN + 5, "V1", "W3")
+    assert [(m.ticker, m.result, m.evidence_id, m.available_at_ns) for m in out.markets] == [("A", "yes", "s-A", KNOWN), ("B", "no", "s-B", KNOWN + 5)]
+
+
+@pytest.mark.parametrize(
+    ("rows", "reason"),
+    [
+        ([settled("A", "yes")], "label_incomplete"),
+        ([settled("A", "yes"), None], "label_incomplete"),
+        ([settled("A", "yes"), settled("B", None)], "label_incomplete"),
+        ([settled("A", "yes"), settled("B", "no", reason="withdrawn")], "label_withdrawn"),
+        ([settled("A", "yes"), settled("B", "no", reason="conflict")], "label_conflict"),
+        ([settled("A", "yes"), settled("B", "no", final="44")], "label_inconsistent"),
+        ([settled("A", "no"), settled("B", "yes")], "label_inconsistent"),  # 43 应令 A 为 YES
+        ([settled("A", "yes"), settled("B", "yes", final=None)], "label_inconsistent"),
+    ],
+)
+def test_unusable_labels_are_refused_with_a_reason(rows, reason):
+    assert facts.label(event(*PAIR), rows) == mdl.Absent(reason)
+
+
+def test_foreign_settlements_are_a_programming_error():
+    e = event(*PAIR)
+    for bad in (settled("C", "no"), settled("B", "no", environment="prod"), settled("B", "no", event_ticker="E-2")):
+        with pytest.raises(ValueError):
+            facts.label(e, [settled("A", "yes"), bad])
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_g5_wx_07_repeated_labels_are_never_overwritten_by_order(flip):
+    e, good = event(*PAIR), [settled("A", "yes"), settled("B", "no")]
+
+    def ask(extra):
+        rows = [*good, extra]
+        return facts.label(e, rows[::-1] if flip else rows)
+
+    assert ask(settled("B", "no")) == facts.label(e, good)  # 完全相同的重复不影响结果
+    for other in (
+        settled("B", "yes"),
+        settled("B", "no", final="44"),
+        settled("B", "no", at=KNOWN + 1),
+        settled("B", "no", evidence_id="s2"),
+        settled("B", "no", revision=1),
+        settled("B", None, final=None, reason="withdrawn"),
+        settled("B", None, final=None, reason="conflict"),
+    ):
+        assert ask(other) == mdl.Absent("label_conflict")
+    for foreign in (settled("B", "no", environment="prod"), settled("B", "no", event_ticker="E-2"), settled("C", "no")):
+        with pytest.raises(ValueError):
+            ask(foreign)
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_g5_wx_07_the_reason_does_not_depend_on_order(flip):
+    rows = [settled("A", None, reason="withdrawn"), settled("B", None, reason="conflict")]
+    assert facts.label(event(*PAIR), rows[::-1] if flip else rows) == mdl.Absent("label_withdrawn")
+
+
+def test_g5_wx_07_a_market_listed_twice_blocks_the_event():
+    for twice in (PAIR[1], replace(PAIR[1], definition=replace(PAIR[1].definition, definition_sha256="f" * 64))):
+        with pytest.raises(facts.Unsupported):
+            event(*PAIR, twice)
+
+
+def test_scalar_payment_and_missing_final_value_are_kept():
+    e = event(*PAIR)
+    assert facts.label(e, [settled("A", "scalar", final=None), settled("B", "scalar", final=None)]).day.kind == "abnormal"
+    assert facts.label(e, [settled("A", "yes", final=None), settled("B", "no", final=None)]).day.kind == "text"
+    assert facts.label(e, [settled("A", "yes", final=None), settled("B", "no")]).day.value == "43"
+
+
+def test_backfilled_settlement_is_exploratory():
+    out = facts.label(event(*PAIR), [settled("A", "yes"), settled("B", "no", tier="V3")])
+    assert out.day.tier == "V3" and out.day.known_at_ns == KNOWN
+    assert (out.markets[1].available_at_ns, out.markets[1].assumed_at_ns) == (None, KNOWN)
+    assert facts.label(event(*PAIR), [settled("A", "yes"), settled("B", "no", tier="V3", settled_at_ns=None)]) == mdl.Absent("label_time_unknown")

@@ -50,3 +50,18 @@ def test_plan_as_written_passes(found):
 ], ids=["两项依赖都删", "只删G6", "只删G5", "无需批准", "无须批准", "缺批准", "阶段表无需批准", "阶段表缺依赖", "G7可先做", "两表不一致", "依赖更晚阶段", "编号重复", "阶段表缺列", "验收表缺列", "行首空格", "格内多空格", "缺行首竖线", "多一行", "多一行两位编号"])  # fmt: skip
 def test_contradictions_are_reported(found, old, new):
     assert found(old, new)
+
+
+def test_trailing_empty_column_is_reported(found):
+    row = next(line for line in (ROOT / "PLAN.md").read_text(encoding="utf-8").splitlines() if line.startswith("| G4 回放 |"))
+    assert found(row, row + "|") and found(row, row + " |")
+
+
+@pytest.mark.parametrize("fake", ["G10", "G01", "G8", "G001"])
+def test_dependency_must_name_a_real_stage(found, fake):
+    """两张表同时把 G1 写成别的编号：两边一致，但没有这个阶段。"""
+    text = (ROOT / "PLAN.md").read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if line.startswith("| G2")]
+    assert len(rows) == 2 and all("G1" in r for r in rows)
+    start, end = text.index(rows[0]), text.index(rows[1]) + len(rows[1])
+    assert found(text[start:end], text[start:end].replace(rows[0], rows[0].replace("G1", fake)).replace(rows[1], rows[1].replace("G1", fake))) == [f"PLAN.md 出现不存在的阶段编号 {fake}"]
