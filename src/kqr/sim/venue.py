@@ -83,8 +83,10 @@ class _Market:
     resting: dict[str, Intent] = field(default_factory=dict)
     ended: dict[str, tuple[Intent, int]] = field(default_factory=dict)
     """已终结的挂单与最后有效时刻。其后才处理的行情可能发生在此之前。"""
-    seen_ns: int = 0
-    """上一条行情的处理时刻。"""
+    ended_until_ns: int = -1
+    """`ended` 中最晚的有效时刻。能证明更晚的行情不必逐单核对。"""
+    floors: dict[str, int] = field(default_factory=dict)
+    """各来源最近一条行情真实时刻的下界，没有则无从证明。处理时刻是上界，不能用在这里；不同来源之间先后未知。"""
 
     def copy(self) -> "_Market":
         other = copy(self)
@@ -113,8 +115,9 @@ class _Market:
 
     def touched(self, event: Event) -> list[str]:
         """这一事件后，无法断定未成交的挂单，含终结前可能已遇到该事件的。"""
-        earliest = self.seen_ns if event.exchange_at_ns is None else event.exchange_at_ns
-        orders = self.resting | {i: o for i, (o, last_ns) in self.ended.items() if earliest <= last_ns}
+        orders, earliest = self.resting, self.floors.get(event.stream)
+        if earliest is None or earliest <= self.ended_until_ns:
+            orders = orders | {i: o for i, (o, last_ns) in self.ended.items() if earliest is None or earliest <= last_ns}
         if self.invalid and event.kind in (Kind.BOOK, Kind.BOOK_INVALID):
             return list(orders)
         if event.kind is Kind.TRADE and isinstance(event.payload, PublicTrade) and not event.payload.is_block_trade:
@@ -188,10 +191,11 @@ class SimVenue:
         cause = market.apply(event, at_ns)
         if cause:
             out += [self._close(i, "cancelled", at_ns, cause) for i in list(market.resting)]
+        if event.exchange_at_ns is not None:
+            market.floors[event.stream] = event.exchange_at_ns  # 没有来源时间的不早于同源前一条，下界不变
         for intent_id in market.touched(event):
             self._records[intent_id] = replace(self._records[intent_id], maker_unmodeled=True)
             market.ended.pop(intent_id, None)
-        market.seen_ns = at_ns
         return tuple(out)
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
@@ -375,7 +379,9 @@ class SimVenue:
         ticker = record.intent.market.ticker
         market = self._markets[ticker]
         if market.resting.pop(intent_id, None):
-            market.ended[intent_id] = record.intent, at_ns if last_ns is None else last_ns
+            last_ns = at_ns if last_ns is None else last_ns
+            market.ended[intent_id] = record.intent, last_ns
+            market.ended_until_ns = max(market.ended_until_ns, last_ns)
         self._records[intent_id] = replace(record, cause=cause, open_e2=0, closed_reason=reason, closed_at_ns=at_ns)
         report_id = self._next_id(self._request_of[intent_id])
         return Report(report_id, self._request_of[intent_id], (self._env, ticker), at_ns, kind,
