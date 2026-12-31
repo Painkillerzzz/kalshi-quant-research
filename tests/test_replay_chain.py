@@ -224,3 +224,79 @@ def test_撤单与委托竞争时不提前释放预留():
         assert record.filled_e2 == 200 and cash(ledger)[0] + cash(ledger)[1] == CASH - 1_114_800 + 2_000_000
         assert (cash(ledger)[1] == 0) == (record.closed_reason is not None)
     assert outcomes == {("i1", "cancelled"), ("cancel:i1", None)}
+
+
+# G4-SIM-06：重复回报、重启重放、撤单在途时成交，资金只变动一次
+
+AFTER_FILL = CASH - 1_114_800
+
+
+def test_同一成交回报重复送达只扣一次():
+    class Repeating(SimVenue):
+        def on_submission(self, submission, at_ns):
+            out = super().on_submission(submission, at_ns)
+            return [r for x in out for r in ([x] * 3 if x.kind == "fill" else [x])]
+
+    r, ledger, _ = run(market(), intent(), venue_type=Repeating)
+    once = run(market(), intent())[1]
+    assert [t["report"]["kind"] for t in r.trace if t["type"] == "report"].count("fill") == 3
+    assert ledger.snapshot() == once.snapshot() and len(ledger.entries) == len(once.entries)
+
+
+class Recording(LedgerAccount):
+    """记下送入账本的每条事实；stop_after 条之后模拟进程中断。"""
+
+    def __init__(self, stop_after=None):
+        super().__init__()
+        self.facts, inner = [], self.ledger.apply
+
+        def apply(fact, at_ns):
+            if len(self.facts) == stop_after:
+                raise InterruptedError
+            self.facts.append(fact)
+            return inner(fact, at_ns)
+
+        self.ledger.apply = apply
+
+
+@pytest.mark.parametrize("stop_after", range(5))
+def test_任意位置中断后从头重放与未中断一致(stop_after):
+    base_run, base, _ = run(market(), intent())
+    with pytest.raises(InterruptedError):
+        run(market(), intent(), account=Recording(stop_after))
+    again_run, again, _ = run(market(), intent())
+    assert again_run.trace_sha256 == base_run.trace_sha256
+    assert [e.to_row() for e in again.entries] == [e.to_row() for e in base.entries]
+
+
+@pytest.mark.parametrize("stop_after", range(1, 5))
+def test_中断前已入账的事实在恢复时重送不重复扣款(stop_after):
+    """保留中断时的账本，把完整事实序列重新送入：已记的判为重复，其余照记。"""
+    full, partial = Recording(), Recording(stop_after)
+    _, base, _ = run(market(), intent(), account=full)
+    with pytest.raises(InterruptedError):
+        run(market(), intent(), account=partial)
+    kept = Ledger(ENV, 100, False)
+    for fact in (CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic"), *partial.facts):
+        kept.apply(fact, 0)
+    statuses = [kept.apply(fact, 9000 * MS).status for fact in full.facts]
+    assert statuses == ["duplicate"] * stop_after + ["applied"] * (len(full.facts) - stop_after)
+    kept.audit()
+    assert kept.snapshot() == base.snapshot() and cash(kept) == (AFTER_FILL + 2_000_000, 0)
+
+
+def test_撤单在途时成交回报才到_成交记一次且余量随确认释放():
+    """回报慢：1050 已成交 2 张，2550 才送达；其间 2000 请求撤单，2050 到达，3550 确认。"""
+    moves = []
+
+    class Watch(LedgerAccount):
+        def on_report(self, report, now_ns):
+            super().on_report(report, now_ns)
+            moves.append((now_ns // MS, report.kind, sum(self.ledger.cash_totals().values()), self.ledger.shard(0).reserved_e6 > 0))
+
+    slow = LatencyModel(10 * MS, 40 * MS, 1500 * MS)
+    later = {2000 * MS: (CancelRequested(ENV, "i1", "user"),)}
+    order = replace(intent(tif="gtc"), valid_until_ns=4900 * MS)
+    _, ledger, _ = run(market(), order, later=later, gtc="rest", latency=slow, account=Watch())
+    assert moves == [(2550, "accepted", CASH, True), (2550, "fill", AFTER_FILL, True), (2550, "rested", AFTER_FILL, True), (3550, "closed", AFTER_FILL, False)]
+    assert len(ledger.postings()) == 1 and cash(ledger) == (AFTER_FILL + 2_000_000, 0)
