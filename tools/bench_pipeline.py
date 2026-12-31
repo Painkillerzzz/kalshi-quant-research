@@ -649,15 +649,18 @@ def stage(name: str, work: Path, arg: int) -> dict:
         (work / f"observed-{target}.json").write_text(json.dumps(observed(r)))
         out = {"build_sha256": r["build_sha256"], "coverage_ppm": r["quality"]["total"]["coverage_ppm"], "trades": r["counts"]["trades"]}
     elif name == "backup_live":
-        copying, original = [], backup_module._copy
+        copies, reused = [], 0
 
-        def timed(*a):
-            copying.append(time.monotonic())
-            original(*a)
+        def member(name, copied, began, ended):
+            nonlocal reused
+            if copied:
+                copies.append((began, ended))
+            else:
+                reused += 1
 
-        backup_module._copy = timed
-        path = backup(work / "d", work / "live")
-        out = {"path": str(path), "copy_from": min(copying), "copy_to": time.monotonic()}
+        began_at = time.monotonic()
+        path = backup(work / "d", work / "live", member)
+        out = {"path": str(path), "from": began_at, "to": time.monotonic(), "copies": copies, "reused": reused}
     elif name.startswith("backup"):
         out = {"path": str(backup(work / "d", work / "b"))}
     elif name == "restore":
@@ -707,9 +710,14 @@ def live_copies(work: Path, published: list, copies: list[dict]) -> tuple[dict, 
     """边录制边备份的各项核对。没有一次成功时只给出失败项，依赖备份结果的项留待判为未完成。"""
     checks, root = {}, work / "d"
     good = [c for c in copies if c["code"] == 0]
-    during = [sum(c["copy_from"] <= t <= c["copy_to"] for _, t in published) for c in good]
-    print("backup_while_recording", json.dumps({"runs": len(copies), "failed": len(copies) - len(good), "segments_sealed_while_copying": during, "copy_s": [round(c["copy_to"] - c["copy_from"], 2) for c in good]}), flush=True)
-    checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and max(during) > 0
+    # 只有真正写成员的那几段时间里发布的段才算重叠；核对证据、命中已有成员、写目录清单时发布的都不算
+    during = [sum(any(x <= t <= y for x, y in c["copies"]) for _, t in published) for c in good]
+    whole = [sum(c["from"] <= t <= c["to"] for _, t in published) for c in good]
+    print("backup_while_recording", json.dumps({
+        "runs": len(copies), "failed": len(copies) - len(good), "backup_s": [round(c["to"] - c["from"], 2) for c in good], "copy_s": [round(sum(y - x for x, y in c["copies"]), 2) for c in good],
+        "copied": [len(c["copies"]) for c in good], "reused": [c["reused"] for c in good], "sealed_during_backup": whole, "sealed_while_copying": during,
+    }), flush=True)  # fmt: skip
+    checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and sum(during) > 0
     # 取除最后一段外的边界，总有一段在界外可供替换，不受最后一次备份是否已含全部段影响。数量不变、换掉一个成员，核对必须失败
     order = [f"sealed/{n}.jsonl" for n in SegmentReader(root).segments]
     inner = boundary(root, dict.fromkeys(order[:-1]))
