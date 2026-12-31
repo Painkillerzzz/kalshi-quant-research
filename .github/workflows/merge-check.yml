@@ -1,0 +1,53 @@
+name: merge-check
+run-name: merge-check ${{ inputs.prs }} @ ${{ inputs.base }}
+# 合并前手动触发：把给定版本的 PR 依次并入当前 master 的最新提交，在合并结果上跑与 g0-checks 相同的检查。不推送、不合并、不评论。
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: master 当前最新提交的完整 SHA；已前进则失败
+        required: true
+      prs:
+        description: 按合并顺序排列，形如 19:<完整 SHA> 20:<完整 SHA>
+        required: true
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 核对版本并依次合并
+        env:
+          BASE: ${{ inputs.base }}
+          PRS: ${{ inputs.prs }}
+        run: |
+          sha='[0-9a-f]{40}'
+          [[ "$BASE" =~ ^$sha$ && "$PRS" =~ ^[1-9][0-9]*:$sha(\ [1-9][0-9]*:$sha)*$ ]] || { echo "::error::输入格式不对"; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$BASE" ]] || { echo "::error::master 已是 $(git rev-parse HEAD)，不是 $BASE"; exit 1; }
+          git config user.name merge-check
+          git config user.email merge-check@localhost
+          for item in $PRS; do
+            n=${item%%:*} head=${item#*:}
+            git fetch -q origin "refs/pull/$n/head"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$head" ]] || { echo "::error::#$n 的 head 已是 $(git rev-parse FETCH_HEAD)"; exit 1; }
+            git merge -q --no-ff -m "#$n" "$head"
+            echo "#$n $head 合并后的树 $(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "基线 $BASE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: .venv/bin/python tools/check_g0.py
+      - run: .venv/bin/python -B -m pytest
+        timeout-minutes: 8
