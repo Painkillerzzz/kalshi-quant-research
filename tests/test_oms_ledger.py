@@ -736,10 +736,11 @@ def test_second_different_terminal_needs_a_human(w):
 A, B = closed(300, "a"), closed(400, "b")
 
 
-def dispute(w, steps):
+def dispute(w, steps, step_e2=100):
     """400 分 300 与 100 两笔成交。steps 依次为终态 A、B，成交 1、2，重启 R。"""
     w.venue.depth["SYN-A"] = 0
-    w.oms.submit(intent(tif="gtc"))
+    order = intent(tif="gtc")
+    w.oms.submit(dataclasses.replace(order, market=dataclasses.replace(order.market, count_step_e2=step_e2)))
     fills = {"1": w.venue.trade("X1", 300), "2": w.venue.trade("X1", 100)}
     w.venue.cancel("X1", "SYN-A", 0)
     for step in steps:
@@ -828,6 +829,108 @@ def test_wrong_ruling_is_recovered_when_the_tail_fill_arrives(w):
     assert len(facts(w.oms, "CloseCorrected")) == 1
     rulings = [e["body"]["correction"]["to"]["filled_e2"] for e in w.oms.store.events() if "correction" in e["body"]]
     assert rulings == [300, 400]  # 两次裁决都可查
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+def frozen(w):
+    """改判不得触动的一切：订单、资金、预留、分录、账本更正与未入账成交。"""
+    return w.oms.order("i1"), books(w.oms), facts(w.oms, "CloseCorrected"), w.oms.store.fills("held"), w.alerts()
+
+
+@pytest.mark.parametrize("patch", [{"ticker": "SYN-B"}, {"outcome_side": "no"}, {"yes_price_e4": 5100}, {"count_e2": 0}, {"count_e2": 50}, {"count_e2": 800}],
+                         ids=["market", "side", "price", "zero", "step", "too-many"])
+def test_invalid_fill_cannot_reopen_a_ruling(w, patch):
+    """G6-OMS-14：只有真能入账的尾笔才可触发改判。拒绝时什么都不变，重送与重启后也一样；作废坏的一份后，正确的照常恢复。"""
+    fills = dispute(w, "AB1")
+    w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    review_all(w)
+    bad = dataclasses.replace(fills["2"], **patch)
+    w.oms.on_fills([bad])
+    before = frozen(w)
+    assert before[3] and before[2] == []
+    for _ in range(2):
+        with pytest.raises(Refused, match="未能入账"):
+            w.oms.correct_close("i1", "reviewer", "tail fill", "t2", filled_e2=400)
+        assert frozen(w) == before
+        w.start(sync=False)
+        w.oms.on_fills([bad])
+        assert frozen(w) == before
+    w.oms.dismiss_fill(0, bad.fill_id, "reviewer", "bad record", "t3")
+    with pytest.raises(Refused):  # 已没有任何依据
+        w.oms.correct_close("i1", "reviewer", "tail fill", "t4", filled_e2=400)
+    w.oms.on_fills([fills["2"]])
+    assert w.oms.correct_close("i1", "reviewer", "tail fill", "t5", filled_e2=400).booked_e2 == 400
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+@pytest.mark.parametrize("ruled_first", [True, False])
+def test_choice_must_cover_the_waiting_fill(w, ruled_first):
+    """有 300、350、400 三种说法而尾笔为 100：选 350 或 300 都容不下它，拒绝且不改账。首次裁决同样适用。"""
+    fills = dispute(w, "AB1", step_e2=50)
+    w.oms.on_order(dataclasses.replace(A, filled_e2=350, evidence_id="c"))
+    assert [c[0] for c in w.oms.order("i1").claims] == [300, 400, 350]
+    if ruled_first:
+        w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    w.oms.on_fills([fills["2"]])
+    before = frozen(w)
+    for count in (350, 300):
+        with pytest.raises(Refused):
+            w.oms.correct_close("i1", "reviewer", "tail fill", "t2", filled_e2=count)
+        assert frozen(w) == before
+    w.oms.correct_close("i1", "reviewer", "tail fill", "t3", filled_e2=400)
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+def test_middle_ruling_is_recovered_too(w):
+    """选了 350 而只到 300，订单停在 CLOSING；尾笔 100 到达后仍可改判。"""
+    fills = dispute(w, "AB1", step_e2=50)
+    w.oms.on_order(dataclasses.replace(A, filled_e2=350, evidence_id="c"))
+    assert [c[0] for c in w.oms.order("i1").claims] == [300, 400, 350]
+    assert w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=350).state == "CLOSING"
+    w.oms.on_fills([fills["2"]])
+    assert w.oms.correct_close("i1", "reviewer", "tail fill", "t2", filled_e2=400).state == "CANCELED"
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+def test_ruled_rejected_order_recovers_when_fills_arrive(w):
+    """误选拒收后真实成交才到：REJECTED 经 CLOSING 恢复。"""
+    fills = dispute(w, "B")
+    w.oms.on_order(VenueOrder("X1", "i1", "SYN-A", 0, "rejected", 0, 0, "r"))
+    assert w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=0).state == "REJECTED"
+    w.oms.on_fills([fills["1"]])
+    w.start(sync=False)
+    w.oms.on_order(B)
+    assert w.oms.order("i1").state == "REJECTED"
+    assert w.oms.correct_close("i1", "reviewer", "fills", "t2", filled_e2=400).state == "CLOSING"  # 尾笔还没到，继续占用预留
+    assert w.reserved() > 0
+    w.oms.on_fills([fills["2"]])
+    assert w.oms.order("i1").state == "CANCELED"
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+def test_interrupted_ruling_leaves_nothing_behind(w, monkeypatch):
+    """更正与补记在同一事务：两步之间中断，重启后仍是原样，重做一次即可。"""
+    fills = dispute(w, "AB1")
+    w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    w.oms.on_fills([fills["2"]])
+    before = frozen(w)
+
+    def killed(*a):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(LedgerAccount, "book", killed)
+        with pytest.raises(KeyboardInterrupt):
+            w.oms.correct_close("i1", "reviewer", "tail fill", "t2", filled_e2=400)
+    w.start(sync=False)
+    assert frozen(w) == before
+    assert w.oms.correct_close("i1", "reviewer", "tail fill", "t2", filled_e2=400).state == "CANCELED"
+    assert len(facts(w.oms, "CloseCorrected")) == 1
     review_all(w)
     consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
 

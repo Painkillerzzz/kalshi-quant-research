@@ -812,20 +812,25 @@ class Oms:
         """人工确认后，按对方给过的一份终态了结，并补记先前被拒收的成交。账本自身的异常另行复核。
 
         对方只有一种说法时可不指明；有多种时须用 `filled_e2`（必要时加 `reason`）选定一份，不替人取舍。
-        已了结的订单只在有成交被账本拒收时才可改判，且须选另一份：那笔成交说明先前采用的数量有误。
+        裁决过的订单只在有成交被拒收时才可改判，且须选另一份。更正与补记在同一事务：该订单还有成交入不了账，
+        就说明选得不对或那笔成交本身有误，整个更正撤回；有误的成交须先用 `dismiss_fill` 作废。
         账本的更正事实没有原因字段，所以更正前后的原因与证据写进备注；原终态记录不改写。
         """
         self._require_reviewer(reviewer, note, evidence_id)
         order = self.order(intent_id)
-        tail = order.state in ("CANCELED", "REJECTED") and any(
-            (f["exchange_index"], f["order_id"]) == (order.intent.market.exchange_index, order.order_id) for f in self.store.fills("held"))
-        if not tail and (order.state != "CLOSING" or not order.unsettled):
+        source = order.intent.market.exchange_index, order.order_id
+
+        def waiting() -> list[VenueFill]:
+            return [VenueFill(**f) for f in self.store.fills("held") if (f["exchange_index"], f["order_id"]) == source]
+
+        disputed = order.state == "CLOSING" and order.unsettled
+        if not disputed and (order.state not in ("CLOSING", "CANCELED", "REJECTED") or not waiting()):
             raise Refused("账本终态与对方声明一致，或对方尚未声明终态")
         found = [c for c in order.claims if filled_e2 in (None, c[0]) and reason in (None, c[1])]
         if len(found) != 1:
             raise Refused(f"须选定对方给过的一份终态: {order.claims}")
-        if tail and found[0][0] <= order.booked_e2:
-            raise Refused("改判须选累计成交更多的一份，否则被拒收的成交仍无法入账")
+        if not disputed and found[0][:2] == (order.declared_e2, order.closed_reason):
+            raise Refused("改判须选另一份终态")
         if found[0][0] < order.booked_e2:
             raise Refused(f"已入账 {order.booked_e2}，不能按 {found[0][0]} 了结")
         order = replace(order.adopt(found[0]), ruled=len(order.claims))
@@ -846,10 +851,13 @@ class Oms:
                 self._alert("ledger_rejected", evidence_id, market=order.intent.market.ticker, intent_id=intent_id, detail=problem)
             else:
                 self._finish(order, order.declared_e2, evidence_id)
+                for fill in waiting():
+                    self._book(fill)
+                if left := waiting():
+                    raise Refused(f"按 {order.declared_e2} 了结后仍有成交未能入账: {[f.fill_id for f in left]}")
         if problem:
             raise Refused(f"账本未受理更正: {problem}")
         self._ready = False
-        self._retry_fills()
         return self.order(intent_id)
 
     def resolve_absent(self, intent_id: str, reviewer: str, note: str, evidence_id: str) -> Order:
