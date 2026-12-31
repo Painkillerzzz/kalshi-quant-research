@@ -1,10 +1,13 @@
 """独立复查发现的缺陷，每项一个可复现场景。"""
 
+import ast
 import dataclasses
 import sqlite3
+from pathlib import Path
 
 import pytest
 
+from kqr.oms import engine
 from kqr.oms.engine import Refused
 from kqr.oms.ports import AccountFailed, VenueFill, VenueOrder, VenueRejected
 from kqr.oms.risk import RiskConfig
@@ -71,7 +74,8 @@ def test_resurfaced_order_is_canceled_even_if_cancel_was_asked_before(w):
     resurface(w, 70 * NS)
     w.oms.sync()
     w.oms.tick()
-    assert w.venue.open_orders() == [] and w.oms.order("i1").state == "CANCELED"
+    assert w.venue.open_orders() == [] and w.oms.order("i1").state == "CLOSING"  # 账本仍记为拒收，与对方的撤单不符
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t").state == "CANCELED"
 
 
 def test_resurfaced_order_blocks_clearing_while_live(w):
@@ -81,9 +85,11 @@ def test_resurfaced_order_blocks_clearing_while_live(w):
     with pytest.raises(Refused):
         clear_all(w)
     w.oms.on_fills([w.venue.trade("X1", 1000)])
+    w.oms.sync()
+    w.oms.correct_close("i1", "reviewer", "checked", "t")
     order = w.oms.order("i1")
     assert (order.state, order.booked_e2, order.declared_e2) == ("FILLED", 1000, 1000)
-    assert w.alerts() == ["order_resurfaced"]
+    assert w.alerts() == ["fill_not_booked", "order_resurfaced"]
 
 
 def test_absent_order_that_executed_is_found_by_its_fill(w):
@@ -109,8 +115,15 @@ def test_late_execution_after_review_is_booked(w):
     w.venue.lose_request = False
     w.venue.submit("i1", intent(), 1000)  # 滞留的请求此时才到达
     w.oms.sync()
-    assert w.oms.order("i1").state == "FILLED" and w.accounts[-1].positions() == {"SYN-A": 1000}
-    assert "order_resurfaced" in w.alerts()
+    order = w.oms.order("i1")  # 账本已按零成交关闭，更正须由人工发起
+    assert (order.state, order.declared_e2, order.ledger_closed_e2, order.booked_e2) == ("CLOSING", 1000, 0, 0)
+    assert "order_resurfaced" in w.alerts() and w.accounts[-1].positions() == {}
+    with pytest.raises(Refused):
+        w.oms.correct_close("i1", " ", "checked", "t")
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t").state == "FILLED"
+    assert w.accounts[-1].positions() == {"SYN-A": 1000}
+    with pytest.raises(Refused):  # 已无可更正
+        w.oms.correct_close("i1", "reviewer", "checked", "t")
 
 
 @pytest.mark.parametrize("error", [TimeoutError(), VenueRejected("market_inactive")])
@@ -223,7 +236,7 @@ def test_more_fills_than_declared_alerts(w):
     rest(w)
     w.oms.on_order(VenueOrder("X1", "i1", "SYN-A", 0, "canceled", 100, 0, "e"))
     w.oms.on_fills([fill(count_e2=600)])
-    assert w.alerts() == ["fill_after_close"]
+    assert w.alerts() == ["fill_not_booked"]
 
 
 def test_clock_step_back_does_not_reset_daily_loss(w):
@@ -384,3 +397,53 @@ def test_broken_ledger_does_not_cut_reconciliation_short(w):
     diffs = w.oms.sync()
     assert asked[:2] == ["i1", "i2"] and diffs.count("ledger_failed") == 1 and f"foreign_order:{foreign}" in diffs
     assert "ledger_failed" in w.alerts() and w.oms.submit(intent("i3")).state == "REFUSED"
+
+
+@pytest.mark.parametrize("error", [ValueError("rules invalid"), TimeoutError(), VenueRejected("not_found")])
+def test_failed_cancel_stops_new_orders_until_the_order_ends(w, error):
+    """撤单抛错（例如市场规则失效）后停止下新单并须重新对账；恢复后再撤，终态唯一，预留只释放一次。"""
+    rest(w)
+    real, sent = w.venue.cancel, []
+
+    def fail(*args):
+        sent.append(args)
+        raise error
+
+    w.venue.cancel = fail
+    w.oms.request_cancel("i1", "op")
+    assert w.oms.order("i1").state == "CANCEL_PENDING" and w.reserved() == 1000 * UNIT
+    assert w.alerts() == ["cancel_unconfirmed"] and w.oms.submit(intent("i2")).state == "REFUSED"
+    with pytest.raises(Refused):  # 只能由查证解除
+        clear_all(w)
+    w.oms.tick()
+    w.start(sync=False)  # 停机状态跨重启保留
+    w.oms.sync()
+    assert len(sent) == 2 and w.alerts() == ["cancel_unconfirmed"] and w.oms.submit(intent("i3")).state == "REFUSED"
+
+    w.venue.cancel = real
+    w.oms.tick()
+    assert w.oms.order("i1").state == "CANCELED" and w.reserved() == 0 and w.alerts() == []
+    w.oms.on_order(VenueOrder("X1", "i1", "SYN-A", 0, "canceled", 0, 0, "again"))
+    assert w.oms.order("i1").state == "CANCELED" and w.reserved() == 0 and w.alerts() == []
+    assert w.oms.sync() == [] and w.oms.submit(intent("i4", count_e2=100)).state != "REFUSED"
+
+
+def test_failed_cancel_requires_a_fresh_sync(w):
+    rest(w)
+    w.venue.reject_cancel = "exchange_is_paused"
+    w.oms.request_cancel("i1", "op")
+    w.venue.reject_cancel = None
+    w.oms.tick()
+    assert w.alerts() == [] and w.oms.submit(intent("i2")).reason == "not_synced"
+    assert w.oms.sync() == [] and w.oms.submit(intent("i3", count_e2=100)).state != "REFUSED"
+
+
+def test_every_alert_kind_is_listed_and_documented():
+    """看板按 ALERT_KINDS 核对；源码新增告警而未登记、文档未说明时失败。"""
+    source = Path(engine.__file__).read_text()
+    calls = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("_alert", "_hold")]
+    used = {c.value for n in calls for a in n.args for c in ast.walk(a) if isinstance(c, ast.Constant) and c.value in engine.ALERT_KINDS}
+    literal = {n.args[0].value for n in calls if n.func.attr == "_alert" and isinstance(n.args[0], ast.Constant)}
+    table = (Path(__file__).parents[1] / "docs/oms.md").read_text().split("| 告警 |")[1]
+    assert literal <= engine.ALERT_KINDS and used | {"daily_loss", "drawdown"} == engine.ALERT_KINDS
+    assert engine.SELF_CLOSING < engine.ALERT_KINDS and all(f"`{k}`" in table for k in engine.ALERT_KINDS)

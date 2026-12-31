@@ -1,4 +1,4 @@
-# 报告输入格式 `report-input/1`
+# 报告输入格式 `report-input/2`
 
 看板与归因报告只读四份 JSON。格式由 [`src/kqr/report/inputs.py`](../src/kqr/report/inputs.py) 核对，字段集合须完全一致，可空字段显式写 `null`，不符即拒绝。缺一份时该页写“没有输入”，不显示零。
 
@@ -9,12 +9,26 @@
 | `model` | 研究评估 | 各模型在各切分上的分数、置信区间、分层、可靠性分箱、尝试次数 |
 | `account` | G3 账本，订单与报价来自 OMS 和撮合 | 分录、订单、成交、结算、持仓估值、权益 |
 
+## 版本
+
+现行版本为 `report-input/2`，仍可读取 `report-input/1`，其他版本一律拒绝。旧文件先按旧格式核对，再转成新版副本，原对象不改，页面注明“由 report-input/1 转换”。两版的词汇不得混用。
+
+| 项 | `/1` | `/2` |
+|---|---|---|
+| 情景名 | `delay_x2`、`depth_half`、`adverse_tick` | `latency_x2`、`visible_size_half`、`worse_one_tick`，含义不变 |
+| 订单状态 | 无 `cancel_pending`、`closing` | 有 |
+| `orders.grade` | 必填 | 没有到达交易所的订单为 `null` |
+| `orders.unfilled_reason_source`、`funnel.reason_source` | 无，转换后为 `null` | 有 |
+| `alerts.order_id` | 无，转换后为 `null` | 有 |
+| 告警种类 | 13 种 | 另加 `ledger_incident` 与订单管理的种类；未登记的写 `oms_other`，说明中带原名 |
+| `converted_from` | 无 | 由旧版转来时写旧版号，否则为 `null` |
+
 ## 共同字段
 
-`schema_version`、`section`、`environment`（`synthetic`、`replay`、`paper`、`demo`、`prod`）、`run_id`、`evidence`、`alerts`。
+`schema_version`、`converted_from`、`section`、`environment`（`synthetic`、`replay`、`paper`、`demo`、`prod`）、`run_id`、`evidence`、`alerts`。
 
 - `evidence`：`evidence_id`、`kind`、`ref`（段内位置、表键或文件名）、`sha256`。其他记录的 `evidence_id` 都必须在这里找到。
-- `alerts`：`kind`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成。
+- `alerts`：`kind`、`order_id`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成；订单管理的告警种类与 [oms.md](oms.md) 第 6 节同名。订单管理已按 `order_id` 告警的未知订单不重复列出。
 
 数值沿用 [data-contracts.md](data-contracts.md) 第 1 节：价格 `_e4`，数量 `_e2`，金额 `_e6`。概率与分数用十进制文本。价格一律在 YES 轴，买 NO 也写 YES 轴价格，不再取补。
 
@@ -22,11 +36,12 @@
 
 - `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
-- `orders.grade` 是撮合给出的证据等级，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
+- `orders.state` 为 `pending`、`open`、`partially_filled`、`cancel_pending`（撤单未确认）、`closing`（已终结、成交未到齐）、`unknown`、`filled`、`canceled`、`rejected`。前六种未了结，不算未成交机会，页面单列。
+- `orders.grade` 是撮合给出的证据等级，没有到达交易所的订单写 `null`，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
 - `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
 - `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
-- `scenario` 是本次运行的情景，`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
-- `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
+- `scenario` 是本次运行的情景，名称与实验登记、撮合相同：`base`、`latency_x2`、`visible_size_half`、`worse_one_tick`、`joint`。`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
+- `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条，公布时刻可与原来相同，不得更早。
 - `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。
 - `lot_method` 目前只有 `fifo`，用于把平仓成交对应到开仓成交。
 
@@ -36,6 +51,29 @@
 - `attempts` 是同族累计尝试次数，`corrected_for` 是区间实际校正的次数，`alpha` 是显著性水平；上下界各为单侧水平 `alpha ÷ corrected_for`。
 - `comparison` 是模型减基准的成对比较。
 - `split` 为 `blind` 时只写 `verdict`，带任何分数、分层或分箱都会被拒绝。
+
+## 从正式输出转换
+
+[`src/kqr/report/adapt.py`](../src/kqr/report/adapt.py) 只读取传入的对象，不导入账本、订单管理等模块，也不写入。
+
+| 函数 | 输入 |
+|---|---|
+| `account_section` | 账本 `Book`、撮合 `records()`、回放 `trace`；可选报价、各情景结果、订单管理 `Oms` |
+| `replay_section` | `ReplayResult`、撮合记录、`sim.evidence.Interval`；可选两种同刻规则的比较与第二次运行 |
+| `evaluation`、`blind`、`model_section` | `ForecastReport` 与 `Comparison`；盲测只收 `Verdict` |
+
+- 结算只取账本 `outcomes()` 中已接受的，不接收调用者另传的结果。被隔离的事实列为 `ledger_incident` 告警，没有结果的到账、属于另一版的到账都不写成已到账。
+- 成交以账本 `accepted_fills()` 为准，回放中同编号的回报须逐字段相同，入账明细的归属与数量也须相符。
+- 委托的环境须与账本相同；账本预留、撮合记录、回放记录与订单管理中的同一委托须逐项相同，否则拒绝。
+- 撮合记录与回放记录双向核对：到达、逐笔成交与终态须一一对应，缺少、多出或不同都拒绝；没有到达记录的委托才计为“未到达”，撤单请求按 `request_id` 区分。账户页与回放页用同一套核对，回放页另核对清单与记录的摘要。成交时刻、盘口证据与终态时刻两侧都有，也须相同。证据等级与公开价位只存在于撮合记录，无从用回报核对。
+- `unfilled_reason_source` 与漏斗的 `reason_source` 注明未成交原因的来源：`venue_report` 是回报里的终态原因，已核对；`venue_record` 只见于撮合记录，未核对；`order_management` 来自订单管理。
+- 只能给出末态：估值时刻早于账本、回放记录或告警的最后一项即拒绝，不能当作较早时刻的快照。
+- 同一证据编号的种类、位置或摘要不同，同一成交有两份内容，同一份盘口有两种报价，均拒绝，不留其中一份。
+- 成交回报可能乱序送达，按交易所序号与撮合的逐档成交对应；账本里有记录中没有的成交，即报错。
+- 没有订单管理时，订单状态以账本已确认的为准：交易所已终结但终态没有入账的写 `unknown`，成交未到齐的写 `closing`。
+- 单个市场的估值取账本 `equity()` 在有无该市场报价时之差，不另算费用。
+- 盘口无效的区间写 `gap`，计入失效，即使其他输入仍够 A 级。没有传入的检查写“未运行”。同刻次序两种规则结论不同时该项不通过，只能报告区间。
+- Brier 的界限截到 0 与 1 之间。
 
 ## 归因
 

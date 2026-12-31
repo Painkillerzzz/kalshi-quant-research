@@ -68,6 +68,23 @@ VERSION = dict(
 )
 
 
+# 十进制库读得懂，但不是合同所定的普通十进制文本（G3-FEE-09）
+ODD_DECIMALS = ("0_1", "0.0_7", " 0.07", "0.07\n", "+0.07", "7e-2", ".07", "0.", "０.07", "0.0700000000001", "10000")
+
+
+@pytest.mark.parametrize("field", ["taker_coefficient", "maker_coefficient", "multiplier", "maker_multiplier"])
+@pytest.mark.parametrize("text", [*ODD_DECIMALS, "NaN", "-0.07", 0.07, 1])
+def test_direct_conversion_accepts_only_plain_decimal_text(field, text):
+    with pytest.raises(ValueError, match="费率版本"):
+        terms_from_version(SimpleNamespace(**VERSION | {field: text}), 100)
+
+
+@pytest.mark.parametrize("field", ["taker_coefficient", "maker_coefficient", "multiplier"])
+def test_only_the_maker_multiplier_may_be_absent(field):
+    with pytest.raises(ValueError, match="费率版本"):
+        terms_from_version(SimpleNamespace(**VERSION | {field: None}), 100)
+
+
 def test_terms_from_catalog_version():
     got = terms_from_version(SimpleNamespace(**VERSION), 100)
     assert (Fraction(got.taker_rate), Fraction(got.maker_rate)) == (Fraction("0.035"), 0)
