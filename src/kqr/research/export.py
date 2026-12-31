@@ -61,7 +61,7 @@ def export_run(
         raise ValueError("时刻与时长须为整数纳秒")
     marks = sorted(set(marks))
     _check_manifest(source)
-    environment, markets = source.config.environment, _by_market(source.events)
+    environment, markets = source.config.environment, _by_market(source.events, source.config.latency.feed_stress_ns)
     refs: dict[str, MarketRef] = {}  # 只由获批的预留按次序绑定，被拒的与后来的都不能改写
     ledger = Book(book.environment, book.precision, book.precision_verified)
     fee_rates: dict[str, tuple] = {}
@@ -86,7 +86,7 @@ def export_run(
         for ticker, position in ledger.positions().items():
             if ticker in determined:
                 continue  # 已公布结果的由账本按结果计值
-            levels, basis[ticker] = _quote(markets.get(ticker), position, at - source.config.latency.feed_stress_ns, max_quote_age_ns)
+            levels, basis[ticker] = _quote(markets.get(ticker), position, at, max_quote_age_ns)
             if levels is not None:
                 if fee := fees_known("exit", refs[ticker], at, at, at):
                     quotes[ticker] = levels, fee[0].terms
@@ -279,42 +279,58 @@ def _same_rate(seen: dict[str, tuple], terms: FeeTerms) -> None:
 
 
 class _Market:
-    """一个市场的事件：交易所次序用于核对撮合消耗，可见次序用于估值。"""
+    """一个市场送达本方的盘口与状态，用于估值。"""
 
-    def __init__(self, events: list[Event]):
+    def __init__(self, events: list[Event], stress_ns: int):
         if len({e.stream for e in events if e.kind in BOOKS}) > 1:
             raise ValueError(f"{events[0].entity[1]} 的盘口来自多条流，先后不清")
-        self.events = sorted(events, key=lambda e: (e.stream, e.source_seq))
-        self.books = [e for e in self.events if e.kind in BOOKS]
-        self.untimed = any(e.available_at_ns is None for e in self.books)
-        self._book, self._status = _visible(self.books), _visible([e for e in self.events if e.kind in STATUS])
+        self.untimed = any(e.available_at_ns is None for e in events)
+        rows = sorted(events, key=lambda e: (e.stream, e.source_seq))
+        self._book = _delivered([e for e in rows if e.kind in BOOKS], stress_ns)
+        status: dict[str, list[Event]] = defaultdict(list)
+        for e in rows:
+            if e.kind in STATUS:
+                status[e.stream].append(e)
+        self._status = [_delivered(r, stress_ns) for r in status.values()]
 
-    def at(self, at_ns: int) -> tuple[Event | None, Event | None]:
-        return tuple(rows[i - 1][1] if (i := bisect_right(rows, at_ns, key=lambda r: r[0])) else None for rows in (self._book, self._status))
+    def at(self, at_ns: int) -> tuple[Event | None, Kind]:
+        """当时已送达的最新盘口与市场状态。不同流的状态只在时间上确有先后时才取代，先后不清的按停市或收盘计，与流名无关。"""
+        latest = [e for rows in self._status if (e := _latest(rows, at_ns))]
+        standing = {e.kind for e in latest if not any(x.exchange_at_ns is not None and x.exchange_at_ns >= _happened_before(e) for x in latest if x is not e)}
+        return _latest(self._book, at_ns), next((k for k in (Kind.MARKET_CLOSE, Kind.MARKET_HALT) if k in standing), Kind.MARKET_OPEN)
 
 
-def _visible(events: list[Event]) -> list[tuple[int, Event]]:
-    """(可用时刻, 到那时为止次序最后的事件)。没有可用时刻的不参与估值。"""
-    rows = sorted((e.available_at_ns, i) for i, e in enumerate(events) if e.available_at_ns is not None)
+def _happened_before(e: Event) -> int:
+    """事件真实时刻的上界（不含）。没有来源时间的，至迟在可用时刻发生。"""
+    return e.available_at_ns + 1 if e.exchange_at_ns is None else e.exchange_at_ns + e.exchange_precision_ns
+
+
+def _delivered(events: list[Event], stress_ns: int) -> list[tuple[int, Event]]:
+    """同一条流的 (送达时刻, 到那时为止次序最后的事件)。送达不早于来源时刻，另加附加延迟。没有可用时刻的不参与估值。"""
+    rows = sorted((max(e.available_at_ns, e.exchange_at_ns or e.available_at_ns) + stress_ns, i) for i, e in enumerate(events) if e.available_at_ns is not None)
     latest = accumulate((i for _, i in rows), max)
     return [(at, events[i]) for (at, _), i in zip(rows, latest, strict=True)]
 
 
-def _by_market(events: Iterable[Event]) -> dict[str, _Market]:
+def _latest(rows: list[tuple[int, Event]], at_ns: int) -> Event | None:
+    return rows[i - 1][1] if (i := bisect_right(rows, at_ns, key=lambda r: r[0])) else None
+
+
+def _by_market(events: Iterable[Event], stress_ns: int) -> dict[str, _Market]:
     rows: dict[str, list[Event]] = defaultdict(list)
     for e in events:
         if e.kind in BOOKS + STATUS:
             rows[e.entity[1]].append(e)
-    return {t: _Market(r) for t, r in rows.items()}
+    return {t: _Market(r, stress_ns) for t, r in rows.items()}
 
 
 def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
     """当时可用于平仓的对侧各档，以及依据。"""
-    shown, status = market.at(at) if market else (None, None)
+    shown, status = market.at(at) if market else (None, Kind.MARKET_OPEN)
     if shown is None:
         return None, {"basis": "no_quote"}
-    if status and status.kind is not Kind.MARKET_OPEN:
-        return None, {"basis": str(status.kind)}
+    if status is not Kind.MARKET_OPEN:
+        return None, {"basis": str(status)}
     if shown.kind is Kind.BOOK_INVALID:
         return None, {"basis": "book_invalid"}
     try:

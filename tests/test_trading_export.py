@@ -496,6 +496,61 @@ def test_feed_stress_also_delays_the_quotes_used_for_valuation():
     assert (at[9 * H], at[10 * H]) == (400_000, 100_000)
 
 
+@pytest.mark.parametrize("stress, limit, at, basis", [
+    (15, 20, 119, "quote"),
+    (15, 20, 120, "quote"),  # 年龄恰为上限
+    (15, 20, 121, "quote_stale"),
+    (15, 10, 115, "quote_stale"),  # 延迟大于上限：送达时已过期
+    (15, 10, 120, "quote_stale"),
+    (15, 15, 115, "quote"),  # 送达的那一刻
+    (0, 20, 120, "quote"),
+    (0, 20, 121, "quote_stale"),
+])
+def test_quote_age_counts_the_feed_delay(stress, limit, at, basis):
+    """G5-EVAL-12：附加延迟只推迟送达，不让报价变新。时刻为相对 8 时的纳秒，报价在 100 时可见。"""
+    w = held()
+    w.stress = stress
+    w.show(8 * H + 100, bids=((1000, 500),))
+    (v,) = [v for v in w.export(marks=(8 * H + at,), max_quote_age_ns=limit).valuations if v.at_ns == 8 * H + at]
+    assert (v.basis, v.low_e6) == (basis, 100_000 if basis == "quote" else 0)
+
+
+def test_a_quote_dated_in_the_future_waits_for_its_own_time():
+    """来源时刻晚于可用时刻：到来源时刻加附加延迟才参与估值，年龄仍从可用时刻起算。"""
+    w = held()
+    w.stress = 5
+    w.show(8 * H + 30, bids=((1000, 500),), seen=8 * H)
+    at = {v.at_ns - 8 * H: v.low_e6 for v in w.export(marks=(8 * H + 34, 8 * H + 35)).valuations}
+    assert (at[34], at[35]) == (400_000, 100_000)
+    at = {v.at_ns - 8 * H: v.basis for v in w.export(marks=(8 * H + 35, 8 * H + 36), max_quote_age_ns=35).valuations}
+    assert (at[35], at[36]) == ("quote", "quote_stale")
+
+
+@pytest.mark.parametrize("names", [("z", "a"), ("a", "z")])
+@pytest.mark.parametrize("opened, stopped, basis", [
+    ({"at": 3 * H}, {"at": 4 * H}, "market_halt"),
+    ({"at": 4 * H}, {"at": 3 * H}, "quote"),  # 停市在前，之后确已重开
+    ({"at": 3 * H}, {"at": 3 * H}, "market_halt"),  # 同刻，先后不清，按停市
+    ({"at": 3 * H, "seen": 6 * H}, {"at": 4 * H}, "market_halt"),  # 较早的开市迟到
+    ({"at": 4 * H}, {"at": 3 * H, "seen": 6 * H}, "quote"),  # 较早的停市迟到
+    ({"at": 4 * H}, {"at": None, "seen": 6 * H}, "market_halt"),  # 停市没有来源时间，至迟在可见时发生
+    ({"at": 7 * H}, {"at": None, "seen": 6 * H}, "quote"),
+])
+def test_market_status_does_not_depend_on_stream_names(names, opened, stopped, basis):
+    """G5-EVAL-13：开市与停市来自两条流，流名互换后估值不变。"""
+    w = held()
+    for kind, name, when in ((Kind.MARKET_OPEN, names[0], opened), (Kind.MARKET_HALT, names[1], stopped)):
+        w.event(when["at"], kind, seen=when.get("seen", when["at"]), stream=name)
+    v = last(w.export())
+    assert (v.basis, v.low_e6) == (basis, 400_000 if basis == "quote" else 0)
+
+
+def test_a_status_never_seen_blocks_certification():
+    w = held()
+    w.event(3 * H, Kind.MARKET_HALT, tier=Tier.V3, stream="z")
+    assert "valuation_below_c: A" in w.export().issues
+
+
 class ByEvent(Fees):
     """只有赛事 EV-A 有公告。"""
 
