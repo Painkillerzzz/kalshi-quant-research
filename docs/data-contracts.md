@@ -143,6 +143,7 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 - 市场所属系列取自行内 `event_ticker` 的前缀，并须与该页请求的 `series_ticker` 一致；不一致（`series_mismatch`）或没有前缀（`series_unproven`）时只隔离该行：不靠请求补齐，不改变已知定义、映射与费率，也不算看到市场。
 - `event_ticker` 整个缺失、为空或不是文字时另作处理：若来自最新的现行页，按缺必需字段从看到时停用该市场；过期页与历史页不影响现行定义。
 - 前缀只是命名惯例，不足以放行。已批准的映射还须等到收到独立给出 `series_ticker` 的事件记录（`/events` 或 `event_lifecycle` 帧）才可用，此前为 `not_yet_available`，`detail` 为 `event_series`；事件记录称属其他系列时为 `conflict`。
+- `event_lifecycle` 帧须带整数 `sid` 与 `seq` 才能作证。同一帧键内容不同时，双方所述事件都从看到矛盾起为 `conflict`（`event_series`），此后只有目录页能证明所属，其他帧不能；已有目录页证明的不受影响。相同内容重复收到不算新观测，不同订阅的同号帧互不相干。
 
 ### 按时点查询
 

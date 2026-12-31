@@ -750,16 +750,138 @@ def test_the_contract_carries_the_fee_version_known_when_it_was_observed():
     assert [ask(c, at).value.definition.fee_version_id for at in (0, 10, 20)] == ["unresolved:not_yet_available", *(w.fee_version_id for w in want)]
 
 
-def test_an_event_created_frame_proves_the_series_without_waiting_for_the_next_event_page():
-    def created(t, at, msg):
-        raw = json.dumps({"type": "event_lifecycle", "sid": 3, "seq": at, "msg": msg})
-        return t.add(at, "ws_frame", raw=raw, raw_sha256=str(hash(raw)), connection_instance_id="c1")
+OTHER, OTHER_EVENT = "SYNBTC-30JAN011015-15", "SYNBTC-30JAN011015"
+NEVER = object()
 
+
+def created(t, at, msg, seq=1, sid=3, conn="c1"):
+    body = {"type": "event_lifecycle", **{k: v for k, v in (("sid", sid), ("seq", seq)) if v is not NEVER}, "msg": msg}
+    raw = json.dumps(body)
+    return t.add(at, "ws_frame", raw=raw, raw_sha256=str(hash(raw)), connection_instance_id=conn)
+
+
+def names(event, series="SYNBTC"):
+    return {"event_ticker": event, "series_ticker": series}
+
+
+def second(**kw):
+    said = known()["rules_primary"].replace("10:00 AM", "10:15 AM").replace("9:45 AM", "10:00 AM")
+    return known(ticker=OTHER, event_ticker=OTHER_EVENT, open_time="2030-01-01T15:00:00Z", close_time="2030-01-01T15:15:00Z", rules_primary=said, **{"updated_time": "2030-01-01T13:00:00Z", **kw})
+
+
+def unproven_events():
+    """两个市场与规则都已就绪，只差事件记录。"""
     t = Tape(reference=False)
     t.page(-60, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
     t.terms(-60, "a" * 64)
-    t.markets(0, known())
-    bad = created(t, 3, {"event_ticker": btc()["event_ticker"]})
-    ref = created(t, 5, {"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC", "title": "x"})
+    t.markets(0, known(), second())
+    return t
+
+
+def why(t, at, ticker=BTC):
+    a = ask(t, at, ticker)
+    return "ok" if a.ok else (a.reason, a.detail)
+
+
+FIRST_EVENT, FORGED, WAITING = btc()["event_ticker"], ("conflict", "event_series"), ("not_yet_available", "event_series")
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_one_frame_key_naming_two_events_proves_neither(swap):
+    """两个事件各自所称的系列都对，但同一帧键不可能两者皆真。"""
+    t = unproven_events()
+    one, two = (OTHER_EVENT, FIRST_EVENT) if swap else (FIRST_EVENT, OTHER_EVENT)
+    first = created(t, 5, names(one))
+    last = created(t, 10, names(two))
+    created(t, 15, names(one))  # 再次收到任一份都不恢复
+    created(t, 16, names(two))
+    c = table(t.rows)
+    early, late = (OTHER, BTC) if swap else (BTC, OTHER)
+    assert [why(c, 9, early), why(c, 9, late)] == ["ok", WAITING]  # 过去的答案不变
+    assert [why(c, at, k) for at in (10, 20) for k in (BTC, OTHER)] == [FORGED] * 4
+    assert (ask(c, 10).evidence_id, ask(c, 10).related_evidence) == (last, (first,))
+
+
+def test_only_a_catalogue_page_proves_the_event_after_its_frame_was_voided():
+    t = unproven_events()
+    created(t, 5, names(FIRST_EVENT))
+    created(t, 10, names(OTHER_EVENT))
+    created(t, 12, names(FIRST_EVENT), seq=2)
+    t.events(20, (FIRST_EVENT, "SYNBTC"))
+    c = table(t.rows)
+    assert [why(c, at) for at in (10, 12, 19, 20)] == [FORGED] * 3 + ["ok"] and why(c, 20, OTHER) == FORGED
+
+
+def test_an_event_already_proven_by_a_page_survives_a_voided_frame():
+    t = unproven_events()
+    t.events(1, (FIRST_EVENT, "SYNBTC"))
+    created(t, 5, names(FIRST_EVENT))
+    created(t, 10, names(OTHER_EVENT, "SYNETH"))
+    c = table(t.rows)
+    assert [why(c, at) for at in (5, 10)] == ["ok"] * 2 and why(c, 10, OTHER) == FORGED
+
+
+def test_a_voided_claim_no_longer_contradicts_but_a_standing_one_does():
+    for standing in (False, True):
+        t = unproven_events()
+        t.events(1, (FIRST_EVENT, "SYNBTC"))
+        created(t, 5, names(FIRST_EVENT, "SYNETH"))
+        if standing:
+            created(t, 6, names(FIRST_EVENT, "SYNETH"), seq=2)
+        created(t, 10, names(FIRST_EVENT))
+        c = table(t.rows)
+        assert [why(c, at) for at in (4, 5, 10)] == ["ok", FORGED, FORGED if standing else "ok"]
+
+
+@pytest.mark.parametrize("apart", [{"sid": 4}, {"conn": "c2"}, {"seq": 2}])
+def test_the_same_number_on_another_subscription_is_another_frame(apart):
+    t = unproven_events()
+    created(t, 5, names(FIRST_EVENT))
+    created(t, 10, names(OTHER_EVENT), **apart)
+    c = table(t.rows)
+    assert [why(c, 10, k) for k in (BTC, OTHER)] == ["ok", "ok"]
+
+
+def test_a_repeated_event_frame_is_not_a_new_observation():
+    t = unproven_events()
+    created(t, 5, names(FIRST_EVENT))
+    before = table(t.rows)
+    created(t, 50, names(FIRST_EVENT))
+    after = table(t.rows)
+    assert ask(after, 60) == ask(before, 60) and ask(after, 60, max_age_ns=55 * S).reason == "stale"
+
+
+@pytest.mark.parametrize("missing", [{"sid": NEVER}, {"seq": NEVER}, {"seq": None}, {"seq": "1"}, {"sid": True}])
+def test_an_event_frame_without_a_sequence_proves_nothing(missing):
+    t = unproven_events()
+    ref = created(t, 5, names(FIRST_EVENT), **missing)
+    c = table(t.rows)
+    assert why(c, 5) == WAITING and [r["raw_ref"] for r in c.rejected] == [ref]
+
+
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_an_unreadable_frame_on_the_same_key_voids_the_readable_one(bad_first):
+    t = unproven_events()
+    for at, msg in ((5, {"x": 1}), (10, names(FIRST_EVENT)))[:: 1 if bad_first else -1]:
+        created(t, 5 if (at == 5) == bad_first else 10, msg)
+    c = table(t.rows)
+    assert why(c, 10) == FORGED and why(c, 9) == (WAITING if bad_first else "ok")
+
+
+@pytest.mark.parametrize("market_first", [False, True])
+def test_a_market_frame_and_an_event_frame_on_one_key_void_each_other(market_first):
+    t = unproven_events()
+    t.events(1, (OTHER_EVENT, "SYNBTC"))
+    steps = [lambda at: t.frame(at, "metadata_updated", ticker=OTHER), lambda at: created(t, at, names(FIRST_EVENT))]
+    for at, step in zip((5, 10), steps if market_first else steps[::-1], strict=True):
+        step(at)
+    c = table(t.rows)
+    assert why(c, 10) == FORGED and why(c, 10, OTHER) == ("conflict", "lifecycle_frame") and why(c, 4, OTHER) == "ok"
+
+
+def test_an_event_created_frame_proves_the_series_without_waiting_for_the_next_event_page():
+    t = unproven_events()
+    bad = created(t, 3, {"event_ticker": FIRST_EVENT}, seq=3)
+    ref = created(t, 5, {**names(FIRST_EVENT), "title": "x"}, seq=5)
     c = table(t.rows)
     assert not ask(c, 4).ok and ask(c, 5).ok and ask(c, 5).evidence_id == ref and [r["raw_ref"] for r in c.rejected] == [bad]
