@@ -248,8 +248,8 @@ class Recorder:
     def _answer(self, text: str, pending: dict, connection: str) -> None:
         """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
 
-        形状不合格的确认与错误同样要有结论：标识不可读等于没有标识；错误码不可读时无从判断能否重试，按可重试处理，
-        次数由连续协议失败上限约束。
+        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，命令 ID 可以省略，给出则须是整数且与命令相符；
+        不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
         """
         try:
             msg = loads(text)
@@ -265,6 +265,8 @@ class Recorder:
                     del pending[c]
             return
         command = msg.get("id")
+        if kind == "subscribed" and (not whole(body.get("sid")) or command is not None and not whole(command)):
+            return
         if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
             command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)

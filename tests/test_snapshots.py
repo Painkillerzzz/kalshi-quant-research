@@ -932,3 +932,41 @@ def test_g1_54_malformed_reply_is_recorded_and_retried(tmp_path, reply, persiste
     state = quality_report(rows, {**window(rows), "markets": {m: [list(window(rows).values())] for m in (M1, M2)}})["markets"]
     assert (state[M1]["time_ns"]["valid"] > 0) is not persistent and state[M2]["time_ns"]["valid"] > 0
     assert stops == ([("bad", "CaptureStopped")] if persistent else []) and len(seen) == (3 if persistent else 2)
+
+
+BAD_ACKS = [{"sid": [2]}, {"sid": True}, {"sid": "2"}, {"sid": None}, {}, {"id": [1]}, {"id": True}, {"id": "2"}, {"id": 999}, {"channel": ["trade"]}]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["不补正确确认", "期限内补上"])
+@pytest.mark.parametrize("bad", BAD_ACKS)
+def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, bad, later):
+    """成交与生命周期频道收到坏确认：留证，不算确认；到期各记一次降级，期限内补上正确确认则不误报。盘口始终是同一条连接。"""
+    sent = []
+
+    async def server(ws):
+        async for text in ws:
+            c = json.loads(text)
+            if c["cmd"] != "subscribe":
+                continue
+            channel = c["params"]["channels"][0]
+            good = {"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": c["id"]}}
+            if channel == "orderbook_delta":
+                await ws.send(json.dumps(good))
+                await ws.send(json.dumps(snapshot(1, M1, c["id"])))
+                continue
+            sent.append(json.dumps({**good, "id": bad.get("id", c["id"]), "msg": {"channel": channel, "sid": c["id"], **{k: v for k, v in bad.items() if k != "id"}} if bad else {"channel": channel}}))
+            await ws.send(sent[-1])
+            if later:
+                await ws.send(json.dumps({k: v for k, v in good.items() if k != "id"}))  # 命令 ID 可以省略
+
+    async def go(store):
+        async with serve(server, "127.0.0.1", 0) as srv:
+            r = Recorder(store, [M1], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=0.1, **FAST)
+            await run_for(r.run(), 0.35)
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        asyncio.run(go(s))
+    rows = list(SegmentReader(tmp_path / "d").records())
+    assert len([r for r in rows if r["kind"] == "ws_open"]) == 1 and len(sent) == 2 and set(sent) <= {r.get("raw") for r in rows}
+    down = [(r["channel"], r["reason"]) for r in rows if r.get("event") == "channel_degraded"]
+    assert down == ([] if later else [("trade", "ack_timeout"), ("market_lifecycle_v2", "ack_timeout")])
