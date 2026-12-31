@@ -1,0 +1,87 @@
+"""合约目录的费率表直接接到账本：公告 → 费率区间 → 报价、预留、成交。均为合成公告。"""
+
+from dataclasses import replace
+
+import pytest
+
+from kqr.catalog.fees import FeeTable
+from kqr.ledger.book import Book
+from kqr.ledger.fees import covers_window, terms_as_of
+from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
+from test_fees import SCHEDULE, T0, H, Polls
+
+ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
+HALF = ("a", "quadratic", 0.5, 3 * H)  # 有效期中间乘数由 1 降为 0.5
+
+
+def terms(polls, start=START, end=END, decided=START, schedule=SCHEDULE, precision=100, series="SYN"):
+    return terms_as_of(FeeTable(polls.rows, schedule), ENV, series, "SYN-E", start, end, decided, precision)
+
+
+def intent(tif="ioc", start=START, end=END):
+    return Intent(ENV, "O1", "S", MarketRef("SYN-E-A", "SYN-E", "SYN", 0, 1, "binary_1usd"), "yes", 5500, 400, tif, start, end, ("sig",), None)
+
+
+def funded():
+    b = Book(ENV, 100, True)
+    b.apply(CashMove(ENV, "D", "external_flow", 0, 100_000_000, "ev"), T0)
+    return b
+
+
+def test_announced_change_splits_the_window_and_is_reserved_at_the_higher_rate():
+    fees = terms(Polls().quiet(H).quiet(2 * H, HALF))
+    assert [(t.effective_from_ns, t.effective_to_ns, float(t.taker_rate)) for t in fees] == [(T0 + H, T0 + 3 * H, 0.07), (T0 + 3 * H, None, 0.035)]
+    b, i = funded(), intent()
+    quoted = b.quote(i, fees)
+    assert b.apply(Reserve(i, fees, False, "ev"), START).status == "applied"
+    # 4 × 0.55，费用 0.07 × 4 × 0.55 × 0.45，缓冲 401 步
+    assert quoted == b.order("O1").reserved_e6 == 2_200_000 + 69_300 + 40_100
+    # 换费率后成交，按成交时刻那一段计费，不算异常
+    late = T0 + 3 * H
+    (fee,) = terms(Polls().quiet(H).quiet(2 * H, HALF), late, late, late)
+    assert b.apply(FillBooking(Fill(ENV, "F1", "O1", "SYN-E-A", "yes", 5500, 400, "taker", late, 1, "ev"), fee), late).status == "applied"
+    assert b.postings()["F1"].trade_fee_e6 == 34_650 and not b.incidents() and not any("fee" in x for x in b.certification_issues())
+
+
+def test_change_announced_after_the_decision_is_not_used():
+    p = Polls().quiet(H).quiet(2 * H + 1, HALF)
+    assert [float(t.taker_rate) for t in terms(p)] == [0.07]
+    assert [float(t.taker_rate) for t in terms(p, decided=START + 1)] == [0.07, 0.035]
+
+
+def test_doubtful_fees_can_be_computed_but_never_certified():
+    fees = terms(Polls().quiet(H), schedule=replace(SCHEDULE, confirmed_series=frozenset()))
+    b = funded()
+    assert b.apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+    assert b.certification_issues()[0] == f"scenario_fee: {fees[0].fee_version_id}"
+
+
+@pytest.mark.parametrize("polls", [
+    Polls(),  # 没有任何公告
+    Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H)),  # 后半段费用类型不支持
+    Polls().quiet(H).quiet(2 * H, HALF, ("b", "quadratic", 2, 3 * H)),  # 同一时刻两条公告互相矛盾
+])  # fmt: skip
+def test_any_unknown_stretch_leaves_no_terms_and_no_order(polls):
+    fees, b = terms(polls), funded()
+    assert fees == () and not covers_window(fees, START, END)
+    assert b.apply(Reserve(intent(), fees, False, "ev"), START).reason == "unknown_fee" and b.shard(0).reserved_e6 == 0
+
+
+def test_window_before_the_first_known_statement_is_unknown():
+    assert terms(Polls().quiet(H), start=T0 + H - 1) == () and terms(Polls().quiet(H), start=T0 + H) != ()
+
+
+def test_unproven_maker_multiplier_allows_taker_orders_only():
+    p = Polls().quiet(H)
+    p.series(2 * H, "quadratic_with_maker_fees")
+    fees = terms(p)
+    assert fees[0].maker_rate is None
+    assert funded().apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+    assert funded().apply(Reserve(intent("gtc"), fees, False, "ev"), START).reason == "unknown_fee"
+
+
+def test_rate_that_returns_to_an_earlier_value_shares_its_version_without_conflict():
+    p = Polls().quiet(H).quiet(2 * H, HALF, ("b", "quadratic", 1, 3 * H + 10**9))
+    fees = terms(p)
+    assert len(fees) == 3 and fees[0].fee_version_id == fees[2].fee_version_id != fees[1].fee_version_id
+    assert funded().apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
