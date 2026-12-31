@@ -92,6 +92,12 @@ def _valid_prefix(data: bytes) -> tuple[int, list[dict], int]:
     return end, records, sum(_parse(x) is not None for x in data[end:].split(b"\n")[:-1])
 
 
+def adopted_segment(data: bytes) -> tuple[str | None, int]:
+    """被接管原件的有效前缀所对应的段名，及其字节数。没有完整记录时不产生段，段名为空。"""
+    end, records, _ = _valid_prefix(data)
+    return sha256(data[:end]) if len(records) > 1 else None, end
+
+
 class SegmentStore:
     def __init__(self, root: Path, *, environment: str, config: dict | None = None, fault=lambda point: None, clock=time.time_ns):
         if environment not in ("prod", "demo", "synthetic"):
@@ -315,7 +321,17 @@ class SegmentStore:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
 
         段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
+        清单重建之后，由 adopted/ 中的原件补回登记；对应的段若已丢失，按同样的规则由原件重新封出，否则新记录会占用它的序号。
         """
+        for path in sorted((self.root / "adopted").glob("*.jsonl")):
+            if self.db.execute("SELECT 1 FROM adoptions WHERE original=?", (path.name,)).fetchone():
+                continue
+            data = path.read_bytes()
+            name, end = adopted_segment(data)
+            if name:
+                self._publish(path, data[:end])
+            self.db.execute("INSERT INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
+
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)

@@ -96,3 +96,28 @@ def test_g1_35_absent_checks_never_pass(day):
     checks, _ = bench.live_copies(root.parent, made["published"], [{"code": 1}, {"code": 1}])
     lines, code = bench.verdict(checks)
     assert code == 1 and checks["边界核对能发现换掉的成员"] and lines[1].startswith("FAIL") and lines[2].startswith("MISSING")
+
+
+def test_g1_51_only_real_copying_counts_as_overlap(day, monkeypatch):
+    """全部命中、或只在写目录清单时封段，重叠为零；真正复制中发布的才计入。"""
+    made, _, root = day
+    monkeypatch.setattr(bench, "run", lambda *a: {"build_sha256": "x"})
+    monkeypatch.setattr(bench, "assemble", lambda *a: None)
+    monkeypatch.setattr(bench, "boundary", lambda root, files: dict(files))
+    monkeypatch.setattr(bench, "members", lambda path: {})
+    base = {"code": 0, "path": "x", "from": 0.0, "to": 10.0}
+    cases = [({"copies": [], "reused": 9}, 5.0, False), ({"copies": [(1.0, 2.0)], "reused": 0}, 9.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 2.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 3.5, True)]
+    for extra, at, want in cases:
+        checks, _ = bench.live_copies(root.parent, [("s", at)], [{**base, **extra}])
+        assert checks["边录制边备份：均成功，复制期间有新段封存"] is want
+
+
+def test_g1_51_backup_reports_what_it_really_copied(day, tmp_path):
+    from kqr.ingest.backup import backup
+
+    root, seen = day[2], []
+    for _ in range(2):
+        backup(root, tmp_path / "b", lambda *a: seen.append(a))
+    half = len(seen) // 2
+    assert [a[0] for a in seen[:half]] == [a[0] for a in seen[half:]] and all(a[1] for a in seen[:half]) and not any(a[1] for a in seen[half:])
+    assert all(a[2] <= a[3] for a in seen)
