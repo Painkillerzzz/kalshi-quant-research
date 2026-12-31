@@ -11,7 +11,7 @@ from fractions import Fraction
 
 from kqr.research.experiment import LOWER_BOUND, STRESS_LOSS, Resampling
 from kqr.research.stats import Interval, mean_interval
-from kqr.research.verdict import EFFECTIVE_BLOCKS
+from kqr.research.verdict import ATTEMPTS, EFFECTIVE_BLOCKS
 
 DAY = 86_400 * 10**9
 
@@ -136,6 +136,7 @@ def metrics(report: TradingReport) -> dict[str, str]:
     """供判定使用的十进制文本。算不出的指标不给出，判定因此为证据不足，而不是按零处理。"""
     values = {
         LOWER_BOUND: report.daily_mean.lower,
+        ATTEMPTS: report.daily_mean.attempts,
         "net_daily_mean_e6": report.daily_mean.mean,
         EFFECTIVE_BLOCKS: report.daily_mean.effective,
         "net_total_e6": report.net_total_e6,

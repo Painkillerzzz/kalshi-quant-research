@@ -61,7 +61,7 @@ def test_forecast_line_separates_skill_from_noise(skill, outcome):
         base_rows += [(x, base.predict(x.request)) for x in a.test]
     c = compare(score(model_rows), score(base_rows), e.resampling, alpha=0.05)
     assert c.only_model == c.only_baseline == 0 and c.n == len(folds(e.split)) * 14 * 6
-    assert judge(e, {BASE: {"brier_minus_climatology": text(c.brier_diff.mean)}}).outcome == outcome
+    assert judge(e, {BASE: {"brier_minus_climatology": text(c.brier_diff.mean)}}, attempts=1).outcome == outcome
 
 
 def ledger(e, mean, seed, days=400):
@@ -83,17 +83,16 @@ def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path,
     e = Experiment.from_dict(row)
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as reg:
         reg.register(e)
-        attempts = reg.multiplicity(e.family_id)
 
-        def results(seed):
+        def results(seed, attempts):
             effect = {BASE: 1.0, **dict.fromkeys(SINGLE_STRESS, 0.8), JOINT_STRESS: 0.6}
             return {s: metrics(evaluate(ledger(e, edge * k, seed), e.resampling, alpha=float(e.power.alpha), attempts=attempts, max_participation=e.costs.max_participation)) for s, k in effect.items()}
 
         common = {k: ROWS["trials"][0][k] for k in ("params", "seed", "code_commit", "run_manifest_digest")} | {"experiment_id": e.experiment_id, "scenario": BASE}
-        found = results(1)
+        found = results(1, reg.multiplicity(e.family_id))
         for f in folds(e.split):
             n = reg.begin(Trial(**common, phase="test", fold=f.index, status="started"))
             reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", metrics=found[BASE]))
-        verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda: results(2))
+        verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda terms: results(2, terms.attempts))
         assert verdict.outcome == outcome
         reg.verify()

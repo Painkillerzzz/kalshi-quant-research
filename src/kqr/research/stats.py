@@ -34,6 +34,7 @@ class Interval:
     lower: float  # 单侧水平 alpha / attempts 的下界
     upper: float  # 同一水平的上界
     se: float
+    attempts: int  # 界限按多少次尝试校正
     n: int
     effective: float  # 有效独立样本数，不超过 n；序列无变化时为零
     percentile_resolved: bool  # 为假时校正后的水平低于重采样分辨率，界限只由 t 法给出
@@ -80,7 +81,7 @@ def mean_interval(num: Sequence[float], den: Sequence[float] | None = None, *, b
         lower, upper = min(lower, mean + offsets[cut]), max(upper, mean + offsets[-1 - cut])
     naive = math.fsum(r * r for r in residual) / (n - 1) / (math.fsum(den) / n) ** 2
     effective = min(float(n), naive / se**2) if se > 1e-12 * max(1.0, abs(mean)) else 0.0
-    return Interval(mean, lower, upper, se, n, effective, resolved)
+    return Interval(mean, lower, upper, se, attempts, n, effective, resolved)
 
 
 def _circular_sums(x: Sequence[float], block: int) -> list[float]:

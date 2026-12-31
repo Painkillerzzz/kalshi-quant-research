@@ -104,6 +104,7 @@ def test_metrics_feed_the_registered_criteria():
 def test_correction_lowers_the_bound():
     rng = random.Random(2)
     run = make([int(rng.gauss(0.3, 1) * M) for _ in range(60)])
+    assert metrics(ev(run, attempts=50))["attempts"] == "50"
     assert ev(run, attempts=50).daily_mean.lower < ev(run).daily_mean.lower
 
 
