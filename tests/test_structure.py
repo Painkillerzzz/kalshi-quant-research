@@ -6,30 +6,62 @@ import subprocess
 import sys
 from dataclasses import replace
 from fractions import Fraction
+from functools import cache
 from pathlib import Path
 
 import pytest
 
-from kqr.core.canonical import utc_ns
+from kqr.book.types import Book
+from kqr.catalog.contracts import as_row
+from kqr.catalog.types import PriceRange
+from kqr.core.canonical import digest, utc_ns
+from kqr.core.visibility import Answer
 from kqr.structure.costs import buy_cost, fee_bound, fill_fees, take
-from kqr.structure.local import Answer, Book, FeeTerms
-from kqr.structure.scan import next_price, scan
+from kqr.structure.load import load
+from kqr.structure.scan import fee_content_id, next_price, scan
 from kqr.structure.states import Evidence, state_matrix
 
 ROOT = Path(__file__).parents[1]
 EX = ROOT / "research/examples"
 NOW = utc_ns("2030-01-01T12:00:00Z")
-FEE = FeeTerms("synthetic-quadratic-1", "0.07", 0, None, "verified", "synthetic:fee-schedule")
-WEATHER = [c for c in json.loads((EX / "contract_versions.synthetic.json").read_text()) if c["event_ticker"] == "SYN-HIGH"]
-TEMPLATES = json.loads((EX / "rule_templates.synthetic.json").read_text())
-TICKERS = [c["ticker"] for c in WEATHER]
-TERMS = WEATHER[0]["terms_sha256"]
+EXAMPLE = json.loads((EX / "structure_scan.synthetic.json").read_text())
+LOADED = load(EXAMPLE)
+WEATHER = [a.value for a in LOADED["contracts"].values()]
+TICKERS = [c.definition.ticker for c in WEATHER]
+FEE = LOADED["fees"][TICKERS[0]].value
+TERMS = WEATHER[0].definition.terms_sha256
 ALL_KINDS = ("off_grid", "no_data", "split", "refund", "non_atomic")
 
 
 def book(ask=1500, bid=1000, count=1000, at=NOW, bids=None, asks=None):
-    value = Book(tuple(bids if bids is not None else [(bid, count)]), tuple(asks if asks is not None else [(ask, count)]))
-    return Answer(value, None, "syn-book", at)
+    value = Book(tuple(bids if bids is not None else [(bid, count)]), tuple(asks if asks is not None else [(ask, count)]), at, at, None, "syn-snapshot", "syn")
+    return Answer(value, None, "syn-book", at, "V1")
+
+
+def altered(c, **kw):
+    """改动定义字段并重算摘要；comparison、rule、market_day 属于合约本身。"""
+    outer = {k: kw.pop(k) for k in ("comparison", "rule", "market_day", "payout_model") if k in kw}
+    d = replace(c.definition, **kw)
+    d = replace(d, definition_sha256=digest({k: v for k, v in as_row(d).items() if k != "definition_sha256"}))
+    return replace(c, definition=d, **outer)
+
+
+def changed(i, **kw):
+    return [altered(c, **kw) if j == i else c for j, c in enumerate(WEATHER)]
+
+
+def every(**kw):
+    return [altered(c, **kw) for c in WEATHER]
+
+
+def refee(**kw):
+    """内容变动后版本号随之改变。"""
+    v = replace(FEE, **kw)
+    return replace(v, fee_version_id=fee_content_id(v))
+
+
+def answered(value, **kw):
+    return replace(Answer(value, None, "syn-page", NOW, "V1"), **kw)
 
 
 def proof(kind, **kw):
@@ -45,10 +77,12 @@ def excluded(*kinds):
     return {k: proof(k) for k in kinds}
 
 
-def run(books=None, contracts=WEATHER, **kw):
-    books = {t: book() for t in TICKERS} | (books or {})
-    args = {"templates": TEMPLATES, "fees": {FEE.fee_version_id: FEE}, "decision_ns": NOW, "precisions_e6": (100,)} | kw
-    return scan(contracts, books, **args)
+def run(books=None, contracts=WEATHER, fees=None, **kw):
+    """fees 可以是一份费率，也可以是按市场覆盖的答案。"""
+    tickers = [c.definition.ticker for c in contracts]
+    fees = {t: answered(fees or FEE) for t in tickers} if not isinstance(fees, dict) else {t: answered(FEE) for t in tickers} | fees
+    books = {t: book() for t in tickers} | (books or {})
+    return scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,)} | kw)
 
 
 def basket(report, *legs):
@@ -80,7 +114,7 @@ def test_finer_value_step_turns_gaps_into_ordinary_states():
 
 def test_boundary_operators():
     def one(kind, floor=None, cap=None):
-        c = {"strike_type": kind, "floor_strike_raw": floor, "cap_strike_raw": cap}
+        c = altered(WEATHER[0], comparison=kind, strike_type=kind, floor_strike=floor, cap_strike=cap)
         return {s.label: s.yes[0] for s in state_matrix([c])}
 
     assert one("greater", "49")["49"] == 0 and one("greater_or_equal", "49")["49"] == 1
@@ -96,10 +130,10 @@ def test_missing_bucket_leaves_the_yes_set_incomplete():
 
 
 def test_overlapping_buckets_are_not_exclusive():
-    wide = WEATHER[2] | {"cap_strike_raw": "46"}
+    wide = altered(WEATHER[2], cap_strike="46")
     report = run(contracts=WEATHER[:2] + [wide] + WEATHER[3:])
     assert report["event"]["exclusive"] is False
-    pair = [(wide["ticker"], "no"), (TICKERS[3], "no")]
+    pair = [(wide.definition.ticker, "no"), (TICKERS[3], "no")]
     assert not any([(x["ticker"], x["side"]) for x in b["legs"]] == pair for b in report["baskets"])
 
 
@@ -195,8 +229,7 @@ def test_no_subset_survives_fractional_values():
 
 
 def test_unverified_fee_blocks_certification():
-    fee = replace(FEE, status="scenario")
-    b = basket(run(fees={fee.fee_version_id: fee}, exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    b = basket(run(fees=replace(FEE, status="scenario", status_reason="syn"), exclusions=excluded(*ALL_KINDS)), *YES_SET)
     assert (b["verdict"], b["blocking"]) == ("relative_value", ["fee_unverified"])
 
 
@@ -267,23 +300,52 @@ def test_synthetic_results_are_marked_hypothetical():
 # 费率与证据留痕
 
 
-def test_fee_of_another_version_is_refused_and_leaves_a_trace():
-    """正确的键下挂着另一版零费率。"""
-    wrong = replace(FEE, fee_version_id="synthetic-free", taker_rate="0")
-    report = run(fees={FEE.fee_version_id: wrong})
-    assert report["unusable"] == {t: "fee_version_mismatch" for t in TICKERS}
+def test_same_version_number_with_other_content_is_refused_and_leaves_a_trace():
+    """版本号不变，内容换成零费率。"""
+    report = run(fees=replace(FEE, taker_coefficient="0"))
+    assert report["unusable"] == {t: "fee_content_mismatch" for t in TICKERS}
     assert report["baskets"] == [] and any(s["shape"] == "yes_set" and s["unusable"] == TICKERS for s in report["skipped"])
 
 
-def test_one_leg_with_a_mismatched_fee_removes_only_its_baskets():
-    fees = {FEE.fee_version_id: FEE, "other": replace(FEE, taker_rate="0")}
-    report = run(contracts=changed(0, fee_version_id="other"), fees=fees)
-    assert report["unusable"] == {TICKERS[0]: "fee_version_mismatch"} and report["baskets"]
+@pytest.mark.parametrize("field, value", [("multiplier", "0"), ("maker_coefficient", "0"), ("evidence_url", "synthetic:other"), ("scope_ticker", "SYN"), ("rounding_rule", "x")])
+def test_every_content_field_is_covered_by_the_version_number(field, value):
+    assert set(run(fees=replace(FEE, **{field: value}))["unusable"].values()) == {"fee_content_mismatch"}
 
 
-@pytest.mark.parametrize("url", ["", " ", "\t\n", None])
+@pytest.mark.parametrize("fee, reason", [
+    (answered(FEE, available_at_ns=NOW + 1), "fee_not_yet_available"),  # 公告晚于决策
+    (answered(FEE, available_at_ns=None), "fee_not_yet_available"),
+    (answered(FEE, evidence_id=" "), "fee_no_evidence"),
+    (Answer(None, "conflict", "syn-page", NOW, "V1"), "fee_conflict"),
+    (None, "no_fee"),
+    (answered(refee(scope_ticker="SYNOTHER")), "fee_scope_mismatch"),
+    (answered(refee(scope="event", scope_ticker="SYN-OTHER")), "fee_scope_mismatch"),
+    (answered(replace(FEE, effective_to_ns=NOW)), "fee_not_in_effect"),
+    (answered(replace(FEE, effective_from_ns=NOW + 1)), "fee_not_in_effect"),
+    (answered(refee(fee_type="flat")), "fee_unsupported"),
+    (answered(refee(rounding_rule="other")), "fee_unsupported"),
+    (answered(refee(multiplier="20")), "fee_unsupported"),
+    (answered(replace(FEE, account_precision_e6=10_000)), "fee_precision_mismatch"),
+])
+def test_unusable_fee_removes_only_its_own_baskets(fee, reason):
+    report = run(fees={TICKERS[0]: fee}, exclusions=excluded(*ALL_KINDS))
+    assert report["unusable"] == {TICKERS[0]: reason} and report["baskets"]
+    assert all(x["ticker"] != TICKERS[0] for b in report["baskets"] for x in b["legs"])
+
+
+def test_event_override_is_charged_but_cannot_certify_until_the_definition_catches_up():
+    """合约定义里的版本号只供追溯，计费按当时查到的费率；两者不同则不认证。"""
+    free = refee(scope="event", scope_ticker="SYN-HIGH", multiplier="0")
+    b = basket(run(fees=free, exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    assert b["fee_e6"] == 0 and (b["verdict"], b["blocking"]) == ("relative_value", ["fee_version_changed"])
+    settled = basket(run(fees=free, contracts=every(fee_version_id=free.fee_version_id), exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    assert settled["verdict"] == "arbitrage"
+
+
+@pytest.mark.parametrize("url", ["", " ", "\t\n"])
 def test_fee_without_evidence_cannot_certify(url):
-    b = basket(run(fees={FEE.fee_version_id: replace(FEE, evidence_url=url)}, exclusions=excluded(*ALL_KINDS)), *YES_SET)
+    fee = refee(evidence_url=url)
+    b = basket(run(fees=fee, contracts=every(fee_version_id=fee.fee_version_id), exclusions=excluded(*ALL_KINDS)), *YES_SET)
     assert b["blocking"] == ["fee_unverified"]
 
 
@@ -291,8 +353,9 @@ def test_every_leg_keeps_its_book_and_fee_evidence():
     books = {TICKERS[0]: replace(book(), evidence_id="syn-book-0")}
     leg = basket(run(books), *YES_SET)["legs"][0]
     assert leg == {"ticker": TICKERS[0], "side": "yes", "book_evidence_id": "syn-book-0", "book_available_at_ns": NOW,
-                   "definition_sha256": WEATHER[0]["definition_sha256"], "fee_version_id": FEE.fee_version_id, "taker_rate": "0.07",
-                   "fee_status": "verified", "fee_evidence": "synthetic:fee-schedule"}  # fmt: skip
+                   "definition_sha256": WEATHER[0].definition.definition_sha256, "definition_evidence_id": "syn-page", "definition_available_at_ns": NOW,
+                   "fee_version_id": FEE.fee_version_id, "definition_fee_version_id": FEE.fee_version_id, "taker_rate": "0.07", "fee_status": "verified",
+                   "fee_status_reason": None, "fee_source": "synthetic:fee-schedule", "fee_evidence_id": "syn-page", "fee_available_at_ns": NOW}  # fmt: skip
 
 
 @pytest.mark.parametrize("ref", ["", " ", "\t\n", None])
@@ -304,7 +367,7 @@ def test_book_without_evidence_is_unusable(ref):
 
 
 def in_hundreds(books):
-    return basket(run(books, contracts=[c | {"count_step_e2": 100} for c in WEATHER]), *YES_SET)
+    return basket(run(books, contracts=every(count_step_e2=100)), *YES_SET)
 
 
 def test_halved_exit_depth_is_rounded_down_level_by_level():
@@ -330,8 +393,7 @@ def test_visible_depth_below_one_step_is_not_pooled():
 # 价格网格
 
 
-GRID = [{"start": "0.0000", "end": "0.1000", "step": "0.0010"}, {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
-        {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]  # fmt: skip
+GRID = (PriceRange(0, 1000, 10), PriceRange(1000, 9000, 100), PriceRange(9000, 10_000, 10))
 
 
 @pytest.mark.parametrize("price, down, up", [(1000, 990, 1100), (9000, 8900, 9010), (500, 490, 510), (5000, 4900, 5100), (10, None, 20), (9990, 9980, None)])
@@ -341,7 +403,7 @@ def test_worse_tick_follows_direction_across_grid_segments(price, down, up):
 
 def test_stressed_exit_crosses_the_shared_endpoint_on_both_sides():
     """YES 买一 0.10 降到 0.099；NO 撤出要按 YES 0.10 的卖盘买回，恶化后为 0.11。"""
-    contracts = [c | {"price_ranges": GRID} for c in WEATHER]
+    contracts = every(price_ranges=GRID)
     yes = basket(run({TICKERS[0]: book(ask=1100, bid=1000)}, contracts=contracts), *YES_SET)["paths"]["single_leg"][0]
     paid = 1_100_000 + fill_fees([(1100, 1000)], "0.07", 100)
     got = 990 * 500 - fill_fees([(990, 500)], "0.07", 100, sell=True)
@@ -420,8 +482,8 @@ def test_floors_hold_for_random_outcomes_fills_and_splits():
                     full = "non_atomic" in exclude
                     net = 0
                     for ticker, side, levels in legs:
-                        c = next(c for c in WEATHER if c["ticker"] == ticker)
-                        low, high = (Fraction(c[k]) if c[k] else None for k in ("floor_strike_raw", "cap_strike_raw"))
+                        d = next(c.definition for c in WEATHER if c.definition.ticker == ticker)
+                        low, high = (Fraction(x) if x else None for x in (d.floor_strike, d.cap_strike))
                         hit = value < high if low is None else value > low if high is None else low <= value <= high
                         n = b["count_e2"] if full else rng.randint(0, b["count_e2"])
                         net += n * 10_000 * (hit == (side == "yes")) - split_cost(rng, levels, n)
@@ -442,11 +504,11 @@ def test_chosen_size_is_best_among_all_sizes():
 
 
 def test_nested_thresholds_pair_low_yes_with_high_no():
-    top = next(c for c in WEATHER if c["strike_type"] == "greater")
-    pair = [top | {"ticker": "SYN-HIGH-T45", "floor_strike_raw": "45"}, top]
-    report = run({"SYN-HIGH-T45": book(ask=5000, bid=4500), top["ticker"]: book(ask=6500, bid=6000)}, contracts=pair)
+    top = next(c for c in WEATHER if c.comparison == "greater")
+    pair = [altered(top, ticker="SYN-HIGH-T45", floor_strike="45"), top]
+    report = run({"SYN-HIGH-T45": book(ask=5000, bid=4500), top.definition.ticker: book(ask=6500, bid=6000)}, contracts=pair)
     assert report["event"]["exclusive"] is False
-    b = basket(report, ("SYN-HIGH-T45", "yes"), (top["ticker"], "no"))
+    b = basket(report, ("SYN-HIGH-T45", "yes"), (top.definition.ticker, "no"))
     assert (b["shape"], b["verdict"]) == ("mixed", "relative_value")
     assert b["net_by_state_e6"]["grid"] > 0 and "off_grid" not in b["net_by_state_e6"]
 
@@ -459,7 +521,7 @@ def test_nothing_filled_costs_nothing():
 
 
 @pytest.mark.parametrize("answer, reason", [
-    (Answer(None, "invalid_book", "x", NOW), "invalid_book"),
+    (Answer(None, "invalid_book", "x", NOW, "V1"), "invalid_book"),
     (book(at=NOW + 1), "not_yet_available"),
     (book(bid=1600), "crossed_book"),
     (book(ask=1550), "off_price_grid"),
@@ -480,43 +542,167 @@ def test_empty_side_is_a_valid_book_without_depth():
 
 
 def test_missing_book_is_reported():
-    books = {t: book() for t in TICKERS[1:]}
-    report = scan(WEATHER, books, templates=TEMPLATES, fees={FEE.fee_version_id: FEE}, decision_ns=NOW, precisions_e6=(100,))
-    assert report["unusable"] == {TICKERS[0]: "no_book"}
+    assert run({TICKERS[0]: None})["unusable"] == {TICKERS[0]: "no_book"}
 
 
-def changed(i, **kw):
-    return [c | kw if j == i else c for j, c in enumerate(WEATHER)]
-
-
-@pytest.mark.parametrize("contracts, reason", [
-    (changed(0, strike_status="pending", cap_strike_raw=None), "strike_pending"),
-    (changed(0, market_type="scalar"), "not_binary"),
-    (changed(0, template_fingerprint="9bb4e2e4cbc2ad95d064c787c0599916e828a949e696692936a49056c655b8d9"), "needs_mapping"),
-    (changed(0, template_fingerprint="0" * 64), "needs_mapping"),
-    (changed(0, strike_type="less_or_equal"), "comparison_mismatch"),
-    (changed(0, close_time="2030-01-01T12:00:00Z"), "not_open"),
-    (changed(0, fee_version_id="other"), "no_fee"),
+@pytest.mark.parametrize("change, reason", [
+    ({"strike_status": "pending", "cap_strike": None}, "strike_pending"),
+    ({"market_type": "scalar"}, "not_binary"),
+    ({"payout_model": "scalar"}, "malformed"),
+    ({"count_step_e2": 0}, "bad_grid"),
+    ({"price_ranges": (PriceRange(0, 10_000, 0),)}, "bad_grid"),
+    ({"strike_type": "less_or_equal"}, "comparison_mismatch"),
+    ({"floor_strike": "40"}, "bad_strikes"),
+    ({"close_time_ns": NOW}, "not_open"),
 ])
-def test_unusable_contract(contracts, reason):
-    assert run(contracts=contracts)["unusable"] == {TICKERS[0]: reason}
+def test_unusable_contract(change, reason):
+    assert run(contracts=changed(0, **change))["unusable"] == {TICKERS[0]: reason}
 
 
-@pytest.mark.parametrize("field, value", [("event_ticker", "SYN-OTHER"), ("terms_sha256", "0" * 64), ("strike_unit", "degC"),
-                                          ("exchange_index", 2), ("environment", "paper"), ("ticker", TICKERS[1])])
-def test_contracts_from_different_rules_are_refused(field, value):
+def test_definition_altered_after_the_fact_is_unusable():
+    forged = replace(WEATHER[0], definition=replace(WEATHER[0].definition, cap_strike="43"))
+    assert run(contracts=[forged, *WEATHER[1:]])["unusable"] == {TICKERS[0]: "definition_content_mismatch"}
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (Answer(None, "needs_mapping", "x", NOW, "V1"), "needs_mapping"),
+    (answered(WEATHER[0], available_at_ns=NOW + 1), "not_yet_available"),
+    (answered(WEATHER[0], evidence_id=""), "no_evidence"),
+    (None, "no_contract"),
+])
+def test_unusable_contract_answer(answer, reason):
+    contracts = {c.definition.ticker: answered(c) for c in WEATHER} | {TICKERS[0]: answer}
+    report = scan(contracts, {t: book() for t in TICKERS}, {t: answered(FEE) for t in TICKERS}, decision_ns=NOW, precisions_e6=(100,))
+    assert report["unusable"] == {TICKERS[0]: reason} and report["event"]["complete_on_grid"] is False and report["baskets"]
+
+
+# 时刻、可见等级与内容类型
+
+NAN, INF = float("nan"), float("inf")
+BAD_TIMES = [(NAN, "invalid_time"), (INF, "invalid_time"), (-INF, "invalid_time"), (True, "invalid_time"), (float(NOW), "invalid_time"), (NOW + 1, "not_yet_available")]
+BAD_ANSWERS = [({"available_at_ns": t}, why) for t, why in BAD_TIMES] + [({"tier": t}, "unproven_tier") for t in ("V3", None, "", "v1")]
+BAD_BOOKS = [({"changed_at_ns": NOW + 1, "proved_at_ns": NOW + 1}, "future_book"), ({"proved_at_ns": NOW + 1}, "future_book"),
+             ({"changed_at_ns": NOW - 1, "proved_at_ns": NOW - 2}, "inconsistent_book_times")] + [
+    ({name: bad}, "malformed") for name in ("changed_at_ns", "proved_at_ns", "event_time_ns") for bad in (NAN, INF, True)
+] + [({"asks": ((NAN, 1000),)}, "malformed"), ({"asks": ((1500, True),)}, "malformed"), ({"bids": [(1000, 1000)]}, "malformed")]  # fmt: skip
+BAD_FEES = [({"effective_from_ns": NAN}, "fee_malformed"), ({"effective_to_ns": NAN}, "fee_malformed"), ({"effective_to_ns": INF}, "fee_malformed"),
+            ({"account_precision_e6": True}, "fee_malformed"), ({"status": "certain"}, "fee_malformed"), ({"evidence_url": None}, "fee_malformed")]  # fmt: skip
+
+
+def without_first(kind, answer):
+    """只换掉第一腿的某一类答案，其余全部可用且给足排除依据。"""
+    given = {
+        "contracts": {c.definition.ticker: answered(c) for c in WEATHER},
+        "books": {t: book() for t in TICKERS},
+        "fees": {t: answered(FEE) for t in TICKERS},
+    }
+    if answer is not None:
+        given[kind][TICKERS[0]] = answer
+    return scan(**given, decision_ns=NOW, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
+
+
+def first_answer(kind):
+    return {"contracts": answered(WEATHER[0]), "books": book(), "fees": answered(FEE)}[kind]
+
+
+@cache
+def untouched():
+    return without_first(None, None)
+
+
+def assert_only_first_leg_dropped(report, reason):
+    keep = [b for b in untouched()["baskets"] if all(x["ticker"] != TICKERS[0] for x in b["legs"])]
+    assert report["unusable"] == {TICKERS[0]: reason}
+    assert keep and report["baskets"] == keep
+
+
+@pytest.mark.parametrize("change, reason", BAD_ANSWERS)
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_untrusted_answer_removes_only_its_own_baskets(kind, change, reason):
+    report = without_first(kind, replace(first_answer(kind), **change))
+    assert_only_first_leg_dropped(report, f"fee_{reason}" if kind == "fees" else reason)
+
+
+@pytest.mark.parametrize("change, reason", BAD_BOOKS)
+def test_book_contents_must_agree_with_the_answer(change, reason):
+    a = book()
+    assert_only_first_leg_dropped(without_first("books", replace(a, value=replace(a.value, **change))), reason)
+
+
+def test_book_changed_after_it_was_available_is_inconsistent():
+    a = book()
+    assert_only_first_leg_dropped(without_first("books", replace(a, available_at_ns=NOW - 1)), "inconsistent_book_times")
+
+
+@pytest.mark.parametrize("change, reason", BAD_FEES)
+def test_fee_contents_are_type_checked(change, reason):
+    assert_only_first_leg_dropped(without_first("fees", answered(replace(FEE, **change))), reason)
+
+
+@pytest.mark.parametrize("field", ["open_time_ns", "close_time_ns", "latest_expiration_time_ns"])
+@pytest.mark.parametrize("bad", [NAN, INF, True])
+def test_definition_times_are_type_checked(field, bad):
+    broken = replace(WEATHER[0], definition=replace(WEATHER[0].definition, **{field: bad}))
+    assert_only_first_leg_dropped(without_first("contracts", answered(broken)), "malformed")
+
+
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_answer_holding_something_else_is_malformed(kind):
+    reason = "fee_malformed" if kind == "fees" else "malformed"
+    assert_only_first_leg_dropped(without_first(kind, answered("text")), reason)
+    assert_only_first_leg_dropped(without_first(kind, "text"), reason)
+
+
+@pytest.mark.parametrize("tier", ["V1", "V2"])
+@pytest.mark.parametrize("kind", ["contracts", "books", "fees"])
+def test_answer_visible_at_the_decision_instant_is_accepted(kind, tier):
+    report = without_first(kind, replace(first_answer(kind), tier=tier))
+    assert report["unusable"] == {} and basket(report, *YES_SET)["verdict"] == "arbitrage"
+
+
+def test_quiet_book_proved_after_its_last_change_is_accepted():
+    a = book(at=NOW - 10)
+    assert without_first("books", replace(a, value=replace(a.value, proved_at_ns=NOW)))["unusable"] == {}
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, -INF, True, float(NOW), None, str(NOW)])
+def test_invalid_decision_time_is_refused(bad):
     with pytest.raises(ValueError):
-        run(contracts=changed(0, **{field: value}))
+        run(decision_ns=bad)
 
 
-def test_templates_must_share_source_station_and_window():
-    templates = [t | {"station_or_index": "OTHER"} if t["comparison"] == "less" else t for t in TEMPLATES]
+@pytest.mark.parametrize("kw", [{"precisions_e6": (True,)}, {"precisions_e6": (NAN,)}, {"precisions_e6": (0,)}, {"value_step": NAN}, {"value_step": Fraction(0)}])
+def test_invalid_settings_are_refused(kw):
     with pytest.raises(ValueError):
-        run(templates=templates)
+        run(**kw)
+
+
+@pytest.mark.parametrize("field", ["valid_from_ns", "valid_to_ns", "verified_at_ns"])
+@pytest.mark.parametrize("bad", [NAN, INF, True])
+def test_exclusion_times_are_type_checked(field, bad):
+    with pytest.raises(ValueError):
+        proof("no_data", **{field: bad})
+
+
+def test_no_usable_contract_still_reports_why():
+    report = scan({t: Answer(None, "needs_mapping", "x", NOW, "V1") for t in TICKERS}, {}, {}, decision_ns=NOW)
+    assert report["unusable"] == dict.fromkeys(sorted(TICKERS), "needs_mapping") and report["baskets"] == []
+
+
+def test_answer_for_another_market_is_refused():
+    with pytest.raises(ValueError):
+        scan({TICKERS[0]: answered(WEATHER[1])}, {}, {}, decision_ns=NOW)
+
+
+@pytest.mark.parametrize("change", [{"event_ticker": "SYN-OTHER"}, {"terms_sha256": "0" * 64}, {"strike_unit": "degC"}, {"exchange_index": 2},
+                                    {"environment": "paper"}, {"market_day": "2030-01-02"}, {"rule": replace(WEATHER[0].rule, station="OTHER")}])
+def test_contracts_from_different_rules_are_refused(change):
+    with pytest.raises(ValueError):
+        run(contracts=changed(0, **change))
 
 
 def test_timing_reports_close_skew_and_longest_lock():
-    timing = run(contracts=changed(0, close_time="2030-01-02T03:59:00Z"))["timing"]
+    timing = run(contracts=changed(0, close_time_ns=utc_ns("2030-01-02T03:59:00Z")))["timing"]
     assert timing["close_skew_seconds"] == 3600
     assert timing["max_lock_seconds"] == (utc_ns("2030-01-08T15:00:00Z") - NOW) // 10**9 + 300
 
@@ -525,20 +711,21 @@ def test_same_input_same_report_and_input_order_does_not_matter():
     assert run() == run(contracts=WEATHER[::-1])
 
 
+def command_line(path):
+    return subprocess.run([sys.executable, "-m", "kqr.structure", str(path)], capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src")})
+
+
 def test_command_line_reproduces_the_synthetic_example():
-    cmd = [sys.executable, "-m", "kqr.structure", str(EX / "structure_books.synthetic.json"),
-           "--contracts", str(EX / "contract_versions.synthetic.json"), "--templates", str(EX / "rule_templates.synthetic.json")]
-    out = subprocess.run(cmd, capture_output=True, text=True, env={"PYTHONPATH": str(ROOT / "src")}, check=True).stdout
-    report = json.loads(out)
+    done = command_line(EX / "structure_scan.synthetic.json")
+    report = json.loads(done.stdout)
+    assert done.returncode == 0 and report["unusable"] == {}
     assert report["counts"].get("arbitrage", 0) == 0 and report["counts"]["relative_value"] > 0
 
 
 def test_command_line_refuses_real_data_environment(tmp_path):
-    doc = json.loads((EX / "structure_books.synthetic.json").read_text()) | {"environment": "prod"}
-    (tmp_path / "x.json").write_text(json.dumps(doc))
-    cmd = [sys.executable, "-m", "kqr.structure", str(tmp_path / "x.json"),
-           "--contracts", str(EX / "contract_versions.synthetic.json"), "--templates", str(EX / "rule_templates.synthetic.json")]
-    assert subprocess.run(cmd, capture_output=True, env={"PYTHONPATH": str(ROOT / "src")}).returncode != 0
+    (tmp_path / "x.json").write_text(json.dumps(EXAMPLE | {"environment": "prod"}))
+    done = command_line(tmp_path / "x.json")
+    assert done.returncode != 0 and "synthetic" in done.stderr
 
 
 def test_scanner_has_no_path_to_orders_or_network():

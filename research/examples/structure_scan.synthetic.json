@@ -1,0 +1,356 @@
+{
+ "note": "合成盘口，数字随意设定，不代表任何真实行情。",
+ "environment": "synthetic",
+ "decision_at": "2030-01-01T12:00:00Z",
+ "observed_at": "2030-01-01T11:59:59Z",
+ "market_day": "2030-01-01",
+ "rule": {
+  "mapping_id": "synthetic-high/1",
+  "regime": "W3",
+  "climate_code": "CLINYC",
+  "station": "KNYC",
+  "standard_utc_offset_s": -18000,
+  "unit": "degF",
+  "day_boundary": "assumed_local_standard",
+  "station_basis": "inferred",
+  "settlement_source": "The Weather Company"
+ },
+ "fee": {
+  "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+  "effective_from": "2026-07-08T04:00:00Z",
+  "scope": "series",
+  "scope_ticker": "SYNHIGH",
+  "fee_type": "quadratic",
+  "multiplier": "1",
+  "taker_coefficient": "0.07",
+  "maker_coefficient": "0.0175",
+  "maker_multiplier": "0",
+  "rounding_rule": "order_accumulator_v1",
+  "evidence_url": "synthetic:fee-schedule",
+  "account_precision_e6": null,
+  "status": "verified",
+  "status_reason": null
+ },
+ "books": {
+  "SYN-HIGH-T42": {
+   "bids": [
+    [
+     "0.03",
+     "40.00"
+    ],
+    [
+     "0.02",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.04",
+     "25.00"
+    ],
+    [
+     "0.05",
+     "100.00"
+    ]
+   ]
+  },
+  "SYN-HIGH-B42.5": {
+   "bids": [
+    [
+     "0.10",
+     "40.00"
+    ],
+    [
+     "0.09",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.12",
+     "25.00"
+    ],
+    [
+     "0.13",
+     "100.00"
+    ]
+   ]
+  },
+  "SYN-HIGH-B44.5": {
+   "bids": [
+    [
+     "0.25",
+     "40.00"
+    ],
+    [
+     "0.24",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.27",
+     "25.00"
+    ],
+    [
+     "0.28",
+     "100.00"
+    ]
+   ]
+  },
+  "SYN-HIGH-B46.5": {
+   "bids": [
+    [
+     "0.27",
+     "40.00"
+    ],
+    [
+     "0.26",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.29",
+     "25.00"
+    ],
+    [
+     "0.30",
+     "100.00"
+    ]
+   ]
+  },
+  "SYN-HIGH-B48.5": {
+   "bids": [
+    [
+     "0.12",
+     "40.00"
+    ],
+    [
+     "0.11",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.14",
+     "25.00"
+    ],
+    [
+     "0.15",
+     "100.00"
+    ]
+   ]
+  },
+  "SYN-HIGH-T49": {
+   "bids": [
+    [
+     "0.03",
+     "40.00"
+    ],
+    [
+     "0.02",
+     "100.00"
+    ]
+   ],
+   "asks": [
+    [
+     "0.05",
+     "25.00"
+    ],
+    [
+     "0.06",
+     "100.00"
+    ]
+   ]
+  }
+ },
+ "contracts": [
+  {
+   "definition_sha256": "3628b6a3fffd886b4c627716e98eb40e8cce63c5596dea89a832b095d0c65a6d",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-T42",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "less",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "0011b38fbf86427dbf32256e6fa64620bebad4e53d3c32d96bf6d4e70e7a51f9",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": null,
+   "cap_strike_raw": "42"
+  },
+  {
+   "definition_sha256": "2288e54a25a76bfc7a122f8b7d5c007fd0e84f32a4bccdbcd5b0f0cf669c467f",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-B42.5",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "between",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "9fe2dcc18b7284fe4db9ed7270c91de1c8c8d592265768ef8ed8a8bc6b2ff629",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": "42",
+   "cap_strike_raw": "43"
+  },
+  {
+   "definition_sha256": "9f11906a807c817c55250ab69da96397848b87ea13c7bfcc31e2c4d0bce2fc9c",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-B44.5",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "between",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "9fe2dcc18b7284fe4db9ed7270c91de1c8c8d592265768ef8ed8a8bc6b2ff629",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": "44",
+   "cap_strike_raw": "45"
+  },
+  {
+   "definition_sha256": "f3454d6d2add2ea3a2fd3f8ccc932bcf1921ea81e4be044ee0395492f3181e15",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-B46.5",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "between",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "9fe2dcc18b7284fe4db9ed7270c91de1c8c8d592265768ef8ed8a8bc6b2ff629",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": "46",
+   "cap_strike_raw": "47"
+  },
+  {
+   "definition_sha256": "8e10de121fb096616ed09afde3379e3ecdcc7e534a74724642674656c6487e0b",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-B48.5",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "between",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "9fe2dcc18b7284fe4db9ed7270c91de1c8c8d592265768ef8ed8a8bc6b2ff629",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": "48",
+   "cap_strike_raw": "49"
+  },
+  {
+   "definition_sha256": "a0bf7072fc9fd6516d8575a78140fad58ca5784bb3792ecb24c5135c6b67ab8f",
+   "environment": "synthetic",
+   "ticker": "SYN-HIGH-T49",
+   "event_ticker": "SYN-HIGH",
+   "series_ticker": "SYNHIGH",
+   "exchange_index": 0,
+   "market_type": "binary",
+   "strike_type": "greater",
+   "strike_status": "known",
+   "strike_unit": "degF",
+   "can_close_early": true,
+   "settlement_timer_seconds": 300,
+   "price_ranges": [
+    {
+     "start": "0.0000",
+     "end": "1.0000",
+     "step": "0.0100"
+    }
+   ],
+   "count_step_e2": 1,
+   "fee_version_id": "a02a78c578d4fc909f3b4b56d5bd17e19fb45985ce4e2a9203e3b6d10bf4ed68",
+   "template_fingerprint": "b1c7b36aa1f87b1bde68f8b4cf0fa6bd6955402a5bb874bdffc57cfdc9465420",
+   "terms_url": "https://assets.kalshi.com/contract_terms/GLOBALTEMPERATURE.pdf",
+   "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153",
+   "open_time": "2029-12-31T15:00:00Z",
+   "close_time": "2030-01-02T04:59:00Z",
+   "latest_expiration_time": "2030-01-08T15:00:00Z",
+   "floor_strike_raw": "49",
+   "cap_strike_raw": null
+  }
+ ]
+}

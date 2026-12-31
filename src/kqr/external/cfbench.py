@@ -35,15 +35,22 @@ CHECK_WAIT_S = 15.0
 CHECK_POINTS = 3
 
 
+def quote(value: object) -> str:
+    """数值的原文。文档给的是文本；整数与小数也读，其他类型（含布尔）、非定点写法与非正数都不是报价，抛 ValueError。"""
+    if whole(value) or isinstance(value, Decimal):
+        value = format(value, "f") if isinstance(value, Decimal) else str(value)
+    if not isinstance(value, str) or not FIXED.fullmatch(value) or Decimal(value) <= 0:
+        raise ValueError("数值不是报价")
+    return value
+
+
 def reading(message: dict) -> tuple[int, str, dict]:
     """一条推送里的 (源时间毫秒, 数值原文, 上游数据)。缺字段、内外层指数不符或数值不可读时抛 ValueError。录制与报告共用此规则。"""
     try:
         body = message["msg"]
         data = loads(body["data"])
-        at, value = data["time"], data["value"]
-        if whole(value) or isinstance(value, Decimal):  # 文档给的是文本；其他类型（含布尔）都不是报价
-            value = format(value, "f") if isinstance(value, Decimal) else str(value)
-        if body["index_id"] != INDEX or data["id"] != INDEX or not whole(at) or not whole(body["received_at"]) or not isinstance(value, str) or not FIXED.fullmatch(value) or Decimal(value) <= 0:
+        at, value = data["time"], quote(data["value"])
+        if body["index_id"] != INDEX or data["id"] != INDEX or not whole(at) or not whole(body["received_at"]):
             raise ValueError("推送内容不合格")
     except (KeyError, TypeError, RecursionError) as e:
         raise ValueError("推送内容不合格") from e
@@ -63,7 +70,9 @@ class IndexClient(ReadClient):
     """在公开数据之外只多一个固定路径：指数历史。它须签名，且账户另需开通。"""
 
     def history(self, index_id: str, at_s: int) -> Response:
-        """at_s 所在或之前一小时的逐点历史。窗口的确切含义以实测为准。"""
+        """自 at_s 起一小时的逐点历史。at_s 须为整点；官方说明该时段结束一小时后数据才保证齐全。"""
+        if at_s % 3600:
+            raise ValueError("须为整点")
         signer, endpoint = self.signer, self.endpoint
         if signer is None or self._proof != (signer, endpoint):
             raise RequestRefused("密钥权限尚未证明，不签名发送请求")
@@ -242,8 +251,8 @@ async def _check(client: IndexClient, channel: str, out: Callable[[str], None]) 
     except _Ended as e:
         raise CaptureStopped(str(e)) from None
     out(f"{INDEX} 数据可用：{usable} 条推送有效且源时间递增")
-    hour = int(time.time()) // 3600 * 3600
-    for label, at in (("上一小时", hour), ("30 天前", hour - 30 * 86_400)):
+    hour = int(time.time()) // 3600 * 3600 - 2 * 3600
+    for label, at in (("最近一个齐全的整小时", hour), ("30 天前", hour - 30 * 86_400)):
         out(f"历史接口，{label}：{await asyncio.to_thread(_history, client, at)}")
 
 

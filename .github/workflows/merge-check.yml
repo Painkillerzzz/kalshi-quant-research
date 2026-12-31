@@ -48,5 +48,5 @@ jobs:
           STEP: ${{ matrix.step }}
       - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
       - run: .venv/bin/python tools/check_g0.py
-      - run: .venv/bin/python -B -m pytest
+      - run: .venv/bin/python tools/run_tests.py
         timeout-minutes: 12
