@@ -2,6 +2,7 @@
 
 import json
 import random
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -123,7 +124,7 @@ def test_labels_and_volatile_fields_never_reach_the_definition():
 def test_returning_to_an_earlier_definition_adds_an_observation_not_a_version():
     t = Tape()
     for at, close in ((0, "15:00"), (60, "14:55"), (120, "15:00")):
-        t.markets(at, known(close_time=f"2030-01-01T{close}:00Z"))
+        t.markets(at, known(close_time=f"2030-01-01T{close}:00Z", updated_time=f"2030-01-01T13:{at // 60:02}:00Z"))
     c = table(t.rows)
     assert [(ask(c, at).value.definition.close_time_ns - T0) // S for at in (0, 60, 120)] == [3600, 3300, 3600]
     assert len(c.definitions) == 2 and len(c.observations) == 3
@@ -179,6 +180,45 @@ def test_a_page_generated_before_the_frame_but_received_after_does_not_undo_it()
     t.markets(2760, known("60010", updated_time="2030-01-01T14:45:30Z"))
     c = table(t.rows)
     assert [strike(ask(c, at)) for at in (2701, 2730, 2760)] == ["60000", "60000", "60010"]
+
+
+@pytest.mark.parametrize("stale", ["2030-01-01T14:45:10Z", None], ids=["更早", "没有更新时刻"])
+def test_a_late_older_page_never_replaces_a_newer_one(stale):
+    t = Tape()
+    t.markets(2720, known("60000", updated_time=FRESH))
+    old = t.markets(2730, known("59000", updated_time=stale))
+    c = table(t.rows)
+    assert strike(ask(c, 2720)) == strike(ask(c, 2730)) == "60000" and c.rejected == [{"raw_ref": old, "ticker": BTC, "reason": "superseded"}]
+    assert ask(c, 2731, max_age_ns=10 * S).reason == "stale"  # 旧页不算重新看到
+
+
+@pytest.mark.parametrize("stale", ["2030-01-01T14:44:59Z", None], ids=["早于争议", "没有更新时刻"])
+def test_after_recovery_neither_an_old_page_nor_an_old_frame_rolls_the_definition_back(stale):
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.frame(2712, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    t.markets(2725, known("60500", updated_time=FRESH))
+    before = [ask(table(t.rows), at) for at in range(2690, 2726)]
+    t.markets(2730, known("59000", updated_time=stale))
+    t.frame(2731, "metadata_updated", sent=2711, seq=2, strike_type="greater_or_equal", floor_strike=62000)
+    t.markets(2732, known("58000", result="yes", status="finalized"), path="/historical/markets")
+    c = table(t.rows)
+    assert [ask(c, at) for at in range(2690, 2726)] == before
+    assert ask(c, 2740) == ask(c, 2725) and strike(ask(c, 2740)) == "60500" and ask(c, 2740, max_age_ns=10 * S).reason == "stale"
+
+
+def test_two_pages_of_the_same_moment_with_different_definitions_are_isolated_until_a_newer_one():
+    t = Tape()
+    t.markets(2720, known("60000", updated_time=FRESH))
+    a = t.markets(2721, known("60000", updated_time=FRESH, volume_fp="9.00"))  # 只有易变字段不同
+    b = t.markets(2730, known("60001", updated_time=FRESH))
+    t.markets(2735, known("60000", updated_time=FRESH))
+    t.markets(2740, known("60002", updated_time="2030-01-01T14:45:21Z"))
+    c = table(t.rows)
+    assert [strike(ask(c, at)) for at in (2720, 2721, 2730, 2735, 2740)] == ["60000", "60000", "conflict", "conflict", "60002"]
+    x = ask(c, 2735)
+    assert (x.evidence_id, x.related_evidence, x.detail) == (b, (a,), "market_page")
 
 
 def test_close_date_and_grid_frames_update_the_definition_only():
@@ -307,7 +347,7 @@ def test_frames_for_unknown_or_unreadable_markets_are_kept_for_audit():
 
 def test_changed_rule_needs_mapping_and_other_markets_are_unaffected():
     t = Tape()
-    changed = known(rules_primary=btc()["rules_primary"].replace("BRTI", "OTHER"))
+    changed = known(updated_time=FRESH, rules_primary=btc()["rules_primary"].replace("BRTI", "OTHER"))
     t.markets(0, known())
     t.markets(10, changed)
     c = table(t.rows)
@@ -344,6 +384,16 @@ def test_proposed_and_blocked_mappings_do_not_unlock_a_contract():
         assert a.reason == "needs_mapping"
     for other in (approve(good.template_fingerprint, good.rule, env="prod"), approve(good.template_fingerprint, good.rule, series="SYNHIGH")):
         assert ask(table(t.rows, approvals=[other]), 0).reason == "needs_mapping"  # 不跨环境、不跨系列
+
+
+def test_every_part_of_the_registration_key_must_match():
+    rows = [(known(), "SYNBTC")] + [(common(high(kind=k)), "SYNHIGH") for k in ("less", "greater", "between")]
+    for (row, series), good in zip(rows, approvals(), strict=True):
+        t = Tape()
+        t.markets(0, row, series=series)
+        assert ask(table(t.rows, approvals=[good]), 0, row["ticker"]).ok
+        wrong = [replace(good, **{n: v}) for n, v in (("environment", "prod"), ("series_ticker", "OTHER"), ("template_fingerprint", "0" * 64), ("terms_sha256", "b" * 64))]
+        assert {ask(table(t.rows, approvals=[w]), 0, row["ticker"]).reason for w in wrong} == {"needs_mapping"}
 
 
 def test_the_same_rule_cannot_be_registered_twice():
@@ -395,7 +445,7 @@ def test_new_terms_document_makes_a_new_version():
 def test_missing_or_unknown_required_field_stops_the_contract_from_when_it_is_seen(bad):
     t = Tape()
     t.markets(0, known())
-    ref = t.markets(10, known(**bad))
+    ref = t.markets(10, known(**bad, updated_time=FRESH))
     c = table(t.rows)
     assert ask(c, 9).ok and (ask(c, 10).reason, ask(c, 10).evidence_id) == ("unsupported", ref)
 
