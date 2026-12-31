@@ -1,0 +1,333 @@
+"""模拟交易所：把交易所线上的事件与到达的请求变成回报，实现 `kqr.replay.api.Venue`。
+
+延迟、排序由回放负责，费用与预留由账本负责，这里都不处理。只有 taker 成交；挂单永远不产生成交。
+"""
+
+from collections.abc import Callable, Mapping, Sequence
+from copy import copy
+from dataclasses import asdict, dataclass, field, replace
+
+from kqr.book.types import Book, Level, PublicTrade
+from kqr.ledger.types import CancelRequested, Fill, Intent, OrderClosed
+from kqr.replay.api import Event, Kind, Report, Submission
+from kqr.sim.evidence import Grade
+from kqr.sim.taker import Consumed, FillModel, Match, Order, PriceGrid, match
+
+ORDER_ENVIRONMENTS = ("replay", "paper", "synthetic")
+NO_FILL = (0, 0)
+
+
+@dataclass(frozen=True)
+class MarketRules:
+    """某一时刻的合约定义中撮合要用的部分。"""
+
+    grid: PriceGrid
+    count_step_e2: int
+    open_ns: int
+    close_ns: int
+
+
+@dataclass(frozen=True)
+class Note:
+    """不影响预留的回报正文：受理、挂单、重复、撤单被拒。"""
+
+    intent_id: str
+    cause: str | None = None
+
+
+@dataclass(frozen=True)
+class OrderRecord:
+    """一张委托的完整经过，供归因与反查。报价为到达时的公开最优价，未扣模拟消耗。"""
+
+    intent: Intent
+    arrived_at_ns: int
+    grade: Grade
+    arrival_bid: Level | None
+    arrival_ask: Level | None
+    book_evidence_id: str | None
+    result: Match
+    cause: str | None = None
+    """未受理、零成交或提前关闭的原因；仅因深度或成交假设而未成交时为空，见 `result`。"""
+    open_e2: int = 0
+    maker_unmodeled: bool = False
+    """挂单期间行情触及限价或盘口断档：真实交易所可能已成交，此处未计，据此得出的损益不可认证。"""
+    closed_reason: str | None = None
+    closed_at_ns: int | None = None
+
+    @property
+    def filled_e2(self) -> int:
+        return self.result.filled_e2
+
+    @property
+    def unfilled_depth_e2(self) -> int:
+        return self.result.unfilled_depth_e2
+
+    @property
+    def unfilled_model_e2(self) -> int:
+        return self.result.unfilled_model_e2
+
+
+@dataclass
+class _Market:
+    book: Book | None = None
+    book_at_ns: int = 0
+    evidence_id: str | None = None
+    invalid: str | None = "no_book"
+    status: Kind = Kind.MARKET_OPEN
+    consumed: Consumed = field(default_factory=Consumed)
+    resting: dict[str, Intent] = field(default_factory=dict)
+
+    def copy(self) -> "_Market":
+        other = copy(self)
+        other.consumed, other.resting = self.consumed.copy(), dict(self.resting)
+        return other
+
+    def apply(self, event: Event, at_ns: int) -> str | None:
+        """返回使全部挂单关闭的原因。"""
+        if event.kind is Kind.BOOK:
+            if not isinstance(event.payload, Book):
+                raise ValueError("BOOK 事件须携带完整盘口")
+            self.book, self.book_at_ns, self.evidence_id = event.payload, at_ns, event.evidence_id
+            self.invalid = None
+            self.consumed.observe(self.book.bids, self.book.asks)
+        elif event.kind is Kind.BOOK_INVALID:
+            self.invalid = "book_invalid"
+        elif event.kind in (Kind.MARKET_OPEN, Kind.MARKET_HALT, Kind.MARKET_CLOSE):
+            before, self.status = self.status, event.kind
+            if event.kind is Kind.MARKET_CLOSE:
+                return "market_closed"
+            if event.kind is Kind.MARKET_OPEN and before is Kind.MARKET_HALT:
+                return "market_resumed"  # 交易所在恢复交易时撤销全部挂单
+        return None
+
+    def touched(self, event: Event) -> list[str]:
+        """这一事件后，无法断定仍未成交的挂单。"""
+        if event.kind is Kind.BOOK_INVALID:
+            return list(self.resting)
+        if event.kind is Kind.TRADE and isinstance(event.payload, PublicTrade) and not event.payload.is_block_trade:
+            low = high = event.payload.yes_price_e4
+        elif event.kind is Kind.BOOK:
+            low = self.book.asks[0][0] if self.book.asks else None
+            high = self.book.bids[0][0] if self.book.bids else None
+        else:
+            return []
+        return [i for i, o in self.resting.items()
+                if (low is not None and low <= o.limit_yes_e4 if o.outcome_side == "yes" else high is not None and high >= o.limit_yes_e4)]
+
+    def barrier(self, side: str) -> int | None:
+        prices = [o.limit_yes_e4 for o in self.resting.values() if o.outcome_side != side]
+        return (min if side == "yes" else max)(prices) if prices else None
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    grade: Grade
+    result: Match
+    cause: str | None = None
+    refused: bool = False
+
+
+class SimVenue:
+    """`rules` 与 `grade` 按 (ticker, 时刻) 查询合约定义与证据等级；没有定义的市场一律拒单。
+
+    `gtc="reject"` 为默认（决策 D-16）。`"rest"` 时余量挂单并占用预留，但不产生成交。
+    到期与收盘在该市场下一次被调用时处理，回报时刻即那次调用的时刻。
+    """
+
+    def __init__(self, *, data_environment: str, rules: Callable[[str, int], MarketRules | None], grade: Callable[[str, int], Grade],
+                 model: FillModel = FillModel(), gtc: str = "reject", max_snapshot_age_ns: int | None = None):
+        if gtc not in ("reject", "rest"):
+            raise ValueError(f"未知的 GTC 处理方式: {gtc}")
+        self._env, self._rules, self._grade, self._model = data_environment, rules, grade, model
+        self._gtc, self._max_age = gtc, max_snapshot_age_ns
+        self.config: Mapping = asdict(model) | {
+            "gtc": gtc, "max_snapshot_age_ns": max_snapshot_age_ns, "data_environment": data_environment}
+        self._markets: dict[str, _Market] = {}
+        self._records: dict[str, OrderRecord] = {}
+        self._request_of: dict[str, str] = {}
+        self._report_count: dict[str, int] = {}
+        self._exec_seq: dict[str, int] = {}
+        self._now = None
+
+    # 查询
+
+    def record(self, intent_id: str) -> OrderRecord | None:
+        """查单，用于丢失回报后的核对与归因。"""
+        return self._records.get(intent_id)
+
+    def records(self) -> tuple[OrderRecord, ...]:
+        """全部委托，按到达先后。"""
+        return tuple(self._records.values())
+
+    # Venue
+
+    def on_event(self, event: Event, at_ns: int) -> Sequence[Report]:
+        ticker = self._ticker(event.entity)
+        self._advance(at_ns)
+        market = self._markets.setdefault(ticker, _Market())
+        out = self._sweep(ticker, market, at_ns)
+        cause = market.apply(event, at_ns)
+        if cause:
+            out += [self._close(i, "cancelled", at_ns, cause) for i in list(market.resting)]
+        for intent_id in market.touched(event):
+            self._records[intent_id] = replace(self._records[intent_id], maker_unmodeled=True)
+        return tuple(out)
+
+    def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
+        ticker, body = self._ticker(submission.entity), submission.body
+        self._check(submission)
+        self._advance(at_ns)
+        market = self._markets.setdefault(ticker, _Market())
+        out = self._sweep(ticker, market, at_ns)
+        if isinstance(body, CancelRequested):
+            if body.intent_id in market.resting:
+                out.append(self._close(body.intent_id, "cancelled", at_ns, "user"))
+            else:
+                known = body.intent_id in self._records
+                out.append(self._report(submission.request_id, submission.entity, at_ns, "cancel_rejected",
+                                        Note(body.intent_id, "already_closed" if known else "unknown_order")))
+        elif body.intent_id in self._records:
+            # 不给终态：否则重发会让账本误释放原委托的预留
+            out.append(self._report(submission.request_id, submission.entity, at_ns, "duplicate", Note(body.intent_id)))
+        else:
+            out += self._execute(submission, market, at_ns)
+        return tuple(out)
+
+    def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
+        """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。"""
+        self._check(submission)
+        body = submission.body
+        if not isinstance(body, Intent) or body.intent_id in self._records:
+            return (NO_FILL,) * (len(events) + 1)
+        market = self._markets.get(self._ticker(submission.entity), _Market()).copy()
+        for intent_id, _ in self._due(submission.entity[1], market, at_ns):
+            del market.resting[intent_id]
+        scores = [self._score(body, market, at_ns)]
+        for event in events:
+            if event.entity == submission.entity:
+                if market.apply(event, at_ns):
+                    market.resting.clear()
+                scores.append(self._score(body, market, at_ns))
+            else:
+                scores.append(scores[-1])
+        return tuple(scores)
+
+    # 内部
+
+    def _ticker(self, entity: tuple[str, ...]) -> str:
+        if len(entity) != 2 or entity[0] != self._env:
+            raise ValueError(f"实体不属于本次运行的数据环境: {entity}")
+        return entity[1]
+
+    def _check(self, submission: Submission) -> None:
+        body = submission.body
+        if not isinstance(body, (Intent, CancelRequested)):
+            raise ValueError(f"不支持的请求: {type(body).__name__}")
+        if body.environment not in ORDER_ENVIRONMENTS:
+            raise ValueError(f"模拟交易所不接受 {body.environment} 环境的请求")
+        if isinstance(body, Intent) and body.market.ticker != submission.entity[1]:
+            raise ValueError("请求的市场与委托不一致")
+
+    def _advance(self, at_ns: int) -> None:
+        if self._now is not None and at_ns < self._now:
+            raise ValueError(f"时间倒退: {at_ns} < {self._now}")
+        self._now = at_ns
+
+    def _due(self, ticker: str, market: _Market, at_ns: int) -> list[tuple[str, str]]:
+        if not market.resting:
+            return []
+        rules = self._rules(ticker, at_ns)
+        close_ns = rules.close_ns if rules else at_ns
+        return [(i, "market_closed" if close_ns <= o.valid_until_ns else "expired")
+                for i, o in market.resting.items() if at_ns >= close_ns or at_ns > o.valid_until_ns]
+
+    def _sweep(self, ticker: str, market: _Market, at_ns: int) -> list[Report]:
+        return [self._close(i, "expired" if cause == "expired" else "cancelled", at_ns, cause)
+                for i, cause in self._due(ticker, market, at_ns)]
+
+    def _evaluate(self, intent: Intent, market: _Market, at_ns: int) -> _Outcome:
+        ticker = intent.market.ticker
+        grade, rules = self._grade(ticker, at_ns), self._rules(ticker, at_ns)
+        nothing = Match((), 0, intent.count_e2)
+        refusal = (
+            "unknown_market" if rules is None
+            else "market_closed" if market.status is Kind.MARKET_CLOSE or at_ns >= rules.close_ns
+            else "market_not_open" if at_ns < rules.open_ns
+            else "market_halted" if market.status is Kind.MARKET_HALT
+            else "expired" if at_ns > intent.valid_until_ns
+            else "invalid_price" if not rules.grid.contains(intent.limit_yes_e4)
+            else "invalid_count" if intent.count_e2 % rules.count_step_e2
+            else "gtc_disabled" if intent.tif == "gtc" and self._gtc == "reject"
+            else "evidence_below_b" if grade < Grade.B
+            else None)
+        if refusal:
+            return _Outcome(grade, nothing, refusal, refused=True)
+        if problem := self._book_problem(market, rules, grade, at_ns):
+            return _Outcome(grade, nothing, problem)
+        order = Order(intent.outcome_side, intent.limit_yes_e4, intent.count_e2, intent.tif)
+        barrier = market.barrier(order.side)
+        result = match(order, market.book.bids, market.book.asks, market.consumed, rules.grid, rules.count_step_e2, self._model, barrier)
+        crosses = barrier is not None and (barrier <= order.limit_yes_e4 if order.side == "yes" else barrier >= order.limit_yes_e4)
+        return _Outcome(grade, result, "self_trade_prevented" if crosses and result.unfilled_e2 else None)
+
+    def _book_problem(self, market: _Market, rules: MarketRules, grade: Grade, at_ns: int) -> str | None:
+        if market.invalid:
+            return market.invalid
+        bids, asks = market.book.bids, market.book.asks
+        if grade is Grade.B and self._max_age is not None and at_ns - market.book_at_ns > self._max_age:
+            return "book_stale"
+        if bids and asks and bids[0][0] >= asks[0][0]:
+            return "crossed_book"
+        if not all(rules.grid.contains(price) for price, _ in (*bids, *asks)):
+            return "off_grid_book"
+        return None
+
+    def _score(self, intent: Intent, market: _Market, at_ns: int) -> tuple[int, int]:
+        takes = self._evaluate(intent, market, at_ns).result.takes
+        value = sum(t.yes_price_e4 * t.count_e2 for t in takes)
+        return sum(t.count_e2 for t in takes), -value if intent.outcome_side == "yes" else value
+
+    def _execute(self, submission: Submission, market: _Market, at_ns: int) -> list[Report]:
+        intent, request = submission.body, submission.request_id
+        outcome = self._evaluate(intent, market, at_ns)
+        result, book = outcome.result, None if market.invalid else market.book
+        self._request_of[intent.intent_id] = request
+        self._records[intent.intent_id] = OrderRecord(
+            intent, at_ns, outcome.grade, book.bids[0] if book and book.bids else None, book.asks[0] if book and book.asks else None,
+            market.evidence_id if book else None, result, outcome.cause)
+        if outcome.refused:
+            reason = "expired" if outcome.cause == "expired" else "rejected"
+            return [self._close(intent.intent_id, reason, at_ns, outcome.cause, "rejected")]
+        out = [self._report(request, submission.entity, at_ns, "accepted", Note(intent.intent_id))]
+        market.consumed.record(intent.outcome_side, result)
+        for t in result.takes:
+            seq = self._exec_seq[intent.market.ticker] = self._exec_seq.get(intent.market.ticker, 0) + 1
+            fill_id = self._next_id(request)
+            out.append(Report(fill_id, request, submission.entity, at_ns, "fill", Fill(
+                intent.environment, fill_id, intent.intent_id, intent.market.ticker, intent.outcome_side, t.yes_price_e4,
+                t.count_e2, "taker", at_ns, seq, market.evidence_id, intent.subaccount)))
+        if not result.unfilled_e2:
+            reason = "filled"
+        elif intent.tif == "gtc" and outcome.cause is None:
+            market.resting[intent.intent_id] = intent
+            self._records[intent.intent_id] = replace(self._records[intent.intent_id], open_e2=result.unfilled_e2)
+            return [*out, self._report(request, submission.entity, at_ns, "rested", Note(intent.intent_id))]
+        else:
+            reason = {"ioc": "ioc_remainder", "fok": "fok_unfilled", "gtc": "cancelled"}[intent.tif]
+        return [*out, self._close(intent.intent_id, reason, at_ns, outcome.cause)]
+
+    def _close(self, intent_id: str, reason: str, at_ns: int, cause: str | None, kind: str = "closed") -> Report:
+        record = self._records[intent_id]
+        ticker = record.intent.market.ticker
+        self._markets[ticker].resting.pop(intent_id, None)
+        self._records[intent_id] = replace(record, cause=cause, open_e2=0, closed_reason=reason, closed_at_ns=at_ns)
+        report_id = self._next_id(self._request_of[intent_id])
+        return Report(report_id, self._request_of[intent_id], (self._env, ticker), at_ns, kind,
+                      OrderClosed(record.intent.environment, intent_id, record.filled_e2, reason, report_id))
+
+    def _report(self, request: str, entity: tuple[str, ...], at_ns: int, kind: str, body: Note) -> Report:
+        return Report(self._next_id(request), request, entity, at_ns, kind, body)
+
+    def _next_id(self, request: str) -> str:
+        n = self._report_count[request] = self._report_count.get(request, 0) + 1
+        return f"{request}:{n}"
