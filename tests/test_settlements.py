@@ -191,6 +191,57 @@ def test_seconds_and_fractions_of_the_same_moment_are_not_a_correction(page_firs
     assert times(tape, 60)[:2] == (0, 30.25) and reasons(tape) == []
 
 
+def at_second(x):
+    return f"2030-01-01T00:00:{x}Z"
+
+
+def test_two_exact_times_within_one_second_are_a_correction_only_in_source_order():
+    tape = Tape()
+    old = tape.page(40, settlement_ts=at_second("30.250"))
+    new = tape.page(50, settlement_ts=at_second("30.750"))
+    tape.page(55, settlement_ts=at_second("30.750"))
+    tape.page(60, updated=45, settlement_ts=at_second("30.250"))
+    last = tape.page(70, settlement_ts=at_second("30"))  # 页给出的整秒也是精确值
+    assert [times(tape, t) for t in (40, 49, 50, 55, 60, 70)] == [(0, 30.25, old)] * 2 + [(1, 30.75, new)] * 3 + [(2, 30, last)]
+    assert reasons(tape) == ["superseded"]
+
+
+def test_a_frame_in_whole_seconds_does_not_shield_a_page_value_from_a_correction():
+    tape = Tape()
+    tape.page(40, settlement_ts=at_second("30.250"))
+    tape.frame(60, "settled", 2, settled_ts=T0 // S + 30)
+    new = tape.page(61, updated=50, settlement_ts=at_second("30.750"))
+    assert times(tape, 61) == (1, 30.75, new)
+
+
+def test_a_frame_replaced_by_a_page_value_leaves_no_later_mark_behind():
+    tape = Tape()
+    tape.determined(21)
+    tape.frame(60, "settled", 2, settled_ts=T0 // S + 30)
+    tape.page(61, updated=50, settlement_ts=at_second("30.250"))
+    new = tape.page(62, updated=55, settlement_ts=at_second("30.750"))
+    assert times(tape, 61)[:2] == (0, 30.25) and times(tape, 62) == (1, 30.75, new)
+
+
+@pytest.mark.parametrize("how", ["更正", "撤回后恢复"])
+def test_a_settled_frame_from_before_a_correction_is_not_credited_to_the_new_result(how):
+    tape = Tape()
+    tape.determined(10)
+    if how == "更正":
+        tape.determined(40, seq=2, result="no", value="0.0000")
+    else:
+        tape.page(20, **OPEN)
+        tape.determined(40, seq=2)
+    before = [known(tape, t) for t in range(9, 42)]
+    late = tape.frame(41, "settled", 3, sent=30, settled_ts=T0 // S + 29)
+    table = SettlementTable(tape.rows)
+    now = table.known_at("synthetic", "SYN-E-1", T0 + 44 * S)
+    assert now.settled_at_ns is None and [(x["reason"], x["evidence_ref"]) for x in table.audit] == [("superseded", late)]
+    assert [known(tape, t) for t in range(9, 42)] == before
+    good = tape.frame(46, "settled", 4, sent=45, settled_ts=T0 // S + 44)
+    assert times(tape, 46) == (now.revision, 44, good)
+
+
 def test_a_missing_field_may_be_filled_by_a_slightly_older_page_but_not_across_a_correction():
     tape = Tape()
     tape.determined(21)

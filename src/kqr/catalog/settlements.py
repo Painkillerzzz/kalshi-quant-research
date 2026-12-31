@@ -50,7 +50,8 @@ class SettlementTable:
         self._backfilled: dict[tuple, list[Settlement]] = {}
         self._said: dict[tuple, int] = {}  # 当前结果的来源时刻，更早的内容不能推翻它
         self._denied: dict[tuple, int] = {}  # 不迟于此刻的内容已被否定：之后有过撤回、更正、矛盾，或目录页显示尚无结果
-        self._filled: dict[tuple, dict[str, int]] = {}  # 各补充字段的来源时刻
+        self._filled: dict[tuple, dict[str, tuple[int, bool]]] = {}  # 各补充字段的（来源时刻, 是否精确）。帧的时刻只到秒，不精确
+        self._since: dict[tuple, int] = {}  # 当前结果若由更正或恢复而来，其来源时刻；更早的结算帧说的是旧结果
         self._frames: dict[tuple, tuple[str, str, int]] = {}  # 帧键 → (摘要, 合约, 发出时刻)
         self._disputes: dict[tuple, int] = {}  # 帧自相矛盾的合约 → 双方发出时刻的较晚者。只有更晚的目录页能解除
         self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
@@ -106,7 +107,7 @@ class SettlementTable:
                 if live:
                     self._stop(key, rec, "withdrawn", said)
             elif live:
-                self._accept(key, new, said)
+                self._accept(key, new, said, exact=True)
             elif not any(replace(new, evidence_id=s.evidence_id) == s for s in self._backfilled.get(key, ())):
                 self._backfilled.setdefault(key, []).append(new)
             if new is not None and (why := _disagrees(row, new)):
@@ -156,40 +157,43 @@ class SettlementTable:
     def _last(self, key: tuple) -> Settlement | None:
         return self._known[key][-1] if key in self._known else None
 
-    def _accept(self, key: tuple, new: Settlement, said: int, *, restates: bool = True) -> None:
+    def _accept(self, key: tuple, new: Settlement, said: int, *, exact: bool = False, restates: bool = True) -> None:
         """restates 为假时，new 只带来补充字段，其结果抄自现有内容，不能作为结果的新证据。"""
         old = self._last(key)
-        if said <= self._denied.get(key, 0) and (said or key in self._denied):
+        if said <= self._denied.get(key, 0) and (said or key in self._denied) or not restates and said < self._since.get(key, 0):
             return self._superseded(new)
-        if old is None or old.reason:
-            changed, filled = old is not None, {}
-        else:
-            filled = dict(self._filled[key])
-            changed = (old.result, old.yes_value_e4) != (new.result, new.yes_value_e4) or None not in (old.final_value, new.final_value) and old.final_value != new.final_value
-            if changed and said < self._said[key]:
-                return self._superseded(new)
-            if not changed:
-                for name in FILLED:
-                    was, now = getattr(old, name), getattr(new, name)
-                    if was is None or was == now:
-                        continue
-                    if now is None or (name in TIMES and was // NS == now // NS and was % NS):
-                        new = replace(new, **{name: was})  # 帧只到秒，页带小数，同一秒内取较精确的
-                    elif not (name in TIMES and was // NS == now // NS):
-                        if said < filled[name]:
-                            return self._superseded(new)
-                        changed = True
-        if changed:
-            self._denied[key] = max(self._denied.get(key, 0), min(self._said[key], said - 1))
+        fresh = old is None or old.reason is not None  # 之前没有可用的结果
+        changed = not fresh and ((old.result, old.yes_value_e4) != (new.result, new.yes_value_e4) or None not in (old.final_value, new.final_value) and old.final_value != new.final_value)
+        if changed and said < self._said[key]:
+            return self._superseded(new)
+        filled = {} if fresh or changed else dict(self._filled[key])
+        restart, corrected = changed or fresh and old is not None, False
         for name in FILLED:
-            if getattr(new, name) is not None and (old is None or getattr(new, name) != getattr(old, name) or name not in filled):
-                filled[name] = said
-            elif getattr(new, name) is not None:
-                filled[name] = max(filled[name], said)
-        self._filled[key] = filled
+            now = getattr(new, name)
+            if name not in filled:
+                if now is not None:
+                    filled[name] = said, exact
+                continue
+            was, (when, sure) = getattr(old, name), filled[name]
+            rough = name in TIMES and now is not None and now // NS == was // NS and exact != sure  # 同一秒内，一方只到秒
+            if now is None or rough and sure:
+                new = replace(new, **{name: was})
+            elif rough:
+                filled[name] = said, True
+            elif now == was:
+                filled[name] = max(when, said), exact or sure
+            elif said < when:
+                return self._superseded(new)
+            else:
+                filled[name], corrected = (said, exact), True
+        if restart or corrected:
+            self._denied[key] = max(self._denied.get(key, 0), min(self._said[key], said - 1))
+        if restart:
+            self._since[key] = said
         if restates:
-            self._said[key] = said if changed else max(self._said.get(key, 0), said)
-        new = replace(new, revision=0 if old is None else old.revision + changed)
+            self._said[key] = said if restart else max(self._said.get(key, 0), said)
+        self._filled[key] = filled
+        new = replace(new, revision=0 if old is None else old.revision + (restart or corrected))
         if old is None or replace(new, evidence_id=old.evidence_id, available_at_ns=old.available_at_ns) != old:
             self._known.setdefault(key, []).append(new)
 
