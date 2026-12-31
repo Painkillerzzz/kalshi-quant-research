@@ -11,7 +11,7 @@ import pytest
 from kqr.ledger.book import BookFailed
 from kqr.ledger.store import LedgerStore, connect, transaction
 from kqr.ledger.types import CashMove
-from test_ledger_book import BAD_ACCOUNTS, ENV, USD, closed, deposit, fill, market, reserve, settle
+from test_ledger_book import BAD_ACCOUNTS, EARLY, ENV, LATE, USD, closed, deposit, fill, market, reserve, settle
 
 FACTS = [deposit(), reserve("O1"), fill("F2", "O1", 5500, 100, at=101), fill("F1", "O1", 5400, 200, at=100), closed("O1", 300)]
 
@@ -206,3 +206,12 @@ def test_unverified_precision_is_still_reported_after_reopen(path):
             s.apply(f, s.book.last_at_ns + 1)
     again = LedgerStore(conn, ENV, 100, False)
     assert again.book.certification_issues() == s.book.certification_issues() == ["account_precision_unverified"]
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_conflicting_rates_in_one_request_stay_isolated_after_reopen(path, flip):
+    conn = connect(path)
+    s = fill_up(conn, [deposit(), reserve("O1", fees=(LATE, EARLY) if flip else (EARLY, LATE))])
+    again = LedgerStore(conn, ENV, 100, True)
+    assert again.book.snapshot() == s.book.snapshot() and again.book.shard(2).reserved_e6 == 0
+    assert again.book.certification_issues() == s.book.certification_issues() != [] and again.book.blocked

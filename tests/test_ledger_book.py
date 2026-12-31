@@ -9,6 +9,7 @@ from math import ceil
 import pytest
 
 from kqr.ledger.book import Book, BookFailed
+from kqr.ledger.fees import FeeUnknown
 from kqr.ledger.types import (
     CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve,
     Reviewed, SettlementPaid, Statement,
@@ -127,7 +128,7 @@ def test_reserve_refusals_leave_balances_alone(fact, reason):
 
 
 def test_reserve_uses_highest_rate_within_validity():
-    low, high = replace(FEES, effective_to_ns=500), replace(FEES, taker_rate="0.14", effective_from_ns=500)
+    low, high = replace(FEES, effective_to_ns=500), replace(FEES, fee_version_id="HIGH", taker_rate="0.14", effective_from_ns=500)
     b = book(deposit(), reserve("O1", fees=(low, high)))
     assert cash(b)[1] == 2_200_000 + 138_600 + 40_100
 
@@ -733,3 +734,30 @@ def test_account_settings_are_not_coerced(config):
 def test_equity_rejects_malformed_depth(level):
     with pytest.raises(ValueError):
         book(*held_long()).equity({"SYN-A": ((level,), FEES)})
+
+
+EARLY, LATE = replace(FEES, effective_to_ns=500), replace(FEES, taker_rate="0.01", effective_from_ns=500)
+
+
+@pytest.mark.parametrize("fees", [(EARLY, LATE), (LATE, EARLY)], ids=["正序", "反序"])
+def test_one_request_cannot_carry_two_rates_under_one_version(fees):
+    b = book(deposit())
+    before, r = b.snapshot(), reserve("O1", fees=fees)
+    assert feed(b, r)[0].reason == "fee_version_conflict"
+    assert b.snapshot() == before and b.order("O1") is None and b.blocked
+    with pytest.raises(FeeUnknown):
+        b.quote(r.intent, fees)
+    # 被拒的请求不留下费率，正确的版本照常可用
+    feed(b, Reviewed(ENV, "R1", b.incidents()[0].incident_id, "n", "ev"))
+    assert [x.status for x in feed(b, reserve("O2"), fill("F1", "O2"))] == ["applied"] * 2
+
+
+def test_same_rate_in_adjacent_intervals_of_one_version_is_accepted():
+    b = book(deposit(), reserve("O1", fees=(EARLY, replace(FEES, taker_rate="0.070", effective_from_ns=500))))
+    assert b.order("O1") and not b.incidents()
+
+
+def test_overlapping_versions_are_ambiguous_and_refused():
+    other = replace(FEES, fee_version_id="B", effective_from_ns=400)
+    for fees in ((EARLY, other), (other, EARLY)):
+        assert feed(book(deposit()), reserve("O1", fees=fees))[0].reason == "unknown_fee"
