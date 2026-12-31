@@ -68,9 +68,13 @@ class Tape:
         return self.add(at, "ws_frame", raw=raw, raw_sha256=str(hash(raw)), connection_instance_id=conn)
 
 
-def approvals():
+def approve(fingerprint, rule, status="mapped", series="SYNBTC", env=ENV, terms="a" * 64):
+    return Approval(env, series, fingerprint, terms, rule, status, "test")
+
+
+def approvals(terms="a"):
     syn = [(btc(), "SYNBTC", "Synthetic Index", AVERAGE)] + [(high(kind=k), "SYNHIGH", "Synthetic Weather", HIGH) for k in ("less", "greater", "between")]
-    return [Approval(ENV, s, template(m, series_body(s, src)["series"]).fingerprint, rule, "mapped", "test") for m, s, src, rule in syn]
+    return [approve(template(m, series_body(s, src)["series"]).fingerprint, rule, series=s, terms=x * 64) for m, s, src, rule in syn for x in terms]
 
 
 def table(rows, **kw):
@@ -129,7 +133,7 @@ def test_age_is_measured_from_the_last_market_observation():
     t = Tape()
     t.markets(0, known())
     t.terms(50, "b" * 64)
-    c = table(t.rows)
+    c = table(t.rows, approvals=approvals("ab"))
     assert ask(c, 100, max_age_ns=100 * S).ok and ask(c, 101, max_age_ns=100 * S).reason == "stale"  # 条款更新不算看到市场
 
 
@@ -217,6 +221,68 @@ def test_a_conflict_names_both_frames_whatever_their_references_and_survives_a_s
     assert {ask(c, at).reason for at in (2715, 2716, 9999)} == {"conflict"}  # 只有新的目录页能解除
 
 
+FRESH, STALE = "2030-01-01T14:45:20Z", "2030-01-01T14:44:59Z"
+
+
+@pytest.mark.parametrize("stale", [STALE, "2030-01-01T14:45:10Z", None], ids=["早于两帧", "恰为后一帧", "没有更新时刻"])
+@pytest.mark.parametrize("target", [None, "60000", "61000", "62000"])
+def test_only_a_page_proven_newer_than_the_dispute_lifts_it(stale, target):
+    t = Tape()
+    t.markets(0, pending())
+    a = t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    b = t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    before = [ask(table(t.rows), at) for at in (0, 2699, 2700, 2709, 2710)]
+    t.markets(2715, pending(updated_time=stale) if target is None else known(target, updated_time=stale))
+    t.reference(2716, "b" * 64)
+    t.markets(2730, known("60500", updated_time=FRESH))
+    c = table(t.rows, approvals=approvals("ab"))
+    assert [ask(c, at) for at in (0, 2699, 2700, 2709, 2710)] == before
+    assert [(x.reason, x.evidence_id, x.related_evidence) for x in (ask(c, 2715), ask(c, 2729))] == [("conflict", b, (a,))] * 2
+    assert strike(ask(c, 2730)) == "60500"
+
+
+def test_a_dispute_seen_before_the_first_page_still_blocks_an_older_page():
+    t = Tape()
+    a = t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    b = t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    t.markets(2715, pending(updated_time=STALE))
+    t.markets(2730, known(updated_time=FRESH))
+    c = table(t.rows)
+    x = ask(c, 2715)
+    assert (x.reason, x.evidence_id, x.related_evidence, x.available_at_ns) == ("conflict", b, (a,), T0 + 2715 * S)
+    assert ask(c, 2710).reason == "not_yet_available" and strike(ask(c, 2730)) == "60000"
+
+
+def test_a_second_dispute_moves_the_point_a_page_must_pass():
+    t = Tape()
+    t.markets(0, pending())
+    for at, seq, value in ((2700, 1, 1), (2701, 1, 2), (2720, 2, 3), (2721, 2, 4)):
+        t.frame(at, "metadata_updated", seq=seq, strike_type="greater_or_equal", floor_strike=value)
+    t.markets(2725, known(updated_time="2030-01-01T14:45:10Z"))
+    t.markets(2730, known(updated_time="2030-01-01T14:45:22Z"))
+    c = table(t.rows)
+    assert ask(c, 2725).reason == "conflict" and strike(ask(c, 2730)) == "60000"
+
+
+def test_a_dispute_already_covered_by_a_newer_page_blocks_nothing():
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.markets(2730, known(updated_time=FRESH))
+    t.frame(2740, "metadata_updated", sent=2710, strike_type="greater_or_equal", floor_strike=61000)
+    assert strike(ask(table(t.rows), 2740)) == "60000"
+
+
+def test_an_undisputed_update_after_the_dispute_applies_once_a_new_page_arrives():
+    t = Tape()
+    t.markets(0, pending())
+    for at, seq, value in ((2700, 1, 1), (2701, 1, 2), (2725, 2, 60007)):
+        t.frame(at, "metadata_updated", seq=seq, strike_type="greater_or_equal", floor_strike=value)
+    t.markets(2730, known(updated_time=FRESH))
+    c = table(t.rows)
+    assert ask(c, 2725).reason == "conflict" and strike(ask(c, 2730)) == "60007"
+
+
 def test_an_identical_redelivered_frame_is_ignored():
     t = Tape()
     t.markets(0, pending())
@@ -259,15 +325,31 @@ def test_changed_settlement_source_needs_mapping_from_when_it_is_seen():
     assert ask(c, 99).ok and ask(c, 100).reason == "needs_mapping" and ask(c, 100).evidence_id == ref
 
 
+def test_new_terms_need_a_new_review_even_when_the_rule_text_is_unchanged():
+    t = Tape()
+    t.markets(0, known())
+    ref = t.terms(60, "b" * 64)
+    c = table(t.rows)
+    a = ask(c, 60)
+    assert ask(c, 59).ok and (a.reason, a.evidence_id, a.detail) == ("needs_mapping", ref, f"terms:{'b' * 64}")
+    assert ask(table(t.rows, approvals=approvals("ab")), 60).ok
+
+
 def test_proposed_and_blocked_mappings_do_not_unlock_a_contract():
     t = Tape()
     t.markets(0, known())
     (good, *_rest) = approvals()
     for status in ("proposed", "blocked"):
-        a = ask(table(t.rows, approvals=[Approval(good.environment, good.series_ticker, good.template_fingerprint, good.rule, status, "t")]), 0)
+        a = ask(table(t.rows, approvals=[approve(good.template_fingerprint, good.rule, status)]), 0)
         assert a.reason == "needs_mapping"
-    for other in (Approval("prod", good.series_ticker, good.template_fingerprint, good.rule, "mapped", "t"), Approval(ENV, "SYNHIGH", good.template_fingerprint, good.rule, "mapped", "t")):
+    for other in (approve(good.template_fingerprint, good.rule, env="prod"), approve(good.template_fingerprint, good.rule, series="SYNHIGH")):
         assert ask(table(t.rows, approvals=[other]), 0).reason == "needs_mapping"  # 不跨环境、不跨系列
+
+
+def test_the_same_rule_cannot_be_registered_twice():
+    (good, *_rest) = approvals()
+    with pytest.raises(ValueError, match="重复"):
+        table([], approvals=[good, approve(good.template_fingerprint, good.rule, "blocked")])
 
 
 def test_a_mapping_that_disagrees_with_the_parsed_text_is_refused():
@@ -275,7 +357,7 @@ def test_a_mapping_that_disagrees_with_the_parsed_text_is_refused():
     t = Tape()
     t.markets(0, known())
     with pytest.raises(ValueError):
-        table(t.rows, approvals=[Approval(ENV, "SYNBTC", good.template_fingerprint, HIGH, "mapped", "t")])
+        table(t.rows, approvals=[approve(good.template_fingerprint, HIGH)])
 
 
 def test_unapproved_payout_never_becomes_a_contract():
@@ -284,7 +366,7 @@ def test_unapproved_payout_never_becomes_a_contract():
     t = Tape()
     t.markets(0, row)
     with pytest.raises(ValueError):
-        table(t.rows, approvals=[Approval(ENV, "SYNBTC", f, AVERAGE, "mapped", "t")])
+        table(t.rows, approvals=[approve(f, AVERAGE)])
 
 
 def test_definition_waits_for_series_and_terms_and_is_available_when_the_last_arrives():
@@ -303,7 +385,7 @@ def test_new_terms_document_makes_a_new_version():
     t.markets(0, known())
     t.terms(50, "a" * 64)  # 内容相同，不产生观测
     t.terms(60, "b" * 64)
-    c = table(t.rows)
+    c = table(t.rows, approvals=approvals("ab"))
     assert [ask(c, at).value.definition.terms_sha256[0] for at in (59, 60)] == ["a", "b"] and len(c.observations) == 2
 
 
@@ -385,17 +467,18 @@ def test_future_records_never_change_a_past_answer_and_order_of_input_is_irrelev
     # 采集序号须随时间递增
     for n, r in enumerate(sorted(t.rows, key=lambda r: r["received_at_ns"])):
         r["ingest_seq"] = n
-    whole, shuffled = table(t.rows), table(rng.sample(t.rows, len(t.rows)))
+    whole, shuffled = (table(rows, approvals=approvals("ab")) for rows in (t.rows, rng.sample(t.rows, len(t.rows))))
     reasons = set()
     for at in range(0, 62, 3):
-        past = table([r for r in t.rows if r["received_at_ns"] <= T0 + at * S])
+        past = table([r for r in t.rows if r["received_at_ns"] <= T0 + at * S], approvals=approvals("ab"))
         a = ask(whole, at)
         reasons.add(a.reason)
         assert a == ask(past, at) == ask(shuffled, at)
     assert {None, "conflict", "needs_mapping"} <= reasons
 
 
-def test_the_shipped_register_is_only_proposed_until_reviewed():
+def test_the_shipped_register_never_unlocks_anything_until_reviewed():
+    assert all(len(a.terms_sha256) == 64 for a in APPROVALS)
     assert {a.status for a in APPROVALS} == {"proposed"} and len({(a.environment, a.series_ticker, a.template_fingerprint) for a in APPROVALS}) == len(APPROVALS)
     assert loads("1.50") == Decimal("1.5")
 
