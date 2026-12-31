@@ -518,20 +518,25 @@ def judge_frames(source) -> FrameVerdicts:
             suspects.add(key)
         else:
             highest[stream] = seq
-    duplicates, conflicts, affected, anomalies = set(), set(), set(), []
+    groups = {}
     if suspects:
-        groups = {}
         for rec in source():
             if (key := _frame_key(rec)) in suspects:
                 groups.setdefault(key, []).append((rec["raw_sha256"], rec["raw_ref"], _frame_market(rec), rec["received_at_ns"], rec["ingest_seq"]))
-        for key, rows in groups.items():
-            if same := len({r[0] for r in rows}) == 1:
-                rows = rows[1:]
-                duplicates |= {r[1] for r in rows}
-            else:
-                conflicts |= {r[1] for r in rows}
-                affected.add((key[2], key[3]))
-            anomalies += [(r[4], r[2], r[3], "duplicates" if same else "conflicts") for r in rows]
+    return group_verdicts(groups)
+
+
+def group_verdicts(groups: dict) -> FrameVerdicts:
+    """groups：帧键 → 该键的全部帧 (内容摘要, 引用, 市场, 收到时刻, 采集序号)，按采集顺序。只有一份的键不产生任何结论。"""
+    duplicates, conflicts, affected, anomalies = set(), set(), set(), []
+    for key, rows in groups.items():
+        if same := len({r[0] for r in rows}) == 1:
+            rows = rows[1:]
+            duplicates |= {r[1] for r in rows}
+        else:
+            conflicts |= {r[1] for r in rows}
+            affected.add((key[2], key[3]))
+        anomalies += [(r[4], r[2], r[3], "duplicates" if same else "conflicts") for r in rows]
     return FrameVerdicts(duplicates, conflicts, affected, [x[1:] for x in sorted(anomalies, key=lambda x: x[0])])
 
 
