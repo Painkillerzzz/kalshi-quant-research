@@ -1,6 +1,7 @@
 """参考数据留存：费率公告、系列页、事件页与合约条款。服务端为本机模拟。"""
 
 import json
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 from helpers import http_server
@@ -11,7 +12,8 @@ from kqr.ingest.reference import TermsClient, capture_reference, main
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
 
-PDF = "%PDF-1.7 synthetic"
+HEAD = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+PDF = f"{HEAD}xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{len(HEAD)} \n%%EOF\n"
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
 
 
@@ -64,6 +66,49 @@ def test_unusable_terms_are_not_kept(tmp_path, pdf):
     with http_server(site(pdf=pdf)) as (port, seen):
         failed, rows = run(tmp_path, port, ["SYNA"])
     assert failed == [f"terms:{URL}"] and not [r for r in rows if r["kind"] == "contract_terms"] and len([p for _, p, *_ in seen if "contract_terms" in p]) == 1
+
+
+CUT = {
+    "只剩文件头": "%PDF-1.7\n", "缺尾部": PDF[:-20], "少末字符": PDF[:-2], "尾部无偏移": PDF.replace("startxref", "startxxxx"), "偏移越界": PDF.replace(f"{len(HEAD)} ", "9999999 "),
+    "偏移不指向交叉引用表": PDF.replace(f"{len(HEAD)} ", "3 "), "中间缺一段": PDF.replace("<< /Type /Catalog >>", ""), "尾部后有多余内容": PDF + "x", "网页": "<html>",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["长度自洽", "未声明长度"])
+@pytest.mark.parametrize("name", CUT)
+def test_incomplete_terms_are_isolated_and_reported(tmp_path, monkeypatch, name, declared):
+    if not declared:
+        send = BaseHTTPRequestHandler.send_header
+        monkeypatch.setattr(BaseHTTPRequestHandler, "send_header", lambda h, k, v: None if k == "Content-Length" and "contract_terms" in h.path else send(h, k, v))
+    with http_server(site(pdf=(200, {}, CUT[name]))) as (port, _):
+        failed, rows = run(tmp_path, port)
+    assert failed == [f"terms:{URL}"] and not [r for r in rows if r["kind"] == "contract_terms"]
+    (bad,) = [r for r in rows if r["kind"] == "contract_terms_rejected"]
+    assert (bad["url"], bad["blob_sha256"], bad["size_bytes"]) == (URL, sha256(CUT[name]), len(CUT[name].encode())) and bad["reason"]
+    assert (tmp_path / "blobs" / bad["blob_sha256"]).read_bytes() == CUT[name].encode()
+    assert [r["job"] for r in rows if r.get("event") == "failed"] == [f"reference:terms:{URL}"]
+    assert {"/series/SYNA", "/series/SYNB", "/events"} <= {r.get("path") for r in rows}
+
+
+def test_one_bad_document_does_not_stop_the_next(tmp_path):
+    good = URL.replace("SYN", "SYNB")
+
+    def respond(path, q, n):
+        if path == "/series/SYNB":
+            return 200, {}, {"series": {"ticker": "SYNB", "contract_terms_url": good}}
+        return (200, {}, PDF[:30]) if path.endswith("/SYN.pdf") else site()(path, q, n)
+
+    with http_server(respond) as (port, _):
+        failed, rows = run(tmp_path, port)
+    assert failed == [f"terms:{URL}"] and [r["url"] for r in rows if r["kind"] == "contract_terms"] == [good]
+
+
+@pytest.mark.parametrize("tail", ["%%EOF", "%%EOF\r\n", "%%EOF\n\n"])
+def test_complete_terms_with_a_cross_reference_stream_are_accepted(tmp_path, tail):
+    body = f"{HEAD}2 0 obj\n<< /Type /XRef >>\nendobj\nstartxref\r\n{len(HEAD)}\r\n{tail}"
+    with http_server(site(pdf=(200, {}, body))) as (port, _):
+        failed, rows = run(tmp_path, port)
+    assert failed == [] and [r["blob_sha256"] for r in rows if r["kind"] == "contract_terms"] == [sha256(body)]
 
 
 @pytest.mark.parametrize("url", ["http://assets.kalshi.com/contract_terms/a.pdf", "https://assets.kalshi.com.evil.example/a.pdf", "https://assets.kalshi.com:444/a.pdf", "https://u" + "@assets.kalshi.com/a.pdf",
