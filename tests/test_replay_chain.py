@@ -3,12 +3,14 @@
 账户一侧用最薄的接入（预留即批准），风控与订单状态机合入后替换。金额取自 docs/replay-and-ledger.md 的手算样例 F1。
 """
 
+from dataclasses import replace
+
 import pytest
 from replay_stubs import ENV, MS, visible_books
 
 from kqr.book.types import Book as Depth
 from kqr.ledger.book import Book as Ledger
-from kqr.ledger.types import CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
+from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
@@ -18,7 +20,7 @@ from kqr.sim.venue import MarketRules, SimVenue
 
 TICKER = "KXSYN-A"
 REF = MarketRef(TICKER, "KXSYN", "KXSYN", 0, 1, "binary")
-FEE = FeeTerms("fee-1", "0.07", None, 0, None, "scenario")
+FEE = FeeTerms("fee-1", "0.07", "0", 0, None, "scenario")
 RULES = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 5000 * MS)
 CASH = 100_000_000
 
@@ -37,6 +39,10 @@ class LedgerAccount:
     def on_intents(self, intents, now_ns):
         ok, no = [], []
         for i in intents:
+            if isinstance(i, CancelRequested):
+                self.ledger.apply(i, now_ns)
+                ok.append(Submission(f"cancel:{i.intent_id}", (ENV, TICKER), i))
+                continue
             r = self.ledger.apply(Reserve(i, (FEE,), False, i.intent_id), now_ns)
             ok.append(Submission(i.intent_id, (ENV, i.market.ticker), i)) if r.status == "applied" else no.append((i.intent_id, r.reason))
         return GateResult(tuple(ok), tuple(no))
@@ -71,11 +77,11 @@ def intent(name="i1", count=400, tif="ioc"):
     return Intent(ENV, name, "fixed", REF, "yes", 5500, count, tif, 1000 * MS, 2000 * MS, ("synthetic",), None)
 
 
-def run(events, *intents, policy=TiePolicy.ADVERSE_FIRST):
+def run(events, *intents, policy=TiePolicy.ADVERSE_FIRST, later=None, gtc="reject", account=None):
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64}, "test")
-    strategy = FixedIntents({1000 * MS: intents}, cfg.decision_times()) if intents else NeverTrade()
-    account = LedgerAccount()
-    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C)
+    strategy = FixedIntents({1000 * MS: intents, **(later or {})}, cfg.decision_times()) if intents else NeverTrade()
+    account = account or LedgerAccount()
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc=gtc)
     r = replay(cfg, events, {"book": visible_books(events)}, strategy, venue, account)
     account.ledger.audit()
     return r, account.ledger, venue
@@ -134,3 +140,28 @@ def test_结果公布到资金到账之间资金不可用():
     _, ledger, _ = run(market(), intent())
     available = {ms: ledger.views[ms * MS] for ms in (1000, 2000, 7000, 8000)}
     assert available == {1000: CASH, 2000: CASH - 1_114_800, 7000: CASH - 1_114_800, 8000: CASH - 1_114_800 + 2_000_000}
+
+
+def test_挂单余量在撤单确认送达前一直冻结():
+    """3000 毫秒请求撤单，3050 到达交易所，3080 送达本方。请求发出不释放预留，确认送达才释放。"""
+
+    class Watch(LedgerAccount):
+        def on_report(self, report, now_ns):
+            before = self.ledger.shard(0).reserved_e6
+            super().on_report(report, now_ns)
+            moves.append((now_ns // MS, report.kind, before > 0, self.ledger.shard(0).reserved_e6 > 0))
+
+    moves = []
+    later = {3000 * MS: (CancelRequested(ENV, "i1", "user"),)}
+    order = replace(intent(tif="gtc"), valid_until_ns=4900 * MS)
+    _, ledger, venue = run(market(), order, later=later, gtc="rest", account=Watch())
+    assert moves == [(1080, "accepted", True, True), (1080, "fill", True, True), (1080, "rested", True, True), (3080, "closed", True, False)]
+    assert venue.record("i1").closed_at_ns == 3050 * MS and ledger.order("i1").cancel_requested
+    assert cash(ledger) == (CASH - 1_114_800 + 2_000_000, 0)
+
+
+def test_撤销已终结的委托不改变资金():
+    later = {3000 * MS: (CancelRequested(ENV, "i1", "user"),)}
+    r, ledger, _ = run(market(), intent(), later=later)
+    assert [t["report"]["kind"] for t in r.trace if t["type"] == "report"][-1] == "cancel_rejected"
+    assert cash(ledger) == (CASH - 1_114_800 + 2_000_000, 0)
