@@ -46,7 +46,7 @@ rebate         = precision 的整数倍，不超过 accumulator，且使净费�
 net_fee        = trade_fee + rounding_fee - rebate
 ```
 
-累积器按订单维护，跨 taker 与 maker 成交延续。`precision` 直接会员为 0.0001，非直接会员为 0.01。账户类别属于待验项，认证前必须由实际账单确认。
+累积器按订单维护，跨 taker 与 maker 成交延续。`precision` 直接会员为 0.0001，非直接会员为 0.01。负责人于 2026-12-31 确认账户类别为直接会员，默认用 0.0001；认证前仍须与一张真实账单核对，此前保留 `account_precision_unverified`。
 
 `quadratic` 模型费：`k × multiplier × C × P × (1−P)`。
 
@@ -59,7 +59,7 @@ net_fee        = trade_fee + rounding_fee - rebate
 | 系列乘数与类型 | 以 `/series`、`/series/fee_changes` 与事件覆盖为准 | KXBTC15M 与 KXHIGHNY 当前为 `quadratic`、乘数 1，实测 |
 | 2026-07-07 之前 | — | 无原文，标 `scenario`，不以现行费表认证旧收益 |
 | 特殊品种 | 费表中另列 | KXBTC15M、KXHIGH 系列不在特殊品种表中，适用默认乘数；其他系列逐一确认后才标 `verified` |
-| 账户舍入精度 | 直接会员 0.0001，否则 0.01 | **待验**，须由账户类别或真实账单确认。费表正文写明“费用加持仓成本”取整到 0.0001，附表示例却取整到 0.01，两者不能互证。官方舍入文档现写明：在官网或应用直接开立的个人账户为直接会员，通过接口交易亦同（[依据](https://docs.kalshi.com/getting_started/fee_rounding.md)） |
+| 账户舍入精度 | 直接会员 0.0001，否则 0.01 | 类别已由负责人确认为直接会员，取 0.0001；**真实账单待核对**。费表正文写明“费用加持仓成本”取整到 0.0001，附表示例却取整到 0.01，两者不能互证。官方舍入文档现写明：在官网或应用直接开立的个人账户为直接会员，通过接口交易亦同（[依据](https://docs.kalshi.com/getting_started/fee_rounding.md)） |
 | 返佣计划 | 不建模，不计入收益 | — |
 
 实现为 `src/kqr/ledger/fees.py`。费率由成交时刻所在的生效区间决定，费用类型或舍入规则不认识、该时刻没有版本，都算未知：不接受新意图，成交隔离，不当作零费用。
