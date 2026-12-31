@@ -73,6 +73,7 @@ class Kind(StrEnum):
     MARKET_OPEN = "market_open"
     MARKET_HALT = "market_halt"
     MARKET_CLOSE = "market_close"
+    MARKET_RULES = "market_rules"  # 该市场的规则（如收盘时刻）自此改变；内容由撮合按时刻查询，事件只负责叫醒它
     # 三个结算时刻分开；这四类只交给账户，不进入策略的可见状态
     RESULT = "result"
     FUNDS_AVAILABLE = "funds_available"
@@ -275,11 +276,13 @@ class Venue(Protocol):
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]: ...
 
     def next_deadline_ns(self) -> int | None:
-        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。"""
+        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。
+
+        可以只在该市场被调用时更新：规则改变须由 MARKET_RULES 事件告知。"""
         ...
 
     def on_time(self, at_ns: int) -> Sequence[Report]:
-        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。可能早于实际需要被调用，此时返回空。"""
+        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。没有到时的则返回空。"""
         ...
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:

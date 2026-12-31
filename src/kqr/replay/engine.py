@@ -122,7 +122,7 @@ class _Run:
         self.heap: list[tuple] = []
         self.order = self.sent = 0
         self.last_book: dict = {}
-        self.timers: set[int] = set()  # 已排定的挂单终结时刻
+        self.timers: list[int] = []  # 已排定的唤醒时刻，由晚到早；只有早于全部已排定的才新增
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
         self.digests = {name: Tally(rows) for name, rows in streams.items()}
@@ -197,18 +197,24 @@ class _Run:
                 raise ValueError(f"回报 {r.report_id} 的时刻与交易所线不符")
             self.sent += 1  # 只数已发生的回报，抖动因此与未来的输入无关
             self.push(at_ns + self.c.latency.report_ns + self.jitter("report", r.report_id, self.sent), DELIVERY, r)
+        self.arm(at_ns)
+
+    def arm(self, at_ns) -> None:
         due = self.venue.next_deadline_ns()
-        if due is not None and (due := max(due, at_ns)) not in self.timers:
-            self.timers.add(due)
-            self.push(due, TIMER, None)
+        if due is not None and (not self.timers or max(due, at_ns) < self.timers[-1]):
+            self.timers.append(max(due, at_ns))
+            self.push(self.timers[-1], TIMER, None)
 
     def timer(self, at_ns, _) -> None:
-        """没有新行情或新请求时，挂单也须按时终结，否则预留一直不释放。"""
+        """没有新行情或新请求时，挂单也须按时终结，否则预留一直不释放。原挂单已撤或已改期的，只重新排定。"""
+        self.timers.pop()
+        due = self.venue.next_deadline_ns()
+        if due is None or due > at_ns:
+            return self.arm(at_ns)
         reports = self.venue.on_time(at_ns)
         due = self.venue.next_deadline_ns()
         if due is not None and due <= at_ns:
             raise ValueError(f"挂单在 {due} 应已终结，撮合没有处理")
-        self.timers.discard(at_ns)
         self.reports(reports, at_ns)
 
     # 本方

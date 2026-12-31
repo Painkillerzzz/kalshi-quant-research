@@ -476,7 +476,7 @@ def test_决策之前到达的委托被拒且不留痕_决策时刻起正常评�
 
 def snapshot_state(v):
     markets = {t: vars(m) | {"consumed": vars(m.consumed)} for t, m in v._markets.items()}
-    return copy.deepcopy((v._now, markets, v._records, v._report_count, v._exec_seq))
+    return copy.deepcopy((v._now, markets, v._records, v._report_count, v._exec_seq, v.next_deadline_ns()))
 
 
 def test_时间倒退时提交与试算都被拒_当前时刻可重复试算且不改状态():
@@ -669,17 +669,53 @@ def test_收盘延后则到时不终结_并改到新的时刻():
     assert closed(v.on_time(800)) == ("cancelled", 200)
 
 
-def test_收盘提前自下一次调用起生效():
-    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=800 if at < 400 else 300))
+def rules_changed(seq, entity=E):
+    return event(Kind.MARKET_RULES, seq, entity=entity)
+
+
+@pytest.mark.parametrize("new_close, due", [(300, 450), (600, 600), (850, 850)])
+def test_规则变更事件使新的收盘时刻立即生效(new_close, due):
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=800 if at < 400 else new_close))
     assert v.next_deadline_ns() == 800
-    v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)  # 别的市场的行情也算一次调用
-    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200)
+    out = v.on_event(rules_changed(450), 450)
+    if due == 450:  # 新的收盘时刻已过：当场终结
+        assert closed(out) == ("cancelled", 200)
+    else:
+        assert out == () and v.next_deadline_ns() == due and closed(v.on_time(due)) == ("cancelled", 200)
+    assert v.next_deadline_ns() is None and not v.record("o1").maker_unmodeled
 
 
-def test_规则查不到按立即收盘():
-    v = resting(lambda t, at: RULES if at < 400 else None)
+def test_没有变更事件时提前的收盘自该市场的下一次调用起生效_其他市场的行情不算():
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=800 if at < 400 else 300))
     v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)
-    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200) and v.next_deadline_ns() is None
+    assert v.next_deadline_ns() == 800
+    assert closed(v.on_event(event(Kind.TRADE, 460), 460)) == ("cancelled", 200)
+
+
+def test_规则变更后查不到规则按立即收盘():
+    v = resting(lambda t, at: RULES if at < 400 else None)
+    assert closed(v.on_event(rules_changed(450), 450)) == ("cancelled", 200) and v.next_deadline_ns() is None
+
+
+def test_规则只为被调用或到时的市场查询():
+    asked = []
+    v = resting(lambda t, at: asked.append((t, at)) or (RULES if t == T else dataclasses.replace(RULES, close_ns=300)))
+    v.on_event(book(6, asks=F1, entity=("synthetic", "SYN-B")), 6)
+    v.on_submission(order("b", tif="gtc", ticker="SYN-B"), 7)
+    asked.clear()
+    v.on_event(book(8, asks=F1, entity=("synthetic", "SYN-C")), 8)
+    assert v.next_deadline_ns() == 300 and v.on_time(299) == () and asked == []
+    assert [r.body.intent_id for r in v.on_time(300)] == ["b"] and asked == [("SYN-B", 300)]
+    assert v.record("o1").open_e2 == 200 and v.next_deadline_ns() == 901
+
+
+def test_撤单后终结时刻改为其余挂单的最早者():
+    v = resting(lambda t, at: RULES, order("a", tif="gtc", until=700), order("b", tif="gtc", limit=5300, until=800))
+    assert v.next_deadline_ns() == 701
+    v.on_submission(cancel("a"), 10)
+    assert v.next_deadline_ns() == 801 and v.on_time(701) == ()
+    v.on_submission(cancel("b", "c2"), 702)
+    assert v.next_deadline_ns() is None and v.on_time(801) == ()
 
 
 def test_一个市场规则非法时其他市场也不先被终结():
@@ -688,7 +724,7 @@ def test_一个市场规则非法时其他市场也不先被终结():
     v.on_event(book(6, asks=F1, entity=("synthetic", "SYN-B")), 6)
     v.on_submission(order("b", tif="gtc", ticker="SYN-B"), 7)
     before, broken[0] = snapshot_state(v), True
-    for call in (v.next_deadline_ns, lambda: v.on_time(901), lambda: v.on_time(True)):
+    for call in (lambda: v.on_time(901), lambda: v.on_time(True)):
         with pytest.raises(ValueError):
             call()
     assert snapshot_state(v) == before
