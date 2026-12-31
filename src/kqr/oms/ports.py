@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from kqr.ledger.types import Fill, Intent
+from kqr.ledger.types import Fill, Intent, MarketRef
 
 # 仓库里没有真实网关，所以真实环境在这一层就拒绝
 LOCAL_ENVIRONMENTS = frozenset({"synthetic", "paper", "replay"})
@@ -36,7 +36,7 @@ class Account(Protocol):
 
     def cancel_requested(self, intent_id: str, evidence_id: str, at_ns: int) -> None: ...
 
-    def book(self, fill: Fill, at_ns: int) -> str | None:
+    def book(self, fill: Fill, market: MarketRef, at_ns: int) -> str | None:
         """入账。返回 None 表示已入账，否则为未入账原因。OMS 不会重复送入，账本若认为重复，说明标识撞了，也须给出原因。"""
 
     def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> str | None:

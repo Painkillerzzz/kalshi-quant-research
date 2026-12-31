@@ -159,7 +159,7 @@ class FakeAccount:
     def cancel_requested(self, intent_id, evidence_id, at_ns):
         assert self.db.in_transaction
 
-    def book(self, fill, at_ns):
+    def book(self, fill, market, at_ns):
         assert self.db.in_transaction
         if self.fail_booking:
             return self.fail_booking

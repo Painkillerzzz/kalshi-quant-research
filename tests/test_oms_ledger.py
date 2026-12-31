@@ -5,7 +5,10 @@ import dataclasses
 import pytest
 
 from kqr.book.types import Book as Depth
-from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, Intent, MarketRef, OrderClosed, Reviewed, SettlementPaid
+from kqr.catalog.fees import FeeTable
+from kqr.catalog.types import FeeVersion
+from kqr.core.visibility import Answer
+from kqr.ledger.types import CancelRequested, CashMove, Determination, Fill, Intent, MarketRef, OrderClosed, Reviewed, SettlementPaid
 from kqr.oms.engine import LIVE, Oms, Refused, Timing
 from kqr.oms.ledger_account import LedgerAccount
 from kqr.oms.ports import AccountFailed, Scopes, VenueOrder
@@ -18,11 +21,25 @@ from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules, Note, SimVenue
 from oms_fakes import NS, LocalVenue, intent, scopes
+from test_fees import SCHEDULE, T0, H, Polls
 from test_oms import World
 from replay_stubs import ENV, MS, visible_books
 
-FREE = FeeTerms("free", "0", "0", 0, None, "scenario")
-FEE = FeeTerms("fee-1", "0.07", "0", 0, None, "scenario")
+
+class Fixed:
+    """自始就知道、永不变化的合成费率。"""
+
+    def __init__(self, taker):
+        self.taker, self.known = taker, True
+
+    def fee_as_of(self, environment, series, event, trade_ns, known_ns):
+        if not self.known:
+            return Answer(reason="not_yet_available")
+        version = FeeVersion("fee-" + self.taker, "series", series, "quadratic", "1", self.taker, "0", "0", 0, None, "order_accumulator_v1", None,
+                             "https://example.invalid/fees", "scenario", "synthetic")
+        return Answer(version, evidence_id="fees:0", available_at_ns=0, tier="V1")
+
+
 CASH, TICKER = 100_000_000, "KXSYN-A"
 RULES = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 5000 * MS)
 SOURCES = {"fees": "fee-1", "scopes": "synthetic"}
@@ -38,14 +55,18 @@ def config(**limits):
 class LedgerWorld(World):
     """与 test_oms 相同的场景，换成正式账本。交易所替身每张收 1 美分，这里改为零费用。"""
 
-    fee, overrides = FREE, {}
+    overrides = {}
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.fees = Fixed("0")
 
     def start(self, sync=True):
         if self.oms:
             self.oms.close()
 
         def account(db):
-            self.accounts.append(LedgerAccount(db, ENV, lambda ticker, at: self.fee, precision_e6=100, precision_verified=False))
+            self.accounts.append(LedgerAccount(db, ENV, self.fees, fee_environment=ENV, precision_e6=100, precision_verified=False))
             return self.accounts[-1]
 
         self.oms = Oms(self.path / "oms.db", environment=ENV, account="SYN", venue=self.venue, open_account=account, scopes=scopes,
@@ -88,16 +109,20 @@ def test_cancel_race_with_real_ledger(w):
 
 
 def test_unknown_fee_refuses_before_sending(w):
-    w.fee = None
+    w.fees.known = False
     assert w.oms.submit(intent()).reason == "fee_unknown" and w.venue.submits == []
 
 
 def test_fill_without_fee_is_held_then_booked_once_known(w):
     w.venue.depth["SYN-A"] = 0
     w.oms.submit(intent(tif="gtc"))
-    w.fee = None
+    w.fees.known = False
     w.oms.on_fills([w.venue.trade("X1", 400)])
     assert w.alerts() == ["fill_not_booked"] and w.oms.order("i1").booked_e2 == 0
+    w.fees.known = True
+    for _ in range(2):
+        w.oms.sync()
+    assert w.oms.order("i1").booked_e2 == 400 and w.accounts[-1].positions() == {"SYN-A": 400}
 
 
 def test_rollback_reopens_the_ledger(w, monkeypatch):
@@ -194,7 +219,7 @@ def make(tmp_path):
         path.mkdir()
         cls = ReplayAccount if watch is None else type("Watch", (ReplayAccount,), {"on_report": watch})
         opened.append(cls(
-            path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fee_at=lambda ticker, at: FEE, precision_e6=100,
+            path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fees=Fixed("0.07"), fee_environment=ENV, precision_e6=100,
             precision_verified=False, sources=SOURCES, scopes=lambda t: Scopes("KXSYN", None, "SYN-U"), risk=config(**limits), start_ns=0,
         ))
         return opened[-1]
@@ -327,7 +352,7 @@ def test_replay_inputs_must_carry_versions(tmp_path, sources, custom):
     """费率、分组与自定义估值会改变结果，须有版本写入运行清单。"""
     with pytest.raises(ValueError, match="版本"):
         ReplayAccount(
-            tmp_path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fee_at=lambda ticker, at: FEE, precision_e6=100,
+            tmp_path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fees=Fixed("0.07"), fee_environment=ENV, precision_e6=100,
             precision_verified=False, sources=sources, scopes=lambda t: None, risk=config(), start_ns=0, pnl_e6=(lambda me: 0) if custom else None,
         )
 
@@ -492,3 +517,143 @@ def test_adjustment_counts_as_profit_or_loss(make):
     account = make(daily_loss_e6=1_000_000)
     account.on_account_event(event(1, 900, 900, Kind.FUNDS_AVAILABLE, CashMove(ENV, "a", "adjustment", 0, -1_000_000, "x")), 900 * MS)
     assert account.on_intents((chain_intent(),), 1000 * MS).rejections == (("i1", "limit:daily_loss_e6"),)
+
+
+# ---- 费率的决策时点与证据（G6-OMS-05）----
+
+SEE = T0 + 2 * H  # 决策时刻
+CUT, HIKE = ("a", "quadratic", 0.5, 3 * H), ("a", "quadratic", 2, 3 * H)
+
+
+@pytest.fixture
+def desk(tmp_path):
+    """按给定的公告历史开一个回放账户。"""
+    opened = []
+
+    def build(query, **limits):
+        path = tmp_path / f"desk{len(opened)}"
+        path.mkdir()
+        opened.append(ReplayAccount(
+            path / "oms.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fees=query if hasattr(query, "fee_as_of") else FeeTable(query.rows, SCHEDULE),
+            fee_environment=ENV, precision_e6=100, precision_verified=False, sources=SOURCES, scopes=lambda t: Scopes("SYN-E", None, "SYN-U"),
+            risk=config(**limits), start_ns=T0, allow_reduce=True,
+        ))
+        return opened[-1]
+
+    yield build
+    for account in opened:
+        account.close()
+
+
+def order_at(name="i1", decided=SEE, **patch):
+    ref = MarketRef("SYN-E-A", "SYN-E", "SYN", 0, 1, "binary_1usd")
+    return Intent(ENV, name, "fixed", ref, "yes", 5500, 400, "ioc", decided, decided + 2 * H, ("synthetic",), None, **patch)
+
+
+def fill_at(account, exec_ns, seen_ns, name="i1", fill_id="f1"):
+    body = Fill(ENV, fill_id, name, "SYN-E-A", "yes", 5500, 400, "taker", exec_ns, 1, "trade")
+    account.on_report(Report("r-" + fill_id, name, (ENV, "SYN-E-A"), exec_ns, "fill", body), seen_ns)
+
+
+def decisions(account):
+    return [r for r in account.oms.store.db.execute("SELECT * FROM oms_events WHERE at_ns <= ? ORDER BY seq", (SEE,)) if r[3] != "configured"]
+
+
+@pytest.mark.parametrize("change,rate", [(CUT, 0.5), (HIKE, 2)])
+def test_later_announcement_never_changes_an_earlier_decision(desk, change, rate):
+    """同一历史前缀，后缀分别为无变化与决策后公布的降费、升费：决策、批准数量、冻结与证据逐条相同；成交时才用新费率。"""
+    tight = {"order_e6": 1_500_000}  # 让限额起作用，批准数量取决于费率
+    plain = desk(Polls().quiet(H), **tight)
+    later = desk(Polls().quiet(H).quiet(2 * H + 1, change), **tight)
+    gates = [a.on_intents((order_at(),), SEE) for a in (plain, later)]
+    assert gates[0] == gates[1] and 0 < gates[0].submissions[0].body.count_e2 < 400
+    assert decisions(plain) == decisions(later)
+    assert plain.ledger.order("i1") == later.ledger.order("i1") and plain.ledger.entries == later.ledger.entries
+    assert plain.fee_evidence() == later.fee_evidence() and [e["evidence_id"] for e in plain.fee_evidence()] == ["r0"]
+
+    late = desk(Polls().quiet(H).quiet(2 * H + 1, change))
+    late.on_intents((order_at(),), SEE)
+    fill_at(late, T0 + 3 * H, T0 + 3 * H)  # 恰在生效时刻成交，归新费率
+    assert late.ledger.postings()["f1"].trade_fee_e6 == 69_300 * rate
+    reserve, fill = late.fee_evidence()
+    assert (reserve["used_for"], fill["used_for"], fill["ref"]) == ("reserve", "fill", "f1")
+    assert reserve["available_at_ns"] <= reserve["known_as_of_ns"] == SEE < fill["available_at_ns"] <= fill["known_as_of_ns"] == T0 + 3 * H
+    codes = {i.code for i in late.ledger.incidents()}
+    assert codes == ({"fee_above_reserved"} if rate > 1 else {"fee_version_changed"})
+    again = late.on_intents((order_at("i2", T0 + 3 * H + 1),), T0 + 3 * H + 1)  # 前提已不成立，复核前不得加仓
+    assert again.submissions == () and again.rejections[0][1].startswith("account:")
+
+
+def test_fill_uses_what_was_known_when_it_arrived(desk):
+    """变更在生效后才获知：先送达的成交按当时所知入账，后送达的按新费率。"""
+    polls = Polls().quiet(H).quiet(3 * H + 10, CUT)
+    fees = []
+    for seen in (T0 + 3 * H + 5, T0 + 3 * H + 20):
+        account = desk(polls)
+        account.on_intents((order_at(),), SEE)
+        fill_at(account, T0 + 3 * H + 1, seen)
+        fees.append(account.ledger.postings()["f1"].trade_fee_e6)
+        assert account.fee_evidence()[-1]["known_as_of_ns"] == seen
+    assert fees == [69_300, 34_650]
+
+
+def test_doubtful_fee_is_kept_as_scenario_and_never_certified(desk):
+    account = desk(FeeTable(Polls().quiet(H).rows, dataclasses.replace(SCHEDULE, confirmed_series=frozenset())))
+    account.on_intents((order_at(),), SEE)
+    (row,) = account.fee_evidence()
+    assert (row["status"], row["status_reason"]) == ("scenario", "series_not_confirmed")
+    assert any(i.startswith("scenario_fee") for i in account.ledger.certification_issues())
+
+
+@pytest.mark.parametrize("wrong", [
+    {"evidence_id": None}, {"evidence_id": ""}, {"available_at_ns": None}, {"available_at_ns": SEE + 1},
+    {"scope_ticker": "OTHER"}, {"scope": "event"}, {"effective_from_ns": SEE + 1}, {"effective_to_ns": SEE},
+])
+def test_unsound_fee_answer_is_treated_as_unknown(desk, wrong):
+    """无证据、晚一纳秒才可知、不属于该市场、不覆盖该时刻：不预留、不入账，成交留待处理。"""
+    table, broken = FeeTable(Polls().quiet(H).rows, SCHEDULE), [True]
+
+    class Query:
+        def fee_as_of(self, *args):
+            answer = table.fee_as_of(*args)
+            if not broken[0]:
+                return answer
+            of_version = {k: v for k, v in wrong.items() if hasattr(answer.value, k)}
+            return dataclasses.replace(answer, value=dataclasses.replace(answer.value, **of_version), **{k: v for k, v in wrong.items() if k not in of_version})
+
+    account = desk(Query())
+    gate = account.on_intents((order_at(),), SEE)
+    assert gate.submissions == () and gate.rejections == (("i1", "fee_unknown"),)
+    assert account.ledger.shard(0).reserved_e6 == 0 and account.fee_evidence() == []
+
+    broken[0] = False
+    account.on_intents((order_at("i2"),), SEE)
+    held = account.oms.account.reserved_e6("i2")
+    broken[0] = True
+    fill_at(account, SEE, SEE, "i2")
+    assert account.ledger.positions() == {} and account.oms.account.reserved_e6("i2") == held > 0
+    assert [a["kind"] for a in account.oms.alerts().values()] == ["fill_not_booked"] and len(account.fee_evidence()) == 1
+
+
+def test_same_version_from_another_announcement_keeps_its_own_evidence(desk):
+    other = Polls().quiet(H)
+    other.rows = [r | {"raw_ref": "other-" + r["raw_ref"]} for r in other.rows]
+    a, b = desk(Polls().quiet(H)), desk(other)
+    for account in (a, b):
+        account.on_intents((order_at(),), SEE)
+    (x,), (y,) = a.fee_evidence(), b.fee_evidence()
+    assert x["fee_version_id"] == y["fee_version_id"] and x["evidence_id"] != y["evidence_id"]
+    assert a.ledger.order("i1") == b.ledger.order("i1")
+
+
+def test_fee_evidence_survives_restart_and_rolls_back_with_its_reservation(w, monkeypatch):
+    w.oms.submit(intent())
+    w.oms.on_fills(w.venue.fills())
+    kept = w.accounts[-1].fee_evidence()
+    assert [(e["used_for"], e["intent_id"]) for e in kept] == [("reserve", "i1"), ("fill", "i1")]
+    w.start()
+    assert w.accounts[-1].fee_evidence() == kept
+    monkeypatch.setattr(w.oms, "_save", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        w.oms.submit(intent("i2"))
+    assert w.accounts[-1].fee_evidence() == kept

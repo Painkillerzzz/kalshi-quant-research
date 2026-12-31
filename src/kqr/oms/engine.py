@@ -32,6 +32,11 @@ RESTING = frozenset({"OPEN", "PARTIAL"})
 ENDED = frozenset({"CLOSING", "FILLED", "CANCELED"})
 
 AMBIGUOUS_CODES = frozenset({"order_in_progress", "order_already_exists"})
+ALERT_KINDS = frozenset({
+    "unknown_order", "unknown_order_overdue", "fills_missing", "cancel_unconfirmed", "duplicate_external_order", "order_resurfaced", "order_mismatch",
+    "foreign_order", "fill_unmatched", "fill_invalid", "fill_conflict", "fill_not_booked", "fill_after_close", "ledger_rejected", "ledger_failed",
+    "reconcile_mismatch", "daily_loss", "drawdown", "manual_halt",
+})  # 看板等下游据此核对，不得只认其中一部分
 SELF_CLOSING = frozenset({"unknown_order", "fills_missing", "cancel_unconfirmed"})  # 查证后自动解除，不接受人工解除
 
 
@@ -465,7 +470,7 @@ class Oms:
         ):
             self._hold(fill, "held", "fill_invalid", "contradicts_order", intent_id)
             return
-        if problem := self.account.book(entry, self.clock()):
+        if problem := self.account.book(entry, intent.market, self.clock()):
             self._hold(fill, "held", "fill_not_booked", problem, intent_id)
             return
         self.store.put_fill(*key, "booked", body)

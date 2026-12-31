@@ -7,8 +7,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from kqr.catalog.types import FeeQuery
 from kqr.ledger.book import Book
-from kqr.ledger.types import CancelRequested, CashMove, FeeTerms, Fill, OrderClosed
+from kqr.ledger.types import CancelRequested, CashMove, Fill, OrderClosed
 from kqr.oms.engine import LIVE, Oms, Timing
 from kqr.oms.ledger_account import LedgerAccount
 from kqr.oms.ports import Scopes, VenueFill, VenueOrder
@@ -50,7 +51,7 @@ class ReplayAccount:
     `sources` 给出费率（fees）、分组（scopes）与自定义估值（valuation）的版本，写入运行清单。
     """
 
-    def __init__(self, path: Path, *, environment: str, account: str, cash_e6: dict[int, int], fee_at: Callable[[str, int], FeeTerms | None],
+    def __init__(self, path: Path, *, environment: str, account: str, cash_e6: dict[int, int], fees: FeeQuery, fee_environment: str,
                  precision_e6: int, precision_verified: bool, sources: Mapping[str, str], scopes: Callable[[str], Scopes | None], risk: RiskConfig, start_ns: int,
                  allow_reduce: bool = False, pnl_e6: Callable[["ReplayAccount"], int | None] | None = None):
         if path.exists():
@@ -60,7 +61,7 @@ class ReplayAccount:
             raise ValueError(f"须给出 {sorted(needed)} 的版本")
         self._now, self._environment, self._allow_reduce, self._cancels = start_ns, environment, allow_reduce, 0
         self.config = {
-            "cash_e6": {str(k): v for k, v in sorted(cash_e6.items())}, "precision_e6": precision_e6, "precision_verified": precision_verified,
+            "cash_e6": {str(k): v for k, v in sorted(cash_e6.items())}, "precision_e6": precision_e6, "precision_verified": precision_verified, "fee_environment": fee_environment,
             "allow_reduce": allow_reduce, "sources": dict(sorted(sources.items())), "valuation": "cash_less_external_flow" if pnl_e6 is None else "custom",
             "risk": {"digest": risk.digest, "limits": dict(sorted(risk.limits.items())), "allow_resting": risk.allow_resting,
                      "timezone": str(risk.timezone), "environments": sorted(risk.environments)},
@@ -68,7 +69,7 @@ class ReplayAccount:
         value = pnl_e6 or (lambda me: sum(me.ledger.cash_totals().values()) - me.external_flow_e6)
         self.oms = Oms(
             path, environment=environment, account=account, venue=_Undelivered(environment, cash_e6),
-            open_account=lambda db: LedgerAccount(db, environment, fee_at, precision_e6=precision_e6, precision_verified=precision_verified),
+            open_account=lambda db: LedgerAccount(db, environment, fees, fee_environment=fee_environment, precision_e6=precision_e6, precision_verified=precision_verified),
             scopes=scopes, risk=risk, pnl_e6=lambda: value(self), clock=lambda: self._now, timing=Timing(0, 0),
         )
         try:
@@ -90,6 +91,10 @@ class ReplayAccount:
     def external_flow_e6(self) -> int:
         """累计外部净流入，取自账本科目，含初始入金。重复送达只计一次；调整（adjustment）属于损益，不在其内。"""
         return -self.ledger.balance("external_flow")
+
+    def fee_evidence(self) -> list[dict]:
+        """每次预留与每笔成交所用的费率公告，随运行结果一并留存。"""
+        return self.oms.account.fee_evidence()
 
     def close(self) -> None:
         self.oms.close()

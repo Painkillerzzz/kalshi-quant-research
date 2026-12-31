@@ -1,10 +1,13 @@
 """独立复查发现的缺陷，每项一个可复现场景。"""
 
+import ast
 import dataclasses
 import sqlite3
+from pathlib import Path
 
 import pytest
 
+from kqr.oms import engine
 from kqr.oms.engine import Refused
 from kqr.oms.ports import AccountFailed, VenueFill, VenueOrder, VenueRejected
 from kqr.oms.risk import RiskConfig
@@ -432,3 +435,14 @@ def test_failed_cancel_requires_a_fresh_sync(w):
     w.oms.tick()
     assert w.alerts() == [] and w.oms.submit(intent("i2")).reason == "not_synced"
     assert w.oms.sync() == [] and w.oms.submit(intent("i3", count_e2=100)).state != "REFUSED"
+
+
+def test_every_alert_kind_is_listed_and_documented():
+    """看板按 ALERT_KINDS 核对；源码新增告警而未登记、文档未说明时失败。"""
+    source = Path(engine.__file__).read_text()
+    calls = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("_alert", "_hold")]
+    used = {c.value for n in calls for a in n.args for c in ast.walk(a) if isinstance(c, ast.Constant) and c.value in engine.ALERT_KINDS}
+    literal = {n.args[0].value for n in calls if n.func.attr == "_alert" and isinstance(n.args[0], ast.Constant)}
+    table = (Path(__file__).parents[1] / "docs/oms.md").read_text().split("| 告警 |")[1]
+    assert literal <= engine.ALERT_KINDS and used | {"daily_loss", "drawdown"} == engine.ALERT_KINDS
+    assert engine.SELF_CLOSING < engine.ALERT_KINDS and all(f"`{k}`" in table for k in engine.ALERT_KINDS)
