@@ -215,3 +215,26 @@ def test_g1_44b_plan_with_a_source_needs_its_digest(tmp_path):
     assert build(tmp_path / "live", plan)["plan"]["source"] == plan["source"]
     by_hand = {k: v for k, v in bare.items() if k != "source"}
     assert build(tmp_path / "live", by_hand)["plan"]["source"] is None
+
+
+@pytest.mark.parametrize("stamp", [True, False], ids=["有发出时刻", "缺发出时刻"])
+def test_same_ticker_on_several_pages_while_the_cutoff_moves(tmp_path, stamp):
+    """采集期间 cutoff 移动，市场从实时侧第二页迁到历史侧第二页并改了时间：分母中只有一份，取后读的，两处原文都可追；缺发出时刻的不升级为已证明。
+
+    同一侧两页出现同一市场时取后读的一页；若重复的恰是首页第一个市场，则可能是游标失效后又从头翻起，整次采集不用。
+    """
+    moved = ("2030-01-01T00:00:00Z", "2030-01-01T01:00:00Z")
+    early = row("SYN-A", "10:00", "10:12")
+    records = paged(tmp_path / "ok", [(None, [B], "x"), ("x", [C, A], "")], [(None, [D], "y"), ("y", [early], "")], stamp=stamp, cutoffs=moved)
+    plan = make_plan(records, ["SYN"], START, END)
+    assert plan["markets"] == {"SYN-A": [[START, START + 12 * MIN]], **{f"SYN-{n}": [[START, START + 30 * MIN]] for n in "BCD"}}
+    source, (conflict,) = plan["source"]["series"]["SYN"], plan["source"]["conflicts"]
+    assert source["cutoff_moved"] and source["start_proven"] is stamp
+    raws = {r["raw_ref"]: r["raw"] for r in records()}
+    for side, pages in source["pages"].items():
+        assert len(pages) == 2 and conflict[side]["raw_ref"] == pages[1] and "SYN-A" in raws[pages[1]] and "SYN-A" not in raws[pages[0]]
+    again = make_plan(paged(tmp_path / "again", [(None, [B, A], "x"), ("x", [early, C], "")], stamp=stamp, cutoffs=moved), ["SYN"], START, END)
+    assert again["markets"] == {"SYN-A": [[START, START + 12 * MIN]], **{f"SYN-{n}": [[START, START + 30 * MIN]] for n in "BC"}}
+    assert again["source"]["series"]["SYN"]["start_proven"] is stamp
+    with pytest.raises(PlanRefused):
+        make_plan(paged(tmp_path / "twice", [(None, [A, B], "x"), ("x", [early, C], "")], stamp=stamp, cutoffs=moved), ["SYN"], START, END)

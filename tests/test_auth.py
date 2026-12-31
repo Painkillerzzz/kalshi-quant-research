@@ -33,6 +33,7 @@ from kqr.ingest.rest import WS_PATH, Endpoint, ReadClient, RequestRefused
 from kqr.ingest.scopes import ScopeRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed, load_segment
 from kqr.ingest.ws import CaptureStopped, Recorder
+from kqr.standard.continuity import Continuity
 from kqr.standard.quality import quality_report
 
 KEY_ID = "synthetic-key-0001"
@@ -281,6 +282,63 @@ def test_handshake_is_signed_fresh_each_time_and_nothing_secret_is_stored(tmp_pa
     assert "asyncio" in {x.name for x in caplog.records}  # 调试日志确实开着
     assert not [x for x in secrets if x.encode() in stored or x in logged]
     assert "KALSHI-ACCESS" not in logged and b"KALSHI-ACCESS" not in stored
+
+
+def test_bad_frame_while_degraded_then_reconnect(tmp_path, keys, caplog, capsys):
+    """成交频道降级期间收到一条坏帧，随后断线重连：只有那一帧不可读，盘口在两条连接上各恢复一次，签名头不进日志。"""
+    caplog.set_level(logging.DEBUG)
+    ex, data, bad = Exchange(), tmp_path / "data", '{"type": "trade", "x": 1e99999999999999999999}'
+
+    async def quotes(ws):
+        first, seq = len(ex.shakes) == 1, 0
+        async for text in ws:
+            c = json.loads(text)
+            name = c["params"].get("channels", [None])[0]
+            if name == "trade" and first:
+                await ws.send(json.dumps({"id": c["id"], "type": "error", "msg": {"code": 1}}))
+                await ws.send(bad)
+                continue
+            if name:
+                await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": name, "sid": c["id"]}}))
+                book = c["id"] if name == "orderbook_delta" else None
+            if name in (None, "orderbook_delta"):
+                sid = book if name else sid
+                seq += 1
+                await ws.send(json.dumps(snapshot(seq, "SYN-A", sid)))
+                if first and name is None:  # 坏帧之后的补取
+                    await asyncio.sleep(0.1)
+                    return await ws.close()
+
+    ex.quotes = quotes
+
+    async def go():
+        async with ex.serving() as port:
+            c = await proven(port, load_signer(keys()))
+            with SegmentStore(data, environment="synthetic") as s:
+                r = Recorder(s, ["SYN-A"], client=c, subscription_id="a", **FAST)
+                task = asyncio.ensure_future(r.run())
+                await until(lambda: len(ex.shakes) == 2 and r._recovered and not r._down)
+                await asyncio.sleep(0.1)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(go())
+    rows = list(SegmentReader(data).records())
+    state = Continuity(["SYN-A"], rows[0]["received_at_ns"])
+    healthy = []  # 每次由无簿变为有簿时所在的连接
+    for r in rows:
+        had = state.markets["SYN-A"].book is not None
+        state.feed(r)
+        if not had and state.markets["SYN-A"].book is not None:
+            healthy.append(r["connection_instance_id"])
+    opened_ = [r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"]
+    assert len(opened_) == 2 and healthy == [opened_[0], opened_[0], opened_[1]]  # 首次建簿、坏帧后补取、重连后
+    assert [r["raw"] for r in rows if r["kind"] == "ws_frame" and r["raw"] == bad] == [bad]
+    assert [a["reason"] for a in state.quarantine] == ["unreadable_frame"]
+    assert [r["event"] for r in rows if r["kind"] == "ws_event" and r["event"].startswith("channel_")] == ["channel_degraded"]
+    assert [x["alert"] for x in notices(capsys)] == ["channel_degraded"]
+    logged = " ".join(x.getMessage() for x in caplog.records if x.name != "websockets.server")
+    assert "KALSHI-ACCESS" not in logged and not [h for h in ex.shakes if h["KALSHI-ACCESS-SIGNATURE"] in logged]
 
 
 def test_no_connection_without_proof(tmp_path, keys):
