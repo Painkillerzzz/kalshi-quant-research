@@ -85,9 +85,17 @@ class BookView(Protocol):
 
 
 def taker_volume_e2(trades: Iterable[PublicTrade]) -> dict[str, int]:
-    """主动成交量，按主动方得到的方向分列。大宗不计。"""
-    out = {"yes": 0, "no": 0}
+    """主动成交量，按主动方得到的方向分列。大宗不计。
+
+    trades_as_of 已保证编号唯一且无争议。这里仍按编号核对，以免调用方拼接多次查询时重复计量：
+    同编号同内容只计一次，同编号不同内容不计。
+    """
+    contents = {}
     for t in trades:
-        if not t.is_block_trade:
-            out[t.taker_outcome_side] += t.count_e2
+        contents.setdefault(t.trade_id, set()).add((t.market, t.yes_price_e4, t.count_e2, t.taker_outcome_side, t.is_block_trade, t.trade_time_ms))
+    out = {"yes": 0, "no": 0}
+    for seen in contents.values():
+        if len(seen) == 1:
+            _, _, count, side, block, _ = next(iter(seen))
+            out[side] += 0 if block else count
     return out
