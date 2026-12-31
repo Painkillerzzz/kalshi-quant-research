@@ -128,15 +128,23 @@ def _changed(rows: list[dict]) -> bool:
     return False
 
 
+def _real_version(v: str | None) -> bool:
+    """S3 在未启用或暂停版本控制时返回字面值 null，同键的 null 版本可以被覆盖，不能作证。"""
+    return v is not None and re.fullmatch(r"[\x21-\x7e]+", v) is not None and v.lower() != "null"
+
+
+def _strong_etag(v: str | None) -> bool:
+    """RFC 9110 的强实体标签：带双引号、不含空白与引号。空标签虽合法但不携带信息，一并排除。"""
+    return v is not None and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]+"', v) is not None
+
+
 def _unproven(rows: list[dict]) -> bool:
-    """同一对象的多个分段必须都带有相同的版本号或强 ETag。Last-Modified 精度只到秒，不能作证。"""
+    """同一对象的多个分段必须共有真实版本号或合法强 ETag。Last-Modified 精度只到秒，不能作证。"""
     for path in {r["path"] for r in rows}:
         same = [r for r in rows if r["path"] == path]
-        if len(same) < 2:
-            continue
-        versions, etags = {r["object_version"] for r in same}, {r["etag"] for r in same}
-        strong = len(etags) == 1 and None not in etags and not next(iter(etags)).startswith("W/")
-        if not strong and (len(versions) != 1 or None in versions):
+        if len(same) > 1 and not any(
+            len({r[k] for r in same}) == 1 and genuine(same[0][k]) for k, genuine in (("object_version", _real_version), ("etag", _strong_etag))
+        ):
             return True
     return False
 

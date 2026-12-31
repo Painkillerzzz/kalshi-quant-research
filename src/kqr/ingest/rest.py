@@ -97,9 +97,10 @@ class ReadClient:
     def get(self, path: str, params: dict | None = None) -> Response:
         if not PUBLIC_PATHS.fullmatch(path) or "/." in path:
             raise RequestRefused("路径不在公开数据白名单")
-        if self.signer and self._proof != (self.signer, self.endpoint):
+        signer, endpoint = self.signer, self.endpoint  # 整次请求固定，重试期间更换配置不影响它
+        if signer and self._proof != (signer, endpoint):
             raise RequestRefused("密钥权限尚未证明，不签名发送请求")
-        return self._get(path, params)
+        return self._get(path, params, signer, endpoint)
 
     def require_read_only(self) -> None:
         """认证启动前调用，也是证明之前唯一允许签名的请求。请求失败或证明不完整一律拒绝。"""
@@ -108,17 +109,17 @@ class ReadClient:
             raise ScopeRefused("未配置签名身份")
         subject = (self.signer, self.endpoint)
         try:
-            payload = self._get(KEYS_PATH, None).json()
+            payload = self._get(KEYS_PATH, None, *subject).json()
         except (RequestFailed, ValueError):
             raise ScopeRefused("无法取得权限证明") from None
-        require_read_only(payload, self.signer.key_id)
+        require_read_only(payload, subject[0].key_id)
         self._proof = subject  # 之后更换签名身份或端点，证明即失效
 
-    def _get(self, path: str, params: dict | None) -> Response:
+    def _get(self, path: str, params: dict | None, signer: Signer | None, endpoint: Endpoint) -> Response:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         target = PREFIX + path + ("?" + urlencode(params) if params else "")
         for attempt in range(1, self.max_attempts + 1):
-            status, retry_after, body = self._once(target, path)
+            status, retry_after, body = self._once(target, path, signer, endpoint)
             if status == 200:
                 try:
                     return Response(path, params, body.decode("utf-8"), self.clock())
@@ -133,12 +134,12 @@ class ReadClient:
             self.sleep(self._delay(attempt, retry_after, path))
         raise RequestFailed(f"GET {path} 重试 {self.max_attempts} 次后仍失败，末次状态 {status or '无响应'}", status)
 
-    def _once(self, target: str, path: str):
-        conn = self.endpoint.connect(self.timeout_s)
+    def _once(self, target: str, path: str, signer: Signer | None, endpoint: Endpoint):
+        conn = endpoint.connect(self.timeout_s)
         try:
             headers = {"Accept": "application/json"}
-            if self.signer:
-                headers |= self.signer.headers(PREFIX + path)
+            if signer:
+                headers |= signer.headers(PREFIX + path)
             conn.request("GET", target, headers=headers)
             r = conn.getresponse()
             return r.status, r.getheader("Retry-After"), r.read()

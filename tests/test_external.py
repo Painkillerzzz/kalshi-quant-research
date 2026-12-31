@@ -203,6 +203,22 @@ def test_g1_02_segments_of_one_object(site, a, b, usable, blocked):
     assert len([r for r in site.rows() if r["kind"] == "external_object"]) == 2  # 证据保留
 
 
+@pytest.mark.parametrize("headers,usable", [
+    ({"x-amz-version-id": "null"}, False), ({"x-amz-version-id": "null", "ETag": 'W/"v1"'}, False), ({"x-amz-version-id": ""}, False),
+    ({"ETag": "v1"}, False), ({"ETag": ""}, False), ({"ETag": '""'}, False), ({"ETag": '"v 1"'}, False), ({"ETag": '"v1'}, False),
+    ({"x-amz-version-id": "null", "ETag": '"v1"'}, True), ({"x-amz-version-id": "x1"}, True), ({"x-amz-version-id": "x1", "ETag": "bad"}, True),
+])  # fmt: skip
+def test_g1_02_only_genuine_identifiers_prove_segments(site, headers, usable):
+    both = BatchPlan("synthetic", "noaa_gfs", "synthetic-nwp", "f000-f001", "R1", (Input("A", A, "opaque", (0, 9)), Input("B", A, "opaque", (10, 19))))
+    site.respond = lambda path, q, n: (206, {"Content-Range": f"bytes {'0-9' if n == 1 else '10-19'}/20", **headers}, HALF)
+    site.capture(p=both)
+    for _ in range(2):  # 重启回读
+        (b,) = judge(site.rows(), both)
+        assert b.usable is usable and b.missing == () and (usable or b.blocked == "segments_not_proven_same_object")
+    kept = [r for r in site.rows() if r["kind"] == "external_object"]
+    assert [(r["object_version"], r["etag"]) for r in kept] == [(headers.get("x-amz-version-id"), headers.get("ETag"))] * 2  # 原始头留存
+
+
 def test_g1_02_object_version_also_proves_segments(site):
     assert ranged(site, {0: ("x1", (0, 9), 20, HALF), 10: ("x1", (10, 19), 20, HALF)}, tag="x-amz-version-id").usable
 

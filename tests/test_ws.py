@@ -261,6 +261,67 @@ def test_g1_05_late_exact_resend_changes_nothing():
     assert book is None and len(quarantine) == 2 and "valid" not in {s for _, s, *_ in states}
 
 
+def resent_ack(resend, skip, sid=1):
+    tape = Tape()
+    tape.add(0, "ws_open", book_command_id=7)
+    ack = {"type": "subscribed", "id": 7, "msg": {"channel": "orderbook_delta", "sid": 1}}
+    tape.frame(0, ack)
+    tape.snap(1, 1, M1)
+    tape.snap(1, 2, M2)
+    tape.delta(5, 3, M1)
+    if resend:
+        tape.frame(6, {**ack, "msg": {**ack["msg"], "sid": sid}})
+    if not skip:
+        tape.delta(7, 4, M1)
+    tape.delta(8, 5, M1)
+    tape.delta(9, 6, M2)
+    tape.snap(10, 7, M1)
+    tape.snap(12, 8, M2)
+    tape.delta(15, 9, M1)
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    offline, c = rebuild(tape.rows, [M1, M2], 0, 15 * 10**9)
+    strip = lambda rows: [(r["market"], r["state"], r["start_ns"] // 10**9, r["end_ns"] // 10**9) for r in rows]  # noqa: E731
+    assert strip(live.finish(15 * 10**9)) == strip(offline)
+    return strip(offline), c
+
+
+def test_g1_06_repeated_ack_does_not_hide_a_gap():
+    got, c = resent_ack(resend=True, skip=True)
+    assert got == [
+        (M1, "resync", 0, 1), (M1, "valid", 1, 5), (M1, "gap", 5, 8), (M1, "resync", 8, 10), (M1, "valid", 10, 15),
+        (M2, "resync", 0, 1), (M2, "valid", 1, 5), (M2, "gap", 5, 8), (M2, "resync", 8, 12), (M2, "valid", 12, 15),
+    ]  # fmt: skip
+    assert got == resent_ack(resend=False, skip=True)[0]
+    assert resent_ack(resend=True, skip=False)[0] == resent_ack(resend=False, skip=False)[0]
+
+
+def test_g1_06_contradictory_ack_distrusts_the_connection():
+    got, c = resent_ack(resend=True, skip=False, sid=2)
+    assert [s for s in got if s[0] == M1] == [(M1, "resync", 0, 1), (M1, "valid", 1, 5), (M1, "gap", 5, 15)]
+    assert c.need_reconnect and "ack_conflict" in {q["reason"] for q in c.quarantine}
+
+
+def test_g1_05_offline_rebuild_does_not_depend_on_cache_size(monkeypatch):
+    import kqr.standard.continuity as mod
+
+    monkeypatch.setattr(mod, "SEEN_LIMIT", 50)
+
+    def run(resend):
+        tape = healthy()
+        early = tape.delta(1, 3, M1)
+        for n in range(200):
+            tape.frame(2, trade(f"x{n}", n + 1))
+        if resend:
+            tape.frame(3, early["raw"])
+        tape.delta(4, 4, M1)
+        out, c = rebuild(tape.rows, [M1, M2], 0, 4 * 10**9)
+        return [(r["market"], r["state"], r["start_ns"], r["end_ns"]) for r in out], c.markets[M1].book, c.quarantine
+
+    assert run(True) == run(False)
+
+
 def test_no_side_snapshot_and_delta_cancel():
     tape = Tape()
     tape.open(0)

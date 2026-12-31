@@ -16,7 +16,7 @@ from pathlib import Path
 
 from kqr.core.canonical import sha256
 
-FORMAT = "raw-segment/0"  # 数据格式待 G0 复审后冻结
+FORMAT = "raw-segment/1"  # 尚未冻结。/0 为早期试验格式，缺清单索引，明确拒读
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_segments(
@@ -101,6 +101,9 @@ class SegmentStore:
             self._adopt_orphans()
             if self.db.execute("SELECT 1 FROM raw_segments WHERE environment<>?", (environment,)).fetchone():
                 raise StoreFailed("目录内已有其他环境的数据")
+            for (header,) in self.db.execute("SELECT header FROM raw_segments"):
+                if (found := json.loads(header).get("format")) != FORMAT:
+                    raise StoreFailed(f"目录内有 {found} 格式的段，本版本只读 {FORMAT}")
         except BaseException:
             self.db.close()
             self._lock.close()
@@ -265,6 +268,8 @@ class SegmentStore:
         if sha256(data) != name or end != len(data):
             raise StoreFailed(f"段文件 {name[:12]} 与摘要不符或内容损坏")
         header, body = records[0], records[1:]
+        if header.get("format") != FORMAT:
+            raise StoreFailed(f"段文件 {name[:12]} 的格式为 {header.get('format')}，本版本只读 {FORMAT}")
         times = [r["received_at_ns"] for r in body if r.get("received_at_ns") is not None]
         seqs = [r["ingest_seq"] for r in body]
         self.db.execute("BEGIN IMMEDIATE")

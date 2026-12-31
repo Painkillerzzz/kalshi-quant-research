@@ -236,3 +236,25 @@ def test_a5_proof_is_bound_to_signer_and_endpoint():
                 c.get("/markets")
     assert reached == [] and ("rw", "markets") not in log
     assert "ro" not in repr(mine) and SECRET not in repr(c)
+
+
+def test_a5_identity_and_endpoint_are_fixed_for_the_whole_request():
+    """429 退避期间更换签名器与端点：本次请求仍用原身份发往原端点，下一次请求须重新证明。"""
+    log = []
+
+    def respond(path, q, n):
+        return (200, {}, PROOF) if path == "/api_keys" else (429, {}, {}) if n == 2 else (200, {}, {})
+
+    with http_server(lambda *a: (200, {}, {})) as (other, reached), http_server(respond) as (port, seen):
+        c = client(port, signer=signer("me", log))
+        c.require_read_only()
+
+        def swap(_):
+            c.signer, c.endpoint = signer("rw", log), Endpoint("synthetic", other)
+
+        c.sleep = swap
+        c.get("/markets")
+        assert [h["KALSHI-ACCESS-KEY"] for *_, h in seen] == ["me"] * 3 and reached == []
+        with pytest.raises(RequestRefused):
+            c.get("/markets")
+    assert reached == [] and {k for k, _ in log} == {"me"}

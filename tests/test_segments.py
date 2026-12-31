@@ -136,6 +136,21 @@ def test_write_failure_stops_capture(tmp_path, monkeypatch):
     s.close()
 
 
+def test_older_trial_format_is_refused(tmp_path, monkeypatch):
+    import kqr.ingest.segments as seg
+
+    monkeypatch.setattr(seg, "FORMAT", "raw-segment/0")
+    with open_store(tmp_path) as s:
+        s.append(note(0))
+    monkeypatch.undo()
+    for lost in (False, True):
+        if lost:
+            for f in tmp_path.glob("manifest.sqlite3*"):
+                f.unlink()
+        with pytest.raises(StoreFailed, match="raw-segment/0"):
+            open_store(tmp_path)
+
+
 def test_second_writer_and_mixed_environment_refused(tmp_path):
     with open_store(tmp_path) as s:
         s.append(note(0))

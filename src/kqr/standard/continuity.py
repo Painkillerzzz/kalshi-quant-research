@@ -33,8 +33,10 @@ class _Market:
 class Continuity:
     """一个逻辑订阅。current 是当前连接，其他连接的帧一律隔离。"""
 
-    def __init__(self, markets: list[str], start_ns: int, conflicted: frozenset | set = frozenset()):
+    def __init__(self, markets: list[str], start_ns: int, conflicted: set | None = None):
+        """conflicted 为全量帧判定得出的冲突名单，此时输入须已去重。在线录制时为 None，改用有界缓存。"""
         self.conflicted = conflicted
+        self.acknowledged = False
         self.book_command: int | None = None
         self.seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场, 时刻)
         self.markets = {m: _Market() for m in markets}
@@ -84,6 +86,7 @@ class Continuity:
             self._break("recorder_killed")
         self.current = rec["connection_instance_id"]
         self.sid = self.last_seq = None
+        self.acknowledged = False
         self.book_command = rec.get("book_command_id")
         self.seen.clear()
         self.need_snapshot = self.need_reconnect = False
@@ -120,14 +123,7 @@ class Continuity:
         if not self._admissible(rec, msg, kind, body):
             return
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
-            # 在线与重算共用此规则：确认带命令 ID 时必须等于盘口订阅命令；不带 ID 时仅在尚无订阅时接受
-            command = msg.get("id")
-            if self.book_command is not None and (command != self.book_command if command is not None else self.sid is not None):
-                return self._isolate(rec, "ack_mismatch")
-            if self.sid is not None and self.sid != body["sid"]:
-                self._lost(rec, "resubscribed")
-            self.sid, self.last_seq = body["sid"], None
-            return
+            return self._acknowledged(rec, msg.get("id"), body.get("sid"))
         if kind == "error" and body.get("code") in ENDS_SUBSCRIPTION:
             if msg.get("id") is not None and self.book_command is not None and msg["id"] != self.book_command:
                 return  # 其他频道的命令出错，与盘口无关
@@ -148,6 +144,22 @@ class Continuity:
             self.need_reconnect = True
         elif kind in ("orderbook_snapshot", "orderbook_delta"):
             self._book(rec, kind, body)
+
+    def _acknowledged(self, rec: dict, command: int | None, sid: int | None) -> None:
+        """确认只完成一次订阅建立，在线与重算共用此规则。
+
+        带命令 ID 时必须等于盘口订阅命令；不带 ID 时仅在本连接尚无确认时接受。
+        原样再次确认不改变任何状态，尤其不重置序号。同一命令给出不同 sid 时，本连接不再可信。
+        """
+        if command is not None and self.book_command is not None and command != self.book_command:
+            return self._isolate(rec, "ack_mismatch")
+        if not self.acknowledged:
+            self.acknowledged, self.sid = True, sid
+        elif sid != self.sid:
+            self._isolate(rec, "ack_conflict")
+            self._break("ack_conflict")
+            self.sid = None
+            self.need_reconnect = True
 
     def _sequence(self, rec: dict, msg: dict) -> bool:
         seq = msg.get("seq")
@@ -217,7 +229,10 @@ class Continuity:
             return True
         named = body.get("market_ticker") if kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
         first = self.seen.get((sid, seq))
-        if rec["raw_ref"] not in self.conflicted:
+        if self.conflicted is not None:
+            if rec["raw_ref"] not in self.conflicted:
+                return True
+        else:
             if first is None:
                 self.seen[sid, seq] = (rec["raw_sha256"], named, rec["received_at_ns"])
                 if len(self.seen) > SEEN_LIMIT:
@@ -296,7 +311,11 @@ def audit_frames(records) -> FrameAudit:
 def rebuild(records, markets: list[str], start_ns: int, end_ns: int) -> tuple[list[dict], Continuity]:
     """由已封记录重算质量区间，这是权威结果。先判定帧冲突，再推进状态。"""
     records = sorted(records, key=lambda r: r["ingest_seq"])
-    c = Continuity(markets, start_ns, {r["raw_ref"] for r in audit_frames(records).conflicts})
+    audit = audit_frames(records)
+    c = Continuity(markets, start_ns, {r["raw_ref"] for r in audit.conflicts})
+    admitted = {r["raw_ref"] for r in audit.kept} | c.conflicted  # 原样重复的帧按全量结果剔除，与缓存大小无关
     for rec in records:
+        if rec["kind"] == "ws_frame" and rec["raw_ref"] not in admitted:
+            continue
         c.feed(rec)
     return c.finish(end_ns), c
