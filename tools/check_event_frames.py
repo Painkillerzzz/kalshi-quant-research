@@ -22,7 +22,7 @@ KINDS = (EVENT, MARKET, "event_fee_update", "event_finalized", "milestone_update
 CONTROL = {"subscribed", "unsubscribed", "ok", "error"}  # 命令的回应，不占序号
 REQUIRED = {"event_ticker": str, "series_ticker": str, "exchange_index": int, "title": str, "subtitle": str, "collateral_return_type": str}
 OPTIONAL = {"strike_date": int, "strike_period": str}
-SID = re.compile(r'"sid"\s*:\s*(\d+)')
+SID, TYPE = re.compile(r'"sid"\s*:\s*(\d+)'), re.compile(r'"type"\s*:\s*"([^"]*)"')
 LAGS = ((0, "page_first"), (60, "within_1min"), (660, "within_11min"), (3600, "within_1h"))  # 参考录制每 600 秒一轮
 NOTED = ("sequence_gaps", "repeated_or_backward", "sending_ts_ms_missing", "frames_with_unknown_fields")  # 不影响已收到的帧是否可信，只列出
 
@@ -64,6 +64,7 @@ def one_environment(*seen: set[str]) -> str:
 def frames(records, series: set[str]) -> tuple[dict, dict[str, dict], set[str]]:
     """帧的统计；指定系列的事件 → {所称系列: 首次收到}；以及代码前缀与所称系列不符的事件。"""
     count, kinds = Counter(), Counter()
+    passed = defaultdict(Counter)  # 订阅 → 未解析的帧类型。订阅事后才认出属于本频道时，据此找出更早的未知帧
     last, content, shared, said, odd, ours, connections = {}, defaultdict(dict), defaultdict(set), defaultdict(dict), set(), set(), set()
     for r in records:
         if r["kind"] != "ws_frame":
@@ -71,7 +72,10 @@ def frames(records, series: set[str]) -> tuple[dict, dict[str, dict], set[str]]:
         raw, conn = r["raw"], r["connection_instance_id"]
         connections.add(conn)
         # 盘口帧占绝大多数，先看订阅标识再解析
-        if not ((m := SID.search(raw)) and (conn, int(m[1])) in ours) and not any(k in raw for k in KINDS):
+        sub = (conn, int(m[1])) if (m := SID.search(raw)) else None
+        if sub not in ours and not any(k in raw for k in KINDS):
+            if sub:
+                passed[sub][m[1] if (m := TYPE.search(raw)) else ""] += 1
             continue
         msg = _object(raw)
         kind, sid, seq = msg.get("type"), msg.get("sid"), msg.get("seq")
@@ -80,12 +84,14 @@ def frames(records, series: set[str]) -> tuple[dict, dict[str, dict], set[str]]:
             ours.add((conn, body["sid"]))
         if kind in CONTROL or kind not in KINDS and not (_positive(sid) and (conn, sid) in ours):
             continue
+        if kind in KINDS and _positive(sid):
+            ours.add((conn, sid))  # 确认帧可能不在所读的段里，已知帧同样能认出订阅
         known = kind if kind in KINDS else "unknown"
         kinds[known] += 1
         if known == "unknown":
             count["unknown_frame_type"] += 1
         if not _positive(sid) or not _positive(seq):
-            count[f"unsequenced:{known}"] += 1
+            count[f"sequence_{'missing' if any(k not in msg for k in ('sid', 'seq')) and all(_positive(msg[k]) for k in ('sid', 'seq') if k in msg) else 'invalid'}:{known}"] += 1
         else:
             sub, mark = (conn, sid), (known, bytes.fromhex(r["raw_sha256"]))
             shared[sub].add(known)
@@ -109,6 +115,9 @@ def frames(records, series: set[str]) -> tuple[dict, dict[str, dict], set[str]]:
             said[event].setdefault(name, r["received_at_ns"])
             if event.partition("-")[0] != name:
                 odd.add(event)
+    if early := sum(n for sub in ours for kind, n in passed[sub].items() if kind not in CONTROL):
+        kinds["unknown"] += early
+        count["unknown_frame_type"] += early
     out = {
         "connections": len(connections), "frames": dict(sorted(kinds.items())), "subscriptions": len(shared), "subscriptions_carrying_events_and_markets": sum({EVENT, MARKET} <= v for v in shared.values()),
         "findings": dict(sorted((+count).items())),
@@ -165,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     out = {"environment": environment, "damaged_segments": damaged} | out | {"unsealed_segments": market.unsealed + reference.unsealed, "events_named_unlike_their_series": len(odd), "events_with_two_series": sum(len(v) > 1 for v in (*heard.values(), *listed.values())),
             "frames_before_the_first_page": sum(min(v.values()) < since for v in heard.values()) if since else len(heard), "series": compare(heard, listed, series)}  # fmt: skip
-    bad = [k for k in out["findings"] if k not in NOTED and k != f"unsequenced:{MARKET}"]
+    bad = [k for k in out["findings"] if k not in NOTED]
     # 损坏段里可能有与现存帧矛盾的内容，查不到就不能说没有
     out["trustworthy"] = not (damaged or bad or odd or out["events_with_two_series"] or any(v["disagree"] for v in out["series"].values()))
     out["every_series_confirmed"] = all(v["agree"] for v in out["series"].values())

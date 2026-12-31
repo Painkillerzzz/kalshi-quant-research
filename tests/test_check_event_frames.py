@@ -52,6 +52,10 @@ def test_frames_confirmed_by_pages_pass_and_only_counts_are_printed(check):
     assert not [x for x in (E1, E2, H1, "30JAN", str(T0)[:8]) if x in text]
 
 
+def without(key):
+    return {k: v for k, v in event(6, E1, "SYNBTC").items() if k != key}
+
+
 def but(seq=6, drop=None, **msg):
     f = event(seq, E1, "SYNBTC")
     f["msg"] = {k: v for k, v in {**f["msg"], **msg}.items() if k != drop}
@@ -62,10 +66,17 @@ def but(seq=6, drop=None, **msg):
     (event(3, H1, "SYNHIGH"), "same_key_other_content:event_lifecycle"),
     (event(2, E1, "SYNBTC"), "same_key_other_content:event_lifecycle+market_lifecycle_v2"),
     (event(4, "x", "x", "event_fee_update"), "same_key_other_content:event_fee_update+event_lifecycle"),
-    (event(None, E1, "SYNBTC"), "unsequenced:event_lifecycle"),
-    (event(-1, E1, "SYNBTC"), "unsequenced:event_lifecycle"),
-    (event(True, E1, "SYNBTC"), "unsequenced:event_lifecycle"),
-    ({**event(6, E1, "SYNBTC"), "sid": 0}, "unsequenced:event_lifecycle"),
+    (event(None, E1, "SYNBTC"), "sequence_invalid:event_lifecycle"),
+    (event(-1, E1, "SYNBTC"), "sequence_invalid:event_lifecycle"),
+    (event(True, E1, "SYNBTC"), "sequence_invalid:event_lifecycle"),
+    ({**event(6, E1, "SYNBTC"), "sid": 0}, "sequence_invalid:event_lifecycle"),
+    (without("seq"), "sequence_missing:event_lifecycle"),
+    (without("sid"), "sequence_missing:event_lifecycle"),
+    ({k: v for k, v in event(6, "x", "x", "market_lifecycle_v2").items() if k != "seq"}, "sequence_missing:market_lifecycle_v2"),
+    (event(True, "x", "x", "market_lifecycle_v2"), "sequence_invalid:market_lifecycle_v2"),
+    (event(-1, "x", "x", "market_lifecycle_v2"), "sequence_invalid:market_lifecycle_v2"),
+    (event(None, "x", "x", "market_lifecycle_v2"), "sequence_invalid:market_lifecycle_v2"),
+    ({k: v for k, v in event(-1, "x", "x", "market_lifecycle_v2").items() if k != "sid"}, "sequence_invalid:market_lifecycle_v2"),
     ({**event(6, E1, "SYNBTC"), "sending_ts_ms": "1"}, "sending_ts_ms_invalid"),
     ({**event(6, E1, "SYNBTC"), "sending_ts_ms": -1}, "sending_ts_ms_invalid"),
     (but(drop="series_ticker"), "field_missing:series_ticker"),
@@ -85,6 +96,15 @@ def test_an_unknown_frame_type_on_the_same_subscription_is_found(check):
     other = {"type": "orderbook_delta", "sid": 4, "seq": 1, "msg": {}}
     code, out, text = check([said, other, *GOOD, {"type": "secret_kind", "sid": 3, "seq": 6, "msg": {}}])
     assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and out["frames"]["unknown"] == 1 and "secret_kind" not in text
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_an_unknown_type_is_found_without_a_subscription_reply(check, first):
+    """确认帧在所读的段之外：由已知帧认出订阅，更早的未知帧也要回查。盘口订阅与控制回应不误报。"""
+    odd = {"type": "secret_kind", "sid": 3, "seq": 6, "msg": {}}
+    book = [{"type": "orderbook_delta", "sid": 4, "seq": n, "msg": {}} for n in (1, 2)]
+    code, out, text = check([*book, {"type": "ok", "id": 2, "sid": 3, "seq": 1}, *([odd, *GOOD] if first else [*GOOD, odd]), *book])
+    assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and "secret_kind" not in text
 
 
 def test_every_documented_frame_of_the_channel_shares_the_sequence(check):
