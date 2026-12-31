@@ -10,7 +10,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 
 from kqr.catalog.mappings import APPROVALS, Approval
-from kqr.catalog.markets import PageError, market_rows
+from kqr.catalog.markets import PageError, market_rows, source_definition
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
 from kqr.catalog.types import AverageRule, Contract, ContractDefinition, FeeQuery, PriceRange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
@@ -33,7 +33,7 @@ class _Seen:
 
 @dataclass(frozen=True)
 class _Dispute:
-    """同一帧键出现不同内容。只有来源时刻晚于双方的目录页才能证明已覆盖争议，解除停用。"""
+    """同一帧键，或同一更新时刻的目录页，出现不同内容。只有来源时刻晚于双方的目录页才能证明已覆盖争议，解除停用。"""
 
     seen: _Seen
     evidence_id: str
@@ -48,6 +48,7 @@ class _Market:
     updated_ns: int
     seen_ns: int
     patches: list[tuple[int, dict]]
+    page: tuple[str, dict]  # 目录页的引用与来源定义
 
     @property
     def current(self) -> dict:
@@ -156,8 +157,16 @@ class ContractTable:
         except (KeyError, TypeError, ValueError):
             updated = 0  # 不能证明这一页晚于某帧，帧的内容继续保留
         m = self._markets.get((env, ticker))
+        if m and updated < m.updated_ns:
+            self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": ticker, "reason": "superseded"})
+            return
+        page = (rec["raw_ref"], source_definition({k: v for k, v in row.items() if k != "_series"}))
+        if m and updated == m.updated_ns and page[1] != m.page[1]:
+            # 同一更新时刻内容不同，无从判断哪份在后
+            self._dispute(rec, env, ticker, "market_page", m.page[0], updated)
+            return
         patches = [p for p in m.patches if p[0] > updated] if m else []
-        self._markets[env, ticker] = m = _Market(row, updated, now, patches)
+        self._markets[env, ticker] = m = _Market(row, updated, now, patches, page)
         if (d := self._disputes.get((env, ticker))) and updated > d.until_ns:
             del self._disputes[env, ticker]
         self._emit(rec, env, ticker, m)
@@ -200,8 +209,11 @@ class ContractTable:
         if d := self._disputes.get((env, ticker)):
             self._disputes[env, ticker] = replace(d, until_ns=max(d.until_ns, until))
             return
-        self._disputes[env, ticker] = _Dispute(_Seen(None, "conflict", "lifecycle_frame", (first_ref,)), rec["raw_ref"], until)
-        if m:
+        self._dispute(rec, env, ticker, "lifecycle_frame", first_ref, until)
+
+    def _dispute(self, rec: dict, env: str, ticker: str, what: str, first_ref: str, until: int) -> None:
+        self._disputes.setdefault((env, ticker), _Dispute(_Seen(None, "conflict", what, (first_ref,)), rec["raw_ref"], until))
+        if m := self._markets.get((env, ticker)):
             self._emit(rec, env, ticker, m)
 
     def _emit(self, rec: dict, env: str, ticker: str, m: _Market) -> None:
