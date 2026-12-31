@@ -7,17 +7,23 @@ import json
 import sqlite3
 from contextlib import contextmanager
 
+from ..core.canonical import sha256
 from .book import Book, BookFailed, Result
 from .types import decode, encode
 
-_TABLES = ("ledger_facts", "ledger_entries")
+_TABLES = {"ledger_config": "id", "ledger_facts": "seq", "ledger_entries": "seq"}
 _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS ledger_config(id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS ledger_facts(seq INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ledger_facts(seq INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, chain TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS ledger_entries(seq INTEGER PRIMARY KEY, fact_seq INTEGER NOT NULL, body TEXT NOT NULL)",
     *(
         f"CREATE TRIGGER IF NOT EXISTS {t}_{op} BEFORE {op.upper()} ON {t} BEGIN SELECT RAISE(ABORT, '只追加'); END"
         for t in _TABLES for op in ("update", "delete")
+    ),
+    *(  # REPLACE 覆盖旧行时不触发 DELETE 触发器，所以另外拦住已用过的序号
+        f"CREATE TRIGGER IF NOT EXISTS {t}_insert BEFORE INSERT ON {t} "
+        f"WHEN EXISTS (SELECT 1 FROM {t} WHERE {k} >= NEW.{k}) BEGIN SELECT RAISE(ABORT, '只追加'); END"
+        for t, k in _TABLES.items()
     ),
 ]
 
@@ -67,25 +73,29 @@ class LedgerStore:
         with transaction(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)
-            conn.execute("INSERT OR IGNORE INTO ledger_config VALUES(1, ?)", (config,))
+            if not conn.execute("SELECT 1 FROM ledger_config").fetchone():
+                conn.execute("INSERT INTO ledger_config VALUES(1, ?)", (config,))
         if (kept := conn.execute("SELECT body FROM ledger_config").fetchone()[0]) != config:
             raise ValueError(f"账本配置不同: 已有 {kept}，传入 {config}")
-        self._facts = 0
+        self._facts, self._chain = 0, sha256(config)
         self._load()
 
     def _load(self) -> None:
         stored = self._conn.execute("SELECT seq, fact_seq, body FROM ledger_entries ORDER BY seq")
-        for seq, at_ns, body in self._conn.execute("SELECT seq, at_ns, body FROM ledger_facts ORDER BY seq"):
+        for seq, at_ns, body, status, chain in self._conn.execute("SELECT * FROM ledger_facts ORDER BY seq"):
             self._facts += 1
             start = len(self.book.entries)
             try:
                 if seq != self._facts:
                     raise ValueError("事实序号不连续")
-                self.book.apply(decode(json.loads(body)), at_ns)
+                got = self.book.apply(decode(json.loads(body)), at_ns).status
             except BookFailed:
-                pass  # 原运行也在此作废，状态照旧
+                got = "failed"  # 原运行也在此作废，状态照旧
             except (ValueError, KeyError, TypeError) as e:
                 raise BookFailed(f"已存事实 {seq} 不一致: {e}") from e
+            self._chain = self._link(at_ns, body, status)
+            if (got, self._chain) != (status, chain):
+                raise BookFailed(f"已存事实 {seq} 与重算结果不一致: {got} / {status}")
             if self.book.failed:
                 start = len(self.book.entries)
             for n, entry in enumerate(self.book.entries[start:], start + 1):
@@ -93,14 +103,20 @@ class LedgerStore:
                     raise BookFailed(f"分录 {n} 与由事实重算的结果不一致")
         if stored.fetchone():
             raise BookFailed("分录多于由事实重算的结果，不一致")
+        if not self.book.failed:
+            self.book.audit()
+
+    def _link(self, at_ns: int, body: str, status: str) -> str:
+        """每条事实的摘要接上一条，改动任何一条都会使其后全部不符。"""
+        return sha256(f"{self._chain}\n{at_ns}\n{status}\n{body}")
 
     def apply(self, fact, at_ns: int) -> Result:
         """记入一条事实。须已处于事务中，由调用方提交，可用 `transaction`。
 
         作废（BookFailed）时事实仍写入，须提交，否则重启后看不出该次运行已作废。
         """
-        stored = self._conn.execute("SELECT max(seq) FROM ledger_facts").fetchone()[0] or 0
-        if stored != self._facts:
+        last = self._conn.execute("SELECT seq, chain FROM ledger_facts ORDER BY seq DESC LIMIT 1").fetchone()
+        if last != ((self._facts, self._chain) if self._facts else None):
             raise RuntimeError("事务已回滚，内存账本超前，须重新打开")
         if not self._conn.in_transaction:
             raise RuntimeError("须在调用方的事务中写入")
@@ -109,15 +125,17 @@ class LedgerStore:
             result = self.book.apply(fact, at_ns)
         except BookFailed:
             if not failed_before:
-                self._write(fact, at_ns, ())
+                self._write(fact, at_ns, "failed", ())
             raise
         if result.status != "duplicate":
-            self._write(fact, at_ns, result.entries)
+            self._write(fact, at_ns, result.status, result.entries)
         return result
 
-    def _write(self, fact, at_ns: int, entries) -> None:
+    def _write(self, fact, at_ns: int, status: str, entries) -> None:
         self._facts += 1
-        self._conn.execute("INSERT INTO ledger_facts VALUES(?,?,?)", (self._facts, at_ns, _dump(encode(fact))))
+        body = _dump(encode(fact))
+        self._chain = self._link(at_ns, body, status)
+        self._conn.execute("INSERT INTO ledger_facts VALUES(?,?,?,?,?)", (self._facts, at_ns, body, status, self._chain))
         self._conn.executemany(
             "INSERT INTO ledger_entries VALUES(?,?,?)",
             [(int(e.entry_id[1:]), self._facts, _dump(e.to_row())) for e in entries],

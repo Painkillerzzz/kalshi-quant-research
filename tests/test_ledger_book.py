@@ -19,12 +19,12 @@ FEES = FeeTerms("FV", "0.07", "0.0175", 0, None, "verified")
 USD = 1_000_000
 
 
-def market(name="SYN-A", shard=2, step=1, payout="binary"):
+def market(name="SYN-A", shard=2, step=1, payout="binary_1usd"):
     return MarketRef(name, "SYN-EV", "SYN", shard, step, payout)
 
 
-def reserve(oid, side="yes", limit=5500, count=400, m=None, fees=(FEES,), reduce=False, **kw):
-    intent = Intent(ENV, oid, "S", m or market(), side, limit, count, "ioc", 10, 1_000, ("sig",), None, **kw)
+def reserve(oid, side="yes", limit=5500, count=400, m=None, fees=(FEES,), reduce=False, tif="ioc", valid=1_000, **kw):
+    intent = Intent(ENV, oid, "S", m or market(), side, limit, count, tif, 1, valid, ("sig",), None, **kw)
     return Reserve(intent, fees, reduce, f"ev-{oid}")
 
 
@@ -66,8 +66,8 @@ def cash(b, shard=2):
 def test_reserve_covers_limit_fee_and_rounding_buffer():
     b = book(deposit())
     r = feed(b, reserve("O1"))[0]
-    # 4 × 0.55 = 2.2；费 0.07 × 4 × 0.2475 = 0.0693；缓冲 400 步 × 0.0001 = 0.04
-    assert (r.status, r.approved_count_e2, cash(b)) == ("applied", 400, (97_690_700, 2_309_300))
+    # 4 × 0.55 = 2.2；费 0.07 × 4 × 0.2475 = 0.0693；缓冲 (400 + 1) 步 × 0.0001 = 0.0401
+    assert (r.status, r.approved_count_e2, cash(b)) == ("applied", 400, (97_690_600, 2_309_400))
 
 
 def test_quote_equals_what_reserve_freezes_and_writes_nothing():
@@ -90,7 +90,7 @@ def test_f4_two_strategies_cannot_overspend():
     b = book(deposit(3 * USD))
     first, second, third = feed(b, reserve("A"), reserve("B"), reserve("C", reduce=True))
     assert (first.status, second.status, second.reason) == ("applied", "rejected", "insufficient_shard_cash")
-    # 余 0.6907；每张 0.55 + 0.017325 + 0.01 = 0.577325，最多 1.19 张
+    # 余 0.6906；每张 0.55 + 0.017325 + 0.01 = 0.577325，另加 0.0001，最多 1.19 张
     assert (third.status, third.approved_count_e2) == ("applied", 119)
     assert cash(b)[0] >= 0 and sum(cash(b)) == 3 * USD
     assert b.order("B") is None
@@ -102,11 +102,11 @@ def test_reduction_respects_market_step():
 
 
 def test_n9_cash_on_another_shard_is_not_usable():
-    b = book(deposit(shard=0), deposit(mid="D2", amount=100))
+    b = book(deposit(shard=0))
     before = b.snapshot()
     r = feed(b, reserve("O1"))[0]
     assert (r.status, r.reason) == ("rejected", "insufficient_shard_cash")
-    assert b.snapshot() == before
+    assert b.snapshot() == before and b.cash_totals() == {0: 100 * USD}
 
 
 @pytest.mark.parametrize("fact,reason", [
@@ -116,6 +116,7 @@ def test_n9_cash_on_another_shard_is_not_usable():
     (reserve("X", fees=(replace(FEES, effective_to_ns=500), replace(FEES, effective_from_ns=501))), "unknown_fee"),
     (reserve("X", m=market("SYN-B", payout="floor")), "unsupported_payout"),
     (reserve("X", m=market(shard=0)), "market_changed_shard"),
+    (reserve("X", valid=3), "outside_validity"),
 ])
 def test_reserve_refusals_leave_balances_alone(fact, reason):
     b = book(deposit(), deposit(shard=0, mid="D1"), reserve("O1"))
@@ -128,7 +129,7 @@ def test_reserve_refusals_leave_balances_alone(fact, reason):
 def test_reserve_uses_highest_rate_within_validity():
     low, high = replace(FEES, effective_to_ns=500), replace(FEES, taker_rate="0.14", effective_from_ns=500)
     b = book(deposit(), reserve("O1", fees=(low, high)))
-    assert cash(b)[1] == 2_200_000 + 138_600 + 40_000
+    assert cash(b)[1] == 2_200_000 + 138_600 + 40_100
 
 
 def test_repeat_reserve_returns_first_decision():
@@ -141,7 +142,7 @@ def test_repeat_reserve_returns_first_decision():
 def test_same_intent_id_with_different_content_is_an_incident():
     b = book(deposit(), reserve("O1"))
     r = feed(b, reserve("O1", count=300))[0]
-    assert (r.status, r.reason, cash(b)[1]) == ("quarantined", "conflicting_repeat", 2_309_300)
+    assert (r.status, r.reason, cash(b)[1]) == ("quarantined", "conflicting_repeat", 2_309_400)
 
 
 # 成交与净额
@@ -181,8 +182,8 @@ def test_buying_no_records_own_cost():
 def test_crossing_through_zero_closes_first_then_opens():
     b = book(deposit(), reserve("O1", count=300), fill("F1", "O1", 5500, 300), closed("O1", 300))
     r = reserve("O2", "no", 6000, 500)
-    # 平 3 不占现金，只有新开的 2 张占 0.4 × 2 + 0.0336，缓冲按 500 步
-    assert b.quote(r.intent, r.fees) == 800_000 + 33_600 + 50_000
+    # 平 3 不占现金，只有新开的 2 张占 0.4 × 2 + 0.0336，缓冲按 501 步
+    assert b.quote(r.intent, r.fees) == 800_000 + 33_600 + 50_100
     feed(b, r, fill("F2", "O2", 6000, 500, "no"), closed("O2", 500))
     p = b.postings()["F2"]
     assert (p.closed_e2, p.opened_e2, p.realized_pnl_e6, p.cash_e6) == (300, 200, 150_000, 916_000)
@@ -215,9 +216,9 @@ def test_same_position_cannot_back_two_closing_orders():
     assert cash(b)[1] == 0
     feed(b, reserve("O3", "no", 6000, 300))
     # O3 全额占用；O2 可能被 O3 抢先平仓，须补上自己的缓冲
-    assert cash(b)[1] == 1_200_000 + 50_400 + 30_000 + 30_000
+    assert cash(b)[1] == 1_200_000 + 50_400 + 30_100 + 30_100
     feed(b, fill("F3", "O3", 6000, 300, "no"))
-    assert b.positions() == {} and b.order("O2").reserved_e6 == 1_200_000 + 50_400 + 30_000
+    assert b.positions() == {} and b.order("O2").reserved_e6 == 1_200_000 + 50_400 + 30_100
 
 
 # O2：撤单、迟到、重复、延迟结算
@@ -226,10 +227,10 @@ def test_same_position_cannot_back_two_closing_orders():
 def test_o2_cancel_race_duplicate_and_delayed_settlement():
     b = book(deposit(), reserve("O1"))
     feed(b, CancelRequested(ENV, "O1", "ev-c"))
-    assert cash(b)[1] == 2_309_300 and b.order("O1").cancel_requested
+    assert cash(b)[1] == 2_309_400 and b.order("O1").cancel_requested
     feed(b, fill("F1", "O1"), closed("O1", 300, "cancelled"))
-    # 对方称成交 3，只到了 2：第三张仍占 0.55 + 0.017325 + 0.03 − 0.000024
-    assert cash(b)[1] == 597_301
+    # 对方称成交 3，只到了 2：第三张仍占 0.55 + 0.017325 + 0.0301 − 0.000024
+    assert cash(b)[1] == 597_401
     assert [r.status for r in feed(b, fill("F1", "O1"))] == ["duplicate"]
     feed(b, fill("F2", "O1", 5500, 100, at=101))
     assert cash(b)[1] == 0 and b.positions() == {"SYN-A": 300}
@@ -271,9 +272,10 @@ def test_late_earlier_fill_is_rebooked_by_reversal_not_rewrite():
     (fill("F2", "O1", price=5600), "worse_than_limit"),
     (fill("F2", "O1", count=201), "overfill"),
     (fill("F2", "O1", fee=None), "unknown_fee"),
-    (fill("F2", "O1", role="maker", fee=replace(FEES, maker_rate=None)), "unknown_fee"),
-    (fill("F2", "O1", fee=replace(FEES, effective_from_ns=101)), "unknown_fee"),
+    (fill("F2", "O1", fee=replace(FEES, fee_version_id="LATER", effective_from_ns=101)), "unknown_fee"),
     (fill("F1", "O1", price=5300), "conflicting_repeat"),
+    (fill("F2", "O1", role="maker"), "order_mismatch"),  # IOC 不会成为挂单方
+    (fill("F2", "O1", fee=replace(FEES, taker_rate="0")), "fee_version_conflict"),
 ])
 def test_unusable_fill_is_isolated_and_blocks_adding(bad, reason):
     b = book(deposit(), reserve("O1"), fill("F1", "O1"))
@@ -349,7 +351,7 @@ def test_determined_market_takes_no_new_orders():
 
 
 def test_clawback_beyond_cash_fails_the_run():
-    b = book(deposit(2_309_300), reserve("O1"), fill("F1", "O1", 5500, 400), closed("O1", 400), *settle(10_000))
+    b = book(deposit(2_309_400), reserve("O1"), fill("F1", "O1", 5500, 400), closed("O1", 400), *settle(10_000))
     feed(b, reserve("O2", m=market("SYN-B"), limit=9000, count=430))
     feed(b, settle(0, rev=1)[0])
     with pytest.raises(BookFailed, match="可用现金为负"):
@@ -523,11 +525,11 @@ def test_same_facts_give_identical_journal():
 def test_reserves_are_sufficient_with_no_spare_cash_in_any_order(precision):
     """预留后把可用现金全部转走，成交与终态以任意次序到达，可用现金始终不为负。"""
     crossed = 0
-    for seed in range(250):
+    for seed in range(400):
         rng = random.Random(seed)
         b, rest, n = book(deposit(50 * USD), precision=precision), [], 0
         for i in range(rng.randrange(2, 6)):
-            side, limit = rng.choice(("yes", "no")), rng.randrange(100, 9900)
+            side, limit = rng.choice(("yes", "no")), rng.randrange(1, 10_000)
             r = reserve(f"O{i}", side, limit, rng.randrange(1, 300))
             if feed(b, r)[0].status != "applied":
                 continue
@@ -539,11 +541,15 @@ def test_reserves_are_sufficient_with_no_spare_cash_in_any_order(precision):
                 rest.append(fill(f"F{n}", f"O{i}", p, c, side, rng.randrange(20, 60), n))
                 n, left, total = n + 1, left - c, total + c
             rest.append(closed(f"O{i}", total))
+        rest += settle(rng.choice((0, 10_000, 3333, 9_999)))
         crossed += len({f.fill.outcome_side for f in rest if type(f) is FillBooking}) == 2
         if b.shard(2).available_e6:
             feed(b, CashMove(ENV, "W", "external_flow", 2, -(b.shard(2).available_e6 // precision * precision), "ev"))
         rng.shuffle(rest)
-        feed(b, *rest)
+        for k, f in enumerate(rest):
+            feed(b, f)
+            if spare := b.shard(2).available_e6 // precision * precision:  # 每一步都把新得的余款转走
+                feed(b, CashMove(ENV, f"W{k}", "external_flow", 2, -spare, "ev"))
         b.audit()
         assert b.shard(2).reserved_e6 == 0
     assert crossed > 50
@@ -553,3 +559,159 @@ def test_results_for_markets_never_traded_are_harmless_but_remembered():
     b = book(deposit(), *settle(10_000))
     assert not b.blocked and b.certification_issues() == []
     assert feed(b, reserve("O1"))[0].reason == "market_determined"
+
+
+# 独立复查发现的缺陷与薄弱处
+
+
+def held_long():
+    return deposit(), reserve("O1", count=300), fill("F1", "O1", 5500, 300), closed("O1", 300)
+
+
+def test_settlement_cash_is_held_while_an_exit_may_still_have_filled():
+    """平仓单未终态时结算到账：它若早已成交，这笔结算款就不属于自己。"""
+    b = book(deposit(1_800_000), *held_long()[1:], reserve("N", "no", 6000, 300))
+    assert b.order("N").reserved_e6 == 0
+    feed(b, *settle(10_000))
+    assert b.order("N").reserved_e6 == 1_280_500  # 3 × (0.4 + 0.0168) + 0.0301，NO 的结算值为 0
+    assert feed(b, reserve("B", m=market("SYN-B"), limit=9000, count=330))[0].reason == "insufficient_shard_cash"
+    feed(b, fill("F2", "N", 6000, 300, "no", at=150), closed("N", 300))
+    assert (b.positions(), cash(b)) == ({}, (1_800_000 - 1_702_000 + 1_749_600, 0))
+
+
+def test_break_even_flip_with_zero_fee_is_booked():
+    free = replace(FEES, fee_version_id="ZERO", taker_rate="0")
+    b = book(deposit(), reserve("O1", limit=5000, count=100, fees=(free,)), fill("F1", "O1", 5000, 100, fee=free))
+    r = feed(b, reserve("O2", "no", 5000, 200, fees=(free,)), fill("F2", "O2", 5000, 200, "no", fee=free))[1]
+    assert (r.status, b.positions(), b.balance("position_cost")) == ("applied", {"SYN-A": -100}, 500_000)
+    b.audit()
+
+
+def test_reserve_with_other_rates_under_a_known_version_is_isolated():
+    b = book(deposit(), reserve("O1"))
+    assert feed(b, reserve("O2", fees=(replace(FEES, taker_rate="0.01"),)))[0].reason == "fee_version_conflict"
+    assert b.order("O2") is None and b.blocked
+
+
+def test_later_known_end_of_a_fee_version_is_not_a_conflict():
+    ended = replace(FEES, effective_to_ns=900)
+    b = book(deposit(), reserve("O1"), fill("F1", "O1", fee=ended))
+    assert b.postings() and not b.incidents()
+    # 重复回报另查到的费率不同，仍是同一笔成交
+    assert [r.status for r in feed(b, fill("F1", "O1"), fill("F1", "O1", fee=None))] == ["duplicate"] * 2
+
+
+def test_fee_other_than_reserved_is_booked_and_reported():
+    for taker, code in (("0.14", "fee_above_reserved"), ("0.05", "fee_version_changed")):
+        b = book(deposit(), reserve("O1"), fill("F1", "O1", fee=replace(FEES, fee_version_id="NEW", taker_rate=taker)))
+        assert [i.code for i in b.incidents()] == [code] and b.postings() and b.blocked
+
+
+@pytest.mark.parametrize("at,code", [(0, "filled_before_decision"), (1_001, "filled_after_validity")])
+def test_fill_outside_the_order_lifetime_is_booked_and_reported(at, code):
+    b = book(deposit(), reserve("O1"), fill("F1", "O1", at=at))
+    assert [i.code for i in b.incidents()] == [code] and b.postings() and b.blocked
+
+
+@pytest.mark.parametrize("tif,close", [
+    ("fok", closed("O1", 200, "cancelled")), ("fok", closed("O1", 200, "fok_unfilled")), ("ioc", closed("O1", 200, "rejected")),
+    ("ioc", closed("O1", 200, "filled")), ("ioc", closed("O1", 401, "filled")),
+])
+def test_final_report_that_contradicts_itself_keeps_the_reserve(tif, close):
+    b = book(deposit(), reserve("O1", tif=tif), fill("F1", "O1"))
+    held = cash(b)[1]
+    assert feed(b, close)[0].reason == "closed_count_invalid"
+    assert (cash(b)[1], b.order("O1").final_e2) == (held, None)
+
+
+def test_count_must_follow_market_step():
+    b = book(deposit(), reserve("O1", m=market(step=100)))
+    assert feed(b, fill("F1", "O1", count=150))[0].reason == "order_mismatch"
+    assert feed(b, closed("O1", 150))[0].reason == "closed_count_invalid"
+
+
+def test_resting_order_reserves_at_the_higher_of_both_roles():
+    dear = replace(FEES, fee_version_id="M", maker_rate="0.2")
+    b = book(deposit(), reserve("O1", tif="gtc", fees=(dear,)))
+    assert cash(b)[1] == 2_200_000 + 198_000 + 40_100
+    assert feed(b, reserve("O2", tif="gtc", fees=(replace(dear, fee_version_id="N", maker_rate=None),)))[0].reason == "unknown_fee"
+
+
+def test_scenario_fee_seen_only_on_the_fill_is_reported():
+    guess = replace(FEES, fee_version_id="GUESS", status="scenario")
+    assert "scenario_fee: GUESS" in book(deposit(), reserve("O1"), fill("F1", "O1", fee=guess)).certification_issues()
+
+
+def test_unfinished_settlement_is_never_certifiable():
+    known, paid = settle(10_000)
+    assert book(*held_long(), paid).certification_issues() == ["paid_without_result: SYN-A"]
+    assert book(*held_long(), known).certification_issues() == ["settlement_unpaid: SYN-A"]
+    assert book(*held_long(), known, paid).certification_issues() == []
+    assert book(*held_long(), known, paid, settle(0, rev=1)[1]).certification_issues() == ["paid_without_result: SYN-A"]
+    assert book(*held_long(), known, paid, settle(0, rev=1)[0]).certification_issues() == ["settlement_correction_unpaid: SYN-A"]
+    assert book(*held_long(), known, paid, *settle(0, rev=1)).certification_issues() == []
+
+
+def test_equity_reflects_announced_correction_before_payment():
+    b = book(*held_long(), *settle(10_000), settle(0, rev=1)[0])
+    assert b.equity({}) == (98_298_000, 98_298_000)
+    feed(b, settle(0, rev=1)[1])
+    assert b.equity({}) == (98_298_000, 98_298_000)
+
+
+def test_equity_exit_fee_accumulates_across_levels():
+    b = book(*held_long())
+    # 0.55 逐档各 1 张：费 0.0174、0.0173、0.0173，与一次卖出 3 张相同
+    assert b.equity({"SYN-A": (((5500, 100),) * 3, FEES)}) == (98_298_000 + 1_650_000 - 52_000,) * 2
+
+
+@pytest.mark.parametrize("patch", [
+    {"cash_total_e6": 98_298_100}, {"positions": ()}, {"positions": (("SYN-A", -300),)},
+    {"positions": (("SYN-A", 300), ("SYN-Z", 1))},
+])
+def test_each_statement_difference_is_caught(patch):
+    good = Statement(ENV, "S1", 2, 98_298_000, (("SYN-A", 300),), "ev")
+    assert feed(book(*held_long()), good)[0].status == "applied"
+    assert feed(book(*held_long()), replace(good, **patch))[0].status == "quarantined"
+
+
+def test_review_of_unknown_incident_does_nothing():
+    b = book(deposit(), fill("F9", "NOPE"))
+    assert feed(b, Reviewed(ENV, "R1", "other", "n", "ev"))[0].reason == "unknown_incident" and b.blocked
+
+
+def test_adjustment_counts_as_profit_but_deposit_does_not():
+    assert book(deposit(), CashMove(ENV, "A1", "adjustment", 2, 500, "ev")).net_pnl_e6() == 500
+
+
+def test_duplicates_do_not_advance_the_clock():
+    b = book(deposit(), fill("F9", "NOPE"))
+    at = b.last_at_ns
+    b.apply(fill("F9", "NOPE"), 10**6)
+    b.apply(deposit(), 10**6)
+    assert b.last_at_ns == at
+
+
+@pytest.mark.parametrize("damage,match", [
+    (lambda b: b.entries.append(b.entries[0]), "余额与分录"),
+    (lambda b: b.entries.append(replace(next(e for e in b.entries if e.cause_type == "fill"), entry_id="E0000000999")), "多条有效分录"),
+    (lambda b: b.entries.append(replace(b.entries[0], reverses="E0000000999")), "冲销"),
+    (lambda b: b._markets["SYN-A"].fills.pop(), "已接受成交"),
+    (lambda b: b._markets["SYN-A"].fold.lots.pop(), "剩余批次"),
+    (lambda b: b._expected.__setitem__(2, 1), "应有"),
+    (lambda b: b._markets["SYN-A"].orders.append(b._orders["O1"]) or setattr(b._orders["O1"], "final", 400), "冻结"),
+])
+def test_audit_catches_each_kind_of_damage(damage, match):
+    b = book(*held_long())
+    b.audit()
+    damage(b)
+    with pytest.raises(BookFailed, match=match):
+        b.audit()
+    assert b.failed
+
+
+def test_running_cash_check_is_independent_of_entries():
+    b = book(*held_long())
+    b._balances[2]["cash_available"] += 1
+    with pytest.raises(BookFailed, match="应有"):
+        feed(b, deposit(mid="D9"))

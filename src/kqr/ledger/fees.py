@@ -52,10 +52,13 @@ def charge(terms: FeeTerms, role: str, yes_price_e4: int, count_e2: int, revenue
     return Charge(model, fee, rounding, rebate, aligned + rebate, carried - rebate)
 
 
-def terms_from_version(version) -> FeeTerms:
+def terms_from_version(version, precision_e6: int) -> FeeTerms:
     """把合约目录的费率版本转为账本用的费率。不认识的费用类型与舍入规则一律视为未知。"""
     if version.fee_type not in _MAKER_FEE_TYPES or version.rounding_rule != ROUNDING_RULE:
         raise FeeUnknown(f"{version.fee_version_id}: {version.fee_type} / {version.rounding_rule}")
+
+    if version.account_precision_e6 not in (None, precision_e6):
+        raise FeeUnknown(f"{version.fee_version_id}: 账户精度 {version.account_precision_e6} 与账本 {precision_e6} 不符")
 
     def product(coefficient, multiplier):
         if coefficient is None or multiplier is None:

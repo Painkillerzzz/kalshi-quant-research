@@ -87,25 +87,28 @@ def test_configuration_cannot_change_under_an_existing_ledger(path, config):
     "UPDATE ledger_entries SET body = replace(body, '1080000', '1080001')",
     "DELETE FROM ledger_entries WHERE seq = (SELECT max(seq) FROM ledger_entries)",
     "DELETE FROM ledger_facts WHERE seq = 2",
+    "UPDATE ledger_config SET body = replace(body, 'true', 'false')",
+    "INSERT OR REPLACE INTO ledger_facts SELECT seq, at_ns + 1, body, status, chain FROM ledger_facts WHERE seq = 5",
+    "INSERT INTO ledger_entries SELECT max(seq) + 1, max(fact_seq), body FROM ledger_entries",
 ])
 def test_history_is_append_only_and_tampering_is_detected(path, sql):
     conn = connect(path)
     fill_up(conn)
-    with pytest.raises(sqlite3.IntegrityError, match="只追加"):
-        conn.execute(sql)
-    conn.rollback()
-    for t in ("ledger_entries", "ledger_facts"):
-        for op in ("update", "delete"):
-            conn.execute(f"DROP TRIGGER {t}_{op}")
+    if "max(seq) + 1" not in sql:
+        with pytest.raises(sqlite3.IntegrityError, match="只追加"):
+            conn.execute(sql)
+        conn.rollback()
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
     conn.execute(sql)
     conn.commit()
-    with pytest.raises(BookFailed, match="不一致"):
+    with pytest.raises((BookFailed, ValueError), match="不一致|配置"):
         LedgerStore(conn, ENV, 100, True)
 
 
 def test_failed_run_stays_failed_after_reopen(path):
     conn = connect(path)
-    s = fill_up(conn, [deposit(2_309_300), reserve("O1"), fill("F1", "O1", 5500, 400), closed("O1", 400), *settle(10_000),
+    s = fill_up(conn, [deposit(2_309_400), reserve("O1"), fill("F1", "O1", 5500, 400), closed("O1", 400), *settle(10_000),
                        reserve("O2", m=market("SYN-B"), limit=9000, count=430), settle(0, rev=1)[0]])
     with pytest.raises(BookFailed), transaction(conn):
         s.apply(settle(0, rev=1)[1], s.book.last_at_ns + 1)
@@ -136,10 +139,49 @@ os._exit(9)
 """
     assert subprocess.run([sys.executable, "-c", code], timeout=30).returncode == 9
     s = LedgerStore(connect(path), ENV, 100, True)
-    assert s.book.order("O1").booked_e2 == 0 and s.book.order("O1").reserved_e6 == 2_309_300
+    assert s.book.order("O1").booked_e2 == 0 and s.book.order("O1").reserved_e6 == 2_309_400
 
 
 def test_large_deposit_stays_exact(path):
     conn = connect(path)
     s = fill_up(conn, [CashMove(ENV, "D", "external_flow", 0, 10**12 * USD, "ev")])
     assert s.book.shard(0).available_e6 == 10**18
+
+
+def test_stale_object_is_refused_even_when_fact_counts_match(path):
+    conn = connect(path)
+    old = fill_up(conn, FACTS[:1])
+    conn.execute("BEGIN")
+    old.apply(deposit(mid="GHOST"), 2)
+    conn.rollback()
+    new = LedgerStore(conn, ENV, 100, True)
+    with transaction(conn):
+        new.apply(deposit(5 * USD, mid="REAL"), 2)
+    with pytest.raises(RuntimeError, match="回滚"), transaction(conn):
+        old.apply(reserve("O1"), 3)
+
+
+def test_quarantined_facts_survive_reopen(path):
+    conn = connect(path)
+    s = fill_up(conn, [*FACTS, fill("F9", "NOPE")])
+    again = LedgerStore(conn, ENV, 100, True)
+    assert again.book.certification_issues() == s.book.certification_issues() != []
+    assert again.book.last_at_ns == s.book.last_at_ns
+
+
+def test_editing_a_fact_that_produced_no_entry_is_detected(path):
+    conn = connect(path)
+    fill_up(conn, [*FACTS, fill("F9", "NOPE")])
+    conn.execute("DROP TRIGGER ledger_facts_update")
+    conn.execute("UPDATE ledger_facts SET body = replace(body, 'NOPE', 'NOPF')")
+    conn.commit()
+    with pytest.raises(BookFailed, match="不一致"):
+        LedgerStore(conn, ENV, 100, True)
+
+
+def test_opening_runs_the_full_audit(path, monkeypatch):
+    conn = connect(path)
+    fill_up(conn)
+    monkeypatch.setattr("kqr.ledger.book.Book.audit", lambda self: self._fail("核对不符"))
+    with pytest.raises(BookFailed, match="核对不符"):
+        LedgerStore(conn, ENV, 100, True)

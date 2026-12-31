@@ -69,20 +69,20 @@ VERSION = dict(
 
 
 def test_terms_from_catalog_version():
-    got = terms_from_version(SimpleNamespace(**VERSION))
+    got = terms_from_version(SimpleNamespace(**VERSION), 100)
     assert (Fraction(got.taker_rate), Fraction(got.maker_rate)) == (Fraction("0.035"), 0)
     assert got.taker_rate == "0.035"
     assert (got.effective_from_ns, got.effective_to_ns, got.status) == (5, 9, "verified")
 
 
 def test_absent_maker_multiplier_leaves_maker_unknown():
-    assert terms_from_version(SimpleNamespace(**VERSION | {"maker_multiplier": None})).maker_rate is None
+    assert terms_from_version(SimpleNamespace(**VERSION | {"maker_multiplier": None}), 100).maker_rate is None
 
 
-@pytest.mark.parametrize("patch", [{"fee_type": "flat"}, {"rounding_rule": "ceil_cent"}, {"rounding_rule": None}])
+@pytest.mark.parametrize("patch", [{"fee_type": "flat"}, {"rounding_rule": "ceil_cent"}, {"rounding_rule": None}, {"account_precision_e6": 10_000}])
 def test_unsupported_version_is_unknown(patch):
     with pytest.raises(FeeUnknown):
-        terms_from_version(SimpleNamespace(**VERSION | patch))
+        terms_from_version(SimpleNamespace(**VERSION | patch), 100)
 
 
 def test_window_walks_every_interval_and_gap_is_unknown():
@@ -91,3 +91,4 @@ def test_window_walks_every_interval_and_gap_is_unknown():
     assert terms_over(look, 5, 9) == (a,)
     assert terms_over(look, 5, 10) == (a, b)
     assert terms_over(look, 5, 20) == ()  # 20 起无版本
+    assert terms_over(lambda t: a, 5, 15) == ()  # 查询给出不覆盖该时刻的版本

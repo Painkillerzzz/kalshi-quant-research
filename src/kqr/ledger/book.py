@@ -1,8 +1,8 @@
 """账本：唯一记账入口。
 
-做法：每个市场保存收到的事实，成交按交易所先后排成一列，持仓、费用与入账明细都由这一列推出。
+做法：每个市场保存已接受的事实，成交按交易所先后排成一列，持仓、费用与入账明细都由这一列推出。
 新成交排在末尾时只推进一步；排在中间时重算该市场，凡结果有变的成交先冲销再补记，旧分录不改。
-因此最终账只取决于事实集合，与到达次序和重复无关。
+因此最终账只取决于被接受的事实，与它们的到达次序和重复无关。
 """
 
 from collections import defaultdict, deque
@@ -62,6 +62,7 @@ class _Order:
         intent = request.intent
         self.intent, self.approved = intent, approved
         roles = ("taker", "maker") if intent.tif == "gtc" else ("taker",)
+        self.fees = request.fees
         self.rate = max((rate(t, r) for t in request.fees for r in roles), default=Fraction(0))
         self.own_limit = own_price_e4(intent.outcome_side, intent.limit_yes_e4)
         self.reserved, self.booked, self.final, self.cancel_requested = 0, 0, None, False
@@ -87,7 +88,7 @@ class _Fold:
         self.count = {"yes": 0, "no": 0}
         self.net_fees = 0
 
-    def step(self, booking: FillBooking, precision: int) -> tuple[FillPosting, dict[str, int]]:
+    def step(self, booking: FillBooking, precision: int) -> tuple[FillPosting, tuple]:
         f = booking.fill
         own, sign = own_price_e4(f.outcome_side, f.yes_price_e4), 1 if f.outcome_side == "yes" else -1
         closing = min(f.count_e2, max(-sign * self.position, 0))
@@ -112,10 +113,11 @@ class _Fold:
             f.fill_id, f.intent_id, f.ticker, "-", closing, opening, fee.trade_fee_e6, fee.rounding_e6, fee.rebate_e6,
             fee.cash_e6, proceeds - relieved, booking.fee.fee_version_id,
         )
-        return posting, {
-            "position_cost": cost - relieved, "fees": fee.net_fee_e6,
-            "realized_pnl": relieved - proceeds, "cash_available": fee.cash_e6,
-        }
+        # 开仓与转出的成本分列两腿：平一半开一半且费用为零时，合并后会一腿不剩
+        return posting, (
+            ("position_cost", cost), ("position_cost", -relieved), ("fees", fee.net_fee_e6),
+            ("realized_pnl", relieved - proceeds), ("cash_available", fee.cash_e6),
+        )
 
     @property
     def cost(self) -> int:
@@ -142,40 +144,53 @@ class _Market:
         self.fills: list[FillBooking] = []
         self.fold = _Fold()
         self.orders: list[_Order] = []  # 尚有余量的订单，按提交次序
-        self.booked: dict[str, tuple[FillPosting, dict]] = {}
-        self.settled: tuple[str, str, dict] | None = None  # 分录号、结算标识、金额
+        self.booked: dict[str, tuple[FillPosting, tuple]] = {}
+        self.settled: tuple[str, str, tuple] | None = None  # 分录号、结算标识、金额
 
     @property
     def paid_revision(self) -> int | None:
         return max(self.known.keys() & self.paid.keys(), default=None)
 
-    def value_of(self, revision: int) -> int:
-        """净持仓按该版结果应得的金额，未对齐精度。"""
-        v = self.known[revision].yes_value_e4
-        return abs(self.fold.position) * (v if self.fold.position > 0 else ONE_E4 - v)
+    def value_of(self, revision: int, position: int | None = None) -> int:
+        """持仓按该版结果应得的金额，未对齐精度。"""
+        v, position = self.known[revision].yes_value_e4, self.fold.position if position is None else position
+        return abs(position) * (v if position > 0 else ONE_E4 - v)
 
     def reserves(self, precision: int, extra: _Order | None = None) -> dict[str, int]:
-        """每张未了结订单应占用的现金。平仓额度按提交次序分配，不重复使用同一持仓。
+        """每张未了结订单应占用的现金。
 
-        占用 = ⌈开仓部分 × (限价 + 费率) + 缓冲 − 已发生的舍入⌉。它与该单已付现金之和随成交单调不增，
-        所以只要预留时够用，后续任何成交顺序都不会透支。推导见 docs/replay-and-ledger.md 第 5 节。
+        各式都满足：占用加该单已造成的现金流出，随成交单调不增，且结算到账时的增加不超过结算款。
+        所以预留时够用，此后任何到达次序都不会透支。推导见 docs/replay-and-ledger.md 第 5 节。
         """
         live = [o for o in (*self.orders, *([extra] if extra else [])) if o.remaining]
-        position, out = self.fold.position, {}
+        position, revision, out = self.fold.position, self.paid_revision, {}
+
+        def paid_out(p: int) -> int:
+            return 0 if revision is None else self.value_of(revision, p) // precision * precision
+
         closable = {"yes": max(-position, 0), "no": max(position, 0)}
-        for o in live:
+        for n, o in enumerate(live):
             side = o.intent.outcome_side
             closing = min(o.remaining, closable[side])
             closable[side] -= closing
             opening = o.remaining - closing
-            alone = not any(x is not o and x.intent.outcome_side == side for x in live)
-            if not opening and alone:
-                out[o.intent.intent_id] = 0  # 平仓成交的现金变动不为负，且持仓不会被别的单先平掉
-                continue
             acc, excess = self.fold.per_order.get(o.intent.intent_id, (0, Fraction(0)))
-            buffer = o.total // o.intent.market.count_step_e2 * precision
-            worst = opening * o.own_limit + model_fee(o.rate, o.intent.limit_yes_e4, opening)
-            out[o.intent.intent_id] = ceil(worst + buffer - acc - excess)
+            if revision is None:
+                worst = opening * o.own_limit + model_fee(o.rate, o.intent.limit_yes_e4, opening)
+            else:
+                # 已到账：迟到成交付出限价与费用，换得自己这边的结算值，开仓平仓相同
+                v = self.known[revision].yes_value_e4
+                gain = v if side == "yes" else ONE_E4 - v
+                worst = max(o.remaining * (o.own_limit - gain) + model_fee(o.rate, o.intent.limit_yes_e4, o.remaining), 0)
+            spare = (o.total // o.intent.market.count_step_e2 + 1) * precision
+            if not n and revision is not None:
+                spare -= self.value_of(revision) - paid_out(position)  # 结算对齐已少收的部分
+            hold = ceil(worst + spare - acc - excess)
+            if len(live) == 1 and not opening:
+                # 唯一订单且只会平仓：成交本身不净流出，最多退回这部分持仓已到账的结算款
+                left = position - o.remaining if position > 0 else position + o.remaining
+                hold = min(hold, paid_out(position) - paid_out(left))
+            out[o.intent.intent_id] = hold
         return out
 
     def opening_of(self, order: _Order) -> int:
@@ -189,11 +204,15 @@ def _order_key(b: FillBooking):
     return b.fill.exec_at_ns, b.fill.exec_seq, b.fill.fill_id
 
 
+def _rates_of(terms) -> tuple:
+    return Fraction(terms.taker_rate), None if terms.maker_rate is None else Fraction(terms.maker_rate)
+
+
 def _content(fact) -> str:
-    """同一事实可由不同传输送达，比较时不看证据号。"""
+    """同一事实可由不同传输送达，比较时不看证据号。费率是本方查得的，不属于成交内容。"""
     row = encode(fact)
-    row.pop("evidence_id", None)
-    row.get("fill", {}).pop("evidence_id", None)
+    row = row["fill"] if isinstance(fact, FillBooking) else row
+    row.pop("evidence_id")
     return digest(row)
 
 
@@ -245,6 +264,7 @@ class Book:
         self._incidents: dict[str, Incident] = {}
         self._reviewed: set[str] = set()
         self._scenario: set[str] = set()
+        self._rates: dict[str, tuple] = {}  # 费率版本号 → 首次所见的费率
 
     # 写入
 
@@ -262,17 +282,20 @@ class Book:
         content = _content(fact)
         if (seen := self._seen.get(identity)) and seen[0] == content:
             return replace(seen[1], status="duplicate", entries=())
-        self.last_at_ns, start = at_ns, len(self.entries)
+        start = len(self.entries)
         try:
             if seen:
                 raise _Isolate("conflicting_repeat", f"{identity[0]} {identity[1]} 同标识不同内容")
             result = getattr(self, "_on_" + type(fact).__name__)(fact, at_ns)
         except _Isolate as e:
-            new = self._report(e.code, f"{identity[0]}:{identity[1]}", content, e.detail, at_ns)
-            return Result("quarantined" if new else "duplicate", e.code)
+            if not self._report(e.code, f"{identity[0]}:{identity[1]}", content, e.detail, at_ns):
+                return Result("duplicate", e.code)
+            self.last_at_ns = at_ns
+            return Result("quarantined", e.code)
         except BookFailed as e:
             self.failed = str(e)
             raise
+        self.last_at_ns = at_ns
         result = replace(result, entries=tuple(self.entries[start:]))
         self._seen[identity] = content, result
         return result
@@ -285,7 +308,7 @@ class Book:
         return True
 
     def _on_CashMove(self, m: CashMove, at: int) -> Result:
-        self._post(m.move_type, m.move_id, m.evidence_id, m.exchange_index, at, {"cash_available": m.amount_e6, m.move_type: -m.amount_e6})
+        self._post(m.move_type, m.move_id, m.evidence_id, m.exchange_index, at, (("cash_available", m.amount_e6), (m.move_type, -m.amount_e6)))
         self._expected[m.exchange_index] += m.amount_e6
         self._check(m.exchange_index)
         return Result("applied")
@@ -295,21 +318,24 @@ class Book:
         market = self._markets.get(ref.ticker) or _Market(ref, self._outcomes[ref.ticker])
         if i.subaccount:
             return Result("rejected", "unsupported_subaccount")
-        if ref.payout_model != "binary":
+        if ref.payout_model != "binary_1usd":
             return Result("rejected", "unsupported_payout")
         if market.ref.exchange_index != ref.exchange_index:
             return Result("rejected", "market_changed_shard")
         if market.known:
             return Result("rejected", "market_determined")
+        if not i.decided_at_ns <= at <= i.valid_until_ns:
+            return Result("rejected", "outside_validity")
         try:
             if not covers_window(r.fees, i.decided_at_ns, i.valid_until_ns):
                 return Result("rejected", "unknown_fee")
             order = _Order(r, i.count_e2)
         except FeeUnknown:
             return Result("rejected", "unknown_fee")
+        self._same_rates(r.fees)
         if self.blocked and market.opening_of(order):
             return Result("rejected", "blocked")
-        free = self._balances[ref.exchange_index]["cash_available"]
+        free = self.shard(ref.exchange_index).available_e6
         if self._extra(market, order) > free:
             low, high = 0, i.count_e2 // ref.count_step_e2 if r.allow_reduce else 1
             while high - low > 1:
@@ -321,7 +347,7 @@ class Book:
         self._markets[ref.ticker] = market
         self._orders[i.intent_id] = order
         market.orders.append(order)
-        self._scenario |= {t.fee_version_id for t in r.fees if t.status != "verified"}
+        self._remember(r.fees)
         self._commit(market, at, r.evidence_id)
         return Result("applied", None if order.approved == i.count_e2 else "reduced", order.approved)
 
@@ -335,7 +361,7 @@ class Book:
             raise _Isolate("unsupported_subaccount", f.fill_id)
         o = self._order_of(f.intent_id)
         i = o.intent
-        if (f.ticker, f.outcome_side) != (i.market.ticker, i.outcome_side) or f.count_e2 % i.market.count_step_e2:
+        if (f.ticker, f.outcome_side) != (i.market.ticker, i.outcome_side) or f.count_e2 % i.market.count_step_e2 or f.role == "maker" and i.tif != "gtc":
             raise _Isolate("order_mismatch", f.fill_id)
         if own_price_e4(f.outcome_side, f.yes_price_e4) > o.own_limit:
             raise _Isolate("worse_than_limit", f.fill_id)
@@ -347,13 +373,18 @@ class Book:
             above = rate(b.fee, f.role) > o.rate
         except FeeUnknown:
             raise _Isolate("unknown_fee", f.fill_id) from None
-        # 以下两种情况钱已经动了，必须入账，同时报告预留时的前提不成立
-        if above:
-            self._report("fee_above_reserved", f"Fill:{f.fill_id}", _content(b), b.fee.fee_version_id, at)
-        if f.exec_at_ns > i.valid_until_ns:
-            self._report("filled_after_validity", f"Fill:{f.fill_id}", _content(b), f.intent_id, at)
-        if b.fee.status != "verified":
-            self._scenario.add(b.fee.fee_version_id)
+        self._same_rates((b.fee,))
+        # 以下情况钱已经动了，必须入账，同时报告下单时的前提不成立
+        planned = next((t.fee_version_id for t in o.fees if t.covers(f.exec_at_ns)), None)
+        for code, wrong in (
+            ("fee_above_reserved", above),
+            ("fee_version_changed", not above and planned not in (None, b.fee.fee_version_id)),
+            ("filled_before_decision", f.exec_at_ns < i.decided_at_ns),
+            ("filled_after_validity", f.exec_at_ns > i.valid_until_ns),
+        ):
+            if wrong:
+                self._report(code, f"Fill:{f.fill_id}", _content(b), f"{f.intent_id} {b.fee.fee_version_id}", at)
+        self._remember((b.fee,))
         market = self._markets[f.ticker]
         o.booked += f.count_e2
         o.fill_ids.add(f.fill_id)
@@ -364,8 +395,12 @@ class Book:
         o = self._order_of(c.intent_id)
         if c.filled_count_e2 < o.booked:
             raise _Isolate("closed_below_booked", f"{c.intent_id}: {c.filled_count_e2} < {o.booked}")
-        if c.filled_count_e2 > o.approved or c.filled_count_e2 % o.intent.market.count_step_e2:
-            raise _Isolate("closed_count_invalid", f"{c.intent_id}: {c.filled_count_e2}")
+        n, whole = c.filled_count_e2, c.filled_count_e2 == o.approved
+        if (
+            n > o.approved or n % o.intent.market.count_step_e2 or c.reason == "filled" and not whole
+            or n and (c.reason in ("rejected", "fok_unfilled") or o.intent.tif == "fok" and not whole)
+        ):
+            raise _Isolate("closed_count_invalid", f"{c.intent_id}: {c.reason} {n} / {o.approved}")
         o.final = c.filled_count_e2
         self._commit(self._markets[o.intent.market.ticker], at, c.evidence_id)
         return Result("applied")
@@ -384,8 +419,7 @@ class Book:
         return Result("applied")
 
     def _on_Statement(self, s: Statement, at: int) -> Result:
-        b = self._balances[s.exchange_index]
-        have = b["cash_available"] + b["cash_reserved"]
+        have = self.cash_totals().get(s.exchange_index, 0)
         mine = {t: n for t, n in self.positions().items() if self._markets[t].ref.exchange_index == s.exchange_index}
         theirs = {t: n for t, n in s.positions if n}
         wrong = [f"现金 {have} / {s.cash_total_e6}"] if have != s.cash_total_e6 else []
@@ -404,6 +438,16 @@ class Book:
         if intent_id not in self._orders:
             raise _Isolate("unknown_order", intent_id)
         return self._orders[intent_id]
+
+    def _same_rates(self, terms) -> None:
+        for t in terms:
+            kept = self._rates.get(t.fee_version_id)
+            if kept and kept != _rates_of(t):
+                raise _Isolate("fee_version_conflict", f"{t.fee_version_id}: {kept} / {_rates_of(t)}")
+
+    def _remember(self, terms) -> None:
+        self._rates |= {t.fee_version_id: _rates_of(t) for t in terms}
+        self._scenario |= {t.fee_version_id for t in terms if t.status != "verified"}
 
     def _extra(self, market: _Market, order: _Order) -> int:
         """接受该单后，本市场总占用会增加多少，含同侧其他订单因此要补的缓冲。"""
@@ -439,7 +483,7 @@ class Book:
             if change < 0:
                 self._hold(o, change, evidence, at)
         for cause, entry_id, legs in undo:
-            self._post("correction", cause, evidence, shard, at, {a: -v for a, v in legs.items()}, entry_id)
+            self._post("correction", cause, evidence, shard, at, tuple((a, -v) for a, v in legs), entry_id)
         for b, posting, legs in redo:
             entry_id = self._post("fill", b.fill.fill_id, b.fill.evidence_id, shard, at, legs)
             m.booked[b.fill.fill_id] = replace(posting, entry_id=entry_id), legs
@@ -452,7 +496,7 @@ class Book:
 
     def _hold(self, o: _Order, change: int, evidence: str, at: int) -> None:
         kind = "reserve" if change > 0 else "release"
-        self._post(kind, o.intent.intent_id, evidence, o.intent.market.exchange_index, at, {"cash_reserved": change, "cash_available": -change})
+        self._post(kind, o.intent.intent_id, evidence, o.intent.market.exchange_index, at, (("cash_reserved", change), ("cash_available", -change)))
         o.reserved += change
 
     def _settle(self, m: _Market, at: int, evidence: str) -> None:
@@ -460,24 +504,24 @@ class Book:
         if revision is not None and m.fold.position:
             gross, cost = m.value_of(revision), m.fold.cost
             cash = gross // self.precision * self.precision
-            want = f"{m.ref.ticker}#{revision}", {
-                "cash_available": cash, "fees": gross - cash, "position_cost": -cost, "realized_pnl": cost - gross,
-            }
+            want = f"{m.ref.ticker}#{revision}", (
+                ("cash_available", cash), ("fees", gross - cash), ("position_cost", -cost), ("realized_pnl", cost - gross),
+            )
         if m.settled and want != m.settled[1:]:
             entry_id, cause, legs = m.settled
-            self._post("correction", cause, evidence, m.ref.exchange_index, at, {a: -v for a, v in legs.items()}, entry_id)
-            self._expected[m.ref.exchange_index] -= legs["cash_available"]
+            self._post("correction", cause, evidence, m.ref.exchange_index, at, tuple((a, -v) for a, v in legs), entry_id)
+            self._expected[m.ref.exchange_index] -= dict(legs)["cash_available"]
             m.settled = None
         if want and not m.settled:
             cause, legs = want
             paid = m.paid[revision].evidence_id
             m.settled = self._post("settlement", cause, paid, m.ref.exchange_index, at, legs), cause, legs
-            self._expected[m.ref.exchange_index] += legs["cash_available"]
+            self._expected[m.ref.exchange_index] += dict(legs)["cash_available"]
 
-    def _post(self, cause_type, cause_id, evidence, shard, at, legs: dict[str, int], reverses=None) -> str:
+    def _post(self, cause_type, cause_id, evidence, shard, at, legs, reverses=None) -> str:
         entry_id = f"E{len(self.entries) + 1:010d}"
         try:
-            entry = LedgerEntry(entry_id, cause_type, cause_id, evidence, shard, at, tuple((a, v) for a, v in legs.items() if v), reverses)
+            entry = LedgerEntry(entry_id, cause_type, cause_id, evidence, shard, at, tuple((a, v) for a, v in legs if v), reverses)
         except ValueError as e:
             raise BookFailed(str(e)) from e
         self.entries.append(entry)
@@ -488,11 +532,11 @@ class Book:
     def _check(self, shard: int) -> None:
         b = self._balances[shard]
         if b["cash_available"] < 0:
-            raise BookFailed(f"分户 {shard} 可用现金为负: {b['cash_available']}")
+            self._fail(f"分户 {shard} 可用现金为负: {b['cash_available']}")
         if b["cash_reserved"] < 0:
-            raise BookFailed(f"分户 {shard} 冻结为负: {b['cash_reserved']}")
+            self._fail(f"分户 {shard} 冻结为负: {b['cash_reserved']}")
         if b["cash_available"] + b["cash_reserved"] != self._expected[shard]:
-            raise BookFailed(f"分户 {shard} 总现金 {b['cash_available'] + b['cash_reserved']} 与应有 {self._expected[shard]} 不符")
+            self._fail(f"分户 {shard} 总现金 {b['cash_available'] + b['cash_reserved']} 与应有 {self._expected[shard]} 不符")
 
     # 只读
 
@@ -563,9 +607,13 @@ class Book:
         深度覆盖的部分按成交价扣退出费用，其余每张界为 [0, 1]。已公布结果的按结算值计。
         """
         low = high = sum(self.cash_totals().values())
-        for ticker, m in self._open().items():
+        for ticker, m in sorted(self._markets.items()):
+            if not m.fold.position:
+                continue
             if m.known:
+                # 已到账的按到账版本计入现金，这里只补上最新公布值与它的差
                 value = m.value_of(max(m.known)) // self.precision * self.precision
+                value -= dict(m.settled[2])["cash_available"] if m.settled else 0
                 low, high = low + value, high + value
                 continue
             left, acc = abs(m.fold.position), 0
@@ -595,8 +643,10 @@ class Book:
         for t, m in sorted(self._markets.items()):
             if any(_order_key(a)[:2] == _order_key(b)[:2] for a, b in zip(m.fills, m.fills[1:])):
                 out.append(f"ambiguous_execution_order: {t}")
-            if m.settled and max(m.known) != m.paid_revision:
-                out.append(f"settlement_correction_unpaid: {t}")
+            if m.paid.keys() - m.known.keys():
+                out.append(f"paid_without_result: {t}")
+            if m.fold.position and m.known and max(m.known) != m.paid_revision:
+                out.append(f"{'settlement_unpaid' if m.paid_revision is None else 'settlement_correction_unpaid'}: {t}")
         return out
 
     def snapshot(self) -> dict:
@@ -614,15 +664,14 @@ class Book:
         """从头读一遍分录，独立于运行中的累计值核对全部恒等式。不符即作废。"""
         self._usable()
         balances: dict = defaultdict(lambda: defaultdict(int))
-        live, undone = {}, set()
+        live = {}
         for e in self.entries:
             for a, v in e.legs:
                 balances[e.exchange_index][a] += v
             if e.reverses:
                 target = live.pop(e.reverses, None)
-                if target is None or e.reverses in undone or dict(target.legs) != {a: -v for a, v in e.legs}:
+                if target is None or target.legs != tuple((a, -v) for a, v in e.legs):
                     self._fail(f"{e.entry_id} 冲销的不是一条有效分录的原金额")
-                undone.add(e.reverses)
             elif e.cause_type in ("fill", "settlement"):
                 live[e.entry_id] = e
         causes = [(e.cause_type, e.cause_id if e.cause_type == "fill" else e.cause_id.rsplit("#", 1)[0]) for e in live.values()]
