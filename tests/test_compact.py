@@ -411,6 +411,39 @@ def test_g1_47_cleanup_needs_every_lock_and_spares_unknown_files(root, tmp_path,
     assert set(names(root)) - {"packing"} == ({"jsonl"} if undoing else {"jsonl.xz"})
 
 
+def test_g1_47_interrupted_before_removing_the_original_with_strangers_and_a_busy_lock(root, tmp_path, monkeypatch, capsys):
+    """压缩段已发布、原文未删时被强杀，目录里另有陌生文件与硬链接，且另一个压缩进程占着锁：重启后陌生文件原样，同一段只计一次。"""
+    before, report, name = contents(root), build(root, PLAN), SegmentReader(root).segments[0]
+    kept = strangers(root / "sealed", tmp_path / "outside", ".packing")
+    real = mod.Path.unlink
+
+    def killed(self, *a, **k):
+        if self.name == f"{name}.jsonl":
+            raise KeyboardInterrupt
+        return real(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(mod.Path, "unlink", killed)
+        with pytest.raises(KeyboardInterrupt):
+            compact_segment(root, name)
+    both = [root / "sealed" / f"{name}{s}" for s in (".jsonl", ".jsonl.xz")]
+    assert all(p.exists() for p in both)
+    with lock_file(root / "compact.lock"):
+        assert main(["--data-dir", str(root)]) == 1
+    assert all(p.exists() for p in both) and intact(kept)
+    with pytest.raises(StoreFailed, match="另有链接"):  # 录制端不接手含链接的目录，也不改动它
+        SegmentStore(root, environment="synthetic")
+    assert all(p.exists() for p in both) and intact(kept)
+    for p in [p for p in kept if p.is_symlink() or p.is_dir() or p.stat().st_nlink > 1 or p.stat().st_mode & 0o077]:
+        kept.pop(p)
+        p.rmdir() if p.is_dir() else p.rename(tmp_path / p.name)  # 由人移走。权限过宽而名称符合本系统格式的，录制端接手时会收紧，此后即视为自己的
+    with SegmentStore(root, environment="synthetic") as s:
+        assert s.db.execute("SELECT count(*) FROM raw_segments").fetchone() == (len(before),)
+    assert SegmentReader(root).segments.count(name) == 1 and contents(root) == before and build(root, PLAN) == report
+    assert main(["--data-dir", str(root)]) == 0 and not both[0].exists() and both[1].exists() and intact(kept)
+    assert contents(root) == before and build(root, PLAN) == report
+
+
 # ---- G1-49 备份与恢复的版本 ----
 
 
