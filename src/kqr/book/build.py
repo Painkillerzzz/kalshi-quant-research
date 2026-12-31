@@ -5,6 +5,7 @@
 """
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -51,21 +52,23 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
     """重建并发布到新目录，返回清单。先写在旁边的临时目录，全部成功后改名；失败不留半份输出。"""
     if os.path.lexists(out):
         raise ValueError("输出目录已存在，不覆盖")
-    if extra := set(inputs or {}) - INPUT_FIELDS:
+    # 先取副本再核对。读取记录会执行调用方的代码，此后不再碰调用方手里的对象
+    given, damages = copy.deepcopy(dict(inputs or {})), copy.deepcopy(list(damages))
+    if extra := set(given) - INPUT_FIELDS:
         raise ValueError(f"输入清单不能给出这些字段：{', '.join(sorted(extra))}")
     source, environments, through = _one_environment(records)
     tmp = out.with_name(f".{uuid.uuid4()}.partial")
     tmp.mkdir(mode=0o700)
     writer, rows, places = TableWriter(tmp), {}, {}
     try:
-        for table, row in rebuild_rows(source, list(damages)):
+        for table, row in rebuild_rows(source, damages):
             part = writer.add(table, row)
             rows[table] = rows.get(table, 0) + 1
             for kind in ("market", "lane"):
                 if kind in row:
                     places.setdefault(kind, {}).setdefault(row[kind], set()).add(part)
         manifest = {
-            "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "records_through_ns": through[0], "segments": [], **(inputs or {}), "damaged": list(damages),
+            "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "records_through_ns": through[0], "segments": [], **given, "damaged": damages,
             "code_sha256": code_sha256(), "pyarrow": pyarrow.__version__, "rows": dict(sorted(rows.items())), "files": writer.close(),
             **{f"{kind}s": {k: sorted(v) for k, v in sorted(places.get(kind, {}).items())} for kind in ("market", "lane")},
         }  # fmt: skip

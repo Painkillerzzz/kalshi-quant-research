@@ -1,5 +1,6 @@
 """G2 盘口重建：断档失效与恢复、标准层输出、按决策时刻查询。全部为合成数据。"""
 
+import copy
 import json
 import random
 from bisect import bisect_right
@@ -927,6 +928,33 @@ def test_input_list_cannot_replace_what_the_build_states(tmp_path, name):
     assert list(tmp_path.iterdir()) == []
     m = write_books(t.rows, tmp_path / "o", inputs={"segments": ["s"], "evidence_sha256": "e"})
     assert (m["segments"], m["evidence_sha256"], m["records_through_ns"]) == (["s"], "e", S)
+
+
+@pytest.mark.parametrize("change", [
+    lambda given, damages: given.update(records_through_ns=9 * S),
+    lambda given, damages: given.update(environment="prod"),
+    lambda given, damages: given["segments"].append("later"),
+    lambda given, damages: given.clear(),
+    lambda given, damages: damages[0].update(name="else"),
+    lambda given, damages: damages.clear(),
+])  # fmt: skip
+def test_input_list_is_fixed_before_the_first_record_is_read(tmp_path, change):
+    """数据源在被读取时改动调用方手里的清单。发布的是入口时的内容，截止时刻仍由记录得出。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    given, damages = {"segments": ["s"], "evidence_sha256": "e"}, [{"name": "d-9.jsonl", "start_ns": 5 * S, "end_ns": 6 * S}]
+    expected = write_books(t.rows, tmp_path / "plain", copy.deepcopy(damages), copy.deepcopy(given))
+    changed = []
+
+    def records():
+        for r in t.rows:
+            if not changed:
+                changed.append(change(given, damages))
+            yield r
+
+    m = write_books(records, tmp_path / "o", damages, given)
+    assert changed and m == expected == BookStore(tmp_path / "o").manifest
+    assert (m["segments"], m["environment"], m["records_through_ns"], m["damaged"][0]["name"]) == (["s"], "synthetic", S, "d-9.jsonl")
 
 
 def test_store_of_the_previous_version_must_be_rebuilt(tmp_path):
