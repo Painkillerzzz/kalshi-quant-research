@@ -289,6 +289,20 @@ def lock_file(path: Path, *, wait: bool = False):
     return f
 
 
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def clear_leftovers(directory: Path, suffix: str) -> None:
+    """删除上次中断留下的临时文件。只删认得出是本系统写的：名称是本系统的格式，且是本人所有、他人不可访问、没有别的链接的普通文件；其余原样保留。
+
+    调用者须先持有相应的锁，否则会删掉另一个进程正在写的文件。
+    """
+    for path in directory.glob(f"*{suffix}"):
+        s = _lstat(path)
+        if s and _UUID4.fullmatch(path.name.removesuffix(suffix)) and stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.geteuid() and not s.st_mode & 0o077:
+            path.unlink(missing_ok=True)
+
+
 def private(path, flags) -> int:
     """open 的 opener：新建的文件只有所有者可读写。"""
     return os.open(path, flags, 0o600)
@@ -545,8 +559,7 @@ class SegmentStore:
     def _clear_temporaries(self) -> None:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
         for d in ("sealed", "blobs"):
-            for tmp in (self.root / d).glob("*.tmp"):
-                tmp.unlink(missing_ok=True)
+            clear_leftovers(self.root / d, ".tmp")
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""

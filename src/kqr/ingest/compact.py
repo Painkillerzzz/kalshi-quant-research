@@ -18,7 +18,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 from kqr.ingest.evidence import SHA
-from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, load_segment, lock_file, mark, pack, private, read_regular, restores
+from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, clear_leftovers, load_segment, lock_file, mark, pack, private, read_regular, restores
 
 EVERY_S = 10.0
 
@@ -151,13 +151,13 @@ def main(argv=None) -> int:
         if held[-1] is None:
             print("另一个压缩进程正在处理该目录", file=sys.stderr)
             return 1
-        for tmp in (root / "sealed").glob(f"*{PACKING}"):  # 上次被强杀的残留。持锁之后才清理，因此不会碰到正在写的
-            tmp.unlink(missing_ok=True)
         if a.undo:
             held.append(lock_file(root / "writer.lock"))
             if held[-1] is None:
                 print("该目录正在录制，请先停录", file=sys.stderr)
                 return 1
+        clear_leftovers(root / "sealed", PACKING)  # 上次被强杀的残留。所需的锁全部取得之后才清理：不会碰到正在写的，被拒绝时也什么都没动
+        if a.undo:
             print(f"已换回 {undo(root)} 段原文")
             return 0
         os.nice(10)
