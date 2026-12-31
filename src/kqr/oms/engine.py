@@ -27,6 +27,7 @@ _LIVE = {
 }
 _NEVER_PLACED = frozenset({"NOT_SENT", "REJECTED", "NOT_PLACED"})  # 若又在对方出现，转为 CANCEL_PENDING 并告警
 TRANSITIONS = {**_LIVE, "FILLED": set(), "CANCELED": {"CLOSING"}, "REFUSED": set(), **{s: {"CANCEL_PENDING"} for s in _NEVER_PLACED}}
+TRANSITIONS["REJECTED"] |= {"CLOSING"}  # 改判，见 correct_close
 LIVE = frozenset(_LIVE)
 RESTING = frozenset({"OPEN", "PARTIAL"})
 ENDED = frozenset({"CLOSING", "FILLED", "CANCELED"})
@@ -811,15 +812,20 @@ class Oms:
         """人工确认后，按对方给过的一份终态了结，并补记先前被拒收的成交。账本自身的异常另行复核。
 
         对方只有一种说法时可不指明；有多种时须用 `filled_e2`（必要时加 `reason`）选定一份，不替人取舍。
+        已了结的订单只在有成交被账本拒收时才可改判，且须选另一份：那笔成交说明先前采用的数量有误。
         账本的更正事实没有原因字段，所以更正前后的原因与证据写进备注；原终态记录不改写。
         """
         self._require_reviewer(reviewer, note, evidence_id)
         order = self.order(intent_id)
-        if order.state != "CLOSING" or not order.unsettled:
+        tail = order.state in ("CANCELED", "REJECTED") and any(
+            (f["exchange_index"], f["order_id"]) == (order.intent.market.exchange_index, order.order_id) for f in self.store.fills("held"))
+        if not tail and (order.state != "CLOSING" or not order.unsettled):
             raise Refused("账本终态与对方声明一致，或对方尚未声明终态")
         found = [c for c in order.claims if filled_e2 in (None, c[0]) and reason in (None, c[1])]
         if len(found) != 1:
             raise Refused(f"须选定对方给过的一份终态: {order.claims}")
+        if tail and found[0][0] <= order.booked_e2:
+            raise Refused("改判须选累计成交更多的一份，否则被拒收的成交仍无法入账")
         if found[0][0] < order.booked_e2:
             raise Refused(f"已入账 {order.booked_e2}，不能按 {found[0][0]} 了结")
         order = replace(order.adopt(found[0]), ruled=len(order.claims))

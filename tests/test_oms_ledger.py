@@ -801,6 +801,37 @@ def test_ruling_for_the_smaller_count_stands_until_something_new(w):
     assert w.oms.order("i1").state == "CLOSING" and [c[2] for c in w.oms.order("i1").claims] == ["a", "b", "c"] and w.alerts() == ["order_mismatch"]
 
 
+def test_wrong_ruling_is_recovered_when_the_tail_fill_arrives(w):
+    """G6-OMS-13：误选 300 并了结后真实尾笔 100 才到。成交留存并阻断对账，重复回报不改账；凭它可再次人工改判，400 只入账一次。"""
+    fills = dispute(w, "AB1")
+    w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    review_all(w)
+    with pytest.raises(Refused):  # 没有新证据不得改判
+        w.oms.correct_close("i1", "reviewer", "changed my mind", "t2", filled_e2=400)
+    before = books(w.oms)
+    w.oms.on_fills([fills["2"]])
+    for step in range(3):
+        w.oms.on_order(B)
+        w.oms.on_fills([fills["2"]])
+        assert w.oms.order("i1").state == "CANCELED" and books(w.oms) == before and "fill_not_booked" in w.alerts()
+        assert "fill_held:F2" in w.oms.sync() and w.oms.submit(intent(f"n{step}")).state == "REFUSED"
+        w.start(sync=False)
+    for pick in ({}, {"filled_e2": 300}, {"filled_e2": 500}):  # 须另选对方给过的一份
+        with pytest.raises(Refused):
+            w.oms.correct_close("i1", "reviewer", "tail fill", "t3", **pick)
+    assert w.oms.correct_close("i1", "reviewer", "tail fill", "t3", filled_e2=400).state == "CANCELED"
+    for report in (A, B):
+        w.oms.on_order(report)
+    w.oms.on_fills(list(fills.values()))
+    with pytest.raises(Refused):
+        w.oms.correct_close("i1", "reviewer", "again", "t4", filled_e2=400)
+    assert len(facts(w.oms, "CloseCorrected")) == 1
+    rulings = [e["body"]["correction"]["to"]["filled_e2"] for e in w.oms.store.events() if "correction" in e["body"]]
+    assert rulings == [300, 400]  # 两次裁决都可查
+    review_all(w)
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
 def test_ruling_cannot_undercut_booked_fills(w):
     dispute(w, "BA12")
     with pytest.raises(Refused, match="已入账"):
