@@ -6,13 +6,13 @@ import random
 import pytest
 from helpers import snapshot
 
-import kqr.standard.parallel as parallel
+import kqr.parallel as parallel
 from kqr.build import build, main
 from kqr.ingest.compact import compact
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
+from kqr.parallel import Pool, Scan
 from kqr.standard.continuity import judge_frames, ordered
-from kqr.standard.parallel import Pool, Scan
 from kqr.standard.quality import _survey, quality_report
 from kqr.standard.trades import merge_trades
 

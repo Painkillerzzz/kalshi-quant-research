@@ -24,7 +24,7 @@ from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import StoreFailed
-from kqr.standard.parallel import Pool, Scan
+from kqr.parallel import Pool, Scan
 from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 

@@ -171,7 +171,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     计划开盘时段来自目录与日历，不从收到的数据推断；从未订阅的计划市场全程记为缺口。
     verdicts 为同一批记录已有的帧判定。读取次数固定，不随订阅数、损坏段数增长。
     others 给出时，每次调用都产出推送帧以外的全部记录，抽检只读它。
-    scan 为 parallel.Scan，给出时由它读取推送帧，结果相同；此时 verdicts 与 others 必须给出。
+    scan 为 kqr.parallel.Scan，给出时由它读取推送帧，结果相同；此时 verdicts 与 others 必须给出。
     """
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
