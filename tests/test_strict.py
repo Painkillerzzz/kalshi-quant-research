@@ -1,6 +1,7 @@
 """G5-MOD-03：时刻、概率与标识在构造时按声明类型严格核对，任何异常值都到不了模型。"""
 
 import dataclasses
+import datetime
 import math
 import typing
 
@@ -91,3 +92,15 @@ def test_unsupported_annotations_fail_loudly():
 
     with pytest.raises(TypeError, match="complex"):
         Odd(1j)
+
+
+def test_dates_are_accepted_but_datetimes_are_not():
+    @dataclasses.dataclass(frozen=True)
+    @strict
+    class Day:
+        d: datetime.date
+
+    Day(datetime.date(2026, 1, 1))
+    for bad in (datetime.datetime(2026, 1, 1), "2026-01-01"):
+        with pytest.raises(ValueError):
+            Day(bad)

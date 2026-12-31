@@ -7,6 +7,7 @@ NaN 与任何数比较都为假，会让“晚于决策时刻”的检查失效�
 import math
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
+from datetime import date
 from functools import cache
 from types import NoneType, UnionType
 from typing import get_args, get_origin, get_type_hints
@@ -31,7 +32,7 @@ def strict(cls):
 
 
 def _fits(value, kind) -> bool:
-    if kind in (int, str, bool, NoneType):
+    if kind in (int, str, bool, date, NoneType):
         return type(value) is kind
     if kind is float:
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
