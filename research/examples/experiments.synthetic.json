@@ -228,6 +228,7 @@
       "run_manifest_digest": "1111111111111111111111111111111111111111111111111111111111111111",
       "status": "completed",
       "ledger_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+      "input_digest": "3333333333333333333333333333333333333333333333333333333333333333",
       "metrics": {
         "net_daily_mean_e6": "-120000"
       },
@@ -248,6 +249,7 @@
       "run_manifest_digest": "1111111111111111111111111111111111111111111111111111111111111111",
       "status": "failed",
       "ledger_digest": null,
+      "input_digest": null,
       "metrics": null,
       "failure": "合成：现金恒等式不成立，运行终止",
       "exploratory": false

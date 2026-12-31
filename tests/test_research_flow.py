@@ -92,7 +92,7 @@ def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path,
         found = results(1, reg.multiplicity(e.family_id))
         for f in folds(e.split):
             n = reg.begin(Trial(**common, phase="test", fold=f.index, status="started"))
-            reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", metrics=found[BASE]))
+            reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", input_digest="inputs-1", metrics=found[BASE]))
         verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda terms: results(2, terms.attempts))
         assert verdict.outcome == outcome
         reg.verify()

@@ -6,9 +6,10 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
+from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.research.experiment import LOWER_BOUND, STRESS_LOSS, Resampling
 from kqr.research.stats import Interval, mean_interval
@@ -198,6 +199,27 @@ def evaluate(run: TradingRun, resampling: Resampling, *, alpha: float, attempts:
         top_group_share=max(map(abs, groups.values())) / gross if gross else None,
         net_without_top_group_e6=total - max(0, *groups.values()) if groups else None,
         input_digest=run.input_digest, issues=run.issues,
+    )  # fmt: skip
+
+
+def with_extra_cost(run: TradingRun, extra_cost_e6: int) -> TradingRun:
+    """扣除登记的、账本没有记入的每张其他成本。按已入账成交数量计，在该市场首笔成交时一次扣足，只会使结果更差。"""
+    if type(extra_cost_e6) is not int or extra_cost_e6 < 0:
+        raise ValueError("其他成本须为非负整数")
+    if not extra_cost_e6:
+        return run
+    filled: dict[str, int] = defaultdict(int)
+    for o in run.orders:
+        filled[o.market] += o.filled_e2
+    charge = {m: -(-extra_cost_e6 * n // 100) for m, n in filled.items() if n}
+    if set(charge) != {p.market for p in run.positions}:
+        raise ValueError("有成交的市场与持仓不一致")
+    taken = lambda at: sum(charge[p.market] for p in run.positions if p.opened_at_ns <= at)  # noqa: E731
+    return replace(
+        run, input_digest=digest([run.input_digest, "extra_cost_e6", extra_cost_e6]),
+        # 期初净值先于起点时刻的成交，不扣
+        equity=tuple(p if i == 0 else replace(p, equity_low_e6=p.equity_low_e6 - taken(p.at_ns), equity_high_e6=p.equity_high_e6 - taken(p.at_ns)) for i, p in enumerate(run.equity)),
+        positions=tuple(replace(p, net_e6=p.net_e6 - charge[p.market]) for p in run.positions),
     )  # fmt: skip
 
 

@@ -27,7 +27,7 @@ CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAI
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 """
 DAY = 86_400 * 10**9
-OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "metrics": None, "failure": None}
+OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "input_digest": None, "metrics": None, "failure": None}
 
 
 class BlindRefused(RuntimeError):

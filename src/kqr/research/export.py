@@ -296,7 +296,8 @@ class _Market:
     def at(self, at_ns: int) -> tuple[Event | None, Kind]:
         """当时已送达的最新盘口与市场状态。不同流的状态只在时间上确有先后时才取代，先后不清的按停市或收盘计，与流名无关。"""
         latest = [e for rows in self._status if (e := _latest(rows, at_ns))]
-        standing = {e.kind for e in latest if not any(x.exchange_at_ns is not None and x.exchange_at_ns >= _happened_before(e) for x in latest if x is not e)}
+        newest = max((e.exchange_at_ns for e in latest if e.exchange_at_ns is not None), default=None)
+        standing = {e.kind for e in latest if newest is None or newest < _happened_before(e)}  # 有来源时间的事件自身总早于自己的上界
         return _latest(self._book, at_ns), next((k for k in (Kind.MARKET_CLOSE, Kind.MARKET_HALT) if k in standing), Kind.MARKET_OPEN)
 
 

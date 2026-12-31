@@ -1,6 +1,7 @@
 """回放调度器 → 模拟撮合 → 账本 → 交易评估，全程用正式实现。金额均为手算，费率取零以便核对，另有含费用的例子。全部为合成数据。"""
 
 import json
+import random
 from dataclasses import replace
 
 import pytest
@@ -558,6 +559,32 @@ def test_market_status_does_not_depend_on_stream_names(names, opened, stopped, b
         w.event(when["at"], kind, seen=when.get("seen", when["at"]), stream=name)
     v = last(w.export())
     assert (v.basis, v.low_e6) == (basis, 400_000 if basis == "quote" else 0)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_status_across_many_reconnected_streams_ignores_names_and_input_order(seed):
+    """G5-EVAL-14：每次重连换一条流，流名与输入次序打乱。第 9 时停市与开市同刻，先后不清，按停市。"""
+    rng = random.Random(seed)
+    names = [f"{x:02d}" for x in rng.sample(range(100), 7)]
+    w = held()
+    for name, (at, kind) in zip(names, [(3, "open"), (5, "halt"), (6, "open"), (9, "open"), (9, "halt"), (11, "open"), (13, "close")], strict=True):
+        w.event(at * H, Kind(f"market_{kind}"), stream=name)
+    rng.shuffle(w.events)
+    run = w.export(marks=[h * H + 1 for h in range(2, 15)])
+    basis = {v.at_ns // H: v.basis for v in run.valuations if v.at_ns % H == 1}
+    assert basis == {h: "market_halt" if h in (5, 9, 10) else "market_close" if h >= 13 else "quote" for h in range(3, 15)} | {2: "quote"}
+
+
+@pytest.mark.parametrize("names", [("s", "z"), ("z", "s")])
+def test_closing_and_expiry_at_the_same_instant_end_an_order_once(names):
+    w = World(gtc="rest")
+    w.show(H)
+    w.order("a", 2 * H, limit=4500, tif="gtc", until=5 * H - 1)
+    w.event(5 * H, Kind.MARKET_CLOSE, stream=names[0])
+    w.event(5 * H, Kind.MARKET_HALT, stream=names[1])
+    w.export()
+    assert [at for f, at in w.go()[3] if isinstance(f, OrderClosed)] == [5 * H]
+    assert w.go()[2].balance("cash_available") == 1000 * USD
 
 
 def test_a_status_never_seen_blocks_certification():

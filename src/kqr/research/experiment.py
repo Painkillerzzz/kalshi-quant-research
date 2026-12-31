@@ -307,6 +307,7 @@ class Trial:
     status: str
     exploratory: bool = False  # 任一输入为 V3 即为真
     ledger_digest: str | None = None  # 收益只能来自统一账本
+    input_digest: str | None = None  # 评估输入摘要，覆盖账本摘要没有覆盖的回放清单、撮合记录与估值依据
     metrics: dict[str, str] | None = None  # 十进制文本；盲测结果不写在这里
     failure: str | None = None
 
@@ -319,7 +320,7 @@ class Trial:
             raise ValueError("滚动阶段须有轮次，盲测没有轮次")
         if (self.status in ("failed", "abandoned")) != bool(self.failure):
             raise ValueError("失败与中止须写明原因，其余状态不写")
-        if self.status == "started" and (self.metrics is not None or self.ledger_digest is not None):
+        if self.status == "started" and (self.metrics, self.ledger_digest, self.input_digest) != (None, None, None):
             raise ValueError("刚开始的运行还没有结果")
         if self.phase == "blind" and self.metrics is not None:
             raise ValueError("盲测数字只进封存文件")
@@ -339,8 +340,8 @@ class Trial:
             raise ValueError("参数不在登记的网格内")
         if self.exploratory and not experiment.scope.exploratory:
             raise ValueError("用过未证实输入的运行只能登记在探索实验下")
-        if experiment.kind == "trading" and self.status == "completed" and self.phase != "train" and not self.ledger_digest:
-            raise ValueError("交易结果须引用账本摘要")
+        if experiment.kind == "trading" and self.status == "completed" and self.phase != "train" and not (self.ledger_digest and self.input_digest):
+            raise ValueError("交易结果须引用账本摘要与评估输入摘要")
 
     def as_dict(self) -> dict:
         return _plain(asdict(self))

@@ -1,0 +1,275 @@
+"""样本外检验的执行入口：按登记的切分、成本与情景运行，逐次登记，盲测只返回结论。
+
+本模块决定时段、延迟、成交假设、费率与校正次数，`launch` 只负责按给定设定做一次正式回放。
+回来的结果逐项与设定核对，任何一项不同即作废并登记为失败：
+- 只用时段内的输入，拟合截止不晚于该轮训练段末，期初一次入金，中途不得增减；
+- 各情景之间只有延迟、成交假设与费率不同；
+- 同一输入下永不交易的运行须没有委托、没有盈亏，否则记账或估值本身在制造收益。
+
+能力边界：策略可见的数据由 `launch` 提供，这里只能核对清单与事件，不能证明策略没有另读数据。
+同源核对接入之前只接受合成环境。
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
+
+from kqr.catalog.types import FeeQuery
+from kqr.core.canonical import digest
+from kqr.ledger.book import Book
+from kqr.ledger.types import FillBooking, MarketRef, Reserve
+from kqr.replay.api import LatencyModel, Tier, TiePolicy
+from kqr.replay.baselines import NeverTrade
+from kqr.replay.engine import plain
+from kqr.research.experiment import BASE, RELATIVE, Experiment, Trial
+from kqr.research.export import Source, export_run
+from kqr.research.forecast import compare, score
+from kqr.research.registry import Registry
+from kqr.research.splits import Window, folds
+from kqr.research.stress import STANDARD, Stress
+from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
+from kqr.research.verdict import Verdict
+from kqr.sim.taker import FillModel
+
+NO_TRADE = "no_trade"
+CANDIDATE = "candidate"
+PHASES = ("validation", "test")
+
+
+@dataclass(frozen=True)
+class Setup:
+    """一次运行的全部设定。`launch` 须原样采用。"""
+
+    role: str  # candidate 为待检验策略；no_trade 须改用 NeverTrade，其余不变
+    scenario: str
+    environment: str
+    start_ns: int  # 决策与评估从此开始，此前的事件只供预热
+    end_ns: int  # 不含。决策可以更早停止；此刻及以后的事件不得传入
+    step_ns: int
+    fit_cutoff_ns: int  # 策略与模型只能用此刻之前已知的数据拟合
+    params: Mapping[str, str]
+    seed: int
+    code_version: str
+    inputs: Mapping[str, str]
+    tie_policy: TiePolicy
+    latency: LatencyModel
+    fill: FillModel
+    fees: FeeQuery  # 已按情景放大
+    opening_cash_e6: int
+
+
+@dataclass(frozen=True)
+class Completed:
+    """一次回放的产物。`forecasts` 为 {"model": 行, 基准名: 行}，行是 (TrainingExample, 应答)，只在登记了预测类标准时需要。"""
+
+    book: Book
+    facts: list[tuple[object, int]]
+    source: Source
+    forecasts: Mapping[str, list] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Protocol:
+    """评估口径。连同期初资金在运行前写入每次尝试的摘要，看到结果后不能再改。"""
+
+    opening_cash_e6: int
+    max_quote_age_ns: int
+    group_of: Callable[[MarketRef], str]
+    group_rule: str  # group_of 的名称与版本，写入摘要
+    extra_scenarios: tuple[str, ...] = ()  # 登记标准之外另跑的压力情景，只供诊断
+    tie_policy: TiePolicy = TiePolicy.ADVERSE_FIRST
+
+    def __post_init__(self):
+        if type(self.opening_cash_e6) is not int or self.opening_cash_e6 <= 0 or not self.group_rule:
+            raise ValueError("期初资金须为正整数，并写明分组规则")
+
+
+@dataclass(frozen=True)
+class Outcome:
+    fold: int
+    scenario: str
+    report: TradingReport
+    metrics: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class _Cell:
+    report: TradingReport
+    metrics: dict[str, str]
+    ledger_digest: str
+    manifest: dict
+
+
+class OutOfSample:
+    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol):
+        e = registry.experiment(experiment_id)
+        if e.kind != "trading":
+            raise ValueError("只有交易实验经此运行")
+        if e.scope.environment != "synthetic":
+            raise ValueError("同源核对接入之前只接受合成环境")
+        c = e.costs
+        if not c.decision_latency_ns + c.order_latency_ns + c.report_latency_ns:
+            raise ValueError("登记的延迟全为零，延迟加倍没有意义")
+        self._registry, self._e, self._launch = registry, e, launch
+        self._fees, self._inputs, self._protocol = fees, dict(inputs), protocol
+        names = dict.fromkeys((*STANDARD, *(c.scenario for c in e.criteria), *protocol.extra_scenarios))
+        self._scenarios = {name: Stress.parse(name) for name in names}
+        self._folds = folds(e.split)
+        for f in self._folds:
+            for phase in PHASES:
+                self._days(getattr(f, phase))
+        blind = self._blind = Window(e.split.blind_start_ns, e.split.blind_end_ns)
+        if self._days(blind) != blind:
+            raise ValueError("盲测段须与登记的每日分界对齐，否则开封后才发现天数不足")
+
+    @property
+    def scenarios(self) -> tuple[str, ...]:
+        return tuple(self._scenarios)
+
+    def rolling(self, phase: str, params: Mapping[str, str], *, seed: int, code_commit: str) -> tuple[Outcome, ...]:
+        """逐轮逐情景运行并登记。各轮从同样的期初资金开始，不得首尾相接当作一条资金曲线。"""
+        if phase not in PHASES:
+            raise ValueError("滚动检验只有 validation 与 test；盲测另经 blind")
+        out = []
+        for f in self._folds:
+            window = self._days(getattr(f, phase))
+            first = None
+            for scenario in self._scenarios:
+                trial = self._trial(phase, f.index, scenario, params, seed, code_commit, window, f.fit_time_ns)
+                attempt = self._registry.begin(trial)
+                try:
+                    if first is None:
+                        idle = self._no_trade(window, f.fit_time_ns, params, seed, code_commit)
+                    cell = self._run(CANDIDATE, scenario, window, f.fit_time_ns, params, seed, code_commit, self._registry.multiplicity(self._e.family_id))
+                    first = first or cell
+                    _same_inputs(first.manifest, cell.manifest, idle)
+                except Exception as err:
+                    self._registry.finish(attempt, replace(trial, status="failed", failure=f"{type(err).__name__}: {err}"))
+                    raise
+                self._registry.finish(attempt, replace(trial, status="completed", ledger_digest=cell.ledger_digest, input_digest=cell.report.input_digest, metrics=cell.metrics))
+                out.append(Outcome(f.index, scenario, cell.report, cell.metrics))
+        return tuple(out)
+
+    def blind(self, params: Mapping[str, str], *, seed: int, code_commit: str) -> Verdict:
+        """一次性盲测。数字只进封存文件，这里只返回结论。模型以滚动段末为拟合截止。"""
+        window, cutoff = self._blind, self._e.split.end_ns
+
+        def run(terms):
+            idle = self._no_trade(window, cutoff, params, seed, code_commit)
+            cells = {s: self._run(CANDIDATE, s, window, cutoff, params, seed, code_commit, terms.attempts) for s in self._scenarios}
+            for cell in cells.values():
+                _same_inputs(cells[BASE].manifest, cell.manifest, idle)
+            return {s: c.metrics for s, c in cells.items()}
+
+        return self._registry.blind(self._trial("blind", None, BASE, params, seed, code_commit, window, cutoff), run)
+
+    # ---- 内部 ----
+
+    def _days(self, w: Window) -> Window:
+        """时段内的整天。隔离期不是整天时，两端的零头不评估。"""
+        offset, block = self._e.resampling.day_offset_ns, self._e.resampling.block_days
+        start, end = -(-(w.start_ns - offset) // DAY) * DAY + offset, (w.end_ns - offset) // DAY * DAY + offset
+        if (end - start) // DAY < 2 * block:
+            raise ValueError(f"时段内的整天少于两块（每块 {block} 天），算不出区间")
+        return Window(start, end)
+
+    def _setup(self, role, scenario, window, cutoff, params, seed, code_commit) -> Setup:
+        s, c = self._scenarios[scenario], self._e.costs
+        return Setup(
+            role, scenario, self._e.scope.environment, window.start_ns, window.end_ns, self._e.scope.decision_interval_ns, cutoff, dict(params), seed, code_commit,
+            self._inputs, self._protocol.tie_policy, s.latency_model(c), s.fill_model(c), s.fees(self._fees), self._protocol.opening_cash_e6,
+        )  # fmt: skip
+
+    def _trial(self, phase, fold, scenario, params, seed, code_commit, window, cutoff) -> Trial:
+        setup, p = self._setup(CANDIDATE, scenario, window, cutoff, params, seed, code_commit), self._protocol
+        plan = {k: plain(getattr(setup, k)) for k in setup.__dataclass_fields__ if k != "fees"} | {
+            "stress": asdict(self._scenarios[scenario]), "max_quote_age_ns": p.max_quote_age_ns, "group_rule": p.group_rule, "scenarios": list(self._scenarios),
+        }
+        return Trial(self._e.experiment_id, dict(params), phase, fold, scenario, seed, code_commit, digest(plan), "started", self._e.scope.exploratory)
+
+    def _no_trade(self, *args) -> dict:
+        cell = self._run(NO_TRADE, BASE, *args, attempts=1)
+        r = cell.report
+        if cell.manifest["strategy"] != _never() or r.net_total_e6 or r.max_drawdown_e6 or any(r.daily_net_e6) or r.open_positions or r.fill_rate is not None or r.peak_occupied_e6:
+            raise ValueError("永不交易的对照出现了委托、持仓或盈亏")
+        return cell.manifest
+
+    def _run(self, role, scenario, window, cutoff, params, seed, code_commit, attempts) -> _Cell:
+        e, p = self._e, self._protocol
+        setup = self._setup(role, scenario, window, cutoff, params, seed, code_commit)
+        done = self._launch(setup)
+        run = export_run(
+            done.book, done.facts, done.source, start_ns=window.start_ns, end_ns=window.end_ns, group_of=p.group_of, max_quote_age_ns=p.max_quote_age_ns,
+        )  # fmt: skip
+        self._check(setup, done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
+        if any(x.external_flow_e6 != setup.opening_cash_e6 for x in run.equity) or run.equity[0].equity_low_e6 != setup.opening_cash_e6:
+            raise ValueError("期初资金与设定不符，或中途另有出入金")
+        self._check_fees(setup, done, run)
+        report = evaluate(with_extra_cost(run, e.costs.extra_cost_e6), e.resampling, alpha=float(e.power.alpha), attempts=attempts, max_participation=e.costs.max_participation)
+        found = metrics(report)
+        if role == CANDIDATE:
+            found |= self._forecasts(setup, done, attempts)
+        return _Cell(report, found, run.ledger_digest, done.source.result.manifest)
+
+    def _check(self, setup: Setup, done: Completed) -> None:
+        source, c = done.source, done.source.config
+        wanted = {
+            "environment": setup.environment, "start_ns": setup.start_ns, "step_ns": setup.step_ns, "latency": setup.latency, "tie_policy": setup.tie_policy, "seed": setup.seed,
+            "params": setup.params, "inputs": setup.inputs, "code_version": setup.code_version,
+        }  # fmt: skip
+        wrong = [k for k, v in wanted.items() if plain(getattr(c, k)) != plain(v)]
+        venue = source.result.manifest["venue"]["config"]
+        wrong += [k for k, v in asdict(setup.fill).items() if venue.get(k) != v]
+        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not setup.fees)
+        if wrong:
+            raise ValueError(f"回放没有采用给定的设定: {wrong}")
+        if any(t >= setup.end_ns for x in source.events for t in (x.exchange_at_ns, x.available_at_ns) if t is not None):
+            raise ValueError("传入了时段结束之后的事件")
+        if not self._e.scope.exploratory and any(x.tier is Tier.V3 for x in source.events):
+            raise ValueError("含未证实的输入，只能登记为探索实验")
+        strategy = source.result.manifest["strategy"]
+        if setup.role == CANDIDATE:
+            if "fit_cutoff_ns" not in strategy["config"]:
+                raise ValueError("策略须在配置中声明拟合截止 fit_cutoff_ns，没有拟合的写空")
+            fitted = strategy["config"]["fit_cutoff_ns"]
+            if fitted is not None and (type(fitted) is not int or fitted > setup.fit_cutoff_ns):
+                raise ValueError("策略的拟合截止晚于该轮训练段末")
+
+    def _check_fees(self, setup: Setup, done: Completed, run) -> None:
+        reserves = [f for f, _ in done.facts if isinstance(f, Reserve)]
+        if other := {f.intent.market.series_ticker for f in reserves} - set(self._e.scope.series):
+            raise ValueError(f"委托涉及登记之外的系列: {sorted(other)}")
+        used = {t.fee_version_id for f in reserves for t in f.fees} | {f.fee.fee_version_id for f, _ in done.facts if isinstance(f, FillBooking) and f.fee} | {v.fee_version_id for v in run.valuations if v.fee_version_id}
+        if other := used - {self._scenarios[setup.scenario].fee_version(x) for x in self._e.costs.fee_version_ids}:
+            raise ValueError(f"使用了登记之外的费率版本: {sorted(other)}")
+
+    def _forecasts(self, setup: Setup, done: Completed, attempts: int) -> dict[str, str]:
+        """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。"""
+        needed = [c.metric for c in self._e.criteria if c.scenario == setup.scenario and c.metric.startswith(RELATIVE)]
+        out = {}
+        for metric in needed:
+            prefix = next(p for p in RELATIVE if metric.startswith(p))
+            name = metric.removeprefix(prefix)
+            if missing := [k for k in ("model", name) if not done.forecasts.get(k)]:
+                raise ValueError(f"标准 {metric} 需要预测，缺少 {missing}")
+            for example, _ in (*done.forecasts["model"], *done.forecasts[name]):
+                times = example.request.decision_time_ns, *(x.available_at_ns for x in example.labels if x.available_at_ns is not None)
+                if example.request.environment != setup.environment or times[0] < setup.start_ns or max(times) >= setup.end_ns:
+                    raise ValueError("预测或标签不在本时段内")
+            c = compare(score(done.forecasts["model"]), score(done.forecasts[name]), self._e.resampling, alpha=float(self._e.power.alpha), attempts=attempts, exploratory=self._e.scope.exploratory)
+            # 只在双方都打分的决策上比较，各自独有的数量一并记下，放弃难题因此可见
+            out |= {metric: text((c.brier_diff if prefix == RELATIVE[0] else c.log_loss_diff).mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
+        return out
+
+
+def _never() -> dict:
+    return {"id": NeverTrade.strategy_id, "version": NeverTrade.version, "config": plain(NeverTrade.config)}
+
+
+def _same_inputs(first: dict, cell: dict, idle: dict) -> None:
+    """情景之间只许延迟与撮合不同（两者已各自与设定核对），与永不交易的对照只许策略不同。"""
+    model = set(FillModel.__dataclass_fields__)
+    rest = lambda m, *skip: {k: v for k, v in m.items() if k not in skip} | {"venue": {**m["venue"], "config": {k: v for k, v in m["venue"]["config"].items() if k not in model}}}  # noqa: E731
+    for a, b, skip in ((first, cell, ("latency",)), (first, idle, ("latency", "strategy"))):
+        x, y = rest(a, *skip), rest(b, *skip)
+        if wrong := sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k)):
+            raise ValueError(f"情景或对照之间除规定的设定外还有不同: {wrong}")

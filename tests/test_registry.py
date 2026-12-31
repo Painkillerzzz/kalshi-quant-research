@@ -48,7 +48,7 @@ def trial(e, **kw):
 
 
 def started(e, **kw):
-    return trial(e, status="started", ledger_digest=None, metrics=None, **kw)
+    return trial(e, status="started", ledger_digest=None, input_digest=None, metrics=None, **kw)
 
 
 @pytest.fixture
@@ -79,7 +79,7 @@ def test_unfinished_and_failed_runs_count_as_attempts(reg):
     reg.register(e)
     reg.begin(started(e))
     n = reg.begin(started(e, seed=8))
-    reg.finish(n, trial(e, seed=8, status="failed", ledger_digest=None, metrics=None, failure="中断"))
+    reg.finish(n, trial(e, seed=8, status="failed", ledger_digest=None, input_digest=None, metrics=None, failure="中断"))
     assert reg.attempts("SYN-FAMILY") == 2
 
 
