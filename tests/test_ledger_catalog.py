@@ -6,7 +6,7 @@ import pytest
 
 from kqr.catalog.fees import FeeTable
 from kqr.ledger.book import Book
-from kqr.ledger.fees import covers_window, terms_as_of
+from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
 from test_fees import SCHEDULE, T0, H, Polls
 
@@ -85,3 +85,42 @@ def test_rate_that_returns_to_an_earlier_value_shares_its_version_without_confli
     fees = terms(p)
     assert len(fees) == 3 and fees[0].fee_version_id == fees[2].fee_version_id != fees[1].fee_version_id
     assert funded().apply(Reserve(intent(), fees, False, "ev"), START).status == "applied"
+
+
+def test_segments_carry_the_announcement_behind_each_rate():
+    p = Polls().quiet(H).quiet(2 * H, HALF)
+    table = FeeTable(p.rows, SCHEDULE)
+    got = fee_segments_as_of(table, ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert tuple(s.terms for s in got) == terms(p)
+    for s in got:  # 与逐刻直接查询同源
+        a = table.fee_as_of(ENV, "SYN", "SYN-E", max(s.terms.effective_from_ns, START), START)
+        assert (s.evidence_id, s.available_at_ns, s.status_reason) == (a.evidence_id, a.available_at_ns, None)
+    assert [s.available_at_ns - T0 for s in got] == [H, 2 * H] and len({s.evidence_id for s in got}) == 2
+    assert all(s.decided_at_ns == START for s in got)
+
+
+def test_same_rate_from_another_announcement_keeps_its_own_evidence():
+    """数值相同而来源不同，费率版本号相同，证据与知晓时刻不同。"""
+    late = Polls().quiet(H + 1)
+    late.rows = [r | {"raw_ref": f"other-{r['raw_ref']}"} for r in late.rows]
+    a, b = (fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)[0] for p in (Polls().quiet(H), late))
+    assert a.terms.fee_version_id == b.terms.fee_version_id and a.terms.taker_rate == b.terms.taker_rate
+    assert (a.evidence_id, a.available_at_ns) != (b.evidence_id, b.available_at_ns) and a.terms.effective_from_ns != b.terms.effective_from_ns
+
+
+def test_doubtful_segment_says_why_and_unknown_window_gives_nothing():
+    (s,) = fee_segments_as_of(FeeTable(Polls().quiet(H).rows, replace(SCHEDULE, confirmed_series=frozenset())), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.terms.status, s.status_reason) == ("scenario", "series_not_confirmed")
+    gone = Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H))
+    assert fee_segments_as_of(FeeTable(gone.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
+
+
+def test_each_segment_is_queried_exactly_once():
+    calls = []
+
+    class Query:
+        def fee_as_of(self, *a):
+            calls.append(a)
+            return FeeTable(Polls().quiet(H).quiet(2 * H, HALF).rows, SCHEDULE).fee_as_of(*a)
+
+    assert len(fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)) == len(calls) == 2
