@@ -281,9 +281,12 @@ def _ranges(hours: list[int]) -> list[list[str]]:
 def _range(first: str | None, last: str | None) -> tuple[int, int]:
     if not first or not last:
         raise RequestRefused("回补须给出 --from 与 --to")
-    start, end = (utc_ns(x) // 10**9 for x in (first, last))
-    if start % HOUR or end % HOUR or start >= end:
-        raise RequestRefused("--from 与 --to 须为整点，且前者早于后者")
+    edges = [utc_ns(x) for x in (first, last)]
+    if any(ns % (HOUR * 10**9) for ns in edges) or edges[0] >= edges[1]:  # 先在纳秒上核对，再换算成秒，否则零头会被悄悄截掉
+        raise RequestRefused("--from 与 --to 须恰为 UTC 整小时，且前者早于后者")
+    start, end = (ns // 10**9 for ns in edges)
+    if end - start > MAX_BACK_DAYS * DAY:
+        raise RequestRefused(f"一次至多计划 {MAX_BACK_DAYS} 天")
     return start, end
 
 
@@ -308,6 +311,8 @@ def main(argv=None) -> int:
             raise RequestRefused("须给出 --environment、--key-dir，以及 --probe 或 --data-dir")
         if a.data_dir and inside_repository(a.data_dir):
             raise RequestRefused("数据目录位于代码仓库内，请移到仓库之外")
+        if not 0 <= a.pause_s <= 60:
+            raise RequestRefused("--pause-s 须在 0 至 60 之间")
         start, end = (0, 0) if a.probe else _range(a.first, a.last)
         client = IndexClient(Endpoint(a.environment, a.loopback_port), load_signer(a.key_dir), timeout_s=60.0, max_attempts=4)
         client.require_read_only()

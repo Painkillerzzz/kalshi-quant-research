@@ -112,10 +112,28 @@ def test_failed_hour_is_skipped_but_reported(tmp_path, run):
     assert [p.start_s for p in read(tmp_path / "h")] == [START + HOUR]
 
 
-@pytest.mark.parametrize("args", [["--from", "2030-01-01T00:30:00Z", "--to", "2030-01-01T02:00:00Z"], ["--from", "2030-01-01T02:00:00Z", "--to", "2030-01-01T02:00:00Z"], []])
-def test_bad_ranges_are_refused(tmp_path, run, args):
-    assert run(Source(), *args, "--data-dir", tmp_path / "h") == 1
-    assert not (tmp_path / "h").exists()
+OK_FROM, OK_TO = "2030-01-01T00:00:00Z", "2030-01-01T01:00:00Z"
+
+
+@pytest.mark.parametrize("args", [
+    [], ["--from", OK_FROM], ["--from", OK_TO, "--to", OK_TO], ["--from", OK_TO, "--to", OK_FROM], ["--from", OK_FROM, "--to", "2130-01-01T00:00:00Z"],
+    *(["--from", bad, "--to", OK_TO] for bad in ("2030-01-01T00:30:00Z", "2030-01-01T00:00:00.000000001Z", "2030-01-01T00:00:00.5Z", "2029-12-31T23:59:59.999999999Z", "2030-01-01T00:00:00+05:30", "2030-01-01T00:00:00")),
+    *(["--from", OK_FROM, "--to", bad] for bad in ("2030-01-01T01:00:00.000000001Z", "2030-01-01T01:00:00.5Z", "2030-01-01T01:59:59.999999999Z")),
+    *(["--from", OK_FROM, "--to", OK_TO, "--pause-s", bad] for bad in ("-1", "nan", "inf")),
+])  # fmt: skip
+def test_bad_ranges_are_refused_before_any_request(tmp_path, keys, capsys, args):  # noqa: F811
+    source = Source()
+    with http_server(source) as (port, seen):
+        assert main(["--environment", "synthetic", "--loopback-port", str(port), "--key-dir", str(keys), "--data-dir", str(tmp_path / "h"), *args]) == 1
+    assert seen == [] and not (tmp_path / "h").exists() and "回补中止" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("first", "last"), [("2030-01-01T05:30:00+05:30", "2030-01-01T07:30:00+05:30"), ("2029-12-31T19:00:00-05:00", "2030-01-01T02:00:00.000Z")])
+def test_equivalent_whole_hours_in_other_zones_are_half_open(tmp_path, run, first, last):
+    source = Source()
+    assert run(source, "--from", first, "--to", last, "--data-dir", tmp_path / "h") == 0
+    assert source.asked == [START, START + HOUR]
+    assert report(tmp_path / "h")["planned_ranges"] == [[iso(START), iso(START + 2 * HOUR)]]
 
 
 def test_foreign_directory_is_refused(tmp_path, run):
