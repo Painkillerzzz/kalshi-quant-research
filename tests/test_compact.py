@@ -9,9 +9,11 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import pytest
 from helpers import Tape
+from test_leftovers import intact, strangers
 
 import kqr.ingest.backup as backup_module
 import kqr.ingest.compact as mod
@@ -21,7 +23,7 @@ from kqr.core.canonical import sha256
 from kqr.ingest.backup import FORMAT, PACKED_FORMAT, backup, restore
 from kqr.ingest.compact import compact, compact_segment, main
 from kqr.ingest.live import Compactor
-from kqr.ingest.segments import MARKER, MARKER_NAME, PACKED_HEAD, SegmentReader, SegmentStore, StoreFailed, load_segment, pack, unpack
+from kqr.ingest.segments import MARKER, MARKER_NAME, PACKED_HEAD, SegmentReader, SegmentStore, StoreFailed, load_segment, lock_file, pack, unpack
 
 M = "SYN-M1"
 PLAN = {"start_ns": 0, "end_ns": 60 * 10**9, "markets": {M: [[0, 60 * 10**9]]}}
@@ -97,7 +99,7 @@ def test_interruption_at_any_step_keeps_a_complete_copy(root, monkeypatch, step)
             m.setattr(mod.os if step in ("chmod", "replace") else mod, step, stop)
             with pytest.raises(KeyboardInterrupt):
                 compact_segment(root, name)
-    (root / "sealed" / "leftover.tmp").write_bytes(b"x")  # 被强杀时清理不会执行
+    (root / "sealed" / f"{uuid.uuid4()}.tmp").write_bytes(b"x")  # 被强杀时清理不会执行
     assert contents(root) == before and build(root, PLAN) == report
     with SegmentStore(root, environment="synthetic"):
         assert not list((root / "sealed").glob("*.tmp"))
@@ -388,8 +390,25 @@ def test_g1_48_reopening_does_not_remove_a_packed_file_being_written(root, monke
 
     monkeypatch.setattr(mod, "restores", reopened)
     assert compact_segment(root, name) > 0
-    (root / "sealed" / "dead.packing").write_bytes(b"x")
-    assert main(["--data-dir", str(root)]) == 0 and not list((root / "sealed").glob("*.packing"))
+
+
+@pytest.mark.parametrize("undoing", [[], ["--undo"]], ids=["压缩", "换回"])
+def test_g1_47_cleanup_needs_every_lock_and_spares_unknown_files(root, tmp_path, capsys, undoing):
+    """锁被占用时什么都不清理；取得全部锁之后只清理本系统的残留，未知文件与链接原样保留。中断后重跑结果相同。"""
+    assert main(["--data-dir", str(root)]) == 0
+    sealed, kept = root / "sealed", strangers(root / "sealed", tmp_path / "outside", ".packing")
+    before = set(sealed.iterdir())
+    for n in range(2):  # 第二次模拟再次被强杀
+        dead = sealed / f"{uuid.uuid4()}.packing"
+        dead.write_bytes(b"half")
+        dead.chmod(0o600)
+        for lock in ["compact.lock"] + ["writer.lock"] * bool(undoing):
+            with lock_file(root / lock):
+                assert main(["--data-dir", str(root), *undoing]) == 1
+            assert dead.exists() and intact(kept) and (n or set(sealed.iterdir()) == before | {dead})
+        assert main(["--data-dir", str(root), *undoing]) == 0
+        assert not dead.exists() and intact(kept)
+    assert set(names(root)) - {"packing"} == ({"jsonl"} if undoing else {"jsonl.xz"})
 
 
 # ---- G1-49 备份与恢复的版本 ----
