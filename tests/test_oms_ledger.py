@@ -935,6 +935,55 @@ def test_interrupted_ruling_leaves_nothing_behind(w, monkeypatch):
     consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
 
 
+def two_tails(w):
+    """误选 300 并了结后，尾笔分 50 与 50 两笔到达。"""
+    fills = dispute(w, "AB1", step_e2=50)
+    w.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    return [dataclasses.replace(fills["2"], fill_id=f"T{n}", count_e2=50, exec_seq=10 + n) for n in range(2)]
+
+
+def test_second_tail_refused_takes_back_the_whole_correction(w):
+    """G6-OMS-15：第一笔已补记而第二笔普通拒收，整个更正撤回，账本仍可用。"""
+    good, other = two_tails(w)
+    w.oms.on_fills([good, dataclasses.replace(other, ticker="SYN-B")])
+    before = frozen(w)
+    for _ in range(2):
+        with pytest.raises(Refused, match="未能入账"):
+            w.oms.correct_close("i1", "reviewer", "tail fills", "t2", filled_e2=400)
+        assert frozen(w) == before and w.oms.store.fill(0, "T0")[0] == "held" and not w.accounts[-1].state.failed
+        w.start(sync=False)
+
+
+def test_books_broken_by_the_second_tail_stay_broken(w, monkeypatch):
+    """第二笔使账本恒等式失效：不是拒收而是整库作废。更正与作废的事实一起留作证据，重启后仍不能交易。"""
+    from kqr.ledger.book import Book, BookFailed
+    check = Book._check
+
+    def broken(self, shard):
+        if any(len(m.fills) == 3 for m in self._markets.values()):
+            raise BookFailed("synthetic breach")
+        check(self, shard)
+
+    w.oms.on_fills(two_tails(w))
+    monkeypatch.setattr(Book, "_check", broken)
+    with pytest.raises(AccountFailed):
+        w.oms.correct_close("i1", "reviewer", "tail fills", "t2", filled_e2=400)
+    for _ in range(2):
+        rows = [b for (b,) in w.oms.store.db.execute("SELECT body FROM ledger_facts")]
+        assert sum('"CloseCorrected"' in b for b in rows) == 1 and sum('"T1"' in b for b in rows) >= 1
+        assert "ledger_failed" in w.alerts() and w.accounts[-1].state.failed and "ledger_failed" in w.oms.sync()
+        assert w.oms.submit(intent("i2")).state == "REFUSED"
+        (alert_id,) = [i for i, a in w.oms.alerts().items() if a["kind"] == "ledger_failed"]
+        with pytest.raises(Refused, match="作废"):
+            w.oms.clear(alert_id, "reviewer", "checked", "t")
+        with pytest.raises((Refused, AccountFailed)):
+            w.oms.correct_close("i1", "reviewer", "again", "t3", filled_e2=400)
+        old = w.oms
+        with pytest.raises(AccountFailed):  # 库能重开以便撤单和查账；测试辅助函数随后读现金时报作废
+            w.start(sync=False)
+        assert w.oms is not old
+
+
 def test_ruling_cannot_undercut_booked_fills(w):
     dispute(w, "BA12")
     with pytest.raises(Refused, match="已入账"):
