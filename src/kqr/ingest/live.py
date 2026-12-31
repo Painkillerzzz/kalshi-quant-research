@@ -19,8 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from kqr.catalog.markets import PageError, market_rows
-from kqr.core.canonical import utc_ns
+from kqr.catalog.markets import PageError, market_rows, source_definition
+from kqr.core.canonical import digest, utc_ns
 from kqr.core.durable import out_of_space
 from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
@@ -78,6 +78,7 @@ def due(rows: list[dict], now_ns: int, config: LiveConfig) -> dict[str, list[str
 
 
 REMIND_S = 3600
+TERMS_EVERY_S = 600.0  # 同一系列仅因定义字段变化而留存目录页的最短间隔
 DISCOVERY_REMIND_S = 600
 RESUME_BYTES = 256 * 10**6  # 有这么多空间才尝试恢复，避免刚恢复又写满。只是重试条件，是否写满由错误码判定
 RETRY_FULL_S = 30.0
@@ -158,6 +159,7 @@ class Live:
             pages = await asyncio.to_thread(self._list, series)
             rows = [r for p in pages for r in market_rows(p.response.text)[0]]
             due(rows, self.public.clock(), self.config)  # 有一行不完整即整次不用
+            terms = digest(sorted(([r["ticker"], source_definition(r)] for r in rows), key=lambda x: x[0]))
         except Exception as e:  # 只含网络与解析；落盘在下面，其错误照常终止录制
             now = time.monotonic()
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
@@ -166,13 +168,15 @@ class Live:
         else:
             if self._failing.pop(series, None) is not None:
                 _notice("discovery_recovered", series, "目录查询已恢复")
-            # 价格每次都变，只在市场集合、分组、状态或时间改变时留存，否则目录页会远多于行情
+            # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
+            # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
-            if shape != self._shape.get(series):
+            last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
+            if shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S:
                 for p in pages:
                     r = p.response
                     self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
-                self._shape[series] = shape
+                self._shape[series] = shape, terms, time.monotonic()
             self._merge(series, rows)
         now = self.public.clock()
         known = self._known.get(series, {})
