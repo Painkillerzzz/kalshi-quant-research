@@ -5,7 +5,7 @@ from decimal import Decimal
 from kqr.report import alerts as al
 from kqr.report.attribution import attribute
 from kqr.report.html import SEVERITY, Book, diverging, document, e, equity, hours, legend, percent, reliability, scaled, section, strip, table, usd, when
-from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS
+from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS, V1
 
 STATE = {"valid": ("有效", "good"), "gap": ("缺口", "critical"), "resync": ("等待快照", "warning"), "maintenance": ("维护", "ink2"), "not_open": ("未开盘", "track")}
 ITEM_NAMES = {
@@ -16,7 +16,8 @@ GRADE_NAMES = {"C": "C 级", "B": "B 级", "A": "A 级", "unusable": "不可用"
 GRADE_USE = {"C": "可复现的撮合估计", "B": "只能报情景区间", "A": "不能支持成交与收益", "unusable": "不能支持任何结论"}
 SCENARIO_NAMES = {"base": "基准", "latency_x2": "延迟加倍", "visible_size_half": "可见量减半", "worse_one_tick": "恶化一档", "joint": "联合压力"}
 STAGES = {"decision": "决策", "abstained": "放弃", "intent": "意图", "approved": "批准", "reduced": "缩量", "rejected": "拒绝", "filled": "全部成交", "partially_filled": "部分成交", "unfilled": "未成交"}
-ORDER_NAMES = {"pending": "待送达", "open": "挂单", "partially_filled": "部分成交", "cancel_pending": "撤单未确认", "closing": "已终结，成交未到齐", "unknown": "未知"}
+ORDER_NAMES = {"pending": "待送达", "open": "挂单", "partially_filled": "部分成交", "cancel_pending": "撤单未确认", "closing": "已终结，成交未到齐", "disputed": "终态未对齐，待人工更正", "unknown": "未知"}
+ENDED_NAMES = {"filled": "全部成交", "canceled": "撤销、过期或余量作废", "rejected": "拒绝或未下成"}
 ROLES = {"baseline": "基准", "candidate": "候选"}
 VERDICTS = {"meets_criteria": "达到预登记标准", "not_rejected": "未被否决", "rejected": "否决", "insufficient_evidence": "证据不足", "not_met": "未达标准"}
 SPLITS = {"train": "训练", "validation": "验证", "test": "测试", "blind": "盲测"}
@@ -45,6 +46,26 @@ def _sources(book: Book, data: dict) -> None:
 
 def _reason(reason, source) -> str:
     return "—" if reason is None else e(f"{reason}（{REASON_SOURCES[source] if source else '来源未注明'}）")
+
+
+def _claims(book: Book, order: dict) -> str:
+    """未了结订单的原因。终态未对齐时两边的说法与依据都列出。"""
+    if order["state"] != "disputed":
+        return _reason(order["unfilled_reason"], order["unfilled_reason_source"])
+    c = order["closure"]
+    said = [f"对方 {book.link(('evidence', x['evidence_id']), x['reason'] or '未给原因')}（成交 {scaled(x['filled_e2'], 2)}）" for x in c["claims"]]
+    return "；".join([f"账本 {book.link(('evidence', c['evidence_id']), c['reason'])}", *said])
+
+
+def _ended(book: Book, orders: list[dict]) -> str:
+    groups: dict[tuple, list] = {}
+    for o in orders:
+        if o["state"] in ENDED_NAMES:
+            groups.setdefault((o["state"], o["closure"] and o["closure"]["reason"], o["unfilled_reason"], o["unfilled_reason_source"]), []).append(("order", o["order_id"]))
+    if not groups:
+        return ""
+    rows = [[ENDED_NAMES[state], e(held or "—"), _reason(why, source), book.metric(f"已了结订单 {n}", f"{len(refs):,}", "终态、账本终态、原因与来源都相同的订单数", refs)] for n, ((state, held, why, source), refs) in enumerate(sorted(groups.items(), key=lambda x: tuple(v or "" for v in x[0])), 1)]
+    return section("已了结订单", table(["状态", "账本终态", "原因", "订单数"], rows, (3,)), note="账本终态是账本当前采用的原因，含人工更正；没有接订单管理时为空。从未发出或认定未下成的订单，账本也记 rejected，看原因一列区分。")
 
 
 def _run(data: dict) -> str:
@@ -137,7 +158,7 @@ def replay(data: dict) -> dict[str, str]:
     tiles = [book.tile(f"{g} 级有效占比" if g != "lost" else "失效占比", percent(sums[g] * 1_000_000 // whole if whole else None), "该档时长 ÷（三档有效 + 失效），失效含盘口失效与输入不足，留在分母", every, note) for g, note in (("C", "可复现的撮合估计"), ("B", "只报情景区间"), ("A", "只报概率表现"), ("lost", "期间不成交"))]
     failed = [c for c in data["checks"] if c["status"] == "fail"]
     tiles.append(book.tile("未通过的检查", str(len(failed)), "状态为 fail 的可复现检查数", [("evidence", c["evidence_id"]) for c in data["checks"]] or [("manifest", "run")], f"未运行 {sum(c['status'] == 'not_run' for c in data['checks'])}"))
-    funnel = [[e(STAGES[f["stage"]]), e(f["reason"] or "—") + (e(f"（{REASON_SOURCES[f['reason_source']]}）") if f["reason_source"] else ""), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
+    funnel = [[e(STAGES[f["stage"]]), _reason(f["reason"], f["reason_source"]) if f["reason_source"] or data["converted_from"] == V1 and f["stage"] in ("partially_filled", "unfilled") else e(f["reason"] or "—"), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
     status = {"pass": ("good", "通过"), "fail": ("critical", "未通过"), "not_run": ("warning", "未运行")}
     checks = [[e(c["name"]), f'<span style="color:var(--{status[c["status"]][0]})">{SEVERITY[status[c["status"]][0]][1]}</span> {status[c["status"]][1]}', e(c["detail"]), book.link(("evidence", c["evidence_id"]), "查看")] for c in data["checks"]]
     body = f'<div class="tiles">{"".join(tiles)}</div>' + _alerts(book, al.declared(data) + al.from_replay(data))
@@ -261,8 +282,9 @@ def account(data: dict) -> dict[str, str]:
         full, own = {**r["items_half"], "residual": r["residual_half"]}, [("entry", x["entry_id"]) for x in data["entries"] if (known.get(x["cause_id"]) and _market(data, x["cause_id"]) == m) or (m is None and x["cause_id"] not in known)]
         by_market.append([e(m or "未归属市场"), *(usd(full[k]) for k in shown), book.metric(f"净损益 {m or '未归属市场'}", usd(r["net_half"]), "该市场的分录净损益", own)])
     body += section("分市场归因", table(["市场", *(ITEM_NAMES[k] for k in shown), "净损益"], by_market, range(1, len(shown) + 2)))
-    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], _reason(o["unfilled_reason"], o["unfilled_reason_source"]), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
-    body += section("未了结订单", table(["订单", "市场", "方向", "张数", "状态", "原因", "决策时刻"], live, (3,)), note="撤单未确认、成交未到齐与未知的订单都继续占用预留，不算撤销，也不算未成交机会。")
+    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], _claims(book, o), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
+    body += section("未了结订单", table(["订单", "市场", "方向", "张数", "状态", "原因", "决策时刻"], live, (3,)), note="撤单未确认、成交未到齐、终态未对齐与未知的订单可能仍占用预留，不算撤销，也不算未成交机会。")
+    body += _ended(book, data["orders"])
     missed = []
     for o in a["opportunities"]:
         src = [("order", o["order_id"])] + ([("settlement", o["settlement_id"])] if o["settlement_id"] else [])

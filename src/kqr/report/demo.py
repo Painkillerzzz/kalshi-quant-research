@@ -137,7 +137,7 @@ class Desk:
     def order(self, i, market, side, qty, limit, t, decision, arrival, state="filled", reason=None, model=0, grade="C"):
         quote = lambda q, at, k: q and {"yes_bid_e4": q[0], "yes_ask_e4": q[1], "at_ns": at, "evidence_id": self.seen(f"{i}-{k}", "book_snapshot")}  # noqa: E731
         at = T0 + t * S
-        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_reason_source": None, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
+        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_reason_source": None, "closure": None, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
 
     def fill(self, i, order, qty, price, level=None):
         o = next(o for o in self.orders if o["order_id"] == order)

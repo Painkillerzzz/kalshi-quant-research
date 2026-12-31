@@ -564,48 +564,96 @@ def test_fee_fault_in_the_rebooked_entry_is_found_even_if_the_reversed_one_was_r
 # ---- 格式版本 ----
 
 
-def v1():
+def past(n):
+    """旧版文件，分别由 #18、#60 合入时的代码生成。"""
     from pathlib import Path
 
-    return json.loads((Path(__file__).resolve().parents[1] / "research/examples/report_input_v1.synthetic.json").read_text(encoding="utf-8"))
+    return json.loads((Path(__file__).resolve().parents[1] / f"research/examples/report_input_v{n}.synthetic.json").read_text(encoding="utf-8"))
 
 
-def test_v1_files_still_read_with_the_same_numbers():
-    """旧文件由 #18 合入时的代码生成。转换只改名与补空字段，不动数值，页面注明来源。"""
-    old, untouched = v1(), v1()
+@pytest.mark.parametrize("n", [1, 2])
+def test_older_files_still_read_with_the_same_numbers(n):
+    """转换只改名与补空字段，不动数值，页面注明来源。"""
+    old, untouched, came = past(n), past(n), f"report-input/{n}"
     new = {k: check_section(k, s) for k, s in old.items()}
     assert old == untouched
     for k, s in new.items():
-        assert (s["schema_version"], s["converted_from"]) == ("report-input/2", "report-input/1")
+        assert (s["schema_version"], s["converted_from"]) == ("report-input/3", came)
         now, runs = getattr(demo, k)(), ("evidence", "scenario_results")  # 样例的情景证据编号含情景名，单独比较
-        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": "report-input/1"}
+        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": came}
         assert [(r["scenario"], r["grade"], r["net_e6"]) for r in s.get("scenario_results", [])] == [(r["scenario"], r["grade"], r["net_e6"]) for r in now.get("scenario_results", [])]
         assert check_section(k, s) == s
-    assert [r["scenario"] for r in old["account"]["scenario_results"]] == ["base", "delay_x2", "depth_half", "adverse_tick", "joint"]
     assert [r["scenario"] for r in new["account"]["scenario_results"]] == ["base", "latency_x2", "visible_size_half", "worse_one_tick", "joint"]
-    assert "由 report-input/1 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+    assert f"由 {came} 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+
+
+def test_v1_file_already_converted_to_v2_keeps_its_first_origin():
+    s = past(2)["account"] | {"converted_from": "report-input/1"}
+    assert check_section("account", s)["converted_from"] == "report-input/1"
 
 
 @pytest.mark.parametrize("change", [
-    lambda s: s.update(schema_version="report-input/3"),
+    lambda s: s.update(schema_version="report-input/4"),
     lambda s: s.update(schema_version=None),
     lambda s: s.update(schema_version=["report-input/1"]),
     lambda s: s.pop("schema_version"),
     lambda s: s.update(schema_version="report-input/2"),  # 旧内容冒充新版
+    lambda s: s.update(schema_version="report-input/3"),
     lambda s: s.update(scenario="latency_x2"),  # 新名字写在旧版里
     lambda s: s["orders"][0].update(state="closing"),
     lambda s: s["orders"][0].update(grade=None),
 ])
 def test_unknown_versions_and_mixed_vocabularies_are_refused(change):
-    s = v1()["account"]
+    s = past(1)["account"]
     change(s)
     with pytest.raises(InputRejected):
         check_section("account", s)
 
 
-def test_v2_refuses_v1_names():
+def test_newer_versions_refuse_v1_names():
+    for s in (demo.account(), past(2)["account"]):
+        with pytest.raises(InputRejected):
+            check_section("account", s | {"scenario": "delay_x2"})
+
+
+@pytest.mark.parametrize("change", [{"state": "disputed"}, {"closure": None}])
+def test_v2_refuses_v3_vocabulary(change):
+    s = past(2)["account"]
+    s["orders"][0] |= change
     with pytest.raises(InputRejected):
-        check_section("account", demo.account() | {"scenario": "delay_x2"})
+        check_section("account", s)
+
+
+def test_disputed_order_must_show_what_is_disputed():
+    s = demo.account()
+    s["orders"][0]["state"] = "disputed"
+    with pytest.raises(InputRejected, match="终态未对齐"):
+        check_section("account", s)
+
+
+@pytest.mark.parametrize("make", [demo.replay, lambda: past(2)["replay"]])
+def test_funnel_source_without_a_reason_is_refused(make):
+    s = make()
+    s["funnel"][0]["reason_source"] = "venue_report"
+    assert s["funnel"][0]["reason"] is None
+    with pytest.raises(InputRejected, match="有原因来源而没有原因"):
+        check_section("replay", s)
+
+
+def test_v1_funnel_reason_is_never_presented_as_verified():
+    """旧版没有来源：转换后仍为空，页面写明未注明，不算已核对。"""
+    s = past(1)["replay"]
+    assert {f["reason_source"] for f in check_section("replay", s)["funnel"]} == {None}
+    page = render(sections={"replay": s})["replay.html"]
+    assert "ioc_remainder（来源未注明）" in page and "已核对" not in page
+
+
+def test_same_funnel_reason_from_two_sources_stays_apart():
+    s = demo.replay()
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"reason_source": "venue_report", "count": 2}, row | {"reason_source": "venue_record", "count": 3}]
+    page = render(sections={"replay": s})["replay.html"]
+    assert page.count("ioc_remainder（回报已核对）") == 1 and page.count("ioc_remainder（仅见于撮合记录，未核对）") == 1
 
 
 def test_correction_chain_must_start_somewhere_and_may_keep_its_announcement_time():

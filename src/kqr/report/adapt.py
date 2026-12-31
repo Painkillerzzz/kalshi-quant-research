@@ -1,4 +1,4 @@
-"""把回放、模拟撮合、账本、订单管理与研究评估的正式输出转成 report-input/2。
+"""把回放、模拟撮合、账本、订单管理与研究评估的正式输出转成 report-input/3。
 
 只读取传入对象的公开字段与查询方法，不改动它们，也不导入产生它们的模块，因此看板没有写账本的途径。
 """
@@ -80,12 +80,12 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
         r, o = records.get(name), managed.get(name)
         i, a = (r or o).intent, arrivals.get(request_of.get(name), {})
         qty = o.count_e2 or i.count_e2 if o else i.count_e2  # 被拒的订单批准数量为零，仍列出原委托量
-        reason, source = next(((v, s) for v, s in (
+        reason, source = _ended(o, r) if o and o.ledger_reason else next(((v, s) for v, s in (
             (o and o.reason, "order_management"), (r and r.cause, "venue_record"), (r and r.closed_reason != "filled" and r.closed_reason, "venue_report"),
         ) if v), (None, None))  # fmt: skip
         orders.append({
             "order_id": name, "market": i.market.ticker, "side": i.outcome_side, "qty_e2": qty, "limit_yes_price_e4": i.limit_yes_e4,
-            "state": OMS_STATES[o.state] if o else _state(r, ledger.order(name), booked[name]), "unfilled_reason": reason, "unfilled_reason_source": source,
+            "state": ("disputed" if o.state == "CLOSING" and o.unsettled else OMS_STATES[o.state]) if o else _state(r, ledger.order(name), booked[name]), "unfilled_reason": reason, "unfilled_reason_source": source, "closure": _closure(o, seen),
             "unfilled_model_e2": min(r.unfilled_model_e2, qty - booked[name]) if r else 0, "grade": _grade(r.grade) if r else None, "maker_unmodeled": r.maker_unmodeled if r else False,
             "decided_at_ns": i.decided_at_ns, "arrived_at_ns": r and r.arrived_at_ns,
             "decision_quote": _quote(a.get("decision_quote"), seen, books), "arrival_quote": _quote(a.get("arrival_quote"), seen, books), "evidence_id": seen(f"intent:{name}", "intent", None, digest(_order_body(i))),
@@ -112,6 +112,23 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
         positions=_positions(ledger, quotes, latest, end_ns, mark),
         equity=[{"at_ns": end_ns, "cash_available_e6": total - held, "cash_reserved_e6": held, "equity_low_e6": low, "equity_high_e6": high, "evidence_id": mark}],
     )  # fmt: skip
+
+
+def _ended(o, r) -> tuple[str | None, str | None]:
+    """账本已记终态的订单，原因以账本当前采用的为准，不用曾经的疑问或对方尚未采纳的说法。从未发出或认定未下成的，账本只记 rejected，另给本方原因。"""
+    if o.state in ("NOT_SENT", "NOT_PLACED"):
+        return o.reason, "order_management"
+    if o.ledger_reason == "filled":
+        return None, None
+    return o.ledger_reason, "venue_report" if r and r.closed_reason == o.ledger_reason else "order_management"
+
+
+def _closure(o, seen) -> dict | None:
+    """账本采用的终态与依据，以及对方给过的各种说法。没有订单管理或账本尚未记终态时为空。"""
+    if not o or not o.ledger_reason:
+        return None
+    said = [{"filled_e2": n, "reason": why, "evidence_id": seen.cite(ref, "venue_report")} for n, why, ref in o.claims]
+    return {"reason": o.ledger_reason, "evidence_id": seen.cite(o.ledger_evidence_id, "ledger_cause"), "claims": said}
 
 
 def _grade(grade) -> str:
