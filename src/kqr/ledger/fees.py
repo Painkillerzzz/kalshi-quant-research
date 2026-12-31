@@ -1,14 +1,17 @@
 """费用、余额对齐与订单累积器。规则与手算样例见 docs/replay-and-ledger.md 第 4 节。"""
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, Inexact, InvalidOperation
 from fractions import Fraction
 from math import ceil
+from re import compile as pattern
 
 from .types import ONE_E4, FeeTerms
 
 ROUNDING_RULE = "order_accumulator_v1"
 _MAKER_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees"}
+_DECIMAL = pattern(r"[0-9]{1,4}(\.[0-9]{1,12})?")
+_EXACT = Context(prec=64, traps=[Inexact, InvalidOperation])  # 乘积不得舍入，也不受调用处的精度影响
 
 
 class FeeUnknown(ValueError):
@@ -63,7 +66,7 @@ def terms_from_version(version, precision_e6: int) -> FeeTerms:
     def product(coefficient, multiplier):
         if coefficient is None or multiplier is None:
             return None
-        return format(Decimal(coefficient) * Decimal(multiplier), "f")
+        return format(_EXACT.multiply(Decimal(coefficient), Decimal(multiplier)), "f")
 
     return FeeTerms(
         version.fee_version_id, product(version.taker_coefficient, version.multiplier),
@@ -98,11 +101,8 @@ class FeeSegment:
 
 
 def _decimal(text) -> bool:
-    """只收非负有限的十进制文本。浮点数转成十进制后不再是所写的数。"""
-    try:
-        return isinstance(text, str) and Decimal(text).is_finite() and Decimal(text) >= 0
-    except InvalidOperation:
-        return False
+    """只收非负的普通十进制文本，整数至多 4 位、小数至多 12 位，与费率表可给出的范围一致。浮点数转成十进制后不再是所写的数。"""
+    return isinstance(text, str) and _DECIMAL.fullmatch(text) is not None
 
 
 def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None:

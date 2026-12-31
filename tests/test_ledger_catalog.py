@@ -1,7 +1,8 @@
 """合约目录的费率表直接接到账本：公告 → 费率区间 → 报价、预留、成交。均为合成公告。"""
 
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -156,6 +157,7 @@ def test_each_segment_is_queried_exactly_once():
     ({}, {"taker_coefficient": "-0.07"}),
     ({}, {"multiplier": "Infinity"}),
     ({}, {"multiplier": "一"}),
+    *(({}, {"taker_coefficient": x}) for x in ("0_1", " 0.07", "0.07\n", "+0.07", "7e-2", ".07", "0.", "０.07", "0.0700000000001", "10000")),  # G3-FEE-09
     ({}, {"taker_coefficient": None}),  # 只有挂单乘数可以为空
     ({}, {"effective_from_ns": START + 1}),  # 所给区间不含所问时刻
     ({}, {"effective_to_ns": START}),
@@ -208,3 +210,18 @@ def test_unavailable_answer_stays_unavailable_whatever_else_it_carries(reason):
             return Answer(None, reason, evidence_id="e", available_at_ns=START, tier="V1")
 
     assert fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == terms_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
+
+
+@pytest.mark.parametrize("precision", [3, 28, 100])
+def test_rate_is_the_exact_product_whatever_the_ambient_precision(precision):
+    """允许的最长系数与乘数，乘积有 24 位小数，不随调用处的十进制上下文变化（G3-FEE-09）。"""
+    a, b = "0.000999999999", "999.999999999999"
+
+    class Query:
+        def fee_as_of(self, *args):
+            good = FeeTable(Polls().quiet(H).rows, SCHEDULE).fee_as_of(*args)
+            return replace(good, value=replace(good.value, taker_coefficient=a, multiplier=b))
+
+    with localcontext(prec=precision):
+        (t,) = terms_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert Fraction(t.taker_rate) == Fraction(a) * Fraction(b)
