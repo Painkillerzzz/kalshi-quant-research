@@ -10,7 +10,7 @@ from kqr.ledger.types import CancelRequested, Fill, Intent, MarketRef, OrderClos
 from kqr.replay.api import Event, Kind, Submission, Tier
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import FillModel, PriceGrid
-from kqr.sim.venue import MarketRules, SimVenue
+from kqr.sim.venue import NO_FILL, MarketRules, SimVenue
 
 T = "SYN-A"
 E = ("synthetic", T)
@@ -472,6 +472,41 @@ def test_查询给出非法规则或等级时报错且不改状态_恢复后与�
     assert v.preview(order(), [], 6) == clean.preview(order(), [], 6)
     assert v.on_submission(order(), 6) == clean.on_submission(order(), 6)
     assert snapshot_state(v) == snapshot_state(clean)
+
+
+# PM 审核 G4-SIM-10：撤单与重发不撮合，不查证据等级；试算与提交的核对范围相同
+
+@pytest.mark.parametrize("bad_grade", [3, NAN, None])
+def test_等级查询异常不妨碍撤单与重发_不成交不误释放_终态唯一(bad_grade):
+    broken = [False]
+    v = ready(gtc="rest", grade=lambda t, at: bad_grade if broken[0] else Grade.C)
+    out = [*v.on_submission(order("live", tif="gtc"), 5), *v.on_submission(order("done", limit=5300, count=10), 5)]
+    broken[0] = True
+    for sub in (order("live", tif="gtc"), cancel("done", "c1"), cancel("none", "c2")):
+        assert v.preview(sub, [book(6)], 6) == (NO_FILL, NO_FILL)
+        reports = v.on_submission(sub, 6)
+        assert kinds(reports) in (["duplicate"], ["cancel_rejected"])
+    assert v.record("live").open_e2 == 200
+    assert v.preview(cancel("live", "c3"), [], 7) == (NO_FILL,)
+    out += v.on_submission(cancel("live", "c3"), 7)
+    with pytest.raises(ValueError):
+        v.on_submission(order("new"), 8)
+    broken[0] = False
+    out += [*v.on_submission(cancel("live", "c4"), 9), *v.on_submission(order("live", tif="gtc"), 9)]
+    ends = [r.body.intent_id for r in out if isinstance(r.body, OrderClosed)]
+    assert sorted(ends) == ["done", "live"] and fills(out) == [(5400, 200)]
+
+
+@pytest.mark.parametrize("sub", [cancel("old"), order("old", tif="gtc", limit=5300, count=10)])
+def test_有挂单时规则异常_撤单与重发在试算和提交中同样报错(sub):
+    broken = [False]
+    v = ready(gtc="rest", rules=lambda t, at: (1,) if broken[0] else RULES)
+    v.on_submission(order("old", tif="gtc", limit=5300, count=10), 5)
+    before, broken[0] = snapshot_state(v), True
+    for call in (lambda: v.preview(sub, [], 6), lambda: v.on_submission(sub, 6)):
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
 
 
 def test_撤单发到别的市场时报错_不谎称已关闭():
