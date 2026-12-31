@@ -47,11 +47,13 @@ def repo(tmp_path):
         """返回（工具结果，合并后的检查是否通过）。每一步都从干净的检出开始，与工作流相同。"""
         work = tmp_path / f"work{len(list(tmp_path.iterdir()))}"
         git("clone", "-q", str(origin), str(work))
+        run.works.append(work)
         env = {**ENV, "BASE": base, "PRS": prs, **({"STEP": str(step)} if step else {})}
         r = subprocess.run([sys.executable, str(TOOL), "merge" if step else "plan"], cwd=work, env=env, capture_output=True, text=True)
         checked = r.returncode == 0 and subprocess.run([sys.executable, "-B", "check.py"], cwd=work, capture_output=True).returncode == 0
         return r, checked
 
+    run.works = []
     return heads, run
 
 
@@ -69,7 +71,14 @@ def test_middle_failure_is_not_hidden_by_the_last_step(repo):
     heads, run = repo
     prs = f"4:{heads['4']} 1:{heads['1']} 2:{heads['2']}"
     (first, first_ok), (second, second_ok), (third, third_ok) = (run(prs, k) for k in (1, 2, 3))
+
+    def show(step, name):
+        return (run.works[step - 1] / name).read_text()
+
+    assert [r.returncode for r in (first, second, third)] == [0, 0, 0]  # 工具本身都成功，失败的是合并后的检查（CI-MERGE-02）
     assert [first_ok, second_ok, third_ok] == [True, False, True]
+    assert [show(k, "note.txt") for k in (1, 2, 3)] == ["无关\n"] * 3
+    assert [show(k, "api.py") for k in (1, 2, 3)] == ["VALUE = 1\n", "VALUE = 2\n", "VALUE = 1  # 修复\n"]
     assert heads["2"] not in second.stdout and heads["2"] in third.stdout and len({r.stdout.split()[-1] for r in (first, second, third)}) == 3
 
 
