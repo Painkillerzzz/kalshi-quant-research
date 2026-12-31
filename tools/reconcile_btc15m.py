@@ -57,10 +57,10 @@ def number(value) -> str:
 def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
     """收盘时刻在 (first, last] 内的已结算合约，每个代码至多一份，以及没有取用的份数与原因。
 
-    只认终态：两个接口都须 status 为 finalized、有结果，且 settlement_ts 不早于收盘。先 determined、amended 再 finalized 是正常演进，只用终态。
+    只认终态：两个接口都须 status 为 finalized、有结果，且 settlement_ts 不早于收盘、不晚于收到该页的本机时刻（不留时钟余量，过后再采即可）。先 determined、amended 再 finalized 是正常演进，只用终态。
     终态内容前后不同，或到了终态又退回，无从判断哪份为准，一律不取用。
     """
-    seen, early, skipped = {}, set(), Counter()
+    seen, early, heard, skipped = {}, set(), {}, Counter()
     for rec in sorted((r for r in records if r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets")), key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
         try:
             rows, _ = market_rows(rec["raw"])
@@ -77,6 +77,7 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
             decided = str(row.get("result") or "")
             if decided and row.get("status") == "finalized":
                 version = (opens, closes, number(row.get("floor_strike")), number(row.get("expiration_value")), decided, paid)
+                heard[row["ticker"]] = rec["received_at_ns"]
             else:
                 version = (opens, closes)  # 还可能变，内容不参与比较。determined 与 amended 也有结果，但仍可争议或改判
                 if decided:
@@ -94,8 +95,8 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
             skipped["published_conflict"] += 1
         elif None in final[0][:2]:
             skipped["unreadable_time"] += 1
-        elif final[0][-1] is None or final[0][-1] < final[0][1] * NS:
-            skipped["not_final"] += 1  # 自称终态，但没有不早于收盘的结算时刻
+        elif final[0][-1] is None or not final[0][1] * NS <= final[0][-1] <= heard[ticker]:
+            skipped["not_final"] += 1  # 自称终态，但结算时刻缺失、早于收盘，或晚于最后一次收到它的本机时刻
         else:
             out.append(Settled(ticker, *final[0][:5]))
     return out, +skipped
