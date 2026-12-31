@@ -55,8 +55,16 @@ def charge(terms: FeeTerms, role: str, yes_price_e4: int, count_e2: int, revenue
     return Charge(model, fee, rounding, rebate, aligned + rebate, carried - rebate)
 
 
+def _decimal(text) -> bool:
+    """只收非负的普通十进制文本，整数至多 4 位、小数至多 12 位，与费率表可给出的范围一致。浮点数转成十进制后不再是所写的数。"""
+    return isinstance(text, str) and _DECIMAL.fullmatch(text) is not None
+
+
 def terms_from_version(version, precision_e6: int) -> FeeTerms:
-    """把合约目录的费率版本转为账本用的费率。不认识的费用类型与舍入规则一律视为未知。"""
+    """把合约目录的费率版本转为账本用的费率。不认识的费用类型与舍入规则一律视为未知，系数或乘数格式不合约定则报错。"""
+    texts = (version.taker_coefficient, version.maker_coefficient, version.multiplier)
+    if not all(map(_decimal, texts)) or not (version.maker_multiplier is None or _decimal(version.maker_multiplier)):
+        raise ValueError(f"费率版本 {version.fee_version_id} 的系数或乘数不是普通十进制文本")
     if version.fee_type not in _MAKER_FEE_TYPES or version.rounding_rule != ROUNDING_RULE:
         raise FeeUnknown(f"{version.fee_version_id}: {version.fee_type} / {version.rounding_rule}")
 
@@ -64,7 +72,7 @@ def terms_from_version(version, precision_e6: int) -> FeeTerms:
         raise FeeUnknown(f"{version.fee_version_id}: 账户精度 {version.account_precision_e6} 与账本 {precision_e6} 不符")
 
     def product(coefficient, multiplier):
-        if coefficient is None or multiplier is None:
+        if multiplier is None:
             return None
         return format(_EXACT.multiply(Decimal(coefficient), Decimal(multiplier)), "f")
 
@@ -100,11 +108,6 @@ class FeeSegment:
     tier: str  # V1 实测或 V2 可证
 
 
-def _decimal(text) -> bool:
-    """只收非负的普通十进制文本，整数至多 4 位、小数至多 12 位，与费率表可给出的范围一致。浮点数转成十进制后不再是所写的数。"""
-    return isinstance(text, str) and _DECIMAL.fullmatch(text) is not None
-
-
 def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None:
     """答案须有证据、可见时间可证且不晚于决策、对象与时刻相符。不符是查询方的错误，直接报错，不当作未知。环境不在答案中，由查询方按所传环境保证，这里没有核对。"""
     v, known = answer.value, answer.available_at_ns
@@ -121,8 +124,6 @@ def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None
         wrong = f"状态不认识: {v.status!r}"
     elif v.effective_from_ns > at or v.effective_to_ns is not None and v.effective_to_ns <= at:
         wrong = f"生效区间不含所问时刻 {at}"
-    elif not all(map(_decimal, (v.multiplier, v.taker_coefficient, v.maker_coefficient))) or not (v.maker_multiplier is None or _decimal(v.maker_multiplier)):
-        wrong = "系数或乘数不是十进制文本"
     if wrong:
         raise ValueError(f"费率答案不合约定，{wrong}")
 

@@ -10,9 +10,10 @@ import pytest
 from kqr.catalog.fees import FeeTable
 from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
-from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of
+from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of, terms_from_version
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
 from test_fees import SCHEDULE, T0, H, Polls
+from test_ledger_fees import ODD_DECIMALS
 
 ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
 HALF = ("a", "quadratic", 0.5, 3 * H)  # 有效期中间乘数由 1 降为 0.5
@@ -157,7 +158,7 @@ def test_each_segment_is_queried_exactly_once():
     ({}, {"taker_coefficient": "-0.07"}),
     ({}, {"multiplier": "Infinity"}),
     ({}, {"multiplier": "一"}),
-    *(({}, {"taker_coefficient": x}) for x in ("0_1", " 0.07", "0.07\n", "+0.07", "7e-2", ".07", "0.", "０.07", "0.0700000000001", "10000")),  # G3-FEE-09
+    *(({}, {"taker_coefficient": x}) for x in ODD_DECIMALS),  # G3-FEE-09
     ({}, {"taker_coefficient": None}),  # 只有挂单乘数可以为空
     ({}, {"effective_from_ns": START + 1}),  # 所给区间不含所问时刻
     ({}, {"effective_to_ns": START}),
@@ -172,7 +173,7 @@ def test_answer_that_breaks_the_query_contract_is_refused_loudly(read, patch, ve
             fake = SimpleNamespace(**vars(good) | {"value": replace(good.value, **version)} | patch)
             return fake
 
-    with pytest.raises(ValueError, match="费率答案"):
+    with pytest.raises(ValueError, match="费率(答案|版本)"):
         read(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
 
 
@@ -224,4 +225,5 @@ def test_rate_is_the_exact_product_whatever_the_ambient_precision(precision):
 
     with localcontext(prec=precision):
         (t,) = terms_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+        assert t == terms_from_version(Query().fee_as_of(ENV, "SYN", "SYN-E", START, START).value, 100)
     assert Fraction(t.taker_rate) == Fraction(a) * Fraction(b)
