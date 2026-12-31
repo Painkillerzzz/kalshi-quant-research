@@ -5,8 +5,10 @@
 """
 
 import asyncio
+import io
 import json
 import logging
+import os
 import random
 import select
 import ssl
@@ -252,7 +254,7 @@ class Recorder:
     def _answer(self, text: str, pending: dict, connection: str) -> None:
         """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
 
-        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，命令 ID 可以省略，给出则须是整数且与命令相符；
+        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，且不是盘口的那一个；命令 ID 可以省略，给出（包括空值）则须是整数且与命令相符；
         不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
         """
         try:
@@ -271,7 +273,7 @@ class Recorder:
                     del pending[c]
             return
         command = msg.get("id")
-        if kind == "subscribed" and (not self._auxiliary(body.get("sid")) or command is not None and not whole(command)):
+        if kind == "subscribed" and (not self._auxiliary(body.get("sid")) or "id" in msg and not whole(command)):
             return
         if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
@@ -393,15 +395,21 @@ def _write(stream, text: str | bytes) -> bytes:
     """写出一段，返回没写出的部分。绕过缓冲：经缓冲写失败时，内容会滞留其中，此后每次写入与进程退出时都再次报错。
 
     先问能否写，再写不超过 PIPE_BUF 的一段；可写的管道保证容得下这么多，因此不会卡住事件循环。
+    以 python -u 运行时没有缓冲层，buffer 本身就是直接写文件的那一层；其余凡有文件描述符的也都走同一条路，只有内存中的流才直接写。
     """
-    raw = getattr(getattr(stream, "buffer", None), "raw", None)
+    buffer = getattr(stream, "buffer", None)
+    raw = buffer if isinstance(buffer, io.RawIOBase) else getattr(buffer, "raw", None)
     if raw is None:
-        print(text if isinstance(text, str) else text.decode(), end="", file=stream, flush=True)
-        return b""
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            print(text if isinstance(text, str) else text.decode(), end="", file=stream, flush=True)
+            return b""
     data = text.encode() if isinstance(text, str) else text
-    if not _writable(raw):
+    if not _writable(stream if raw is None else raw):
         return data
-    return data[raw.write(data[: select.PIPE_BUF]) or 0 :]
+    part = data[: select.PIPE_BUF]
+    return data[(os.write(fd, part) if raw is None else raw.write(part)) or 0 :]
 
 
 def _writable(raw) -> bool:
