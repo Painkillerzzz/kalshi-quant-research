@@ -302,3 +302,67 @@ def test_撤单在途时成交回报才到_成交记一次且余量随确认释�
     _, ledger, _ = run(market(), order, later=later, gtc="rest", latency=slow, account=Watch())
     assert moves == [(2550, "accepted", CASH, True), (2550, "fill", AFTER_FILL, True), (2550, "rested", AFTER_FILL, True), (3550, "closed", AFTER_FILL, False)]
     assert len(ledger.postings()) == 1 and cash(ledger) == (AFTER_FILL + 2_000_000, 0)
+
+
+# G4-SIM-11：终态重复、到期与撤单同刻、部分成交迟到，冻结不为负且只释放一次
+
+
+def conserved(ledger):
+    """逐条分录核对：借贷相抵，冻结与可用从不为负，最后冻结归零。返回释放预留的次数。"""
+    held = free = releases = 0
+    for e in ledger.entries:
+        assert sum(v for _, v in e.legs) == 0
+        held += sum(v for a, v in e.legs if a == "cash_reserved")
+        free += sum(v for a, v in e.legs if a == "cash_available")
+        assert held >= 0 and free >= 0
+        releases += e.cause_type == "release"
+    assert held == 0 and (free, held) == cash(ledger)
+    return releases
+
+
+class RepeatAll(SimVenue):
+    """每条回报都送三遍，抖动使各遍先后送达。"""
+
+    def on_submission(self, submission, at_ns):
+        return [r for r in super().on_submission(submission, at_ns) for _ in range(3)]
+
+
+def test_终态与成交重复且乱序送达_预留只释放一次():
+    once = run(market(), intent())[1]
+    for seed in range(20):
+        r, ledger, _ = jittered(seed, intent(), venue_type=RepeatAll)
+        assert [t["report"]["kind"] for t in r.trace if t["type"] == "report"].count("closed") == 3
+        assert ledger.snapshot() == once.snapshot() and len(ledger.postings()) == 1
+        conserved(ledger)
+    repeated = run(market(), intent(), venue_type=RepeatAll)[1]
+    assert conserved(repeated) == conserved(once) and len(repeated.entries) == len(once.entries)
+
+
+@pytest.mark.parametrize("valid_until_ns,reason,kinds", [
+    (3050 * MS, "cancelled", ["closed"]),  # 有效期含端点，撤单恰在末刻到达，按撤单终结
+    (3050 * MS - 1, "expired", ["closed", "cancel_rejected"]),  # 前一纳秒已到期，撤单被拒
+])  # fmt: skip
+@pytest.mark.parametrize("venue_type", [SimVenue, RepeatAll])
+def test_到期与撤单同刻只有一个终态且只释放一次(valid_until_ns, reason, kinds, venue_type):
+    order = replace(intent(tif="gtc"), valid_until_ns=valid_until_ns)
+    later = {3000 * MS: (CancelRequested(ENV, "i1", "user"),)}
+    r, ledger, venue = run(market(), order, later=later, gtc="rest", venue_type=venue_type)
+    ends = [t["report"]["kind"] for t in r.trace if t["type"] == "report" and t["report"]["occurred_at_ns"] == 3050 * MS]
+    assert list(dict.fromkeys(ends)) == kinds and venue.record("i1").closed_reason == reason
+    freed = [e for e in ledger.entries if e.cause_type == "release" and e.at_ns >= 3000 * MS]
+    assert len(freed) == 1 and freed[0].at_ns == 3080 * MS
+    conserved(ledger)
+    assert cash(ledger) == (AFTER_FILL + 2_000_000, 0)
+
+
+@pytest.mark.parametrize("venue_type", [SimVenue, RepeatAll])
+@pytest.mark.parametrize("delay_ms", [1500, 5100, 6500])
+def test_两档部分成交迟到_结果公布后或到账后才送达_最终账不变(delay_ms, venue_type):
+    """吃掉 0.54 两张与 0.56 三张，余一张撤销。结果 6100、到账 7100 送达；回报分别在两者之前、之间、之后。"""
+    order = replace(intent(count=600), limit_yes_e4=5600)
+    prompt = run(market(), order)[1]
+    assert sum(p.opened_e2 for p in prompt.postings().values()) == 500
+    for seed in range(5):
+        _, ledger, _ = run(market(), order, latency=LatencyModel(10 * MS, 40 * MS, delay_ms * MS, jitter_ns=20 * MS), seed=seed, venue_type=venue_type)
+        conserved(ledger)
+        assert len(ledger.postings()) == 2 and cash(ledger) == cash(prompt)
