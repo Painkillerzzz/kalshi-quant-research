@@ -218,19 +218,18 @@ def test_issues_withhold_the_lower_bound_but_keep_the_losses():
 
 
 def two_days(second=True):
-    """首日净赚 100，成交 100 张分币；次日另成交，净值不变。单位为 1e-6 美元，每张另扣 1。"""
+    """累计净值首日 +100、次日回到 0。首日成交 1 张，次日另成交 29 张，每张另扣 1（单位均为 1e-6 美元）。"""
     orders = [order("a", 100, 100, 1000, market="A")] + ([order("b", 2900, 2900, 5000, market="A")] if second else [])
     fills = (FillPoint(1, "A", 100), *((FillPoint(D + 1, "A", 2900),) if second else ()))
-    points = [EquityPoint(0, 0, 0, 0), EquityPoint(1, 100, 100, 0), EquityPoint(D + 1, 100, 100, 0), EquityPoint(2 * D, 100, 100, 0)]
-    return TradingRun("digest", "inputs", 0, 2 * D, tuple(points), (PositionOutcome("A", "A", 1, None, 10, 100),), tuple(orders), (), (), fills)
+    points = [EquityPoint(0, 0, 0, 0), EquityPoint(1, 100, 100, 0), EquityPoint(D + 1, 0, 0, 0), EquityPoint(2 * D, 0, 0, 0)]
+    return TradingRun("digest", "inputs", 0, 2 * D, tuple(points), (PositionOutcome("A", "A", 1, None, 10, 0),), tuple(orders), (), (), fills)
 
 
 def test_extra_costs_fall_on_the_day_of_each_fill():
-    """G5-EVAL-15：成本 1 与 29 分在两日，逐日 +99、−29，回撤 29；提前计入会成为 +70、0 而没有回撤。"""
+    """G5-EVAL-15：逐笔扣得累计 +99、−30，回撤 129；在首笔一次扣足会成为 +70、−30，回撤只有 100。"""
     r = ev(with_extra_cost(two_days(), 1))
-    assert (r.daily_net_e6, r.net_total_e6, r.max_drawdown_e6) == ((99, -29), 70, 29)
-    early = ev(with_extra_cost(two_days(second=False), 1))
-    assert early.daily_net_e6 == (99, 0)  # 有没有次日的成交，首日都一样
+    assert (r.daily_net_e6, r.net_total_e6, r.max_drawdown_e6) == ((99, -129), -30, 129)
+    assert ev(with_extra_cost(two_days(second=False), 1)).daily_net_e6[0] == 99  # 有没有次日的成交，首日都一样
     a, b = (with_extra_cost(two_days(x), 1).equity for x in (True, False))
     assert [p for p in a if p.at_ns < D] == [p for p in b if p.at_ns < D]
 
