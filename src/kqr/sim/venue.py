@@ -138,7 +138,7 @@ class SimVenue:
     """`rules` 与 `grade` 按 (ticker, 时刻) 查询合约定义与证据等级；没有定义的市场一律拒单。
 
     `gtc="reject"` 为默认（决策 D-16）。`"rest"` 时余量挂单并占用预留，但不产生成交。
-    到期与收盘在该市场下一次被调用时处理，回报时刻即那次调用的时刻。
+    到期与收盘由调度器按 `next_deadline_ns` 到时调用 `on_time` 处理；在此之前该市场若有别的调用，也会先核对。
     """
 
     def __init__(self, *, data_environment: str, rules: Callable[[str, int], MarketRules | None], grade: Callable[[str, int], Grade],
@@ -207,6 +207,23 @@ class SimVenue:
         else:
             out += self._execute(submission, market, rules, grade, at_ns)
         return tuple(out)
+
+    def next_deadline_ns(self) -> int | None:
+        """按此刻的市场规则推算。规则之后若改变收盘时刻，以下一次调用时查得的为准。"""
+        due = []
+        for ticker, market in self._markets.items():
+            if market.resting:
+                rules = self._rules_at(ticker, self._now)
+                close_ns = rules.close_ns if rules else self._now
+                due += [max(self._now, min(close_ns, o.valid_until_ns + 1)) for o in market.resting.values()]
+        return min(due, default=None)
+
+    def on_time(self, at_ns: int) -> Sequence[Report]:
+        """先查完各市场的规则再改状态：一处非法，其他市场也不先终结。"""
+        self._check_time(at_ns)
+        waiting = [(m, self._rules_at(t, at_ns)) for t, m in self._markets.items() if m.resting]
+        self._now = at_ns
+        return tuple(r for market, rules in waiting for r in self._sweep(market, rules, at_ns))
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。核对与提交相同，但不推进时钟。"""

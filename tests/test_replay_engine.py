@@ -455,3 +455,12 @@ def test_可变枚举不能作为事实或载荷进入回放():
         fact(1, {"levels": Loose.X}, "A", 900)
     with pytest.raises(TypeError):
         ev(1, 100, {"levels": Loose.X}, kind=Kind.TRADE)
+
+
+def test_撮合到时仍不终结挂单则报错_不原地循环():
+    class Stuck(StubVenue):
+        def next_deadline_ns(self):
+            return 1500 * MS
+
+    with pytest.raises(ValueError, match="应已终结"):
+        run([ev(1, 100, book((5000, 100)))], venue=Stuck())

@@ -269,6 +269,14 @@ class Venue(Protocol):
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]: ...
 
+    def next_deadline_ns(self) -> int | None:
+        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。"""
+        ...
+
+    def on_time(self, at_ns: int) -> Sequence[Report]:
+        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。可能早于实际需要被调用，此时返回空。"""
+        ...
+
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """请求排在 events 每个前缀之后各会得到什么，返回 len(events)+1 个分数，越大对本方越有利。
 

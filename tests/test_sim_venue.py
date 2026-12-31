@@ -541,3 +541,58 @@ def test_相同输入得到相同回报():
         v = ready(gtc="rest")
         return [*v.on_submission(order(tif="gtc"), 5), *v.on_submission(order("b", limit=5600), 6), *v.on_submission(cancel(), 7)]
     assert go() == go()
+
+
+# G4-CHAIN-02：没有新行情与新请求时，挂单按时终结
+
+
+def resting(rules, *orders):
+    v = ready(gtc="rest", rules=rules)
+    for o in orders or (order(tif="gtc"),):
+        v.on_submission(o, 5)
+    return v
+
+
+def test_最早终结时刻取到期后一纳秒与收盘的较早者_没有挂单则为空():
+    assert ready(gtc="rest").next_deadline_ns() is None
+    v = resting(lambda t, at: RULES, order("a", tif="gtc", until=700), order("b", tif="gtc", limit=5300, until=2000))
+    assert v.next_deadline_ns() == 701
+    assert v.on_time(700) == () and closed(v.on_time(701)) == ("expired", 200)
+    assert v.next_deadline_ns() == 1000 and closed(v.on_time(1000)) == ("cancelled", 0)
+    assert v.on_time(1000) == () and v.next_deadline_ns() is None
+
+
+def test_收盘延后则到时不终结_并改到新的时刻():
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=500 if at < 400 else 800))
+    assert v.next_deadline_ns() == 500
+    assert v.on_time(500) == () and v.next_deadline_ns() == 800
+    assert closed(v.on_time(800)) == ("cancelled", 200)
+
+
+def test_收盘提前自下一次调用起生效():
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=800 if at < 400 else 300))
+    assert v.next_deadline_ns() == 800
+    v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)  # 别的市场的行情也算一次调用
+    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200)
+
+
+def test_规则查不到按立即收盘():
+    v = resting(lambda t, at: RULES if at < 400 else None)
+    v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)
+    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200) and v.next_deadline_ns() is None
+
+
+def test_一个市场规则非法时其他市场也不先被终结():
+    broken = [False]
+    v = resting(lambda t, at: (1,) if broken[0] and t == "SYN-B" else RULES)
+    v.on_event(book(6, asks=F1, entity=("synthetic", "SYN-B")), 6)
+    v.on_submission(order("b", tif="gtc", ticker="SYN-B"), 7)
+    before, broken[0] = snapshot_state(v), True
+    for call in (v.next_deadline_ns, lambda: v.on_time(901), lambda: v.on_time(True)):
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
+    broken[0] = False
+    assert [r.body.intent_id for r in v.on_time(901)] == ["o1", "b"]
+    with pytest.raises(ValueError):
+        v.on_time(900)
