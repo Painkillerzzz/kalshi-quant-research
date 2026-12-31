@@ -715,3 +715,21 @@ def test_running_cash_check_is_independent_of_entries():
     b._balances[2]["cash_available"] += 1
     with pytest.raises(BookFailed, match="应有"):
         feed(b, deposit(mid="D9"))
+
+
+BAD_ACCOUNTS = [
+    (ENV, 100, "false"), (ENV, 100, "true"), (ENV, 100, 1), (ENV, 100, 0), (ENV, 100, None),  # 不得按真假转换
+    (ENV, 10_000.0, True), (ENV, 100.0, False), (ENV, "100", True), (ENV, True, True), (None, 100, True), ("", 100, True),
+]
+
+
+@pytest.mark.parametrize("config", BAD_ACCOUNTS, ids=str)
+def test_account_settings_are_not_coerced(config):
+    with pytest.raises(ValueError):
+        Book(*config)
+
+
+@pytest.mark.parametrize("level", [(5000.0, 100), (5000, 100.0), (True, 100), (5000, -1), (0, 100), (10_000, 100)], ids=str)
+def test_equity_rejects_malformed_depth(level):
+    with pytest.raises(ValueError):
+        book(*held_long()).equity({"SYN-A": ((level,), FEES)})

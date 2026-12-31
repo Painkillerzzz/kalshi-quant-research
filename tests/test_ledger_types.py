@@ -138,3 +138,10 @@ def test_malformed_facts_are_rejected(bad):
 def test_evidence_order_is_preserved():
     refs = ("b", "a", "c", "a")
     assert decode(wired(replace(FACTS[1], intent=replace(INTENT, signal_evidence=refs)))).intent.signal_evidence == refs
+
+
+def test_facts_written_by_the_first_version_stay_readable():
+    """样例文件是首版写出的字节，不随代码重新生成。读不出或写回不同，说明已存账本将无法重启。"""
+    rows = json.loads((ROOT / "research/examples/ledger_facts.synthetic.json").read_text())
+    assert [decode(r) for r in rows] == FACTS
+    assert [wired(decode(r)) for r in rows] == rows

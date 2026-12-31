@@ -247,11 +247,13 @@ class Book:
     """一个环境、主子账户、按分片分户的账本。只在内存中；持久化见 store.py。"""
 
     def __init__(self, environment: str, precision_e6: int, precision_verified: bool):
-        if environment not in ENVIRONMENTS:
+        if type(environment) is not str or environment not in ENVIRONMENTS:
             raise ValueError(f"环境未指明: {environment!r}")
-        if precision_e6 not in PRECISIONS_E6:
-            raise ValueError(f"账户精度不合法: {precision_e6}")
-        self.environment, self.precision, self.precision_verified = environment, precision_e6, bool(precision_verified)
+        if type(precision_e6) is not int or precision_e6 not in PRECISIONS_E6:
+            raise ValueError(f"账户精度不合法: {precision_e6!r}")
+        if type(precision_verified) is not bool:
+            raise ValueError(f"精度是否已核实须为布尔值: {precision_verified!r}")
+        self.environment, self.precision, self.precision_verified = environment, precision_e6, precision_verified
         self.entries: list[LedgerEntry] = []
         self.failed: str | None = None
         self.last_at_ns = 0
@@ -619,6 +621,8 @@ class Book:
             left, acc = abs(m.fold.position), 0
             levels, fee = quotes.get(ticker, ((), None))
             for price, count in levels:
+                if type(price) is not int or type(count) is not int or not 0 < price < ONE_E4 or count < 0:
+                    raise ValueError(f"{ticker} 深度不合法: {price!r}, {count!r}")
                 used = min(left, count)
                 if not used:
                     break
