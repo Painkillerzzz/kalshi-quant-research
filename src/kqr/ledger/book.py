@@ -629,13 +629,15 @@ class Book:
         self._usable()
         return {k: p for _, m in sorted(self._markets.items()) for k, (p, _) in sorted(m.booked.items())}
 
-    def equity(self, quotes: dict) -> tuple[int, int]:
-        """总现金加持仓可清算价值的上下界。
+    def values(self, quotes: dict) -> dict[str, tuple[int, int]]:
+        """各市场尚未计入现金的可清算价值上下界，零持仓不列。
 
         `quotes[ticker] = (对侧各档, 费率)`，各档为 (YES 价, 数量)，持 YES 用买盘、持 NO 用卖盘，由优到劣。
-        深度覆盖的部分按成交价扣退出费用，其余每张界为 [0, 1]。已公布结果的按结算值计。
+        深度覆盖的部分按成交价扣退出费用，其余每张界为 [0, 1]。已公布结果的按最新公布值计，
+        并减去已到账的现金：更正未到账时可能为负，到账且无差额时为零。
         """
-        low = high = sum(self.cash_totals().values())
+        self._usable()
+        out = {}
         for ticker, m in sorted(self._markets.items()):
             if not m.fold.position:
                 continue
@@ -643,9 +645,10 @@ class Book:
                 # 已到账的按到账版本计入现金，这里只补上最新公布值与它的差
                 value = m.value_of(max(m.known)) // self.precision * self.precision
                 value -= dict(m.settled[2])["cash_available"] if m.settled else 0
-                low, high = low + value, high + value
+                out[ticker] = value, value
                 continue
-            left, acc = abs(m.fold.position), 0
+            low = high = acc = 0
+            left = abs(m.fold.position)
             levels, fee = quotes.get(ticker, ((), None))
             for price, count in levels:
                 if type(price) is not int or type(count) is not int or not 0 < price < ONE_E4 or count < 0:
@@ -656,8 +659,13 @@ class Book:
                 got = price if m.fold.position > 0 else ONE_E4 - price
                 c = charge(fee, "taker", price, used, got * used, acc, self.precision)
                 left, acc, low, high = left - used, c.accumulator_e6, low + c.cash_e6, high + c.cash_e6
-            high += left * ONE_E4
-        return low, high
+            out[ticker] = low, high + left * ONE_E4
+        return out
+
+    def equity(self, quotes: dict) -> tuple[int, int]:
+        """总现金加各市场可清算价值的上下界。`quotes` 见 `values`。"""
+        cash, values = sum(self.cash_totals().values()), self.values(quotes).values()
+        return cash + sum(low for low, _ in values), cash + sum(high for _, high in values)
 
     def certification_issues(self) -> list[str]:
         """为空才可用于认证。异常即使已复核也列出。"""
