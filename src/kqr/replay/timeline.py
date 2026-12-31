@@ -40,12 +40,15 @@ def exchange_line(streams: dict[str, list[Event]], reverse: bool, stats: Counter
             at, width = (e.available_at_ns, 1) if e.exchange_at_ns is None else (e.exchange_at_ns, e.exchange_precision_ns)
             latest = (at, at + width) if latest is None else (min(latest[0], at), min(latest[1], at + width))
             spans.append(latest)
-        floor, blind = None, True  # blind：此前没有盘口，或已断档
+        floor, blind, broken = None, True, None  # blind：此前没有盘口，或已断档；broken：该次断档
         for e, (known, until) in zip(rows, reversed(spans), strict=True):
             if e.exchange_at_ns is None:
                 stats["untimed_events"] += 1
                 # 断档期间不成交：恢复用的快照只在有证据存在时才算有，不能借“先后未知”提前到缺口之内
                 earliest = known if blind else floor
+                # 其后的来源时间早于发现断档，与次序矛盾，不能证明缺口内已恢复，只认快照自己收到的时刻
+                if blind and broken and (broken.available_at_ns is None or known < broken.available_at_ns):
+                    earliest = e.available_at_ns
             else:
                 earliest = e.exchange_at_ns
                 if e.available_at_ns is not None and e.available_at_ns < earliest:
@@ -54,7 +57,10 @@ def exchange_line(streams: dict[str, list[Event]], reverse: bool, stats: Counter
                 stats["time_regressions"] += 1
                 earliest = floor
             floor = earliest
-            blind = e.kind is Kind.BOOK_INVALID or blind and e.kind is not Kind.BOOK
+            if e.kind is Kind.BOOK_INVALID:
+                blind, broken = True, e
+            elif e.kind is Kind.BOOK:
+                blind = False
             # 序号与来源时间矛盾时，以序号为准顺延
             settled = max(until, earliest + 1, out[-1].settled_ns if out and out[-1].event.stream == name else until)
             out.append(Placed(e, earliest, settled, rank))

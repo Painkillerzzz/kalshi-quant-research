@@ -214,6 +214,21 @@ def test_断档期间按任一规则都不成交_恢复快照自收到起才有�
         assert filled(r) == [0] and rows(r, "arrival")[0]["tie"]["candidates"] == 0
 
 
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("snapshot, source, noticed, expected", [
+    (1200, 500, 1020, 0),  # 其后的来源时间早于发现断档，不能作证。请求约 1050 到达，在发现之后、收到快照之前
+    (1040, 500, 1020, 100),  # 快照收到之后到达，可成交
+    (1200, 1040, 1020, 100),  # 来源时间晚于发现断档，证明快照此前已存在
+    (1200, 1060, 1020, 0),
+    (1200, 1040, None, 0),  # 不知道何时发现断档，同样只认收到时刻
+])  # fmt: skip
+def test_断档后只有不矛盾的来源时间才能提前恢复(policy, snapshot, source, noticed, expected):
+    invalid = ev(2, 990, kind=Kind.BOOK_INVALID, seen=noticed, tier=Tier.V1 if noticed else Tier.V3)
+    events = [ev(1, 100, book((5000, 100))), invalid, ev(3, None, book((5000, 100)), seen=snapshot), ev(4, source, book((5000, 100)), seen=1210)]
+    r, *_ = run(events, cfg=config(tie_policy=policy))
+    assert filled(r) == [expected]
+
+
 def test_首份快照的生效不晚于其后第一条增量的来源时间():
     events = [ev(1, None, book((5000, 7)), seen=1500), ev(2, 1040, book((5000, 9)), seen=1510)]
     r, *_ = run(events)

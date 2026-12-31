@@ -4,6 +4,7 @@ import json
 import random
 from bisect import bisect_right
 from collections import Counter
+from itertools import islice
 
 import pyarrow.parquet as pq
 import pytest
@@ -562,10 +563,51 @@ def test_windows_tile_the_whole_line_and_replay_to_the_same_depth(store, seed):
         before, after = list(s.exchange_changes(M1, -S, cut)), list(s.exchange_changes(M1, cut, end))
         assert before + after == every
         assert len(before) == sum(x < cut for x in starts)  # 与回放按全段推出的最早可能时刻一致
-        assert [p for p in map(times, whole) if p[1] >= cut] == [*map(times, placed(after))]  # 自窗口起点回放，时刻与全段相同
+        late = [(i, max(a, cut), max(b, cut + 1)) for i, a, b in map(times, placed(after))]  # 断档在窗外时，恢复的快照可能排到窗口起点之前
+        assert [p for p in map(times, whole) if p[1] >= cut] == late  # 自窗口起点回放，窗口内的时刻与全段相同
         early = placed(before)  # 看不到窗外的后续，至多更晚确定，绝不提前用到深度
         for at in [p.settled_ns for p in whole] + [cut]:
             assert depth_at(early, at) <= depth_at(whole, at)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_two_readers_going_opposite_ways_answer_like_a_fresh_one(store, seed):
+    """折叠结果缓存在读取实例内。来回查询、交错读取交易所线，答案都与只查一次的新实例逐档相同。"""
+    t = noisy(seed)
+    first = store(t)
+    second = BookStore(first.root)
+    asked = sorted({r["received_at_ns"] / S for r in t.rows})[::12]
+    fresh = {at: everything(BookStore(first.root), at) for at in asked}
+    line = list(BookStore(first.root).exchange_changes(M1, -S, 10**6 * S))
+    going, coming = first.exchange_changes(M1, -S, 10**6 * S), second.exchange_changes(M1, -S, 10**6 * S)
+    seen = [], []
+    for up, down in zip(asked, reversed(asked), strict=True):
+        assert (everything(first, up), everything(second, down), everything(first, down)) == (fresh[up], fresh[down], fresh[down])
+        for out, it in zip(seen, (going, coming), strict=True):  # 读到一半的交易所线不受其间查询影响
+            out.extend(islice(it, 3))
+    assert [seen[0] + list(going), seen[1] + list(coming)] == [line, line]
+
+
+def test_gap_then_untimed_snapshot_with_source_time_stepping_back_trades_nothing_inside_the_gap(store):
+    """断档后的快照没有来源时间，随后的增量来源时间早于缺口起点。两者都不得把簿带回缺口之内。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2, ts_ms=4000)
+    t.delta(9, 4, ts_ms=8000)  # 缺 3 号，缺口自 4 秒起
+    t.snap(12, 5)
+    t.delta(13, 6, ts_ms=3000)
+    t.delta(14, 7, ts_ms=12500)
+    t.delta(20, 8, M2)
+    s = store(t)
+    every = list(s.exchange_changes(M1, -S, 1000 * S))
+    assert [c.cause or c.book.bids[0][1] for c in every] == [1000, "sequence_gap", 1000, 1100, 1200, "unproven_tail"]
+    whole = placed(every)
+    for cut in (4 * S, 5 * S, 9 * S, 12 * S, 13 * S):
+        assert list(s.exchange_changes(M1, -S, cut)) + list(s.exchange_changes(M1, cut, 1000 * S)) == every
+    known = every[1].available_at_ns
+    assert (every[1].exchange_at_ns, known) == (4 * S, 9 * S)
+    assert [p.event.source_seq for p in whole if p.earliest_ns < 12 * S] == [0, 1] and known == 9 * S  # 收到快照之前没有恢复的簿
+    assert depth_at(whole, 4 * S + 1) == depth_at(whole, 12 * S) == 1
 
 
 def test_exchange_line_omits_the_whole_stretch_a_snapshot_disproved(store):

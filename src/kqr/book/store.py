@@ -120,19 +120,20 @@ def earliest(line: Iterable[BookChange]) -> list[int]:
     """每条变化最早可能发生的时刻，按次序不减。须由全序列推出：窗口内看不到前面的下限。
 
     与回放 exchange_line 的 earliest_ns 同义：来源时间早于前一条的，随前一条；没有来源时间的快照紧随前一条，
-    此前无簿或已失效的，取自身收到时刻与其后来源时间的最小值。
+    此前无簿或已失效的，取自身收到时刻与其后来源时间的最小值；
+    这个最小值若早于断档被发现的时刻，与次序矛盾，只认自身收到的时刻。
     """
-    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.book is None) for c in line]
+    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.available_at_ns if c.book is None else None) for c in line]
     out, known = [], None
     for at, _, _ in reversed(rows):
         known = at if known is None else min(known, at)
         out.append(known)
     out.reverse()
-    blind = True
+    blind, noticed = True, None
     for i, (at, untimed, broken) in enumerate(rows):
-        low = at if not untimed else out[i] if blind else out[i - 1]
+        low = at if not untimed else out[i - 1] if not blind else out[i] if noticed is None or out[i] >= noticed else at
         out[i] = max(low, out[i - 1]) if i else low
-        blind = broken
+        blind, noticed = broken is not None, broken
     return out
 
 
