@@ -184,6 +184,83 @@ def test_g1_18_increment_after_rebuilding_reaches_back_only_to_its_own_segment(r
         ("gap", "snapshot_mismatch", 0, 20), ("gap", "empty_unexplained", 20, 40), ("resync", "awaiting_snapshot", 40, 50), ("valid", None, 50, 60),
     ]  # fmt: skip
     assert r["markets"][M1]["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 0, "incomparable": 1}
+    # G1-26：有效区间引用 50 秒的基准快照；旧引用只解释旧区间；结论到 60 秒才成立
+    ref = {(x["received_at_ns"] // S, M1 in x.get("raw", "")): x["raw_ref"] for x in tape.rows if x["kind"] == "ws_frame"}
+    assert [s["evidence_ref"] for s in r["markets"][M1]["intervals"]][:2] == [ref[20, True]] * 2
+    assert r["markets"][M1]["intervals"][-1]["evidence_ref"] == ref[50, True]
+    assert r["explained_resumptions"] == [
+        {"market": M1, "emptied_at_ns": 20 * S, "emptied_ref": ref[20, True], "valid_from_ns": 50 * S, "baseline_ref": ref[50, True], "known_at_ns": 60 * S, "evidence_ref": ref[60, True]}
+    ]
+    early = report(tape, 55)  # 55 秒时还不知道，报告须能看出这一点
+    assert seconds(early)[-1] == ("valid", None, 50, 55) and early["explained_resumptions"] == r["explained_resumptions"]
+
+
+BAD_LEVELS = [("maybe", "0.4000", "1.00"), (None, "0.4000", "1.00"), ([], "0.4000", "1.00"), ("yes", "1.2000", "1.00"), ("yes", "0.0000", "1.00"), ("yes", "1.0000", "1.00"), ("yes", 0.4, "1.00"), ("yes", "0.4000", 1), ("yes", "NaN", "1.00")]
+
+
+def raw_delta(tape, t, seq, side, price, count, m=M1):
+    return tape.frame(t, {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {"market_ticker": m, "side": side, "price_dollars": price, "delta_fp": count}})
+
+
+def live(tape, end, m=M1):
+    """在线状态机走同样的记录，不预先知道冲突名单。"""
+    c = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        c.feed(r)
+    return [(s["state"], s["cause"], s["start_ns"] / S, s["end_ns"] / S) for s in c.finish(end * S) if s["market"] == m and s["start_ns"] < s["end_ns"]]
+
+
+@pytest.mark.parametrize("side,price,count", BAD_LEVELS)
+def test_g1_24_malformed_increment_is_no_evidence(side, price, count):
+    tape = emptied()
+    tape.delta(30, 4, M2)
+    raw_delta(tape, 40, 5, side, price, count)
+    tape.delta(50, 6, M2)
+    tape.snap(60, 7, M1)
+    tape.delta(70, 8, M2)
+    r = report(tape, 70)
+    assert r["markets"][M1]["time_ns"]["valid"] == 10 * S and seconds(r)[-1] == ("valid", None, 60, 70) and r["explained_resumptions"] == []
+    assert seconds(r, M2) == [("valid", None, 0, 70)]
+    assert live(tape, 70) == seconds(r) and live(tape, 70, M2) == seconds(r, M2)
+
+
+@pytest.mark.parametrize("side,price,count", BAD_LEVELS)
+def test_g1_24_malformed_level_breaks_only_its_market(side, price, count):
+    for snapshot_frame in (False, True):
+        if snapshot_frame and side != "yes":
+            continue
+        tape = opened(Tape(), 0)
+        tape.delta(10, 3, M1)
+        bad = tape.snap(20, 4, M1, yes=[(price, count)]) if snapshot_frame else raw_delta(tape, 20, 4, side, price, count)
+        tape.delta(30, 5, M2)
+        r = report(tape, 30)
+        assert seconds(r) == [("valid", None, 0, 10), ("gap", "inconsistent_book", 10, 20), ("resync", "awaiting_snapshot", 20, 30)]
+        assert r["markets"][M1]["intervals"][-1]["evidence_ref"] == bad["raw_ref"] and seconds(r, M2) == [("valid", None, 0, 30)]
+        assert live(tape, 30) == seconds(r)
+
+
+def test_g1_24_valid_no_side_increment_is_evidence():
+    tape = emptied()
+    tape.delta(30, 4, M2)
+    raw_delta(tape, 40, 5, "no", "0.3700", "1.00")
+    assert seconds(report(tape, 40)) == live(tape, 40) == [("gap", "snapshot_mismatch", 0, 20), ("valid", None, 20, 40)]
+
+
+@pytest.mark.parametrize("name", [None, [], 7])
+def test_g1_24_unnamed_market_breaks_the_subscription(name):
+    tape = opened(Tape(), 0)
+    tape.delta(10, 3, M1)
+    raw_delta(tape, 20, 4, "yes", "0.4000", "1.00", m=name)
+    r = report(tape, 30)
+    for m in (M1, M2):
+        assert seconds(r, m)[0] == ("valid", None, 0, 10) and r["markets"][m]["time_ns"]["valid"] == 10 * S
+
+
+def test_g1_24_duplicate_level_in_a_snapshot_is_refused():
+    tape = opened(Tape(), 0)
+    tape.snap(20, 3, M1, yes=[("0.4000", "1.00"), ("0.4000", "2.00")])
+    tape.delta(30, 4, M2)
+    assert seconds(report(tape, 30))[-1] == ("resync", "awaiting_snapshot", 20, 30)
 
 
 def test_g1_18_illegal_increment_restores_nothing():

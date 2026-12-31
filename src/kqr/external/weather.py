@@ -37,7 +37,16 @@ def observation(raw: str, station: str, received_ns: int) -> Observation:
         return Observation(None, "invalid")
     if at > received_ns + CLOCK_TOLERANCE_NS:
         return Observation(at, "future")
-    return Observation(at, None, _celsius(p.get("temperature")), digest(p))
+    return Observation(at, None, _celsius(p.get("temperature")), digest(_typed(p)))
+
+
+def _typed(value):
+    """标出数字，使 5 与 "5" 摘要不同：前者是温度，后者不是。通用摘要会把二者视为相同，那条规则已用于市场定义，不改。"""
+    if isinstance(value, dict):
+        return {k: _typed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return {"number": value} if isinstance(value, (int, Decimal)) and not isinstance(value, bool) else value
 
 
 def _celsius(field) -> str | None:

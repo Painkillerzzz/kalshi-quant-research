@@ -155,7 +155,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     anomalies = _by_hour(verdicts.anomalies, start, end)
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
     spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks(source()).items()}
-    outcomes, closes = {}, []
+    outcomes, closes, resumed = {}, [], []
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection = {c["connection"]: c for c in connections}
     for lane in _replay(source, connections, layers, spots, verdicts, start, end):
@@ -165,6 +165,8 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
                 spans.setdefault(s["market"], []).append({k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")})
         differences += [d for d in c.differences if d["market"] in layers]
         closes += [x for x in c.closes if x["market"] in layers and start <= x["known_at_ns"] < end]
+        # 这是对区间的解释而不是计数：只要解释到本时段就列出，获知时刻可能晚于 end
+        resumed += [x for x in c.resumptions if x["market"] in layers and x["valid_from_ns"] < end and x["known_at_ns"] >= start]
         for m in wanted:
             for s in spots.get(m, []):  # 任一路独立可信的结论即可采用
                 outcome = probe.verdict(s, m, c, [w[1:] for w in windows])
@@ -218,7 +220,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "other_frame_anomalies": {m or "": v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "other_frame_anomalies": {m or "": v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

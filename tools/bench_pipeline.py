@@ -26,7 +26,7 @@ from kqr.build import build  # noqa: E402
 from kqr.external import gfs, weather  # noqa: E402
 from kqr.external.capture import register_plan  # noqa: E402
 from kqr.ingest.backup import backup, restore  # noqa: E402
-from kqr.ingest.segments import SegmentStore  # noqa: E402
+from kqr.ingest.segments import SegmentReader, SegmentStore  # noqa: E402
 from kqr.ingest.ws import CaptureStopped, record_all  # noqa: E402
 from kqr.standard.continuity import Continuity, rebuild  # noqa: E402
 
@@ -140,7 +140,27 @@ def batches(size: int):
         yield min(t, DAY - 60), (plan, [(i, b"GRIB\0\0\0\x02" + size.to_bytes(8, "big") + f"{run}{i.name}".encode().ljust(size - 20, b"\0") + b"7777") for i in plan.inputs])
 
 
-def generate(root: Path, deltas: int, blob_bytes: int) -> dict:
+class LiveBackups:
+    """录制期间不断做全量备份：一次结束即开始下一次，与写进程同时进行。"""
+
+    def __init__(self, work: Path):
+        self.work, self.running, self.codes = work, None, []
+
+    def poll(self) -> bool:
+        if self.running and self.running.poll() is not None:
+            self.codes.append(self.running.returncode)
+            self.running = None
+        if self.running is None:
+            self.running = subprocess.Popen([sys.executable, "-B", __file__, "--stage", "backup_live", "--work", str(self.work)], stdout=subprocess.DEVNULL)
+        return True
+
+    def finish(self) -> dict:
+        if self.running:
+            self.codes.append(self.running.wait())
+        return {"runs": len(self.codes), "failed": sum(map(bool, self.codes))}
+
+
+def generate(root: Path, deltas: int, blob_bytes: int, live: LiveBackups | None = None) -> dict:
     rate, faults = deltas / DAY / 3, {"duplicates": 0, "conflicts": 0}
     btc = [(a, b, [f"SYN-B{q:02}-{k}" for k in "ab"]) for q in range(96) for a, b in cut(q * 15 * MIN, (q + 1) * 15 * MIN, 10 * MIN, 5 * MIN)]
     streams = [
@@ -162,6 +182,8 @@ def generate(root: Path, deltas: int, blob_bytes: int) -> dict:
 
     for t, rec in heapq.merge(*streams, key=lambda x: x[0]):
         now[0] = int((T0 + t) * S)
+        if live and t > HOUR and store._seq % 200 == 0:
+            live.poll()
         if rec is None:  # 进程被杀，未封段中部损坏
             store.flush()
             path = store._path
@@ -270,9 +292,13 @@ def stage(name: str, work: Path, arg: int) -> dict:
                "batches": [b["status"] for b in weather_["batches"]], "with_temperature": [o["with_temperature"] for o in weather_["observations"]],
                "catalog_complete": sum(c["chain_complete"] for c in r["catalog_runs"].values())}  # fmt: skip
     elif name.startswith("backup"):
-        out = {"files": len(json.loads(backup(work / "d", work / "b").read_text())["files"])}
+        out = {"files": len(json.loads(backup(work / "d", work / ("live" if name == "backup_live" else "b")).read_text())["files"])}
     elif name == "restore":
         restore(max((work / "b").glob("backup-*.json")), work / "restored")
+    elif name == "restore_live":  # 恢复时逐件核对；其内容是录制途中某一刻的完整前缀
+        restore(max((work / "live").glob("backup-*.json")), work / "restored_live")
+        ours, whole = SegmentReader(work / "restored_live").segments, SegmentReader(work / "d").segments
+        out = {"segments": len(ours), "prefix": ours == whole[: len(ours)]}
     elif name.startswith("differences"):
         out = differences(arg, 20, name.endswith("live"))
     elif name == "seal_full":  # 封段是同步操作，期间其他各路与告警都要等它
@@ -312,6 +338,12 @@ def main() -> int:
         made = generate(work / "d", a.deltas, a.blob_kib << 10)
         (work / "plan.json").write_text(json.dumps(made.pop("plan")))
         print("load", json.dumps({**made, "bytes_mib": made.pop("bytes") >> 20, "generate_s": round(time.perf_counter() - began, 1)}), flush=True)
+        (work / "load2").mkdir()
+        busy = LiveBackups(work / "load2")
+        again_made = generate(work / "load2" / "d", a.deltas, a.blob_kib << 10, busy)
+        during = {**busy.finish(), "longest_seal_s": round(again_made["longest_seal"][0], 3), "longest_seal_alone_s": round(made["longest_seal"][0], 3)}
+        print("backup_while_recording", json.dumps(during), flush=True)
+        mid = run(work / "load2", "restore_live")
         first = run(work, "build")
         whole = run(work, "backup")
         again = run(work, "backup_again")
@@ -325,6 +357,7 @@ def main() -> int:
     checks = {
         "恢复后重建一致": first["build_sha256"] == second["build_sha256"],
         "两次备份成员相同": whole["files"] == again["files"],
+        "录制期间备份可恢复": during["runs"] > 0 and during["failed"] == 0 and mid["prefix"] and mid["segments"] > 0,
         "未知缺口为零": first["unknown_gap_ns"] == 0,
         "重复与冲突按市场归集": (first["duplicates"], first["conflicts"]) == (made["faults"]["duplicates"], made["faults"]["conflicts"]),
         "损坏段计入": first["damaged"] == made["damaged"] == len(CRASHES),
