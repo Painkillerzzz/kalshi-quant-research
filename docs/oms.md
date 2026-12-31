@@ -47,6 +47,8 @@ stateDiagram-v2
 
 认定订单未下成须由人工调用 `resolve_absent`：至少两次查证为空、距发送超过 `settle_ns`、重新取一次成交且该市场没有无主成交，并写明复核人、说明与证据。若事后该订单又出现，开 `order_resurfaced` 告警并撤单，订单了结之前不能解除该告警。此时账本已按零成交关闭，成交会被拒收而停在 `held`，订单停在 `CLOSING`；对方声明终态后，由人工调用 `correct_close` 更正账本终态，被拒收的成交随即补记。账本自身的异常另用 `Reviewed` 复核。
 
+对方声明的终态须先被账本受理，订单才推进：FOK 部分成交、数量不合步长等不可能的终态开 `order_mismatch`，订单与预留不变，正确的终态到达后照常了结。成交未到齐时又收到不同的终态，账本维持前一个并告警，同样由人工 `correct_close` 更正。
+
 同一标识在对方出现多于一张订单时，采信已知订单号的一张（未知时取第一张），其余一律撤掉并开 `duplicate_external_order`。
 
 ## 3. 成交
@@ -102,7 +104,7 @@ stateDiagram-v2
 | `cancel_unconfirmed` | 撤单抛错或被拒（含市场规则失效）。每次 `tick()` 重撤，查明终态后自动解除，之后须重新对账才能下新单；不能手工解除 |
 | `unknown_order_overdue`、`duplicate_external_order`、`order_resurfaced`、`order_mismatch`、`foreign_order` | 人工复核 |
 | `fill_unmatched`、`fill_invalid`、`fill_conflict`、`fill_not_booked`、`fill_after_close` | 人工复核。未入账的成交须同时处理，否则下次对账再次告警 |
-| `ledger_rejected` | 人工复核。结果公布、到账或终态更正被账本拒收，正确的事实须重新送达 |
+| `ledger_rejected` | 人工复核。结果公布、到账、终态或终态更正被账本拒收，正确的事实须重新送达。终态被拒收时订单不推进、预留不释放，下次查证时重试 |
 | `reconcile_mismatch`、`daily_loss`、`drawdown`、`manual_halt` | 人工复核 |
 | `ledger_failed` | 不可解除。账本恒等式不成立，作废的事实随告警一起提交；本库不再接受新单，撤单照常发出，须查明原因后另建 |
 
@@ -114,7 +116,7 @@ stateDiagram-v2
 - `ReplayAccount` 实现回放的账户接口。请求与回报分开投递：`prepare` 只做到已落库、可发送，由调度器延迟送达。账户不能查单，否则会提前看到尚未送达的回报。
 - 模拟交易所因规则或等级非法而抛错时，状态不变，回放随之中止，该次运行无效；修正输入后从头重跑，不接着跑。
 - 回放中不跑 `tick`：限额在每次提交时检查，超限拒绝新单，但不会自动撤掉已有挂单。
-- 损益缺省按总现金减入金估值，持仓计为零，偏保守。
+- 损益缺省按总现金减累计外部净流量估值，持仓计为零。外部流量取自账本 `external_flow` 科目，途中入金、出金都不改变损益；`adjustment` 按损益计，与归因报告一致。
 - 费率、分组与自定义估值的版本为必填，与限额、摘要一起写入运行清单。清单含具体限额，真实限额的清单不得公开。
 
 ## 8. 测试

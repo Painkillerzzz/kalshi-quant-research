@@ -45,7 +45,7 @@ class _Undelivered:
 
 
 class ReplayAccount:
-    """`pnl_e6` 缺省为保守估值：总现金减入金，持仓按零计。
+    """`pnl_e6` 缺省为保守估值：总现金减累计外部净流量，持仓按零计。自定义估值同样须扣除 `external_flow_e6`。
 
     `sources` 给出费率（fees）、分组（scopes）与自定义估值（valuation）的版本，写入运行清单。
     """
@@ -59,14 +59,13 @@ class ReplayAccount:
         if set(sources) != needed or not all(isinstance(v, str) and v for v in sources.values()):
             raise ValueError(f"须给出 {sorted(needed)} 的版本")
         self._now, self._environment, self._allow_reduce, self._cancels = start_ns, environment, allow_reduce, 0
-        self._deposit = sum(cash_e6.values())
         self.config = {
             "cash_e6": {str(k): v for k, v in sorted(cash_e6.items())}, "precision_e6": precision_e6, "precision_verified": precision_verified,
-            "allow_reduce": allow_reduce, "sources": dict(sorted(sources.items())), "valuation": "cash_only" if pnl_e6 is None else "custom",
+            "allow_reduce": allow_reduce, "sources": dict(sorted(sources.items())), "valuation": "cash_less_external_flow" if pnl_e6 is None else "custom",
             "risk": {"digest": risk.digest, "limits": dict(sorted(risk.limits.items())), "allow_resting": risk.allow_resting,
                      "timezone": str(risk.timezone), "environments": sorted(risk.environments)},
         }
-        value = pnl_e6 or (lambda me: sum(me.oms.account.cash_e6().values()) - me._deposit)
+        value = pnl_e6 or (lambda me: sum(me.ledger.cash_totals().values()) - me.external_flow_e6)
         self.oms = Oms(
             path, environment=environment, account=account, venue=_Undelivered(environment, cash_e6),
             open_account=lambda db: LedgerAccount(db, environment, fee_at, precision_e6=precision_e6, precision_verified=precision_verified),
@@ -77,6 +76,7 @@ class ReplayAccount:
                 self.oms.record(CashMove(environment, f"initial:{shard}", "external_flow", shard, amount, "replay:config"))
             if diffs := self.oms.sync():
                 raise ValueError(f"起始状态不一致: {diffs}")
+            self.oms.tick()  # 记下起点的损益水位，首个决策前的亏损也算数
         except BaseException:
             self.oms.close()
             raise
@@ -85,6 +85,11 @@ class ReplayAccount:
     def ledger(self) -> Book:
         """供报告与审计只读使用。写入一律经 OMS。"""
         return self.oms.account.state
+
+    @property
+    def external_flow_e6(self) -> int:
+        """累计外部净流入，取自账本科目，含初始入金。重复送达只计一次；调整（adjustment）属于损益，不在其内。"""
+        return -self.ledger.balance("external_flow")
 
     def close(self) -> None:
         self.oms.close()

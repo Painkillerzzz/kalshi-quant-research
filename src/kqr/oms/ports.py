@@ -39,8 +39,8 @@ class Account(Protocol):
     def book(self, fill: Fill, at_ns: int) -> str | None:
         """入账。返回 None 表示已入账，否则为未入账原因。OMS 不会重复送入，账本若认为重复，说明标识撞了，也须给出原因。"""
 
-    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> None:
-        """声明终态与累计成交。成交未到齐的差额由账本继续占用。"""
+    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> str | None:
+        """声明终态与累计成交。成交未到齐的差额由账本继续占用。返回未受理原因；为空时账本终态须已是该数量，重复声明同样如此。"""
 
     def correct_close(self, intent_id: str, revision: int, filled_count_e2: int, note: str, evidence_id: str, at_ns: int) -> str | None:
         """人工更正已声明的终态。返回未受理原因。"""

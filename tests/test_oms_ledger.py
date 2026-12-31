@@ -6,9 +6,9 @@ import pytest
 
 from kqr.book.types import Book as Depth
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, Intent, MarketRef, OrderClosed, Reviewed, SettlementPaid
-from kqr.oms.engine import Oms, Refused, Timing
+from kqr.oms.engine import LIVE, Oms, Refused, Timing
 from kqr.oms.ledger_account import LedgerAccount
-from kqr.oms.ports import AccountFailed, Scopes
+from kqr.oms.ports import AccountFailed, Scopes, VenueOrder
 from kqr.oms.replay_account import ReplayAccount
 from kqr.oms.risk import LIMITS, RiskConfig
 from kqr.replay.api import Event, Kind, LatencyModel, Report, Tier, TiePolicy
@@ -344,3 +344,151 @@ def test_replay_aborts_when_rules_break_while_an_order_rests(make):
     with pytest.raises(ValueError, match="rules invalid"):
         run(market(), order, later={3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, gtc="rest", account=account, rules=rules)
     assert account.oms.order("i1").state == "CANCEL_PENDING" and account.oms.account.reserved_e6("i1") > 0
+
+
+# ---- 账本拒收终态（G6-OMS-03）----
+
+
+def closed(filled, evidence="v", order_id="X1", count=0):
+    return VenueOrder(order_id, "i1", "SYN-A", 0, "canceled", filled, count, evidence)
+
+
+def consistent(w, position, cash):
+    """重启前后，对账、现金、持仓与预留都一致。"""
+    for _ in range(2):
+        for alert_id in w.oms.alerts():
+            w.oms.clear(alert_id, "reviewer", "checked", "t")
+        assert w.oms.sync() == [] and w.accounts[-1].positions() == position and w.accounts[-1].cash_e6() == {0: cash}
+        assert w.reserved() == 0 and w.accounts[-1].state.order("i1").final_e2 == w.oms.order("i1").declared_e2
+        w.start()
+
+
+@pytest.mark.parametrize("tif,step,wrong", [("fok", 1, 500), ("gtc", 100, 350)])
+def test_impossible_terminal_count_does_not_advance(w, tif, step, wrong):
+    """FOK 只成一半、成交量不合数量步长：告警并保持冻结，正确的终态到达后照常了结。"""
+    w.venue.lose_request = tif == "fok"
+    w.venue.depth["SYN-A"] = 0
+    order = intent(tif=tif)
+    order = dataclasses.replace(order, market=dataclasses.replace(order.market, count_step_e2=step))
+    before = w.oms.submit(order)
+    held = w.reserved()
+    for evidence in ("bad", "bad", "again"):  # 重复送达也不推进
+        w.oms.on_order(closed(wrong, evidence))
+        now = w.oms.order("i1")
+        assert (now.state, now.declared_e2, now.ledger_closed_e2) == (before.state, None, None) and w.reserved() == held > 0
+        assert "order_mismatch" in w.alerts() and w.accounts[-1].state.order("i1").final_e2 is None
+    w.start(sync=False)
+    assert w.oms.order("i1").declared_e2 is None and w.reserved() == held
+    if w.venue.open_orders():
+        w.venue.cancel("X1", "SYN-A", 0)
+    w.oms.on_order(closed(0, "good"))
+    assert (w.oms.order("i1").state, w.oms.order("i1").declared_e2) == ("CANCELED", 0)
+    consistent(w, {}, CASH)
+
+
+def test_ledger_close_reports_what_the_ledger_did(w):
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    account = w.accounts[-1]
+    with w.oms.store.tx():
+        for _ in range(2):  # 隔离后重复送达仍是未受理
+            assert account.close("i1", 2000, "cancelled", "bad", w.now) == "closed_count_invalid"
+        assert account.state.order("i1").final_e2 is None
+        for _ in range(2):  # 成功后重复送达视为成功
+            assert account.close("i1", 0, "cancelled", "good", w.now) is None
+        assert account.state.order("i1").final_e2 == 0
+        assert account.close("i1", 100, "cancelled", "good", w.now) == "conflicting_repeat"
+
+
+@pytest.mark.parametrize("filled", [0, 1000])
+def test_oms_waits_for_the_ledger_to_accept_the_close(w, monkeypatch, filled):
+    """不论拒收原因：OMS 不先于账本推进，已入账成交不丢，账本受理后才了结。"""
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    fills = [w.venue.trade("X1", filled)] if filled else []
+    if not filled:
+        w.venue.cancel("X1", "SYN-A", 0)
+    held = w.reserved()
+    monkeypatch.setattr(LedgerAccount, "close", lambda *a: "synthetic_refusal")
+    w.oms.on_fills(fills)
+    w.oms.on_order(w.venue.find_orders("i1", "SYN-A", 0)[0])
+    order = w.oms.order("i1")
+    assert (order.declared_e2, order.ledger_closed_e2, order.booked_e2) == (None, None, filled) and order.state in LIVE
+    assert w.alerts() == ["ledger_rejected"] and w.reserved() == (0 if filled else held)
+    assert w.oms.submit(intent("i2")).state == "REFUSED"
+    w.start(sync=False)
+    monkeypatch.undo()
+    monkeypatch.setattr("oms_fakes.FEE_E4", 0)
+    w.oms.tick()
+    w.oms.tick()
+    assert w.oms.order("i1").state == ("FILLED" if filled else "CANCELED")
+    consistent(w, {"SYN-A": 1000} if filled else {}, CASH - filled * 5000)
+
+
+def test_release_refused_by_ledger_keeps_the_order_unknown(w, monkeypatch):
+    w.venue.lose_request = True
+    w.oms.submit(intent())
+    w.now += 6 * NS
+    w.oms.tick()
+    held = w.reserved()
+    monkeypatch.setattr(w.oms.account, "close", lambda *a: "synthetic_refusal")
+    with pytest.raises(Refused):
+        w.oms.resolve_absent("i1", "reviewer", "checked", "t")
+    assert w.oms.order("i1").state == "UNKNOWN" and w.reserved() == held > 0 and w.alerts() == ["ledger_rejected", "unknown_order"]
+
+
+def test_second_different_terminal_needs_a_human(w):
+    """成交未到齐时，对方先后声明两个终态：不自动改账本，人工更正后才了结。"""
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    fills = [w.venue.trade("X1", 400)]
+    w.venue.cancel("X1", "SYN-A", 0)
+    w.oms.on_order(closed(300, "first"))
+    w.oms.on_order(closed(400, "second"))
+    assert w.oms.order("i1").state == "CLOSING" and w.accounts[-1].state.order("i1").final_e2 == 300 and "order_mismatch" in w.alerts()
+    w.oms.on_fills(fills)
+    w.oms.correct_close("i1", "reviewer", "checked", "t")
+    assert w.oms.order("i1").state == "CANCELED"
+    for n, incident in enumerate(w.accounts[-1].state.incidents()):
+        w.oms.record(Reviewed(ENV, f"r{n}", incident.incident_id, "checked", "t"))
+    consistent(w, {"SYN-A": 400}, CASH - 400 * 5000)
+
+
+# ---- 外部资金与亏损停机（G6-OMS-04）----
+
+
+@pytest.mark.parametrize("limit", ["daily_loss_e6", "drawdown_e6"])
+@pytest.mark.parametrize("moves", [[], [50_000_000], [-50_000_000], [50_000_000, -20_000_000]])
+@pytest.mark.parametrize("before_loss", [True, False])
+def test_outside_money_never_changes_the_loss_stop(make, limit, moves, before_loss):
+    """同一亏损路径，有无入金、出金及其重复送达，停机结论与损益都相同。"""
+    def outcome(threshold):
+        account = make(**{limit: threshold})
+
+        def move():
+            for n, amount in enumerate(moves):
+                for _ in range(2):  # 同一事实重复送达
+                    account.on_account_event(event(n, 1200, 1200, Kind.FUNDS_AVAILABLE, CashMove(ENV, f"m{n}", "external_flow", 0, amount, "x")), 1200 * MS)
+
+        account.on_intents((chain_intent(),), 1000 * MS)
+        if before_loss:
+            move()
+        fill = Fill(ENV, "f1", "i1", TICKER, "yes", 5400, 200, "taker", 1050 * MS, 1, "book:1")
+        for i, (kind, body) in enumerate([("fill", fill), ("closed", OrderClosed(ENV, "i1", 200, "ioc_remainder", "c"))]):
+            account.on_report(Report(f"r{i}", "i1", (ENV, TICKER), 1050 * MS, kind, body), 1100 * MS if not before_loss else 1300 * MS)
+        if not before_loss:
+            move()
+        again = dataclasses.replace(chain_intent(), intent_id="i2", decided_at_ns=1500 * MS)
+        gate = account.on_intents((again,), 1500 * MS)
+        assert account.external_flow_e6 == CASH + sum(moves) and settled(account)[0] == {0: CASH + sum(moves) - 1_114_800}
+        return [reason for _, reason in gate.rejections]
+
+    assert outcome(1_114_800) == [f"limit:{limit}"]
+    assert outcome(1_114_801) == []
+
+
+def test_adjustment_counts_as_profit_or_loss(make):
+    """调整不是外部资金，按损益计，与归因报告口径一致。"""
+    account = make(daily_loss_e6=1_000_000)
+    account.on_account_event(event(1, 900, 900, Kind.FUNDS_AVAILABLE, CashMove(ENV, "a", "adjustment", 0, -1_000_000, "x")), 900 * MS)
+    assert account.on_intents((chain_intent(),), 1000 * MS).rejections == (("i1", "limit:daily_loss_e6"),)

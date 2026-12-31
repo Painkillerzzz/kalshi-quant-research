@@ -53,8 +53,10 @@ class LedgerAccount:
         result = self._apply(FillBooking(fill, self.fee_at(fill.ticker, fill.exec_at_ns)), at_ns)
         return None if result.status == "applied" else result.reason or result.status
 
-    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> None:
-        self._apply(OrderClosed(self.environment, intent_id, filled_count_e2, reason, evidence_id), at_ns)
+    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> str | None:
+        problem = self.record(OrderClosed(self.environment, intent_id, filled_count_e2, reason, evidence_id), at_ns)
+        order = self._read(self.state.order, intent_id)
+        return problem or (None if order and order.final_e2 == filled_count_e2 else "not_final")  # 以账本实际终态为准
 
     def correct_close(self, intent_id: str, revision: int, filled_count_e2: int, note: str, evidence_id: str, at_ns: int) -> str | None:
         return self.record(CloseCorrected(self.environment, intent_id, revision, filled_count_e2, note, evidence_id), at_ns)
