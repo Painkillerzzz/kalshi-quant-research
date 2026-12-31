@@ -118,3 +118,14 @@ def test_no_orders_and_no_trades_do_not_fake_a_rate():
 def test_partial_days_and_missing_ledger_are_refused(change):
     with pytest.raises(ValueError):
         dataclasses.replace(make([M, M]), **change)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 1.5, True])
+def test_ledger_exports_must_be_exact_integers(bad):
+    for build in (
+        lambda: EquityPoint(0, bad, 1, 0),
+        lambda: PositionOutcome("M", "G", 0, 1, 1, bad),
+        lambda: OrderOutcome("a", 1, bad, 1, None),
+    ):
+        with pytest.raises(ValueError):
+            build()

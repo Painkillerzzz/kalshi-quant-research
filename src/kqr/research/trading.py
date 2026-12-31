@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 
+from kqr.core.strict import strict
 from kqr.research.experiment import LOWER_BOUND, STRESS_LOSS, Resampling
 from kqr.research.stats import Interval, mean_interval
 from kqr.research.verdict import ATTEMPTS, EFFECTIVE_BLOCKS
@@ -17,6 +18,7 @@ DAY = 86_400 * 10**9
 
 
 @dataclass(frozen=True)
+@strict
 class EquityPoint:
     at_ns: int
     equity_low_e6: int
@@ -25,6 +27,7 @@ class EquityPoint:
 
 
 @dataclass(frozen=True)
+@strict
 class PositionOutcome:
     market: str
     group_id: str  # 与切分所用的分组相同
@@ -35,6 +38,7 @@ class PositionOutcome:
 
 
 @dataclass(frozen=True)
+@strict
 class OrderOutcome:
     """每个意图一条，包括被风控拒绝与零成交的。"""
 
@@ -52,6 +56,7 @@ class OrderOutcome:
 
 
 @dataclass(frozen=True)
+@strict
 class TradingRun:
     ledger_digest: str
     start_ns: int
