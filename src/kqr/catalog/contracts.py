@@ -121,9 +121,14 @@ class ContractTable:
             self._series_page(rec, m[1])
         elif rec["path"] in ("/markets", "/historical/markets"):
             rows, _ = market_rows(rec["raw"])
-            series = rec["params"].get("series_ticker")
+            asked = rec["params"].get("series_ticker")
             for row in rows:
-                self._page_row(rec, row, series if isinstance(series, str) and series else _series_of(row))
+                # 归属以行内事件代码为准。与请求的系列不符时分不清哪边错，该行不用，也不算看到市场
+                series = _series_of(row)
+                if series and asked and series != asked:
+                    self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": row["ticker"], "reason": "series_mismatch"})
+                else:
+                    self._page_row(rec, row, series or str(asked or ""))
 
     def _series_page(self, rec: dict, name: str) -> None:
         body = _loads(rec["raw"])

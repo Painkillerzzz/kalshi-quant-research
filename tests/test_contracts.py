@@ -15,6 +15,7 @@ from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.rules import template
 from kqr.catalog.types import AverageRule, DailyHighRule, PriceRange
 from kqr.core.canonical import loads, utc_ns
+from kqr.core.visibility import Answer
 
 ENV = "synthetic"
 T0 = utc_ns("2030-01-01T14:00:00Z")
@@ -538,3 +539,60 @@ def test_the_shipped_register_never_unlocks_anything_until_reviewed():
 def test_received_time_must_be_integer_nanoseconds(bad, kind):
     with pytest.raises(ValueError, match="整数纳秒"):
         ContractTable([{"kind": kind, "received_at_ns": bad, "ingest_seq": 0, "raw_ref": "r0"}], [])
+
+
+# ---- 系列归属 ----
+
+
+@pytest.mark.parametrize("other_first", [False, True], ids=["正确分页在前", "错误分页在前"])
+def test_a_row_listed_under_another_series_never_changes_its_attribution(other_first):
+    """同一行、同一更新时刻、同一规则模板，只有请求的系列不同。两个系列都已获批，错归就会悄悄换掉映射与费率。"""
+    row, other = known(), replace(AVERAGE, mapping_id="other")
+    asked = []
+
+    class Fees:
+        def fee_as_of(self, env, series, event, *_):
+            asked.append(series)
+            return Answer(reason="not_yet_available")
+
+    t = Tape()
+    t.page(-60, "/series/SYNETH", series_body("SYNETH", "Synthetic Index"))
+    pages = [("SYNBTC", 0), ("SYNETH", 10)]
+    refs = {s: t.markets(at, row, series=s) for s, at in (pages if not other_first else [("SYNETH", 0), ("SYNBTC", 10)])}
+    wrong = approve(template(btc(), series_body("SYNETH", "Synthetic Index")["series"]).fingerprint, other, series="SYNETH")
+    c = table(t.rows, approvals=[*approvals(), wrong], fees=Fees())
+    a = ask(c, 20)
+    assert (a.value.definition.series_ticker, a.value.rule) == ("SYNBTC", AVERAGE) and set(asked) == {"SYNBTC"}
+    assert ask(c, 5).reason == ("not_yet_available" if other_first else None)
+    assert c.rejected == [{"raw_ref": refs["SYNETH"], "ticker": BTC, "reason": "series_mismatch"}]
+    assert {d.series_ticker for d in c.definitions.values()} == {"SYNBTC"}
+
+
+def test_a_misplaced_row_isolates_only_itself_and_does_not_count_as_seeing_the_market():
+    t = Tape()
+    t.markets(0, known())
+    t.markets(100, known("61000", updated_time="2030-01-01T14:50:00Z"), high_row := common(high(kind="greater")), series="SYNHIGH")
+    c = table(t.rows)
+    assert strike(ask(c, 100)) == "60000" and ask(c, 100, max_age_ns=50 * S).reason == "stale"
+    assert ask(c, 100, high_row["ticker"]).ok
+
+
+def test_a_misplaced_historical_row_is_not_listed_even_for_exploration():
+    t = Tape()
+    t.markets(0, known(), path="/historical/markets", series="SYNHIGH")
+    c = table(t.rows)
+    assert c.unproven(ENV, BTC) == () and c.definitions == {} and [r["reason"] for r in c.rejected] == ["series_mismatch"]
+
+
+def test_a_market_moving_from_the_live_to_the_historical_listing_keeps_what_was_known():
+    """跨历史分界迁移：两侧可能重复或都暂时没有，已知定义与可知时刻都不变。"""
+    t = Tape()
+    t.markets(0, known())
+    before = ask(table(t.rows), 500)
+    t.markets(100)  # 已离开现行目录，尚未出现在历史目录
+    t.markets(200, known(), path="/historical/markets")
+    t.markets(300, known())  # 分页间重复
+    t.markets(400, known(), path="/historical/markets")
+    c = table(t.rows)
+    assert [ask(c, at).value for at in (0, 150, 250, 500)] == [before.value] * 4
+    assert ask(c, 0).available_at_ns == T0 and len(c.definitions) == 1 and len(c.unproven(ENV, BTC)) == 2 and c.rejected == []
