@@ -48,6 +48,13 @@ PYTHONPATH=src .venv/bin/python -m kqr.ingest --environment prod --series <系�
 PYTHONPATH=src .venv/bin/python -m kqr.build --data-dir <目录> --plan <计划> --out <报告>
 ```
 
+计划由一次独立的公开目录采集生成，须在报告时段结束之后采集，并放在单独的目录：
+
+```bash
+PYTHONPATH=src .venv/bin/python -m kqr.ingest --environment prod --series <系列代码> --data-dir <目录采集目录>
+PYTHONPATH=src .venv/bin/python -m kqr.plan --catalog-dir <目录采集目录> --series <系列代码> --start <时间> --end <时间> --out <计划>
+```
+
 ## 定时采集天气
 
 公开数据，不需要密钥。配置示例见 [examples/weather.json](examples/weather.json)：
