@@ -186,3 +186,36 @@ def test_command_line_repeats_and_reports(tmp_path, capsys):
     assert json.loads(next((tmp_path / "sealed").glob("*.jsonl")).read_text().splitlines()[0])["config"]["reference"] == {"series": ["SYNA"], "interval_s": 60}
     with pytest.raises(SystemExit):
         main([*args[:-1], "5", "--loopback-port", "1"])
+
+
+@pytest.mark.parametrize("name", ["目录在字符串里", "目录在注释里", "目录在嵌套字典里"])
+def test_a_false_catalog_is_isolated_and_the_next_document_is_still_taken(tmp_path, name):
+    good = URL.replace("SYN", "SYNB")
+
+    def respond(path, q, n):
+        if path == "/series/SYNB":
+            return 200, {}, {"series": {"ticker": "SYNB", "contract_terms_url": good}}
+        return (200, {}, CUT[name]) if path.endswith("/SYN.pdf") else site()(path, q, n)
+
+    with http_server(respond) as (port, _):
+        failed, rows = run(tmp_path, port)
+    assert failed == [f"terms:{URL}"] and [r["url"] for r in rows if r["kind"] == "contract_terms_rejected"] == [URL]
+    assert [r["url"] for r in rows if r["kind"] == "contract_terms"] == [good]
+
+
+def test_a_document_replaced_between_rounds_keeps_both_versions_and_their_times(tmp_path):
+    one, two, served = PDF, pdf([ROOT, "<< /B 1 >>"]), []
+
+    def respond(path, q, n):
+        if path.endswith("/SYN.pdf"):
+            served.append(path)
+            return 200, {}, one if len(served) == 1 else two
+        return site()(path, q, n)
+
+    with http_server(respond) as (port, _):
+        assert run(tmp_path, port)[0] == []
+        failed, rows = run(tmp_path, port)
+    kept = [r for r in rows if r["kind"] == "contract_terms"]
+    assert failed == [] and [r["blob_sha256"] for r in kept] == [sha256(one), sha256(two)] and {r["url"] for r in kept} == {URL}
+    assert kept[0]["received_at_ns"] < kept[1]["received_at_ns"]
+    assert [(tmp_path / "blobs" / r["blob_sha256"]).read_bytes() for r in kept] == [one.encode(), two.encode()]

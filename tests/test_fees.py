@@ -272,3 +272,29 @@ def test_only_integer_nanoseconds_are_accepted_when_building(bad):
 def test_a_negative_poll_age_is_refused():
     with pytest.raises(ValueError):
         FeeTable([], SCHEDULE, max_poll_age_ns=-1)
+
+
+@pytest.mark.parametrize("before, kept", [(119, True), (120, True), (121, False)])
+@pytest.mark.parametrize("scope", ["系列", "事件"])
+def test_a_change_missing_within_the_grace_counts_as_effective_and_outside_it_as_withdrawn(scope, before, kept):
+    at, p = 9 * H - before * S, Polls().quiet(H)
+    if scope == "系列":
+        p.series_changes(H, ("a", "quadratic", 2, 9 * H))
+        p.series_changes(at)
+    else:
+        p.event_changes(H, ("a", "SYN-E", "quadratic", 2, 9 * H))
+        p.event_changes(at)
+    assert ask(p, 9 * H, at - 1).value.multiplier == "2"  # 旧决策不变
+    assert ask(p, 9 * H, at).value.multiplier == ("2" if kept else "1")
+    assert ask(p, 9 * H - 1, at).value.multiplier == "1"
+
+
+def test_a_broken_page_never_withdraws_and_a_full_retry_does():
+    p = Polls().quiet(H)
+    p.event_changes(H, ("a", "SYN-E", "quadratic", 2, 9 * H))
+    p.event_changes(2 * H, cursor="c1")
+    p.page(2 * H + S, EV, "{", limit=200, cursor="c1")  # 末页是坏页
+    p.event_changes(2 * H + 2 * S, cursor="c1")  # 从头重试，仍未走完
+    assert ask(p, 9 * H, 2 * H + 2 * S).value.multiplier == "2"
+    p.event_changes(2 * H + 3 * S, **{"cursor": ""})
+    assert [ask(p, 9 * H, 2 * H + n * S).value.multiplier for n in (1, 2, 3)] == ["2", "2", "1"]

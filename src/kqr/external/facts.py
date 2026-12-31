@@ -151,28 +151,35 @@ class WeatherFacts:
     # ---- 日报 ----
 
     def _climate(self, texts: list[dict]) -> Iterable[Fact]:
-        """正文不含地点，地点与签发时刻以首次列出该产品的列表为准。"""
-        listed, versions = {}, _Revisions()
+        """正文不含地点，地点与签发时刻以首次列出该产品的列表为准。之后的列表若有矛盾，从收到时起按冲突处理，此前所见不变。"""
+        listed, disputed, versions = {}, {}, _Revisions()
         for r in texts:
             if m := LISTING.fullmatch(r["path"]):
                 items = weather.listing(r["raw"])
                 if items is None:
                     self._note("climate", m[1], "invalid_listing", [r["raw_ref"]])
                 for product, issued in items or ():
-                    listed.setdefault((r["environment"], product), (m[1], issued, r["received_at_ns"]))
+                    key = r["environment"], product
+                    first = listed.setdefault(key, (m[1], issued, r["received_at_ns"], r["raw_ref"]))
+                    if first[:2] != (m[1], issued) and key not in disputed:
+                        disputed[key] = m[1], issued, r["received_at_ns"], r["raw_ref"]
+                        self._note("climate", product, "listing_conflict", [first[3], r["raw_ref"]])
         for r in texts:
             if not (m := PRODUCT.fullmatch(r["path"])):
                 continue
             if (r["environment"], m[1]) not in listed:
                 self._note("climate", m[1], "unlisted", [r["raw_ref"]])
                 continue
-            location, issued, known = listed[r["environment"], m[1]]
+            location, issued, known, _ = listed[r["environment"], m[1]]
             if why := weather.product_problem(r["raw"], m[1], issued, r["received_at_ns"]):
                 self._note("climate", m[1], why, [r["raw_ref"]])
                 continue
             entity, text = (r["environment"], "climate", location), loads(r["raw"])["productText"]
             if (n := versions.next((entity, m[1]), text)) is not None:
-                yield Fact(entity, ((issued, m[1]), n), ClimateReport(location, m[1], issued, text), r["raw_ref"], max(known, r["received_at_ns"]), "V1", issued)
+                order, ready = ((issued, m[1]), n), max(known, r["received_at_ns"])
+                yield Fact(entity, order, ClimateReport(location, m[1], issued, text), r["raw_ref"], ready, "V1", issued)
+                if other := disputed.get((r["environment"], m[1])):  # 同一版本给出另一内容，即为冲突；每个修订都带上，免得后来的修订解除它
+                    yield Fact(entity, order, ClimateReport(other[0], m[1], other[1], text), other[3], max(ready, other[2]), "V1", issued)
 
 
 class _Revisions:
