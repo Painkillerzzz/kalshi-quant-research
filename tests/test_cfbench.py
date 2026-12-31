@@ -3,17 +3,21 @@
 import asyncio
 import base64
 import contextlib
+import itertools
 import json
 import logging
 import time
 from http import HTTPStatus
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
 
+from kqr.external import cfbench
 from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
 from kqr.external.cfbench_report import report
 from kqr.external.cfbench_report import main as report_main
@@ -189,31 +193,78 @@ def stale(i, now, channel):
     return tick(FROZEN - i * 1000, seq=i + 1)  # 首条之后都不比之前的新
 
 
+class Finished(Exception):
+    pass
+
+
+def replay(root, monkeypatch, plans, pace_s=0, **options):
+    """逐次连接推送给定的帧，推完即断开。没有任何环节依赖计时，写盘再慢结果也相同。返回各次连接留存的原文。"""
+    script = iter(plans)
+
+    class Socket:
+        def __init__(self, frames):
+            self.frames = iter(frames)
+
+        async def send(self, text):
+            pass
+
+        async def recv(self):
+            await asyncio.sleep(pace_s)
+            for frame in self.frames:
+                return json.dumps(frame)
+            raise ConnectionClosedError(None, None)
+
+    @contextlib.asynccontextmanager
+    async def connect(client):
+        frames = next(script, None)
+        if frames is None:
+            raise Finished
+        yield Socket(frames)
+
+    monkeypatch.setattr(cfbench, "_connect", connect)
+    client = SimpleNamespace(endpoint=Endpoint("synthetic", 1), websocket=lambda: None)
+    with SegmentStore(root, environment="synthetic") as store, pytest.raises(Finished):
+        asyncio.run(IndexFeed(store, client, copies=1, base_delay_s=0, max_delay_s=0, **options).run())
+    rows = list(SegmentReader(root).records())
+    opened = [r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"]
+    return [[json.loads(r["raw"]) for r in rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == c] for c in opened]
+
+
 @pytest.mark.parametrize("frame", [broken, stale])
-def test_useless_frames_do_not_count_as_healthy(tmp_path, keys, capsys, frame):
-    """持续有推送，但读不出新的点：照样算停滞，原帧仍全部留存。"""
-    ex = Exchange()
-    ex.frame, ex.ticks, ex.pace_s = frame, 60, 0.01
-    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 8, stall_s=0.05)
-    assert {r["reason"] for r in rows if r["kind"] == "ws_close"} >= {"stalled"}
+def test_useless_frames_do_not_count_as_healthy(tmp_path, monkeypatch, capsys, frame):
+    """推送源源不断，但读不出新的点：只能以停滞结束，已收到的原帧全部留存。"""
+    sent = [[] for _ in range(cfbench.NOTICE_AFTER + 1)]
+
+    def endless(kept):
+        for i in itertools.count():
+            kept.append(frame(i, FROZEN, CHANNEL))
+            yield kept[-1]
+
+    assert replay(tmp_path / "d", monkeypatch, map(endless, sent), pace_s=0.005, stall_s=0.05, flush_interval_s=0.02) == sent
+    assert all(len(x) >= 2 for x in sent)
+    assert {r["reason"] for r in SegmentReader(tmp_path / "d").records() if r["kind"] == "ws_close"} == {"stalled"}
     assert alerts(capsys) == [("capture_interrupted", "stalled")]
-    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
-    assert ex.sent[0] in raw and ex.sent[1] in raw
+
+
+def test_a_slow_disk_is_not_mistaken_for_a_silent_feed(tmp_path, monkeypatch, capsys):
+    """写盘卡住期间到达的推送还在缓冲里：不得判为停滞而丢下它们。"""
+    flush = SegmentStore.flush
+
+    def slow(self, **options):
+        time.sleep(0.05)
+        flush(self, **options)
+
+    monkeypatch.setattr(SegmentStore, "flush", slow)
+    plans = [[{"type": "subscribed"}, *(tick(FROZEN + i * 1000, seq=i + 1) for i in range(3))]]
+    assert replay(tmp_path / "d", monkeypatch, plans, stall_s=0.03, flush_interval_s=0.001) == plans
 
 
 @pytest.mark.parametrize(("offsets", "recovers"), [([0, 0, 0], False), ([0, -1000, -2000], False), ([-1000, 0, 1000], True)])
-def test_only_a_newer_source_time_recovers_after_reconnect(tmp_path, keys, capsys, offsets, recovers):
+def test_only_a_newer_source_time_recovers_after_reconnect(tmp_path, monkeypatch, capsys, offsets, recovers):
     """首次连接给出一个有效点；之后先静默到提示中断，再重连后推送同时刻、倒序或真正更新的点。"""
-    ex = Exchange()
-    plans = {1: [0], 8: offsets}
-    ex.ticks = 3
-    ex.frame = lambda i, now, channel: tick(FROZEN + plan[i], f"10{i}.5", seq=i + 1) if i < len(plan := plans.get(ex.shakes, [])) else {"type": "noise"}
-    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 10, stall_s=0.03)
+    plans = [[tick(FROZEN)], *[[]] * cfbench.NOTICE_AFTER, [tick(FROZEN + x, f"10{i}.5", seq=i + 1) for i, x in enumerate(offsets)]]
+    assert replay(tmp_path / "d", monkeypatch, plans) == plans
     assert [a for a, _ in alerts(capsys)] == ["capture_interrupted"] + ["capture_resumed"] * recovers
-    eighth = [r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"][7]
-    kept = [json.loads(r["raw"]) for r in rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == eighth]
-    times = [json.loads(m["msg"]["data"])["time"] - FROZEN for m in kept if m["type"] == CHANNEL]
-    assert times == offsets
 
 
 def not_a_quote(value):
@@ -235,21 +286,19 @@ def test_quotes_keep_their_text(value, text):
 
 
 @pytest.mark.parametrize("value", [True, False])
-def test_boolean_values_never_look_healthy_and_a_real_one_recovers_once(tmp_path, keys, capsys, value):
-    ex = Exchange()
-    ex.frame = lambda i, now, channel: tick(now + i * 1000, value if ex.shakes < 8 else "100.25", seq=i + 1)
-    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 10, stall_s=0.03)
+def test_boolean_values_never_look_healthy_and_a_real_one_recovers_once(tmp_path, monkeypatch, capsys, value):
+    bad, good = ([tick(FROZEN + i * 1000, x, seq=i + 1) for i in range(3)] for x in (value, "100.25"))
+    plans = [bad] * cfbench.NOTICE_AFTER + [good]
+    assert replay(tmp_path / "d", monkeypatch, plans) == plans
     assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
-    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
-    assert ex.sent[0] in raw
     r = report(tmp_path / "d")
-    assert r["unreadable"] >= 3 and set(r["decimals"]) == {"2"}
+    assert r["unreadable"] == 3 * cfbench.NOTICE_AFTER and set(r["decimals"]) == {"2"}
 
 
-def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, keys, capsys):
-    ex = Exchange()
-    ex.frame = lambda i, now, channel: tick(FROZEN + i * 1000 + (60_000 - 5_000 if ex.shakes >= 8 else 0), seq=i + 1)
-    record(ex, keys, tmp_path / "d", lambda: ex.shakes == 9, stall_s=0.03)
+def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, monkeypatch, capsys):
+    old, new = ([tick(FROZEN + at + i * 1000, seq=i + 1) for i in range(3)] for at in (0, 55_000))
+    plans = [old] * (cfbench.NOTICE_AFTER + 1) + [new]
+    assert replay(tmp_path / "d", monkeypatch, plans) == plans
     assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
 
 

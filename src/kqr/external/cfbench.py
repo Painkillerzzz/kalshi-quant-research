@@ -189,7 +189,7 @@ class IndexFeed:
         try:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": params}))
             now = asyncio.get_running_loop().time
-            last = now()
+            seen, quiet = now(), 0.0  # 没有新数据的时长。每轮至多计两个等待间隔：本机写盘阻塞时推送还在缓冲里，不算对方静默
             while True:
                 try:
                     raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
@@ -202,13 +202,15 @@ class IndexFeed:
                     _raise_if_ended(kind, body)
                     latest = advance(message, self._latest[name]) if kind == self.channel else self._latest[name]
                     if latest > self._latest[name]:
-                        self._latest[name], last = latest, now()
+                        self._latest[name], quiet = latest, 0.0
                         self._alive.add(name)
                         if name in self._told:
                             self._told.discard(name)
                             _notice("capture_resumed", name, "已恢复")
                 self.store.flush(unless_within_s=self.flush_interval_s)
-                if now() - last > self.stall_s:
+                seen, before = now(), seen
+                quiet += min(seen - before, 2 * self.flush_interval_s)
+                if quiet > self.stall_s:
                     raise _Ended("stalled")
         except ConnectionClosed as e:
             reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
