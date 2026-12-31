@@ -1,4 +1,4 @@
-# 报告输入格式 `report-input/2`
+# 报告输入格式 `report-input/3`
 
 看板与归因报告只读四份 JSON。格式由 [`src/kqr/report/inputs.py`](../src/kqr/report/inputs.py) 核对，字段集合须完全一致，可空字段显式写 `null`，不符即拒绝。缺一份时该页写“没有输入”，不显示零。
 
@@ -11,7 +11,7 @@
 
 ## 版本
 
-现行版本为 `report-input/2`，仍可读取 `report-input/1`，其他版本一律拒绝。旧文件先按旧格式核对，再转成新版副本，原对象不改，页面注明“由 report-input/1 转换”。两版的词汇不得混用。
+现行版本为 `report-input/3`，仍可读取 `/1` 与 `/2`，其他版本一律拒绝。旧文件先按旧格式核对，再转成新版副本，原对象不改，页面注明“由 report-input/1 转换”等来源。各版的词汇不得混用。
 
 | 项 | `/1` | `/2` |
 |---|---|---|
@@ -21,7 +21,9 @@
 | `orders.unfilled_reason_source`、`funnel.reason_source` | 无，转换后为 `null` | 有 |
 | `alerts.order_id` | 无，转换后为 `null` | 有 |
 | 告警种类 | 13 种 | 另加 `ledger_incident` 与订单管理的种类；未登记的写 `oms_other`，说明中带原名 |
-| `converted_from` | 无 | 由旧版转来时写旧版号，否则为 `null` |
+| `converted_from` | 无 | 由旧版转来时写最初的版号，否则为 `null` |
+
+`/3` 比 `/2` 多两处：订单状态 `disputed`，以及 `orders.closure`（旧版转换后为 `null`）。漏斗与订单一样，有 `reason_source` 必有 `reason`。
 
 ## 共同字段
 
@@ -36,7 +38,8 @@
 
 - `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
-- `orders.state` 为 `pending`、`open`、`partially_filled`、`cancel_pending`（撤单未确认）、`closing`（已终结、成交未到齐）、`unknown`、`filled`、`canceled`、`rejected`。前六种未了结，不算未成交机会，页面单列。
+- `orders.state` 为 `pending`、`open`、`partially_filled`、`cancel_pending`（撤单未确认）、`closing`（已终结、成交未到齐）、`disputed`（终态未对齐，待人工更正）、`unknown`、`filled`、`canceled`、`rejected`。前七种未了结，不算未成交机会，页面单列。
+- `orders.closure` 是账本当前采用的终态：`reason`、`filled_e2`、`evidence_id`，以及对方给过的全部说法 `claims`（`filled_e2`、`reason`、`evidence_id`）。取自订单管理的 `ledger_reason`、`ledger_closed_e2`、`ledger_evidence_id`、`claims`，含人工更正；没有接订单管理或账本尚未记终态时为 `null`。拒单、过期、撤单的计数以它为准，不从成交量推断。`disputed` 必须带 `claims`，页面把两边都列出，不计入已了结。已了结的订单须与它相容，否则拒绝：`filled` 对 `filled` 且全部成交；`canceled` 对 `cancelled`、`expired`、`ioc_remainder` 或 `fok_unfilled`，未全部成交且 `unfilled_reason` 相同；`rejected` 对 `rejected` 且零成交；入账成交之和都须等于 `filled_e2`。
 - `orders.grade` 是撮合给出的证据等级，没有到达交易所的订单写 `null`，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
 - `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
 - `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
@@ -66,7 +69,8 @@
 - 成交以账本 `accepted_fills()` 为准，回放中同编号的回报须逐字段相同，入账明细的归属与数量也须相符。
 - 委托的环境须与账本相同；账本预留、撮合记录、回放记录与订单管理中的同一委托须逐项相同，否则拒绝。
 - 撮合记录与回放记录双向核对：到达、逐笔成交与终态须一一对应，缺少、多出或不同都拒绝；没有到达记录的委托才计为“未到达”，撤单请求按 `request_id` 区分。账户页与回放页用同一套核对，回放页另核对清单与记录的摘要。成交时刻、盘口证据与终态时刻两侧都有，也须相同。证据等级与公开价位只存在于撮合记录，无从用回报核对。
-- `unfilled_reason_source` 与漏斗的 `reason_source` 注明未成交原因的来源：`venue_report` 是回报里的终态原因，已核对；`venue_record` 只见于撮合记录，未核对；`order_management` 来自订单管理。
+- `unfilled_reason_source` 与漏斗的 `reason_source` 注明未成交原因的来源：`venue_report` 是回报里的终态原因，已核对；`venue_record` 只见于撮合记录，未核对；`order_management` 来自订单管理。来源不同的同名原因分开计数；由 `/1` 转来的写“来源未注明”，不算已核对。
+- 接了订单管理且账本已记终态时，`unfilled_reason` 用账本采用的原因，与回报相同才标 `venue_report`。从未发出或认定未下成的订单，账本终态是 `rejected`，`unfilled_reason` 另写本方原因，页面分开计数。
 - 只能给出末态：估值时刻早于账本、回放记录或告警的最后一项即拒绝，不能当作较早时刻的快照。
 - 同一证据编号的种类、位置或摘要不同，同一成交有两份内容，同一份盘口有两种报价，均拒绝，不留其中一份。
 - 成交回报可能乱序送达，按交易所序号与撮合的逐档成交对应；账本里有记录中没有的成交，即报错。
