@@ -7,7 +7,7 @@ import hashlib
 import json
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
-from dataclasses import asdict, replace
+from dataclasses import fields, replace
 from itertools import islice
 from pathlib import Path
 
@@ -166,18 +166,25 @@ class BookStore:
         first, stop = (bisect_left(self._bounds(market), t, key=lambda x: x[0]) for t in (start_ns, end_ns))
         return self._dated(market, first, stop)
 
-    def window(self, market: str, start_ns: int, end_ns: int) -> tuple[BookWindow, tuple[BookChange, ...]]:
-        """供独立回放的一段：自带预热，对 [start_ns, end_ns) 内到达的请求，结果与全段回放相同。连同可核验的裁窗清单给出。"""
+    def window(self, market: str, start_ns: int, end_ns: int) -> tuple[BookWindow, Iterator[BookChange]]:
+        """供独立回放的一段：自带预热，对 [start_ns, end_ns) 内到达的请求，结果与全段回放相同。
+
+        连同可核验的裁窗清单给出。清单先算好，变化逐条产出、只能遍历一次，不把整段留在内存里。
+        """
         _window(start_ns, end_ns)
         if end_ns <= start_ns:
             raise ValueError("窗口终点须晚于起点")
         spans = self._bounds(market)
         first = max(bisect_right(spans, start_ns, key=lambda x: x[1]) - 1, 0)  # 上界不减，更早的都已确定被它取代
-        changes = tuple(self._dated(market, first, bisect_left(spans, end_ns, key=lambda x: x[0])))
-        line = ListDigest()
+        stop = bisect_left(spans, end_ns, key=lambda x: x[0])
+        line, inside = ListDigest(), ListDigest()
         for c in self._line(market):
-            line.add((c.seq, c.cause, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, c.evidence_id, *spans[c.seq]))
-        return BookWindow(self.manifest["books_sha256"], market, start_ns, end_ns, first, len(changes), line.count, line.hexdigest(), digest([asdict(c) for c in changes])), changes
+            row = (c.seq, c.cause, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, c.evidence_id, *spans[c.seq])
+            line.add(row)
+            if first <= c.seq < stop:
+                inside.add((*row, c.book and [getattr(c.book, f.name) for f in fields(c.book)]))
+        w = BookWindow(self.manifest["books_sha256"], market, start_ns, end_ns, first, inside.count, line.count, line.hexdigest(), inside.hexdigest())
+        return w, self._dated(market, first, stop)
 
     def _bounds(self, market: str) -> list[tuple[int, int]]:
         if market not in self._spans:
