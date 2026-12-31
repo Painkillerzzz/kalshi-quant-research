@@ -25,9 +25,28 @@ def _plain(value):
     return value
 
 
+def _text(value) -> str:
+    return json.dumps(_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def digest(value) -> str:
-    text = json.dumps(_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return sha256(text)
+    return sha256(_text(value))
+
+
+class ListDigest:
+    """逐项累计的列表摘要，与 digest(完整列表) 相等，但不必把列表留在内存里。"""
+
+    def __init__(self):
+        self.count, self._hash = 0, hashlib.sha256(b"[")
+
+    def add(self, item) -> None:
+        self._hash.update((("," if self.count else "") + _text(item)).encode())
+        self.count += 1
+
+    def hexdigest(self) -> str:
+        whole = self._hash.copy()
+        whole.update(b"]")
+        return whole.hexdigest()
 
 
 def sha256(data: str | bytes) -> str:
