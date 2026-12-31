@@ -187,6 +187,7 @@ def test_入口给出的事件通过事后核对且列出未核验的输入(stor
 def test_入口打开时发现标准层被改动即拒绝(store):  # noqa: F811
     books = store(one_book("0.5000"))
     part = next(books.root.glob("book_snapshots/**/*.parquet"))
+    part.chmod(0o600)  # 标准层文件只读，普通用户须先放开权限才能改动
     part.write_bytes(part.read_bytes()[:-1] + b"x")
     with pytest.raises(StoreInvalid):
         replay_from_books(settings(5 * S), books.root, sha(books), [M1], 10 * S, [], {}, BuyAtSeenAsk(), StubVenue(), StubAccount())
