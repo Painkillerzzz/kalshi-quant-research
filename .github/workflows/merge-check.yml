@@ -1,0 +1,52 @@
+name: merge-check
+run-name: merge-check ${{ inputs.prs }} @ ${{ inputs.base }}
+# 合并前手动触发：把给定版本的 PR 依次并入 master 的最新提交，每并入一个就单独跑一遍与 g0-checks 相同的检查。不推送、不合并、不评论。
+# 第 k 个 PR 可放行，须第 1 至 k 步在两个平台上都通过；后面步骤通过不能代替前面的失败。
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: master 当前最新提交的完整 SHA；已前进则失败
+        required: true
+      prs:
+        description: 按合并顺序排列，形如 19:<完整 SHA> 20:<完整 SHA>
+        required: true
+permissions:
+  contents: read
+env:
+  BASE: ${{ inputs.base }}
+  PRS: ${{ inputs.prs }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: master
+          persist-credentials: false
+      - id: plan
+        run: python3 tools/merge_check.py plan >> "$GITHUB_OUTPUT"
+  check:
+    needs: plan
+    name: "step ${{ matrix.step }} #${{ matrix.pr }} (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - run: set -o pipefail; python3 tools/merge_check.py merge | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          STEP: ${{ matrix.step }}
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: .venv/bin/python tools/check_g0.py
+      - run: .venv/bin/python -B -m pytest
+        timeout-minutes: 12
