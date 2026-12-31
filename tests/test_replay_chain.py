@@ -77,11 +77,11 @@ def intent(name="i1", count=400, tif="ioc"):
     return Intent(ENV, name, "fixed", REF, "yes", 5500, count, tif, 1000 * MS, 2000 * MS, ("synthetic",), None)
 
 
-def run(events, *intents, policy=TiePolicy.ADVERSE_FIRST, later=None, gtc="reject", account=None):
-    cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64}, "test")
+def run(events, *intents, policy=TiePolicy.ADVERSE_FIRST, later=None, gtc="reject", account=None, venue_type=SimVenue, latency=None, seed=1):
+    cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, latency or LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, seed, {}, {"book": "0" * 64}, "test")
     strategy = FixedIntents({1000 * MS: intents, **(later or {})}, cfg.decision_times()) if intents else NeverTrade()
     account = account or LedgerAccount()
-    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc=gtc)
+    venue = venue_type(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc=gtc)
     r = replay(cfg, events, {"book": visible_books(events)}, strategy, venue, account)
     account.ledger.audit()
     return r, account.ledger, venue
@@ -165,3 +165,62 @@ def test_撤销已终结的委托不改变资金():
     r, ledger, _ = run(market(), intent(), later=later)
     assert [t["report"]["kind"] for t in r.trace if t["type"] == "report"][-1] == "cancel_rejected"
     assert cash(ledger) == (CASH - 1_114_800 + 2_000_000, 0)
+
+
+# G4-RPL-04：预演不改变状态，乱序回报与撤单竞争
+
+
+class TwiceVenue(SimVenue):
+    """每次预演都多做一遍并核对，前后快照必须相同。"""
+
+    previews = 0
+
+    def _state(self):
+        return repr(sorted((k, vars(m) | {"consumed": m.consumed._taken}) for k, m in self._markets.items())), repr(self._records), repr(self._report_count)
+
+    def preview(self, submission, events, at_ns):
+        before = self._state()
+        a, b = super().preview(submission, events, at_ns), super().preview(submission, events, at_ns)
+        assert a == b and self._state() == before
+        self.previews += 1
+        return a
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_同刻多单反复预演不改变深度与冻结且每笔只记一次(policy):
+    ties = event(2, 1050, 1100, Kind.BOOK, depth((5400, 250), (5600, 300)))
+    orders = intent("a", 200), intent("b", 200)
+    plain_run, twice = run(market(ties), *orders, policy=policy), run(market(ties), *orders, policy=policy, venue_type=TwiceVenue)
+    assert twice[2].previews == 2
+    assert plain_run[0].trace_sha256 == twice[0].trace_sha256 and plain_run[1].snapshot() == twice[1].snapshot()
+    fills = [t["report"]["report_id"] for t in twice[0].trace if t["type"] == "report" and t["report"]["kind"] == "fill"]
+    assert len(fills) == len(set(fills)) == len(twice[1].postings())
+    assert sum(r.filled_e2 for r in twice[2].records()) <= 250
+
+
+def jittered(seed, *orders, **kw):
+    return run(market(), *orders, latency=LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=20 * MS), seed=seed, **kw)
+
+
+def test_回报乱序送达不改变最终账():
+    ordered = run(market(), intent())[1].snapshot()
+    kinds = set()
+    for seed in range(20):
+        r, ledger, _ = jittered(seed, intent())
+        kinds.add(tuple(t["report"]["kind"] for t in r.trace if t["type"] == "report"))
+        assert ledger.snapshot() == ordered
+    assert any(k.index("closed") < k.index("fill") for k in kinds)  # 确有终态先于成交送达的情形
+
+
+def test_撤单与委托竞争时不提前释放预留():
+    """同一决策发出委托与撤单，抖动使先后不定。撤单先到则被拒，委托继续挂单并占用预留，直到自身终结。"""
+    order = replace(intent(tif="gtc"), valid_until_ns=4900 * MS)
+    outcomes = set()
+    for seed in range(20):
+        r, ledger, venue = jittered(seed, order, CancelRequested(ENV, "i1", "user"), gtc="rest")
+        arrived = [t["request_id"] for t in r.trace if t["type"] == "arrival"]
+        record = venue.record("i1")
+        outcomes.add((arrived[0], record.closed_reason))
+        assert record.filled_e2 == 200 and cash(ledger)[0] + cash(ledger)[1] == CASH - 1_114_800 + 2_000_000
+        assert (cash(ledger)[1] == 0) == (record.closed_reason is not None)
+    assert outcomes == {("i1", "cancelled"), ("cancel:i1", None)}
