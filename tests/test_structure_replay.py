@@ -65,7 +65,7 @@ class Basket:
 class Account(LedgerAccount):
     def __init__(self, precision=100):
         super().__init__()
-        self.ledger, self.filled = Ledger(ENV, precision, False), {}
+        self.ledger, self.filled, self.fills = Ledger(ENV, precision, False), {}, []
         self.ledger.apply(CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic"), 0)
         self.config |= {"precision_e6": precision}
 
@@ -74,6 +74,8 @@ class Account(LedgerAccount):
 
     def on_report(self, report, now_ns):
         super().on_report(report, now_ns)
+        if report.kind == "fill":
+            self.fills.append(report.body)
         if report.kind == "fill" and report.request_id.endswith(f":{NOW}"):
             self.filled[report.body.ticker] = self.filled.get(report.body.ticker, 0) + report.body.count_e2
 
@@ -97,8 +99,8 @@ class Splitting(SimVenue):
         return out
 
 
-def play(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, policy=TiePolicy.ADVERSE_FIRST, precision=100, tick=100, venue_type=SimVenue, model=FillModel()):
-    """changes 为（毫秒, 合约, 新盘口），3 秒后才为本方所见。返回（最终现金变动, 各腿成交量）。"""
+def played(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, policy=TiePolicy.ADVERSE_FIRST, precision=100, tick=100, venue_type=SimVenue, model=FillModel()):
+    """changes 为（毫秒, 合约, 新盘口），3 秒后才为本方所见。返回结清后的账户。"""
     seqs, events = dict.fromkeys(TICKERS, 0), []
 
     def add(ticker, kind, at, seen, payload, stream):
@@ -118,9 +120,14 @@ def play(legs, books, count, yes, changes=(), *, leave=False, jitter=0, seed=1, 
     rules = replace(RULES, grid=PriceGrid(((0, 10_000, tick),)))
     replay(cfg, events, {"book": seen}, Basket(legs, books, count, leave), venue_type(data_environment=ENV, rules=lambda *_: rules, grade=lambda *_: Grade.C, model=model), account)
     account.ledger.audit()
-    free, held = cash(account.ledger)
-    assert held == 0 and account.ledger.positions() == {}
-    return free - CASH, account.filled
+    assert cash(account.ledger)[1] == 0 and account.ledger.positions() == {}
+    return account
+
+
+def play(*args, **kw):
+    """返回（最终现金变动, 各腿成交量）。"""
+    account = played(*args, **kw)
+    return cash(account.ledger)[0] - CASH, account.filled
 
 
 def scan_of(books, **kw):
