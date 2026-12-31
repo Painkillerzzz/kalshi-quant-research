@@ -31,6 +31,7 @@ stateDiagram-v2
   CANCEL_PENDING --> CLOSING
   CLOSING --> FILLED
   CLOSING --> CANCELED
+  CANCELED --> CLOSING: 后补的原因与账本不同
 ```
 
 图中省略了成交已到齐时直接进入 `FILLED` 或 `CANCELED` 的边。完整转移表在 `engine.py` 的 `TRANSITIONS`，表外转移报错并回滚。
@@ -63,6 +64,8 @@ stateDiagram-v2
 - 订单另存 `closed_evidence_id`，指向原始回报。模拟交易所更细的缘由（如 `market_halted`）在其 `records()` 中。
 - 重复的终态不改变任何状态。原因与成交量矛盾、先后给出两种原因、已受理的订单又被拒收，都开 `order_mismatch`，维持原状。
 - 对方没有给出原因时，`closed_reason` 留空，账本按成交量与有效方式取一个。成交先到齐的订单先行了结，原因随后补记。
+- 订单另存 `ledger_reason` 与 `ledger_evidence_id`，即账本当前采用的原因与依据。数量或原因有一项与对方不同即未对齐：订单停在 `CLOSING`，原因不同时另开 `order_mismatch`（`detail` 以 `close_reason:` 开头），对账不通过，也不能解除告警。例如拒收后又出现、最后零成交撤单，数量都是零而原因不同。
+- 未对齐的一律由人工 `correct_close` 更正，数量相同也一样，不会再次释放预留。账本保留原终态记录，另记一条 `CloseCorrected`；它没有原因字段，更正前后的数量、原因与证据写在备注和 OMS 的复核事件里。已对齐后再次更正会被拒绝。**统计拒单与撤单须用订单的 `ledger_reason`，不能只读账本的 `OrderClosed`。**
 - 拒收同样须先被账本受理，否则订单不推进、预留不释放。
 
 同一标识在对方出现多于一张订单时，采信已知订单号的一张（未知时取第一张），其余一律撤掉并开 `duplicate_external_order`。

@@ -74,7 +74,8 @@ def test_resurfaced_order_is_canceled_even_if_cancel_was_asked_before(w):
     resurface(w, 70 * NS)
     w.oms.sync()
     w.oms.tick()
-    assert w.venue.open_orders() == [] and w.oms.order("i1").state == "CANCELED"
+    assert w.venue.open_orders() == [] and w.oms.order("i1").state == "CLOSING"  # 账本仍记为拒收，与对方的撤单不符
+    assert w.oms.correct_close("i1", "reviewer", "checked", "t").state == "CANCELED"
 
 
 def test_resurfaced_order_blocks_clearing_while_live(w):

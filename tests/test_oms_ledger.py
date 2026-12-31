@@ -421,6 +421,68 @@ def test_replay_contradictory_terminal_is_alerted_not_applied(make, bodies, stat
     assert (account.oms.account.reserved_e6("i1") > 0) == (order.ledger_closed_e2 is None)
 
 
+def sides(order):
+    """订单与账本各自的终态：状态、对方原因与证据、账本原因与证据。"""
+    return order.state, (order.closed_reason, order.closed_evidence_id), (order.ledger_reason, order.ledger_evidence_id)
+
+
+def books(oms):
+    return oms.account.cash_e6(), oms.account.reserved_e6("i1"), oms.store.db.execute("SELECT count(*) FROM ledger_entries").fetchone()
+
+
+def facts(oms, kind):
+    rows = [json.loads(b) for (b,) in oms.store.db.execute("SELECT body FROM ledger_facts WHERE status='applied' ORDER BY seq")]
+    return [f for f in rows if f["fact"] == kind]
+
+
+def test_rejected_then_reappeared_then_cancelled_needs_a_human(make):
+    """G6-OMS-09：成交量都是零，但账本记的是拒收、对方最后说是撤单。两份证据都保留，人工更正一次后才算对齐。"""
+    account = make()
+    deliver(account, ends("rejected", evidence="r", kind="rejected"), ACCEPTED)
+    released = books(account.oms)
+    for at in (1300, 1301):  # 重复送达
+        account.on_report(Report("x", "i1", (ENV, TICKER), 1050 * MS, *ends("cancelled", evidence="x")), at * MS)
+    apart = "CLOSING", ("cancelled", "x"), ("rejected", "r")
+    alerts = account.oms.alerts()
+    assert sides(account.oms.order("i1")) == apart and books(account.oms) == released == ({0: CASH}, 0, released[2])
+    assert {a["kind"]: a["evidence_id"] for a in alerts.values()} == {"order_resurfaced": "n1", "order_mismatch": "x"}
+    account.close()
+    with reopened(account) as oms:
+        assert sides(oms.order("i1")) == apart and books(oms) == released and oms.alerts() == alerts
+        assert oms.sync() == ["closing:i1"]
+        for alert_id in alerts:
+            with pytest.raises(Refused):  # 未对齐之前不能解除
+                oms.clear(alert_id, "reviewer", "checked", "t")
+        oms.correct_close("i1", "reviewer", "checked", "t")
+        with pytest.raises(Refused):
+            oms.correct_close("i1", "reviewer", "checked", "again")
+    with reopened(account) as oms:
+        assert sides(oms.order("i1")) == ("CANCELED", ("cancelled", "x"), ("cancelled", "t")) and books(oms) == released
+        assert [(f["reason"], f["evidence_id"]) for f in facts(oms, "OrderClosed")] == [("rejected", "r")]  # 原记录不改写
+        (fix,) = facts(oms, "CloseCorrected")
+        assert fix["filled_count_e2"] == 0 and all(t in fix["note"] for t in ("reviewer: checked", "rejected", "cancelled", "r", "x"))
+        for alert_id in alerts:
+            oms.clear(alert_id, "reviewer", "checked", "t")
+        assert oms.alerts() == {}
+
+
+def test_reason_given_later_than_the_guess_needs_a_human(w):
+    """对方先前没给原因，账本按撤单记；后来说是过期。订单退回待更正，不静默分裂。"""
+    w.venue.depth["SYN-A"] = 0
+    w.oms.submit(intent(tif="gtc"))
+    w.oms.on_order(closed(0, "first"))
+    before = books(w.oms)
+    assert sides(w.oms.order("i1")) == ("CANCELED", (None, "first"), ("cancelled", "first"))
+    for _ in range(2):
+        w.oms.on_order(dataclasses.replace(closed(0, "second"), reason="expired"))
+    assert sides(w.oms.order("i1")) == ("CLOSING", ("expired", "second"), ("cancelled", "first"))
+    w.now += 6 * NS
+    w.oms.tick()
+    assert w.alerts() == ["order_mismatch"]  # 成交已到齐，不误报缺成交
+    w.oms.correct_close("i1", "reviewer", "checked", "t")
+    assert sides(w.oms.order("i1")) == ("CANCELED", ("expired", "second"), ("expired", "t")) and books(w.oms) == before
+
+
 def test_replay_rejection_refused_by_ledger_releases_nothing(make, monkeypatch):
     """账本没有受理拒单终态：订单停在原状态、预留不动；同一回报再次送达时才了结。"""
     account = make()
