@@ -277,3 +277,37 @@ def test_correction_after_released_cash_was_spent_stops_the_run_for_good(path):
             s.book.quote(reserve("O3").intent, reserve("O3").fees)
     assert (conn.execute("SELECT * FROM ledger_facts ORDER BY seq").fetchall(), rows(conn)) == stored
     assert [row[3] for row in stored[0]].count("failed") == 1
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["提交前中断", "提交后中断"])
+def test_process_killed_around_the_failing_correction(path, committed):
+    """独立进程在作废事实提交前后被杀，重开后结论须与不中断的运行一致。"""
+    code = f"""
+import os, sys
+sys.path[:0] = [{str(Path(__file__).parents[1] / 'src')!r}, {str(Path(__file__).parent)!r}]
+from test_ledger_store import *
+conn = connect({str(path)!r})
+s = fill_up(conn, [deposit(2_309_400), reserve("O1"), closed("O1", 0), reserve("O2", m=market("SYN-B"))])
+conn.execute("BEGIN IMMEDIATE")
+try:
+    s.apply(recount(200), 50)
+except BookFailed:
+    conn.execute("COMMIT") if {committed} else None
+    os._exit(9)
+"""
+    assert subprocess.run([sys.executable, "-c", code], timeout=30).returncode == 9
+    conn = connect(path)
+    s = LedgerStore(conn, ENV, 100, True)
+    assert bool(s.book.failed) == committed
+    if not committed:  # 未提交即未发生，占用照旧；重送后同样作废
+        assert (s.book.shard(2).available_e6, s.book.order("O1").final_e2) == (0, 0)
+        with pytest.raises(BookFailed), transaction(conn):
+            s.apply(recount(200), 50)
+        conn.close()
+        conn = connect(path)
+        s = LedgerStore(conn, ENV, 100, True)
+    want = fill_up(connect(":memory:"), [deposit(), reserve("O1"), closed("O1", 0), recount(200)]).book.order("O1").reserved_e6
+    assert s.book.certification_issues() == [f"failed: 分户 2 可用现金为负: {-want}"]
+    assert [r[0] for r in conn.execute("SELECT status FROM ledger_facts ORDER BY seq")] == ["applied"] * 4 + ["failed"]
+    with pytest.raises(BookFailed), transaction(conn):
+        s.apply(deposit(mid="D9"), 60)
