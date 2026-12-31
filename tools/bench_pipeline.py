@@ -15,6 +15,7 @@ import itertools
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -525,7 +526,7 @@ def assemble(root: Path, target: Path, files: dict) -> None:
     for d in ("open", "sealed", "adopted", "damaged", "blobs"):
         (target / d).mkdir(parents=True)
     for name in files:
-        os.link(root / name, target / name)
+        shutil.copyfile(root / name, target / name)  # 不用硬链接：与别处共享的文件会被数据目录拒绝
     SegmentStore(target, environment="synthetic").close()
 
 
