@@ -202,7 +202,7 @@ def match(order: Order, bids: tuple[Level, ...], asks: tuple[Level, ...], consum
           step_e2: int, model: FillModel, barrier_yes_e4: int | None = None) -> Match:
     """按价优逐档吃至限价，不改变 `consumed`；确认采用后由调用方 `record`。
 
-    FOK 可得量不足时整单为零。`barrier_yes_e4` 为自己在对侧的最优挂单价，只吃严格更优的价位，避免自成交。
+    FOK 可得量不足时整单为零。`barrier_yes_e4` 为自己在对侧的最优挂单价，成交价（含恶化）须严格更优，避免自成交。
     GTC 与 IOC 在这里相同，余量如何处置由调用方决定。委托或盘口不合法时报错，不给出部分结果。
     """
     if not _whole(step_e2, 1):
@@ -221,11 +221,13 @@ def match(order: Order, bids: tuple[Level, ...], asks: tuple[Level, ...], consum
         if (price - order.limit_yes_e4) * direction > 0:
             break
         public += count
-        if not left or barrier_yes_e4 is not None and (price - barrier_yes_e4) * direction >= 0:
+        if not left:
             continue
         paid = grid.shift(price, direction * model.adverse_ticks)
         if paid is None or (paid - order.limit_yes_e4) * direction > 0:
             continue
+        if barrier_yes_e4 is not None and (paid - barrier_yes_e4) * direction >= 0:
+            continue  # 成交价不优于公开价位，核对成交价即同时核对了两者
         before = consumed.get(order.side, price)
         spare = max(0, model.allowance(count, step_e2) - before)
         size = min(left, spare - spare % step_e2)  # 消耗随公开量收缩后可能不是步长的倍数

@@ -169,6 +169,31 @@ def test_不越过自己在对侧的挂单():
     assert got(run(side="no", bids=((5300, 100), (5200, 100)), limit=5000, barrier=5300)) == []
 
 
+# PM 复审反例 G4-SIM-05：恶化后的成交价也不得触及自己的挂单
+
+@pytest.mark.parametrize("side,asks,bids,limit,barrier", [
+    ("yes", ((5400, 100),), (), 5600, 5500),  # 恶化后等于挂单价
+    ("yes", ((5400, 100),), (), 5700, 5450),  # 恶化后穿过挂单价
+    ("no", (), ((4600, 100),), 4400, 4500),
+    ("no", (), ((4600, 100),), 4300, 4550),
+])
+@pytest.mark.parametrize("tif", ["ioc", "fok"])
+def test_恶化后触及或穿过自有挂单则不成交且不消耗(side, asks, bids, limit, barrier, tif):
+    consumed = Consumed()
+    r = run(tif, side=side, asks=asks, bids=bids, limit=limit, barrier=barrier, count=100, consumed=consumed, model=FillModel(adverse_ticks=1))
+    assert got(r) == [] and (r.unfilled_depth_e2, r.unfilled_model_e2) == (0, 100)
+    consumed.record(side, r)
+    assert consumed.get(side, 5400 if side == "yes" else 4600) == 0
+
+
+@pytest.mark.parametrize("side,asks,bids,limit,barrier,paid", [
+    ("yes", ((5400, 100), (5500, 100)), (), 5700, 5600, 5500), ("no", (), ((4600, 100), (4500, 100)), 4300, 4400, 4500)])
+def test_恶化后仍严格优于自有挂单的档位照常成交_FOK_不足不消耗(side, asks, bids, limit, barrier, paid):
+    kw = dict(side=side, asks=asks, bids=bids, limit=limit, barrier=barrier, count=200, model=FillModel(adverse_ticks=1))
+    assert got(run("ioc", **kw)) == [(paid, 100)]
+    assert got(run("fok", **kw)) == []
+
+
 @pytest.mark.parametrize("kw", [{"depth_ppm": 0}, {"depth_ppm": 1_000_001}, {"participation_ppm": -1}, {"participation_ppm": 0.5},
                                 {"adverse_ticks": -1}, {"delay_multiplier": 0}])
 def test_成交模型参数越界被拒(kw):
