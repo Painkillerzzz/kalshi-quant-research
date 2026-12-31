@@ -46,7 +46,9 @@ class SettlementTable:
         self._known: dict[tuple, list[Settlement]] = {}
         self._backfilled: dict[tuple, list[Settlement]] = {}
         self._said: dict[tuple, int] = {}  # 已采纳内容的来源时刻，迟到的旧内容不能推翻它
-        self._frames: dict[tuple, tuple[str, str]] = {}
+        self._frames: dict[tuple, tuple[str, str, int]] = {}  # 帧键 → (摘要, 合约, 发出时刻)
+        self._disputes: dict[tuple, int] = {}  # 帧自相矛盾的合约 → 双方发出时刻的较晚者。只有更晚的目录页能解除
+        self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
         self._audit: list[dict] = []
         kept = [r for r in records if r["kind"] == "ws_frame" or (r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets"))]
         for r in kept:
@@ -83,6 +85,11 @@ class SettlementTable:
         for row in rows:
             key, said = (rec["environment"], row["ticker"]), _time(row.get("updated_time")) or 0
             live = rec["path"] == "/markets"
+            if live:
+                self._paged[key] = max(self._paged.get(key, 0), said)
+                if said <= self._disputes.get(key, -1):
+                    continue
+                self._disputes.pop(key, None)
             try:
                 new = _from_page(rec, row, live)
             except _Bad as e:
@@ -114,13 +121,19 @@ class SettlementTable:
         sent = msg.get("sending_ts_ms")
         said = sent * 10**6 if type(sent) is int else now
         frame = (env, rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
-        sha, first = self._frames.setdefault(frame, (rec["raw_sha256"], ticker))
+        sha, first, first_said = self._frames.setdefault(frame, (rec["raw_sha256"], ticker, said))
         if sha != rec["raw_sha256"]:
             self._note(rec, ticker, "conflicting_frame")
-            for t in {first, ticker}:
-                self._stop((env, t), rec, "conflict", said)
+            until = max(said, first_said)
+            for key in {(env, first), (env, ticker)}:
+                if self._paged.get(key, 0) <= until:
+                    self._disputes[key] = max(self._disputes.get(key, 0), until)
+                    self._stop(key, rec, "conflict", until)
             return
-        key, last = (env, ticker), self._last((env, ticker))
+        key = (env, ticker)
+        if key in self._disputes:
+            return
+        last = self._last(key)
         if body.get("event_type") == "determined":
             try:
                 result, value = _result(body.get("result"), body.get("settlement_value"))
@@ -142,11 +155,7 @@ class SettlementTable:
         old = self._last(key)
         if old is not None:
             same = not old.reason and (old.result, old.yes_value_e4) == (new.result, new.yes_value_e4) and (None in (old.final_value, new.final_value) or old.final_value == new.final_value)
-            # 帧矛盾后，任何给出结果的目录页都是独立证据；其余情况下，旧内容不能推翻新内容
-            page = new.event_ticker is not None
-            if not same and said < self._said[key] and not (old.reason == "conflict" and page):
-                return
-            if old.reason == "conflict" and not page:
+            if not same and said < self._said[key]:
                 return
             if same:
                 new = replace(new, **{n: getattr(old, n) for n in ("event_ticker", "final_value", "determined_at_ns", "paid_at_ns") if getattr(new, n) is None})

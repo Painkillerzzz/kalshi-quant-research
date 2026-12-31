@@ -110,6 +110,27 @@ def test_same_frame_with_different_content_makes_the_result_unusable_until_a_new
     assert [known(tape, t)[:2] for t in (22, 23, 24, 40)] == [(0, "yes"), (1, "conflict"), (1, "conflict"), (2, "yes")]
 
 
+@pytest.mark.parametrize("updated", [20, 23, None], ids=["早于双方", "恰为后一帧", "没有更新时刻"])
+@pytest.mark.parametrize("first", [True, False], ids=["先有结果", "争议前无结果"])
+def test_only_a_page_proven_newer_than_the_dispute_lifts_it(updated, first):
+    tape = Tape()
+    tape.frame(21, "determined", 7, **({"result": "yes", "settlement_value": "1.0000"} if first else {"result": "?"}))
+    tape.determined(23, seq=7, result="no", value="0.0000")
+    before = [known(tape, t) for t in (20, 21, 22, 23)]
+    tape.page(30, **{"updated": updated} if updated else {"updated_time": None})
+    tape.page(50, updated=45)
+    assert [known(tape, t) for t in (20, 21, 22, 23)] == before
+    assert (known(tape, 49) or (0, None))[1] == ("conflict" if first else None) and known(tape, 50)[1] == "yes"
+
+
+def test_a_dispute_already_covered_by_a_newer_page_changes_nothing():
+    tape = Tape()
+    tape.determined(21, seq=7)
+    tape.page(40)
+    tape.determined(50, seq=7, sent=23, result="no", value="0.0000")
+    assert known(tape, 60) == (0, "yes", 10_000, "51.00")
+
+
 @pytest.mark.parametrize("bad", [
     {"result": "maybe"}, {"settlement_value_dollars": None}, {"settlement_value_dollars": "0.0000"}, {"result": "no"}, {"result": "scalar", "settlement_value_dollars": "1.0001"},
     {"settlement_value_dollars": 1}, {"result": 1}, {"settlement_ts": "soon"}, {"expiration_value": 51},
