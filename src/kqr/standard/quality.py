@@ -70,29 +70,47 @@ def _same_subscription(a: dict, b: dict) -> bool:
     return not a["markets"].isdisjoint(b["markets"])
 
 
+class Connections:
+    """按次序送入连接的打开与帧的到达，得到取代关系，以及被取代之后仍到达的帧数。"""
+
+    def __init__(self):
+        self._opened, self._live = {}, {}
+
+    def opened(self, rec: dict) -> None:
+        c = rec.get("connection_instance_id")
+        new = {"connection": c, "id": rec.get("subscription_id"), "markets": frozenset(rec["subscription"]["market_tickers"]), "superseded_by": None, "late_frames": 0}
+        for name, old in list(self._live.items()):
+            if _same_subscription(old, new):
+                old["superseded_by"] = c
+                del self._live[name]
+        self._opened[c] = self._live[c] = new
+
+    def arrived(self, connection, count: int = 1) -> None:
+        if connection in self._opened and connection not in self._live:
+            self._opened[connection]["late_frames"] += count
+
+    def listed(self) -> list[dict]:
+        return list(self._opened.values())
+
+
 def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dict], list[tuple]]:
     """一次读完：按打开顺序列出连接、其声明的逻辑订阅、被取代之后仍在报告时段内到达的帧数，以及每个损坏段的影响范围。
 
     损坏段之后、下一条已封记录之前的时段同样没有证据，一并算入。范围未知时取整个报告时段。
     """
-    opened, live = {}, {}
+    connections = Connections()
     ends = sorted(d["end_ns"] for d in damages if d["start_ns"] is not None)
     following = [end] * len(ends)  # 每条记录只归入最近的一个损坏段，最后再向前取最小，因此不随损坏段数变慢
     for rec in source():
-        at, c = rec.get("received_at_ns") or 0, rec.get("connection_instance_id")
+        at = rec.get("received_at_ns") or 0
         if (i := bisect_left(ends, at) - 1) >= 0 and at < following[i]:
             following[i] = at
         if rec["kind"] == "ws_open":
-            new = {"connection": c, "id": rec.get("subscription_id"), "markets": frozenset(rec["subscription"]["market_tickers"]), "superseded_by": None, "late_frames": 0}
-            for name, old in list(live.items()):
-                if _same_subscription(old, new):
-                    old["superseded_by"] = c
-                    del live[name]
-            opened[c] = live[c] = new
-        elif rec["kind"] == "ws_frame" and c in opened and c not in live:
-            opened[c]["late_frames"] += start <= at < end
+            connections.opened(rec)
+        elif rec["kind"] == "ws_frame" and start <= at < end:
+            connections.arrived(rec.get("connection_instance_id"))
     windows = [(d["name"], start, end) if d["start_ns"] is None else (d["name"], d["start_ns"], min(following[bisect_left(ends, d["end_ns"]) :])) for d in damages]
-    return list(opened.values()), windows
+    return connections.listed(), windows
 
 
 class _Lane:
@@ -109,8 +127,11 @@ class _Lane:
         self.probe.after(self.state)
 
 
-def _replay(source, connections: list[dict], planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int) -> list[_Lane]:
-    """一遍读取，把每条记录交给它所属的一路。被别路的连接取代时，在该时刻插入取代标记，其后旧连接的帧即被隔离。"""
+def _replay(source, connections: list[dict], planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int, mine: set | None = None) -> list[_Lane | None]:
+    """一遍读取，把每条记录交给它所属的一路。被别路的连接取代时，在该时刻插入取代标记，其后旧连接的帧即被隔离。
+
+    mine 给出时只推进含有这些连接的各路，其余在结果中为 None。source 须含这些连接的全部记录，以及所有连接的打开。
+    """
     lanes, members, marks = {}, {}, {}
     for c in connections:
         key = c["id"], c["markets"]
@@ -127,9 +148,11 @@ def _replay(source, connections: list[dict], planned, spots: dict, verdicts: Fra
         if rec["kind"] == "ws_open":
             for old in marks.get(c, []):
                 members[old].feed({**rec, "kind": "ws_superseded", "connection_instance_id": old})
-        if c in members and members[c].wanted:
+        if c in members and members[c].wanted and (mine is None or c in mine):
             members[c].feed(rec)
-    return [x for x in lanes.values() if x.wanted]
+    active = set(members if mine is None else mine)
+    ours = {id(lane) for c, lane in members.items() if c in active}
+    return [x if id(x) in ours else None for x in lanes.values() if x.wanted]
 
 
 def _by_hour(anomalies: list[tuple], start: int, end: int) -> dict:
@@ -142,26 +165,27 @@ def _by_hour(anomalies: list[tuple], start: int, end: int) -> dict:
     return {m: [{"hour_ns": h, **n} for h, n in sorted(hours.items())] for m, hours in out.items()}
 
 
-def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: FrameVerdicts | None = None, others=None) -> dict:
+def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: FrameVerdicts | None = None, others=None, scan=None) -> dict:
     """plan: {"start_ns", "end_ns", "markets": {名称: [[开始, 结束], …]}, "maintenance": [[开始, 结束], …]}。
 
     计划开盘时段来自目录与日历，不从收到的数据推断；从未订阅的计划市场全程记为缺口。
     verdicts 为同一批记录已有的帧判定。读取次数固定，不随订阅数、损坏段数增长。
     others 给出时，每次调用都产出推送帧以外的全部记录，抽检只读它。
+    scan 为 kqr.parallel.Scan，给出时由它读取推送帧，结果相同；此时 verdicts 与 others 必须给出。
     """
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
     verdicts = verdicts or judge_frames(source)
-    connections, windows = _survey(source, damages, start, end)
+    connections, windows = scan.survey(damages) if scan else _survey(source, damages, start, end)
     anomalies = _by_hour(verdicts.anomalies, start, end)
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
     spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks((others or source)()).items()}
     outcomes, closes, resumed = {}, [], []
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection = {c["connection"]: c for c in connections}
-    for lane in _replay(source, connections, layers, spots, verdicts, start, end):
+    for lane in scan.replay(connections, layers, spots, verdicts, start, end) if scan else _replay(source, connections, layers, spots, verdicts, start, end):
         wanted, c, probe, spans = lane.wanted, lane.state, lane.probe, {}
         for s in c.finish(end):
             if s["start_ns"] < s["end_ns"]:

@@ -7,11 +7,13 @@
 
 import argparse
 import gzip
+import heapq
 import json
 import os
 import sys
 import tempfile
 import uuid
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 from kqr.catalog.markets import merge_markets
@@ -22,18 +24,26 @@ from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import StoreFailed
-from kqr.standard.continuity import judge_frames, ordered
+from kqr.parallel import Pool, Scan
 from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
 
-class _Others:
-    """推送帧以外的全部记录，抽出一次存成临时文件。真实录制中它们不到百分之一，目录、天气与抽检各自重读时不必再过一遍帧。"""
+class _Extract:
+    """第一遍抽出的一部分记录，存成临时文件，写完后可反复读取。真实录制中推送帧以外的记录不到百分之一，成交也只占少数，各处重读时不必再过一遍全部帧。"""
 
-    def __init__(self, path: Path, records):
+    def __init__(self, path: Path):
         self._path = path
-        with gzip.open(path, "xt", compresslevel=1, encoding="ascii") as f:
-            f.writelines(json.dumps(r) + "\n" for r in records if r["kind"] != "ws_frame")
+        self._file = gzip.open(path, "xt", compresslevel=1, encoding="ascii")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        self._file.close()
+
+    def add(self, rec: dict) -> None:
+        self._file.write(json.dumps(rec) + "\n")
 
     def records(self):
         with gzip.open(self._path, "rt", encoding="ascii") as f:
@@ -59,23 +69,30 @@ def _plan_source(plan: dict, reader) -> dict:
     return {"sha256": digest(body), "source": source, "universe_verified": False}
 
 
-def build(root: Path, plan: dict, *, batch: int = 200_000) -> dict:
-    """batch 为逐笔归并在内存中的条数，只影响内存与临时文件，不影响结果。出错时不留临时文件。"""
-    with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch:
-        return _build(root, plan, batch, Path(scratch))
+def build(root: Path, plan: dict, *, batch: int = 200_000, jobs: int = 1) -> dict:
+    """batch 为逐笔归并在内存中的条数，jobs 为进程数，都只影响耗时、内存与临时文件，不影响结果。出错时不留临时文件。"""
+    with tempfile.TemporaryDirectory(prefix="kqr-build-") as scratch, Pool(jobs) as pool:
+        return _build(root, plan, batch, Path(scratch), pool)
 
 
-def _build(root: Path, plan: dict, batch: int, scratch: Path) -> dict:
-    evidence = verify_evidence(root)
-    reader = evidence.reader
+def _build(root: Path, plan: dict, batch: int, scratch: Path, pool: Pool) -> dict:
+    scans = []
+
+    def first_pass(reader):
+        scans.append(scan := Scan(pool, reader, plan["start_ns"], plan["end_ns"], others.add, frames.add))
+        return scan.evidence()
+
+    with _Extract(scratch / "others.gz") as others, _Extract(scratch / "trades.gz") as frames:
+        evidence = verify_evidence(root, scan=first_pass)
+    reader, scan = evidence.reader, scans[0]
     origin = _plan_source(plan, reader)
     damaged = [d for d in reader.damaged_spans() if f"damaged/{d['name']}" in evidence.files]  # 与已核对的快照同一边界
-    others = _Others(scratch / "others.gz", reader.records())
     bad_pages = []
     definitions, observations = merge_markets(others.records(), bad_pages)
-    verdicts = judge_frames(ordered(reader.records))
+    verdicts = scan.verdicts()
+    candidates = lambda: heapq.merge(others.records(), frames.records(), key=lambda r: r["ingest_seq"])  # noqa: E731
     facts = ListDigest()
-    with merge_trades(reader.records, verdicts, batch) as trades:
+    with merge_trades(candidates, verdicts, batch) as trades:
         for key, fact in trades.facts():
             facts.add([list(key), fact])
     external = [r for r in others.records() if r["kind"] in ("batch_plan", "external_object")]
@@ -103,7 +120,7 @@ def _build(root: Path, plan: dict, batch: int, scratch: Path) -> dict:
         "rejected_records": bad_pages + trades.rejected,
         "external": weather_coverage(others.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"]), "pages": {s: len(p) for s, p in v["pages"].items()}} for k, v in sorted(verify_runs(others.records()).items())},
-        "quality": quality_report(reader.records, plan, damaged, verdicts, others.records),
+        "quality": quality_report(reader.records, plan, damaged, verdicts, others.records, scan),
     }
     return {**out, "build_sha256": digest(out)}
 
@@ -137,6 +154,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--weather-config", type=Path, help="天气采集所用的同一份配置；给出后报告会列出应有而没有的数据")
     p.add_argument("--environment", choices=["prod", "synthetic"], help="与 --weather-config 同时给出")
+    p.add_argument("--jobs", type=int, default=1, help="读取原始段的进程数，不影响结果。与录制同机运行时须给录制留出处理器")
     a = p.parse_args(argv)
     if (a.weather_config is None) != (a.environment is None):
         p.error("--weather-config 与 --environment 必须同时给出")
@@ -145,9 +163,9 @@ def main(argv=None) -> int:
         plan = json.loads(a.plan.read_text())
         if a.weather_config:
             plan["weather"] = {"environment": a.environment, "config": json.loads(a.weather_config.read_text())}
-        result = build(a.data_dir, plan)
+        result = build(a.data_dir, plan, jobs=a.jobs)
         _publish(a.out, json.dumps(result, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
-    except (StoreFailed, ValueError, KeyError, TypeError, OSError) as e:
+    except (StoreFailed, BrokenProcessPool, ValueError, KeyError, TypeError, OSError) as e:
         print(f"重建中止：{type(e).__name__}: {e}", file=sys.stderr)
         return 1
     if unlisted := result["external"].get("unlisted_products"):

@@ -668,6 +668,11 @@ def _read_sealed(root: Path, name: str):
     f, packed = open_segment(root, name)
     with f:
         stored = f.read()
+    return read_sealed(name, stored, packed)
+
+
+def read_sealed(name: str, stored: bytes, packed: bool):
+    """由段文件存放的字节逐条给出记录，先按段名核对整段。"""
     if packed:  # 边还原边核对，只留解析结果，不同时持有原文
         h, rows = hashlib.sha256(), []
         for line, row in _unpacked(stored, True):
