@@ -55,9 +55,9 @@ def test_result_final_value_and_payment_are_each_known_only_once_received():
     at = lambda t: table.known_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
     assert at(10) is at(20) is None
     a, b, c = at(21), at(31), at(40)
-    assert (a.revision, a.result, a.yes_value_e4, a.final_value, a.determined_at_ns, a.paid_at_ns, a.evidence_id, a.available_at_ns, a.tier) == (
+    assert (a.revision, a.result, a.yes_value_e4, a.final_value, a.determined_at_ns, a.settled_at_ns, a.evidence_id, a.available_at_ns, a.tier) == (
         0, "yes", 10_000, None, T0 + 20 * S, None, first, T0 + 21 * S, "V1")  # fmt: skip
-    assert (b.revision, b.paid_at_ns, b.final_value) == (0, T0 + 30 * S, None)
+    assert (b.revision, b.settled_at_ns, b.final_value) == (0, T0 + 30 * S, None)
     assert (c.revision, c.final_value, c.determined_at_ns, c.evidence_id, c.event_ticker) == (0, "51.00", T0 + 20 * S, last, "SYN-E")
     assert table.history("synthetic", "SYN-E-1") == (a, b, c) and table.audit == ()
 
@@ -131,6 +131,84 @@ def test_a_dispute_already_covered_by_a_newer_page_changes_nothing():
     assert known(tape, 60) == (0, "yes", 10_000, "51.00")
 
 
+def reasons(tape):
+    return [x["reason"] for x in SettlementTable(tape.rows).audit]
+
+
+@pytest.mark.parametrize("late", ["帧", "页", "同刻的页"])
+def test_a_late_result_older_than_a_page_without_one_never_takes_effect(late):
+    tape = Tape()
+    tape.page(25, updated=20, **OPEN)
+    tape.determined(30, sent=10) if late == "帧" else tape.page(30, updated=10 if late == "页" else 20)
+    assert known(tape, 40) is None and reasons(tape) == ["superseded"]
+    tape.page(50, updated=45)
+    assert [known(tape, t) for t in (30, 49, 50)] == [None, None, (0, "yes", 10_000, "51.00")]
+
+
+def test_repeated_withdrawals_raise_the_mark_an_older_result_must_pass():
+    tape = Tape()
+    tape.page(20)
+    tape.page(30, **OPEN)
+    tape.page(50, **OPEN)
+    before = [known(tape, t) for t in range(0, 51, 10)]
+    tape.page(55, updated=40)
+    tape.determined(56, sent=45)
+    tape.page(60)
+    tape.page(65)
+    assert [known(tape, t) for t in range(0, 51, 10)] == before
+    assert [known(tape, t) for t in (29, 30, 56, 60, 65)] == [(0, "yes", 10_000, "51.00"), *[(1, "withdrawn", None, None)] * 2, *[(2, "yes", 10_000, "51.00")] * 2]
+    assert len(SettlementTable(tape.rows).history("synthetic", "SYN-E-1")) == 3 and reasons(tape) == ["superseded"] * 2
+
+
+def times(tape, t):
+    s = SettlementTable(tape.rows).known_at("synthetic", "SYN-E-1", T0 + t * S)
+    return s.revision, (s.settled_at_ns - T0) / S, s.evidence_id
+
+
+def test_an_older_settlement_time_never_replaces_a_newer_one():
+    tape = Tape()
+    new = tape.page(40, updated=38, settlement_ts=iso(35))
+    tape.page(50, updated=33, settlement_ts=iso(30))
+    tape.frame(51, "settled", 2, sent=32, settled_ts=T0 // S + 31)
+    assert times(tape, 40) == times(tape, 60) == (0, 35, new) and reasons(tape) == ["superseded"] * 2
+
+
+def test_a_newer_settlement_time_is_one_correction():
+    tape = Tape()
+    old = tape.page(40, settlement_ts=iso(30))
+    new = tape.page(50, settlement_ts=iso(35))
+    tape.page(60, settlement_ts=iso(35))
+    assert [times(tape, t) for t in (49, 50, 60)] == [(0, 30, old), (1, 35, new), (1, 35, new)]
+
+
+@pytest.mark.parametrize("page_first", [True, False])
+def test_seconds_and_fractions_of_the_same_moment_are_not_a_correction(page_first):
+    tape = Tape()
+    tape.determined(21)
+    page, frame = (lambda t: tape.page(t, settlement_ts="2030-01-01T00:00:30.25Z")), (lambda t: tape.frame(t, "settled", 2, settled_ts=T0 // S + 30))
+    (page if page_first else frame)(40)
+    (frame if page_first else page)(41)
+    assert times(tape, 60)[:2] == (0, 30.25) and reasons(tape) == []
+
+
+def test_a_missing_field_may_be_filled_by_a_slightly_older_page_but_not_across_a_correction():
+    tape = Tape()
+    tape.determined(21)
+    tape.page(22, updated=20)
+    assert known(tape, 22) == (0, "yes", 10_000, "51.00")
+    tape.determined(40, seq=3, result="no", value="0.0000")
+    tape.page(41, updated=19, result="no", settlement_value_dollars="0.0000", expiration_value="49.00")
+    assert known(tape, 41) == (1, "no", 0, None) and reasons(tape) == ["superseded"]
+
+
+def test_a_settled_frame_does_not_vouch_for_the_result():
+    tape = Tape()
+    tape.determined(21)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    tape.page(40, updated=30, result="no", settlement_value_dollars="0.0000", expiration_value="50.00")
+    assert known(tape, 40) == (1, "no", 0, "50.00")
+
+
 @pytest.mark.parametrize("bad", [
     {"result": "maybe"}, {"settlement_value_dollars": None}, {"settlement_value_dollars": "0.0000"}, {"result": "no"}, {"result": "scalar", "settlement_value_dollars": "1.0001"},
     {"settlement_value_dollars": 1}, {"result": 1}, {"settlement_ts": "soon"}, {"expiration_value": 51},
@@ -155,7 +233,7 @@ def test_backfill_is_never_known_at_any_time_but_listed_for_exploration():
     table = SettlementTable(tape.rows)
     assert table.known_at("synthetic", "SYN-E-1", T0 + 999 * S) is None and table.history("synthetic", "SYN-E-1") == ()
     (x,) = table.unproven("synthetic", "SYN-E-1")
-    assert (x.result, x.final_value, x.tier, x.available_at_ns, x.paid_at_ns, x.evidence_id) == ("yes", "51.00", "V3", None, T0 + 30 * S, ref)
+    assert (x.result, x.final_value, x.tier, x.available_at_ns, x.settled_at_ns, x.evidence_id) == ("yes", "51.00", "V3", None, T0 + 30 * S, ref)
 
 
 def test_bad_pages_are_set_aside_whole():

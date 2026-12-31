@@ -1,4 +1,4 @@
-"""结算标签表：结果、支付、最终值与到账时刻，各自从收到时起可知。
+"""结算标签表：结果、支付、最终值与结算时刻，各自从收到时起可知。
 
 只供记账、训练与评估使用，不经 as_of，不得进入策略特征。更正与撤回另立修订，不改写此前所知。
 """
@@ -13,6 +13,9 @@ from kqr.catalog.rules import DefinitionInvalid, plain, settles_yes
 from kqr.core.canonical import loads, utc_ns
 from kqr.core.visibility import _instant
 
+NS = 10**9
+TIMES = ("determined_at_ns", "settled_at_ns")
+FILLED = ("event_ticker", "final_value", *TIMES)
 VALUE = re.compile(r"[01]\.\d{4}")
 
 
@@ -23,12 +26,12 @@ class Settlement:
     environment: str
     ticker: str
     event_ticker: str | None  # 只有目录页给出
-    revision: int  # 结果、支付或最终值被改变时加一；仅补全缺项时不变
+    revision: int  # 任一项被改变时加一；仅补全缺项或补足精度时不变
     result: str | None  # yes、no、scalar
     yes_value_e4: int | None  # YES 每张所得，万分之一美元
     final_value: str | None  # 来源原文，尚未公布时为空
     determined_at_ns: int | None
-    paid_at_ns: int | None
+    settled_at_ns: int | None  # 市场结算时刻，不能证明某个账户已到账
     evidence_id: str
     available_at_ns: int | None
     tier: str
@@ -45,7 +48,9 @@ class SettlementTable:
     def __init__(self, records: Iterable[dict]):
         self._known: dict[tuple, list[Settlement]] = {}
         self._backfilled: dict[tuple, list[Settlement]] = {}
-        self._said: dict[tuple, int] = {}  # 已采纳内容的来源时刻，迟到的旧内容不能推翻它
+        self._said: dict[tuple, int] = {}  # 当前结果的来源时刻，更早的内容不能推翻它
+        self._denied: dict[tuple, int] = {}  # 不迟于此刻的内容已被否定：之后有过撤回、更正、矛盾，或目录页显示尚无结果
+        self._filled: dict[tuple, dict[str, int]] = {}  # 各补充字段的来源时刻
         self._frames: dict[tuple, tuple[str, str, int]] = {}  # 帧键 → (摘要, 合约, 发出时刻)
         self._disputes: dict[tuple, int] = {}  # 帧自相矛盾的合约 → 双方发出时刻的较晚者。只有更晚的目录页能解除
         self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
@@ -144,34 +149,62 @@ class SettlementTable:
         elif body.get("event_type") == "settled":
             if last is None or last.reason:
                 return self._note(rec, ticker, "no_result_yet")
-            self._accept(key, replace(last, determined_at_ns=None, final_value=None, paid_at_ns=_seconds(body.get("settled_ts")), evidence_id=rec["raw_ref"], available_at_ns=now), said)
+            self._accept(key, replace(last, determined_at_ns=None, final_value=None, settled_at_ns=_seconds(body.get("settled_ts")), evidence_id=rec["raw_ref"], available_at_ns=now), said, restates=False)
 
     # ---- 归并 ----
 
     def _last(self, key: tuple) -> Settlement | None:
         return self._known[key][-1] if key in self._known else None
 
-    def _accept(self, key: tuple, new: Settlement, said: int) -> None:
+    def _accept(self, key: tuple, new: Settlement, said: int, *, restates: bool = True) -> None:
+        """restates 为假时，new 只带来补充字段，其结果抄自现有内容，不能作为结果的新证据。"""
         old = self._last(key)
-        if old is not None:
-            same = not old.reason and (old.result, old.yes_value_e4) == (new.result, new.yes_value_e4) and (None in (old.final_value, new.final_value) or old.final_value == new.final_value)
-            if not same and said < self._said[key]:
-                return
-            if same:
-                new = replace(new, **{n: getattr(old, n) for n in ("event_ticker", "final_value", "determined_at_ns", "paid_at_ns") if getattr(new, n) is None})
-            new = replace(new, revision=old.revision + (not same))
-            if replace(new, evidence_id=old.evidence_id, available_at_ns=old.available_at_ns) == old:
-                self._said[key] = max(self._said[key], said)
-                return
-        self._said[key] = max(self._said.get(key, 0), said)
-        self._known.setdefault(key, []).append(new)
+        if said <= self._denied.get(key, 0) and (said or key in self._denied):
+            return self._superseded(new)
+        if old is None or old.reason:
+            changed, filled = old is not None, {}
+        else:
+            filled = dict(self._filled[key])
+            changed = (old.result, old.yes_value_e4) != (new.result, new.yes_value_e4) or None not in (old.final_value, new.final_value) and old.final_value != new.final_value
+            if changed and said < self._said[key]:
+                return self._superseded(new)
+            if not changed:
+                for name in FILLED:
+                    was, now = getattr(old, name), getattr(new, name)
+                    if was is None or was == now:
+                        continue
+                    if now is None or (name in TIMES and was // NS == now // NS and was % NS):
+                        new = replace(new, **{name: was})  # 帧只到秒，页带小数，同一秒内取较精确的
+                    elif not (name in TIMES and was // NS == now // NS):
+                        if said < filled[name]:
+                            return self._superseded(new)
+                        changed = True
+        if changed:
+            self._denied[key] = max(self._denied.get(key, 0), min(self._said[key], said - 1))
+        for name in FILLED:
+            if getattr(new, name) is not None and (old is None or getattr(new, name) != getattr(old, name) or name not in filled):
+                filled[name] = said
+            elif getattr(new, name) is not None:
+                filled[name] = max(filled[name], said)
+        self._filled[key] = filled
+        if restates:
+            self._said[key] = said if changed else max(self._said.get(key, 0), said)
+        new = replace(new, revision=0 if old is None else old.revision + changed)
+        if old is None or replace(new, evidence_id=old.evidence_id, available_at_ns=old.available_at_ns) != old:
+            self._known.setdefault(key, []).append(new)
+
+    def _superseded(self, s: Settlement) -> None:
+        self._audit.append({"environment": s.environment, "ticker": s.ticker, "reason": "superseded", "evidence_ref": s.evidence_id})
 
     def _stop(self, key: tuple, rec: dict, reason: str, said: int) -> None:
-        """已知的结果不再可信。从未有过结果的无须记录。"""
+        """已知的结果不再可信。尚无结果时也记下时刻，免得迟到的旧结果被当真。"""
         old = self._last(key)
-        if old is None or old.reason or (reason != "conflict" and said < self._said[key]):
+        if old is not None and not old.reason and reason != "conflict" and said < self._said[key]:
             return
-        self._said[key] = max(self._said[key], said)
+        self._denied[key] = max(self._denied.get(key, 0), said)
+        if old is None or old.reason:
+            return
+        self._denied[key] = max(self._denied[key], self._said[key])
         self._known[key].append(
             Settlement(*key, old.event_ticker, old.revision + 1, None, None, None, None, None, rec["raw_ref"], rec["received_at_ns"], "V1", reason))  # fmt: skip
 
