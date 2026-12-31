@@ -99,3 +99,22 @@ def child(script, *args):
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(HERE.parent / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
     who = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
     return subprocess.run([sys.executable, str(HERE / script), *map(str, args)], env=env, cwd="/", capture_output=True, text=True, **who)
+
+
+def trade(tid, seq, m="SYN-M1", price="0.5500", sid=2, ts_ms=1893509460123):
+    return {"type": "trade", "sid": sid, "seq": seq, "msg": {"trade_id": tid, "market_ticker": m, "yes_price_dollars": price,
+            "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": ts_ms}}  # fmt: skip
+
+
+PAIRS = 300
+
+
+def trade_records():
+    """两路冗余各录一遍同样的成交，乱序到达；每 50 笔有一笔两路价格不同。同一笔的两份相隔半程，小批时必落在不同批次。"""
+    from kqr.core.canonical import sha256
+
+    for n in range(2 * PAIRS):
+        lane, i = divmod(n, PAIRS)
+        raw = json.dumps(trade(f"t{i * 7919 % PAIRS:04}", i + 1, price="0.5600" if lane and i % 50 == 0 else "0.5500"))
+        yield {"kind": "ws_frame", "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": f"c{lane}", "received_at_ns": 1,
+               "ingest_seq": n, "raw_ref": f"r:{n}", "raw": raw, "raw_sha256": sha256(raw)}  # fmt: skip

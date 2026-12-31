@@ -13,8 +13,11 @@ async def spot_check(store: SegmentStore, client: ReadClient, markets: list[str]
         raise ValueError("客户端与存储的环境不一致")
     n = 0
     while rounds is None or n < rounds:
-        market = markets[n % len(markets)]
         n += 1
+        if not markets:  # 列表由调用方随换约增减，可以暂时为空
+            await asyncio.sleep(interval_s)
+            continue
+        market = markets[(n - 1) % len(markets)]
         path = f"/markets/{market}/orderbook"
         try:
             r = await asyncio.to_thread(client.get, path)
