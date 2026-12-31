@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+import kqr
 from kqr.catalog.markets import PageError, market_rows, source_definition
 from kqr.core.canonical import digest, utc_ns
 from kqr.core.durable import out_of_space
@@ -85,7 +86,7 @@ RETRY_FULL_S = 30.0
 
 
 class Live:
-    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, **recorder_options):
+    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, chores: Callable[[], None] = lambda: None, **recorder_options):
         if public.signer is not None:
             raise RequestRefused("公开查询不得携带签名身份")
         if public.endpoint != client.endpoint:
@@ -99,6 +100,7 @@ class Live:
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
         self._reminded = float("-inf")
+        self._chores = chores  # 每轮查询目录前调用一次
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
@@ -115,6 +117,7 @@ class Live:
                 n += 1
                 deliver()
                 self._watch_space()
+                self._chores()
                 for series in self.config.series:
                     await self._refresh(series)
                 if self._resuming and any(r._recovered for r in self._recorders.values()):
@@ -260,6 +263,52 @@ async def _until_signal(live: Live) -> None:
         pass  # 正常停止
 
 
+class Compactor:
+    """在独立的低优先级进程里压缩已封段，不占用录制进程。它启动不了或意外退出都不影响录制，隔一段时间再试，间隔逐次加倍。"""
+
+    def __init__(self, root: Path, grace_s: float = 5.0):
+        self.root, self.process, self.grace_s = root, None, grace_s
+        self._failures, self._retry_at, self._started, self._told = 0, 0.0, 0.0, float("-inf")
+
+    def ensure(self) -> None:
+        """从不抛出异常，也不阻塞。"""
+        now = time.monotonic()
+        if self.process and self.process.poll() is None:
+            return
+        if self.process:
+            code, self.process = self.process.returncode, None
+            self._failures = 0 if now - self._started > 600 else self._failures + 1
+            self._retry_at = now + self._wait() if self._failures > 1 else now
+            self._tell(now, "compactor_restarted", f"压缩进程退出，代码 {code}")
+        if now < self._retry_at:
+            return
+        try:
+            self.process = subprocess.Popen([sys.executable, "-m", "kqr.ingest.compact", "--data-dir", str(self.root), "--watch"], stdin=subprocess.DEVNULL, env={**os.environ, "PYTHONPATH": str(Path(kqr.__file__).parents[1])})
+            self._started = now
+        except Exception as e:  # 进程数、内存或文件句柄不足等
+            self._failures += 1
+            self._retry_at = now + self._wait()
+            self._tell(now, "compactor_unavailable", f"压缩进程未能启动：{type(e).__name__}: {e}")
+
+    def _wait(self) -> float:
+        return min(600.0, 30.0 * 2 ** min(self._failures - 1, 10))
+
+    def _tell(self, now: float, alert: str, reason: str) -> None:
+        if now - self._told >= 600:
+            self._told = now
+            _notice(alert, "", f"{reason}；录制不受影响，自动重试，期间数据不压缩")
+
+    def stop(self) -> None:
+        """随时终止都安全：原文只在压缩结果核对并落盘之后才删除。至多等 grace_s 秒，之后强杀。"""
+        if self.process:
+            self.process.terminate()
+            try:
+                self.process.wait(self.grace_s)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
 def _handle(stop: threading.Event) -> None:
     """事件循环之外的时间（打开目录、等待空间）也能正常停止。asyncio 用完会还原成默认处理，因此每轮重装。"""
     if threading.current_thread() is threading.main_thread():
@@ -280,8 +329,15 @@ def _prove(store: SegmentStore, since_ns: int, reason: str) -> None:
 
 
 def _record(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig, stop: threading.Event | None = None) -> None:
+    compactor = Compactor(root)
+    try:
+        _record_until(stop or threading.Event(), compactor, root, environment, raw, public, client, config)
+    finally:
+        compactor.stop()
+
+
+def _record_until(stop: threading.Event, compactor: Compactor, root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig) -> None:
     """录到收到停止信号为止。空间、配额或 inode 用尽时，已落盘的数据不受影响，等到能写入后自动接续；其间是缺口。其他写盘失败照常退出。"""
-    stop = stop or threading.Event()
     outage, reminded = None, 0.0
     while not stop.is_set():
         _handle(stop)
@@ -297,7 +353,7 @@ def _record(root: Path, environment: str, raw: dict, public: ReadClient, client:
                 if stop.is_set():
                     return
                 _emit("stdout", "开始录制")
-                asyncio.run(_until_signal(Live(store, public, client, config, resuming=resuming)))
+                asyncio.run(_until_signal(Live(store, public, client, config, resuming=resuming, chores=compactor.ensure)))
                 stop.set()
         except (StoreFailed, OSError, sqlite3.Error) as e:
             if not out_of_space(e):
