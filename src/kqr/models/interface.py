@@ -8,6 +8,8 @@
 概率用二进制浮点。价格、数量、金额仍一律用整数定点，不经过这里。
 """
 
+from __future__ import annotations
+
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -19,6 +21,7 @@ from kqr.core.canonical import digest
 
 TOLERANCE = 1e-9
 PROVEN = ("V1", "V2")
+EVIDENCED_REASONS = ("conflict", "stale")  # 看到了证据才能得出的缺失原因
 
 
 def _probability(p: float) -> bool:
@@ -35,9 +38,21 @@ def _visibility(tier: str | None, available_at_ns: int | None, assumed_at_ns: in
         raise ValueError("可见档位与时刻不符")
 
 
+def _visible(what: str, item: Feature | MarketTerms, decision_time_ns: int, exploratory: bool) -> None:
+    if item.tier == "V3" and not exploratory:
+        raise ValueError(f"{what} 没有可见时间证据，只能用于探索")
+    seen = item.assumed_at_ns if item.tier == "V3" else item.available_at_ns
+    if seen is not None and seen > decision_time_ns:
+        raise ValueError(f"{what} 在决策之后才可用")
+
+
 @dataclass(frozen=True)
 class Feature:
-    """有值必有证据，缺失必有原因，二者恰居其一。"""
+    """有值必有证据，缺失必有原因，二者恰居其一。
+
+    缺失分两种：没有任何可见证据，此时证据、档位与时刻全部为空；或由可见证据得出（冲突、超龄），此时与取值同样受检。
+    缺失本身可以成为预测信号，所以不能带着未来的证据进入请求。
+    """
 
     name: str
     value: float | None
@@ -50,10 +65,12 @@ class Feature:
     def __post_init__(self):
         if not self.name or (self.value is None) != bool(self.reason):
             raise ValueError(f"特征 {self.name!r} 须恰有取值与缺失原因之一")
-        if self.value is not None:
-            if not math.isfinite(self.value) or not self.evidence_ids:
-                raise ValueError(f"特征 {self.name} 的取值不是有限数，或没有证据")
+        if self.value is not None and not math.isfinite(self.value):
+            raise ValueError(f"特征 {self.name} 的取值不是有限数")
+        if self.evidence_ids:
             _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
+        elif self.value is not None or self.reason in EVIDENCED_REASONS or (self.tier, self.available_at_ns, self.assumed_at_ns) != (None, None, None):
+            raise ValueError(f"特征 {self.name} 缺少证据标识")
 
 
 @dataclass(frozen=True)
@@ -67,10 +84,15 @@ class MarketTerms:
     cap_strike_raw: str | None
     strike_unit: str
     close_time_ns: int
+    evidence_id: str  # 看到该定义的那次观测
+    tier: str
+    available_at_ns: int | None
+    assumed_at_ns: int | None = None  # 仅 V3，例如回填的最终定义
 
     def __post_init__(self):
-        if not (self.ticker and self.definition_sha256 and self.strike_type):
+        if not (self.ticker and self.definition_sha256 and self.strike_type and self.evidence_id):
             raise ValueError("合约条款不完整")
+        _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
 
 
 @dataclass(frozen=True)
@@ -90,15 +112,17 @@ class PredictionRequest:
         if len({m.ticker for m in self.markets}) != len(self.markets) or len({f.name for f in self.features}) != len(self.features):
             raise ValueError("市场或特征重名")
         for f in self.features:
-            if f.tier == "V3" and not self.exploratory:
-                raise ValueError(f"特征 {f.name} 没有可见时间证据，只能用于探索")
-            seen = f.assumed_at_ns if f.tier == "V3" else f.available_at_ns
-            if seen is not None and seen > self.decision_time_ns:
-                raise ValueError(f"特征 {f.name} 在决策之后才可用")
+            _visible(f"特征 {f.name}", f, self.decision_time_ns, self.exploratory)
+        for m in self.markets:
+            _visible(f"{m.ticker} 的合约定义", m, self.decision_time_ns, self.exploratory)
 
     @property
     def tickers(self) -> frozenset[str]:
         return frozenset(m.ticker for m in self.markets)
+
+    @property
+    def evidence_ids(self) -> frozenset[str]:
+        return frozenset(m.evidence_id for m in self.markets) | {e for f in self.features for e in f.evidence_ids}
 
     def feature(self, name: str) -> Feature:
         return next(f for f in self.features if f.name == name)
@@ -243,6 +267,8 @@ class Abstention:
 def _bound(answer: Prediction | Abstention, request: PredictionRequest) -> None:
     if (answer.request_digest, answer.exploratory) != (request.digest(), request.exploratory):
         raise ValueError("答案不是由这个请求产生的")
+    if unknown := set(answer.evidence_ids) - request.evidence_ids:
+        raise ValueError(f"答案引用了请求之外的证据: {sorted(unknown)}")
 
 
 class ProbabilityModel(Protocol):
