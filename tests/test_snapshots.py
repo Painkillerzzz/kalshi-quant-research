@@ -601,19 +601,18 @@ def test_g1_17_two_tasks_record_disjoint_markets_independently(tmp_path):
     async def go(store):
         async with serve(book_server, "127.0.0.1", 0) as srv:
             jobs = [("btc", [M1]), ("weather", [M2])]
-            append, built, began = store.append, set(), time.monotonic()
+            append, books = store.append, []
 
             def noted(rec):
                 out = append(rec)
-                built.update(m for m in (M1, M2) if "orderbook_snapshot" in rec.get("raw", "") and m in rec["raw"])
+                books.extend(m for m in (M1, M2) if "orderbook_snapshot" in rec.get("raw", "") and m in rec["raw"])
                 return out
 
             store.append = noted
             task = asyncio.ensure_future(record_all(store, jobs, port=srv.sockets[0].getsockname()[1], snapshot_interval_s=0.05, **FAST))
-            async with asyncio.timeout(20):
-                while len(built) < 2:
+            async with asyncio.timeout(60):
+                while min(books.count(M1), books.count(M2)) < 12:  # 核对次数够多，首尾未证明的部分才占得少，与机器快慢无关
                     await asyncio.sleep(0.01)
-            await asyncio.sleep(max(0.5, 4 * (time.monotonic() - began)))  # 覆盖率按建簿所用时间的倍数录，不依赖机器快慢
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
