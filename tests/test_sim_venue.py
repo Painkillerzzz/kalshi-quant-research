@@ -29,8 +29,8 @@ def book(seq, bids=(), asks=(), entity=E):
     return event(Kind.BOOK, seq, Book(bids, asks, seq, seq, seq, "snap", "lane"), entity)
 
 
-def order(oid="o1", side="yes", limit=5500, count=400, tif="ioc", until=900, ticker=T):
-    intent = Intent("replay", oid, "s", MarketRef(ticker, "E", "S", 2, 1, "binary"), side, limit, count, tif, 0, until, ("x",), None)
+def order(oid="o1", side="yes", limit=5500, count=400, tif="ioc", until=900, ticker=T, decided=0):
+    intent = Intent("replay", oid, "s", MarketRef(ticker, "E", "S", 2, 1, "binary"), side, limit, count, tif, decided, until, ("x",), None)
     return Submission(oid, ("synthetic", ticker), intent)
 
 
@@ -356,6 +356,19 @@ def test_拒绝时间倒退_错环境与真实环境():
         intent = Intent(**{f: getattr(bad.body, f) for f in bad.body.__dataclass_fields__} | {"environment": env})
         with pytest.raises(ValueError):
             v.on_submission(Submission("x", E, intent), 7)
+
+
+@pytest.mark.parametrize("tif", ["ioc", "fok", "gtc"])
+def test_决策之前到达的委托被拒且不留痕_决策时刻起正常评估(tif):
+    v = ready(gtc="rest")
+    v.on_submission(order("old", tif="gtc", until=99, limit=5300, count=10), 5)
+    early = order(count=200, tif=tif, decided=101)
+    for call in (lambda: v.on_submission(early, 100), lambda: v.preview(early, [], 100), lambda: v.preview(early, [book(100)], 100)):
+        with pytest.raises(ValueError):
+            call()
+    assert v.record("o1") is None and v.record("old").closed_reason is None
+    assert v.preview(early, [], 101) == ((200, -200 * 5400),)
+    assert fills(v.on_submission(early, 101)) == [(5400, 200)]
 
 
 def test_请求的市场须与委托一致():

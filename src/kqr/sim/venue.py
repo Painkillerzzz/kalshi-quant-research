@@ -179,7 +179,7 @@ class SimVenue:
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
         ticker, body = self._ticker(submission.entity), submission.body
-        self._check(submission)
+        self._check(submission, at_ns)
         self._advance(at_ns)
         market = self._markets.setdefault(ticker, _Market())
         out = self._sweep(ticker, market, at_ns)
@@ -199,7 +199,7 @@ class SimVenue:
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。"""
-        self._check(submission)
+        self._check(submission, at_ns)
         body = submission.body
         if not isinstance(body, Intent) or body.intent_id in self._records:
             return (NO_FILL,) * (len(events) + 1)
@@ -223,7 +223,8 @@ class SimVenue:
             raise ValueError(f"实体不属于本次运行的数据环境: {entity}")
         return entity[1]
 
-    def _check(self, submission: Submission) -> None:
+    def _check(self, submission: Submission, at_ns: int) -> None:
+        """接入错误直接报错，不改变任何状态；市场规则导致的拒单另给回报。"""
         body = submission.body
         if not isinstance(body, (Intent, CancelRequested)):
             raise ValueError(f"不支持的请求: {type(body).__name__}")
@@ -231,6 +232,8 @@ class SimVenue:
             raise ValueError(f"模拟交易所不接受 {body.environment} 环境的请求")
         if isinstance(body, Intent) and body.market.ticker != submission.entity[1]:
             raise ValueError("请求的市场与委托不一致")
+        if isinstance(body, Intent) and at_ns < body.decided_at_ns:
+            raise ValueError(f"委托在决策之前到达: {at_ns} < {body.decided_at_ns}")
 
     def _advance(self, at_ns: int) -> None:
         if self._now is not None and at_ns < self._now:
