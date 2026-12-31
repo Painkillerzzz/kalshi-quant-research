@@ -5,10 +5,13 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+from kqr.core.strict import strict
+
 NUMBER = re.compile(r"-?\d+(?:\.(\d+))?")
 
 
 @dataclass(frozen=True)
+@strict
 class Run:
     """单个预报批次。由构造保证所有点来自同一批次，不接受按固定提前量拼接的序列。"""
 
@@ -27,6 +30,7 @@ class Run:
 
 
 @dataclass(frozen=True)
+@strict
 class Obs:
     observed_at_ns: int
     temperature_c: str | None  # 十进制原文；空表示来源未给出温度
