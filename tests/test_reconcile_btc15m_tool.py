@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import random
+import shutil
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 
@@ -43,23 +44,33 @@ def average(end):
 def contract(end, **kw):
     target, final = average(end - QUARTER), average(end)
     return {"ticker": f"KXBTC15M-T{end}", "event_ticker": f"KXBTC15M-E{end}", "open_time": iso(end - QUARTER), "close_time": iso(end), "floor_strike": json.loads(target, parse_float=float),
-            "expiration_value": final, "result": "yes" if Decimal(final) >= Decimal(target) else "no", **kw}  # fmt: skip
+            "expiration_value": final, "result": "yes" if Decimal(final) >= Decimal(target) else "no", "status": "finalized", "settlement_ts": iso(end + 5), **kw}  # fmt: skip
 
 
 ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
 
 
+@pytest.fixture(scope="module")
+def made():
+    return {}
+
+
 @pytest.fixture
-def check(tmp_path, run, capsys):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28):
-        source = Source()
-        for h in range(3):
-            start = START + h * 3600
-            source.answers[start] = {"data": {"payload": [{"time": ms, "value": v} for ms, v in (index or INDEX).items() if start * 1000 <= ms < (start + 3600) * 1000]}}
-        assert run(source, *span(*hours), "--data-dir", tmp_path / "i") == 0
+def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets"):
+        if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
+            shutil.copytree(made[hours], tmp_path / "i", dirs_exist_ok=True)
+        else:
+            source = Source()
+            for h in range(3):
+                start = START + h * 3600
+                source.answers[start] = {"data": {"payload": [{"time": ms, "value": v} for ms, v in (index or INDEX).items() if start * 1000 <= ms < (start + 3600) * 1000]}}
+            assert run(source, *span(*hours), "--data-dir", tmp_path / "i") == 0
+            if index is None:
+                made[hours] = shutil.copytree(tmp_path / "i", tmp_path_factory.mktemp("made") / "i")
         with SegmentStore(tmp_path / "c", environment=env) as s:
             for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):
-                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/historical/markets", "params": {}, "received_at_ns": n + 1, "raw": json.dumps({"markets": page, "cursor": ""})})
+                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": {}, "received_at_ns": n + 1, "raw": json.dumps({"markets": page, "cursor": ""})})
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
         before()
@@ -316,6 +327,39 @@ def test_a_frozen_run_with_missing_points_gives_no_ratio_but_keeps_the_diagnosis
     row = out["candidates"][TRUTH]
     assert code == 3 and not out["sample_complete"] and out["anomaly_denominator"] is None and row["target_unresolved"] == 1
     assert (out["compared"], row["unresolved"]) == ((4, {}) if at < FIRST else (3, {"local_incomplete": 1}))
+
+
+OPEN = {"result": "", "expiration_value": "", "status": "closed", "settlement_ts": None}
+EARLY = {"status": "determined", "settlement_ts": None}
+AMENDED = {"status": "amended", "settlement_ts": None}
+both = pytest.mark.parametrize("path", ["/markets", "/historical/markets"])
+
+
+@both
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("change", [EARLY, AMENDED, {"status": "disputed"}, {"status": None}, {"status": "determined"}, {"settlement_ts": None}, {"settlement_ts": "x"}, {"settlement_ts": iso(FIRST)}])
+def test_a_result_that_can_still_change_is_not_a_settlement(check, frozen, change, path):
+    """数值与结果都正确，但状态不是终态，或没有不早于收盘的结算时刻。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([{**a, **change}, *rest], *frozen, path=path)
+    assert (code, out["contracts"], out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, {"not_final": 1}, False, None)
+
+
+@both
+def test_only_the_final_result_is_used_after_determination_and_amendment(check, path):
+    a, *rest = (contract(e) for e in ENDS)
+    wrong = {"expiration_value": "1.00", "result": "no"}
+    code, out, _ = check([[{**a, **OPEN}, *rest], [{**a, **wrong, **EARLY}], [{**a, **AMENDED}], [a], [a]], path=path)
+    assert (code, out["contracts"], out["anomalous_contracts"], out["anomaly_denominator"], out["skipped"]) == (0, 4, 0, 4, {})
+
+
+@both
+@pytest.mark.parametrize("later", [EARLY, AMENDED, OPEN, {"settlement_ts": iso(FIRST + 3600)}, {"expiration_value": "1.00"}])
+def test_going_back_from_the_final_result_or_changing_it_is_a_conflict(check, later, path):
+    a, *rest = (contract(e) for e in ENDS)
+    for pages in ([[a, *rest], [{**a, **later}]], [[a, *rest], [{**a, **later}], [a]]):
+        code, out, _ = check(pages, path=path)
+        assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],

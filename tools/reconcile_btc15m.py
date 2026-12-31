@@ -32,12 +32,16 @@ from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcil
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
 
 
-def second(text) -> int | None:
-    """整秒的时刻，否则为空。"""
+def instant(text) -> int | None:
     try:
-        ns = utc_ns(text) if isinstance(text, str) else None
+        return utc_ns(text) if isinstance(text, str) else None
     except (ValueError, OverflowError):
         return None
+
+
+def second(text) -> int | None:
+    """整秒的时刻，否则为空。"""
+    ns = instant(text)
     return None if ns is None or ns % NS else ns // NS
 
 
@@ -53,9 +57,10 @@ def number(value) -> str:
 def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
     """收盘时刻在 (first, last] 内的已结算合约，每个代码至多一份，以及没有取用的份数与原因。
 
-    同一代码先后给出的已结算内容不同，或结算后又变回未结算，无从判断哪份为准，一律不取用。
+    只认终态：两个接口都须 status 为 finalized、有结果，且 settlement_ts 不早于收盘。先 determined、amended 再 finalized 是正常演进，只用终态。
+    终态内容前后不同，或到了终态又退回，无从判断哪份为准，一律不取用。
     """
-    seen, skipped = {}, Counter()
+    seen, early, skipped = {}, set(), Counter()
     for rec in sorted((r for r in records if r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets")), key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
         try:
             rows, _ = market_rows(rec["raw"])
@@ -68,23 +73,31 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
                 skipped["series_unclear"] += any(ours)  # 两个代码所指系列不同，不猜
                 continue
             said = seen.setdefault(row["ticker"], [])
-            version = (second(row.get("open_time")), second(row.get("close_time")), number(row.get("floor_strike")), number(row.get("expiration_value")), str(row.get("result") or ""))
-            version = version if version[-1] else (*version[:2], "", "", "")  # 结算前的内容不参与比较
+            opens, closes, paid = second(row.get("open_time")), second(row.get("close_time")), instant(row.get("settlement_ts"))
+            decided = str(row.get("result") or "")
+            if decided and row.get("status") == "finalized":
+                version = (opens, closes, number(row.get("floor_strike")), number(row.get("expiration_value")), decided, paid)
+            else:
+                version = (opens, closes)  # 还可能变，内容不参与比较。determined 与 amended 也有结果，但仍可争议或改判
+                if decided:
+                    early.add(row["ticker"])
             if not said or said[-1] != version:
                 said.append(version)
     out = []
     for ticker, versions in sorted(seen.items()):
         if not any(end is None or first < end <= last for _, end, *_ in versions):
             continue
-        final = [v for v in versions if v[-1]]
+        final = [v for v in versions if len(v) > 2]
         if not final:
-            skipped["not_settled"] += 1
+            skipped["not_final" if ticker in early else "not_settled"] += 1
         elif len(final) > 1 or versions[-1] != final[0]:
             skipped["published_conflict"] += 1
         elif None in final[0][:2]:
             skipped["unreadable_time"] += 1
+        elif final[0][-1] is None or final[0][-1] < final[0][1] * NS:
+            skipped["not_final"] += 1  # 自称终态，但没有不早于收盘的结算时刻
         else:
-            out.append(Settled(ticker, *final[0]))
+            out.append(Settled(ticker, *final[0][:5]))
     return out, +skipped
 
 
