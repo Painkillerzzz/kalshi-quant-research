@@ -40,11 +40,11 @@
 | `processed_at` | 本机处理完成时刻 |
 | `available_at` | 可供策略使用的时刻，见第 4 节 |
 | `visibility_tier` | `V1`、`V2`、`V3` |
-| `ingest_seq` | 单调采集序号 |
+| `ingest_seq` | 单调采集序号，与 `recorder_instance_id` 一起唯一标识**一次观测** |
 | `recorder_instance_id` | 录制进程每次启动生成的 UUID |
 | `connection_instance_id` | 每次建立连接生成的 UUID，跨进程、跨重启、跨并发连接唯一；REST 记录为空 |
 | `sid`、`source_seq` | 订阅与源序号，只在同一 `connection_instance_id` 内有意义，REST 记录为空 |
-| `raw_sha256`、`raw_ref` | 原文摘要与段内位置 |
+| `raw_sha256`、`raw_ref` | 原文摘要与段内位置。摘要标识**内容**，不标识观测 |
 | `quality_flags` | 质量标志集合 |
 
 时间统一为 UTC 纳秒整数，另存源精度与源时区。缺失的源时间记空值，不用接收时间顶替。
@@ -58,6 +58,8 @@
 | V3 未知 | 其余全部 | 空 | 仅探索，查询默认不返回 |
 
 `complete_at` 是该事实**最后一个必需输入**变为可读的时刻。单文件事实即该文件；多文件批次取全部必需文件的最大值，缺一个则整批不可用。
+
+必需集合在采集前按来源、模型、预测范围定义（`batch_requirement`），不从实际收到的文件推断。长度与声明不符或格式残缺的文件视为未收到。`complete_at` 为空时省去首项的规则只适用于单帧，不适用于多文件批次。齐套后内容又变的文件单独标出，不与旧文件自动混用。
 
 V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用最大值会让所有样本不可见；反过来，把下载时间改写成历史时刻则是伪造。因此下载时间只存 `backfilled_at`。
 
@@ -81,18 +83,21 @@ V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用�
 
 | 数据 | 键 | 同键不同内容 |
 |---|---|---|
+| 任一观测 | `(recorder_instance_id, ingest_seq)` | 不可能，由单写者保证 |
 | 原始帧 | `(source, environment, connection_instance_id, sid, source_seq)` | 冲突表，该订阅失效 |
-| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 冲突表，阻断该市场认证 |
+| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 整笔隔离，不进事实表，全部证据进冲突表，阻断相关市场认证 |
 | 逐笔证据 | `(逐笔事实键, raw_sha256, raw_ref)` | — |
 | 合约定义版本 | `(environment, ticker, definition_sha256)` | 不可能，内容即键 |
 | 合约观测 | `(environment, ticker, observed_at, ingest_seq)` | 正常，按时间追加 |
 | 外部数据 | `(entity, valid_time, run_id, revision)` | 冲突表 |
 
+REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收到一次、回补一次，是两次观测、两档可见性，内容只存一份，业务事实只计一次。
+
 绝不按价格、数量、时间去重。
 
 **连接命名空间。** 两条连接都从 `sid=1`、`source_seq=1` 开始是常态，不构成重复。旧连接的迟到帧带旧的 `connection_instance_id`，只写入原始层与隔离表，不进入当前簿。冗余连接之间可以用 `(market, clock, 同 clock 内次序)` 做**对齐比较**，但不据此删除任何一条原始帧。
 
-**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比 `price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
+**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比市场、`price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
 
 ## 6. 合约：定义、模板、观测
 

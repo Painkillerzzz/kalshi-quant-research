@@ -1,0 +1,85 @@
+"""合成夹具与本机模拟服务器。"""
+
+import contextlib
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
+
+
+@contextlib.contextmanager
+def http_server(respond):
+    """respond(path, params, n) -> (status, headers, body)。产出 (端口, 收到的请求列表)。"""
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urlsplit(self.path)
+            seen.append((self.command, u.path, dict(parse_qsl(u.query)), dict(self.headers)))
+            status, headers, body = respond(u.path.removeprefix("/trade-api/v2"), dict(parse_qsl(u.query)), len(seen))
+            data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    try:
+        yield s.server_port, seen
+    finally:
+        s.shutdown()
+        s.server_close()
+
+
+def market(ticker, **kw):
+    return {"ticker": ticker, "event_ticker": "SYN-E", "market_type": "binary", "close_time": "2030-01-01T15:00:00Z",
+            "floor_strike": 60000, "status": "active", "open_interest_fp": "1.00", **kw}
+
+
+class Tape:
+    """按相对秒构造原始记录。"""
+
+    def __init__(self):
+        self.rows = []
+
+    def add(self, t, kind, conn="c1", **kw):
+        n = len(self.rows)
+        rec = {"kind": kind, "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": conn,
+               "received_at_ns": int(t * 10**9), "ingest_seq": n, "raw_ref": f"t:{n}", **kw}
+        self.rows.append(rec)
+        return rec
+
+    def open(self, t, conn="c1", sid=1):
+        self.add(t, "ws_open", conn)
+        self.frame(t, {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": sid}}, conn)
+
+    def frame(self, t, msg, conn="c1"):
+        from kqr.core.canonical import sha256
+
+        raw = msg if isinstance(msg, str) else json.dumps(msg)
+        return self.add(t, "ws_frame", conn, raw=raw, raw_sha256=sha256(raw))
+
+    def snap(self, t, seq, m, conn="c1", sid=1, yes=(("0.4000", "10.00"),)):
+        return self.frame(t, snapshot(seq, m, sid, yes), conn)
+
+    def delta(self, t, seq, m, conn="c1", sid=1, d="1.00"):
+        return self.frame(t, delta(seq, m, sid, d), conn)
+
+
+def snapshot(seq, m, sid=1, yes=(("0.4000", "10.00"),)):
+    body = {"market_ticker": m, "market_id": "", "clock": seq}
+    if yes:
+        body["yes_dollars_fp"] = [list(x) for x in yes]
+    return {"type": "orderbook_snapshot", "sid": sid, "seq": seq, "msg": body}
+
+
+def delta(seq, m, sid=1, d="1.00"):
+    return {"type": "orderbook_delta", "sid": sid, "seq": seq,
+            "msg": {"market_ticker": m, "market_id": "", "clock": seq, "price_dollars": "0.4000", "delta_fp": d, "side": "yes"}}

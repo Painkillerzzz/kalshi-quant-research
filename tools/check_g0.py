@@ -59,6 +59,7 @@ def schemas() -> None:
         "contract_observations": "contract_observation",
         "forecast_runs": "forecast_run",
         "envelopes": "envelope",
+        "batch_requirements": "batch_requirement",
         "trade_evidence": "trade_evidence",
         "quality_intervals": "quality_interval",
         "ledger_entries": "ledger_entry",
@@ -80,7 +81,10 @@ def expected_available(r: dict):
 
 def visibility() -> None:
     """D4、N10：按档位各用各的公式；仅有 Last-Modified 的批次永不可见。"""
-    runs, envelopes = example("forecast_runs"), {e["raw_sha256"]: e for e in example("envelopes")}
+    runs, rows = example("forecast_runs"), example("envelopes")
+    envelopes = {(e["recorder_instance_id"], e["ingest_seq"]): e for e in rows}
+    check(len(envelopes) == len(rows), "观测标识重复")
+    needed = {b["required_set_id"]: set(b["names"]) for b in example("batch_requirements")}
     day = runs[0]["initialized_at_ns"] - 6 * 3600 * 10**9
 
     def as_of(run_id: str, h: int, m: int):
@@ -94,19 +98,27 @@ def visibility() -> None:
     for r in runs:
         ready = [i["readable_at_ns"] for i in r["required_inputs"]]
         check(r["complete_at_ns"] == (max(ready) if all(ready) else None), f"{r['run_id']} complete_at 不是最后必需输入")
-        e = envelopes.get(r["envelope_raw_sha256"])
+        names = [i["name"] for i in r["required_inputs"]]
+        check(len(names) == len(set(names)) and set(names) == needed.get(r["required_set_id"]), f"{r['run_id']} 未按预定义集合齐套")
+        e = envelopes.get((r["recorder_instance_id"], r["ingest_seq"]))
+        check(e is not None and e["raw_sha256"] == r["envelope_raw_sha256"], f"{r['run_id']} 原文摘要不符")
         shared = "environment source entity_key retrieval_mode complete_at_ns publication_evidence received_at_ns backfilled_at_ns processed_at_ns available_at_ns visibility_tier".split()
         check(e is not None and all(e[k] == r[k] for k in shared), f"{r['run_id']} 与信封不一致")
     for r in [*runs, *envelopes.values()]:
         check(r["available_at_ns"] == expected_available(r), "available_at 与档位公式不符")
 
+    # G1-01：同字节的前向与回补是两次观测，回补不改变前向结论
+    twins = [r for r in runs if r["envelope_raw_sha256"] == runs[0]["envelope_raw_sha256"]]
+    check([t["visibility_tier"] for t in twins] == ["V1", "V3"] and len({(t["recorder_instance_id"], t["ingest_seq"]) for t in twins}) == 2, "同字节双观测不符")
+
     # 反向用例：模式必须拒绝这些改写
-    v, by_id = validator("forecast_run"), {r["run_id"]: r for r in runs}
+    v, by_id = validator("forecast_run"), {r["run_id"]: r for r in reversed(runs)}  # 同批次取首条
     bad = {
         "V3 带可用时间": ("BACKFILL-LASTMOD-ONLY", {"available_at_ns": 1}),
         "V2 无证据": ("BACKFILL-PROVED", {"publication_evidence": None}),
         "V2 零延迟": ("BACKFILL-PROVED", {"publication_evidence": {"kind": "source_publication_log", "ref": "x", "conservative_delay_ns": 0}}),
         "V2 以 Last-Modified 为证据": ("BACKFILL-PROVED", {"publication_evidence": {"kind": "object_last_modified", "ref": "x", "conservative_delay_ns": 1}}),
+        "V1 批次缺完整时刻": ("FORWARD", {"complete_at_ns": None}),
         "回补冒充 V1": ("BACKFILL-PROVED", {"visibility_tier": "V1"}),
     }
     for name, (rid, patch) in bad.items():
@@ -150,7 +162,7 @@ def namespaces() -> None:
     trades = example("trade_evidence")
     facts: dict = {}
     for t in trades:
-        body = tuple(t[k] for k in ("yes_price_e4", "count_e2", "taker_outcome_side", "is_block_trade", "trade_time_ms"))
+        body = tuple(t[k] for k in ("market_ticker", "yes_price_e4", "count_e2", "taker_outcome_side", "is_block_trade", "trade_time_ms"))
         key = (t["venue"], t["environment"], t["trade_id"])
         check(facts.setdefault(key, body) == body, "同一成交内容冲突")
     check((len(trades), len(facts)) == (3, 2), "D3 应为三条证据、两笔成交")

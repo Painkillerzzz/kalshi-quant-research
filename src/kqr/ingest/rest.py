@@ -1,0 +1,185 @@
+"""只读 REST 客户端与分页。只有 get，不跟随重定向，主机写在代码里。"""
+
+import http.client
+import random
+import re
+import ssl
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlencode
+
+from kqr.core.canonical import loads
+from kqr.ingest.scopes import ScopeRefused, require_read_only
+
+PREFIX = "/trade-api/v2"
+HOSTS = {"prod": "external-api-read.kalshi.com", "demo": "external-api-read.demo.kalshi.co"}
+
+_T = r"[A-Za-z0-9_.-]+"
+# read 权限也能读到余额、仓位与订单，所以除主机外还限制路径。响应会落盘，此处只放公开数据。
+PUBLIC_PATHS = re.compile(
+    rf"/exchange/(status|schedule)|/series(/fee_changes|/{_T})?|/events(/fee_changes|/{_T})?|/markets(/trades|/{_T}|/{_T}/orderbook)?"
+    rf"|/series/{_T}/markets/{_T}/candlesticks|/historical/(cutoff|markets|trades)|/historical/markets/{_T}(/candlesticks)?"
+)
+KEYS_PATH = "/api_keys"  # 响应含账户信息，只供启动时判定权限，不返回给调用方，也不落盘
+
+
+class RequestRefused(RuntimeError):
+    """请求违反只读约束，或服务端要求转往他处。"""
+
+
+class RequestFailed(RuntimeError):
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class PaginationError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    environment: str
+    loopback_port: int | None = None
+
+    def __post_init__(self):
+        if self.environment == "synthetic":
+            if self.loopback_port is None:
+                raise RequestRefused("合成环境必须给出回环端口")
+        elif self.environment not in HOSTS or self.loopback_port is not None:
+            raise RequestRefused("环境不在白名单，或试图改写其主机")
+
+    def connect(self, timeout: float) -> http.client.HTTPConnection:
+        if self.environment == "synthetic":
+            return http.client.HTTPConnection("127.0.0.1", self.loopback_port, timeout=timeout)
+        return http.client.HTTPSConnection(HOSTS[self.environment], timeout=timeout, context=ssl.create_default_context())
+
+
+@dataclass(frozen=True)
+class Response:
+    path: str
+    params: dict
+    text: str
+    received_at_ns: int
+
+    def json(self):
+        return loads(self.text)
+
+
+@dataclass
+class ReadClient:
+    endpoint: Endpoint
+    auth_headers: Callable[[str], dict] | None = field(default=None, repr=False)
+    max_attempts: int = 5
+    base_delay_s: float = 0.5
+    max_delay_s: float = 60.0
+    timeout_s: float = 10.0
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
+    clock: Callable[[], int] = field(default=time.time_ns, repr=False)
+
+    def get(self, path: str, params: dict | None = None) -> Response:
+        if not PUBLIC_PATHS.fullmatch(path) or "/." in path:
+            raise RequestRefused("路径不在公开数据白名单")
+        return self._get(path, params)
+
+    def require_read_only(self, own_key_id: str) -> None:
+        """认证启动前调用。请求失败或证明不完整一律拒绝。"""
+        try:
+            payload = self._get(KEYS_PATH, None).json()
+        except (RequestFailed, ValueError):
+            raise ScopeRefused("无法取得权限证明") from None
+        require_read_only(payload, own_key_id)
+
+    def _get(self, path: str, params: dict | None) -> Response:
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        target = PREFIX + path + ("?" + urlencode(params) if params else "")
+        for attempt in range(1, self.max_attempts + 1):
+            status, retry_after, body = self._once(target, path)
+            if status == 200:
+                try:
+                    return Response(path, params, body.decode("utf-8"), self.clock())
+                except UnicodeDecodeError:
+                    raise RequestFailed(f"GET {path} 返回非 UTF-8 内容", status) from None
+            if status is not None and 300 <= status < 400:
+                raise RequestRefused(f"GET {path} 返回 {status}，不跟随重定向")
+            if status is not None and status != 429 and status < 500:
+                raise RequestFailed(f"GET {path} 返回 {status}", status)
+            if attempt == self.max_attempts:
+                break
+            self.sleep(self._delay(attempt, retry_after, path))
+        raise RequestFailed(f"GET {path} 重试 {self.max_attempts} 次后仍失败，末次状态 {status or '无响应'}", status)
+
+    def _once(self, target: str, path: str):
+        conn = self.endpoint.connect(self.timeout_s)
+        try:
+            headers = {"Accept": "application/json"}
+            if self.auth_headers:
+                headers |= self.auth_headers(PREFIX + path)
+            conn.request("GET", target, headers=headers)
+            r = conn.getresponse()
+            return r.status, r.getheader("Retry-After"), r.read()
+        except ssl.SSLCertVerificationError:
+            raise RequestRefused(f"GET {path} 证书校验失败") from None
+        except (OSError, http.client.HTTPException):
+            return None, None, b""
+        finally:
+            conn.close()
+
+    def _delay(self, attempt: int, retry_after: str | None, path: str) -> float:
+        backoff = min(self.max_delay_s, self.base_delay_s * 2 ** (attempt - 1)) * random.uniform(0.5, 1)
+        if not retry_after:
+            return backoff
+        try:
+            asked = float(retry_after)
+        except ValueError:
+            try:
+                asked = parsedate_to_datetime(retry_after).timestamp() - self.clock() / 1e9
+            except (ValueError, TypeError):
+                return backoff
+        if asked > self.max_delay_s:  # 不提前重试，交给下一次调度
+            raise RequestFailed(f"GET {path} 被要求等待超过上限", 429)
+        return max(asked, backoff)
+
+
+@dataclass(frozen=True)
+class Page:
+    response: Response
+    items: list
+    checkpoint: dict
+
+
+def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: str, resume: dict | None = None) -> Iterator[Page]:
+    """逐页产出。
+
+    服务端会把损坏的游标静默当成第一页，所以首条主键重现、游标重复、整页无新内容都视为错误。
+    续传时重放最后一页，并要求该页仍含当时的首条，否则游标已失效。
+    """
+    cursor = resume["cursor"] if resume else None
+    first = resume["first_key"] if resume else None
+    replay = resume["page_key"] if resume else None
+    seen_cursors, previous = set(), set()
+    while True:
+        r = client.get(path, {**params, "cursor": cursor})
+        body = r.json()
+        if not isinstance(body, dict) or not isinstance(body.get(items), list):
+            raise PaginationError(f"{path} 响应缺少 {items}")
+        rows = body[items]
+        keys = [row[key] for row in rows]
+        if replay is not None and replay not in keys:
+            raise PaginationError(f"{path} 续传页与检查点不符，游标可能已失效")
+        if cursor and first is not None and first in keys:
+            raise PaginationError(f"{path} 首条主键重现，游标可能已损坏")
+        if keys and set(keys) <= previous:
+            raise PaginationError(f"{path} 整页重复")
+        if first is None and keys:
+            first = keys[0]
+        yield Page(r, rows, {"cursor": cursor, "first_key": first, "page_key": keys[0] if keys else None})
+        nxt = body.get("cursor") or None
+        if nxt is None:
+            return
+        if nxt in seen_cursors or nxt == cursor:
+            raise PaginationError(f"{path} 游标重复")
+        seen_cursors.add(nxt)
+        previous, cursor, replay = set(keys), nxt, None
