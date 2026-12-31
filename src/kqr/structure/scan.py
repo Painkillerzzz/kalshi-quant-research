@@ -10,7 +10,6 @@
 
 from collections import Counter
 from dataclasses import asdict, fields, is_dataclass
-from decimal import Decimal
 from fractions import Fraction
 from itertools import product
 from math import lcm
@@ -18,17 +17,18 @@ from typing import Literal, get_args, get_origin, get_type_hints
 
 from kqr.book.types import Book
 from kqr.catalog.contracts import as_row
-from kqr.catalog.types import ROUNDING_RULE, Contract, ContractDefinition, FeeVersion, PriceRange
+from kqr.catalog.types import Contract, ContractDefinition, FeeVersion, PriceRange
 from kqr.core.canonical import digest
 from kqr.core.strict import _fits
 from kqr.core.visibility import Answer, _instant
+from kqr.ledger.fees import terms_from_version
+from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, sale_proceeds, take
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
 NEEDS = {"less": (False, True), "less_or_equal": (False, True), "greater": (True, False), "greater_or_equal": (True, False), "between": (True, True)}
-TAKER_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees"}  # taker 一侧公式相同
 NOT_FEE_CONTENT = {"fee_version_id", "effective_from_ns", "effective_to_ns", "account_precision_e6", "status", "status_reason"}
 
 
@@ -89,8 +89,9 @@ def _contract_problem(ticker: str, c: Contract) -> str | None:
     return None
 
 
-def _taker_rate(fee: FeeVersion) -> Decimal:
-    return Decimal(fee.taker_coefficient) * Decimal(fee.multiplier)
+def _terms(fee: FeeVersion, precisions: tuple[int, ...]) -> FeeTerms:
+    """转为账户内核的费率。精度不属于费率内容，账户类别未确认时逐个候选另行代入。"""
+    return terms_from_version(fee, precisions[0] if fee.account_precision_e6 is None else fee.account_precision_e6)
 
 
 def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisions: tuple[int, ...]) -> str | None:
@@ -103,8 +104,9 @@ def _fee_problem(d: ContractDefinition, answer: Answer | None, now: int, precisi
         return "fee_scope_mismatch"
     if fee.effective_from_ns > now or fee.effective_to_ns is not None and now >= fee.effective_to_ns:
         return "fee_not_in_effect"
-    # 费率不小于 1 时单位成本不随价格单调，成本上界不成立
-    if fee.fee_type not in TAKER_FEE_TYPES or fee.rounding_rule != ROUNDING_RULE or not 0 <= _taker_rate(fee) < 1:
+    try:
+        _terms(fee, precisions)
+    except (ValueError, ArithmeticError):  # 类型、舍入规则或数值不受支持，由账户内核判定；费率须在 [0, 1)
         return "fee_unsupported"
     if fee.account_precision_e6 is not None and fee.account_precision_e6 not in precisions:
         return "fee_precision_mismatch"
@@ -148,9 +150,9 @@ def _book_problem(d: ContractDefinition, answer: Answer | None, now: int) -> str
 class _Leg:
     """一条买入腿：自己这一边的买入阶梯，与撤出时可卖给的阶梯。NO 的价格在此处换算一次，只用于记成本。"""
 
-    def __init__(self, definition, side, book, rate, precisions):
+    def __init__(self, definition, side, book, terms, precisions):
         self.ticker, self.side, self.step = definition.ticker, side, definition.count_step_e2
-        self._rate, self._precisions, self._costs, self._exits = rate, precisions, {}, {}
+        self._terms, self._precisions, self._costs, self._exits = terms, precisions, {}, {}
         ranges = definition.price_ranges
         entry, leave = (book.asks, book.bids) if side == "yes" else (book.bids, book.asks)
 
@@ -173,7 +175,7 @@ class _Leg:
 
     def cost(self, count):
         if count not in self._costs:
-            self._costs[count] = buy_cost(take(self.levels, count), self._rate, self._precisions, self.step)
+            self._costs[count] = buy_cost(take(self.levels, count), self._terms, self._precisions, self.step)
         return self._costs[count]
 
     def sell(self, count, scenario) -> tuple[int, int]:
@@ -182,7 +184,7 @@ class _Leg:
         if key not in self._exits:
             levels = self.exits[scenario]
             sold = min(count, sum(n for _, n in levels))
-            self._exits[key] = (sale_proceeds(take(levels, sold), self._rate, self._precisions), count - sold)
+            self._exits[key] = (sale_proceeds(take(levels, sold), self._terms, self._precisions), count - sold)
         return self._exits[key]
 
 
@@ -354,7 +356,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         inputs[t] = {
             "definition_sha256": d.definition_sha256, "definition_evidence_id": contract.evidence_id, "definition_available_at_ns": contract.available_at_ns,
             "book_evidence_id": book.evidence_id, "book_available_at_ns": book.available_at_ns,
-            "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": format(_taker_rate(version), "f"),
+            "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": _terms(version, precisions_e6).taker_rate,
             "fee_status": version.status, "fee_status_reason": version.status_reason, "fee_source": version.evidence_url,
             "fee_evidence_id": fee.evidence_id, "fee_available_at_ns": fee.available_at_ns,
         }  # fmt: skip
@@ -377,7 +379,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         for i, side in picked:
             if (i, side) not in legs:
                 d = definitions[i]
-                legs[i, side] = _Leg(d, side, books[d.ticker].value, inputs[d.ticker]["taker_rate"], precisions_e6)
+                legs[i, side] = _Leg(d, side, books[d.ticker].value, _terms(fees[d.ticker].value, precisions_e6), precisions_e6)
         picked_legs = [legs[p] for p in picked]
         basket, scenario = (_Basket(picked_legs, payouts, kinds) for kinds in (proven, proven | assumed))
         sizes = basket.sizes()
