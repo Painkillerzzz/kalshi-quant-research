@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 import pytest
 
+from kqr.book.types import Book
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, Submission, Tier
 
 
@@ -130,3 +131,30 @@ def test_只影响策略的内容不能作为事件投递(kind):
     """G4-RPL-02。K 线只能经可见性查询取得，不存在按事件提前送达的途径。"""
     with pytest.raises(ValueError):
         event(kind=kind)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("text", ["NaN", "sNaN", "Infinity", "-Infinity"])
+def test_非有限的十进制数被拒绝(entry, text):
+    """G4-RPL-03。直接放在映射里与包在冻结外壳里都要拒绝。"""
+    for payload in ({"yes_price": Decimal(text)}, Shell((Decimal(text),))):
+        with pytest.raises(ValueError):
+            ENTRIES[entry](payload)
+
+
+def test_有效盘口原样往返且与原始字典脱钩():
+    """G4-RPL-03。盘口载荷统一为 kqr.book.types.Book：各档为有序元组，不接受映射。"""
+    raw = {5400: 200, 5600: 300}
+    book = Book(((5000, 1000),), tuple(sorted(raw.items())), 1, 1, None, "snap", "lane")
+    e = event(payload=book)
+    raw[5400] = 9
+    assert e.payload == book and e.payload.asks == ((5400, 200), (5600, 300))
+    with pytest.raises(TypeError):
+        event(payload=Book({5000: 1000}, raw, 1, 1, None, "snap", "lane"))
+
+
+def test_延迟倍数放大本方各段延迟而不动行情():
+    lat = LatencyModel(compute_ns=1, send_ns=2, report_ns=3, jitter_ns=4, feed_stress_ns=5)
+    assert lat.scaled(2) == LatencyModel(compute_ns=2, send_ns=4, report_ns=6, jitter_ns=8, feed_stress_ns=5)
+    with pytest.raises(ValueError):
+        lat.scaled(0)

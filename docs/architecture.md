@@ -75,6 +75,7 @@ src/kqr/
   ingest/      REST、WS、段文件、检查点
   external/    weather/、index/
   standard/    建簿、去重、可见性
+  models/      概率模型接口与各模型，只依赖 core
   sim/         事件排序、撮合
   ledger/      费用、预留、分录、恒等式、结算
   research/    实验登记、评估
@@ -82,7 +83,7 @@ src/kqr/
 tests/         仅合成夹具
 ```
 
-依赖方向单向：`core ← catalog ← ingest`，`core ← standard ← sim ← ledger ← research`。`ingest` 不得被 `sim`、`research` 导入，由测试强制。
+依赖方向单向：`core ← catalog ← ingest`，`core ← standard ← sim ← ledger ← research`，`core ← models ← research`。模型接口不放在 `research/`，否则回放与策略要反向依赖它。`ingest` 不得被 `sim`、`research` 导入，由测试强制。
 
 ## 5. 存储
 
