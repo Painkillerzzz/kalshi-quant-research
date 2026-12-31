@@ -397,6 +397,7 @@ def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precision
             "fee_version_id": version.fee_version_id, "definition_fee_version_id": d.fee_version_id, "taker_rate": _terms(version, precisions_e6).taker_rate,
             "fee_status": version.status, "fee_status_reason": version.status_reason, "fee_source": version.evidence_url,
             "fee_evidence_id": fee.evidence_id, "fee_available_at_ns": fee.available_at_ns,
+            "fee_effective_to_ns": version.effective_to_ns,
         }  # fmt: skip
 
     legs = {}
@@ -430,6 +431,8 @@ def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precision
             doubts.append("fee_unverified")
         if any(x["fee_version_id"] != x["definition_fee_version_id"] for x in head["legs"]):
             doubts.append("fee_version_changed")  # 合约留档之后费率变过，或当时没有查到：可以计算，不得认证
+        if any(x["fee_effective_to_ns"] is not None for x in head["legs"]):
+            doubts.append("fee_change_scheduled")  # 成交可能拖过生效时刻而按新费率收，费用上界只对现行费率成立
         report["baskets"].append(head | {"hypothetical": hypothetical} | _judge(basket, scenario, sizes, max(precisions_e6), doubts))
     report["counts"] = dict(sorted(Counter(b["verdict"] for b in report["baskets"]).items()))
     return report
