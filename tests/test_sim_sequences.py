@@ -44,6 +44,10 @@ def run(names, model, tail=()):
     v.on_submission(LIVE, 3)
     reports, public, used = [], {"yes": dict(OPENING[1]), "no": dict(OPENING[0])}, Counter()
     for name in (*names, *tail):
+        if name == "time":
+            reports += v.on_time(AT)
+            assert v.on_time(AT) == () and (v.next_deadline_ns() or AT + 1) > AT
+            continue
         step = STEPS[name]
         if isinstance(step, Event):
             reports += v.on_event(step, AT)
@@ -106,3 +110,11 @@ def test_请求排在同刻事件各前缀之后的试算与逐一实际执行�
                 real.on_event(e, AT)
             fills = [r.body for r in real.on_submission(sub, AT) if isinstance(r.body, Fill)]
             assert score == value(fills, sub.body.outcome_side), (sub.request_id, n)
+
+
+def test_到期调用插在同刻任何位置都不改变结果_重复调用不再给回报():
+    for names in list(permutations(STEPS))[::20]:
+        plain = sorted(map(repr, run(names, FillModel())[1]))
+        for n in range(len(names) + 1):
+            timed = [*names[:n], "time", *names[n:]]
+            assert sorted(map(repr, run(timed, FillModel())[1])) == plain

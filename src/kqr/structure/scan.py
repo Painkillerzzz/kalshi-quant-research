@@ -2,7 +2,7 @@
 
 候选只由结算状态矩阵决定：在通常刻度的每个状态下都有兑付、且去掉任何一腿都会降低最低兑付的买入组合。
 结论分三档：
-  arbitrage       每个未被已核验证据排除的结算情形与执行路径，在费用上界下净额都为正
+  arbitrage       每个未被已核验证据排除的结算情形与执行路径，按限价与费用上界计价的净额都为正
   relative_value  通常刻度下净额为正，但至少有一种情形或路径不为正，逐项列在 blocking
   no_edge         通常刻度下净额就不为正
 扫描没有任何下单入口，结论也不是收益。各组合共享同一份深度，不可相加。
@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from fractions import Fraction
 from itertools import product
-from math import lcm
+from math import gcd, lcm
 from typing import Literal, get_args, get_origin, get_type_hints
 
 from kqr.book.types import Book
@@ -179,6 +179,7 @@ class _Leg:
         self.ticker, self.side, self.step = definition.ticker, side, definition.count_step_e2
         self._terms, self._precisions, self._costs, self._exits = terms, precisions, {}, {}
         ranges = definition.price_ranges
+        self.tick = gcd(ONE_E4, *(x for r in ranges for x in (r.start_e4, r.step_e4)))  # 两边价格都是它的倍数
         entry, leave = (book.asks, book.bids) if side == "yes" else (book.bids, book.asks)
 
         def own(p):
@@ -200,7 +201,7 @@ class _Leg:
 
     def cost(self, count):
         if count not in self._costs:
-            self._costs[count] = buy_cost(take(self.levels, count), self._terms, self._precisions, self.step)
+            self._costs[count] = buy_cost(take(self.levels, count), self._terms, self._precisions, self.step, self.tick)
         return self._costs[count]
 
     def sell(self, count, scenario) -> tuple[int, int]:
@@ -232,7 +233,7 @@ class _Basket:
     def path_floor(self, size, basis, slack) -> int:
         """任一部分成交后不能撤出、只能持有到结算的最低净额。
 
-        兑付下限是各腿数量的线性函数的最小值，成本除舍入外为凸函数，故净额为凹，最小值在“各腿全成或不成”的顶点；
+        兑付下限是各腿数量的线性函数的最小值，成本除舍入外为凸函数（按限价计时为线性），故净额为凹，最小值在“各腿全成或不成”的顶点；
         slack 覆盖顶点之间的舍入差。
         """
         vertices = (v for v in product((0, size), repeat=len(self.legs)) if any(v))

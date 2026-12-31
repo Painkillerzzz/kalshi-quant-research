@@ -6,10 +6,11 @@ models 只依赖 core，所以这里不导入上游类型：合约为 kqr.catalo
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Protocol
 
+from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.core.visibility import Answer
 from kqr.models.interface import Label as MarketLabel
@@ -32,24 +33,44 @@ NAME = re.compile(r"[A-Za-z0-9_.-]+")
 @dataclass(frozen=True)
 @strict
 class Product:
-    """一种预报产品及其时效步长。误差分布随两者改变，训练与预测都只在同一产品内进行。"""
+    """一站所用的一种预报产品。误差分布随其中任何一项改变，训练与预测都只在同一产品内进行。
+
+    来源不写明模型版本，所以版本由研究者登记名称与适用的初始化时刻 [first_init_ns, until_init_ns)。
+    """
 
     source: str
     model: str
+    version: str
+    first_init_ns: int
+    until_init_ns: int | None  # 尚未停用时为空
+    grid_point: tuple[str, str]
     step_ns: int
+    last_lead_ns: int  # 时效从 0 起，到此为止
 
     def __post_init__(self):
-        if not NAME.fullmatch(self.source) or not NAME.fullmatch(self.model) or self.step_ns < 1:
-            raise ValueError("产品名称或步长不合法")
+        if not all(NAME.fullmatch(x) for x in (self.source, self.model, self.version)):
+            raise ValueError("产品名称不合法")
+        if self.first_init_ns < 0 or (self.until_init_ns is not None and self.until_init_ns <= self.first_init_ns):
+            raise ValueError("适用时段不合法")
+        if self.step_ns < 1 or self.last_lead_ns < self.step_ns or self.last_lead_ns % self.step_ns:
+            raise ValueError("时效步长或范围不合法")
 
     @property
     def key(self) -> str:
-        return f"{self.source}:{self.model}:{self.step_ns}"
+        """不含停用时刻: 它在事后才登记，不应使已有样本失效。"""
+        full = digest({k: v for k, v in asdict(self).items() if k != "until_init_ns"})
+        return f"{self.source}:{self.model}:{self.version}:{full[:16]}"
 
     def made(self, run) -> bool:
-        """批次全部相邻时效的间隔都须等于声明的步长。只有一个时效时无从判断，按不符处理。"""
-        times = [v.valid_time_ns for v in run.values]
-        return (run.source, run.model) == (self.source, self.model) and {b - a for a, b in zip(times, times[1:])} == {self.step_ns}
+        """批次的来源、网格、适用时段与全部时效都须与声明一致。"""
+        init = run.initialized_at_ns
+        leads = tuple(v.valid_time_ns - init for v in run.values)
+        return (
+            (run.source, run.model, run.grid_point) == (self.source, self.model, self.grid_point)
+            and self.first_init_ns <= init
+            and (self.until_init_ns is None or init < self.until_init_ns)
+            and leads == tuple(range(0, self.last_lead_ns + 1, self.step_ns))
+        )
 
 
 RULE_FIELDS = ("station", "standard_utc_offset_s", "unit", "day_boundary", "regime")  # 日最高温规则特有的结构
@@ -100,11 +121,17 @@ def event(answers: Sequence[Answer]) -> Event:
 def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2") -> core.Features | core.Absent:  # fmt: skip
     """读到的批次有一个不属于 product 即放弃，不挑选。
 
-    只读仍可使用的批次，逐时回放因此不随历史变长而变慢。窗口内一个也没有时才读全部，以便如实给出原因。
+    只读仍可使用的批次，逐时回放因此不随历史变长而变慢。窗口内一个也没有时逐次加倍回看，找到为止，以便如实给出原因。
+    声明的版本启用之前的批次属于别的版本，不读。
     """
     start, end = climate_day(station, day)
-    recent = query.forecasts_as_of(environment, station.code, decision_ns, since_ns=decision_ns - core.MAX_RUN_AGE, min_tier=min_tier)
-    found = recent or query.forecasts_as_of(environment, station.code, decision_ns, min_tier=min_tier)
+    found, back = (), core.MAX_RUN_AGE
+    while not found:
+        since = max(decision_ns - back, product.first_init_ns)
+        found = query.forecasts_as_of(environment, station.code, decision_ns, since_ns=since, min_tier=min_tier)
+        if since == product.first_init_ns:
+            break
+        back *= 2
     first = min(start, civil_day(station, day)[0])
     seen = query.observations_as_of(environment, station.code, first, end, decision_ns, min_tier=min_tier)
     for key, a, at in [*((k, a, a.value.initialized_at_ns) for k, a in found if a.ok), *((k, a, a.value.observed_at_ns) for k, a in seen if a.ok)]:

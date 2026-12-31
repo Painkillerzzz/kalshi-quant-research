@@ -131,6 +131,7 @@ class _Watch:
 
     def __init__(self, at: float):
         self.newest, self.waited, self.blocked, self.silent, self.timeouts = at, 0.0, 0.0, 0.0, 0
+        self.behind = False  # 已提示积压、尚未追上。只属于本次连接：换了连接，旧缓冲就再也读不到
 
     def received(self, started: float, waited: float, *, timed_out: bool) -> None:
         self.timeouts = self.timeouts + 1 if timed_out else 0
@@ -161,7 +162,6 @@ class IndexFeed:
         self._alive: set[str] = set()  # 本次连接已有新数据的各路
         self._latest = dict.fromkeys(self.names, 0)  # 各路已见的最新源时间，跨连接保留
         self._told: set[str] = set()  # 已提示中断、尚未恢复的各路
-        self._behind: set[str] = set()  # 已提示积压、尚未追上的各路
         self._busy = 0.0  # 各路与定时封段累计占用事件循环的秒数；占用期间谁也读不到推送
 
     async def run(self) -> None:
@@ -225,7 +225,7 @@ class IndexFeed:
         params = _subscription(self.channel)
         with self._local():
             note("ws_open", subscription=params, subscription_id=name)
-        reason = "cancelled"
+        reason, frames, longest, watch = "cancelled", 0, 0.0, None
         try:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": params}))
             now = asyncio.get_running_loop().time
@@ -236,14 +236,16 @@ class IndexFeed:
                     raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
                 arrived = now()
                 watch.received(started, arrived - started - (self._busy - busy), timed_out=raw is None)
-                self._report_backlog(name, watch.blocked)
+                frames += raw is not None
                 with self._local():
+                    self._report_backlog(name, watch, note)
                     if raw is not None and self._take(raw, name, note):
                         watch.advanced(arrived)
                     if watch.silent > self.stall_s:
                         raise _Ended("stalled")
                     self.store.flush(unless_within_s=self.flush_interval_s)
                 watch.blocked += self._busy - busy
+                longest = max(longest, self._busy - busy)
         except ConnectionClosed as e:
             reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
             raise
@@ -253,7 +255,10 @@ class IndexFeed:
         finally:
             if not self.store.failed:
                 with self._local():
-                    note("ws_close", reason=reason)
+                    if watch and watch.behind:
+                        note("ws_backlog", subscription_id=name, state="lost")
+                        _notice("capture_backlog_lost", name, "积压未读完，连接已结束，未读的推送可能已丢")
+                    note("ws_close", reason=reason, frames=frames, longest_block_ms=round(longest * 1000))  # 帧数供离线核对收到与留存是否一致
                     self.store.flush()
 
     def _take(self, raw: str | bytes, name: str, note: Callable) -> bool:
@@ -272,12 +277,14 @@ class IndexFeed:
             _notice("capture_resumed", name, "已恢复")
         return True
 
-    def _report_backlog(self, name: str, blocked_s: float) -> None:
-        if blocked_s > self.stall_s and name not in self._behind:
-            self._behind.add(name)
+    def _report_backlog(self, name: str, watch: _Watch, note: Callable) -> None:
+        if watch.blocked > self.stall_s and not watch.behind:
+            watch.behind = True
+            note("ws_backlog", subscription_id=name, state="started")
             _notice("capture_backlogged", name, "本机处理或写盘跟不上推送，连接保持")
-        elif not blocked_s and name in self._behind:
-            self._behind.discard(name)
+        elif not watch.blocked and watch.behind:
+            watch.behind = False
+            note("ws_backlog", subscription_id=name, state="ended")
             _notice("capture_caught_up", name, "积压已读完")
 
 
