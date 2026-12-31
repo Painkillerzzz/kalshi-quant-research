@@ -6,9 +6,11 @@
 内容按摘要复用，观测按 (recorder_instance_id, ingest_seq) 唯一：同样的字节收到两次就是两次观测。
 """
 
+import contextlib
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -57,20 +59,63 @@ def read_regular(path: Path) -> bytes:
         return f.read()
 
 
-def own_directory(path: Path) -> None:
-    """原始数据只许所有者进入：不存在则以 0700 新建，已有而过宽的先收紧，不能确认的一律拒绝。须在写入任何数据之前调用。
+PARTS = ("open", "sealed", "adopted", "damaged", "blobs")
+_STORE_FILES = re.compile(r"writer\.lock|compact\.lock|manifest\.sqlite3(-wal|-shm|-journal)?")
+_BACKUP_FILES = re.compile(r"manifest-\d+\.sqlite3(-wal|-shm|-journal)?|backup-\d+\.json|[0-9a-f-]{36}\.tmp")
+_MEMBERS = re.compile(r"[0-9a-f]{64}(\.jsonl(\.xz)?)?|[0-9a-f-]{36}-\d+\.jsonl|[0-9a-f-]{36}\.(tmp|packing)")
 
-    只收紧空目录与本系统的目录（含 sealed/），避免路径填错时改动别处的权限。最外层挡住之后，里面的文件他人都读不到。
+
+def own_directory(path: Path, *, backup: bool = False) -> None:
+    """确认或新建只许所有者进入的目录。先只读核对，全部符合才动手；须在写入任何数据之前调用。
+
+    已有的非空目录须认得出是本系统的：子目录与文件类型都对、属于当前用户、没有链接，并且有本系统的标志文件，或除本系统的成员外别无他物。
+    认不出的一律拒绝，不论权限宽窄，也不改动它。认得出的目录里若有别的文件，不碰。
     """
+    mine = _BACKUP_FILES if backup else _STORE_FILES
+    sign = re.compile(r"backup-\d+\.json") if backup else re.compile(r"writer\.lock|manifest\.sqlite3")
+    if os.path.lexists(path):
+        top = path.lstat()
+        if not stat.S_ISDIR(top.st_mode):
+            raise StoreFailed(f"{path} 不是真实目录")
+        if top.st_uid != os.geteuid():
+            raise StoreFailed(f"{path} 不属于当前用户")
+        signed, strange = False, []
+        for p in path.iterdir():
+            s, part, file = p.lstat(), p.name in PARTS, bool(mine.fullmatch(p.name))
+            if not (part or file):
+                strange.append(p.name)
+                continue
+            if not (stat.S_ISDIR(s.st_mode) if part else stat.S_ISREG(s.st_mode)) or s.st_uid != os.geteuid() or file and s.st_nlink != 1:
+                raise StoreFailed(f"{path} 中的 {p.name} 类型不对、是链接，或不属于当前用户；未改动任何内容")
+            signed = signed or bool(sign.fullmatch(p.name))
+        if strange and not (signed and (path / "sealed").is_dir()):
+            raise StoreFailed(f"{path} 不是本系统的目录（其中有 {strange[0][:40]}）；未改动任何内容，请另选空目录或不存在的路径")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not path.is_dir() or path.stat().st_uid != os.geteuid():
-        raise StoreFailed(f"{path} 不是目录，或不属于当前用户")
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
-        if any(path.iterdir()) and not (path / "sealed").is_dir():
-            raise StoreFailed(f"{path} 可被其他用户访问，且不是本系统的数据目录，不改动它；请另选目录或自行改为 700")
         path.chmod(0o700)
         if stat.S_IMODE(path.stat().st_mode) & 0o077:
             raise StoreFailed(f"{path} 所在的文件系统不支持权限控制，不能存放原始数据")
+
+
+def lock_file(path: Path, *, wait: bool = False):
+    """打开锁文件并加锁：不截断，不跟随链接，须是独立的普通文件。已被占用时返回空。"""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        raise StoreFailed(f"{path.name} 无法作为锁文件打开（{type(e).__name__}）") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+        os.close(fd)
+        raise StoreFailed(f"{path.name} 不是独立的普通文件")
+    f = os.fdopen(fd, "r+b")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        f.close()
+        return None
+    except BaseException:
+        f.close()
+        raise
+    return f
 
 
 def private(path, flags) -> int:
@@ -79,11 +124,14 @@ def private(path, flags) -> int:
 
 
 def _tighten(root: Path) -> None:
-    """早期版本写下的子目录与文件也收紧，拷到别处时不再带着宽松的权限。"""
-    for p in root.rglob("*"):
-        mode = stat.S_IMODE(p.lstat().st_mode)
-        if mode & 0o077 and not p.is_symlink():
-            p.chmod(mode & 0o700)
+    """早期版本写下的子目录与文件也收紧，拷到别处时不再带着宽松的权限。只碰认得出的成员，不递归，不跟随链接。持锁后调用。"""
+    members = [root / d for d in PARTS] + [p for p in root.iterdir() if _STORE_FILES.fullmatch(p.name)]
+    members += [p for d in PARTS for p in (root / d).iterdir() if _MEMBERS.fullmatch(p.name)]
+    for p in members:
+        with contextlib.suppress(FileNotFoundError):  # 压缩进程可能恰好换下原文
+            mode = p.lstat().st_mode
+            if stat.S_IMODE(mode) & 0o077 and (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                p.chmod(stat.S_IMODE(mode) & 0o700)
 
 
 def _dump(record: dict) -> bytes:
@@ -145,14 +193,11 @@ class SegmentStore:
         self.recorder_instance_id = str(uuid.uuid4())
         self._config = config or {}
         own_directory(self.root)
-        for d in ("open", "sealed", "adopted", "damaged", "blobs"):
+        self._lock = lock_file(self.root / "writer.lock")
+        if self._lock is None:
+            raise StoreFailed("另一个写进程正在使用该目录")
+        for d in PARTS:
             (self.root / d).mkdir(mode=0o700, exist_ok=True)
-        self._lock = open(self.root / "writer.lock", "w", opener=private)
-        try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._lock.close()
-            raise StoreFailed("另一个写进程正在使用该目录") from None
         _tighten(self.root)
         os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
