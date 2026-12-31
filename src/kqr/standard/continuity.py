@@ -73,7 +73,9 @@ class Continuity:
                 m.enter(max(self.good_ns, self.start_ns), "gap", "unproven_tail", self.good_ref)
             edges = [s for s in m.spans if s[0] < end_ns]
             for (start, state, cause, ref), stop in zip(edges, [s[0] for s in edges[1:]] + [end_ns]):
-                out.append({"market": name, "start_ns": start, "end_ns": stop, "state": state, "cause": cause, "evidence_ref": ref})
+                if stop < self.start_ns:
+                    continue  # 报告时段之前的记录只用来建立状态
+                out.append({"market": name, "start_ns": max(start, self.start_ns), "end_ns": stop, "state": state, "cause": cause, "evidence_ref": ref})
         return out
 
     # ---- 内部 ----
@@ -278,44 +280,82 @@ class Continuity:
 
 
 @dataclass(frozen=True)
-class FrameAudit:
-    kept: list  # 可作证据的帧；完全相同的重复送达只留最早一次
-    conflicts: list  # 同键不同内容的全部帧，任何一条都不能单独作证
+class FrameVerdicts:
+    duplicates: set  # 原样重复送达的帧（最早一次除外）
+    conflicts: set  # 同键不同内容的全部帧，任何一条都不能单独作证
     affected: set  # 受影响的订阅 (connection_instance_id, sid)
 
 
-def audit_frames(records) -> FrameAudit:
-    """原始帧判定，结果与读入顺序无关。键含连接标识，因此不同连接的同 sid 同 seq 互不影响。"""
-    groups, kept = {}, []
-    for rec in records:
-        if rec["kind"] != "ws_frame":
+def ordered(records):
+    """统一成可多次读取、按采集顺序的来源。
+
+    records 可以是任意顺序的集合，也可以是每次调用都重新产出记录的函数；后者用于大数据量，须自带顺序。
+    """
+    if callable(records):
+        return lambda: _increasing(records())
+    rows = sorted(records, key=lambda r: r["ingest_seq"])
+    return lambda: iter(rows)
+
+
+def _increasing(rows):
+    last = None
+    for r in rows:
+        if last is not None and r["ingest_seq"] <= last:
+            raise ValueError("流式来源未按采集顺序给出")
+        last = r["ingest_seq"]
+        yield r
+
+
+def _frame_key(rec: dict) -> tuple | None:
+    """键含连接标识，因此不同连接的同 sid 同 seq 互不影响。无序号的帧返回空，不参与去重。"""
+    if rec["kind"] != "ws_frame":
+        return None
+    try:
+        msg = loads(rec["raw"])
+        sid, seq = msg["sid"], msg["seq"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(sid, int) or not isinstance(seq, int):
+        return None
+    return rec["source"], rec["environment"], rec["connection_instance_id"], sid, seq
+
+
+def judge_frames(source) -> FrameVerdicts:
+    """对全部帧判定重复与冲突，内存只随异常数量增长。
+
+    按采集顺序，序号超过该订阅已见最大值的帧不可能与更早的帧同键。所以第一遍只记下序号未增长的键，
+    第二遍才收集这些键的全部帧。
+    """
+    highest, suspects = {}, set()
+    for rec in source():
+        if (key := _frame_key(rec)) is None:
             continue
-        try:
-            msg = loads(rec["raw"])
-            key = (rec["source"], rec["environment"], rec["connection_instance_id"], msg["sid"], msg["seq"])
-        except (ValueError, KeyError, TypeError):
-            kept.append(rec)  # 无序号的帧不参与去重
-            continue
-        groups.setdefault(key, []).append(rec)
-    conflicts, affected = [], set()
-    for key, rows in groups.items():
-        if len({r["raw_sha256"] for r in rows}) == 1:
-            kept.append(min(rows, key=lambda r: r["ingest_seq"]))
+        stream, seq = key[:4], key[4]
+        if stream in highest and seq <= highest[stream]:
+            suspects.add(key)
         else:
-            conflicts += rows
-            affected.add((key[2], key[3]))
-    order = lambda r: r["ingest_seq"]  # noqa: E731
-    return FrameAudit(sorted(kept, key=order), sorted(conflicts, key=order), affected)
+            highest[stream] = seq
+    duplicates, conflicts, affected = set(), set(), set()
+    if suspects:
+        groups = {}
+        for rec in source():
+            if (key := _frame_key(rec)) in suspects:
+                groups.setdefault(key, []).append((rec["raw_sha256"], rec["raw_ref"]))
+        for key, rows in groups.items():
+            if len({sha for sha, _ in rows}) == 1:
+                duplicates |= {ref for _, ref in rows[1:]}
+            else:
+                conflicts |= {ref for _, ref in rows}
+                affected.add((key[2], key[3]))
+    return FrameVerdicts(duplicates, conflicts, affected)
 
 
 def rebuild(records, markets: list[str], start_ns: int, end_ns: int) -> tuple[list[dict], Continuity]:
     """由已封记录重算质量区间，这是权威结果。先判定帧冲突，再推进状态。"""
-    records = sorted(records, key=lambda r: r["ingest_seq"])
-    audit = audit_frames(records)
-    c = Continuity(markets, start_ns, {r["raw_ref"] for r in audit.conflicts})
-    admitted = {r["raw_ref"] for r in audit.kept} | c.conflicted  # 原样重复的帧按全量结果剔除，与缓存大小无关
-    for rec in records:
-        if rec["kind"] == "ws_frame" and rec["raw_ref"] not in admitted:
-            continue
-        c.feed(rec)
+    source = ordered(records)
+    verdicts = judge_frames(source)
+    c = Continuity(markets, start_ns, verdicts.conflicts)
+    for rec in source():
+        if rec["raw_ref"] not in verdicts.duplicates:
+            c.feed(rec)
     return c.finish(end_ns), c
