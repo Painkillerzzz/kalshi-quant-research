@@ -21,7 +21,7 @@ def plan(**kw):
 
 
 def example(event, t, known, group=None, result="yes", tier="V1"):
-    m = MarketTerms(event + "-A", "sha", "greater", "1", None, "degF", known)
+    m = MarketTerms(event + "-A", "sha", "greater", "1", None, "degF", known, "def", "V1", -(10**18))
     label = Label(m.ticker, result, "e", tier, None if tier == "V3" else known, known if tier == "V3" else None)
     return TrainingExample(PredictionRequest("synthetic", "SYN", event, (m,), t, "f1", ()), (label,), group or event)
 
