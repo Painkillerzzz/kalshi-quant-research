@@ -1,0 +1,256 @@
+{
+  "experiments": [
+    {
+      "schema_version": "experiment/1",
+      "kind": "trading",
+      "family_id": "SYN-FAMILY",
+      "title": "合成示例：报价滞后于外部指数",
+      "hypothesis": {
+        "edge_source": "合成：报价更新慢于指数",
+        "counterparty": "合成：未及时撤价的挂单方",
+        "valid_when": "指数短时变动较大",
+        "invalid_when": "指数平稳，或挂单方更新加快",
+        "predictions": [
+          {
+            "statement": "净优势应集中在指数变动较大的时段",
+            "metric": "net_edge_high_vol_minus_low_vol_e6",
+            "expected": "大于零"
+          }
+        ]
+      },
+      "scope": {
+        "environment": "synthetic",
+        "series": [
+          "SYN-15M"
+        ],
+        "universe_rule": "登记时段内开盘的全部市场",
+        "exclusions": [
+          "规则待映射的市场"
+        ],
+        "decision_interval_ns": 60000000000,
+        "evidence_levels": [
+          "C"
+        ],
+        "exploratory": false
+      },
+      "split": {
+        "start_ns": 1767225600000000000,
+        "end_ns": 1777593600000000000,
+        "train_ns": 5184000000000000,
+        "validation_ns": 1209600000000000,
+        "test_ns": 1209600000000000,
+        "step_ns": 1209600000000000,
+        "embargo_ns": 900000000000,
+        "expanding": true,
+        "group_rule": "event",
+        "blind_start_ns": 1777680000000000000,
+        "blind_end_ns": 1780272000000000000
+      },
+      "baselines": [
+        "no_trade",
+        "market_mid",
+        "random_walk"
+      ],
+      "grid": [
+        {
+          "name": "lookback",
+          "values": [
+            "30",
+            "60",
+            "120"
+          ]
+        },
+        {
+          "name": "min_edge_e4",
+          "values": [
+            "100",
+            "200"
+          ]
+        }
+      ],
+      "criteria": [
+        {
+          "metric": "net_daily_mean_lower_e6",
+          "op": "gt",
+          "threshold": "0",
+          "effect": "promote",
+          "scenario": "base"
+        },
+        {
+          "metric": "net_daily_mean_lower_e6",
+          "op": "gt",
+          "threshold": "0",
+          "effect": "promote",
+          "scenario": "latency_x2"
+        },
+        {
+          "metric": "net_daily_mean_lower_e6",
+          "op": "gt",
+          "threshold": "0",
+          "effect": "promote",
+          "scenario": "visible_size_half"
+        },
+        {
+          "metric": "net_daily_mean_lower_e6",
+          "op": "gt",
+          "threshold": "0",
+          "effect": "promote",
+          "scenario": "worse_one_tick"
+        },
+        {
+          "metric": "worst_loss_e6",
+          "op": "le",
+          "threshold": "50000000",
+          "effect": "promote",
+          "scenario": "joint"
+        },
+        {
+          "metric": "brier_minus_market_mid",
+          "op": "ge",
+          "threshold": "0",
+          "effect": "reject",
+          "scenario": "base"
+        }
+      ],
+      "resampling": {
+        "day_offset_ns": 0,
+        "block_days": 1,
+        "resamples": 10000,
+        "seed": 7
+      },
+      "costs": {
+        "fee_version_ids": [
+          "SYN-FEE-1"
+        ],
+        "decision_latency_ns": 100000000,
+        "order_latency_ns": 200000000,
+        "report_latency_ns": 200000000,
+        "depth_discount": "0.5",
+        "max_participation": "0.1",
+        "extra_cost_e6": 1000
+      },
+      "power": {
+        "min_effect_e6": 1000000,
+        "pilot_sd_e6": 4000000,
+        "pilot_source": "合成先导样本，不属于测试段",
+        "alpha": "0.05",
+        "power": "0.8",
+        "required_blocks": 168
+      },
+      "loss_budget_e6": 50000000,
+      "supersedes": null
+    },
+    {
+      "schema_version": "experiment/1",
+      "kind": "forecast",
+      "family_id": "SYN-FAMILY",
+      "title": "合成示例：只比较概率",
+      "hypothesis": {
+        "edge_source": "合成：报价更新慢于指数",
+        "counterparty": "合成：未及时撤价的挂单方",
+        "valid_when": "指数短时变动较大",
+        "invalid_when": "指数平稳，或挂单方更新加快",
+        "predictions": [
+          {
+            "statement": "净优势应集中在指数变动较大的时段",
+            "metric": "net_edge_high_vol_minus_low_vol_e6",
+            "expected": "大于零"
+          }
+        ]
+      },
+      "scope": {
+        "environment": "synthetic",
+        "series": [
+          "SYN-HIGH"
+        ],
+        "universe_rule": "登记时段内开盘的全部市场",
+        "exclusions": [
+          "规则待映射的市场"
+        ],
+        "decision_interval_ns": 60000000000,
+        "evidence_levels": [
+          "A"
+        ],
+        "exploratory": false
+      },
+      "split": {
+        "start_ns": 1767225600000000000,
+        "end_ns": 1777593600000000000,
+        "train_ns": 5184000000000000,
+        "validation_ns": 1209600000000000,
+        "test_ns": 1209600000000000,
+        "step_ns": 1209600000000000,
+        "embargo_ns": 172800000000000,
+        "expanding": true,
+        "group_rule": "station_day",
+        "blind_start_ns": 1777766400000000000,
+        "blind_end_ns": 1780272000000000000
+      },
+      "baselines": [
+        "no_trade",
+        "market_mid",
+        "random_walk"
+      ],
+      "grid": [],
+      "criteria": [
+        {
+          "metric": "brier_minus_climatology",
+          "op": "ge",
+          "threshold": "0",
+          "effect": "reject",
+          "scenario": "base"
+        }
+      ],
+      "resampling": {
+        "day_offset_ns": 0,
+        "block_days": 1,
+        "resamples": 10000,
+        "seed": 7
+      },
+      "costs": null,
+      "power": null,
+      "loss_budget_e6": null,
+      "supersedes": null
+    }
+  ],
+  "trials": [
+    {
+      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
+      "params": {
+        "lookback": "60",
+        "min_edge_e4": "100"
+      },
+      "phase": "test",
+      "fold": 0,
+      "scenario": "base",
+      "seed": 7,
+      "code_commit": "0000000000000000000000000000000000000000",
+      "run_manifest_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "status": "completed",
+      "ledger_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+      "metrics": {
+        "net_daily_mean_e6": "-120000"
+      },
+      "failure": null,
+      "exploratory": false
+    },
+    {
+      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
+      "params": {
+        "lookback": "120",
+        "min_edge_e4": "100"
+      },
+      "phase": "test",
+      "fold": 0,
+      "scenario": "base",
+      "seed": 7,
+      "code_commit": "0000000000000000000000000000000000000000",
+      "run_manifest_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "status": "failed",
+      "ledger_digest": null,
+      "metrics": null,
+      "failure": "合成：现金恒等式不成立，运行终止",
+      "exploratory": false
+    }
+  ]
+}
