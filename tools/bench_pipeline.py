@@ -16,6 +16,7 @@ import json
 import logging
 import lzma
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -553,7 +554,7 @@ def assemble(root: Path, target: Path, files: dict) -> None:
     stored = originals(root)
     for name in files:
         source = stored[name[7:-6]][0] if name.startswith("sealed/") else root / name
-        os.link(source, target / source.relative_to(root))
+        shutil.copyfile(source, target / source.relative_to(root))  # 不用硬链接：与别处共享的文件会被数据目录拒绝
     SegmentStore(target, environment="synthetic").close()
 
 
