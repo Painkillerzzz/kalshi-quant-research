@@ -1,38 +1,36 @@
 """扫描的查询口径。
 
-answers 只用决策时刻可见的内容取齐三类答案，并核对龄期与环境；内容由扫描核对。
+scan_visible 自己取齐决策时刻可见的三类答案再扫描，查询与扫描各核对一遍龄期与环境。
 hindsight 用整段留存记录事后评价那次扫描用到的盘口。它只作标注，结果不能成为扫描、策略或样本选择的输入。
 """
 
 from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Literal
+from fractions import Fraction
 
-from kqr.catalog.types import ContractQuery, FeeQuery
-from kqr.core.visibility import _instant
-
-
-@dataclass(frozen=True)
-class Query:
-    """写入报告的查询口径。费率的轮询龄期由费率表自己核对。"""
-
-    book_mode: Literal["visible"]  # 只有一种：决策时刻可见。事后认证不是可选的口径
-    max_contract_age_ns: int
-    max_book_age_ns: int
-
-    def __post_init__(self):
-        if self.book_mode != "visible":
-            raise ValueError("扫描只接受决策时刻可见的盘口")
-        for name in ("max_contract_age_ns", "max_book_age_ns"):
-            _instant(getattr(self, name), name)
-            if getattr(self, name) < 0:
-                raise ValueError(f"{name} 不能为负")
+from kqr.book.store import BookStore
+from kqr.catalog.contracts import ContractTable
+from kqr.catalog.fees import FeeTable
+from kqr.core.canonical import digest
+from kqr.structure.scan import Query, _scan
 
 
-def answers(contracts: ContractQuery, books, fees: FeeQuery, *, environment: str, tickers: Iterable[str], decision_ns: int, max_contract_age_ns: int, max_book_age_ns: int) -> dict:
-    """返回 scan 的参数。费率按合约所属的系列与事件查，合约不可用时没有可问的费率。"""
-    query = Query("visible", max_contract_age_ns, max_book_age_ns)
-    out = {"contracts": {}, "books": {}, "fees": {}, "decision_ns": decision_ns, "query": query}
+def scan_visible(contracts: ContractTable, books: BookStore, fees: FeeTable, *, environment: str, tickers: Iterable[str], decision_ns: int, max_contract_age_ns: int, max_book_age_ns: int,
+                 precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:  # fmt: skip
+    """唯一可以得到认证结论的入口：自己从留存记录的三张表取答案，再交给扫描。
+
+    只接受这三个类型本身。子类或替代品可以改写查询，把事后结果冒充当时可见的，须改用 scan 作诊断。
+    """
+    for table, kind in ((contracts, ContractTable), (books, BookStore), (fees, FeeTable)):
+        if type(table) is not kind:
+            raise ValueError(f"只接受 {kind.__name__}，得到 {type(table).__name__}")
+    query = Query("visible", environment, max_contract_age_ns, max_book_age_ns, fees.max_poll_age_ns)
+    given = _answers(contracts, books, fees, environment=environment, tickers=tickers, decision_ns=decision_ns, max_contract_age_ns=max_contract_age_ns, max_book_age_ns=max_book_age_ns)
+    return _scan(**given, query=query, precisions_e6=precisions_e6, exclusions=exclusions, value_step=value_step)
+
+
+def _answers(contracts, books, fees, *, environment, tickers, decision_ns, max_contract_age_ns, max_book_age_ns) -> dict:
+    """费率按合约所属的系列与事件查，合约不可用时没有可问的费率。"""
+    out = {"contracts": {}, "books": {}, "fees": {}, "decision_ns": decision_ns}
     for t in tickers:
         contract = out["contracts"][t] = contracts.contract_as_of(environment, t, decision_ns, max_age_ns=max_contract_age_ns)
         out["books"][t] = books.as_of((environment, "book", t), decision_ns, max_age_ns=max_book_age_ns)
@@ -45,7 +43,7 @@ def answers(contracts: ContractQuery, books, fees: FeeQuery, *, environment: str
 def hindsight(report: dict, books) -> dict:
     """逐市场标注扫描所用的那一路盘口事后是否仍有效。不改动报告，未通过的组合照样列出。"""
     if report["query"] is None:
-        raise ValueError("报告没有查询口径，无法重现所用的盘口")
+        raise ValueError("直接传入数据的扫描没有查询口径，无从标注")
     used = {x["ticker"]: x["book_evidence_id"] for b in report["baskets"] for x in b["legs"]}
     at, markets = report["decision_ns"], {}
     intervals = [r for r in books.table("certified_intervals") if r["market"] in used]
@@ -58,10 +56,10 @@ def hindsight(report: dict, books) -> dict:
         markets[t] = {
             "certified": now is not None and now["state"] == "valid", "lane": seen.value.lane,
             **{k: now and now[k] for k in ("state", "cause", "start_ns", "end_ns", "evidence_ref")},
-            "evidence_through_ns": max((r["start_ns"] for r in lane), default=None),  # 这一路最后一次判定变化，无后续证据时即最后一条记录
         }  # fmt: skip
     baskets = [{"legs": [{k: x[k] for k in ("ticker", "side")} for x in b["legs"]], "certified": all(markets[x["ticker"]]["certified"] for x in b["legs"])} for b in report["baskets"]]
     return {
-        "decision_input": False, "decision_ns": at, "query": report["query"], "books_sha256": books.manifest["books_sha256"], "markets": markets, "baskets": baskets,
+        "decision_input": False, "decision_ns": at, "report_sha256": digest(report), "query": report["query"], "books_sha256": books.manifest["books_sha256"],
+        "records_through_ns": books.manifest["records_through_ns"], "damaged_segments": len(books.manifest["damaged"]), "markets": markets, "baskets": baskets,
         "coverage": {name: [sum(r["certified"] for r in rows), len(rows)] for name, rows in (("markets", markets.values()), ("baskets", baskets))},
     }  # fmt: skip

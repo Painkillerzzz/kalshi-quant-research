@@ -1,6 +1,7 @@
 """由合成原始记录落盘、重建、查询，一路到结构扫描。全部为合成数据，不代表真实行情。"""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import cache
 
@@ -14,12 +15,12 @@ from kqr.book.store import BookStore
 from kqr.catalog.contracts import ContractTable
 from kqr.catalog.fees import FeeSchedule, FeeTable
 from kqr.catalog.rules import template
-from kqr.core.canonical import sha256
+from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Answer
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import SegmentStore
-from kqr.structure.query import Query, answers, hindsight
-from kqr.structure.scan import scan
+from kqr.structure.query import _answers, hindsight, scan_visible
+from kqr.structure.scan import Query, scan
 
 EVENT, SERIES = "SYNHIGH-30JAN01", "SYNHIGH"
 A, B, C, D = TICKERS = tuple(f"{EVENT}-{x}" for x in "ABCD")
@@ -104,7 +105,7 @@ def approvals():
 def look(tables, at, **kw):
     now = T0 + at * S
     ages = {"max_contract_age_ns": AGE, "max_book_age_ns": AGE} | kw
-    return scan(**answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=now, **ages))
+    return scan_visible(*tables, environment=ENV, tickers=TICKERS, decision_ns=now, **ages)
 
 
 def yes_set(report):
@@ -181,26 +182,68 @@ def test_hindsight_states_its_scope_and_refuses_another_store(replay):
     report = look(tables, 100)
     label = hindsight(report, tables[1])
     assert label["decision_input"] is False and label["books_sha256"] == tables[1].manifest["books_sha256"]
-    assert (label["decision_ns"], label["query"]) == (report["decision_ns"], report["query"])
+    assert (label["decision_ns"], label["query"], label["report_sha256"]) == (report["decision_ns"], report["query"], digest(report))
     a = label["markets"][A]
-    assert a["certified"] and a["start_ns"] <= report["decision_ns"] < a["end_ns"] and a["evidence_through_ns"] == T0 + 200 * S
+    assert a["certified"] and a["start_ns"] <= report["decision_ns"] < a["end_ns"] and label["records_through_ns"] == T0 + 200 * S
     with pytest.raises(ValueError, match="不是同一份"):
         hindsight(report, replay(other, "other")[1][1])
 
 
+def test_records_end_is_the_last_record_not_the_last_book_change(replay):
+    """200 秒后只剩目录页：盘口判定不再变化，而留存一直到 300 秒。"""
+    day = morning()
+    day.delta(200, 5, A)
+    day.markets(300)
+    tables = replay(day)[1]
+    assert hindsight(look(tables, 100), tables[1])["records_through_ns"] == T0 + 300 * S
+
+
 def test_report_records_how_its_inputs_were_queried(replay):
-    tables = replay(morning())[1]
-    assert look(tables, 100, max_book_age_ns=90 * S)["query"] == {"book_mode": "visible", "max_contract_age_ns": AGE, "max_book_age_ns": 90 * S}
-    given = answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=T0 + 100 * S, max_contract_age_ns=AGE, max_book_age_ns=AGE)
-    bare = scan(**given | {"query": None})
-    assert bare["query"] is None and "query_unspecified" in yes_set(bare)["blocking"]
+    query = look(replay(morning())[1], 100, max_book_age_ns=90 * S)["query"]
+    assert query == {"book_mode": "visible", "environment": ENV, "max_contract_age_ns": AGE, "max_book_age_ns": 90 * S, "max_fee_poll_age_ns": AGE}
     with pytest.raises(ValueError):
-        hindsight(bare, tables[1])
-    for bad in ("visible", {"book_mode": "visible"}):
+        Query("certified", ENV, AGE, AGE, AGE)
+
+
+def test_hindsight_answers_passed_directly_are_never_certified(replay):
+    """事后认证的答案、超龄的答案、改过证据标识的答案，直接传入都只作诊断，也不能再作事后标注。"""
+    day = morning()
+    day.delta(200, 5, A)
+    contracts, books, fees = tables = replay(day)[1]
+    now = T0 + 100 * S
+    given = _answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=now, max_contract_age_ns=AGE, max_book_age_ns=AGE)
+    changes = {
+        "certified": {"books": {t: books.certified_as_of(t, now) for t in TICKERS}},
+        "old": {"decision_ns": now + 2 * AGE},
+        "renamed": {"books": {t: replace(a, evidence_id="else") for t, a in given["books"].items()}},
+    }
+    for name, change in changes.items():
+        report = scan(**given | change)
+        assert report["query"] is None and all("query_unspecified" in b.get("blocking", ["query_unspecified"]) for b in report["baskets"]), name
         with pytest.raises(ValueError):
-            scan(**given | {"query": bad})
-    with pytest.raises(ValueError):
-        Query("certified", AGE, AGE)
+            hindsight(report, books)
+    assert scan(**given)["baskets"]
+
+
+def test_the_certifying_entry_takes_only_the_retained_tables(replay):
+    contracts, books, fees = tables = replay(morning())[1]
+
+    class Later(BookStore):
+        def as_of(self, entity, at, **kw):
+            return self.certified_as_of(entity[2], at)
+
+    for i, fake in enumerate((None, Later(books.root), None)):
+        given = [*tables]
+        given[i] = fake
+        with pytest.raises(ValueError, match="只接受"):
+            look(given, 100)
+
+
+def test_one_nanosecond_past_the_limit_is_stale_at_the_entry(replay):
+    tables = replay(morning())[1]  # 盘口最后证明于 13 秒，目录页见于 0 秒
+    assert look(tables, 100, max_book_age_ns=87 * S, max_contract_age_ns=100 * S)["unusable"] == {}
+    for limit in ({"max_book_age_ns": 87 * S - 1}, {"max_contract_age_ns": 100 * S - 1}):
+        assert look(tables, 100, **limit)["unusable"] == {t: "stale" for t in TICKERS}
 
 
 def test_nothing_received_later_changes_an_earlier_scan(replay):
@@ -264,13 +307,13 @@ def test_query_refuses_a_store_of_another_environment_and_bad_limits(replay):
     contracts, books, fees = replay(morning())[1]
     ask = {"environment": ENV, "tickers": TICKERS, "decision_ns": T0, "max_contract_age_ns": AGE, "max_book_age_ns": AGE}
     with pytest.raises(ValueError, match="production"):
-        answers(contracts, books, fees, **ask | {"environment": "production"})
+        scan_visible(contracts, books, fees, **ask | {"environment": "production"})
     for bad in (-1, None, True, 1.0, float("nan")):
         for name in ("max_contract_age_ns", "max_book_age_ns"):
             with pytest.raises(ValueError):
-                answers(contracts, books, fees, **ask | {name: bad})
+                scan_visible(contracts, books, fees, **ask | {name: bad})
 
 
 def test_unknown_market_has_no_fee_question_to_ask(replay):
-    got = answers(*replay(morning())[1], environment=ENV, tickers=("SYN-NONE",), decision_ns=T0 + 100 * S, max_contract_age_ns=AGE, max_book_age_ns=AGE)
+    got = _answers(*replay(morning())[1], environment=ENV, tickers=("SYN-NONE",), decision_ns=T0 + 100 * S, max_contract_age_ns=AGE, max_book_age_ns=AGE)
     assert got["contracts"]["SYN-NONE"] == Answer(reason="not_yet_available") and "SYN-NONE" not in got["fees"]

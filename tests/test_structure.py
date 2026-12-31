@@ -21,8 +21,7 @@ from kqr.ledger.fees import charge
 from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, fee_bound, order_fee, take
 from kqr.structure.load import load
-from kqr.structure.query import Query
-from kqr.structure.scan import fee_content_id, next_price, scan
+from kqr.structure.scan import Query, _scan, fee_content_id, next_price, scan
 from kqr.structure.states import Evidence, state_matrix
 
 ROOT = Path(__file__).parents[1]
@@ -35,7 +34,7 @@ TICKERS = [c.definition.ticker for c in WEATHER]
 FEE = LOADED["fees"][TICKERS[0]].value
 TERMS = WEATHER[0].definition.terms_sha256
 RATES = FeeTerms("syn", "0.07", None, 0, None, "verified")
-QUERY = Query("visible", 0, 0)
+QUERY = Query("visible", "synthetic", 0, 0, 0)  # 判定逻辑的用例直接进内层；对外的认证入口见 test_structure_evidence.py
 ALL_KINDS = ("off_grid", "no_data", "split", "refund", "non_atomic")
 
 
@@ -67,7 +66,7 @@ def refee(**kw):
 
 
 def answered(value, **kw):
-    return replace(Answer(value, None, "syn-page", NOW, "V1"), **kw)
+    return replace(Answer(value, None, "syn-page", NOW, "V1", age_from_ns=NOW), **kw)
 
 
 def proof(kind, **kw):
@@ -88,7 +87,7 @@ def run(books=None, contracts=WEATHER, fees=None, **kw):
     tickers = [c.definition.ticker for c in contracts]
     fees = {t: answered(fees or FEE) for t in tickers} if not isinstance(fees, dict) else {t: answered(FEE) for t in tickers} | fees
     books = {t: book() for t in tickers} | (books or {})
-    return scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,), "query": QUERY} | kw)
+    return _scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,), "query": QUERY} | kw)
 
 
 def basket(report, *legs):
@@ -621,7 +620,7 @@ def without_first(kind, answer):
     }
     if answer is not None:
         given[kind][TICKERS[0]] = answer
-    return scan(**given, decision_ns=NOW, query=QUERY, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
+    return _scan(**given, decision_ns=NOW, query=QUERY, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
 
 
 def first_answer(kind):
@@ -755,3 +754,38 @@ def test_scanner_has_no_path_to_orders_or_network():
     for f in (ROOT / "src/kqr/structure").glob("*.py"):
         text = f.read_text()
         assert not any(w in text for w in ("kqr.ingest", "Intent", "OrderRequest", "urllib", "http.client", "websockets")), f
+
+
+# 查询口径与龄期
+
+
+def test_direct_input_is_diagnostic_even_with_every_exclusion():
+    """与认证路径完全相同的答案，直接传入也不得认证；对外入口没有可以自称口径的参数。"""
+    given = {"contracts": {t: answered(c) for t, c in zip(TICKERS, WEATHER)}, "books": {t: book() for t in TICKERS}, "fees": {t: answered(FEE) for t in TICKERS}}
+    options = {"decision_ns": NOW, "precisions_e6": (100,), "exclusions": excluded(*ALL_KINDS)}
+    assert basket(_scan(**given, **options, query=QUERY), *YES_SET)["verdict"] == "arbitrage"
+    direct = scan(**given, **options)
+    assert direct["query"] is None and "arbitrage" not in direct["counts"]
+    assert basket(direct, *YES_SET)["blocking"] == ["query_unspecified"]
+    with pytest.raises(TypeError):
+        scan(**given, **options, query=QUERY)
+
+
+@pytest.mark.parametrize("kind, answer, reason", [
+    ("contracts", answered(WEATHER[0], age_from_ns=NOW - 6), "stale"),
+    ("contracts", answered(WEATHER[0], age_from_ns=None), "no_age_evidence"),
+    ("contracts", answered(WEATHER[0], age_from_ns=float("nan")), "no_age_evidence"),
+    ("contracts", answered(WEATHER[0], age_from_ns=NOW + 1), "no_age_evidence"),
+    ("books", book(at=NOW - 6), "stale"),
+])  # fmt: skip
+def test_scan_checks_age_on_its_own(kind, answer, reason):
+    given = {"contracts": {t: answered(c, age_from_ns=NOW - 5) for t, c in zip(TICKERS, WEATHER)}, "books": {t: book(at=NOW - 5) for t in TICKERS}, "fees": {t: answered(FEE) for t in TICKERS}}
+    options = {"decision_ns": NOW, "query": replace(QUERY, max_contract_age_ns=5, max_book_age_ns=5)}
+    assert _scan(**given, **options)["unusable"] == {}
+    given[kind][TICKERS[0]] = answer
+    assert _scan(**given, **options)["unusable"] == {TICKERS[0]: reason}
+
+
+def test_contracts_of_another_environment_do_not_match_the_query():
+    with pytest.raises(ValueError, match="环境"):
+        run(query=replace(QUERY, environment="production"))

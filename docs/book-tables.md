@@ -58,7 +58,7 @@ PYTHONPATH=src python -m kqr.book.build --data-dir <采集目录> --out <新目�
 | `trade_disputes` | 同一编号有不同内容的全部证据，供跨市场判断争议 |
 | `quarantine` | 未采用的记录与原因 |
 
-`manifest.json` 含输入段、损坏段、代码与各文件摘要。相同的段、代码与 pyarrow 版本得到逐字节相同的输出；打开时逐文件核对，不符即拒绝。
+`manifest.json` 含输入段、损坏段、全部输入记录的最晚接收时刻 `records_through_ns`、代码与各文件摘要。相同的段、代码与 pyarrow 版本得到逐字节相同的输出；打开时逐文件核对，不符即拒绝。
 
 ## 已知限制
 

@@ -9,7 +9,7 @@
 """
 
 from collections import Counter
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from fractions import Fraction
 from itertools import product
 from math import lcm
@@ -24,13 +24,31 @@ from kqr.core.visibility import Answer, _instant
 from kqr.ledger.fees import terms_from_version
 from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, sale_proceeds, take
-from kqr.structure.query import Query
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
 SHARED = ("environment", "event_ticker", "series_ticker", "terms_sha256", "strike_unit", "exchange_index")
 NEEDS = {"less": (False, True), "less_or_equal": (False, True), "greater": (True, False), "greater_or_equal": (True, False), "between": (True, True)}
 NOT_FEE_CONTENT = {"fee_version_id", "effective_from_ns", "effective_to_ns", "account_precision_e6", "status", "status_reason"}
+
+
+@dataclass(frozen=True)
+class Query:
+    """认证路径的查询口径，写入报告。只由 query.scan_visible 建立。"""
+
+    book_mode: Literal["visible"]  # 只有一种：决策时刻可见。事后认证不是可选的口径
+    environment: str
+    max_contract_age_ns: int
+    max_book_age_ns: int
+    max_fee_poll_age_ns: int  # 由费率表核对，超过即为 scenario，不得认证
+
+    def __post_init__(self):
+        if self.book_mode != "visible":
+            raise ValueError("认证路径只接受决策时刻可见的盘口")
+        for name in ("max_contract_age_ns", "max_book_age_ns", "max_fee_poll_age_ns"):
+            _instant(getattr(self, name), name)
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} 不能为负")
 
 
 def fee_content_id(version: FeeVersion) -> str:
@@ -68,6 +86,12 @@ def _answer_problem(answer: Answer | None, kind: type, missing: str, now: int) -
     if blank(answer.evidence_id):
         return "no_evidence"
     return None if _typed(answer.value, kind) else "malformed"
+
+
+def _age_problem(since: int | None, now: int, limit: int) -> str | None:
+    if type(since) is not int or since > now:
+        return "no_age_evidence"
+    return "stale" if now - since > limit else None
 
 
 def _contract_problem(ticker: str, c: Contract) -> str | None:
@@ -287,15 +311,18 @@ def _apply_exclusions(exclusions, environment, terms_sha256, value_step, now) ->
     return trace, verified, assumed
 
 
-def scan(contracts, books, fees, *, decision_ns, query: Query | None = None, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
-    """三个参数均为 {ticker: 时点查询的答案}，依次来自 contract_as_of、盘口的 as_of、fee_as_of（成交时刻取决策时刻）。
+def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
+    """诊断入口：三个参数均为 {ticker: 时点查询的答案}，由调用者直接给出。
 
-    query 是取得答案的口径，由 query.answers 给出；没有它就无从得知盘口是否经过事后筛选，只能计算，不得认证。
-    时效由查询方按 max_age 判定，这里再次核对可见时刻、出处与内容摘要。precisions_e6 在账户类别确认前保留两种。
+    答案的来历无从核实，可能超龄或经过事后筛选，所以结果恒带 query_unspecified，不会认证。要认证须走 query.scan_visible。
+    precisions_e6 在账户类别确认前保留两种。
     """
+    return _scan(contracts, books, fees, decision_ns=decision_ns, query=None, precisions_e6=precisions_e6, exclusions=exclusions, value_step=value_step)
+
+
+def _scan(contracts, books, fees, *, decision_ns, query: Query | None, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
+    """不论谁来查询，这里都再次核对可见时刻、出处与内容摘要；有口径时另核对环境与龄期。"""
     _instant(decision_ns, "decision_ns")
-    if query is not None and type(query) is not Query:
-        raise ValueError("query 须为 Query")
     if not contracts or not precisions_e6 or any(type(q) is not int or q <= 0 for q in precisions_e6):
         raise ValueError("缺少合约，或账户精度不是正整数")
     if type(value_step) is not Fraction or value_step <= 0:
@@ -303,6 +330,8 @@ def scan(contracts, books, fees, *, decision_ns, query: Query | None = None, pre
     unusable, defined = {}, []
     for ticker, answer in sorted(contracts.items()):
         problem = _answer_problem(answer, Contract, "no_contract", decision_ns) or _contract_problem(ticker, answer.value)
+        if query and not problem:
+            problem = _age_problem(answer.age_from_ns, decision_ns, query.max_contract_age_ns)
         if problem:
             unusable[ticker] = problem
         else:
@@ -311,6 +340,8 @@ def scan(contracts, books, fees, *, decision_ns, query: Query | None = None, pre
     for name, values in [*shared.items(), ("rule", {c.rule for c in defined}), ("market_day", {c.market_day for c in defined})]:
         if len(values) > 1:
             raise ValueError(f"合约的 {name} 不一致，不能放在同一状态矩阵")
+    if query and shared["environment"] - {query.environment}:
+        raise ValueError(f"合约的环境与查询的环境 {query.environment} 不符")
     if len(defined) > MAX_LEGS:
         raise ValueError(f"合约超过 {MAX_LEGS} 个")
 
@@ -353,6 +384,8 @@ def scan(contracts, books, fees, *, decision_ns, query: Query | None = None, pre
         t = d.ticker
         problem = "not_open" if not d.open_time_ns <= decision_ns < d.close_time_ns else None
         problem = problem or _fee_problem(d, fees.get(t), decision_ns, precisions_e6) or _book_problem(d, books.get(t), decision_ns)
+        if query and not problem:
+            problem = _age_problem(books[t].value.proved_at_ns, decision_ns, query.max_book_age_ns)
         if problem:
             unusable[t] = problem
             continue
