@@ -8,7 +8,7 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
 
-异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；sample_complete 为假时比例不可引用：它要求每个刻钟恰有一份合约，且范围内出现过的合约份份可比，没有冲突、未结算、读不出或未回补的。
+异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
 退出码：0 口径确定（或冻结的口径逐份相符）、样本完整，没有异常或损坏段；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
@@ -135,19 +135,23 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     whole = not (missing or extra or odd_span)
     # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
     unused = sum(skipped.values()) + unfetched
+    # 取用了也未必比过：公布值不能用，或窗口缺点。按所用口径数，口径未定时取各口径中最少的
+    judged = [row] if row else list(r.rows.values())
+    compared = min(v.matched + v.mismatched for v in judged)
+    full = whole and not unused and not damaged and compared == len(kept) and not any(v.target_unresolved for v in judged)
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
     out = {
-        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": len(kept),
+        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": compared,
         "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
-        "agrees_with_every_contract": agrees, "sample_complete": whole and not unused, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
-        "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept),
+        "agrees_with_every_contract": agrees, "sample_complete": full, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
+        "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept) if row and full else None,  # 样本不完整时不给分母，免得没比过的合约冲淡比例
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    return out, agrees and whole and not unused and odd == 0 and not damaged  # 损坏段里可能有与现存内容矛盾的记录
+    return out, agrees and full and odd == 0
 
 
 def convention(text: str) -> Candidate:

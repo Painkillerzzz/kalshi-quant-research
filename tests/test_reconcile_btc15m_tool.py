@@ -101,7 +101,7 @@ def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(
 def test_missing_points_are_unresolved_not_a_mismatch(check):
     gap = {ms: v for ms, v in INDEX.items() if ms != (FIRST + QUARTER - 10) * 1000}
     code, out, _ = check([contract(e) for e in ENDS], index=gap)
-    assert code == 3 and out["convention"] is out["anomalous_contracts"] is None and out["verdict"] == "incomplete" and out["compared"] == 4 and out["index_not_fetched"] == 0
+    assert code == 3 and out["convention"] is out["anomalous_contracts"] is None and out["verdict"] == "incomplete" and out["compared"] == 3 and out["index_not_fetched"] == 0
     assert out["candidates"][TRUTH]["matched"] == 3 and out["candidates"][TRUTH]["unresolved"] == {"local_incomplete": 1}
 
 
@@ -127,7 +127,7 @@ def test_a_contract_with_conflicting_settlements_is_refused(check, change, swap)
     if swap and change.get("result") == "":  # 先未结算后结算是正常次序
         assert (code, out["contracts"], out["skipped"]) == (0, 4, {})
     else:
-        assert (code, out["contracts"], out["anomaly_denominator"], out["skipped"], out["covers_every_quarter"]) == (3, 3, 3, {"published_conflict": 1}, False)
+        assert (code, out["contracts"], out["compared"], out["anomaly_denominator"], out["skipped"], out["covers_every_quarter"]) == (3, 3, 3, None, {"published_conflict": 1}, False)
 
 
 def test_equally_good_conventions_are_reported_as_ambiguous_and_none_is_picked(check):
@@ -232,13 +232,32 @@ EXTRA = {"ticker": "KXBTC15M-EXTRA"}
     ({}, {"expiration_value": "1.00"}, "published_conflict"), ({"result": ""}, None, "not_settled"), ({"open_time": "x"}, None, "unreadable_time"), ({"event_ticker": "KXBTC-1"}, None, "series_unclear"),
 ])  # fmt: skip
 def test_a_full_set_of_quarters_does_not_hide_an_unusable_extra_contract(check, frozen, swap, one, two, reason):
-    """每个刻钟都有正常合约，另有一份有争议或不能取用的：分母不含它，但不得通过。"""
+    """每个刻钟都有正常合约，另有一份有争议或不能取用的：不得通过，也不给分母。"""
     rows = [contract(e) for e in ENDS]
     extra = {**rows[0], **EXTRA, **one}
     pages = [[*rows, extra], [{**extra, **(two or {})}]]
     code, out, _ = check(pages[::-1] if swap else pages, *frozen)
-    assert (code, out["anomaly_denominator"], out["covers_every_quarter"], out["sample_complete"], out["agrees_with_every_contract"]) == (3, 4, True, False, True)
+    assert (code, out["compared"], out["anomaly_denominator"], out["covers_every_quarter"], out["sample_complete"], out["agrees_with_every_contract"]) == (3, 4, None, True, False, True)
     assert list(out["skipped"]) == [reason]
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("change", [{"expiration_value": ""}, {"expiration_value": "60000.123"}, {"expiration_value": "x"}, {"floor_strike": None}, {"floor_strike": 60000.123}])
+def test_a_contract_without_a_usable_published_value_is_not_counted_as_compared(check, frozen, change):
+    """结果、时刻、指数都正常，只有公布值不能用：没有比过，就不能算进比例。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([{**a, **change}, *rest], *frozen)
+    assert (code, out["contracts"], out["compared"], out["unusable"].popitem()[1]) == (3, 4, 3, 1)
+    assert out["covers_every_quarter"] and not out["sample_complete"] and out["anomaly_denominator"] is None
+
+
+@pytest.mark.parametrize("at", [FIRST - 10, FIRST + QUARTER - 10])
+def test_a_frozen_run_with_missing_points_gives_no_ratio_but_keeps_the_diagnosis(check, at):
+    """缺的是首个开盘窗口时只有目标价没核对，缺的是收盘窗口时那份没有比过。"""
+    code, out, _ = check([contract(e) for e in ENDS], "--frozen", TRUTH, index={ms: v for ms, v in INDEX.items() if ms != at * 1000})
+    row = out["candidates"][TRUTH]
+    assert code == 3 and not out["sample_complete"] and out["anomaly_denominator"] is None and row["target_unresolved"] == 1
+    assert (out["compared"], row["unresolved"]) == ((4, {}) if at < FIRST else (3, {"local_incomplete": 1}))
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
