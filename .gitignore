@@ -1,0 +1,36 @@
+# secrets
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# captured or derived data never belongs in this public repository
+/data/
+/var/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store
