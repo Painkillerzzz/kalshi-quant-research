@@ -1,6 +1,7 @@
 """合约目录的费率表直接接到账本：公告 → 费率区间 → 报价、预留、成交。均为合成公告。"""
 
 from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -146,6 +147,16 @@ def test_each_segment_is_queried_exactly_once():
     ({}, {"scope_ticker": "OTHER"}),
     ({}, {"scope": "event"}),  # 事件层却给出系列代码
     ({}, {"scope": "market"}),
+    ({}, {"scope": None, "scope_ticker": None}),
+    ({}, {"taker_coefficient": 0.07}),  # 合同只收十进制文本，浮点数转换后不再是 0.07
+    ({}, {"maker_coefficient": Decimal("0.0175")}),
+    ({}, {"multiplier": 1}),
+    ({}, {"maker_multiplier": 0.0}),
+    ({}, {"taker_coefficient": "NaN"}),
+    ({}, {"taker_coefficient": "-0.07"}),
+    ({}, {"multiplier": "Infinity"}),
+    ({}, {"multiplier": "一"}),
+    ({}, {"taker_coefficient": None}),  # 只有挂单乘数可以为空
     ({}, {"effective_from_ns": START + 1}),  # 所给区间不含所问时刻
     ({}, {"effective_to_ns": START}),
 ])  # fmt: skip
