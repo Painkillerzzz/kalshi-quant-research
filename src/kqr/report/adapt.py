@@ -6,10 +6,10 @@
 import json
 import math
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from kqr.core.canonical import digest
-from kqr.report.inputs import VERSION, check_section
+from kqr.report.inputs import ALERT_KINDS, VERSION, check_section
 
 OMS_STATES = {
     "RESERVED": "pending", "SENDING": "pending", "OPEN": "open", "PARTIAL": "partially_filled", "UNKNOWN": "unknown", "CANCEL_PENDING": "cancel_pending", "CLOSING": "closing",
@@ -45,10 +45,18 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
     """ledger 为账本，records 为撮合的委托记录，trace 为回放记录。
 
     结算只取账本 `outcomes()` 中已接受的，不接收调用者另传的结果；被隔离的事实列为告警。quotes 的格式同 `ledger.equity()`；
-    scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
+    end_ns 是估值时刻，不得早于账本、回放记录与告警中的最后一项，因为这里只有末态。scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
     """
     seen, quotes = _Evidence(), quotes or {}
-    records = _records(records, trace)
+    ends = {"账本": ledger.last_at_ns, "回放记录": max((t["at_ns"] for t in trace), default=0)}
+    if oms:
+        ends["订单管理告警"] = max((x for a in oms.alerts(only_open=False).values() for x in (a["opened_at_ns"], a["closed_at_ns"]) if x is not None), default=0)
+    if late := {k: v for k, v in ends.items() if v > end_ns}:
+        raise ValueError(f"估值时刻 {end_ns} 早于已发生的内容 {late}；只能给出末态，不能当作较早时刻的快照")
+    records, reserved = _records(records, trace), ledger.intents()
+    for name, r in records.items():
+        if name not in reserved or replace(reserved[name], count_e2=ledger.order(name).approved_e2) != r.intent:
+            raise ValueError(f"{name} 的撮合记录与账本预留的不是同一份委托")
     managed = {o.intent.intent_id: o for o in oms.orders()} if oms else {}
     if wrong := {x.intent.environment for x in (*records.values(), *managed.values())} - {ledger.environment}:
         raise ValueError(f"委托的环境 {sorted(wrong)} 与账本 {ledger.environment} 不符")
@@ -119,8 +127,11 @@ def _quote(q, seen, books) -> dict | None:
 
 
 def _fills(ledger, records, trace, seen) -> list[dict]:
-    """公开价位在撮合记录里，按交易所序号与逐档成交一一对应；回报可能乱序送达，不能按送达次序对。"""
-    postings, by_order, out = ledger.postings(), {}, []
+    """以账本已入账的成交为准，回放中同编号的回报须逐字段相同。
+
+    公开价位只在撮合记录里，按交易所序号与逐档成交一一对应；回报可能乱序送达，不能按送达次序对。
+    """
+    booked, by_order, out = ledger.accepted_fills(), {}, []
     for t in trace:
         if t["type"] == "report" and t["report"]["kind"] == "fill":
             f = t["report"]["body"]
@@ -134,13 +145,16 @@ def _fills(ledger, records, trace, seen) -> list[dict]:
         if [(f["yes_price_e4"], f["count_e2"]) for f in rows] != [(x.yes_price_e4, x.count_e2) for x in takes[: len(rows)]]:
             raise ValueError(f"{name} 的成交回报与撮合记录不符")
         for f, take in zip(rows, takes):
-            if (p := postings.get(f["fill_id"])) is None:
+            if f["fill_id"] not in booked:
                 continue  # 账本没有接受的成交不冒充已入账，由账本的认证条件说明
+            own, p = booked[f["fill_id"]]
+            if asdict(own) != f or (p.fill_id, p.intent_id, p.ticker, p.closed_e2 + p.opened_e2) != (own.fill_id, own.intent_id, own.ticker, own.count_e2):
+                raise ValueError(f"成交 {own.fill_id} 在账本与回放中的内容不同")
             out.append({
                 "fill_id": f["fill_id"], "order_id": name, "market": f["ticker"], "side": f["outcome_side"], "qty_e2": f["count_e2"], "yes_price_e4": f["yes_price_e4"], "level_yes_price_e4": take.level_price_e4,
                 "trade_fee_e6": p.trade_fee_e6, "rounding_e6": p.rounding_e6, "rebate_e6": p.rebate_e6, "at_ns": f["exec_at_ns"], "evidence_id": seen(f["evidence_id"], "book"),
             })  # fmt: skip
-    if missing := postings.keys() - {f["fill_id"] for f in out}:
+    if missing := booked.keys() - {f["fill_id"] for f in out}:
         raise ValueError(f"账本中的成交不在回放记录里: {sorted(missing)}")
     return out
 
@@ -205,11 +219,12 @@ def _incidents(ledger, seen) -> list[dict]:
 def _oms_alerts(alerts, seen) -> list[dict]:
     out = []
     for key, a in alerts.items():
+        known = a["kind"] in ALERT_KINDS  # 未登记的种类照样列出，名称写进说明，不拒收也不漏显
         effect = "禁止新单" if a["effect"] == "no_new_orders" else a["effect"]
-        about = [f"订单 {a['intent_id']}" if a["intent_id"] else None, a["detail"], a["reviewer"] and f"复核 {a['reviewer']}：{a['note']}"]
+        about = [None if known else f"种类 {a['kind']}", f"订单 {a['intent_id']}" if a["intent_id"] else None, a["detail"], a["reviewer"] and f"复核 {a['reviewer']}：{a['note']}"]
         recovery = a["recovery_evidence_id"]
         out.append({
-            "kind": a["kind"], "order_id": a["intent_id"], "severity": OMS_SEVERITY.get(a["kind"], "critical"), "markets": [a["market"]] if a["market"] else [], "start_ns": a["opened_at_ns"], "end_ns": a["closed_at_ns"],
+            "kind": a["kind"] if known else "oms_other", "order_id": a["intent_id"], "severity": OMS_SEVERITY.get(a["kind"], "critical"), "markets": [a["market"]] if a["market"] else [], "start_ns": a["opened_at_ns"], "end_ns": a["closed_at_ns"],
             "effect": "；".join([effect, *filter(None, about)]), "recovery_evidence_id": recovery and seen.cite(recovery, "oms_event"), "evidence_id": seen(f"oms:alert:{key}", "oms_alert", a["evidence_id"]),
         })  # fmt: skip
     return out

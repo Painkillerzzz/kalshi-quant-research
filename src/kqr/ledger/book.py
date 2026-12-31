@@ -13,7 +13,7 @@ from math import ceil
 from ..core.canonical import digest
 from .fees import FeeUnknown, charge, covers_window, model_fee, rate
 from .types import (
-    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, CloseCorrected, Determination, FillBooking, FillPosting, Intent, LedgerEntry,
+    ENVIRONMENTS, ONE_E4, CancelRequested, CashMove, CloseCorrected, Determination, Fill, FillBooking, FillPosting, Intent, LedgerEntry,
     OrderClosed, Reserve, Reviewed, SettlementPaid, Statement, encode, own_price_e4,
 )
 
@@ -700,6 +700,16 @@ class Book:
         """
         self._usable()
         return {t: tuple(tuple(v for _, v in sorted(rows.items())) for rows in (o.known, o.paid)) for t, o in sorted(self._outcomes.items()) if o.known or o.paid}
+
+    def accepted_fills(self) -> dict[str, tuple[Fill, FillPosting]]:
+        """已入账的成交原文与它当前有效的入账明细。更正重记后明细换新，原文不变；被隔离的不在其中。"""
+        self._usable()
+        return {b.fill.fill_id: (b.fill, m.booked[b.fill.fill_id][0]) for _, m in sorted(self._markets.items()) for b in m.fills}
+
+    def intents(self) -> dict[str, Intent]:
+        """已预留过的委托原文，数量为申请数量；批准数量见 `order()`。"""
+        self._usable()
+        return {k: o.intent for k, o in sorted(self._orders.items())}
 
     def audit(self) -> None:
         """从头读一遍分录，独立于运行中的累计值核对全部恒等式。不符即作废。"""

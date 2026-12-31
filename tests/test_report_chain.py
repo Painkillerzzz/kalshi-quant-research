@@ -21,7 +21,7 @@ from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Ti
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
 from kqr.report.__main__ import render
-from kqr.report.adapt import OMS_STATES, _Evidence, account_section, blind, evaluation, model_section, replay_section
+from kqr.report.adapt import OMS_STATES, _Evidence, _oms_alerts, account_section, blind, evaluation, model_section, replay_section
 from kqr.report.alerts import declared, from_account
 from kqr.report.attribution import attribute
 from kqr.report.inputs import ALERT_KINDS, SCENARIOS
@@ -167,7 +167,7 @@ def test_reports_delivered_out_of_order_give_the_same_input():
         key = lambda s: sorted((f["yes_price_e4"], f["level_yes_price_e4"], f["qty_e2"], f["trade_fee_e6"], f["rounding_e6"], f["rebate_e6"]) for f in s["fills"])  # noqa: E731
         assert key(s) == key(want) and [o["state"] for o in s["orders"]] == ["canceled"]
         orders.add(tuple(e["cause_id"] for e in s["entries"] if e["cause_type"] == "fill"))
-    assert len(orders) > 1  # 确有后一档先送达、随后冲销重排的情形
+    assert len(orders) > 1  # 确有后一档先送达的情形
 
 
 def test_worse_price_scenario_is_a_stress_item_not_slippage():
@@ -271,7 +271,7 @@ def test_facts_of_another_environment_never_reach_the_report():
     foreign = [replace(x, intent=replace(x.intent, environment="paper")) for x in venue.records()]
     with pytest.raises(ValueError, match="不是同一份委托"):
         account_section(ledger, foreign, r.trace, run_id="x", end_ns=9000 * MS)
-    with pytest.raises(ValueError, match="环境"):
+    with pytest.raises(ValueError, match="账本预留"):
         account_section(Ledger("replay", 100, True), venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
 
 
@@ -321,6 +321,75 @@ def test_records_of_another_run_are_refused_even_with_the_same_ids():
         replay_section(r, run([BOOK], intent())[2].records(), (), run_id="x", ties=tie_sensitivity(lambda p: run([BOOK], intent(count=300), policy=p)[0]))
 
 
+@pytest.mark.parametrize("change", [
+    {"intent_id": "i2"}, {"ticker": "KXSYN-B"}, {"outcome_side": "no"}, {"yes_price_e4": 5300}, {"count_e2": 100}, {"exec_at_ns": 1051 * MS}, {"exec_seq": 9}, {"evidence_id": "elsewhere"},
+])  # fmt: skip
+def test_same_fill_id_with_other_content_in_the_ledger_is_refused(change):
+    """账本是另一份：成交编号相同而内容不同。回放与撮合彼此一致，仍须拒绝。"""
+    r, _, venue = run([BOOK], intent())
+    ledger = Desk().ledger
+    for i in (intent(), intent("i2"), replace(intent("i3"), market=MarketRef("KXSYN-B", "KXSYN", "KXSYN", 0, 1, "binary_1usd"))):
+        assert ledger.apply(Reserve(i, (FEE,), False, i.intent_id), 1000 * MS).status == "applied"
+    body = next(t["report"]["body"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "fill")
+    if "ticker" in change:
+        change = change | {"intent_id": "i3"}
+    ledger_fill = Fill(**body | change)
+    if change.get("outcome_side") == "no":  # 账本自己会隔离方向不符的成交，改由反向委托接受它
+        ledger = Desk().ledger
+        assert ledger.apply(Reserve(intent(side="no", limit=5000), (FEE,), False, "i1"), 1000 * MS).status == "applied"
+    assert ledger.apply(FillBooking(ledger_fill, FEE), 1100 * MS).status == "applied"
+    with pytest.raises(ValueError, match="内容不同|不是同一份委托"):
+        account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+
+
+@pytest.mark.parametrize("change", [{"limit_yes_e4": 5600}, {"count_e2": 300}, {"strategy_id": "other"}])
+def test_venue_order_must_be_the_one_the_ledger_reserved(change):
+    r, _, venue = run([event(1, 100, Kind.BOOK, depth())], intent())  # 没有成交，只能靠委托本身识别
+    ledger = Desk().ledger
+    with pytest.raises(ValueError, match="账本预留"):
+        account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    ledger.apply(Reserve(intent(**change), (FEE,), False, "i1"), 1000 * MS)
+    with pytest.raises(ValueError, match="账本预留"):
+        account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+
+
+def test_two_orders_with_swapped_reports_are_refused():
+    """两张委托的成交互换归属，数量与价格都不变。"""
+    r, ledger, venue = run([event(1, 100, Kind.BOOK, depth((5400, 200)))], intent("a", 100), intent("b", 100))
+    trace = copy.deepcopy(list(r.trace))
+    for t in trace:
+        if t["type"] == "report" and t["report"]["kind"] == "fill":
+            b = t["report"]["body"]
+            b["intent_id"] = {"a": "b", "b": "a"}[b["intent_id"]]
+    with pytest.raises(ValueError, match="内容不同"):
+        account_section(ledger, venue.records(), trace, run_id="x", end_ns=9000 * MS)
+
+
+def test_rebooked_fill_uses_its_latest_posting():
+    """较早的一笔后送达，账本冲销后一笔再重记。原文不变，明细换成新的分录。"""
+    book = event(1, 100, Kind.BOOK, depth((5400, 33), (5500, 167)))
+    for seed in range(12):
+        s, _, _ = section([book], intent(count=200), jitter=20, seed=seed)
+        undone = {e["reverses"] for e in s["entries"] if e["reverses"]}
+        if undone:
+            break
+    r, ledger, _ = run([book], intent(count=200), jitter=20, seed=seed)
+    current = {p.entry_id for _, p in ledger.accepted_fills().values()}
+    assert undone and not current & undone and {f["fill_id"] for f in s["fills"]} == set(ledger.accepted_fills()) == set(ledger.postings())
+
+
+@pytest.mark.parametrize("late", ["settlement", "fill"])
+def test_final_state_cannot_be_dated_before_its_last_event(late):
+    r, ledger, venue = run([BOOK, *(outcome(0, 10_000, 6000, 7000) if late == "settlement" else [])], intent())
+    last = max(ledger.last_at_ns, r.trace[-1]["at_ns"])
+    build = lambda at: account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=at)  # noqa: E731
+    assert build(last)["equity"][0]["at_ns"] == last
+    with pytest.raises(ValueError, match="估值时刻"):
+        build(last - 1)
+    with pytest.raises(ValueError, match="账本"):
+        account_section(ledger, (), (), run_id="x", end_ns=ledger.last_at_ns - 1)
+
+
 def test_one_sided_or_crossed_quotes_are_not_a_benchmark():
     s, a, _ = section([event(1, 100, Kind.BOOK, depth((5400, 200), bids=())), *outcome(0, 10_000, 6000, 7000)], intent())
     assert s["orders"][0]["decision_quote"] is None and a["total"]["items_half"]["no_benchmark"]
@@ -361,6 +430,12 @@ def test_unconfirmed_cancel_is_listed_as_live(w):
     w.venue.lose_cancel_response = True
     w.oms.request_cancel("i1", "user")
     s = managed(w)
+    with pytest.raises(ValueError, match="环境"):
+        account_section(Ledger("replay", 100, True), (), (), run_id="oms", end_ns=w.now, oms=w.oms)
+    w.oms.halt("演练", "op:1")
+    with pytest.raises(ValueError, match="订单管理告警"):
+        ledger = Ledger("synthetic", 100, True)
+        account_section(ledger, (), (), run_id="oms", end_ns=w.now - 1, oms=w.oms)
     assert w.oms.order("i1").state == "CANCEL_PENDING" and s["orders"][0]["state"] == "cancel_pending"
     assert attribute(s)["opportunities"] == [] and "撤单未确认" in render(sections={"account": s})["account.html"]
 
@@ -386,6 +461,12 @@ def test_only_the_order_without_an_alert_gets_a_derived_one(w):
     s["alerts"].append(s["alerts"][0] | {"order_id": "i3", "end_ns": s["alerts"][0]["start_ns"]})
     shown = [a for a in declared(s) + from_account(s, attribute(s)) if a["kind"] == "unknown_order" and a["end_ns"] is None]
     assert [a["ref"] for a in shown] == [("evidence", s["alerts"][0]["evidence_id"]), ("order", "i2")]
+
+
+def test_unregistered_alert_kind_is_still_shown(w):
+    w.oms.halt("演练", "op:1")
+    (a,) = _oms_alerts({k: v | {"kind": "brand_new"} for k, v in w.oms.alerts().items()}, _Evidence())
+    assert a["kind"] == "oms_other" and a["severity"] == "critical" and "brand_new" in a["effect"]
 
 
 def test_refused_order_keeps_its_size_and_reason(w):
