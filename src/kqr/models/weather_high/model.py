@@ -19,10 +19,12 @@ from kqr.models.weather_high.day import Station, civil_day, climate_day
 from kqr.models.weather_high.inputs import NUMBER, Obs, Run, floor_f, to_f
 
 HOUR = 3600 * 10**9
+UNSPECIFIED = "unspecified"  # 未声明预报产品，只与同样未声明的样本合用
 EMPIRICAL, ROLLING, NOWCAST = "empirical", "rolling", "nowcast"
 VERSION = 1  # 计算方法变化时递增，进入模型编号
 EXCESS = range(-3, 7)  # 结算值减观测最低可能值；超出者计入端点
 RARE_COUNT, RARE_WEIGHT = 0.2, 100  # 异常结算与小数结算的先验：约千分之二，权重相当于一百个站日
+MAX_RUN_AGE = 24 * HOUR  # 更早初始化的批次不再使用
 ERROR_WINDOW = 3 * HOUR  # 当前误差取最近多长时间的读数
 UNIT = NormalDist()
 Cdf = Callable[[int], float]
@@ -68,11 +70,13 @@ class Features:
     tier: str  # 所用输入的最差可见档位
     flags: tuple[str, ...]
     sources: tuple[Source, ...]
+    product: str = UNSPECIFIED  # 预报产品与步长，由取数时核对
 
 
 def features(
     station: Station, day: date, regime: str, decision_ns: int, runs: Iterable[Run], observations: Iterable[Obs], *,
-    max_run_age_ns: int = 24 * HOUR, max_step_ns: int = 3 * HOUR, max_obs_gap_ns: int = 75 * 60 * 10**9, assumed_delay_ns: int | None = None,
+    max_run_age_ns: int = MAX_RUN_AGE, max_step_ns: int = 3 * HOUR, max_obs_gap_ns: int = 75 * 60 * 10**9, assumed_delay_ns: int | None = None,
+    product: str = UNSPECIFIED,
 ) -> Features | Absent:  # fmt: skip
     """只使用决策时刻已可见的输入。assumed_delay_ns 只供探索：为没有发布证据的批次假设一个时延，结果恒为 V3。"""
     if type(decision_ns) is not int:
@@ -126,7 +130,7 @@ def features(
     uncertain = max(highs["standard"]) != max(highs["civil"], default=None)
     lead = None if run is None else (end - run.initialized_at_ns) // HOUR
     return Features(station.code, regime, day, decision_ns, phase, (decision_ns - start) // HOUR, lead, floor, rest, error,
-                    run and run.run_id, max(s.tier for s in sources), ("day_boundary_uncertain",) if uncertain else (), tuple(sources))  # fmt: skip
+                    run and run.run_id, max(s.tier for s in sources), ("day_boundary_uncertain",) if uncertain else (), tuple(sources), product)  # fmt: skip
 
 
 def _source(name: str, rows: list[Obs]) -> Source:
@@ -220,6 +224,7 @@ class Sample:
     error: float | None  # 决策时刻的当前误差
     known_at_ns: int
     tier: str
+    product: str = UNSPECIFIED
 
 
 @dataclass(frozen=True)
@@ -268,7 +273,7 @@ def sample(f: Features, observations: Iterable[Obs], label: Label) -> Sample | N
         target, known, tier = found[0], max(found[1].at_ns, label.known_at_ns), max(f.tier, found[1].tier, label.tier)
     else:
         return None
-    return Sample(f.station, f.regime, f.day, f.slot_h, f.lead_h, target - f.rest_f, f.error_f, known, tier)
+    return Sample(f.station, f.regime, f.day, f.slot_h, f.lead_h, target - f.rest_f, f.error_f, known, tier, f.product)
 
 
 def outcome(station: Station, label: Label, observations: Iterable[Obs]) -> Outcome:
@@ -331,7 +336,7 @@ def predict(kind: str, params: Params, f: Features, buckets: tuple[Bucket, ...],
         return Absent("no_current_error")
     past = _known(outcomes, params, f, fit_ns)
     seen = [o.excess for o in past if o.excess is not None]
-    rows = [] if f.phase == "after" else _known((s for s in samples if (s.slot_h, s.lead_h) == (f.slot_h, f.lead_h)), params, f, fit_ns)
+    rows = [] if f.phase == "after" else _known((s for s in samples if (s.product, s.slot_h, s.lead_h) == (f.product, f.slot_h, f.lead_h)), params, f, fit_ns)
     if kind == NOWCAST and f.error_f is not None:
         rows = [s for s in rows if s.error is not None]
     if len(past) < params.min_samples or (f.phase != "before" and len(seen) < params.min_samples) or (f.phase != "after" and len(rows) < params.min_samples):

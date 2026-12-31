@@ -1,6 +1,6 @@
 """回放调度器。时间只由事件推进，不读系统时钟；相同清单得到逐字节相同的记录。
 
-同一时刻的处理次序：已确定发生的行情 → 请求到达 → 回报与结算送达 → 决策。
+同一时刻的处理次序：已确定发生的行情 → 挂单到期与收盘 → 请求到达 → 回报与结算送达 → 决策。
 """
 
 import heapq
@@ -33,7 +33,7 @@ from kqr.replay.api import (
 )  # fmt: skip
 from kqr.replay.timeline import EntityQueue, account_line, by_stream, exchange_line
 
-MARKET, ARRIVAL, DELIVERY, DECISION = range(4)
+MARKET, TIMER, ARRIVAL, DELIVERY, DECISION = range(5)
 
 
 def plain(value):
@@ -146,6 +146,7 @@ class _Run:
         self.order = self.sent = 0
         self.applied: set[int] = set()
         self.last_book: dict = {}
+        self.timers: set[int] = set()  # 已排定的挂单终结时刻
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
         line = exchange_line(streams, reverse, self.stats)
@@ -173,7 +174,7 @@ class _Run:
         return self.seeded("jitter", *parts) % (self.c.latency.jitter_ns + 1)
 
     def go(self) -> None:
-        handlers = {MARKET: self.market, ARRIVAL: self.arrival, DELIVERY: self.delivery, DECISION: self.decision}
+        handlers = {MARKET: self.market, TIMER: self.timer, ARRIVAL: self.arrival, DELIVERY: self.delivery, DECISION: self.decision}
         while self.heap:
             at, phase, _, item = heapq.heappop(self.heap)
             handlers[phase](at, item)
@@ -217,6 +218,19 @@ class _Run:
                 raise ValueError(f"回报 {r.report_id} 的时刻与交易所线不符")
             self.sent += 1  # 只数已发生的回报，抖动因此与未来的输入无关
             self.push(at_ns + self.c.latency.report_ns + self.jitter("report", r.report_id, self.sent), DELIVERY, r)
+        due = self.venue.next_deadline_ns()
+        if due is not None and (due := max(due, at_ns)) not in self.timers:
+            self.timers.add(due)
+            self.push(due, TIMER, None)
+
+    def timer(self, at_ns, _) -> None:
+        """没有新行情或新请求时，挂单也须按时终结，否则预留一直不释放。"""
+        reports = self.venue.on_time(at_ns)
+        due = self.venue.next_deadline_ns()
+        if due is not None and due <= at_ns:
+            raise ValueError(f"挂单在 {due} 应已终结，撮合没有处理")
+        self.timers.discard(at_ns)
+        self.reports(reports, at_ns)
 
     # 本方
 

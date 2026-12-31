@@ -2,15 +2,18 @@
 
 import copy
 import dataclasses
+import random
+from collections import Counter
 
 import pytest
 
 from kqr.book.types import Book, PublicTrade
 from kqr.ledger.types import CancelRequested, Fill, Intent, MarketRef, OrderClosed
 from kqr.replay.api import Event, Kind, Submission, Tier
+from kqr.replay.timeline import by_stream, exchange_line
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import FillModel, PriceGrid
-from kqr.sim.venue import MarketRules, SimVenue
+from kqr.sim.venue import NO_FILL, MarketRules, SimVenue
 
 T = "SYN-A"
 E = ("synthetic", T)
@@ -281,6 +284,103 @@ def test_公开成交触及挂单价时标记_大宗不计(price, block, marked)
     assert v.record("o1").maker_unmodeled is marked
 
 
+# 行情的来源时间只到毫秒：可能发生在挂单终结之前，却在其后才处理
+
+def late(kind, exchange_ns, at_ns, price=5500, stream="s"):
+    payload = {Kind.TRADE: PublicTrade("t", T, price, 10, "no", False, 0, at_ns, "x"), Kind.BOOK: book(at_ns, asks=((price, 900),)).payload}.get(kind)
+    return Event(stream, at_ns, kind, E, exchange_ns, 10, at_ns, Tier.V1, f"ev-{at_ns}", payload)
+
+
+def ended(how):
+    """三种终结：撤单在 50 到达；有效期末刻为 50；收盘为 51。挂单最后有效的时刻都是 50。"""
+    v = ready(gtc="rest", rules=lambda t, at: dataclasses.replace(RULES, close_ns=51) if how == "close" else RULES)
+    v.on_submission(order(tif="gtc", until=50 if how == "expire" else 900), 5)
+    v.on_event(event(Kind.TRADE, 20, PublicTrade("q", T, 6000, 10, "no", False, 0, 20, "x")), 20)
+    v.on_submission(cancel() if how == "cancel" else cancel("none"), 50 if how == "cancel" else 51)
+    assert v.record("o1").open_e2 == 0 and not v.record("o1").maker_unmodeled
+    return v
+
+
+@pytest.mark.parametrize("how", ["cancel", "expire", "close"])
+@pytest.mark.parametrize("kind,exchange_ns,price,marked", [
+    (Kind.TRADE, 50, 5500, True), (Kind.TRADE, 51, 5500, False), (Kind.TRADE, 50, 5600, False),
+    (Kind.BOOK, 50, 5500, True), (Kind.BOOK, 51, 5500, False), (Kind.BOOK, 50, 5600, False),
+    (Kind.BOOK_INVALID, 50, None, True), (Kind.BOOK_INVALID, 51, None, False),
+    (Kind.BOOK, None, 5500, True),
+])
+def test_终结之后才处理的行情_可能早于终结且触及限价则标记(how, kind, exchange_ns, price, marked):
+    v = ended(how)
+    before = v.record("o1")
+    assert v.on_event(late(kind, exchange_ns, 60, price), 60) == ()
+    assert v.record("o1") == dataclasses.replace(before, maker_unmodeled=marked)
+
+
+# PM 审核 G4-SIM-12：没有来源时间的，只有同源前一条的来源时间能证明它不会更早；处理时刻与别的来源都不能
+
+@pytest.mark.parametrize("before,marked", [
+    ([(Kind.BOOK, 40, 55, "s"), (Kind.TRADE, 58, 60, "trades")], True),  # 同源前一条的区间跨过撤单，异源成交夹在中间
+    ([(Kind.BOOK, 40, 55, "s")], True),
+    ([(Kind.BOOK, 40, 55, "s"), (Kind.BOOK, None, 57, "s")], True),  # 接连没有来源时间，下界仍是 40
+    ([(Kind.TRADE, 58, 60, "trades")], True),  # 本来源在撤单后没有任何证据
+    ([(Kind.BOOK, 55, 60, "s")], False),
+    ([(Kind.BOOK_INVALID, 55, 60, "s")], False),  # 断档始于撤单之后，恢复用的快照只会更晚
+    ([(Kind.BOOK, 55, 60, "s"), (Kind.TRADE, 40, 62, "trades")], False),  # 异源较早的来源时间也不能拉低
+])
+def test_没有来源时间的行情_按同源前一条的来源时间判断(before, marked):
+    v = ended("cancel")
+    for kind, exchange_ns, at_ns, stream in before:
+        assert v.on_event(late(kind, exchange_ns, at_ns, 6000, stream), at_ns) == ()
+    was = v.record("o1")
+    assert not was.maker_unmodeled
+    assert v.on_event(late(Kind.BOOK, None, 80), 80) == ()
+    assert v.record("o1") == dataclasses.replace(was, maker_unmodeled=marked)
+
+
+def test_来源首条就没有来源时间_无从证明则标记():
+    v = ended("cancel")
+    v.on_event(late(Kind.BOOK, None, 80, stream="other"), 80)
+    assert v.record("o1").maker_unmodeled
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_凡调度器认为可能早于终结且触及限价的行情_都已标记_成交与预留不变(reverse):
+    """独立判据取自调度器的 Placed.earliest_ns，两种同刻次序、两路来源、随机缺来源时间与断档。"""
+    marks = Counter()
+    for seed in range(400):
+        rng, events = random.Random(seed), []
+        for stream in ("book", "trades"):
+            t = 0
+            for n in range(6):
+                t += rng.randrange(4, 25)
+                kind = Kind.TRADE if stream == "trades" else rng.choice([Kind.BOOK] * 7 + [Kind.BOOK_INVALID])
+                e = late(kind, None if rng.random() < .4 else t, t + rng.randrange(5, 30), rng.choice([5500] + [6000] * 7), stream)
+                events.append(dataclasses.replace(e, source_seq=n, exchange_precision_ns=rng.choice([1, 10, 30])))
+        line = exchange_line(by_stream(events), reverse, Counter())
+        stop = rng.randrange(20, 90)
+        v = SimVenue(data_environment="synthetic", rules=lambda t, at: RULES, grade=lambda t, at: Grade.C, gtc="rest")
+        v.on_event(event(Kind.BOOK, 0, book(0, asks=((6000, 900),)).payload), 0)
+        reports = list(v.on_submission(order(tif="gtc"), 1))
+        for p in line:
+            if p.settled_ns <= stop:
+                reports += v.on_event(p.event, p.settled_ns)
+        reports += v.on_submission(cancel(), stop)
+        assert kinds(reports) == ["accepted", "rested", "closed"] and closed(reports) == ("cancelled", 0)
+        was = v.record("o1")
+        for p in line:
+            if p.settled_ns > stop:
+                assert v.on_event(p.event, p.settled_ns) == ()
+        now = v.record("o1")
+        assert dataclasses.replace(now, maker_unmodeled=was.maker_unmodeled) == was
+        possible = any(p.earliest_ns <= stop and p.settled_ns > stop and (p.event.kind is Kind.BOOK_INVALID or touches(p.event)) for p in line)
+        assert now.maker_unmodeled or not possible, seed
+        marks[was.maker_unmodeled, now.maker_unmodeled] += 1
+    assert min(marks[False, True], marks[False, False]) > 10, marks
+
+
+def touches(e):
+    return (e.payload.yes_price_e4 if e.kind is Kind.TRADE else e.payload.asks[0][0]) <= 5500
+
+
 @pytest.mark.parametrize("steps,reason,cause", [
     ([(Kind.MARKET_CLOSE, 6)], "cancelled", "market_closed"),
     ([(Kind.MARKET_HALT, 6), (Kind.MARKET_OPEN, 7)], "cancelled", "market_resumed"),
@@ -474,6 +574,41 @@ def test_查询给出非法规则或等级时报错且不改状态_恢复后与�
     assert snapshot_state(v) == snapshot_state(clean)
 
 
+# PM 审核 G4-SIM-10：撤单与重发不撮合，不查证据等级；试算与提交的核对范围相同
+
+@pytest.mark.parametrize("bad_grade", [3, NAN, None])
+def test_等级查询异常不妨碍撤单与重发_不成交不误释放_终态唯一(bad_grade):
+    broken = [False]
+    v = ready(gtc="rest", grade=lambda t, at: bad_grade if broken[0] else Grade.C)
+    out = [*v.on_submission(order("live", tif="gtc"), 5), *v.on_submission(order("done", limit=5300, count=10), 5)]
+    broken[0] = True
+    for sub in (order("live", tif="gtc"), cancel("done", "c1"), cancel("none", "c2")):
+        assert v.preview(sub, [book(6)], 6) == (NO_FILL, NO_FILL)
+        reports = v.on_submission(sub, 6)
+        assert kinds(reports) in (["duplicate"], ["cancel_rejected"])
+    assert v.record("live").open_e2 == 200
+    assert v.preview(cancel("live", "c3"), [], 7) == (NO_FILL,)
+    out += v.on_submission(cancel("live", "c3"), 7)
+    with pytest.raises(ValueError):
+        v.on_submission(order("new"), 8)
+    broken[0] = False
+    out += [*v.on_submission(cancel("live", "c4"), 9), *v.on_submission(order("live", tif="gtc"), 9)]
+    ends = [r.body.intent_id for r in out if isinstance(r.body, OrderClosed)]
+    assert sorted(ends) == ["done", "live"] and fills(out) == [(5400, 200)]
+
+
+@pytest.mark.parametrize("sub", [cancel("old"), order("old", tif="gtc", limit=5300, count=10)])
+def test_有挂单时规则异常_撤单与重发在试算和提交中同样报错(sub):
+    broken = [False]
+    v = ready(gtc="rest", rules=lambda t, at: (1,) if broken[0] else RULES)
+    v.on_submission(order("old", tif="gtc", limit=5300, count=10), 5)
+    before, broken[0] = snapshot_state(v), True
+    for call in (lambda: v.preview(sub, [], 6), lambda: v.on_submission(sub, 6)):
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
+
+
 def test_撤单发到别的市场时报错_不谎称已关闭():
     v = ready(gtc="rest")
     v.on_submission(order(tif="gtc"), 5)
@@ -506,3 +641,58 @@ def test_相同输入得到相同回报():
         v = ready(gtc="rest")
         return [*v.on_submission(order(tif="gtc"), 5), *v.on_submission(order("b", limit=5600), 6), *v.on_submission(cancel(), 7)]
     assert go() == go()
+
+
+# G4-CHAIN-02：没有新行情与新请求时，挂单按时终结
+
+
+def resting(rules, *orders):
+    v = ready(gtc="rest", rules=rules)
+    for o in orders or (order(tif="gtc"),):
+        v.on_submission(o, 5)
+    return v
+
+
+def test_最早终结时刻取到期后一纳秒与收盘的较早者_没有挂单则为空():
+    assert ready(gtc="rest").next_deadline_ns() is None
+    v = resting(lambda t, at: RULES, order("a", tif="gtc", until=700), order("b", tif="gtc", limit=5300, until=2000))
+    assert v.next_deadline_ns() == 701
+    assert v.on_time(700) == () and closed(v.on_time(701)) == ("expired", 200)
+    assert v.next_deadline_ns() == 1000 and closed(v.on_time(1000)) == ("cancelled", 0)
+    assert v.on_time(1000) == () and v.next_deadline_ns() is None
+
+
+def test_收盘延后则到时不终结_并改到新的时刻():
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=500 if at < 400 else 800))
+    assert v.next_deadline_ns() == 500
+    assert v.on_time(500) == () and v.next_deadline_ns() == 800
+    assert closed(v.on_time(800)) == ("cancelled", 200)
+
+
+def test_收盘提前自下一次调用起生效():
+    v = resting(lambda t, at: dataclasses.replace(RULES, close_ns=800 if at < 400 else 300))
+    assert v.next_deadline_ns() == 800
+    v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)  # 别的市场的行情也算一次调用
+    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200)
+
+
+def test_规则查不到按立即收盘():
+    v = resting(lambda t, at: RULES if at < 400 else None)
+    v.on_event(book(450, entity=("synthetic", "SYN-B")), 450)
+    assert v.next_deadline_ns() == 450 and closed(v.on_time(450)) == ("cancelled", 200) and v.next_deadline_ns() is None
+
+
+def test_一个市场规则非法时其他市场也不先被终结():
+    broken = [False]
+    v = resting(lambda t, at: (1,) if broken[0] and t == "SYN-B" else RULES)
+    v.on_event(book(6, asks=F1, entity=("synthetic", "SYN-B")), 6)
+    v.on_submission(order("b", tif="gtc", ticker="SYN-B"), 7)
+    before, broken[0] = snapshot_state(v), True
+    for call in (v.next_deadline_ns, lambda: v.on_time(901), lambda: v.on_time(True)):
+        with pytest.raises(ValueError):
+            call()
+    assert snapshot_state(v) == before
+    broken[0] = False
+    assert [r.body.intent_id for r in v.on_time(901)] == ["o1", "b"]
+    with pytest.raises(ValueError):
+        v.on_time(900)

@@ -5,6 +5,7 @@ import random
 import subprocess
 import sys
 from dataclasses import replace
+from decimal import Decimal
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
@@ -16,9 +17,11 @@ from kqr.catalog.contracts import as_row
 from kqr.catalog.types import PriceRange
 from kqr.core.canonical import digest, utc_ns
 from kqr.core.visibility import Answer
-from kqr.structure.costs import buy_cost, fee_bound, fill_fees, take
+from kqr.ledger.fees import charge
+from kqr.ledger.types import FeeTerms
+from kqr.structure.costs import buy_cost, fee_bound, order_fee, take
 from kqr.structure.load import load
-from kqr.structure.scan import fee_content_id, next_price, scan
+from kqr.structure.scan import Query, _scan, fee_content_id, next_price, scan
 from kqr.structure.states import Evidence, state_matrix
 
 ROOT = Path(__file__).parents[1]
@@ -30,6 +33,8 @@ WEATHER = [a.value for a in LOADED["contracts"].values()]
 TICKERS = [c.definition.ticker for c in WEATHER]
 FEE = LOADED["fees"][TICKERS[0]].value
 TERMS = WEATHER[0].definition.terms_sha256
+RATES = FeeTerms("syn", "0.07", None, 0, None, "verified")
+QUERY = Query("visible", "synthetic", 0, 0, 0)  # 判定逻辑的用例直接进内层；对外的认证入口见 test_structure_evidence.py
 ALL_KINDS = ("off_grid", "no_data", "split", "refund", "non_atomic")
 
 
@@ -61,7 +66,7 @@ def refee(**kw):
 
 
 def answered(value, **kw):
-    return replace(Answer(value, None, "syn-page", NOW, "V1"), **kw)
+    return replace(Answer(value, None, "syn-page", NOW, "V1", age_from_ns=NOW), **kw)
 
 
 def proof(kind, **kw):
@@ -82,7 +87,7 @@ def run(books=None, contracts=WEATHER, fees=None, **kw):
     tickers = [c.definition.ticker for c in contracts]
     fees = {t: answered(fees or FEE) for t in tickers} if not isinstance(fees, dict) else {t: answered(FEE) for t in tickers} | fees
     books = {t: book() for t in tickers} | (books or {})
-    return scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,)} | kw)
+    return _scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,), "query": QUERY} | kw)
 
 
 def basket(report, *legs):
@@ -140,10 +145,10 @@ def test_overlapping_buckets_are_not_exclusive():
 # 费用与深度
 
 
-def test_fee_stand_in_matches_published_cases():
+def test_order_fee_matches_published_cases():
     for case in json.loads((EX / "fees.synthetic.json").read_text())["cases"]:
-        rate = str(Fraction(case["coefficient"]) * Fraction(case["multiplier"]))
-        fees = fill_fees([(f["price_e4"], f["count_e2"]) for f in case["fills"]], rate, case["precision_e6"])
+        rate = str(Decimal(case["coefficient"]) * Decimal(case["multiplier"]))
+        fees = order_fee([(f["price_e4"], f["count_e2"]) for f in case["fills"]], replace(RATES, taker_rate=rate), case["precision_e6"])
         assert fees == sum(w["trade_fee_e6"] + w["rounding_e6"] - w["rebate_e6"] for w in case["expected"]), case["id"]
 
 
@@ -159,14 +164,28 @@ def test_fee_bound_covers_any_split(precision, sell):
                 part = rng.randint(1, min(left, rng.choice([1, 5, 60])))
                 fills.append((price, part))
                 left -= part
-        assert fill_fees(fills, "0.07", precision, sell=sell) <= fee_bound(levels, "0.07", precision, step_e2=1)
+        assert order_fee(fills, RATES, precision, sell=sell) <= fee_bound(levels, RATES, precision, step_e2=1)
+
+
+@pytest.mark.parametrize("legs, sides, own", [
+    (YES_SET, {"asks": [(1400, 37), (1500, 963)]}, lambda p: p),
+    (NO_SET, {"asks": [(9000, 1)], "bids": [(2500, 37), (2400, 963)]}, lambda p: 10_000 - p),
+])  # fmt: skip
+def test_reported_fee_is_the_ledger_charge_for_the_same_fills(legs, sides, own):
+    """两档成交属于同一张订单，舍入差额跨档结转；NO 腿按 YES 价计费。"""
+    carried, fee = 0, 0
+    for p, n in sides.get("bids") or sides["asks"]:
+        c = charge(RATES, "taker", p, n, -own(p) * n, carried, 10_000)
+        carried, fee = c.accumulator_e6, fee + c.net_fee_e6
+    got = basket(run({t: book(**sides) for t in TICKERS}, precisions_e6=(10_000,)), *legs)
+    assert got["count_e2"] == 1000 and got["fee_e6"] == 6 * fee
 
 
 def test_depth_is_walked_level_by_level():
     levels = [(5400, 200), (5600, 300)]
     assert take(levels, 400) == [(5400, 200), (5600, 200)]
     assert take(levels, 501) is None
-    assert buy_cost(take(levels, 200), "0.07", (100,), 1).level == 1_114_800
+    assert buy_cost(take(levels, 200), RATES, (100,), 1).level == 1_114_800
 
 
 # 全套成本
@@ -325,6 +344,9 @@ def test_every_content_field_is_covered_by_the_version_number(field, value):
     (answered(refee(fee_type="flat")), "fee_unsupported"),
     (answered(refee(rounding_rule="other")), "fee_unsupported"),
     (answered(refee(multiplier="20")), "fee_unsupported"),
+    (answered(refee(multiplier="NaN")), "fee_unsupported"),
+    (answered(refee(taker_coefficient="x")), "fee_unsupported"),
+    (answered(refee(multiplier="-1")), "fee_unsupported"),
     (answered(replace(FEE, account_precision_e6=10_000)), "fee_precision_mismatch"),
 ])
 def test_unusable_fee_removes_only_its_own_baskets(fee, reason):
@@ -379,7 +401,7 @@ def test_halved_exit_depth_is_rounded_down_level_by_level():
 def test_halved_exit_keeps_whole_steps_of_each_level():
     leg = in_hundreds({TICKERS[0]: book(bids=[(1000, 300), (900, 500)])})["paths"]["single_leg"][0]
     fills = [(900, 100), (800, 200)]
-    got = sum(p * n for p, n in fills) - fill_fees(fills, "0.07", 100, sell=True)
+    got = sum(p * n for p, n in fills) - order_fee(fills, RATES, 100, sell=True)
     assert leg["exit_e6"]["stressed"] - leg["hold_worst_e6"] == got
 
 
@@ -405,14 +427,14 @@ def test_stressed_exit_crosses_the_shared_endpoint_on_both_sides():
     """YES 买一 0.10 降到 0.099；NO 撤出要按 YES 0.10 的卖盘买回，恶化后为 0.11。"""
     contracts = every(price_ranges=GRID)
     yes = basket(run({TICKERS[0]: book(ask=1100, bid=1000)}, contracts=contracts), *YES_SET)["paths"]["single_leg"][0]
-    paid = 1_100_000 + fill_fees([(1100, 1000)], "0.07", 100)
-    got = 990 * 500 - fill_fees([(990, 500)], "0.07", 100, sell=True)
+    paid = 1_100_000 + order_fee([(1100, 1000)], RATES, 100)
+    got = 990 * 500 - order_fee([(990, 500)], RATES, 100, sell=True)
     assert yes["exit_e6"]["stressed"] == got - paid  # 剩余一半按最差结算为零
 
     books = {TICKERS[0]: book(ask=1000, bid=990), TICKERS[1]: book(ask=9990, bid=9980)}
     no = basket(run(books, contracts=contracts), (TICKERS[0], "no"), (TICKERS[1], "no"))["paths"]["single_leg"]
-    paid = 9010 * 1000 + fill_fees([(9010, 1000)], "0.07", 100)
-    got = 8900 * 500 - fill_fees([(8900, 500)], "0.07", 100, sell=True)
+    paid = 9010 * 1000 + order_fee([(9010, 1000)], RATES, 100)
+    got = 8900 * 500 - order_fee([(8900, 500)], RATES, 100, sell=True)
     assert no[0]["exit_e6"]["stressed"] == got - paid
     assert no[1]["exit_e6"]["stressed"] is None  # 恶化后到 1 美元，越界不计可撤量
 
@@ -466,7 +488,7 @@ def split_cost(rng, levels, count):
             part = rng.randint(1, left)
             fills.append((price, part))
             left -= part
-    return sum(p * c for p, c in fills) + fill_fees(fills, "0.07", 100)
+    return sum(p * c for p, c in fills) + order_fee(fills, RATES, 100)
 
 
 def test_floors_hold_for_random_outcomes_fills_and_splits():
@@ -498,7 +520,7 @@ def test_chosen_size_is_best_among_all_sizes():
         depth = min(sum(n for _, n in books[t].value.asks) for t in TICKERS)
 
         def net(n):
-            return n * 10_000 - sum(buy_cost(take(list(books[t].value.asks), n), "0.07", (100,), 1).level for t in TICKERS)
+            return n * 10_000 - sum(buy_cost(take(list(books[t].value.asks), n), RATES, (100,), 1).level for t in TICKERS)
 
         assert b["net_by_state_e6"]["grid"] >= max(map(net, range(1, depth + 1))) - 6 * 100  # 每腿至多一个精度单位
 
@@ -514,7 +536,7 @@ def test_nested_thresholds_pair_low_yes_with_high_no():
 
 
 def test_nothing_filled_costs_nothing():
-    assert buy_cost([], "0.07", (100, 10_000), 1).upper == 0
+    assert buy_cost([], RATES, (100, 10_000), 1).upper == 0
 
 
 # 不可用的输入
@@ -598,7 +620,7 @@ def without_first(kind, answer):
     }
     if answer is not None:
         given[kind][TICKERS[0]] = answer
-    return scan(**given, decision_ns=NOW, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
+    return _scan(**given, decision_ns=NOW, query=QUERY, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
 
 
 def first_answer(kind):
@@ -732,3 +754,38 @@ def test_scanner_has_no_path_to_orders_or_network():
     for f in (ROOT / "src/kqr/structure").glob("*.py"):
         text = f.read_text()
         assert not any(w in text for w in ("kqr.ingest", "Intent", "OrderRequest", "urllib", "http.client", "websockets")), f
+
+
+# 查询口径与龄期
+
+
+def test_direct_input_is_diagnostic_even_with_every_exclusion():
+    """与认证路径完全相同的答案，直接传入也不得认证；对外入口没有可以自称口径的参数。"""
+    given = {"contracts": {t: answered(c) for t, c in zip(TICKERS, WEATHER)}, "books": {t: book() for t in TICKERS}, "fees": {t: answered(FEE) for t in TICKERS}}
+    options = {"decision_ns": NOW, "precisions_e6": (100,), "exclusions": excluded(*ALL_KINDS)}
+    assert basket(_scan(**given, **options, query=QUERY), *YES_SET)["verdict"] == "arbitrage"
+    direct = scan(**given, **options)
+    assert direct["query"] is None and "arbitrage" not in direct["counts"]
+    assert basket(direct, *YES_SET)["blocking"] == ["query_unspecified"]
+    with pytest.raises(TypeError):
+        scan(**given, **options, query=QUERY)
+
+
+@pytest.mark.parametrize("kind, answer, reason", [
+    ("contracts", answered(WEATHER[0], age_from_ns=NOW - 6), "stale"),
+    ("contracts", answered(WEATHER[0], age_from_ns=None), "no_age_evidence"),
+    ("contracts", answered(WEATHER[0], age_from_ns=float("nan")), "no_age_evidence"),
+    ("contracts", answered(WEATHER[0], age_from_ns=NOW + 1), "no_age_evidence"),
+    ("books", book(at=NOW - 6), "stale"),
+])  # fmt: skip
+def test_scan_checks_age_on_its_own(kind, answer, reason):
+    given = {"contracts": {t: answered(c, age_from_ns=NOW - 5) for t, c in zip(TICKERS, WEATHER)}, "books": {t: book(at=NOW - 5) for t in TICKERS}, "fees": {t: answered(FEE) for t in TICKERS}}
+    options = {"decision_ns": NOW, "query": replace(QUERY, max_contract_age_ns=5, max_book_age_ns=5)}
+    assert _scan(**given, **options)["unusable"] == {}
+    given[kind][TICKERS[0]] = answer
+    assert _scan(**given, **options)["unusable"] == {TICKERS[0]: reason}
+
+
+def test_contracts_of_another_environment_do_not_match_the_query():
+    with pytest.raises(ValueError, match="环境"):
+        run(query=replace(QUERY, environment="production"))
