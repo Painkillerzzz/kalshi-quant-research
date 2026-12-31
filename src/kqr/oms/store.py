@@ -50,6 +50,8 @@ class Store:
             except BlockingIOError:
                 raise AlreadyRunning(str(path)) from None
             self.db = sqlite3.connect(path, isolation_level=None)
+            if path.stat().st_nlink != 1:
+                raise ValueError("事务库不得有硬链接，否则另一路径可绕过锁")
             self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;" + SCHEMA)
             self._take_over(identity)
         except BaseException:
@@ -63,11 +65,7 @@ class Store:
                 if (known := self.meta(key)) not in (None, value):
                     raise ValueError(f"事务库属于 {key}={known}，不是 {value}")
                 self.set_meta(key, value)
-            last = {}
-            for intent_id, body in self.db.execute("SELECT intent_id, body FROM oms_events WHERE kind LIKE 'order:%' ORDER BY seq"):
-                last[intent_id] = body
-            if last != dict(self.db.execute("SELECT intent_id, body FROM oms_orders")):
-                raise Corrupt("订单状态表与意图日志不一致")
+            self._verify()
             self.epoch = int(self.meta("epoch") or 0) + 1
             self.set_meta("epoch", str(self.epoch))
             self.event("opened", None, {})
@@ -75,6 +73,27 @@ class Store:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+
+    def _verify(self) -> None:
+        """由日志重算订单、成交与告警三张状态表并比较。"""
+        orders, fills, alerts = {}, {}, {}
+        for kind, intent_id, text in self.db.execute("SELECT kind, intent_id, body FROM oms_events ORDER BY seq"):
+            table, _, status = kind.partition(":")
+            if table == "order":
+                orders[intent_id] = text
+            elif table == "fill" and status != "conflict":
+                body = json.loads(text)
+                fills[body["exchange_index"], body["fill_id"]] = status, text
+            elif table == "alert":
+                body = json.loads(text)
+                alert_id = body.pop("alert_id")
+                alerts[alert_id] = int(status == "open"), dumps(body)
+        if (
+            orders != dict(self.db.execute("SELECT intent_id, body FROM oms_orders"))
+            or fills != {(a, b): (c, d) for a, b, c, d in self.db.execute("SELECT * FROM oms_fills")}
+            or alerts != {a: (b, c) for a, b, c in self.db.execute("SELECT * FROM oms_alerts")}
+        ):
+            raise Corrupt("状态表与意图日志不一致")
 
     def close(self) -> None:
         if self.db is not None:
@@ -131,7 +150,7 @@ class Store:
     def put_fill(self, exchange_index: int, fill_id: str, status: str, body: dict) -> None:
         self.event(f"fill:{status}", None, body)
         self._write(
-            "INSERT INTO oms_fills VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET status=excluded.status",
+            "INSERT INTO oms_fills VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET status=excluded.status, body=excluded.body",
             (exchange_index, fill_id, status, dumps(body)),
         )
 
@@ -143,8 +162,9 @@ class Store:
         return [json.loads(b) for (b,) in self.db.execute("SELECT body FROM oms_fills WHERE status=? ORDER BY rowid", (status,))]
 
     def open_alert(self, body: dict) -> int:
-        self.event("alert:open", body["intent_id"], body)
-        return self._write("INSERT INTO oms_alerts (open, body) VALUES (1,?)", (dumps(body),)).lastrowid
+        alert_id = self._write("INSERT INTO oms_alerts (open, body) VALUES (1,?)", (dumps(body),)).lastrowid
+        self.event("alert:open", body["intent_id"], {"alert_id": alert_id, **body})
+        return alert_id
 
     def close_alert(self, alert_id: int, body: dict) -> None:
         self.event("alert:close", body["intent_id"], {"alert_id": alert_id, **body})

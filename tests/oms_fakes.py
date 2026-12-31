@@ -30,6 +30,7 @@ class LocalVenue:
         self.reject = self.reject_cancel = None
         self.frozen = None  # 读接口停在旧状态
         self.submits = []
+        self.clock = lambda: 1  # 成交时刻，供 since 过滤
 
     def _rows(self, table):
         return [(n, json.loads(b)) for n, b in self.db.execute(f"SELECT n, body FROM {table} ORDER BY n")]
@@ -49,12 +50,12 @@ class LocalVenue:
         o["remaining"] -= count_e2
         o["status"] = "resting" if o["remaining"] else "executed"
         self._save(n, o)
-        body = {"order": n, "ticker": o["ticker"], "side": o["side"], "price": price or o["price"], "count": count_e2}
+        body = {"order": n, "ticker": o["ticker"], "side": o["side"], "price": price or o["price"], "count": count_e2, "at": self.clock()}
         k = self.db.execute("INSERT INTO fills (body) VALUES (?)", (json.dumps(body),)).lastrowid
         return self._fill(k, body)
 
     def _fill(self, k, b):
-        return VenueFill(f"F{k}", f"X{b['order']}", 0, b["ticker"], b["side"], b["price"], b["count"], "taker", k, k, f"venue:F{k}")
+        return VenueFill(f"F{k}", f"X{b['order']}", 0, b["ticker"], b["side"], b["price"], b["count"], "taker", b["at"], k, f"venue:F{k}")
 
     # ---- 执行适配器接口 ----
 
@@ -109,7 +110,7 @@ class LocalVenue:
     def fills(self, since_ns=0):
         if self.down:
             raise ConnectionError
-        return [self._fill(k, b) for k, b in self._rows("fills")]
+        return [f for f in (self._fill(k, b) for k, b in self._rows("fills")) if f.exec_at_ns >= since_ns]
 
     def _book(self):
         cash, net = self.initial_cash, {}
@@ -162,8 +163,9 @@ class FakeAccount:
         assert self.db.in_transaction
         if self.fail_booking:
             return self.fail_booking
-        if self.db.execute("INSERT OR IGNORE INTO fa_fills VALUES (?,?,?)", (fill.fill_id, fill.ticker, json.dumps(dataclasses.asdict(fill)))).rowcount:
-            self.db.execute("UPDATE fa_orders SET booked=booked+? WHERE id=?", (fill.count_e2, fill.intent_id))
+        if self.db.execute("INSERT OR IGNORE INTO fa_fills VALUES (?,?,?)", (fill.fill_id, fill.ticker, json.dumps(dataclasses.asdict(fill)))).rowcount == 0:
+            return "duplicate_fill_id"
+        self.db.execute("UPDATE fa_orders SET booked=booked+? WHERE id=?", (fill.count_e2, fill.intent_id))
 
     def close(self, intent_id, filled_count_e2, reason, evidence_id, at_ns):
         assert self.db.in_transaction

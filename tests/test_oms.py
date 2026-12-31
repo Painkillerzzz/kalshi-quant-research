@@ -19,6 +19,7 @@ class World:
     def __init__(self, path):
         self.path, self.now, self.pnl = path, 1_800_000_000 * NS, 0
         self.venue = LocalVenue(path / "venue.db")
+        self.venue.clock = lambda: self.now
         self.limits, self.accounts = dict(LIMIT), []
         self.oms = None
 

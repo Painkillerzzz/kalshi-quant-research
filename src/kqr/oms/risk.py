@@ -32,6 +32,9 @@ class RiskConfig:
         for name, value in limits.items():
             if type(value) is not int or value < 0:
                 raise ValueError(f"限额 {name} 须为非负整数")
+        for name in ("accounts", "environments"):
+            if not isinstance(raw.get(name, []), (list, tuple)) or not all(isinstance(x, str) and x for x in raw.get(name, [])):
+                raise ValueError(f"{name} 须为文本列表")
         environments = frozenset(raw.get("environments", ()))
         if live := environments - LOCAL_ENVIRONMENTS:
             raise ValueError(f"不支持的环境 {sorted(live)}")
