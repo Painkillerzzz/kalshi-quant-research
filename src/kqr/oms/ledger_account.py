@@ -66,8 +66,12 @@ class LedgerAccount:
 
     def fee_evidence(self) -> list[dict]:
         """每次预留与每笔成交实际所用的费率及公告，按发生次序。"""
-        rows = self._db.execute("SELECT used_for, ref, intent_id, body FROM oms_fee_evidence ORDER BY seq")
-        return [{"used_for": u, "ref": r, "intent_id": i, **json.loads(b)} for u, r, i, b in rows]
+        return self.fee_evidence_after(0)[1]
+
+    def fee_evidence_after(self, seq: int) -> tuple[int, list[dict]]:
+        """序号在 seq 之后的部分，连同最后的序号。"""
+        rows = self._db.execute("SELECT seq, used_for, ref, intent_id, body FROM oms_fee_evidence WHERE seq > ? ORDER BY seq", (seq,)).fetchall()
+        return rows[-1][0] if rows else seq, [{"used_for": u, "ref": r, "intent_id": i, **json.loads(b)} for _, u, r, i, b in rows]
 
     def quote_e6(self, intent: Intent) -> int | None:
         try:

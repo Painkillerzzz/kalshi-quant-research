@@ -231,11 +231,18 @@ class _Run:
 
     def delivery(self, at_ns, item) -> None:
         if isinstance(item, Report):
-            self.account.on_report(item, at_ns)
+            evidence = self.account.on_report(item, at_ns)
             self.log(at_ns, "report", report=plain(item))
+            self.evidence(at_ns, "report", evidence)
         else:
-            self.account.on_account_event(item, at_ns)
+            evidence = self.account.on_account_event(item, at_ns)
             self.log(at_ns, "account_event", kind=str(item.kind), entity=list(item.entity), evidence_id=item.evidence_id)
+            self.evidence(at_ns, "account_event", evidence)
+
+    def evidence(self, at_ns, cause: str, rows) -> None:
+        """紧跟在它所说明的那条记录之后。"""
+        if rows:
+            self.log(at_ns, "evidence", cause=cause, rows=plain(list(rows)))
 
     def decision(self, at_ns, index) -> None:
         state = _visible_state(self.sources, self.c.environment, at_ns, self.c.latency.feed_stress_ns)
@@ -253,6 +260,7 @@ class _Run:
         self.log(at_ns, "decision", index=index, reason=None, intents=plain(d.intents))
         gate = self.account.on_intents(d.intents, at_ns)
         self.log(at_ns, "gate", submissions=plain(gate.submissions), rejections=plain(gate.rejections))
+        self.evidence(at_ns, "gate", gate.evidence)
         for s in gate.submissions:
             if s.entity[0] != self.c.environment:
                 raise ValueError("请求的环境与运行不符")

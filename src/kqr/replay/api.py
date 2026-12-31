@@ -261,6 +261,7 @@ class GateResult:
 
     submissions: tuple[Submission, ...] = ()
     rejections: tuple[tuple[str, str], ...] = field(default=())
+    evidence: tuple[Mapping, ...] = ()  # 本次批准所依据的外部事实（如费率公告），写入运行记录
 
 
 class Venue(Protocol):
@@ -294,7 +295,10 @@ class Venue(Protocol):
 
 
 class Account(Protocol):
-    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用，now_ns 不倒退。"""
+    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用，now_ns 不倒退。
+
+    on_report 与 on_account_event 可以返回本次入账所依据的外部事实，写入运行记录；没有则返回空。
+    """
 
     config: Mapping  # 影响结果的全部参数，例如初始资金与限额，原样写入运行清单
 
@@ -306,8 +310,8 @@ class Account(Protocol):
         """先原子预留再返回请求。"""
         ...
 
-    def on_report(self, report: Report, now_ns: int) -> None: ...
+    def on_report(self, report: Report, now_ns: int) -> Sequence[Mapping] | None: ...
 
-    def on_account_event(self, event: Event, now_ns: int) -> None:
+    def on_account_event(self, event: Event, now_ns: int) -> Sequence[Mapping] | None:
         """RESULT、FUNDS_AVAILABLE 与更正。"""
         ...

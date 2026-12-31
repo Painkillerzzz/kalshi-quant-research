@@ -104,10 +104,10 @@ def settlement_events(records):
     return out
 
 
-def run(books, contracts, policy=TiePolicy.ADVERSE_FIRST, result="yes"):
+def run(books, contracts, policy=TiePolicy.ADVERSE_FIRST, result="yes", account=None):
     events = [*book_events((ENV, TICKER), books.exchange_changes(TICKER, 0, 10_000 * MS)), *settlement_events(lifecycle(result))]
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64, "contract": "1" * 64}, "test")
-    strategy, account = BuyWhenDiscovered(), LedgerAccount()
+    strategy, account = BuyWhenDiscovered(), account or LedgerAccount()
     venue = SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
     r = replay(cfg, events, {"book": books, "contract": Contracts(contracts)}, strategy, venue, account)
     account.ledger.audit()
