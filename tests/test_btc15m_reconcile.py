@@ -77,7 +77,7 @@ def test_true_convention_is_determined(truth):
     report = reconcile(points, settled(points, 200, truth))
     assert (report.consistent, report.determined) == ((truth,), truth)
     assert report.rows[truth].matched == 200
-    assert report.anomalies == 0
+    assert (report.anomaly_items, report.anomalous_contracts) == (0, 0)
 
 
 def test_candidates_select_distinct_points():
@@ -142,12 +142,21 @@ def test_result_and_target_anomalies_are_reported_separately():
     assert (row.matched, row.mismatched, row.target_mismatched, report.result_mismatched) == (5, 0, 1, 1)
 
 
-def test_anomalies_count_result_and_target_of_the_determined_convention():
+@pytest.mark.parametrize("target_at,distinct", [(1, 1), (2, 2)])
+def test_anomaly_items_and_affected_contracts_are_counted_separately(target_at, distinct):
+    """G5-BTC-08：同一份两处异常与两份各一处，项数都是 2，份数分别为 1 和 2。"""
     points = feed(200)
     contracts = settled(points, 200)
-    contracts[1] = replace(contracts[1], floor_strike_raw="1.00", result="no")
+    contracts[target_at] = replace(contracts[target_at], floor_strike_raw="1.00", result="yes")
+    contracts[1] = replace(contracts[1], result={"yes": "no", "no": "yes"}[contracts[1].result])
     report = reconcile(points, contracts)
-    assert (report.determined, report.anomalies) == (TRUTH, 2)
+    assert (report.determined, report.anomaly_items, report.anomalous_contracts) == (TRUTH, 2, distinct)
+
+
+def test_anomaly_counts_are_empty_until_a_convention_is_determined():
+    points = feed(3)
+    report = reconcile([], settled(points, 3))
+    assert (report.anomaly_items, report.anomalous_contracts) == (None, None)
 
 
 def test_unusual_settlement_is_excluded_from_matching_but_counted():
