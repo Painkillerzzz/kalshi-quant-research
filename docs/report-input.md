@@ -23,11 +23,19 @@
 - `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
 - `orders.grade` 是撮合给出的证据等级，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
-- `fills.fee_e6` 是净费用；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
+- `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
+- `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
 - `scenario` 是本次运行的情景，`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
 - `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
 - `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。
 - `lot_method` 目前只有 `fifo`，用于把平仓成交对应到开仓成交。
+
+## `model`
+
+- 每行带 `coverage`（打分数除以应答数）、`skipped`（未打分原因与数量）、`exploratory`、`effective`（有效样本数）。只看打分样本会掩盖放弃。
+- `attempts` 是同族累计尝试次数，`corrected_for` 是区间实际校正的次数，`alpha` 是显著性水平；上下界各为单侧水平 `alpha ÷ corrected_for`。
+- `comparison` 是模型减基准的成对比较。
+- `split` 为 `blind` 时只写 `verdict`，带任何分数、分层或分箱都会被拒绝。
 
 ## 归因
 

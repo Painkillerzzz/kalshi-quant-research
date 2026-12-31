@@ -96,16 +96,22 @@ def model() -> dict:
     def row(name, series, role, x, brier, low, high, loss, attempts, strata, bins):
         return {
             "model": name, "version": "0.1-synthetic", "series": series, "role": role, "split": "test", "start_ns": T0, "end_ns": T0 + 86400 * S, "n": 400, "groups": 40, "brier": brier, "log_loss": loss,
-            "brier_low": low, "brier_high": high, "attempts": attempts, "evidence_id": x,
+            "brier_low": low, "brier_high": high, "alpha": "0.05", "effective": "33.5", "attempts": attempts, "corrected_for": attempts, "coverage": "0.8", "skipped": [{"reason": "abstained:stale", "count": 90}, {"reason": "abnormal_settlement", "count": 10}], "exploratory": series == "SYN-HIGH", "clipped": 0, "verdict": None,
+            "comparison": None if role == "baseline" else {"baseline": "market_mid", "n": 380, "only_model": 20, "only_baseline": 5, "brier_diff": "0.004", "low": "-0.006", "high": "0.013", "evidence_id": x}, "evidence_id": x,
             "strata": [{"name": k, "n": n, "groups": g, "brier": b, "log_loss": ll, "evidence_id": x} for k, n, g, b, ll in strata],
             "reliability": [{"low": f"{i / 5:.1f}", "high": f"{(i + 1) / 5:.1f}", "n": n, "mean_predicted": p, "observed": o, "evidence_id": x} for i, (n, p, o) in enumerate(bins)],
         }  # fmt: skip
+
+    def blind(name, series, x):
+        empty = dict.fromkeys(("brier", "log_loss", "brier_low", "brier_high", "alpha", "effective", "coverage", "clipped", "comparison"))
+        return row(name, series, "candidate", x, None, None, None, None, 3, [], []) | empty | {"split": "blind", "skipped": [], "verdict": "insufficient_evidence", "n": 0, "groups": 0}
 
     near = [("剩余 0–5 分钟", 200, 40, "0.102", "0.341"), ("剩余 5–15 分钟", 200, 40, "0.226", "0.643")]
     return {**_common("model"), "evidence": ev, "alerts": [], "evaluations": [
         row("market_mid", "SYN-BTC15M", "baseline", "EVAL-MID", "0.160", "0.141", "0.181", "0.483", 1, near, [(100, "0.09", "0.08"), (70, "0.31", "0.33"), (60, "0.50", "0.52"), (70, "0.69", "0.66"), (100, "0.91", "0.93")]),
         row("random_walk", "SYN-BTC15M", "candidate", "EVAL-RW", "0.164", "0.143", "0.186", "0.492", 3, near, [(120, "0.07", "0.12"), (60, "0.30", "0.36"), (40, "0.50", "0.50"), (60, "0.71", "0.63"), (120, "0.93", "0.88")]),
         row("residual_normal", "SYN-HIGH", "candidate", "EVAL-TEMP", "0.118", "0.091", "0.149", "0.377", 2, [("提前 12–24 小时", 400, 40, "0.118", "0.377")], [(240, "0.06", "0.05"), (80, "0.29", "0.26"), (50, "0.48", "0.56"), (30, "0.67", "0.70"), (0, None, None)]),
+        blind("random_walk", "SYN-BTC15M", "EVAL-RW"),
     ]}  # fmt: skip
 
 
@@ -114,7 +120,7 @@ class Desk:
 
     def __init__(self):
         self.entries, self.orders, self.fills, self.settlements, self.positions, self.equity, self.evidence = [], [], [], [], [], [], {}
-        self.lots, self.results = {}, []
+        self.lots, self.results, self.rounded = {}, [], {}
 
     def seen(self, i, kind):
         self.evidence.setdefault(i, (i, kind))
@@ -148,11 +154,15 @@ class Desk:
             if not lots[0][1]:
                 lots.pop(0)
         change = (10_000 - own) * (qty - left) - own * left - raw
-        fee = raw + change % 100  # 直接会员：现金变动向下对齐到 0.0001 美元
+        rounding = change % 100  # 直接会员：现金变动向下对齐到 0.0001 美元
+        self.rounded[order] = self.rounded.get(order, 0) + rounding
+        rebate = min(self.rounded[order], raw + rounding) // 100 * 100  # 按订单累积，满一格返还，净费不为负
+        self.rounded[order] -= rebate
+        fee = raw + rounding - rebate
         if left:
             lots.append([side, left, own])
-        self.fills.append({"fill_id": i, "order_id": order, "market": m, "side": side, "qty_e2": qty, "yes_price_e4": price, "level_yes_price_e4": level or price, "fee_e6": fee, "at_ns": at, "evidence_id": self.seen(f"{order}-ARRIVAL", "book_snapshot")})
-        self.entry((at - T0) // S, "fill", i, f"{order}-ARRIVAL", [("position_cost", own * left - basis), ("fees", fee), ("cash_available", change - change % 100), ("realized_pnl", -gain)])
+        self.fills.append({"fill_id": i, "order_id": order, "market": m, "side": side, "qty_e2": qty, "yes_price_e4": price, "level_yes_price_e4": level or price, "trade_fee_e6": raw, "rounding_e6": rounding, "rebate_e6": rebate, "at_ns": at, "evidence_id": self.seen(f"{order}-ARRIVAL", "book_snapshot")})
+        self.entry((at - T0) // S, "fill", i, f"{order}-ARRIVAL", [("position_cost", own * left - basis), ("fees", fee), ("cash_available", change - rounding + rebate), ("realized_pnl", -gain)])
 
     def settle(self, market, t, value, revision=1):
         key, old = f"{market}#{revision}", f"{market}#{revision - 1}"
@@ -175,7 +185,7 @@ class Desk:
         self.equity.append({"at_ns": at, "cash_available_e6": cash["cash_available"], "cash_reserved_e6": cash["cash_reserved"], "equity_low_e6": total + low, "equity_high_e6": total + high, "evidence_id": self.seen(f"MARK-{t}", "valuation")})
 
     def section(self) -> dict:
-        return {**_common("account"), "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "scenario": "base", "scenario_results": self.results, "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
+        return {**_common("account"), "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "scenario": "base", "certification_issues": ["account_precision_unverified"], "scenario_results": self.results, "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
 
 
 def account() -> dict:

@@ -8,7 +8,7 @@ import pytest
 from kqr.core.canonical import digest
 from kqr.report import alerts, demo
 from kqr.report.__main__ import main, render
-from kqr.report.attribution import attribute
+from kqr.report.attribution import attribute, net_fee
 from kqr.report.html import Book, hours, scaled, usd
 from kqr.report.inputs import InputRejected, check_quality, check_section
 
@@ -48,7 +48,7 @@ def test_settlement_costs_are_measured_from_the_mid_and_counted_once():
     r = attribute(d.section())
     # 3 × (1 − 0.525)；3 × 0.005；3 × 0.01；1 × 0.01
     assert dollars(r, "settlement", "spread", "latency", "slippage", "early_exit", "no_benchmark") == ["1.425", "−0.015", "−0.03", "−0.01", "0.00", "0.00"]
-    fees = sum(f["fee_e6"] for f in d.fills)
+    fees = sum(map(net_fee, d.fills))
     assert r["total"]["net_half"] == 2 * (2 * 460_000 + 450_000 - fees)  # 收款 3 − 成本 1.63 − 费用
     assert r["total"]["residual_half"] == 0 and not failed(r)
 
@@ -60,7 +60,7 @@ def test_buying_no_is_the_mirror_image():
     d.settle(M, 100, 0)
     r = attribute(d.section())
     assert dollars(r, "settlement", "spread", "latency", "slippage") == ["0.475", "−0.005", "−0.01", "0.00"]
-    assert r["total"]["net_half"] == 2 * (460_000 - d.fills[0]["fee_e6"])
+    assert r["total"]["net_half"] == 2 * (460_000 - net_fee(d.fills[0]))
 
 
 def test_early_exit_uses_both_mids_first_in_first_out():
@@ -144,7 +144,7 @@ def test_stress_price_is_not_reported_as_slippage():
 
 
 def test_grades_are_listed_apart_and_a_band_needs_every_scenario():
-    s = demo.account()
+    s = demo.account() | {"certification_issues": []}
     r = attribute(s)
     assert set(r["grades"]) == {"B", "C"} and sum(r["grades"].values()) == r["total"]["net_half"]
     page = render(sections={"account": s})["account.html"]
@@ -152,6 +152,23 @@ def test_grades_are_listed_apart_and_a_band_needs_every_scenario():
     s["scenario_results"].pop()
     page = render(sections={"account": s})["account.html"]
     assert "缺情景：联合压力" in page and "−0.662" not in page
+
+
+def test_uncertified_run_is_labelled():
+    page = render(sections={"account": demo.account()})["account.html"]
+    assert "不作收益结论" in page and "account_precision_unverified" in page
+
+
+def test_settlement_of_a_position_already_closed_needs_no_entry():
+    d = desk()
+    d.order("A", M, "yes", 100, 5000, 10, (3900, 4100), (3900, 4100))
+    d.fill("F1", "A", 100, 4100)
+    s = {"settlement_id": f"{M}#0", "market": M, "yes_value_e4": 0, "announced_at_ns": T0 + 50 * S, "paid_at_ns": T0 + 60 * S, "supersedes": None, "evidence_id": "FUND"}
+    d.settlements.append(s)
+    assert "成交与结算均已入账" in failed(attribute(d.section()))
+    d.order("B", M, "no", 100, 5000, 20, (4900, 5000), (4900, 5000))
+    d.fill("F2", "B", 100, 4900)
+    assert not failed(attribute(d.section()))
 
 
 def test_one_weak_fill_lowers_the_whole_market():
@@ -174,7 +191,7 @@ def test_unmodelled_resting_fill_blocks_certification():
 
 
 @pytest.mark.parametrize("change,name", [
-    (lambda s: s["fills"][0].update(fee_e6=s["fills"][0]["fee_e6"] + 1), "账本费用等于成交费用之和"),
+    (lambda s: s["fills"][0].update(trade_fee_e6=s["fills"][0]["trade_fee_e6"] + 1), "账本费用与每笔成交费用一致"),
     (lambda s: s["entries"].append({**s["entries"][1], "entry_id": "DUP"}), "同一成交至多一条有效分录"),
     (lambda s: s["entries"][1]["legs"][0].update(debit_e6=1), "每条分录借贷相等"),
     (lambda s: s["entries"].pop(1), "成交与结算均已入账"),
@@ -194,6 +211,77 @@ def test_each_reconciliation_fault_is_reported_as_an_alert(change, name):
     assert found and found[0]["severity"] == "critical" and found[0]["recovery"] is None
     page = render(sections={"account": s})["account.html"]
     assert name in page and "此数不可采用" in page
+
+
+FEES = "账本费用与每笔成交费用一致"
+
+
+def without_fee_lines(s):
+    """把费用行改记到调整科目，借贷仍相等。"""
+    for e in s["entries"]:
+        fee = sum(x["debit_e6"] - x["credit_e6"] for x in e["legs"] if x["account"] == "fees")
+        if fee:
+            e["legs"] = [x for x in e["legs"] if x["account"] != "fees"] + [{"account": "adjustment", "debit_e6": fee, "credit_e6": 0}]
+
+
+def two_fills():
+    d = desk()
+    d.order("O", M, "yes", 200, 5500, 10, (5200, 5300), (5200, 5300))
+    d.fill("F1", "O", 100, 5300)
+    d.fill("F2", "O", 100, 5400)
+    d.settle(M, 100, 10_000)
+    return d.section()
+
+
+def test_missing_fee_lines_fail_the_fee_check_and_point_at_fill_and_entry():
+    s = two_fills()
+    without_fee_lines(s)
+    assert not any(x["account"] == "fees" for e in s["entries"] for x in e["legs"])
+    c = next(c for c in attribute(s)["checks"] if c["name"] == FEES)
+    assert c["status"] == "fail" and set(c["refs"]) == {("fill", "F1"), ("entry", "E2"), ("fill", "F2"), ("entry", "E3")}
+    a = next(a for a in alerts.from_account(s, attribute(s)) if a["effect"].startswith(FEES))
+    assert a["markets"] == [M] and a["ref"][0] in ("fill", "entry")
+
+
+def test_two_opposite_fee_errors_do_not_cancel():
+    s = two_fills()
+    s["fills"][0]["trade_fee_e6"] += 5
+    s["fills"][1]["trade_fee_e6"] -= 5
+    r = attribute(s)
+    assert r["total"]["residual_half"] == 0  # 残差看不出来，只有逐笔核对能发现
+    c = next(c for c in r["checks"] if c["name"] == FEES)
+    assert c["status"] == "fail" and {("fill", "F1"), ("fill", "F2")} <= set(c["refs"])
+    assert "F1 相差 -5" in c["detail"] and "F2 相差 5" in c["detail"]
+
+
+def test_genuinely_free_fill_passes():
+    s = two_fills()
+    for f in s["fills"]:
+        f.update(trade_fee_e6=0, rounding_e6=0, rebate_e6=0)
+    for e in s["entries"]:
+        fee = sum(x["debit_e6"] for x in e["legs"] if x["account"] == "fees")
+        e["legs"] = [{**x, "credit_e6": x["credit_e6"] - (fee if x["account"] == "cash_available" else 0)} for x in e["legs"] if x["account"] != "fees"]
+    s["equity"] = []
+    r = attribute(check_section("account", s))
+    assert not failed(r) and r["total"]["items_half"]["fees"] == 0
+
+
+def test_rounding_is_rebated_within_an_order_as_in_the_official_rule():
+    d = desk()
+    d.order("O", M, "yes", 300, 5500, 10, (5400, 5500), (5400, 5500))
+    for i in range(3):
+        d.fill(f"F{i}", "O", 100, 5500)
+    # docs/replay-and-ledger.md 的 F3：0.0174、0.0173、0.0173
+    assert [net_fee(f) for f in d.fills] == [17_400, 17_300, 17_300] and any(f["rebate_e6"] for f in d.fills)
+
+
+def test_position_cost_errors_in_two_markets_do_not_cancel():
+    d = desk()
+    for m in (M, "SYN-Y"):
+        d.order(m, m, "yes", 100, 5500, 10, (5200, 5300), (5200, 5300))
+        d.fill(f"F-{m}", m, 100, 5300)
+        d.positions.append({"market": m, "side": "yes", "qty_e2": 100, "cost_e6": 530_000 + (1 if m == M else -1), "value_low_e6": 0, "value_high_e6": 1_000_000, "at_ns": T0 + 20 * S, "evidence_id": "FUND"})
+    assert failed(attribute(d.section())) == ["持仓成本与账本一致"]
 
 
 def test_unknown_order_is_critical_and_unresolved():
@@ -257,6 +345,7 @@ def test_failed_replay_check_is_an_alert():
     ("account", lambda s: s["settlements"][-1].update(supersedes=None)),
     ("account", lambda s: s["fills"][0].update(yes_price_e4=5300)),
     ("account", lambda s: s["orders"][0].update(unfilled_model_e2=101)),
+    ("account", lambda s: s["fills"][0].update(rebate_e6=10**7)),
     ("account", lambda s: s["scenario_results"].append(s["scenario_results"][0])),
     ("account", lambda s: s.update(environment="live")),
     ("account", lambda s: s.update(lot_method="average")),
@@ -264,6 +353,11 @@ def test_failed_replay_check_is_an_alert():
     ("model", lambda s: s["evaluations"][0].update(brier=0.1)),
     ("model", lambda s: s["evaluations"][0].update(brier="1.2")),
     ("model", lambda s: s["evaluations"][0].update(brier="nan")),
+    ("model", lambda s: s["evaluations"][-1].update(brier="0.1")),
+    ("model", lambda s: s["evaluations"][-1].update(verdict=None)),
+    ("model", lambda s: s["evaluations"][-1].update(strata=s["evaluations"][0]["strata"])),
+    ("model", lambda s: s["evaluations"][0].update(coverage=None)),
+    ("model", lambda s: s["evaluations"][0].update(alpha=None)),
     ("replay", lambda s: s["spans"].append(s["spans"][0])),
     ("replay", lambda s: s["alerts"][0].update(end_ns=0)),
     ("replay", lambda s: s["alerts"][0].update(recovery_evidence_id="MISSING")),
@@ -355,6 +449,12 @@ def test_missing_input_is_said_not_shown_as_zero():
     files = render(sections={"model": demo.model()})
     for page in ("index", "replay", "account"):
         assert "没有输入" in files[f"{page}.html"] and "0.00" not in files[f"{page}.html"]
+
+
+def test_model_page_shows_what_was_not_scored_and_only_the_blind_verdict():
+    page = render(sections={"model": demo.model()})["model.html"]
+    for text in ("abstained:stale", "abnormal_settlement", "探索性", "证据不足", "单侧水平 0.05 ÷ 3", "33.5"):
+        assert text in page, text
 
 
 def test_text_from_inputs_is_escaped():

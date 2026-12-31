@@ -13,6 +13,10 @@ ITEMS = (*PRICE_ITEMS, "fees", "adjustment")
 PNL_ACCOUNTS = ("realized_pnl", "adjustment", "fees")
 
 
+def net_fee(fill: dict) -> int:
+    return fill["trade_fee_e6"] + fill["rounding_e6"] - fill["rebate_e6"]
+
+
 def _direction(side: str) -> int:
     return 1 if side == "yes" else -1
 
@@ -131,14 +135,30 @@ def _capital(entries, end_ns: int) -> tuple[int, int]:
     return total, peak
 
 
-def _checks(account, fills: dict, lots: _Lots, seen: set) -> list[dict]:
+def _fee_gaps(entries, fills: dict, seen: set) -> dict:
+    """逐笔比较，不比总数：一笔多记、一笔少记会在总数里抵消。"""
+    gaps = {k: -net_fee(fills[k]) for k in seen & fills.keys()}
+    for e in effective(entries):
+        if e["cause_type"] in ("fill", "fee"):
+            gaps[e["cause_id"]] = gaps.get(e["cause_id"], 0) + _balance([e], "fees")
+    return {k: v for k, v in gaps.items() if v}
+
+
+def _checks(account, fills: dict, lots: _Lots, seen: set, market_of: dict) -> list[dict]:
     entries, out = account["entries"], []
     superseded = {s["supersedes"] for s in account["settlements"]}
 
-    def check(name, bad, detail):
-        out.append({"name": name, "status": "fail" if bad else "pass", "detail": detail if bad else "相符", "refs": bad})
+    def check(name, failed: bool, refs, detail):
+        """结论由差值直接给出，不由能否定位推断；不符却无从定位属于程序错误。"""
+        if failed and not refs:
+            raise AssertionError(f"{name}不符，但没有可回指的记录")
+        out.append({"name": name, "status": "fail" if failed else "pass", "detail": detail if failed else "相符", "refs": list(dict.fromkeys(refs)) if failed else []})
 
-    check("每条分录借贷相等", [("entry", e["entry_id"]) for e in entries if sum(x["debit_e6"] - x["credit_e6"] for x in e["legs"])], "借贷不等")
+    def each(name, refs, detail):
+        """逐条核对，refs 就是不符的记录。"""
+        check(name, bool(refs), refs, detail)
+
+    each("每条分录借贷相等", [("entry", e["entry_id"]) for e in entries if sum(x["debit_e6"] - x["credit_e6"] for x in e["legs"])], "借贷不等")
     cash, negative, counted = {}, [], {}
     for e in entries:
         k = e["exchange_index"]
@@ -148,24 +168,33 @@ def _checks(account, fills: dict, lots: _Lots, seen: set) -> list[dict]:
     for e in effective(entries):
         if e["cause_type"] == "fill":
             counted.setdefault(e["cause_id"], []).append(("entry", e["entry_id"]))
-    check("可用现金不为负", negative, "可用现金曾为负")
-    check("同一成交至多一条有效分录", [r for v in counted.values() if len(v) > 1 for r in v], "成交重复入账")
-    check("成交与结算均已入账", [("fill", f) for f in fills if f not in seen] + [("settlement", s["settlement_id"]) for s in account["settlements"] if s["paid_at_ns"] is not None and s["settlement_id"] not in seen | superseded], "记录存在但账本没有分录")
-    check("分录原因可查", [("entry" if k == "unknown_cause" else "fill", r) for k, r, _ in lots.problems], "；".join(sorted({w for *_, w in lots.problems})))
-    by_fill = [e for e in effective(entries) if e["cause_type"] in ("fill", "fee")]
-    fee_gap = _balance(by_fill, "fees") - sum(f["fee_e6"] for k, f in fills.items() if k in seen)
-    check("账本费用等于成交费用之和", [("entry", e["entry_id"]) for e in by_fill if any(x["account"] == "fees" for x in e["legs"])] if fee_gap else [], f"相差 {fee_gap} e-6 美元")
+    each("可用现金不为负", negative, "可用现金曾为负")
+    each("同一成交至多一条有效分录", [r for v in counted.values() if len(v) > 1 for r in v], "成交重复入账")
+    each("成交与结算均已入账", [("fill", f) for f in fills if f not in seen] + [("settlement", s["settlement_id"]) for s in account["settlements"] if s["paid_at_ns"] is not None and lots.open.get(s["market"]) and s["settlement_id"] not in seen | superseded], "记录存在但账本没有分录")
+    each("分录原因可查", [("entry" if k == "unknown_cause" else "fill", r) for k, r, _ in lots.problems], "；".join(sorted({w for *_, w in lots.problems})))
+    fee_refs = []
+    gaps = _fee_gaps(entries, fills, seen)
+    for cause in gaps:  # 分录里可能根本没有费用行，所以同时指向成交与它的全部分录
+        fee_refs += [("fill", cause)] if cause in fills else []
+        fee_refs += [("entry", e["entry_id"]) for e in entries if e["cause_id"] == cause]
+    check("账本费用与每笔成交费用一致", bool(gaps), fee_refs, "；".join(f"{c} 相差 {g} e-6 美元" for c, g in sorted(gaps.items())))
     held = {m: (rows[0]["d"], sum(x["qty"] for x in rows)) for m, rows in lots.open.items() if rows}
     listed = {p["market"]: (_direction(p["side"]), p["qty_e2"]) for p in account["positions"]}
-    check("持仓数量与成交推算一致", [("fill", x["fill_id"]) for m in held if held[m] != listed.get(m) for x in lots.open[m]] + [("position", m) for m in listed if m not in held], "持仓不符")
-    cost_gap = _balance(entries, "position_cost") - sum(p["cost_e6"] for p in account["positions"])
-    check("持仓成本与账本一致", [("position", p["market"]) for p in account["positions"]] or [("entry", e["entry_id"]) for e in entries[-1:]] if cost_gap else [], f"相差 {cost_gap} e-6 美元")
+    each("持仓数量与成交推算一致", [("fill", x["fill_id"]) for m in held if held[m] != listed.get(m) for x in lots.open[m]] + [("position", m) for m in listed if m not in held], "持仓不符")
+    cost = {p["market"]: -p["cost_e6"] for p in account["positions"]}
+    for e in effective(entries):
+        if amount := _balance([e], "position_cost"):
+            m = market_of.get(e["cause_id"])
+            cost[m] = cost.get(m, 0) + amount
+    off = {m: g for m, g in cost.items() if g}
+    cost_refs = [("position", m) for m in off if m in listed] + [("entry", e["entry_id"]) for e in entries if market_of.get(e["cause_id"]) in off]
+    check("持仓成本与账本一致", bool(off), cost_refs, "；".join(f"{m or '未归属市场'} 相差 {g} e-6 美元" for m, g in off.items()))
     wrong = []
     for r in account["equity"]:
         before = [e for e in entries if e["at_ns"] <= r["at_ns"]]
         if (_balance(before, "cash_available"), _balance(before, "cash_reserved")) != (r["cash_available_e6"], r["cash_reserved_e6"]):
             wrong.append(("equity", str(r["at_ns"])))
-    check("权益记录的现金与账本一致", wrong, "现金不符")
+    each("权益记录的现金与账本一致", wrong, "现金不符")
     return out
 
 
@@ -189,7 +218,7 @@ def attribute(account: dict) -> dict:
                 row["items_half"][k] += v
     for k in seen & fills.keys():
         for row in (total, markets[fills[k]["market"]]):
-            row["items_half"]["fees"] -= 2 * fills[k]["fee_e6"]
+            row["items_half"]["fees"] -= 2 * net_fee(fills[k])
     for e in effective(entries):  # 标量结算的精度舍入由账本记作费用
         if e["cause_type"] == "settlement":
             for row in (total, markets[market_of.get(e["cause_id"])]):
@@ -214,7 +243,7 @@ def attribute(account: dict) -> dict:
         filled[f["order_id"]] = filled.get(f["order_id"], 0) + f["qty_e2"]
     end = max([0, *(e["at_ns"] for e in entries), *(r["at_ns"] for r in account["equity"])])
     usage, peak = _capital(entries, end)
-    checks = _checks(account, fills, lots, seen)
+    checks = _checks(account, fills, lots, seen, market_of)
     off = [m for m, r in markets.items() if r["residual_half"]]
     checks.append({"name": "归因残差为零", "status": "fail" if off else "pass", "detail": "归因与账本净损益不符" if off else "相符",
                    "refs": [("entry", e["entry_id"]) for e in entries if market_of.get(e["cause_id"]) in off]})  # fmt: skip

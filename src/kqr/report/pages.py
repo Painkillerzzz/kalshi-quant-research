@@ -17,6 +17,7 @@ GRADE_USE = {"C": "可复现的撮合估计", "B": "只能报情景区间", "A":
 SCENARIO_NAMES = {"base": "基准", "delay_x2": "延迟加倍", "depth_half": "可见量减半", "adverse_tick": "恶化一档", "joint": "联合压力"}
 STAGES = {"decision": "决策", "abstained": "放弃", "intent": "意图", "approved": "批准", "reduced": "缩量", "rejected": "拒绝", "filled": "全部成交", "partially_filled": "部分成交", "unfilled": "未成交"}
 ROLES = {"baseline": "基准", "candidate": "候选"}
+VERDICTS = {"meets_criteria": "达到预登记标准", "not_rejected": "未被否决", "rejected": "否决", "insufficient_evidence": "证据不足", "not_met": "未达标准"}
 SPLITS = {"train": "训练", "validation": "验证", "test": "测试", "blind": "盲测"}
 TARGET_PPM = 990_000
 
@@ -142,15 +143,24 @@ def replay(data: dict) -> dict[str, str]:
 def model(data: dict) -> dict[str, str]:
     title, book = "模型校准", Book("model")
     _sources(book, data)
-    rows, strata, charts = [], [], []
+    rows, strata, charts, versus, skipped, blind = [], [], [], [], [], []
     for i, v in enumerate(data["evaluations"], 1):
         name, key = f"{v['model']} {v['version']}", f"{i}"
         label = f"{v['series']} {name} {SPLITS[v['split']]}"
         book.record("evaluation", key, f"评估 {i}：{label}", v, [("evidence", x) for x in dict.fromkeys([v["evidence_id"], *(s["evidence_id"] for s in v["strata"] + v["reliability"])])])
         src = [("evaluation", key)]
+        if v["split"] == "blind":
+            blind.append([e(v["series"]), e(name), book.metric(f"盲测结论 {i} {label}", VERDICTS.get(v["verdict"], v["verdict"]), "按预登记条件判定，数字封存", src), str(v["attempts"])])
+            continue
         interval = f"{v['brier_low']} 至 {v['brier_high']}" if v["brier_low"] is not None and v["brier_high"] is not None else "—"
+        if interval != "—":
+            interval += f"（单侧水平 {v['alpha']} ÷ {v['corrected_for']}）"
+        skipped += [[e(label), e(x["reason"]), str(x["count"])] for x in v["skipped"]]
+        if c := v["comparison"]:
+            band = f"{c['low']} 至 {c['high']}" if c["low"] is not None and c["high"] is not None else "—"
+            versus.append([e(label), e(c["baseline"]), book.metric(f"Brier 差 {i} {label}", c["brier_diff"], "模型减基准，只在双方都打分的决策上比较，负值表示模型更好", src), e(band), str(c["n"]), str(c["only_model"]), str(c["only_baseline"])])
         rows.append([
-            e(v["series"]), e(name), ROLES[v["role"]], SPLITS[v["split"]], str(v["n"]), str(v["groups"]), book.metric(f"Brier {i} {label}", v["brier"] or "—", "评估线程给出的 Brier 分数，越低越好", src), e(interval),
+            e(v["series"]), e(name) + ("<br>探索性" if v["exploratory"] else ""), ROLES[v["role"]], SPLITS[v["split"]], str(v["n"]), e(v["coverage"]), str(v["groups"]), e(v["effective"] or "—"), book.metric(f"Brier {i} {label}", v["brier"] or "—", "评估线程给出的 Brier 分数，越低越好", src), e(interval),
             book.metric(f"对数损失 {i} {label}", v["log_loss"] or "—", "评估线程给出的对数损失，越低越好", src), str(v["attempts"]),
         ])  # fmt: skip
         strata += [[e(label), e(s["name"]), str(s["n"]), str(s["groups"]), e(s["brier"] or "—"), e(s["log_loss"] or "—"), book.link(("evidence", s["evidence_id"]), "查看")] for s in v["strata"]]
@@ -160,9 +170,12 @@ def model(data: dict) -> dict[str, str]:
             bins = table(["分箱", "样本", "平均预测", "实际频率"], [[e(f"{b['low']}–{b['high']}"), str(b["n"]), e(b["mean_predicted"] or "—"), e(b["observed"] or "—")] for b in v["reliability"]], (1, 2, 3))
             charts.append(f'<div class="tile"><span>{book.link(("evaluation", key), label)}</span>{reliability(dots)}<details><summary>分箱数据</summary>{bins}</details></div>')
     body = _alerts(book, al.declared(data))
-    body += section("各模型分数", table(["系列", "模型", "角色", "切分", "样本", "有效分组", "Brier", "95% 区间", "对数损失", "尝试次数"], rows, (4, 5, 6, 7, 8, 9)), note="只列评估结果，不据此判断能否盈利。训练集分数不作结论。有效分组才是独立样本数。")
+    body += section("各模型分数", table(["系列", "模型", "角色", "切分", "打分样本", "覆盖率", "分组", "有效样本", "Brier", "Brier 区间", "对数损失", "尝试次数"], rows, (4, 5, 6, 7, 8, 9, 10, 11)), note="只列评估结果，不据此判断能否盈利。训练集分数不作结论。覆盖率低时，分数只代表模型愿意回答的部分。标“探索性”的用了未证实可见性的输入，不能认证。")
+    body += section("与基准比较", table(["评估", "基准", "Brier 差", "区间", "共同样本", "仅模型", "仅基准"], versus, (2, 3, 4, 5, 6)), note="模型减基准，负值表示模型更好。区间跨零即不能说明有差别。")
+    body += section("盲测", table(["系列", "模型", "结论", "尝试次数"], blind, (3,)), note="只公布结论，数字封存。")
+    body += section("未打分的样本", table(["评估", "原因", "数量"], skipped, (2,)))
     body += section("可靠性曲线", f'<div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr))">{"".join(charts)}</div>' if charts else '<p class="note">没有分箱数据。</p>', note="横轴为平均预测概率，纵轴为实际频率，虚线为完全校准。")
-    body += section("按剩余时间分层", table(["评估", "层", "样本", "有效分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
+    body += section("按剩余时间分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
     return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
 
 
@@ -212,6 +225,8 @@ def account(data: dict) -> dict[str, str]:
         note = "对账未通过，此数不可采用"
     elif a["maker_unmodeled"]:
         note = "含未建模的挂单成交，不可认证"
+    elif data["certification_issues"]:
+        note = f"有 {len(data['certification_issues'])} 项未满足认证条件，不作收益结论"
     elif held_grades != ["C"] and held_grades:
         note = "、".join(GRADE_NAMES[g] for g in held_grades) + "，不作单一收益结论"
     else:
@@ -227,6 +242,9 @@ def account(data: dict) -> dict[str, str]:
         tiles.insert(1, book.tile("权益（美元）", f"{scaled(last['equity_low_e6'], 6)} 至 {scaled(last['equity_high_e6'], 6)}" if last["equity_low_e6"] != last["equity_high_e6"] else scaled(last["equity_low_e6"], 6), "总现金 + 持仓可清算价值的上下界", [("equity", str(last["at_ns"]))], when(last["at_ns"])))
     body = f'<div class="tiles">{"".join(tiles)}</div>' + _alerts(book, al.declared(data) + al.from_account(data, a))
     body += section("归因", diverging(bars), table(["项", "美元"], items, (1,)), note="到期与退出从决策时中价起算。点差、延迟、滑点已体现在成交价里，这里只作解释，没有再扣一次。")
+    parts = [(name, sum(f[k] for f in data["fills"])) for name, k in (("成交费", "trade_fee_e6"), ("舍入", "rounding_e6"), ("返还", "rebate_e6"))]
+    if data["fills"]:
+        body += section("费用构成", table(["项", "美元"], [[n, book.metric(f"费用构成 {n}", scaled(v, 6), "各笔成交该项之和；净费用 = 成交费 + 舍入 − 返还", [("fill", f["fill_id"]) for f in data["fills"]])] for n, v in parts], (1,)), note="账本在标量结算时另记的舍入不在此列。")
     body += section("分证据等级", _grades(book, data, a, held_grades), note="市场取其成交中的最低等级。不同等级不合并成一个收益数字。")
     shown = [k for k in (*total["items_half"], "residual") if any({**r["items_half"], "residual": r["residual_half"]}[k] for r in a["markets"].values())]
     by_market = []
@@ -247,6 +265,7 @@ def account(data: dict) -> dict[str, str]:
         series = [(r["at_ns"], r["cash_available_e6"] + r["cash_reserved_e6"], r["equity_low_e6"], r["equity_high_e6"]) for r in ordered]
         listing = table(["时刻", "可用现金", "预留", "权益下界", "权益上界"], [[book.link(("equity", str(r["at_ns"])), when(r["at_ns"])), *(scaled(r[k], 6) for k in ("cash_available_e6", "cash_reserved_e6", "equity_low_e6", "equity_high_e6"))] for r in ordered], (1, 2, 3, 4))
         body += section("权益与现金", equity(series), f"<details><summary>数据表</summary>{listing}</details>")
+    body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
     mark = {"pass": ("good", "通过"), "fail": ("critical", "未通过")}
     body += section("对账", table(["检查", "结果", "说明"], [[e(c["name"]), f'<span style="color:var(--{mark[c["status"]][0]})">{SEVERITY[mark[c["status"]][0]][1]}</span> {mark[c["status"]][1]}', e(c["detail"])] for c in a["checks"]]))
     return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)

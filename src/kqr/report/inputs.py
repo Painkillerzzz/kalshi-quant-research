@@ -121,7 +121,9 @@ MODEL = table(
     section=one_of("model"),
     evaluations=many(table(
         model=text, version=text, series=text, role=one_of("baseline", "candidate"), split=one_of("train", "validation", "test", "blind"),
-        start_ns=NS, end_ns=NS, **SCORE, brier_low=maybe(UNIT), brier_high=maybe(UNIT), attempts=integer(1), evidence_id=text,
+        start_ns=NS, end_ns=NS, **SCORE, brier_low=maybe(UNIT), brier_high=maybe(UNIT), alpha=maybe(UNIT), effective=maybe(decimal(0)), attempts=integer(1), corrected_for=integer(1), evidence_id=text,
+        coverage=maybe(UNIT), skipped=many(table(reason=text, count=COUNT)), exploratory=boolean, clipped=maybe(COUNT), verdict=maybe(text),
+        comparison=maybe(table(baseline=text, n=COUNT, only_model=COUNT, only_baseline=COUNT, brier_diff=decimal(-1, 1), low=maybe(decimal()), high=maybe(decimal()), evidence_id=text)),
         strata=many(table(name=text, **SCORE, evidence_id=text)),
         reliability=many(table(low=UNIT, high=UNIT, n=COUNT, mean_predicted=maybe(UNIT), observed=maybe(UNIT), evidence_id=text)),
     )),
@@ -134,6 +136,7 @@ ACCOUNT = table(
     section=one_of("account"),
     lot_method=one_of("fifo"),
     scenario=one_of(*SCENARIOS),
+    certification_issues=many(text),
     scenario_results=many(table(scenario=one_of(*SCENARIOS), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
     entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
     orders=many(table(
@@ -141,7 +144,7 @@ ACCOUNT = table(
         unfilled_model_e2=COUNT, grade=one_of(*GRADES), maker_unmodeled=boolean,
         decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
     )),
-    fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, fee_e6=COUNT, at_ns=NS, evidence_id=text)),
+    fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, trade_fee_e6=COUNT, rounding_e6=COUNT, rebate_e6=COUNT, at_ns=NS, evidence_id=text)),
     settlements=many(table(settlement_id=text, market=text, yes_value_e4=PRICE, announced_at_ns=NS, paid_at_ns=maybe(NS), supersedes=maybe(text), evidence_id=text)),
     positions=many(table(market=text, side=SIDE, qty_e2=integer(1), cost_e6=COUNT, value_low_e6=COUNT, value_high_e6=COUNT, at_ns=NS, evidence_id=text)),
     equity=many(table(at_ns=NS, cash_available_e6=integer(), cash_reserved_e6=integer(), equity_low_e6=integer(), equity_high_e6=integer(), evidence_id=text)),
@@ -181,9 +184,23 @@ def check_section(name: str, data: dict) -> dict:
                 _fail(f"{name}.{rows}", "结束早于开始")
     if name == "account":
         _check_account(data)
+    if name == "model":
+        _check_model(data)
     if name == "replay":
         _check_spans(data)
     return data
+
+
+def _check_model(data):
+    for i, v in enumerate(data["evaluations"]):
+        numbers = [v[k] for k in ("brier", "log_loss", "brier_low", "brier_high", "effective", "coverage", "clipped", "comparison")]
+        if v["split"] == "blind":  # 盲测只公布结论，数字封存
+            if v["verdict"] is None or any(x is not None for x in numbers) or v["strata"] or v["reliability"] or v["skipped"]:
+                _fail(f"model.evaluations[{i}]", "盲测只能给出结论，不得带数字")
+        elif v["verdict"] is not None or v["coverage"] is None:
+            _fail(f"model.evaluations[{i}]", "非盲测须给出覆盖率，且不得带盲测结论")
+        if None not in (v["brier_low"], v["brier_high"]) and (v["alpha"] is None or Decimal(v["brier_low"]) > Decimal(v["brier_high"])):
+            _fail(f"model.evaluations[{i}]", "区间缺显著性水平或上下界颠倒")
 
 
 def _check_spans(data):
@@ -203,6 +220,8 @@ def _check_account(data):
             _fail("account.fills", f"{f['fill_id']} 找不到市场与方向相同的订单")
         if (f["yes_price_e4"] - f["level_yes_price_e4"]) * (1 if f["side"] == "yes" else -1) < 0:
             _fail("account.fills", f"{f['fill_id']} 的成交价优于公开价位")
+        if f["rebate_e6"] > f["trade_fee_e6"] + f["rounding_e6"]:
+            _fail("account.fills", f"{f['fill_id']} 的返还使净费为负")
         filled[f["order_id"]] = filled.get(f["order_id"], 0) + f["qty_e2"]
     for k, q in filled.items():
         if q > orders[k]["qty_e2"]:
