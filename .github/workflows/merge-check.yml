@@ -1,5 +1,5 @@
 name: merge-check
-run-name: merge-check ${{ inputs.prs }} @ ${{ inputs.base }}
+run-name: merge-check @ ${{ inputs.base }} ← ${{ inputs.prs }}  # 标题过长会被截断，基线放前面
 # 合并前手动触发：把给定版本的 PR 依次并入 master 的最新提交，每并入一个就单独跑一遍与 g0-checks 相同的检查。不推送、不合并、不评论。
 # 第 k 个 PR 可放行，须第 1 至 k 步在两个平台上都通过；后面步骤通过不能代替前面的失败。
 on:
@@ -48,5 +48,5 @@ jobs:
           STEP: ${{ matrix.step }}
       - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
       - run: .venv/bin/python tools/check_g0.py
-      - run: .venv/bin/python -B -m pytest
+      - run: .venv/bin/python tools/run_tests.py
         timeout-minutes: 12

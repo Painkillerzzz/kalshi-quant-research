@@ -1,0 +1,93 @@
+"""费用、余额对齐与订单累积器。规则与手算样例见 docs/replay-and-ledger.md 第 4 节。"""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+from math import ceil
+
+from .types import ONE_E4, FeeTerms
+
+ROUNDING_RULE = "order_accumulator_v1"
+_MAKER_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees"}
+
+
+class FeeUnknown(ValueError):
+    """不知道该收多少。不得当作零。"""
+
+
+@dataclass(frozen=True)
+class Charge:
+    model_fee_e6: Fraction
+    trade_fee_e6: int
+    rounding_e6: int
+    rebate_e6: int
+    cash_e6: int
+    accumulator_e6: int
+
+    @property
+    def net_fee_e6(self) -> int:
+        return self.trade_fee_e6 + self.rounding_e6 - self.rebate_e6
+
+
+def rate(terms: FeeTerms, role: str) -> Fraction:
+    text = terms.taker_rate if role == "taker" else terms.maker_rate
+    if text is None:
+        raise FeeUnknown(f"{terms.fee_version_id} 没有 {role} 费率")
+    return Fraction(text)
+
+
+def model_fee(k: Fraction, yes_price_e4: int, count_e2: int) -> Fraction:
+    """k × C × P × (1 − P)，单位 e6，未取整。两边价格互补，结果相同。"""
+    return k * count_e2 * yes_price_e4 * (ONE_E4 - yes_price_e4) / ONE_E4
+
+
+def charge(terms: FeeTerms, role: str, yes_price_e4: int, count_e2: int, revenue_e6: int, accumulator_e6: int, precision_e6: int) -> Charge:
+    """一笔成交的费用与现金变动。`revenue_e6` 付出为负；`accumulator_e6` 是同一订单此前的结转。"""
+    model = model_fee(rate(terms, role), yes_price_e4, count_e2)
+    fee = ceil(model)
+    aligned = (revenue_e6 - fee) // precision_e6 * precision_e6
+    rounding = revenue_e6 - fee - aligned
+    carried = accumulator_e6 + rounding
+    rebate = min(carried, fee + rounding) // precision_e6 * precision_e6
+    return Charge(model, fee, rounding, rebate, aligned + rebate, carried - rebate)
+
+
+def terms_from_version(version, precision_e6: int) -> FeeTerms:
+    """把合约目录的费率版本转为账本用的费率。不认识的费用类型与舍入规则一律视为未知。"""
+    if version.fee_type not in _MAKER_FEE_TYPES or version.rounding_rule != ROUNDING_RULE:
+        raise FeeUnknown(f"{version.fee_version_id}: {version.fee_type} / {version.rounding_rule}")
+
+    if version.account_precision_e6 not in (None, precision_e6):
+        raise FeeUnknown(f"{version.fee_version_id}: 账户精度 {version.account_precision_e6} 与账本 {precision_e6} 不符")
+
+    def product(coefficient, multiplier):
+        if coefficient is None or multiplier is None:
+            return None
+        return format(Decimal(coefficient) * Decimal(multiplier), "f")
+
+    return FeeTerms(
+        version.fee_version_id, product(version.taker_coefficient, version.multiplier),
+        product(version.maker_coefficient, version.maker_multiplier),
+        version.effective_from_ns, version.effective_to_ns, version.status,
+    )
+
+
+def terms_over(lookup, start_ns: int, end_ns: int) -> tuple[FeeTerms, ...]:
+    """沿生效区间逐段查出 [start, end] 的全部费率。中间任何一段未知即返回空。"""
+    out, at = [], start_ns
+    while True:
+        terms = lookup(at)
+        if terms is None or not terms.covers(at):
+            return ()
+        out.append(terms)
+        if terms.effective_to_ns is None or terms.effective_to_ns > end_ns:
+            return tuple(out)
+        at = terms.effective_to_ns
+
+
+def covers_window(terms: tuple[FeeTerms, ...], start_ns: int, end_ns: int) -> bool:
+    """各段须首尾相接覆盖整段时间。互相重叠时不知该用哪一段，同样视为未知。"""
+    ordered = sorted(terms, key=lambda t: t.effective_from_ns)
+    if any(a.effective_to_ns is None or a.effective_to_ns > b.effective_from_ns for a, b in zip(ordered, ordered[1:])):
+        return False
+    return bool(terms) and terms_over(lambda t: next((x for x in terms if x.covers(t)), None), start_ns, end_ns) != ()
