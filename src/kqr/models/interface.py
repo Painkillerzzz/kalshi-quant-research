@@ -150,15 +150,23 @@ class State:
 
 @dataclass(frozen=True)
 class Prediction:
-    card: ModelCard
+    """用 answer 构造，标识、时刻与探索属性一律取自请求。"""
+
+    request_digest: str
+    exploratory: bool  # 随结果传播；探索结果不得进入认证评估
     event_ticker: str
     decision_time_ns: int
+    card: ModelCard
     states: tuple[State, ...]
     intervals: Mapping[str, tuple[float, float]]  # 各市场 P(YES) 的下界与上界，不含异常结算
-    interval_level: str  # 区间的名义覆盖率，十进制文本
+    interval_level: str | None  # 名义覆盖率，十进制文本；上下界不是置信区间时（例如买卖价差）为空，评估不核对其覆盖率
     evidence_ids: tuple[str, ...]
     strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签，例如波动档位；剩余时间由评估统一计算
     quality_flags: tuple[str, ...] = ()  # 例如日界不确定；带标记的样本单列，不剔除
+
+    @classmethod
+    def answer(cls, request: PredictionRequest, **fields) -> "Prediction":
+        return cls(request.digest(), request.exploratory, request.event_ticker, request.decision_time_ns, **fields)
 
     def __post_init__(self):
         object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
@@ -169,7 +177,7 @@ class Prediction:
             raise ValueError("须恰有一个异常结算状态，概率可以为零")
         if abs(math.fsum(s.probability for s in self.states) - 1) > TOLERANCE:
             raise ValueError("各状态概率之和不为一")
-        if not 0 < Decimal(self.interval_level) < 1:
+        if self.interval_level is not None and not 0 < Decimal(self.interval_level) < 1:
             raise ValueError("区间覆盖率须在 0 与 1 之间")
         if missing := {m for s in self.states for m in s.yes_markets} - set(self.intervals):
             raise ValueError(f"缺少概率区间: {sorted(missing)}")
@@ -199,7 +207,8 @@ class Prediction:
         return yes / (yes + no)
 
     def check(self, request: PredictionRequest) -> None:
-        """核对这份预测确实回答了这个请求。"""
+        """核对这份预测确实由这个请求产生：特征值、证据、合约定义、探索标志任一不同都不算。"""
+        _bound(self, request)
         if (self.event_ticker, self.decision_time_ns, self.card.feature_version) != (request.event_ticker, request.decision_time_ns, request.feature_version):
             raise ValueError("预测与请求的事件、决策时刻或特征版本不符")
         if set(self.intervals) != request.tickers:
@@ -215,11 +224,25 @@ class Abstention:
     """不给概率。不得用 0.5 代替；评估把它计入覆盖率分母。"""
 
     reason: str
+    request_digest: str
+    exploratory: bool
     evidence_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def answer(cls, request: PredictionRequest, reason: str, evidence_ids: tuple[str, ...] = ()) -> "Abstention":
+        return cls(reason, request.digest(), request.exploratory, evidence_ids)
 
     def __post_init__(self):
         if not self.reason:
             raise ValueError("放弃须有原因")
+
+    def check(self, request: PredictionRequest) -> None:
+        _bound(self, request)
+
+
+def _bound(answer: Prediction | Abstention, request: PredictionRequest) -> None:
+    if (answer.request_digest, answer.exploratory) != (request.digest(), request.exploratory):
+        raise ValueError("答案不是由这个请求产生的")
 
 
 class ProbabilityModel(Protocol):

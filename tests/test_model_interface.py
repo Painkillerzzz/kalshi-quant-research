@@ -21,9 +21,12 @@ def request(*tickers, features=(), exploratory=False):
     return PredictionRequest("synthetic", "SYN-S", "SYN-E", tuple(market(t) for t in tickers), T, "f1", tuple(features), exploratory)
 
 
-def predict(states, intervals, **kw):
-    fields = {"card": CARD, "event_ticker": "SYN-E", "decision_time_ns": T, "states": tuple(states), "intervals": intervals, "interval_level": "0.90", "evidence_ids": ()}
-    return Prediction(**(fields | kw))
+def predict(states, intervals, req=None, **kw):
+    fields = {"card": CARD, "states": tuple(states), "intervals": intervals, "interval_level": "0.90", "evidence_ids": ()}
+    return Prediction.answer(req or request(*(intervals or ("A",))), **(fields | kw))
+
+
+SURE = ([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)})
 
 
 def test_bucket_probabilities_come_from_one_distribution():
@@ -72,25 +75,58 @@ def test_abnormal_state_cannot_name_a_yes_market():
 
 
 def test_prediction_must_cover_exactly_the_requested_markets():
-    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)})
-    p.check(request("A"))
-    for bad in (request("A", "B"), dataclasses.replace(request("A"), decision_time_ns=T + 1), dataclasses.replace(request("A"), feature_version="f2")):
-        with pytest.raises(ValueError):
-            p.check(bad)
+    predict(*SURE).check(request("A"))
+    with pytest.raises(ValueError, match="全部市场"):
+        predict(*SURE, req=request("A", "B")).check(request("A", "B"))
+
+
+def test_prediction_is_bound_to_the_exact_request():
+    """G5-MOD-01：只换特征值、证据、合约定义、时刻或探索标志，旧预测都不能再用。"""
+    f = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=T, tier="V1")
+    req = request("A", features=[f])
+    p = predict(*SURE, req=req)
+    p.check(request("A", features=[f]))
+    m = req.markets[0]
+    for other in (
+        request("A", features=[dataclasses.replace(f, value=1.6)]),
+        request("A", features=[dataclasses.replace(f, evidence_ids=("e2",))]),
+        dataclasses.replace(req, markets=(dataclasses.replace(m, definition_sha256="other"),)),
+        dataclasses.replace(req, decision_time_ns=T + 1),
+        dataclasses.replace(req, feature_version="f2"),
+        dataclasses.replace(req, exploratory=True),
+    ):
+        with pytest.raises(ValueError, match="请求"):
+            p.check(other)
+        with pytest.raises(ValueError, match="请求"):
+            Abstention.answer(req, "stale").check(other)
+    Abstention.answer(req, "stale").check(req)
+
+
+def test_exploratory_answer_stays_exploratory_with_a_certified_model_card():
+    """模型卡本身不是探索，但请求用了 V3 特征：结果带探索属性，去掉标志也不能冒充认证结果。"""
+    v3 = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=None, tier="V3", assumed_at_ns=T)
+    req = request("A", features=[v3], exploratory=True)
+    p = predict(*SURE, req=req)
+    assert p.exploratory
+    with pytest.raises(ValueError, match="请求"):
+        dataclasses.replace(p, exploratory=False).check(req)
+    with pytest.raises(ValueError, match="请求"):
+        p.check(request("A"))
 
 
 def test_model_fitted_after_the_decision_cannot_answer():
     late = dataclasses.replace(CARD, fit_time_ns=T + 1)
-    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)}, card=late)
+    p = predict(*SURE, card=late)
     with pytest.raises(ValueError, match="拟合"):
         p.check(request("A"))
 
 
 def test_exploratory_model_cannot_answer_a_certified_request():
-    p = predict([State("a", 0.9, ("A",)), State("x", 0.1, abnormal=True)], {"A": (0.8, 1.0)}, card=dataclasses.replace(CARD, exploratory=True))
-    p.check(request("A", exploratory=True))
+    card = dataclasses.replace(CARD, exploratory=True)
+    req = request("A", exploratory=True)
+    predict(*SURE, req=req, card=card).check(req)
     with pytest.raises(ValueError, match="探索"):
-        p.check(request("A"))
+        predict(*SURE, card=card).check(request("A"))
 
 
 def test_request_rejects_features_from_the_future():
@@ -157,7 +193,7 @@ def test_request_type_has_no_label_fields():
 
 def test_abstention_requires_a_reason():
     with pytest.raises(ValueError):
-        Abstention("")
+        Abstention("", "digest", False)
 
 
 def test_probability_given_normal_settlement_excludes_the_abnormal_state():
@@ -185,3 +221,9 @@ def test_models_depend_only_on_core():
             for n in names:
                 assert not n.startswith("kqr.") or n.startswith(("kqr.core", "kqr.models")), f"{f.name} 引用了 {n}"
                 assert n.split(".")[0] not in {"sqlite3", "duckdb", "socket", "urllib", "http", "websockets", "requests"}, f"{f.name} 引用了 {n}"
+
+
+def test_a_quote_spread_is_not_claimed_as_a_confidence_interval():
+    assert predict(*SURE, interval_level=None).interval_level is None
+    with pytest.raises(ValueError, match="覆盖率"):
+        predict(*SURE, interval_level="1")

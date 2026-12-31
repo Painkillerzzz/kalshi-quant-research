@@ -11,7 +11,7 @@ EFFECTIVE_BLOCKS = "effective_blocks"
 
 @dataclass(frozen=True)
 class Verdict:
-    outcome: str  # rejected、insufficient_evidence、not_met、meets_criteria；只比较概率的实验最好结果为 not_rejected
+    outcome: str  # rejected、insufficient_evidence、not_met、meets_criteria；没有晋级标准的实验最好结果为 not_rejected
     failed: tuple[str, ...] = ()  # 触发的否决项，或未满足的晋级项，写作 指标@情景，不含数值
     missing: tuple[str, ...] = ()
     prior_blind_uses: int | None = None  # 其他研究族已在同一系列的重叠时段上开过几次盲测
@@ -39,4 +39,4 @@ def judge(experiment: Experiment, metrics: Mapping[str, Mapping[str, str]]) -> V
         return Verdict("insufficient_evidence", tuple(failed), tuple(missing))
     if failed:
         return Verdict("not_met", tuple(failed))
-    return Verdict("not_rejected" if experiment.kind == "forecast" else "meets_criteria")
+    return Verdict("meets_criteria" if any(c.effect == "promote" for c in experiment.criteria) else "not_rejected")

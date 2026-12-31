@@ -239,3 +239,10 @@ def test_state_survives_reopening(tmp_path):
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "s") as r:
         r.verify()
         assert r.attempts("SYN-FAMILY") == 1
+
+
+def test_exploratory_result_never_meets_criteria():
+    row = copy.deepcopy(ROWS["experiments"][0])
+    row["scope"]["exploratory"] = True
+    row["criteria"] = [c for c in row["criteria"] if c["effect"] == "reject"]
+    assert judge(Experiment.from_dict(row), PASSING).outcome == "not_rejected"

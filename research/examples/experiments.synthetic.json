@@ -30,7 +30,8 @@
         "decision_interval_ns": 60000000000,
         "evidence_levels": [
           "C"
-        ]
+        ],
+        "exploratory": false
       },
       "split": {
         "start_ns": 1767225600000000000,
@@ -111,6 +112,12 @@
           "scenario": "base"
         }
       ],
+      "resampling": {
+        "day_offset_ns": 0,
+        "block_days": 1,
+        "resamples": 10000,
+        "seed": 7
+      },
       "costs": {
         "fee_version_ids": [
           "SYN-FEE-1"
@@ -163,7 +170,8 @@
         "decision_interval_ns": 60000000000,
         "evidence_levels": [
           "A"
-        ]
+        ],
+        "exploratory": false
       },
       "split": {
         "start_ns": 1767225600000000000,
@@ -193,6 +201,12 @@
           "scenario": "base"
         }
       ],
+      "resampling": {
+        "day_offset_ns": 0,
+        "block_days": 1,
+        "resamples": 10000,
+        "seed": 7
+      },
       "costs": null,
       "power": null,
       "loss_budget_e6": null,
@@ -201,7 +215,7 @@
   ],
   "trials": [
     {
-      "experiment_id": "ba1cccbf3ba19d3f530461913a76bd5b57877829a0e9987cc5808d0cb0dc705d",
+      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
       "params": {
         "lookback": "60",
         "min_edge_e4": "100"
@@ -217,10 +231,11 @@
       "metrics": {
         "net_daily_mean_e6": "-120000"
       },
-      "failure": null
+      "failure": null,
+      "exploratory": false
     },
     {
-      "experiment_id": "ba1cccbf3ba19d3f530461913a76bd5b57877829a0e9987cc5808d0cb0dc705d",
+      "experiment_id": "2e8c051e020b8ec64000597c5f2a1f7fa3512eb12e018539b6bd0534e7282b6d",
       "params": {
         "lookback": "120",
         "min_edge_e4": "100"
@@ -234,7 +249,8 @@
       "status": "failed",
       "ledger_digest": null,
       "metrics": null,
-      "failure": "合成：现金恒等式不成立，运行终止"
+      "failure": "合成：现金恒等式不成立，运行终止",
+      "exploratory": false
     }
   ]
 }
