@@ -5,7 +5,7 @@ from decimal import Decimal
 from kqr.report import alerts as al
 from kqr.report.attribution import attribute
 from kqr.report.html import SEVERITY, Book, diverging, document, e, equity, hours, legend, percent, reliability, scaled, section, strip, table, usd, when
-from kqr.report.inputs import ALERT_KINDS, GRADES, SCENARIOS
+from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS
 
 STATE = {"valid": ("有效", "good"), "gap": ("缺口", "critical"), "resync": ("等待快照", "warning"), "maintenance": ("维护", "ink2"), "not_open": ("未开盘", "track")}
 ITEM_NAMES = {
@@ -14,8 +14,9 @@ ITEM_NAMES = {
 }  # fmt: skip
 GRADE_NAMES = {"C": "C 级", "B": "B 级", "A": "A 级", "unusable": "不可用"}
 GRADE_USE = {"C": "可复现的撮合估计", "B": "只能报情景区间", "A": "不能支持成交与收益", "unusable": "不能支持任何结论"}
-SCENARIO_NAMES = {"base": "基准", "delay_x2": "延迟加倍", "depth_half": "可见量减半", "adverse_tick": "恶化一档", "joint": "联合压力"}
+SCENARIO_NAMES = {"base": "基准", "latency_x2": "延迟加倍", "visible_size_half": "可见量减半", "worse_one_tick": "恶化一档", "joint": "联合压力"}
 STAGES = {"decision": "决策", "abstained": "放弃", "intent": "意图", "approved": "批准", "reduced": "缩量", "rejected": "拒绝", "filled": "全部成交", "partially_filled": "部分成交", "unfilled": "未成交"}
+ORDER_NAMES = {"pending": "待送达", "open": "挂单", "partially_filled": "部分成交", "cancel_pending": "撤单未确认", "closing": "已终结，成交未到齐", "unknown": "未知"}
 ROLES = {"baseline": "基准", "candidate": "候选"}
 VERDICTS = {"meets_criteria": "达到预登记标准", "not_rejected": "未被否决", "rejected": "否决", "insufficient_evidence": "证据不足", "not_met": "未达标准"}
 SPLITS = {"train": "训练", "validation": "验证", "test": "测试", "blind": "盲测"}
@@ -40,6 +41,14 @@ def _alerts(book: Book, items: list[dict]) -> str:
 def _sources(book: Book, data: dict) -> None:
     for x in data["evidence"]:
         book.record("evidence", x["evidence_id"], f"证据 {x['evidence_id']}", x)
+
+
+def _reason(reason, source) -> str:
+    return "—" if reason is None else e(f"{reason}（{REASON_SOURCES[source] if source else '来源未注明'}）")
+
+
+def _run(data: dict) -> str:
+    return f"运行 {data['run_id']}" + (f"（由 {data['converted_from']} 转换）" if data["converted_from"] else "")
 
 
 def _finish(book: Book, title: str, environment, subtitle, body: str) -> dict[str, str]:
@@ -128,7 +137,7 @@ def replay(data: dict) -> dict[str, str]:
     tiles = [book.tile(f"{g} 级有效占比" if g != "lost" else "失效占比", percent(sums[g] * 1_000_000 // whole if whole else None), "该档时长 ÷（三档有效 + 失效），失效含盘口失效与输入不足，留在分母", every, note) for g, note in (("C", "可复现的撮合估计"), ("B", "只报情景区间"), ("A", "只报概率表现"), ("lost", "期间不成交"))]
     failed = [c for c in data["checks"] if c["status"] == "fail"]
     tiles.append(book.tile("未通过的检查", str(len(failed)), "状态为 fail 的可复现检查数", [("evidence", c["evidence_id"]) for c in data["checks"]] or [("manifest", "run")], f"未运行 {sum(c['status'] == 'not_run' for c in data['checks'])}"))
-    funnel = [[e(STAGES[f["stage"]]), e(f["reason"] or "—"), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
+    funnel = [[e(STAGES[f["stage"]]), e(f["reason"] or "—") + (e(f"（{REASON_SOURCES[f['reason_source']]}）") if f["reason_source"] else ""), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
     status = {"pass": ("good", "通过"), "fail": ("critical", "未通过"), "not_run": ("warning", "未运行")}
     checks = [[e(c["name"]), f'<span style="color:var(--{status[c["status"]][0]})">{SEVERITY[status[c["status"]][0]][1]}</span> {status[c["status"]][1]}', e(c["detail"]), book.link(("evidence", c["evidence_id"]), "查看")] for c in data["checks"]]
     body = f'<div class="tiles">{"".join(tiles)}</div>' + _alerts(book, al.declared(data) + al.from_replay(data))
@@ -137,7 +146,7 @@ def replay(data: dict) -> dict[str, str]:
     body += section("可复现检查", table(["检查", "结果", "说明", "证据"], checks))
     body += section("排除的市场", table(["市场", "原因", "证据"], [[e(x["market"]), e(x["reason"]), book.link(("evidence", x["evidence_id"]), "查看")] for x in data["excluded"]]))
     body += section("运行清单", table(["项", "值"], [[e(k), e(when(v) if k.endswith("_ns") else v)] for k, v in m.items()]))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def model(data: dict) -> dict[str, str]:
@@ -175,8 +184,8 @@ def model(data: dict) -> dict[str, str]:
     body += section("盲测", table(["系列", "模型", "结论", "尝试次数"], blind, (3,)), note="只公布结论，数字封存。")
     body += section("未打分的样本", table(["评估", "原因", "数量"], skipped, (2,)))
     body += section("可靠性曲线", f'<div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr))">{"".join(charts)}</div>' if charts else '<p class="note">没有分箱数据。</p>', note="横轴为平均预测概率，纵轴为实际频率，虚线为完全校准。")
-    body += section("按剩余时间分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    body += section("分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def account(data: dict) -> dict[str, str]:
@@ -197,7 +206,7 @@ def account(data: dict) -> dict[str, str]:
     touching = lambda *names: [("entry", x["entry_id"]) for x in data["entries"] if any(leg["account"] in names for leg in x["legs"])]  # noqa: E731
     everything = [("entry", x["entry_id"]) for x in data["entries"]]
     if not everything:
-        return _finish(book, title, data["environment"], f"运行 {data['run_id']}", _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"))
+        return _finish(book, title, data["environment"], _run(data), _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"))
 
     def sources(item, market=None):
         if item == "fees":
@@ -252,11 +261,13 @@ def account(data: dict) -> dict[str, str]:
         full, own = {**r["items_half"], "residual": r["residual_half"]}, [("entry", x["entry_id"]) for x in data["entries"] if (known.get(x["cause_id"]) and _market(data, x["cause_id"]) == m) or (m is None and x["cause_id"] not in known)]
         by_market.append([e(m or "未归属市场"), *(usd(full[k]) for k in shown), book.metric(f"净损益 {m or '未归属市场'}", usd(r["net_half"]), "该市场的分录净损益", own)])
     body += section("分市场归因", table(["市场", *(ITEM_NAMES[k] for k in shown), "净损益"], by_market, range(1, len(shown) + 2)))
+    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], _reason(o["unfilled_reason"], o["unfilled_reason_source"]), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
+    body += section("未了结订单", table(["订单", "市场", "方向", "张数", "状态", "原因", "决策时刻"], live, (3,)), note="撤单未确认、成交未到齐与未知的订单都继续占用预留，不算撤销，也不算未成交机会。")
     missed = []
     for o in a["opportunities"]:
         src = [("order", o["order_id"])] + ([("settlement", o["settlement_id"])] if o["settlement_id"] else [])
         value = book.metric(f"未成交机会 {o['order_id']}", usd(o["half"]) if o["half"] is not None else "未知", "（结算值 − 决策时对侧价）× 未成交量，未扣费用，不计入净损益", src)
-        missed.append([book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), scaled(o["unfilled_e2"], 2), scaled(o["model_e2"], 2), e(o["reason"] or "—"), value, e(o["unknown"] or "")])
+        missed.append([book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), scaled(o["unfilled_e2"], 2), scaled(o["model_e2"], 2), _reason(o["reason"], o["reason_source"]), value, e(o["unknown"] or "")])
     body += section("未成交机会", table(["订单", "市场", "未成交张数", "其中因假设", "原因", "若按决策时报价成交（美元）", "说明"], missed, (2, 3, 5)), note="备查，不计入净损益，也未扣除费用。“因假设”指被深度折扣、参与率或此前消耗挡住，公开盘口上本来有量。")
     held = [[book.link(("position", p["market"]), p["market"]), p["side"].upper(), scaled(p["qty_e2"], 2), scaled(p["cost_e6"], 6), scaled(p["value_low_e6"], 6), scaled(p["value_high_e6"], 6), when(p["at_ns"])] for p in data["positions"]]
     body += section("未平仓", table(["市场", "方向", "张数", "成本", "可清算下界", "可清算上界", "估值时刻"], held, (2, 3, 4, 5)), note="用对侧可执行深度估值，不用中价。缺报价时上下界拉开。")
@@ -268,7 +279,7 @@ def account(data: dict) -> dict[str, str]:
     body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
     mark = {"pass": ("good", "通过"), "fail": ("critical", "未通过")}
     body += section("对账", table(["检查", "结果", "说明"], [[e(c["name"]), f'<span style="color:var(--{mark[c["status"]][0]})">{SEVERITY[mark[c["status"]][0]][1]}</span> {mark[c["status"]][1]}', e(c["detail"])] for c in a["checks"]]))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def _grades(book: Book, data: dict, a: dict, held: list[str]) -> str:

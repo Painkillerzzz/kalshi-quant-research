@@ -15,7 +15,7 @@ def _evidence(*rows) -> list[dict]:
 
 
 def _common(section: str) -> dict:
-    return {"schema_version": VERSION, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
+    return {"schema_version": VERSION, "converted_from": None, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
 
 
 def quality() -> dict:
@@ -71,10 +71,10 @@ def replay() -> dict:
     end = T0 + 3600 * S
     ev = _evidence(("RUN", "run_manifest"), ("BOOK-1", "quality_interval"), ("BOOK-2", "quality_interval"), ("CANDLE", "candle"), ("LOG", "event_log"), ("RERUN", "run_manifest"), ("RULE-OLD", "rule_template"), ("RULE-NEW", "rule_template"))
     span = lambda m, a, b, g, s, x: {"market": m, "start_ns": T0 + a * S, "end_ns": T0 + b * S, "grade": g, "state": s, "evidence_id": x}  # noqa: E731
-    step = lambda stage, n, reason=None: {"stage": stage, "reason": reason, "count": n, "evidence_id": "LOG"}  # noqa: E731
+    step = lambda stage, n, reason=None: {"stage": stage, "reason": reason, "reason_source": None, "count": n, "evidence_id": "LOG"}  # noqa: E731
     return {
         **_common("replay"), "evidence": ev,
-        "alerts": [{"kind": "rule_change", "severity": "serious", "markets": [RAIN[1]], "start_ns": T0 + 1200 * S, "end_ns": T0 + 2400 * S, "effect": "规则指纹变化，映射审批前停止供策略使用", "recovery_evidence_id": "RULE-NEW", "evidence_id": "RULE-OLD"}],
+        "alerts": [{"kind": "rule_change", "order_id": None, "severity": "serious", "markets": [RAIN[1]], "start_ns": T0 + 1200 * S, "end_ns": T0 + 2400 * S, "effect": "规则指纹变化，映射审批前停止供策略使用", "recovery_evidence_id": "RULE-NEW", "evidence_id": "RULE-OLD"}],
         "manifest": {"manifest_sha256": sha256("run"), "code_version": "synthetic", "seed": 7, "same_time_order": "adverse_first", "latency": "计算 50 ms，发单 100 ms，回报 100 ms", "depth_haircut": "0.5", "start_ns": T0, "end_ns": end, "evidence_id": "RUN"},
         "spans": [
             span(BTC[0], 0, 900, "C", "valid", "BOOK-1"), span(BTC[1], 900, 1500, "C", "valid", "BOOK-1"), span(BTC[1], 1500, 1530, "C", "gap", "BOOK-1"), span(BTC[1], 1530, 1532, "C", "resync", "BOOK-1"),
@@ -137,7 +137,7 @@ class Desk:
     def order(self, i, market, side, qty, limit, t, decision, arrival, state="filled", reason=None, model=0, grade="C"):
         quote = lambda q, at, k: q and {"yes_bid_e4": q[0], "yes_ask_e4": q[1], "at_ns": at, "evidence_id": self.seen(f"{i}-{k}", "book_snapshot")}  # noqa: E731
         at = T0 + t * S
-        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
+        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_reason_source": None, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
 
     def fill(self, i, order, qty, price, level=None):
         o = next(o for o in self.orders if o["order_id"] == order)
@@ -219,6 +219,6 @@ def account() -> dict:
     d.positions.append({"market": RAIN[1], "side": "yes", "qty_e2": 300, "cost_e6": 1_200_000, "value_low_e6": 0, "value_high_e6": 3_000_000, "at_ns": T0 + 3600 * S, "evidence_id": d.seen("MARK-3600", "valuation")})
     d.mark(2801, 1_100_000, 1_170_000)
     d.mark(3600, 0, 3_000_000)
-    for name, net in (("base", -629_400), ("delay_x2", -641_000), ("depth_half", -315_000), ("adverse_tick", -649_600), ("joint", -662_000)):
+    for name, net in (("base", -629_400), ("latency_x2", -641_000), ("visible_size_half", -315_000), ("worse_one_tick", -649_600), ("joint", -662_000)):
         d.results.append({"scenario": name, "grade": "B", "net_e6": net, "evidence_id": d.seen(f"RUN-{name}", "run_manifest")})
     return d.section()

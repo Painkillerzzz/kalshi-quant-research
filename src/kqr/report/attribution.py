@@ -6,7 +6,7 @@
 
 from collections import deque
 
-from kqr.report.inputs import GRADES
+from kqr.report.inputs import GRADES, LIVE_STATES
 
 PRICE_ITEMS = ("settlement", "early_exit", "spread", "latency", "slippage", "stress", "no_benchmark")
 ITEMS = (*PRICE_ITEMS, "fees", "adjustment")
@@ -109,7 +109,7 @@ def _opportunities(orders, filled: dict, final: dict) -> list[dict]:
     out = []
     for o in orders:
         left = o["qty_e2"] - filled.get(o["order_id"], 0)
-        if not left or o["state"] in ("pending", "open", "partially_filled", "unknown"):
+        if not left or o["state"] in LIVE_STATES:
             continue
         s, q, half, why = final.get(o["market"]), o["decision_quote"], None, None
         if s is None:
@@ -119,7 +119,7 @@ def _opportunities(orders, filled: dict, final: dict) -> list[dict]:
         else:
             d = _direction(o["side"])
             half = 2 * d * (s["yes_value_e4"] - (q["yes_ask_e4"] if d > 0 else q["yes_bid_e4"])) * left
-        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "model_e2": o["unfilled_model_e2"], "reason": o["unfilled_reason"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
+        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "model_e2": o["unfilled_model_e2"], "reason": o["unfilled_reason"], "reason_source": o["unfilled_reason_source"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
     return out
 
 
@@ -237,8 +237,8 @@ def attribute(account: dict) -> dict:
             grades[worst[m]] = grades.get(worst[m], 0) + r["net_half"]
 
     final, filled = {}, {}
-    for s in sorted(settlements.values(), key=lambda s: s["announced_at_ns"]):
-        final[s["market"]] = s
+    replaced = {s["supersedes"] for s in settlements.values()}
+    final |= {s["market"]: s for k, s in settlements.items() if k not in replaced}
     for f in fills.values():
         filled[f["order_id"]] = filled.get(f["order_id"], 0) + f["qty_e2"]
     end = max([0, *(e["at_ns"] for e in entries), *(r["at_ns"] for r in account["equity"])])
