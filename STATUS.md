@@ -5,11 +5,11 @@
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | G0 | 设计已通过，未合并 | PM 对 `c265f18a4f81faf49a151a8e0f4527b28ae85574` 的结论为通过（设计阶段） |
-| G1 | 进行中 | PR-02 离线部分已通过，PM 结论覆盖 `2ed3c92570dfe2e0b9152b70a1200bd7965de890`。`raw-segment/1` 已冻结为读写基线。PR-03 第一批附条件通过，PM 结论覆盖 `3648b009b1540c50b64b993f53e20927cccc81d0`，条件为试录前补齐 G1-16、G1-17。PR-03 第二批首审（`f5f463f08d935251cf1560d7fc5568259de6802b`）退回修改，G1-18 至 G1-21 已修订，待复审；认证连接与真实录制未做，G1 未整体验收 |
+| G1 | 进行中 | PR-02 离线部分已通过，PM 结论覆盖 `2ed3c92570dfe2e0b9152b70a1200bd7965de890`。`raw-segment/1` 已冻结为读写基线。PR-03 第一批附条件通过，PM 结论覆盖 `3648b009b1540c50b64b993f53e20927cccc81d0`，条件为试录前补齐 G1-16、G1-17。PR-03 第二批二审（`f2f6646e49597cdb786ed32821a148152a5e2be4`）关闭 G1-19、G1-21，仍退回修改；G1-18、G1-20、G1-22、G1-23 已修订，待复审；认证连接与真实录制未做，G1 未整体验收 |
 | G2–G7 | 待开始 | — |
 
 - 基线：`8d617a17bcc6a851bb269f03b2ea6b1e8c02bf46`（`master`，仅 `README.md`、`AGENTS.md`、`.gitignore`）
-- 最近一次审核：`f5f463f08d935251cf1560d7fc5568259de6802b`，PR-03 第二批退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/4#issuecomment-8253011993)
+- 最近一次审核：`f2f6646e49597cdb786ed32821a148152a5e2be4`，PR-03 第二批退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/4#issuecomment-8253285266)
 - 下一个可交付成果：G1-14 全流程基准
 
 ## 阻塞

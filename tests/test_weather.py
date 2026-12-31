@@ -9,7 +9,7 @@ from helpers import HERE, http_server
 
 from kqr.build import build, main
 from kqr.core.canonical import utc_ns
-from kqr.external import gfs
+from kqr.external import gfs, weather
 from kqr.external.capture import ObjectClient
 from kqr.external.schedule import WeatherConfig, WeatherSchedule, forever
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
@@ -29,6 +29,10 @@ def index(run=RUN, hour=0, names=("PRMSL:mean sea level", "TMP:2 m above ground"
     return "".join(f"{i + 1}:{30 * i}:d={run}:{n}:{when}:\n" for i, n in enumerate(names))
 
 
+def degrees(value, unit="wmoUnit:degC"):
+    return {"unitCode": unit, "value": value, "qualityControl": "V"}
+
+
 def report_body(name, issued, text="MAX 50"):
     return {"id": name, "issuanceTime": issued, "productText": text}
 
@@ -40,6 +44,7 @@ class Sky:
         self.published, self.broken, self.products, self.log = set(), set(), {}, []
         self.bodies = {}  # 路径 → 替换的正文；None 表示 404
         self.observed = "2030-01-01T05:51:00+00:00"
+        self.temperature = degrees(5)
         self.object = grib() * 3
         self.index = index
 
@@ -58,7 +63,7 @@ class Sky:
                 return 200, {}, self.index(run, hour)
             return 206, {"ETag": '"v1"', "Content-Range": f"bytes 30-59/{len(self.object)}"}, self.object[30:60].decode("latin-1")
         if path.startswith("/stations/"):
-            return 200, {}, {"properties": {"timestamp": self.observed, "station": f"https://x/stations/{path.split('/')[2]}"}}
+            return 200, {}, {"properties": {"timestamp": self.observed, "station": f"https://x/stations/{path.split('/')[2]}", "temperature": self.temperature}}
         if path.startswith("/products/types/"):
             return 200, {}, {"@graph": [{"id": k, "issuanceTime": t} for k, t in self.products.items()]}
         name = path.split("/")[-1]
@@ -204,12 +209,13 @@ def test_observation_slots_and_downtime(tmp_path, sky):
     kw = {"stations": ["KNYC"]}
     polls(tmp_path, sky, (0, 1, 5, 6, 20), kw)
     (o,) = view(tmp_path, kw, INIT, INIT + 25 * MIN)["observations"]
-    assert (o["slots"], o["answered"], o["usable"]) == (5, 3, 3) and o["unanswered_from_ns"] == [INIT + 10 * MIN, INIT + 15 * MIN]
+    assert (o["slots"], o["answered"], o["timely"], o["with_temperature"]) == (5, 3, 3, 3) and o["unanswered_from_ns"] == [INIT + 10 * MIN, INIT + 15 * MIN]
     # 三次轮询收到同一份观测：只有一份新观测，保留首见时间
-    assert o["responses"] == {"new": 1, "duplicate": 2, "stale": 0, "future": 0, "invalid": 0}
-    assert o["first_seen"] == [{"observed_at_ns": INIT - 9 * MIN, "first_received_at_ns": INIT}]
+    assert o["responses"] == {"new": 1, "revised": 0, "duplicate": 2, "stale": 0, "future": 0, "invalid": 0}
+    (x,) = o["observations"]
+    assert (x["observed_at_ns"], x["first_received_at_ns"], x["temperature_available_at_ns"], len(x["versions"])) == (INIT - 9 * MIN, INIT, INIT, 1)
     later = view(tmp_path, kw, INIT + 5 * MIN, INIT + 25 * MIN)["observations"][0]
-    assert later["responses"]["new"] == 0 and later["first_seen"] == []  # 首见在时段之前
+    assert later["responses"]["new"] == 0 and later["observations"] == []  # 首见在时段之前
 
 
 def test_g1_20_stale_and_future_observations_do_not_count_as_usable(tmp_path, sky):
@@ -220,8 +226,8 @@ def test_g1_20_stale_and_future_observations_do_not_count_as_usable(tmp_path, sk
 
     polls(tmp_path, sky, (0, 5, 10, 60), kw, act)
     (o,) = view(tmp_path, kw, INIT, INIT + 65 * MIN)["observations"]
-    assert o["responses"] == {"new": 2, "duplicate": 0, "stale": 1, "future": 1, "invalid": 0}  # 超前 1 分钟在容差内
-    assert o["answered"] == 4 and o["usable"] == 2 and o["unusable_from_ns"] == [INIT + 5 * MIN, INIT + 60 * MIN]
+    assert o["responses"] == {"new": 2, "revised": 0, "duplicate": 0, "stale": 1, "future": 1, "invalid": 0}  # 超前 1 分钟在容差内
+    assert o["answered"] == 4 and o["timely"] == 2 and o["untimely_from_ns"] == [INIT + 5 * MIN, INIT + 60 * MIN]
 
 
 @pytest.mark.parametrize("body", ["", "[]", "{}", {"properties": {"timestamp": None}}, {"properties": {"timestamp": "2030-01-01T05:51:00Z", "station": "https://x/stations/KORD"}}])
@@ -231,7 +237,70 @@ def test_g1_20_bad_observation_is_kept_and_retried_within_the_slot(tmp_path, sky
     polls(tmp_path, sky, (0, 1), kw, lambda m: sky.bodies.clear() if m else None)
     assert [r.get("problem") for r in rows(tmp_path, "external_text")] == ["invalid", None]
     (o,) = view(tmp_path, kw, INIT, INIT + 5 * MIN)["observations"]
-    assert o["responses"]["invalid"] == 1 and o["usable"] == 1
+    assert o["responses"]["invalid"] == 1 and o["timely"] == 1
+
+
+def test_g1_20_temperature_becomes_available_only_when_received(tmp_path, sky):
+    """同一观测时间：缺字段 → null → 数值 → 修订 → 原样重复。"""
+    kw = {"stations": ["KNYC"]}
+    steps = {0: None, 5: degrees(None), 10: degrees(5), 15: degrees(5.6), 20: degrees(5.6)}
+    polls(tmp_path, sky, steps, kw, lambda m: setattr(sky, "temperature", steps[m]))
+    (o,) = view(tmp_path, kw, INIT, INIT + 25 * MIN)["observations"]
+    assert (o["answered"], o["timely"], o["with_temperature"]) == (5, 5, 3) and o["without_temperature_from_ns"] == [INIT, INIT + 5 * MIN]
+    assert o["responses"] == {"new": 1, "revised": 3, "duplicate": 1, "stale": 0, "future": 0, "invalid": 0}
+    (x,) = o["observations"]
+    assert x["first_received_at_ns"] == INIT and x["temperature_available_at_ns"] == INIT + 10 * MIN
+    assert [(v["temperature_c"], (v["received_at_ns"] - INIT) // MIN) for v in x["versions"]] == [(None, 0), (None, 5), ("5", 10), ("5.6", 15)]
+    (early,) = view(tmp_path, kw, INIT, INIT + 10 * MIN)["observations"]
+    assert early["with_temperature"] == 0 and early["observations"][0]["temperature_available_at_ns"] is None  # 之后的补值不回填
+    (late,) = view(tmp_path, kw, INIT + 15 * MIN, INIT + 25 * MIN)["observations"]
+    assert [v["temperature_c"] for v in late["observations"][0]["versions"]] == ["5.6"] and late["observations"][0]["temperature_available_at_ns"] == INIT + 10 * MIN
+
+
+@pytest.mark.parametrize("field", [None, {}, 5, degrees("5"), degrees(True), degrees(999), degrees(41, "wmoUnit:degF")])
+def test_g1_20_unusable_temperature_is_not_guessed(field):
+    raw = json.dumps({"properties": {"timestamp": "2030-01-01T05:51:00Z", "station": "https://x/stations/KNYC", "temperature": field}})
+    o = weather.observation(raw, "KNYC", INIT)
+    assert o.problem is None and o.temperature_c is None
+
+
+@pytest.mark.parametrize("graph", [{}, "", None, 0])
+def test_g1_20_only_an_array_can_be_an_empty_listing(tmp_path, sky, graph):
+    sky.products, sky.bodies = {A: "2030-01-01T05:00:00+00:00"}, {LIST: {"@graph": graph}}
+    polls(tmp_path, sky, (0,), CLI)
+    c = climate(tmp_path)
+    assert (c["answered"], c["usable"], c["empty_listings"]) == (1, 0, 0)
+    polls(tmp_path, sky, (1,), CLI, lambda m: sky.bodies.clear())  # 同一时段内重试并恢复
+    c = climate(tmp_path)
+    assert c["usable"] == 1 and [p["status"] for p in c["products"]] == ["received"]
+
+
+def test_g1_22_directory_from_an_earlier_version(tmp_path, sky, capsys):
+    """旧版：没有列表，签发时间错误的正文已占用旧索引。"""
+    old = json.dumps(report_body(A, "x"))
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        s.append({"kind": "external_text", "source": "nws", "path": f"/products/{A}", "retrieval_mode": "forward", "issued_at": "x", "received_at_ns": INIT, "backfilled_at_ns": None, "raw": old, "index": [f"nws_product:{A}", f"/products/{A}"]})
+    e = view(tmp_path / "d", CLI, INIT, INIT + 60 * MIN)
+    assert e["unlisted_products"] == [A] and e["climate"][0]["products"] == []
+    (tmp_path / "w.json").write_text(json.dumps(CLI))
+    (tmp_path / "plan.json").write_text(json.dumps({"start_ns": INIT, "end_ns": INIT + 60 * MIN, "markets": {}}))
+    assert main(["--data-dir", str(tmp_path / "d"), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "o"), "--weather-config", str(tmp_path / "w.json"), "--environment", "synthetic"]) == 0
+    assert "覆盖未知" in capsys.readouterr().err
+    sky.products = {A: "2030-01-01T05:00:00+00:00"}
+    polls(tmp_path / "d", sky, (16,), CLI)
+    e = view(tmp_path / "d", CLI, INIT, INIT + 60 * MIN)
+    (p,) = e["climate"][0]["products"]
+    assert e["unlisted_products"] == [] and (p["status"], p["first_received_at_ns"], p["rejected"]) == ("received", INIT + 16 * MIN, 1)
+    assert rows(tmp_path / "d", "external_text")[0]["raw"] == old
+
+
+@pytest.mark.parametrize("start,end,failed", [(0, 2, []), (0, 4, []), (0, 5, [0]), (4, 5, [0]), (4.5, 5, [])])
+def test_g1_23_failures_count_only_inside_the_window(tmp_path, sky, start, end, failed):
+    """五分钟一轮，唯一一次失败在第 4 分钟；窗口与时段不对齐。"""
+    sky.broken = {OBS}
+    polls(tmp_path, sky, (4,), {"stations": ["KNYC"]})
+    (o,) = view(tmp_path, {"stations": ["KNYC"]}, INIT + int(start * MIN), INIT + end * MIN)["observations"]
+    assert o["failed_from_ns"] == [INIT + m * MIN for m in failed] and o["unanswered_from_ns"] == [INIT]
 
 
 def test_failed_observation_is_retried_within_its_slot(tmp_path, sky):

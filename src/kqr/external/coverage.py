@@ -18,7 +18,7 @@ def weather_coverage(source, batches: list[tuple[tuple, Batch]], wanted: dict | 
     config, environment = WeatherConfig.from_dict(wanted["config"]), wanted["environment"]
     texts, failures = {}, {}
     for r in source():
-        if r["kind"] == "schedule_event" and r["event"] == "failed" and r["environment"] == environment:
+        if r["kind"] == "schedule_event" and r["event"] == "failed" and r["environment"] == environment and start_ns <= r["received_at_ns"] < end_ns:
             failures.setdefault(r["job"], []).append(r["received_at_ns"])
         if r["kind"] == "external_text" and r["source"] == "nws" and r["environment"] == environment and r["received_at_ns"] < end_ns:
             texts.setdefault(r["path"], []).append(r)
@@ -27,8 +27,17 @@ def weather_coverage(source, batches: list[tuple[tuple, Batch]], wanted: dict | 
         "config": wanted["config"],
         "batches": _batches(batches, config, environment, start_ns, end_ns),
         "observations": [_observations(texts, failures.get(f"weather:obs:{s}", []), s, config, start_ns, end_ns) for s in config.stations],
+        "unlisted_products": _unlisted(texts, start_ns),
         "climate": [_climate(texts, failures.get(f"weather:cli:{c}", []), c, config, start_ns, end_ns) for c in config.climate_locations],
     }
+
+
+def _unlisted(texts: dict, start_ns: int) -> list[str]:
+    """有正文而从未出现在任何已留存列表中的日报。早期版本不保存列表，这类目录的日报覆盖未知，不能当作“没有产品”。"""
+    prefix, listing = weather.PRODUCT_PATH.format(""), weather.LISTING_PATH.format("")
+    listed = {i for path, rows in texts.items() if path.startswith(listing) for r in rows for i, _ in weather.listing(r["raw"]) or []}
+    bodies = {path.removeprefix(prefix) for path, rows in texts.items() if path.startswith(prefix) and not path.startswith(listing) and rows[-1]["received_at_ns"] >= start_ns}
+    return sorted(bodies - listed)
 
 
 def _slots(start_ns: int, end_ns: int, step: int) -> range:
@@ -64,25 +73,41 @@ def _batches(batches, config: WeatherConfig, environment: str, start_ns: int, en
 
 
 def _observations(texts: dict, failures: list[int], station: str, config: WeatherConfig, start_ns: int, end_ns: int) -> dict:
-    """current：该时段收到过未超龄的观测。重复收到同一份仍算当前，但只计一次新观测。"""
+    """三件事分开计：answered 收到过响应，timely 其中时间合格且未超龄，with_temperature 其中确有温度。
+
+    同一观测时间的内容变化（补值或修订）是新版本，原样重复不是。温度从实际收到合法值起才可见，修订不改写此前的版本。
+    """
     step, oldest = config.observation_interval_s * 10**9, config.observation_max_age_s * 10**9
-    slots, answered, current, first_seen = _slots(start_ns, end_ns, step), set(), set(), {}
-    counts = dict.fromkeys(("new", "duplicate", "stale", "future", "invalid"), 0)
+    slots, answered, timely, warm, seen = _slots(start_ns, end_ns, step), set(), set(), set(), {}
+    counts = dict.fromkeys(("new", "revised", "duplicate", "stale", "future", "invalid"), 0)
     for r in texts.get(weather.STATION_PATH.format(station), []):
         received = r["received_at_ns"]
-        at, problem = weather.observation(r["raw"], station, received)
-        stale, fresh = problem is None and received - at > oldest, problem is None and at not in first_seen
-        if fresh:
-            first_seen[at] = received
+        o = weather.observation(r["raw"], station, received)
+        stale, kind = o.problem is None and received - o.observed_at_ns > oldest, o.problem
+        if o.problem is None:
+            entry = seen.setdefault(o.observed_at_ns, {"observed_at_ns": o.observed_at_ns, "first_received_at_ns": received, "temperature_available_at_ns": None, "versions": []})
+            versions = entry["versions"]
+            kind = "new" if not versions else "duplicate" if versions[-1]["version"] == o.version else "revised"
+            if kind != "duplicate":
+                versions.append({"version": o.version, "received_at_ns": received, "raw_ref": r["raw_ref"], "temperature_c": o.temperature_c})
+            if o.temperature_c is not None and entry["temperature_available_at_ns"] is None:
+                entry["temperature_available_at_ns"] = received
         if received < start_ns:
             continue
         slot = received // step
         answered.add(slot)
-        counts[problem or ("stale" if stale else "new" if fresh else "duplicate")] += 1
-        if problem is None and not stale:
-            current.add(slot)
-    seen = [{"observed_at_ns": a, "first_received_at_ns": t} for a, t in sorted(first_seen.items()) if t >= start_ns]
-    return {"station": station, **_polls(slots, step, answered, current, failures), "responses": counts, "first_seen": seen}
+        counts["stale" if stale else kind] += 1
+        if o.problem is None and not stale:
+            timely.add(slot)
+            if o.temperature_c is not None:
+                warm.add(slot)
+    received = [{**e, "versions": inside} for _, e in sorted(seen.items()) if (inside := [v for v in e["versions"] if v["received_at_ns"] >= start_ns])]
+    polls = _polls(slots, step, answered, timely, failures)
+    return {
+        "station": station, "slots": polls["slots"], "answered": polls["answered"], "timely": polls["usable"], "with_temperature": len(warm),
+        "unanswered_from_ns": polls["unanswered_from_ns"], "failed_from_ns": polls["failed_from_ns"], "untimely_from_ns": polls["unusable_from_ns"],
+        "without_temperature_from_ns": [s * step for s in slots if s in timely and s not in warm], "responses": counts, "observations": received,
+    }  # fmt: skip
 
 
 def _climate(texts: dict, failures: list[int], location: str, config: WeatherConfig, start_ns: int, end_ns: int) -> dict:

@@ -100,6 +100,8 @@ def main(argv=None) -> int:
     except (StoreFailed, ValueError, KeyError, TypeError, OSError) as e:
         print(f"重建中止：{type(e).__name__}: {e}", file=sys.stderr)
         return 1
+    if unlisted := result["external"].get("unlisted_products"):
+        print(f"警告：{len(unlisted)} 份日报没有对应的产品列表，可能由早期版本采集，该目录的日报覆盖未知", file=sys.stderr)
     t = result["quality"]["total"]
     print(f"build_sha256={result['build_sha256']} coverage_ppm={t['coverage_ppm']} unknown_gap_ns={t['unknown_gap_ns']} damaged={len(result['damaged'])}")
     return 0

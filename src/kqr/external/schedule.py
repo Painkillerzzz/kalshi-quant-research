@@ -91,7 +91,7 @@ class WeatherSchedule:
         self._marks[job] = slot
 
     def _observe(self, station: str) -> None:
-        rec = capture_text(self.store, self.clients["nws"], weather.STATION_PATH.format(station), "timestamp", check=lambda raw, at: weather.observation(raw, station, at)[1])
+        rec = capture_text(self.store, self.clients["nws"], weather.STATION_PATH.format(station), "timestamp", check=lambda raw, at: weather.observation(raw, station, at).problem)
         if rec is None or "problem" in rec:
             raise RequestFailed(f"观测不可用: {rec['problem'] if rec else '404'}")
 
@@ -106,7 +106,7 @@ class WeatherSchedule:
             raise RequestFailed("日报列表不可用")
         failed = []
         for product, issued in weather.recent(weather.listing(listed["raw"]), now, int(self.config.climate_lookback_h * HOUR)):
-            key = f"nws_product:{product}"
+            key = f"nws_product/2:{product}"  # 早期版本的 nws_product: 未核对正文，不沿用
             if self.store.first_indexed(key) is not None:
                 continue
             try:

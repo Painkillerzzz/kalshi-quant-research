@@ -23,7 +23,7 @@ class _Market:
     empty_since: int | None = None  # 空快照时刻，其后尚无增量
     closed: bool = False
     verified: tuple | None = None  # 最近一次快照 (ns, ref)，此前的簿以它为起点
-    emptied: tuple | None = None  # 有深度的簿突然收到空快照：(核对起点, 时刻, ref)，等判定消息或本市场的后续深度说明原因
+    emptied: tuple | None = None  # 有深度的簿突然收到空快照：(核对起点, 清空时刻, ref, 可追溯起点)，等判定消息或本市场的后续深度说明原因
     had_depth: bool = False  # 最近一次可用的簿是否有深度
 
     def enter(self, at: int, state: str, cause: str | None, ref: str) -> None:
@@ -246,14 +246,14 @@ class Continuity:
                 m.uncertain = False  # 仍有深度，说明市场未关闭
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
-                if m.empty_since is not None:  # 判定后不再有增量，因此增量证明市场仍开放
-                    self._reopened(m, resumed=True)
-                    m.empty_since, m.uncertain = None, False
-                    m.enter(self.good_ns, "valid", None, rec["raw_ref"])
                 level = body["side"], fixed(body["price_dollars"], 4)
                 left = m.book.get(level, 0) + fixed(body["delta_fp"], 2)
                 if left < 0:
                     raise ValueError("负深度")
+                if m.empty_since is not None:  # 判定后不再有增量，因此合法增量证明市场仍开放
+                    self._reopened(m, resumed=True)
+                    m.empty_since, m.uncertain = None, False
+                    m.enter(self.good_ns, "valid", None, rec["raw_ref"])
                 if left:
                     m.book[level] = left
                 else:
@@ -275,15 +275,20 @@ class Continuity:
         """
         if book:
             self._reopened(m)
-        if m.emptied or not book and (m.determined_by or m.uncertain):
+        if m.emptied:
+            if m.book is None:
+                m.emptied = *m.emptied[:3], self.good_ns
+            return
+        if not book and (m.determined_by or m.uncertain):
             return
         if m.book is None:
-            if m.had_depth and not book:  # 断开之前有深度，重新订阅后为空：同样可能是断开期间已收盘
-                m.emptied = self.good_ns, self.good_ns, rec["raw_ref"]
+            # 断开之前有深度，重新建簿后为空：同样可能是断开期间已收盘。连续序列由此重新开始，不得追溯到断开之前
+            if m.had_depth and not book:
+                m.emptied = self.good_ns, self.good_ns, rec["raw_ref"], self.good_ns
             return
         levels = book_difference(m.book, book)
         if levels and not book:
-            m.emptied = m.verified[0], self.good_ns, rec["raw_ref"]
+            m.emptied = m.verified[0], self.good_ns, rec["raw_ref"], self.good_ns
         if self.conflated:
             return
         if levels and book:
@@ -297,15 +302,16 @@ class Continuity:
     def _reopened(m: _Market, resumed: bool = False) -> None:
         """清空之后本市场又有深度或增量，说明那不是收盘。清空之前的一段按不一致处理。
 
-        resumed：连续序号上收到本市场的增量，证明其间一直在订阅中，自清空起恢复有效。只有其他市场的帧不算。
+        resumed：连续序号上收到本市场的增量，证明这一段连续序列内一直在订阅中，自该段的空快照起恢复有效；
+        其间断过号或断过线的，断开前后仍是缺口。只有其他市场的帧不算。
         """
         if not m.emptied:
             return
-        since, at, ref = m.emptied
+        since, at, ref, resume = m.emptied
         m.emptied = None
         m.revoke(since, at, "snapshot_mismatch", ref)
         if resumed:
-            m.enter(at, "valid", None, ref)
+            m.enter(resume, "valid", None, ref)
 
     def _admissible(self, rec: dict, msg: dict, kind: str, body: dict) -> bool:
         """帧判定，先于一切改变状态的分支。

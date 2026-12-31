@@ -158,6 +158,59 @@ def test_b4_mismatch_does_not_swallow_a_later_gap():
     ]  # fmt: skip
 
 
+def rebuilt(last, *, reconnect=False, sub=None):
+    """20 秒清空；30 秒 M2 连续；40 秒断号（或断线重连）；50 秒 M1 快照仍为空；60 秒 last 写入 M1 的增量。"""
+    tape = emptied(sub)
+    tape.delta(30, 4, M2)
+    conn, seq = "c1", 10
+    if reconnect:
+        tape.add(35, "ws_close", reason="x")
+        conn, seq = "c2", 1
+        b_open(tape, 40, conn, sub=sub)
+    else:
+        tape.delta(40, 9, M2)
+    tape.snap(50, seq, M1, conn, yes=())
+    tape.snap(50, seq + 1, M2, conn)
+    last(tape, seq + 2, conn)
+    return tape
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_g1_18_increment_after_rebuilding_reaches_back_only_to_its_own_segment(reconnect):
+    tape = rebuilt(lambda x, seq, c: x.delta(60, seq, M1, c), reconnect=reconnect)
+    rest(tape, 44, 45)  # 空簿，与重建前后的本地簿都相同
+    r = report(tape, 60)
+    assert seconds(r) == [
+        ("gap", "snapshot_mismatch", 0, 20), ("gap", "empty_unexplained", 20, 40), ("resync", "awaiting_snapshot", 40, 50), ("valid", None, 50, 60),
+    ]  # fmt: skip
+    assert r["markets"][M1]["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 0, "incomparable": 1}
+
+
+def test_g1_18_illegal_increment_restores_nothing():
+    """M2 先推进时间，M1 随后出现负深度：重建前后两种情形都不得恢复。"""
+    tape = emptied()
+    tape.delta(30, 4, M2)
+    tape.delta(40, 5, M1, d="-1.00")
+    tape.delta(50, 6, M2)
+    assert report(tape, 50)["markets"][M1]["time_ns"]["valid"] == 0
+
+    def bad(x, seq, c):
+        x.delta(55, seq, M2, c)
+        x.delta(60, seq + 1, M1, c, d="-1.00")
+        x.delta(70, seq + 2, M2, c)
+
+    assert report(rebuilt(bad), 70)["markets"][M1]["time_ns"]["valid"] == 0
+
+
+def test_g1_18_redundant_line_covers_while_the_other_rebuilds():
+    tape = rebuilt(lambda x, seq, c: x.delta(60, seq, M1, c), sub="a")
+    other = opened(Tape(), 5, "r", sub="b")
+    other.delta(60, 3, M1, "r")
+    rows = sorted([*other.rows, *tape.rows], key=lambda x: (x["received_at_ns"], x["connection_instance_id"] == "r", x["ingest_seq"]))
+    rows = [{**x, "ingest_seq": n, "raw_ref": f"t:{n}"} for n, x in enumerate(rows)]
+    assert quality_report(rows, plan(60))["markets"][M1]["time_ns"]["valid"] == 55 * S
+
+
 def test_b4_conflated_subscription_is_not_compared():
     tape = opened(Tape(), 0)
     tape.rows[0]["subscription"]["update_interval_ms"] = 100
