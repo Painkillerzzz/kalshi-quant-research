@@ -1,0 +1,34 @@
+[
+  {
+    "market": "SYN-BTC15M-A",
+    "start_ns": 1893509100000000000,
+    "end_ns": 1893509700000000000,
+    "state": "valid",
+    "cause": null,
+    "evidence_ref": "segment-0001"
+  },
+  {
+    "market": "SYN-BTC15M-A",
+    "start_ns": 1893509700000000000,
+    "end_ns": 1893509703000000000,
+    "state": "gap",
+    "cause": "seq_gap",
+    "evidence_ref": "segment-0001"
+  },
+  {
+    "market": "SYN-BTC15M-A",
+    "start_ns": 1893509703000000000,
+    "end_ns": 1893509704000000000,
+    "state": "resync",
+    "cause": "seq_gap",
+    "evidence_ref": "segment-0001"
+  },
+  {
+    "market": "SYN-BTC15M-A",
+    "start_ns": 1893509704000000000,
+    "end_ns": 1893510000000000000,
+    "state": "valid",
+    "cause": null,
+    "evidence_ref": "segment-0001"
+  }
+]

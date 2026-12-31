@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "质量区间",
+  "type": "object",
+  "required": [
+    "market",
+    "start_ns",
+    "end_ns",
+    "state",
+    "cause",
+    "evidence_ref"
+  ],
+  "properties": {
+    "market": {
+      "type": "string"
+    },
+    "start_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "end_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "state": {
+      "enum": [
+        "valid",
+        "gap",
+        "resync",
+        "maintenance",
+        "not_open"
+      ]
+    },
+    "cause": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "evidence_ref": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "公共信封",
+  "type": "object",
+  "required": [
+    "source",
+    "environment",
+    "schema_version",
+    "entity_key",
+    "event_time_ns",
+    "published_at_ns",
+    "published_basis",
+    "received_at_ns",
+    "processed_at_ns",
+    "available_at_ns",
+    "visibility_tier",
+    "ingest_seq",
+    "connection_epoch",
+    "sid",
+    "source_seq",
+    "raw_sha256",
+    "raw_ref",
+    "quality_flags"
+  ],
+  "properties": {
+    "source": {
+      "type": "string"
+    },
+    "environment": {
+      "enum": [
+        "prod",
+        "demo",
+        "paper",
+        "synthetic"
+      ]
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "entity_key": {
+      "type": "string"
+    },
+    "event_time_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "published_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "published_basis": {
+      "enum": [
+        "source_field",
+        "object_metadata",
+        "estimated",
+        "none"
+      ]
+    },
+    "received_at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "processed_at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "available_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "visibility_tier": {
+      "enum": [
+        "V1",
+        "V2",
+        "V3"
+      ]
+    },
+    "ingest_seq": {
+      "type": "integer"
+    },
+    "connection_epoch": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "sid": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "source_seq": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "raw_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "raw_ref": {
+      "type": "string"
+    },
+    "quality_flags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "visibility_tier": {
+            "const": "V3"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "available_at_ns": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "available_at_ns": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "visibility_tier": {
+            "const": "V2"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "published_at_ns": {
+            "type": "integer"
+          },
+          "published_basis": {
+            "enum": [
+              "source_field",
+              "object_metadata"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

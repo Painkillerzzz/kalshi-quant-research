@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "单批次预报",
+  "type": "object",
+  "required": [
+    "entity_key",
+    "model",
+    "run_id",
+    "revision",
+    "initialized_at_ns",
+    "published_at_ns",
+    "received_at_ns",
+    "processed_at_ns",
+    "available_at_ns",
+    "visibility_tier",
+    "values"
+  ],
+  "properties": {
+    "entity_key": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "initialized_at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "published_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "received_at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    },
+    "available_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "visibility_tier": {
+      "enum": [
+        "V1",
+        "V2",
+        "V3"
+      ]
+    },
+    "values": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "valid_time_ns",
+          "value_raw",
+          "unit"
+        ],
+        "properties": {
+          "valid_time_ns": {
+            "type": "integer",
+            "description": "UTC 纳秒"
+          },
+          "value_raw": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "processed_at_ns": {
+      "type": "integer",
+      "description": "UTC 纳秒"
+    }
+  },
+  "additionalProperties": false
+}

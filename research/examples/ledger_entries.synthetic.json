@@ -1,0 +1,75 @@
+[
+  {
+    "entry_id": "E1",
+    "cause_type": "external_flow",
+    "cause_id": "DEPOSIT",
+    "evidence_id": "synthetic",
+    "exchange_index": 2,
+    "at_ns": 1893509100000000000,
+    "legs": [
+      {
+        "account": "cash_available",
+        "debit_e6": 100000000,
+        "credit_e6": 0
+      },
+      {
+        "account": "external_flow",
+        "debit_e6": 0,
+        "credit_e6": 100000000
+      }
+    ],
+    "reverses": null
+  },
+  {
+    "entry_id": "E2",
+    "cause_type": "fill",
+    "cause_id": "FILL-F1",
+    "evidence_id": "synthetic-book",
+    "exchange_index": 2,
+    "at_ns": 1893509101000000000,
+    "legs": [
+      {
+        "account": "position_cost",
+        "debit_e6": 1080000,
+        "credit_e6": 0
+      },
+      {
+        "account": "fees",
+        "debit_e6": 34800,
+        "credit_e6": 0
+      },
+      {
+        "account": "cash_available",
+        "debit_e6": 0,
+        "credit_e6": 1114800
+      }
+    ],
+    "reverses": null
+  },
+  {
+    "entry_id": "E3",
+    "cause_type": "settlement",
+    "cause_id": "SETTLE-YES",
+    "evidence_id": "synthetic-label",
+    "exchange_index": 2,
+    "at_ns": 1893510001000000000,
+    "legs": [
+      {
+        "account": "cash_available",
+        "debit_e6": 2000000,
+        "credit_e6": 0
+      },
+      {
+        "account": "position_cost",
+        "debit_e6": 0,
+        "credit_e6": 1080000
+      },
+      {
+        "account": "realized_pnl",
+        "debit_e6": 0,
+        "credit_e6": 920000
+      }
+    ],
+    "reverses": null
+  }
+]

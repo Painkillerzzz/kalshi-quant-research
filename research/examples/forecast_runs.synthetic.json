@@ -1,0 +1,40 @@
+[
+  {
+    "entity_key": "SYN-STATION/temperature_2m",
+    "model": "synthetic-nwp",
+    "run_id": "2030-01-01T06Z",
+    "revision": 0,
+    "initialized_at_ns": 1893477600000000000,
+    "published_at_ns": 1893484800000000000,
+    "received_at_ns": 1893484980000000000,
+    "available_at_ns": 1893484980000000000,
+    "visibility_tier": "V1",
+    "values": [
+      {
+        "valid_time_ns": 1893520800000000000,
+        "value_raw": "44.6",
+        "unit": "degF"
+      }
+    ],
+    "processed_at_ns": 1893484980000000000
+  },
+  {
+    "entity_key": "SYN-STATION/temperature_2m",
+    "model": "synthetic-nwp",
+    "run_id": "2030-01-01T06Z",
+    "revision": 1,
+    "initialized_at_ns": 1893477600000000000,
+    "published_at_ns": 1893488400000000000,
+    "received_at_ns": 1893488520000000000,
+    "available_at_ns": 1893488520000000000,
+    "visibility_tier": "V1",
+    "values": [
+      {
+        "valid_time_ns": 1893520800000000000,
+        "value_raw": "46.1",
+        "unit": "degF"
+      }
+    ],
+    "processed_at_ns": 1893488520000000000
+  }
+]

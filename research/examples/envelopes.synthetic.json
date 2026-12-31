@@ -1,0 +1,44 @@
+[
+  {
+    "source": "kalshi_ws",
+    "environment": "synthetic",
+    "schema_version": "1",
+    "entity_key": "SYN-BTC15M-A",
+    "event_time_ns": 1893509400000000000,
+    "published_at_ns": null,
+    "published_basis": "none",
+    "received_at_ns": 1893509400042000000,
+    "processed_at_ns": 1893509400043000000,
+    "available_at_ns": 1893509400043000000,
+    "visibility_tier": "V1",
+    "ingest_seq": 1,
+    "connection_epoch": 1,
+    "sid": 1,
+    "source_seq": 7,
+    "raw_sha256": "70149fad0bf579bf60634621c2b2a80490b624c014d3d716deaf7b5db698a163",
+    "raw_ref": "segment-0001:0",
+    "quality_flags": []
+  },
+  {
+    "source": "synthetic_archive",
+    "environment": "synthetic",
+    "schema_version": "1",
+    "entity_key": "SYN-BTC15M-A",
+    "event_time_ns": 1893509400000000000,
+    "published_at_ns": null,
+    "published_basis": "none",
+    "received_at_ns": 1893509400042000000,
+    "processed_at_ns": 1893509400043000000,
+    "available_at_ns": null,
+    "visibility_tier": "V3",
+    "ingest_seq": 2,
+    "connection_epoch": null,
+    "sid": null,
+    "source_seq": null,
+    "raw_sha256": "bf6039d8acf8981f85515b3194f63128408cc4107258f66a96935e1652e2db22",
+    "raw_ref": "segment-0002:0",
+    "quality_flags": [
+      "publication_time_unknown"
+    ]
+  }
+]
