@@ -53,6 +53,7 @@ def test_浮点与无序内容不能进入事件(payload):
         {"exchange_at_ns": None, "available_at_ns": None, "tier": Tier.V3},  # 两条时间线都放不下
         {"exchange_precision_ns": 0},
         {"exchange_at_ns": 5.0},
+        {"earliest_ns": 5.0},
         {"evidence_id": ""},
         {"entity": "KXSYN-A"},  # 首项须为环境
         {"entity": ("KXSYN-A", "x")},

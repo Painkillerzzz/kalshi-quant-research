@@ -40,6 +40,13 @@ def test_only_a_complete_pass_counts(tmp_path, files, code, why):
         assert "失败：['test_b.py']" in r.stdout
 
 
+def load():
+    spec = importlib.util.spec_from_file_location("run_tests", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
 @pytest.mark.parametrize(("collected", "reports", "problem"), [
     (["a", "a"], [], "重复选中 a"),
     (["a"], [["a", "setup", "passed"], ["a", "call", "passed"]], "没有跑完 a"),
@@ -47,7 +54,13 @@ def test_only_a_complete_pass_counts(tmp_path, files, code, why):
     ([], [["b", "setup", "passed"]], "未选中却有结果 b"),
 ], ids=["selected_twice", "no_teardown", "ran_twice", "unselected"])  # fmt: skip
 def test_every_selected_case_needs_exactly_one_full_result(collected, reports, problem):
-    spec = importlib.util.spec_from_file_location("run_tests", TOOL)
-    tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tool)
-    assert problem in tool.check(collected, reports)[1]
+    assert problem in load().check(collected, reports)[1]
+
+
+def test_many_cases_in_any_order_are_counted_and_the_one_unfinished_is_named():
+    """五万项：若每个结果都重建一次选中集合，耗时随数量平方增长。"""
+    names = [f"n{i}" for i in range(50_000)]
+    reports = [[n, w, "passed"] for w in ("setup", "call", "teardown") for n in reversed(names)]
+    check = load().check
+    assert check(names, reports) == ({"收集": 50_000, "执行": 50_000}, [])
+    assert check(names, reports[:-1]) == ({"收集": 50_000, "执行": 49_999}, ["没有跑完 n0"])
