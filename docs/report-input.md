@@ -39,7 +39,7 @@
 - `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
 - `orders.state` 为 `pending`、`open`、`partially_filled`、`cancel_pending`（撤单未确认）、`closing`（已终结、成交未到齐）、`disputed`（终态未对齐，待人工更正）、`unknown`、`filled`、`canceled`、`rejected`。前七种未了结，不算未成交机会，页面单列。
-- `orders.closure` 是账本当前采用的终态：`reason`、`evidence_id`，以及对方给过的全部说法 `claims`（`filled_e2`、`reason`、`evidence_id`）。取自订单管理的 `ledger_reason`、`ledger_evidence_id`、`claims`，含人工更正；没有接订单管理或账本尚未记终态时为 `null`。拒单、过期、撤单的计数以它为准，不从成交量推断。`disputed` 必须带 `claims`，页面把两边都列出，不计入已了结。
+- `orders.closure` 是账本当前采用的终态：`reason`、`filled_e2`、`evidence_id`，以及对方给过的全部说法 `claims`（`filled_e2`、`reason`、`evidence_id`）。取自订单管理的 `ledger_reason`、`ledger_closed_e2`、`ledger_evidence_id`、`claims`，含人工更正；没有接订单管理或账本尚未记终态时为 `null`。拒单、过期、撤单的计数以它为准，不从成交量推断。`disputed` 必须带 `claims`，页面把两边都列出，不计入已了结。已了结的订单须与它相容，否则拒绝：`filled` 对 `filled` 且全部成交；`canceled` 对 `cancelled`、`expired`、`ioc_remainder` 或 `fok_unfilled`，未全部成交且 `unfilled_reason` 相同；`rejected` 对 `rejected` 且零成交；入账成交之和都须等于 `filled_e2`。
 - `orders.grade` 是撮合给出的证据等级，没有到达交易所的订单写 `null`，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
 - `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
 - `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。

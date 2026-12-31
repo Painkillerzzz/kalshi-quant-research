@@ -54,7 +54,7 @@ def _claims(book: Book, order: dict) -> str:
         return _reason(order["unfilled_reason"], order["unfilled_reason_source"])
     c = order["closure"]
     said = [f"对方 {book.link(('evidence', x['evidence_id']), x['reason'] or '未给原因')}（成交 {scaled(x['filled_e2'], 2)}）" for x in c["claims"]]
-    return "；".join([f"账本 {book.link(('evidence', c['evidence_id']), c['reason'])}", *said])
+    return "；".join([f"账本 {book.link(('evidence', c['evidence_id']), c['reason'])}（成交 {scaled(c['filled_e2'], 2)}）", *said])
 
 
 def _ended(book: Book, orders: list[dict]) -> str:

@@ -19,7 +19,7 @@ from kqr.ledger.book import BookFailed
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.models.interface import ModelCard
 from kqr.oms import engine as oms_engine
-from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
+from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Report, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, lines, replay, tie_sensitivity
 from kqr.report.__main__ import render
@@ -552,6 +552,31 @@ def test_unaligned_terminal_waits_for_a_human(make, bodies, booked, claims):
     account.close()
     with reopened(account) as oms:
         assert shown(account, oms)[0]["orders"] == s["orders"]
+
+
+@pytest.mark.parametrize("chosen", [300, 400])
+def test_one_reason_with_two_quantities_waits_for_a_human(make, chosen):
+    """原因相同而成交量不同：列出账本采用的数量与两份说法。裁决为 400 而尾笔未到的，仍不算了结。"""
+    account = make()
+    book = replace(market()[0], payload=depth((5400, 200), (5600, 100)))
+    r, venue = oms_run([book], replace(chain_intent(), count_e2=500, limit_yes_e4=5600), account=account)
+    own = {"records": venue.records(), "trace": r.trace}
+    before = shown(account, **own)[0]["orders"][0]
+    account.on_report(Report("late", "i1", (ENV, T), 1050 * MS, *ends("ioc_remainder", 400, "late")), 8000 * MS)
+    s, a, page = shown(account, **own)
+    (o,) = s["orders"]
+    assert before["state"] == "canceled" and (o["state"], o["closure"]["filled_e2"]) == ("disputed", 300)
+    assert [(c["filled_e2"], c["reason"]) for c in o["closure"]["claims"]] == [(300, "ioc_remainder"), (400, "ioc_remainder")]
+    row = page.split("未了结订单")[1].split("</section>")[0]
+    assert row.count("（成交 3.00）") == 2 and row.count("（成交 4.00）") == 1 and "已了结订单" not in page and a["opportunities"] == []
+    account.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=chosen)
+    s, a, page = shown(account, **own)
+    (o,) = s["orders"]
+    assert (o["state"], o["closure"]["filled_e2"]) == ("canceled" if chosen == 300 else "closing", chosen)
+    assert ("已了结订单" in page, len(a["opportunities"])) == ((True, 1) if chosen == 300 else (False, 0))
+    account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
 
 
 def test_order_that_never_reached_the_venue_is_not_counted_as_its_rejection(w):

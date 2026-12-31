@@ -33,6 +33,7 @@ V1_SCENARIOS = {"base": "base", "delay_x2": "latency_x2", "depth_half": "visible
 LIVE_STATES = ("pending", "open", "partially_filled", "cancel_pending", "closing", "disputed", "unknown")  # 没有确定的终态，不算未成交机会
 ORDER_STATES = (*LIVE_STATES, "filled", "canceled", "rejected")
 REASON_SOURCES = {"venue_report": "回报已核对", "venue_record": "仅见于撮合记录，未核对", "order_management": "订单管理"}
+ENDS = {"filled": ("filled",), "canceled": ("cancelled", "expired", "ioc_remainder", "fok_unfilled"), "rejected": ("rejected",)}  # 已了结的状态 → 账本终态原因
 V2_ORDER_STATES = tuple(s for s in ORDER_STATES if s != "disputed")
 V1_ORDER_STATES = tuple(s for s in V2_ORDER_STATES if s not in ("cancel_pending", "closing"))
 ACCOUNTS = ("cash_available", "cash_reserved", "position_cost", "fees", "settlement", "realized_pnl", "external_flow", "adjustment")
@@ -123,7 +124,7 @@ def _schemas(version: str) -> dict:
     """/2 比 /1 多：告警的订单号与种类、原因来源、情景改名、两个订单状态、未到达交易所的订单可无等级。/3 再多：终态依据与 `disputed` 状态。"""
     old = version == V1
     states = {V1: V1_ORDER_STATES, V2: V2_ORDER_STATES}.get(version, ORDER_STATES)
-    CLOSURE = maybe(table(reason=text, evidence_id=text, claims=many(table(filled_e2=COUNT, reason=maybe(text), evidence_id=text))))
+    CLOSURE = maybe(table(reason=text, filled_e2=COUNT, evidence_id=text, claims=many(table(filled_e2=COUNT, reason=maybe(text), evidence_id=text))))
     ALERT = table(kind=one_of(*(V1_ALERT_KINDS if old else ALERT_KINDS)), **({} if old else {"order_id": maybe(text)}), severity=one_of("warning", "serious", "critical"), markets=many(text), start_ns=NS, end_ns=maybe(NS), effect=text, recovery_evidence_id=maybe(text), evidence_id=text)
     COMMON = {"schema_version": one_of(version), **({} if old else {"converted_from": maybe(one_of(V1) if version == V2 else one_of(V1, V2))}), "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
 
@@ -268,6 +269,18 @@ def _check_spans(data):
         last[s["market"]] = s["end_ns"]
 
 
+def _agrees(order, filled: int) -> bool:
+    """已了结订单的状态、未成交原因、入账成交与账本终态是否相容。拒收一类的本方原因可以不同，见 docs。"""
+    state, why, end = order["state"], order["unfilled_reason"], order["closure"]
+    if end["reason"] not in ENDS[state] or end["filled_e2"] != filled:
+        return False
+    if state == "filled":
+        return filled == order["qty_e2"] and why is None
+    if state == "rejected" or end["reason"] == "fok_unfilled":
+        return filled == 0 and (state == "rejected" or why == end["reason"])
+    return filled < order["qty_e2"] and why == end["reason"]
+
+
 def _check_account(data):
     orders, settled = {o["order_id"]: o for o in data["orders"]}, {s["settlement_id"]: s for s in data["settlements"]}
     filled = {}
@@ -290,6 +303,8 @@ def _check_account(data):
             _fail("account.orders", f"订单 {k} 有原因来源而没有原因")
         if o["state"] == "disputed" and not (o["closure"] and o["closure"]["claims"]):
             _fail("account.orders", f"订单 {k} 终态未对齐，却没有列出双方的说法")
+        if o["closure"] and o["state"] in ENDS and not _agrees(o, filled.get(k, 0)):
+            _fail("account.orders", f"订单 {k} 的状态、原因或成交量与账本终态矛盾")
         if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
             _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")
     pairs = [(r["scenario"], r["grade"]) for r in data["scenario_results"]]

@@ -128,7 +128,7 @@ def _closure(o, seen) -> dict | None:
     if not o or not o.ledger_reason:
         return None
     said = [{"filled_e2": n, "reason": why, "evidence_id": seen.cite(ref, "venue_report")} for n, why, ref in o.claims]
-    return {"reason": o.ledger_reason, "evidence_id": seen.cite(o.ledger_evidence_id, "ledger_cause"), "claims": said}
+    return {"reason": o.ledger_reason, "filled_e2": o.ledger_closed_e2, "evidence_id": seen.cite(o.ledger_evidence_id, "ledger_cause"), "claims": said}
 
 
 def _grade(grade) -> str:

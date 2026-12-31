@@ -631,6 +631,44 @@ def test_disputed_order_must_show_what_is_disputed():
         check_section("account", s)
 
 
+def ended(state, reason, filled, qty, why, closed):
+    """一张已了结的订单；filled 为实际入账的成交，closed 为账本终态声明的数量。"""
+    s = demo.account()
+    o = next(o for o in s["orders"] if o["state"] == "filled")
+    rows = [f for f in s["fills"] if f["order_id"] == o["order_id"]]
+    s["fills"] = [f for f in s["fills"] if f not in rows] + ([rows[0] | {"qty_e2": filled}] if filled else [])
+    o |= {"state": state, "qty_e2": qty, "unfilled_reason": why, "unfilled_model_e2": 0, "closure": {"reason": reason, "filled_e2": closed, "evidence_id": o["evidence_id"], "claims": []}}
+    return s
+
+
+@pytest.mark.parametrize("args", [
+    ("filled", "filled", 400, 400, None, 400), ("canceled", "ioc_remainder", 200, 400, "ioc_remainder", 200), ("canceled", "expired", 0, 400, "expired", 0),
+    ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0), ("rejected", "rejected", 0, 400, "reviewed_absent", 0),
+])  # fmt: skip
+def test_settled_order_that_agrees_with_the_ledger_is_read(args):
+    check_section("account", ended(*args))
+
+
+@pytest.mark.parametrize("args", [
+    ("filled", "rejected", 400, 400, None, 400),  # 满成交而账本写拒收
+    ("filled", "filled", 200, 400, None, 200),
+    ("filled", "filled", 400, 400, None, 300),
+    ("filled", "filled", 400, 400, "expired", 400),
+    ("canceled", "filled", 200, 400, "filled", 200),
+    ("canceled", "cancelled", 400, 400, "cancelled", 400),
+    ("canceled", "cancelled", 200, 400, "cancelled", 300),
+    ("canceled", "cancelled", 200, 400, "expired", 200),
+    ("canceled", "fok_unfilled", 200, 400, "fok_unfilled", 200),
+    ("canceled", "whatever", 0, 400, "whatever", 0),
+    ("rejected", "cancelled", 0, 400, "cancelled", 0),
+    ("rejected", "rejected", 200, 400, "rejected", 200),
+])
+def test_settled_order_that_contradicts_the_ledger_is_refused(args):
+    """G4-REPORT-12：证据编号存在还不够，状态、原因与成交量须相容。"""
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", ended(*args))
+
+
 @pytest.mark.parametrize("make", [demo.replay, lambda: past(2)["replay"]])
 def test_funnel_source_without_a_reason_is_refused(make):
     s = make()
