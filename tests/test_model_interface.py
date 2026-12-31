@@ -14,7 +14,7 @@ CARD = ModelCard("syn", "1", "raw", "f1", fit_time_ns=500, training_digest=None,
 
 
 def market(ticker, kind="greater", floor="1", cap=None):
-    return MarketTerms(ticker, "sha-" + ticker, kind, floor, cap, "degF", close_time_ns=2_000)
+    return MarketTerms(ticker, "sha-" + ticker, kind, floor, cap, "degF", 2_000, "def-" + ticker, "V1", 900)
 
 
 def request(*tickers, features=(), exploratory=False):
@@ -159,6 +159,68 @@ def test_unproven_features_only_enter_exploratory_requests():
 def test_feature_is_either_evidenced_or_missing_with_a_reason(fields):
     with pytest.raises(ValueError):
         Feature("x", **fields)
+
+
+def missing(reason="conflict", **kw):
+    return Feature("x", None, reason, **kw)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"evidence_ids": ("e",), "tier": "V1"},
+        {"evidence_ids": ("e",)},
+        {"tier": "V1", "available_at_ns": 100},
+        {"available_at_ns": 100},
+        {"assumed_at_ns": 100},
+        {"evidence_ids": ("e",), "tier": "V3"},
+        {"evidence_ids": ("e",), "tier": "V3", "available_at_ns": 100},
+    ],
+)
+def test_missing_value_with_partial_evidence_is_rejected(fields):
+    """G5-MOD-02：缺失本身也是信号，它所依据的证据须与取值同样受检。"""
+    with pytest.raises(ValueError):
+        missing(**fields)
+
+
+def test_evidence_behind_a_missing_value_must_be_visible_at_the_decision():
+    at_100 = lambda f, **kw: dataclasses.replace(request("A"), markets=(dataclasses.replace(market("A"), available_at_ns=50),), decision_time_ns=100, features=(f,), **kw)
+    seen = missing(evidence_ids=("e",), tier="V1", available_at_ns=100)
+    assert at_100(seen).feature("x").reason == "conflict"
+    with pytest.raises(ValueError, match="决策之后"):
+        at_100(dataclasses.replace(seen, available_at_ns=101))
+    v3 = missing(evidence_ids=("e",), tier="V3", assumed_at_ns=100)
+    with pytest.raises(ValueError, match="探索"):
+        at_100(v3)
+    at_100(v3, exploratory=True)
+
+
+def test_missing_value_without_any_evidence_is_allowed_only_when_the_reason_claims_none():
+    assert request("A", features=[missing("not_yet_available")]).feature("x").value is None
+    for reason in ("conflict", "stale"):
+        with pytest.raises(ValueError, match="证据"):
+            missing(reason)
+
+
+def test_contract_terms_must_be_visible_at_the_decision():
+    """行权价可能在开盘时才公布；用回填的最终定义构造请求即为未来信息。"""
+    late = dataclasses.replace(market("A"), available_at_ns=T + 1)
+    with pytest.raises(ValueError, match="决策之后"):
+        dataclasses.replace(request("A"), markets=(late,))
+    v3 = dataclasses.replace(market("A"), tier="V3", available_at_ns=None, assumed_at_ns=T)
+    with pytest.raises(ValueError, match="探索"):
+        dataclasses.replace(request("A"), markets=(v3,))
+    dataclasses.replace(request("A"), markets=(v3,), exploratory=True)
+
+
+def test_answers_can_only_cite_evidence_from_the_request():
+    f = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=T, tier="V1")
+    req = request("A", features=[f])
+    predict(*SURE, req=req, evidence_ids=("e1", "def-A")).check(req)
+    Abstention.answer(req, "stale", ("e1",)).check(req)
+    for bad in (predict(*SURE, req=req, evidence_ids=("later",)), Abstention.answer(req, "stale", ("later",))):
+        with pytest.raises(ValueError, match="证据"):
+            bad.check(req)
 
 
 def test_example_knows_when_its_last_label_became_known():
