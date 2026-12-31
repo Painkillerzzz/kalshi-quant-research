@@ -14,10 +14,12 @@ from kqr.core.canonical import digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
 from kqr.external.capture import ObjectClient, capture_batch
 from kqr.ingest import backup as backup_module
+from kqr.ingest import evidence as evidence_module
 from kqr.ingest.backup import backup, restore
 from kqr.ingest.catalog import capture_series, verify_runs
+from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
-from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
+from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
 from kqr.standard.continuity import judge_frames, ordered
 from kqr.standard.quality import quality_report
 
@@ -584,7 +586,7 @@ def filled(tmp_path):
 def test_b3_b7_rebuild_twice_and_from_backup(filled, tmp_path):
     first = build(filled, plan(20))
     assert build(filled, plan(20)) == first
-    assert first["counts"] == {"definitions": 1, "trades": 0, "trade_conflicts": 0, "batches": 1}
+    assert first["counts"] == {"definitions": 1, "trades": 0, "trade_evidence": 0, "trade_conflicts": 0, "batches": 1}
     catalog = backup(filled, tmp_path / "bak")
     restore(catalog, tmp_path / "back")
     assert build(tmp_path / "back", plan(20)) == first
@@ -895,3 +897,277 @@ def test_build_command_is_deterministic_and_read_only(filled, tmp_path, capsys):
     assert (tmp_path / "1").read_bytes() == (tmp_path / "2").read_bytes()
     assert sorted((p, p.stat().st_mtime_ns) for p in filled.rglob("*")) == before
     assert main(["--data-dir", str(tmp_path / "none"), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "3")]) == 1
+
+
+# ---- G1-14 读取次数与异常帧归集 ----
+
+
+def test_g1_14_reads_do_not_grow_with_subscriptions_or_damage():
+    def reads(lanes, damaged):
+        tape, n = Tape(), [0]
+        for i in range(lanes):
+            opened(tape, i, f"c{i}", markets=(f"SYN-{i}",), sub=f"s{i}")
+
+        def source():
+            n[0] += 1
+            return iter(tape.rows)
+
+        damages = [{"name": str(i), "start_ns": i * S, "end_ns": i * S + 1} for i in range(damaged)]
+        quality_report(source, plan(lanes, markets=[f"SYN-{i}" for i in range(lanes)]), damages)
+        return n[0]
+
+    assert reads(1, 0) == reads(20, 20) <= 5
+
+
+def test_g1_14_anomalies_are_counted_per_market_and_hour():
+    hour = 3600
+    tape = opened(Tape(), 0)
+    for t, seq, m in ((10, 3, M1), (hour + 10, 4, M2)):
+        first = tape.delta(t, seq, m)
+        tape.frame(t + 1, first["raw"])
+        tape.frame(t + 2, first["raw"])
+    tape.delta(2 * hour + 10, 5, M1)
+    tape.delta(2 * hour + 11, 5, M1, d="7.00")
+    other = tape.frame(2 * hour + 20, {"type": "ticker", "sid": 9, "seq": 1, "msg": {"market_ticker": "SYN-X"}})
+    tape.frame(2 * hour + 21, other["raw"])
+    r = quality_report(tape.rows, plan(3 * hour))
+    row = lambda h, d, c: {"hour_ns": h * hour * S, "duplicates": d, "conflicts": c}  # noqa: E731
+    assert r["markets"][M1]["frame_anomalies"] == [row(0, 2, 0), row(2, 0, 2)] and r["markets"][M2]["frame_anomalies"] == [row(1, 2, 0)]
+    assert r["other_frame_anomalies"] == {"SYN-X": [row(2, 1, 0)]}
+    part = quality_report(tape.rows, plan(hour + 12, start=12))  # 第 11 秒的重复在时段之前，第 3612 秒恰在结束处
+    assert part["markets"][M1]["frame_anomalies"] == [row(0, 1, 0)] and part["markets"][M2]["frame_anomalies"] == [row(1, 1, 0)]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("apart", [0, 3600])
+def test_g1_31_unnamed_and_blank_markets_share_one_bucket(swap, apart):
+    tape = opened(Tape(), 0)
+    bodies = [{}, {"market_ticker": ""}]
+    for i, body in enumerate(bodies[::-1] if swap else bodies):
+        for k in range(2 + i):
+            tape.frame(10 + i * apart + k, {"type": "ticker", "sid": 9, "seq": i + 1, "msg": body})
+    r = quality_report(tape.rows, plan(7200))
+    counts = [(x["hour_ns"] // (3600 * S), x["duplicates"]) for x in r["other_frame_anomalies"][""]]
+    assert counts == ([(0, 1), (1, 2)] if apart else [(0, 3)]) and set(r["other_frame_anomalies"]) == {""}
+
+
+def test_g1_14_damage_ends_at_the_next_record_in_any_order():
+    tape = opened(Tape(), 0, markets=(M1,))
+    for t, seq in ((10, 2), (30, 3), (50, 4)):
+        tape.delta(t, seq, M1)
+    spans = [(31, 40), (5, 8), (11, 12), (None, None)]
+    damages = [{"name": str(i), "start_ns": None if a is None else a * S, "end_ns": None if b is None else b * S} for i, (a, b) in enumerate(spans)]
+    r = quality_report(tape.rows, plan(50, markets=(M1,)), damages[:3])
+    assert [(a, b) for state, cause, a, b in seconds(r) if cause == "damaged_segment"] == [(5, 10), (11, 30), (31, 50)]
+    assert quality_report(tape.rows, plan(50, markets=(M1,)), damages)["markets"][M1]["time_ns"]["valid"] == 0
+
+
+def broken_segment(root, at):
+    """写一段后崩溃且中部损坏，再次打开时移入 damaged/。"""
+    s = SegmentStore(root, environment="synthetic")
+    for i in range(4):
+        s.append({"kind": "ws_event", "received_at_ns": at + i})
+    s.flush()
+    path = s._path
+    for x in (s._file, s.db, s._lock):
+        x.close()
+    lines = path.read_bytes().split(b"\n")
+    lines[2] = b"\0"
+    path.write_bytes(b"\n".join(lines))
+
+
+def one_segment(root, at):
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "ws_event", "received_at_ns": at})
+
+
+def test_g1_29_backup_boundary_excludes_damage_that_happens_later(tmp_path, monkeypatch):
+    """列出已封段之后、列出损坏段之前，录制器又封一段并留下一个损坏段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    broken_segment(root, 2)
+    one_segment(root, 10)
+    before = {p.name for p in (root / "damaged").iterdir()}
+    real, raced = evidence_module.SegmentReader, []
+
+    def racing(path):
+        reader = real(path)
+        reader.segments
+        if not raced:
+            raced.append(1)
+            one_segment(root, 20)
+            broken_segment(root, 21)
+            one_segment(root, 30)
+        return reader
+
+    monkeypatch.setattr(evidence_module, "SegmentReader", racing)
+    files = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert {k for k in files if k.startswith("damaged/")} == {f"damaged/{n}" for n in before} and sum(k.startswith("sealed/") for k in files) == 2
+    monkeypatch.undo()
+    restore(next((tmp_path / "b").glob("backup-*.json")), tmp_path / "r")
+    later = json.loads(backup(root, tmp_path / "b2").read_text())["files"]
+    assert sum(k.startswith("damaged/") for k in later) == 2 and sum(k.startswith("sealed/") for k in later) == 4
+
+
+def test_g1_29_damage_after_missing_segments_is_not_mistaken_for_a_race(tmp_path):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    one_segment(root, 2)
+    broken_segment(root, 3)
+    one_segment(root, 10)
+    for name in SegmentReader(root).segments[1:]:
+        (root / "sealed" / f"{name}.jsonl").unlink()
+    (root / "manifest.sqlite3").unlink()
+    with sqlite3.connect(root / "manifest.sqlite3") as db:
+        db.executescript(SCHEMA)
+    with pytest.raises(StoreFailed, match="其间的段缺失"):
+        verify_evidence(root)
+
+
+def orphan(root, n, tail=b'{"half', records=1):
+    """崩溃留下的未封段：若干完整记录加半行，随后由下一次启动接管。返回原件名与内容。"""
+    s = SegmentStore(root, environment="synthetic")
+    for i in range(records):
+        s.append({"kind": "note", "raw": f"r{n}-{i}", "received_at_ns": n})
+    if not records:
+        s._open_segment()
+    s.flush()
+    path = s._path
+    s._file.close(), s.db.close(), s._lock.close()
+    with open(path, "ab") as f:
+        f.write(tail)
+    return path.name, path.read_bytes()
+
+
+def fresh_manifest(root, rebuilt=True):
+    """清单丢失；rebuilt 时像早期版本那样只补回段，不补接管登记。"""
+    (root / "manifest.sqlite3").unlink()
+    with sqlite3.connect(root / "manifest.sqlite3") as db:
+        db.executescript(SCHEMA)
+    if rebuilt:
+        s = SegmentStore.__new__(SegmentStore)
+        s.root, s.db = root, sqlite3.connect(root / "manifest.sqlite3", isolation_level=None)
+        s.rebuild_manifest()
+        s.db.close()
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_g1_50_surviving_original_of_a_lost_segment_is_never_dropped(tmp_path, rebuilt):
+    """B 的封段与清单都丢失，只剩接管原件，其首序号恰等于 A 之后：备份拒绝，原件不动；重新启动由原件封回同一段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2, records=2)
+    SegmentStore(root, environment="synthetic").close()
+    a, b = SegmentReader(root).segments
+    kept = (root / "sealed" / f"{b}.jsonl").read_bytes()
+    (root / "sealed" / f"{b}.jsonl").unlink()
+    fresh_manifest(root, rebuilt)
+    with pytest.raises(StoreFailed, match="原件须保留"):
+        backup(root, tmp_path / "bad")
+    assert (root / "adopted" / name).read_bytes() == data
+    for _ in range(2):  # 重启幂等
+        SegmentStore(root, environment="synthetic").close()
+        assert SegmentReader(root).segments == [a, b] and (root / "sealed" / f"{b}.jsonl").read_bytes() == kept
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "adopted" / name).read_bytes() == data and SegmentReader(tmp_path / "back").segments == [a, b]
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_g1_50_original_without_records_is_kept_as_evidence(tmp_path, rebuilt):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2, records=0)
+    SegmentStore(root, environment="synthetic").close()
+    fresh_manifest(root, rebuilt)
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "adopted" / name).read_bytes() == data
+    for _ in range(2):
+        with SegmentStore(tmp_path / "back", environment="synthetic") as s:
+            assert s.db.execute("SELECT original, segment_sha256 FROM adoptions").fetchall() == [(name, None)]
+
+
+def test_g1_50_adoption_during_the_backup_is_left_for_the_next_one(tmp_path, monkeypatch):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2)
+    real, raced = evidence_module.SegmentReader, []
+
+    def racing(path):
+        reader = real(path)
+        if not raced:
+            raced.append(1)
+            SegmentStore(root, environment="synthetic").close()  # 列出已封段之后才接管
+        return reader
+
+    monkeypatch.setattr(evidence_module, "SegmentReader", racing)
+    files = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert raced and not any(k.startswith("adopted/") for k in files) and sum(k.startswith("sealed/") for k in files) == 1
+    monkeypatch.undo()
+    later = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert later[f"adopted/{name}"] == sha256(data) and sum(k.startswith("sealed/") for k in later) == 2
+
+
+def spoil_line(path, n, by=b"\0"):
+    lines = path.read_bytes().split(b"\n")
+    lines[n] = by
+    path.write_bytes(b"\n".join(lines))
+
+
+@pytest.mark.parametrize("line", [0, 1, 2, 3], ids=["段头", "首条", "中间", "末条"])
+@pytest.mark.parametrize("sealed", [True, False], ids=["段在", "段失"])
+def test_g1_55_original_damaged_after_adoption_never_yields_another_segment(tmp_path, line, sealed):
+    """三条记录加半行，接管后原件再受损，清单又丢失。完整的段在则以段为准，不增加缺口；不在则隔离并标出缺口。两次重启结果相同。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, _ = orphan(root, 5, records=3)
+    SegmentStore(root, environment="synthetic").close()
+    a, b = SegmentReader(root).segments
+    spoil_line(root / "adopted" / name, line)
+    data = (root / "adopted" / name).read_bytes()
+    if not sealed:
+        (root / "sealed" / f"{b}.jsonl").unlink()
+    fresh_manifest(root)
+    with pytest.raises(StoreFailed, match="原件须保留"):
+        backup(root, tmp_path / "bad")
+    assert (root / "adopted" / name).read_bytes() == data
+    for _ in range(2):
+        with SegmentStore(root, environment="synthetic") as s:
+            assert [d[:2] for d in s.damages] == [(name, sha256(data))] and s._seq == (4 if sealed else 1)
+        assert SegmentReader(root).segments == ([a, b] if sealed else [a]) and (root / "damaged" / name).read_bytes() == data and not list((root / "adopted").iterdir())
+    spans = SegmentReader(root).damaged_spans()
+    assert spans == ([] if sealed else [{"name": name, "start_ns": 5, "end_ns": spans[0]["end_ns"]}])
+    one_segment(root, 9)
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "damaged" / name).read_bytes() == data and SegmentReader(tmp_path / "back").damaged_spans() == spans
+    seqs = [r["ingest_seq"] for r in SegmentReader(tmp_path / "back").records()]
+    assert seqs == list(range(len(seqs)))
+
+
+def test_g1_55_original_whose_sequence_is_already_taken_is_set_aside(tmp_path):
+    """段与清单丢失后，早期版本没有补登，新记录已占用同样的序号。原件完好也不得再封出重叠的段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 5, records=2)
+    SegmentStore(root, environment="synthetic").close()
+    b = SegmentReader(root).segments[1]
+    (root / "sealed" / f"{b}.jsonl").unlink()
+    held = (root / "adopted" / name).rename(tmp_path / name)
+    fresh_manifest(root)
+    one_segment(root, 9)
+    held.rename(root / "adopted" / name)
+    for _ in range(2):
+        SegmentStore(root, environment="synthetic").close()
+        assert len(SegmentReader(root).segments) == 2 and (root / "damaged" / name).read_bytes() == data
+    assert [d["name"] for d in SegmentReader(root).damaged_spans()] == [name]
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+
+
+def test_g1_55_whole_bad_line_present_at_adoption_still_matches_its_segment(tmp_path):
+    """接管时就带着一整行坏数据、其后没有完好记录：段在则照常登记，备份照常通过。"""
+    root = tmp_path / "d"
+    name, data = orphan(root, 5, tail=b"BAD\n", records=2)
+    SegmentStore(root, environment="synthetic").close()
+    fresh_manifest(root)
+    backup(root, tmp_path / "bak")
+    SegmentStore(root, environment="synthetic").close()
+    assert (root / "adopted" / name).read_bytes() == data and SegmentReader(root).damaged_spans() == []

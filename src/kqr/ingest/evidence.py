@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, read_regular
+from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, adopted_segment, read_regular
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -61,6 +61,33 @@ class Evidence:
     unregistered: list[str]  # 已封但尚未登记的段：封段与登记之间中断，或列目录时刚封好。下次启动会接管
 
 
+def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str], following: int) -> set[str]:
+    """录制期间核对时，列出能证明在快照之后才产生的接管与损坏文件，不属于本次快照。证明不了的一律纳入或拒绝。
+
+    文件名含其首个采集序号。序号越过最后一个已封段，说明中间还有段：目录里确有新段，是刚刚写入的；没有，则是段缺失。
+    接管原件另按内容判断：先发布封段才移入 adopted/，因此有效前缀对应的段必在目录中。在快照内即属快照，刚出现即在其后，
+    两处都没有就是段已丢失，原件是唯一幸存的一份。没有完整记录的原件不对应任何段，恰在末尾时照常纳入。
+    """
+    late, now = set(), None
+    for n in sorted(x for x in unregistered if member_ok(f"{part}/{x}")):
+        first, segment = int(n.removesuffix(".jsonl").rsplit("-", 1)[1]), None
+        if part == "adopted":
+            segment, _, torn = adopted_segment(read_regular(root / part / n))
+            if segment in reader.segments:
+                continue
+            if torn and segment is None:
+                raise StoreFailed(f"接管原件 {n} 已受损，无法核对；原件须保留")
+        if segment is None and first <= following:
+            continue
+        now = {p.stem for p in (root / "sealed").glob("*.jsonl")} if now is None else now
+        if segment is not None and segment not in now:
+            raise StoreFailed(f"接管原件 {n} 的有效内容没有对应的已封段，段已缺失；原件须保留")
+        if first > following and now == set(reader.segments):
+            raise StoreFailed(f"{part} 中的文件晚于最后一个已封段，其间的段缺失")
+        late.add(n)
+    return late
+
+
 def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
     """返回本次快照应有的完整文件集合；缺一件即失败。
 
@@ -91,7 +118,7 @@ def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
         present = {p.name for p in (root / part).iterdir()}
         if lost := sorted(set(known[part]) - present):
             raise StoreFailed(f"{part} 中登记的原文件缺失: {lost[0]}")
-        for name in sorted(present):
+        for name in sorted(present - _beyond(root, reader, part, present - set(known[part]), following)):
             if not member_ok(f"{part}/{name}"):
                 raise StoreFailed(f"{part} 中有不属于本系统的文件: {name[:40]}，请先移走")
             data = read_regular(root / part / name)

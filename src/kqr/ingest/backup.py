@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from kqr.core.canonical import digest, sha256
@@ -37,21 +38,22 @@ def _write(target: Path, data: bytes, expected: str) -> None:
         raise StoreFailed(f"写入后读回不符: {target.name[:12]}")
 
 
-def _copy(source: Path, target: Path, expected: str) -> None:
-    """目标已存在且相同则跳过，不同则报错。"""
+def _copy(source: Path, target: Path, expected: str) -> bool:
+    """目标已存在且相同则跳过，不同则报错。返回是否真的写了一份。"""
     data = read_regular(source)
     if sha256(data) != expected:
         raise StoreFailed(f"源文件 {source.name[:12]} 摘要不符")
     if os.path.lexists(target):
         if sha256(read_regular(target)) != expected:
             raise StoreFailed(f"备份中已有同名但内容不同的文件 {target.name[:12]}")
-        return
+        return False
     tmp = target.with_name(f"{uuid.uuid4()}.tmp")
     try:
         _write(tmp, data, expected)
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
+    return True
 
 
 def _apart(a: Path, b: Path) -> None:
@@ -60,8 +62,11 @@ def _apart(a: Path, b: Path) -> None:
         raise ValueError("数据目录与备份目录不能相互包含")
 
 
-def backup(root: Path, dest: Path) -> Path:
-    """增量备份。返回本次目录清单的路径。源目录缺证据时不写目录清单。"""
+def backup(root: Path, dest: Path, member: Callable[[str, bool, float, float], None] = lambda *_: None) -> Path:
+    """增量备份。返回本次目录清单的路径。源目录缺证据时不写目录清单。
+
+    每处理完一个成员即调用 member(名称, 是否真的复制, 开始, 结束)，时刻取自 time.monotonic()，供计量使用。
+    """
     root, dest = Path(root), Path(dest)
     _apart(root, dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -81,7 +86,8 @@ def backup(root: Path, dest: Path) -> Path:
         _sync(db)
         evidence = verify_evidence(root, db)
         for name, expected in evidence.files.items():
-            _copy(root / name, dest / name, expected)
+            began = time.monotonic()
+            member(name, _copy(root / name, dest / name, expected), began, time.monotonic())
         for part in NAMES:
             _sync(dest / part)
         catalog = {"format": FORMAT, "manifest": db.name, "manifest_sha256": sha256(read_regular(db)), "files": evidence.files, "unsealed": evidence.reader.unsealed}

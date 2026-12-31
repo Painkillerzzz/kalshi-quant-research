@@ -1,0 +1,123 @@
+"""基准自身的核对：期望值独立于被测代码，任何一处算错都必须被发现。"""
+
+import copy
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import bench_pipeline as bench  # noqa: E402
+
+from kqr.build import build  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def day(tmp_path_factory):
+    root = tmp_path_factory.mktemp("bench") / "d"
+    made = bench.generate(root, 12_000, 4096, check_every=1800, fault_every=300)
+    return made, bench.observed(build(root, made["plan"])), root
+
+
+def test_g1_14_rebuild_matches_the_independent_ledger(day):
+    made, actual, _ = day
+    assert bench.mismatches(made["expected"], actual) == []
+    f = made["faults"]
+    assert f["copies_quarantined"] > 0 and f["injected"][0] > f["judgeable"][0] > 0 and f["injected"][1] > f["judgeable"][1] > 0
+    e = made["expected"]
+    assert set(e["anomalies"]) >= {"", "SYN-OUT", "SYN-W03"} and set(e["batches"].values()) == {"usable", "incomplete"} and list(e["catalog"].values()).count(False) == 1
+    assert e["trade_evidence"] > e["trades"] > 0 and e["trade_conflicts"] > 0 and all(sum(v[i] for v in e["rest"].values()) for i in range(3))
+
+
+def _swap_markets(a):
+    a["anomalies"]["SYN-W03"], a["anomalies"]["SYN-OUT"] = a["anomalies"]["SYN-OUT"], a["anomalies"]["SYN-W03"]
+
+
+def _move_hour(a):
+    hours = a["anomalies"]["SYN-W03"]
+    hours["0"] = hours.pop(next(iter(hours)))
+
+
+def _double(a):
+    a["trades"] *= 2
+
+
+@pytest.mark.parametrize("spoil", [
+    _swap_markets, _move_hour, _double,
+    lambda a: a.update(trades=0, trades_sha256=bench.digest([])),
+    lambda a: a["valid"]["SYN-W00"][0].__setitem__(0, a["valid"]["SYN-W00"][0][0] + 1),
+    lambda a: a["valid"].pop("SYN-B00-a"),
+    lambda a: a["rest"]["SYN-W00"].reverse(),
+    lambda a: a["catalog"].update({"SYNA-0": False}),
+    lambda a: a["observations"]["KNYC"].__setitem__(1, 288),
+])  # fmt: skip
+def test_g1_14_any_wrong_output_is_noticed(day, spoil):
+    made, actual, _ = day
+    actual = copy.deepcopy(actual)
+    spoil(actual)
+    assert bench.mismatches(made["expected"], actual)
+
+
+def test_g1_30_out_of_order_stream_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "listings", lambda: iter([(9000, bench._text("/x", {}), []), (25, bench._text("/x", {}), [])]))
+    with pytest.raises(AssertionError, match="时间倒退"):
+        bench.generate(tmp_path / "d", 3000, 4096, check_every=1800)
+
+
+def test_g1_29_boundary_check_notices_a_swapped_member(tmp_path):
+    root = tmp_path / "d"
+    bench.generate(root, 3000, 4096, check_every=1800)
+    order = [f"sealed/{x}.jsonl" for x in bench.SegmentReader(root).segments]
+    files = bench.boundary(root, dict.fromkeys(order[:200]))
+    assert [k for k in files if k.startswith("sealed/")] == order[:200] and bench.mismatches({"f": files}, {"f": files}) == []
+    swapped = {**{k: v for k, v in files.items() if k != order[5]}, order[300]: order[300][7:-6]}
+    assert len(swapped) == len(files) and bench.mismatches({"f": bench.boundary(root, swapped)}, {"f": swapped})
+
+
+def test_g1_34_published_segments_and_records_match_the_directory(day):
+    """登记清单、关闭时的隐式封段都要计入；空封、漏收与崩溃不得计入。"""
+    made, _, root = day
+    segments = {p.stem: p.read_bytes().count(b"\n") - 1 for p in (root / "sealed").iterdir()}
+    names = [n for n, _ in made["published"]]
+    assert sorted(names) == sorted(segments) and all(segments.values())
+    w = made["writer"]
+    damaged = sum(p.read_bytes().count(b"\n") - 1 for p in (root / "damaged").iterdir())
+    assert w["records_written"] == sum(segments.values()) + damaged == made["records"] + damaged == w["alone"]["records"]
+    assert w["alone"]["busy_s"] <= w["wall_s"]
+
+
+def test_g1_35_absent_checks_never_pass(day):
+    """没有一次备份成功，或最后一次备份已含全部段，都要得到明确结论。"""
+    made, _, root = day
+    assert bench.verdict(dict.fromkeys(bench.REQUIRED, True))[1] == 0
+    for k in bench.REQUIRED:
+        lines, code = bench.verdict({x: True for x in bench.REQUIRED if x != k})
+        assert code == 1 and f"MISSING {k}" in lines
+    checks, _ = bench.live_copies(root.parent, made["published"], [{"code": 1}, {"code": 1}])
+    lines, code = bench.verdict(checks)
+    assert code == 1 and checks["边界核对能发现换掉的成员"] and lines[1].startswith("FAIL") and lines[2].startswith("MISSING")
+
+
+def test_g1_51_only_real_copying_counts_as_overlap(day, monkeypatch):
+    """全部命中、或只在写目录清单时封段，重叠为零；真正复制中发布的才计入。"""
+    made, _, root = day
+    monkeypatch.setattr(bench, "run", lambda *a: {"build_sha256": "x"})
+    monkeypatch.setattr(bench, "assemble", lambda *a: None)
+    monkeypatch.setattr(bench, "boundary", lambda root, files: dict(files))
+    monkeypatch.setattr(bench, "members", lambda path: {})
+    base = {"code": 0, "path": "x", "from": 0.0, "to": 10.0}
+    cases = [({"copies": [], "reused": 9}, 5.0, False), ({"copies": [(1.0, 2.0)], "reused": 0}, 9.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 2.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 3.5, True)]
+    for extra, at, want in cases:
+        checks, _ = bench.live_copies(root.parent, [("s", at)], [{**base, **extra}])
+        assert checks["边录制边备份：均成功，复制期间有新段封存"] is want
+
+
+def test_g1_51_backup_reports_what_it_really_copied(day, tmp_path):
+    from kqr.ingest.backup import backup
+
+    root, seen = day[2], []
+    for _ in range(2):
+        backup(root, tmp_path / "b", lambda *a: seen.append(a))
+    half = len(seen) // 2
+    assert [a[0] for a in seen[:half]] == [a[0] for a in seen[half:]] and all(a[1] for a in seen[:half]) and not any(a[1] for a in seen[half:])
+    assert all(a[2] <= a[3] for a in seen)
