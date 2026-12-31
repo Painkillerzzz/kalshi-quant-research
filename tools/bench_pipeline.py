@@ -14,6 +14,7 @@ import heapq
 import itertools
 import json
 import logging
+import lzma
 import os
 import subprocess
 import sys
@@ -30,8 +31,8 @@ from kqr.build import build  # noqa: E402
 from kqr.core.canonical import digest, sha256  # noqa: E402
 from kqr.external import gfs, weather  # noqa: E402
 from kqr.external.capture import register_plan  # noqa: E402
-from kqr.ingest import backup as backup_module  # noqa: E402
 from kqr.ingest.backup import backup, restore  # noqa: E402
+from kqr.ingest.live import Compactor  # noqa: E402
 from kqr.ingest.segments import SegmentReader, SegmentStore  # noqa: E402
 from kqr.ingest.ws import record_all  # noqa: E402
 from kqr.standard.continuity import Continuity, rebuild  # noqa: E402
@@ -265,7 +266,16 @@ class Metered(SegmentStore):
         return out
 
 
-def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = MIN, fault_every: int = 5000, live: LiveBackups | None = None) -> dict:
+def written_bytes(root: Path) -> int:
+    total = 0
+    for d in ("sealed", "damaged", "blobs"):
+        for p in (root / d).iterdir():
+            with contextlib.suppress(FileNotFoundError):  # 压缩可能恰好换下原文
+                total += p.stat().st_size
+    return total
+
+
+def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = MIN, fault_every: int = 5000, live: LiveBackups | None = None, chores=lambda: None) -> dict:
     """写出一整天，并返回计划、期望值与写入端的停顿。"""
     rate = deltas / DAY / 3
     quarters = [(q * 15 * MIN, (q + 1) * 15 * MIN, [f"SYN-B{q:02}-{k}" for k in "ab"]) for q in range(96)]
@@ -297,6 +307,7 @@ def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = M
         busy = live is not None and t >= DAY / 2
         if busy and segment % 100 == 0:
             live.poll()
+            chores()
         if rec is None:
             ledger.add(now[0], entries, stored=False)  # 这一帧没有收到，写入端没有动作
             continue
@@ -342,7 +353,7 @@ def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = M
     writer = {("with_backup" if k else "alone"): {**quantiles(v), "records": records[k], "busy_s": round(sum(v), 2), "records_per_busy_s": int(records[k] / sum(v))} for k, v in pauses.items() if v}
     writer |= {"records_written": written[0], "wall_s": round(wall, 2), "records_per_wall_s": int(written[0] / wall)}
     return {"plan": plan, "expected": ledger.expected(plan), "faults": ledger.faults(), "records": store._seq, "writer": writer, "published": published,
-            "bytes": sum(p.stat().st_size for d in ("sealed", "damaged", "blobs") for p in (root / d).iterdir())}  # fmt: skip
+            "bytes": written_bytes(root)}  # fmt: skip
 
 
 # ---- 独立期望 ----
@@ -495,24 +506,39 @@ def mismatches(expected: dict, actual: dict) -> list[str]:
 # ---- 备份边界 ----
 
 
+def originals(root: Path) -> dict[str, tuple[Path, bytes]]:
+    """{段名: (文件, 原文)}。压缩段在此另写一遍还原规则，不用被测的读取代码；每份存放都按段名核对，两种并存时都查。"""
+    out = {}
+    for p in sorted((root / "sealed").iterdir()):
+        name, data = p.name.partition(".")[0], p.read_bytes()
+        if p.name.endswith(".jsonl.xz"):
+            head, *lines = lzma.decompress(data).split(b"\n")
+            assert head == b'{"encoding":"sealed-xz/1"}'
+            empty = b'"raw_sha256":""}'
+            data = b"\n".join(x.removesuffix(empty) + b'"raw_sha256":"%s"}' % sha256(json.loads(x)["raw"]).encode() if x.endswith(empty) else x for x in lines)
+        elif data == b'{"kind":"header","format":"requires:sealed-xz/1"}\n':
+            continue  # 供早期版本识别的标记，不是段
+        assert sha256(data) == name, p.name
+        out.setdefault(name, (p, data))
+    return out
+
+
 def boundary(root: Path, files: dict) -> dict:
     """以备份中最后一个段为界，由最终目录独立推出应有的成员：该段及之前的全部段、此前的损坏段，以及它们引用的对象。
 
     恰在边界之后产生的损坏段可有可无：备份列目录时它可能刚好出现。
     """
-    order = [(json.loads(p.read_bytes().split(b"\n", 2)[1])["ingest_seq"], p) for p in (root / "sealed").iterdir()]
-    order = [p for _, p in sorted(order)]
+    order = sorted((json.loads(data.split(b"\n", 2)[1])["ingest_seq"], name, data) for name, (_, data) in originals(root).items())
     count = sum(k.startswith("sealed/") for k in files)
-    chosen = order[:count]
-    following = json.loads(chosen[-1].read_bytes().splitlines()[-1])["ingest_seq"] + 1
+    chosen = [(f"sealed/{name}.jsonl", data) for _, name, data in order[:count]]
+    following = json.loads(chosen[-1][1].splitlines()[-1])["ingest_seq"] + 1
     for p in (root / "damaged").iterdir():
         first = int(p.stem.rsplit("-", 1)[1])
         if first < following or first == following and f"damaged/{p.name}" in files:
-            chosen.append(p)
+            chosen.append((f"damaged/{p.name}", p.read_bytes()))
     out = {}
-    for p in chosen:
-        data = p.read_bytes()
-        out[f"{p.parent.name}/{p.name}"] = sha256(data)
+    for member, data in chosen:
+        out[member] = sha256(data)
         for line in data.splitlines():
             if b'"blob_sha256"' in line:
                 name = json.loads(line)["blob_sha256"]
@@ -524,8 +550,10 @@ def assemble(root: Path, target: Path, files: dict) -> None:
     """不经备份代码，直接由最终目录拼出同一边界的数据目录；清单由段文件重建。"""
     for d in ("open", "sealed", "adopted", "damaged", "blobs"):
         (target / d).mkdir(parents=True)
+    stored = originals(root)
     for name in files:
-        os.link(root / name, target / name)
+        source = stored[name[7:-6]][0] if name.startswith("sealed/") else root / name
+        os.link(source, target / source.relative_to(root))
     SegmentStore(target, environment="synthetic").close()
 
 
@@ -649,15 +677,18 @@ def stage(name: str, work: Path, arg: int) -> dict:
         (work / f"observed-{target}.json").write_text(json.dumps(observed(r)))
         out = {"build_sha256": r["build_sha256"], "coverage_ppm": r["quality"]["total"]["coverage_ppm"], "trades": r["counts"]["trades"]}
     elif name == "backup_live":
-        copying, original = [], backup_module._copy
+        copies, reused = [], 0
 
-        def timed(*a):
-            copying.append(time.monotonic())
-            original(*a)
+        def member(name, copied, began, ended):
+            nonlocal reused
+            if copied:
+                copies.append((began, ended))
+            else:
+                reused += 1
 
-        backup_module._copy = timed
-        path = backup(work / "d", work / "live")
-        out = {"path": str(path), "copy_from": min(copying), "copy_to": time.monotonic()}
+        began_at = time.monotonic()
+        path = backup(work / "d", work / "live", member)
+        out = {"path": str(path), "from": began_at, "to": time.monotonic(), "copies": copies, "reused": reused}
     elif name.startswith("backup"):
         out = {"path": str(backup(work / "d", work / "b"))}
     elif name == "restore":
@@ -707,11 +738,17 @@ def live_copies(work: Path, published: list, copies: list[dict]) -> tuple[dict, 
     """边录制边备份的各项核对。没有一次成功时只给出失败项，依赖备份结果的项留待判为未完成。"""
     checks, root = {}, work / "d"
     good = [c for c in copies if c["code"] == 0]
-    during = [sum(c["copy_from"] <= t <= c["copy_to"] for _, t in published) for c in good]
-    print("backup_while_recording", json.dumps({"runs": len(copies), "failed": len(copies) - len(good), "segments_sealed_while_copying": during, "copy_s": [round(c["copy_to"] - c["copy_from"], 2) for c in good]}), flush=True)
-    checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and max(during) > 0
+    # 只有真正写成员的那几段时间里发布的段才算重叠；核对证据、命中已有成员、写目录清单时发布的都不算
+    during = [sum(any(x <= t <= y for x, y in c["copies"]) for _, t in published) for c in good]
+    whole = [sum(c["from"] <= t <= c["to"] for _, t in published) for c in good]
+    print("backup_while_recording", json.dumps({
+        "runs": len(copies), "failed": len(copies) - len(good), "backup_s": [round(c["to"] - c["from"], 2) for c in good], "copy_s": [round(sum(y - x for x, y in c["copies"]), 2) for c in good],
+        "copied": [len(c["copies"]) for c in good], "reused": [c["reused"] for c in good], "sealed_during_backup": whole, "sealed_while_copying": during,
+    }), flush=True)  # fmt: skip
+    checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and sum(during) > 0
     # 取除最后一段外的边界，总有一段在界外可供替换，不受最后一次备份是否已含全部段影响。数量不变、换掉一个成员，核对必须失败
     order = [f"sealed/{n}.jsonl" for n in SegmentReader(root).segments]
+    print("stored", json.dumps({x: len(list((root / "sealed").glob(f"*{x}"))) for x in (".jsonl", ".jsonl.xz")}), flush=True)
     inner = boundary(root, dict.fromkeys(order[:-1]))
     swapped = {**{k: v for k, v in inner.items() if k != order[0]}, order[-1]: order[-1][7:-6]}
     checks["边界核对能发现换掉的成员"] = len(swapped) == len(inner) and not mismatches({"files": boundary(root, inner)}, {"files": inner}) and bool(mismatches({"files": boundary(root, swapped)}, {"files": swapped}))
@@ -731,6 +768,7 @@ def main() -> int:
     p.add_argument("--blob-kib", type=int, default=256)
     p.add_argument("--differences", type=int, default=20_000)
     p.add_argument("--stops", type=int, default=20, help="停采次数")
+    p.add_argument("--compact", action="store_true", help="录制期间同时压缩已封段，与录制入口相同")
     p.add_argument("--stage", help=argparse.SUPPRESS)
     p.add_argument("--work", type=Path, help=argparse.SUPPRESS)
     a = p.parse_args()
@@ -741,13 +779,19 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="kqr-pipeline-") as d:
         work, began = Path(d), time.perf_counter()
         busy = LiveBackups(work)
-        made = generate(work / "d", a.deltas, a.blob_kib << 10, live=busy)
-        copies = busy.finish()
+        compactor = Compactor(work / "d")
+        try:
+            made = generate(work / "d", a.deltas, a.blob_kib << 10, live=busy, chores=compactor.ensure if a.compact else lambda: None)
+            copies = busy.finish()
+        finally:
+            compactor.stop()
+        if a.compact and not list((work / "d" / "sealed").glob("*.jsonl.xz")):
+            raise SystemExit("压缩进程没有压缩任何段，本次运行不能说明边录边压")
         (work / "plan.json").write_text(json.dumps(made["plan"]))
         expected = json.loads(json.dumps(made["expected"]))
         shown = {k: made[k] for k in ("records", "faults", "writer")}
         print("load", json.dumps({**shown, "segments": len(made["published"]), "bytes_mib": made["bytes"] >> 20, "wall_s": round(time.perf_counter() - began, 1)}), flush=True)
-        checks["登记的封段与目录逐段相符"] = sorted(n for n, _ in made["published"]) == sorted(x.stem for x in (work / "d" / "sealed").iterdir())
+        checks["登记的封段与目录逐段相符"] = sorted(n for n, _ in made["published"]) == sorted(originals(work / "d"))
         found, differing = live_copies(work, made["published"], copies)
         checks |= found
         problems += differing

@@ -441,6 +441,33 @@ def test_low_disk_space_only_reminds(tmp_path, keys, monkeypatch, capsys):
     assert [x["alert"] for x in notices(capsys)] == ["disk_low", "disk_low"]  # 同一次不足只提醒一次
 
 
+def test_g1_46_compactor_that_cannot_start_never_disturbs_recording(tmp_path, keys, monkeypatch, capsys):
+    """首次就拉不起来，其后也一直拉不起来：两路各自始终是同一条连接，序号继续前进，只告警一次。"""
+    import kqr.ingest.live as mod
+
+    ex, tries = Exchange(), []
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))
+
+    def refuse(*a, **k):
+        tries.append(1)
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(mod.subprocess, "Popen", refuse)
+    monkeypatch.setattr(mod.Compactor, "_wait", lambda self: 0.0)  # 每轮都再试
+
+    async def steps(live):
+        live._chores = mod.Compactor(live.store.root).ensure
+        await until(lambda: len(tries) >= 5)
+        before = live.store._seq
+        await until(lambda: live.store._seq > before + 5 and len(tries) >= 10)
+        assert not any(t.done() for *_, t in live.lanes.values())
+
+    root = live_run(tmp_path, keys, ex, steps)
+    assert opened(root) == ["SYNB-1#a", "SYNB-1#b"] and [x["alert"] for x in notices(capsys)].count("compactor_unavailable") == 1
+    seqs = [r["ingest_seq"] for r in SegmentReader(root).records()]
+    assert seqs == list(range(len(seqs)))
+
+
 def full_error(kind):
     if kind == "sqlite_full":
         e = sqlite3.OperationalError("database or disk is full")
@@ -527,7 +554,7 @@ def test_full_disk_waits_then_resumes_in_the_same_directory(tmp_path, keys, monk
     assert disk_notices(capsys) == ["disk_full", "disk_recovered", "feed_recovered"] and state["runs"] == 2 and state["waits"] == 3
     rows = list(SegmentReader(root).records())
     assert [r["ingest_seq"] for r in rows] == list(range(len(rows))) and state["kept"]
-    stored = {json.loads(x)["ingest_seq"]: x for name in SegmentReader(root).segments for x in load_segment(root, name)[1].decode().splitlines()[1:]}
+    stored = {json.loads(x)["ingest_seq"]: x for name in SegmentReader(root).segments for x in load_segment(root, name).decode().splitlines()[1:]}
     assert state["kept"].items() <= stored.items()
     (event,) = [r for r in rows if r["kind"] == "storage_event"]
     opens = [r for r in rows if r["kind"] == "ws_open"]

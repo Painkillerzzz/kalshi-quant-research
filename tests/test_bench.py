@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_pipeline as bench  # noqa: E402
 
+import kqr.ingest.compact as bench_compact  # noqa: E402
 from kqr.build import build  # noqa: E402
 
 
@@ -96,3 +97,69 @@ def test_g1_35_absent_checks_never_pass(day):
     checks, _ = bench.live_copies(root.parent, made["published"], [{"code": 1}, {"code": 1}])
     lines, code = bench.verdict(checks)
     assert code == 1 and checks["边界核对能发现换掉的成员"] and lines[1].startswith("FAIL") and lines[2].startswith("MISSING")
+
+
+def test_g1_51_only_real_copying_counts_as_overlap(day, monkeypatch):
+    """全部命中、或只在写目录清单时封段，重叠为零；真正复制中发布的才计入。"""
+    made, _, root = day
+    monkeypatch.setattr(bench, "run", lambda *a: {"build_sha256": "x"})
+    monkeypatch.setattr(bench, "assemble", lambda *a: None)
+    monkeypatch.setattr(bench, "boundary", lambda root, files: dict(files))
+    monkeypatch.setattr(bench, "members", lambda path: {})
+    base = {"code": 0, "path": "x", "from": 0.0, "to": 10.0}
+    cases = [({"copies": [], "reused": 9}, 5.0, False), ({"copies": [(1.0, 2.0)], "reused": 0}, 9.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 2.5, False), ({"copies": [(1.0, 2.0), (3.0, 4.0)], "reused": 0}, 3.5, True)]
+    for extra, at, want in cases:
+        checks, _ = bench.live_copies(root.parent, [("s", at)], [{**base, **extra}])
+        assert checks["边录制边备份：均成功，复制期间有新段封存"] is want
+
+
+def test_g1_51_backup_reports_what_it_really_copied(day, tmp_path):
+    from kqr.ingest.backup import backup
+
+    root, seen = day[2], []
+    for _ in range(2):
+        backup(root, tmp_path / "b", lambda *a: seen.append(a))
+    half = len(seen) // 2
+    assert [a[0] for a in seen[:half]] == [a[0] for a in seen[half:]] and all(a[1] for a in seen[:half]) and not any(a[1] for a in seen[half:])
+    assert all(a[2] <= a[3] for a in seen)
+
+
+@pytest.mark.parametrize("form", ["plain", "packed", "mixed", "both"])
+@pytest.mark.parametrize("objects", [True, False])
+def test_g1_45_backup_metering_and_boundary_for_every_form_of_storage(tmp_path, monkeypatch, form, objects):
+    """纯原文、纯压缩、混合、两种并存，有无二进制对象：真正的成员复制都有起止时刻，重复备份记为零次，边界按原文核对，换掉成员必败。"""
+    from test_compact import PLAN, fill
+
+    root = tmp_path / "d"
+    fill(root, 12, objects=objects)
+    order = bench.SegmentReader(root).segments
+    keep = {n: (root / "sealed" / f"{n}.jsonl").read_bytes() for n in order}
+    for n in order[: {"plain": 0, "mixed": 6}.get(form, len(order))]:
+        bench_compact.compact_segment(root, n)
+        if form == "both":
+            (root / "sealed" / f"{n}.jsonl").write_bytes(keep[n])
+    first, second = (bench.stage("backup_live", tmp_path, 0) for _ in range(2))
+    files = bench.members(first["path"])
+    assert len(first["copies"]) == len(files) and first["reused"] == 0 and all(first["from"] <= a <= b <= first["to"] for a, b in first["copies"])
+    assert second["copies"] == [] and second["reused"] == len(files) and bench.members(second["path"]) == files
+    assert bench.boundary(root, files) == files and {k[7:-6] for k in files if k.startswith("sealed/")} == set(order)
+    monkeypatch.setattr(bench, "run", lambda *a: {"build_sha256": "x"})
+    middle = sum(first["copies"][3]) / 2
+    checks, problems = bench.live_copies(tmp_path, [("s", middle)], [{**first, "code": 0}, {**second, "code": 0}])
+    assert all(checks.values()) and problems == [] and len(checks) == 4
+    assert build(tmp_path / "same_boundary", PLAN) == build(root, PLAN)
+
+
+def test_g1_45_boundary_reads_packed_segments_independently(tmp_path):
+    from test_compact import fill
+
+    from kqr.ingest.segments import pack
+
+    root = fill(tmp_path / "d")
+    bench_compact.compact(root, set())
+    path = next((root / "sealed").glob("*.xz"))
+    good = bench.originals(root)[path.name.partition(".")[0]][1]
+    path.chmod(0o600)
+    path.write_bytes(pack(good.replace(b"SYN", b"SYX", 1)))
+    with pytest.raises(AssertionError):
+        bench.originals(root)

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, read_regular, segment_names
+from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, adopted_segment, read_regular, segment_names
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -62,14 +62,25 @@ class Evidence:
 
 
 def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str], following: int) -> set[str]:
-    """录制期间核对时，列出已封段之后才产生的接管与损坏文件，不属于本次快照。
+    """录制期间核对时，列出能证明在快照之后才产生的接管与损坏文件，不属于本次快照。证明不了的一律纳入或拒绝。
 
     文件名含其首个采集序号。序号越过最后一个已封段，说明中间还有段：目录里确有新段，是刚刚写入的；没有，则是段缺失。
+    接管原件另按内容判断：先发布封段才移入 adopted/，因此有效前缀对应的段必在目录中。在快照内即属快照，刚出现即在其后，
+    两处都没有就是段已丢失，原件是唯一幸存的一份。没有完整记录的原件不对应任何段，恰在末尾时照常纳入。
     """
-    limit = following + (part == "damaged")  # 损坏段的序号会被其后的段重新使用，恰在末尾时尚无后续，照常纳入
-    late = {n for n in unregistered if member_ok(f"{part}/{n}") and int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) >= limit}
-    if any(int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) > following for n in late) and segment_names(root) == set(reader.segments):
-        raise StoreFailed(f"{part} 中的文件晚于最后一个已封段，其间的段缺失")
+    late, now = set(), None
+    for n in sorted(x for x in unregistered if member_ok(f"{part}/{x}")):
+        first, segment = int(n.removesuffix(".jsonl").rsplit("-", 1)[1]), None
+        if part == "adopted" and (segment := adopted_segment(read_regular(root / part / n))[0]) in reader.segments:
+            continue
+        if segment is None and first <= following:
+            continue
+        now = segment_names(root) if now is None else now
+        if segment is not None and segment not in now:
+            raise StoreFailed(f"接管原件 {n} 的有效内容没有对应的已封段，段已缺失；原件须保留")
+        if first > following and now == set(reader.segments):
+            raise StoreFailed(f"{part} 中的文件晚于最后一个已封段，其间的段缺失")
+        late.add(n)
     return late
 
 

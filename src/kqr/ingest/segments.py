@@ -8,6 +8,8 @@
 
 import contextlib
 import fcntl
+import hashlib
+import io
 import json
 import lzma
 import os
@@ -62,36 +64,67 @@ def read_regular(path: Path) -> bytes:
 
 # 已封段的压缩存放。段内容与段名都不变：段名仍是原文摘要，解压后必须逐字节还原，否则拒读
 PLAIN, PACKED = ".jsonl", ".jsonl.xz"
+ENCODING = "sealed-xz/1"
 PACKED_HEAD = b'{"encoding":"sealed-xz/1"}\n'
-_DIGEST_TAIL = re.compile(rb'"raw_sha256":"[0-9a-f]{64}"\}\Z')
-_EMPTY_TAIL = b'"raw_sha256":""}'
+_DIGEST_TAIL = re.compile(rb'"raw_sha256":"[0-9a-f]{64}"\}\n?\Z')
+_EMPTY_TAIL = b'"raw_sha256":""}\n'
+# 目录里一旦有压缩段就放这一份标记。早期版本不认识压缩段，清单丢失时会把目录当成空的，从零号重新写起；
+# 它们会把标记当成段读，见到不认识的格式即报错退出。本版本一律忽略它
+MARKER = b'{"kind":"header","format":"requires:sealed-xz/1"}\n'
+MARKER_NAME = sha256(MARKER)
 
 
 def pack(content: bytes) -> bytes:
-    """每条记录的 raw_sha256 可由 raw 算出，又几乎不可压缩，因此留空存放。"""
-    lines = [_DIGEST_TAIL.sub(_EMPTY_TAIL, x) for x in content.split(b"\n")]
-    return lzma.compress(PACKED_HEAD + b"\n".join(lines), preset=3)
+    """每条记录的 raw_sha256 可由 raw 算出，又几乎不可压缩，因此留空存放。逐行送入，不另外持有整段的副本。"""
+    c = lzma.LZMACompressor(preset=3)
+    out = [c.compress(PACKED_HEAD)]
+    for line in io.BytesIO(content):
+        out.append(c.compress(_DIGEST_TAIL.sub(_EMPTY_TAIL, line) if line.endswith(b"\n") else line))
+    return b"".join([*out, c.flush()])
 
 
-def unpack(stored: bytes) -> tuple[bytes, list[dict]]:
-    """返回 (原文, 各行)。是否还原正确由调用方以段名核对。"""
+def _unpacked(stored: bytes, parse: bool):
+    """逐行还原，给出 (原文行, 解析结果或 None)。是否还原正确由调用方以段名核对。"""
     try:
-        head, *lines = lzma.decompress(stored).split(b"\n")
-        if head + b"\n" != PACKED_HEAD or lines.pop() != b"":
-            raise ValueError
-        rows = [json.loads(x) for x in lines]
-        for i, line in enumerate(lines):
-            if line.endswith(_EMPTY_TAIL):
-                rows[i]["raw_sha256"] = digest = sha256(rows[i]["raw"])
-                lines[i] = line[:-2] + digest.encode() + b'"}'
+        with lzma.open(io.BytesIO(stored)) as lines:
+            if lines.readline() != PACKED_HEAD:
+                raise ValueError
+            for line in lines:
+                row = None
+                if line.endswith(_EMPTY_TAIL):
+                    row = json.loads(line)
+                    row["raw_sha256"] = digest = sha256(row["raw"])
+                    line = line[:-3] + digest.encode() + b'"}\n'
+                elif parse:
+                    row = json.loads(line)
+                yield line, row
     except (lzma.LZMAError, EOFError, ValueError, KeyError, TypeError, AttributeError):
         raise StoreFailed("压缩段无法还原") from None
-    return b"".join(x + b"\n" for x in lines), rows
+
+
+def unpack(stored: bytes) -> bytes:
+    return b"".join(line for line, _ in _unpacked(stored, False))
+
+
+def restores(stored: bytes, name: str) -> bool:
+    """压缩内容能否还原出该段。逐行核对，不持有原文。"""
+    h = hashlib.sha256()
+    try:
+        for line, _ in _unpacked(stored, False):
+            h.update(line)
+    except StoreFailed:
+        return False
+    return h.hexdigest() == name
 
 
 def segment_names(root: Path) -> set[str]:
     """已封段的名称，不论如何存放。压缩替换的瞬间两种会同时存在。"""
-    return {p.name.partition(".")[0] for suffix in (PLAIN, PACKED) for p in (root / "sealed").glob(f"*{suffix}")}
+    return {p.name.partition(".")[0] for suffix in (PLAIN, PACKED) for p in (root / "sealed").glob(f"*{suffix}")} - {MARKER_NAME}
+
+
+def has_segment(root: Path, name: str) -> bool:
+    """只看两个可能的位置，不列目录。"""
+    return any(os.path.lexists(root / "sealed" / f"{name}{suffix}") for suffix in (PLAIN, PACKED))
 
 
 def open_segment(root: Path, name: str):
@@ -105,15 +138,48 @@ def open_segment(root: Path, name: str):
             raise e from None
 
 
-def load_segment(root: Path, name: str) -> tuple[bytes, bytes, list[dict] | None, bool]:
-    """返回 (存放的字节, 原文, 各行或 None, 是否压缩)，原文已按段名核对。"""
+def stored_segment(root: Path, name: str) -> tuple[bytes, bool]:
+    """返回 (存放的字节, 是否压缩)，已按段名核对。"""
     f, packed = open_segment(root, name)
     with f:
         stored = f.read()
-    content, rows = unpack(stored) if packed else (stored, None)
+    if not (restores(stored, name) if packed else sha256(stored) == name):
+        raise StoreFailed(f"段文件 {name[:12]} 摘要不符或无法还原")
+    return stored, packed
+
+
+def load_segment(root: Path, name: str) -> bytes:
+    """原文，已按段名核对。"""
+    f, packed = open_segment(root, name)
+    with f:
+        stored = f.read()
+    content = unpack(stored) if packed else stored
     if sha256(content) != name:
         raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
-    return stored, content, rows, packed
+    return content
+
+
+def mark(root: Path) -> None:
+    """写下标记并落盘。须在删除第一份原文之前完成。"""
+    path = root / "sealed" / f"{MARKER_NAME}{PLAIN}"
+    if os.path.lexists(path):
+        if read_regular(path) != MARKER:
+            raise StoreFailed("压缩标记的内容不符")
+        return
+    tmp = path.with_name(f"{uuid.uuid4()}{PACKING}")
+    try:
+        with open(tmp, "xb", opener=private) as f:
+            f.write(MARKER)
+            f.flush()
+            sync(f.fileno())
+        os.chmod(tmp, 0o400)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    _fsync_dir(path.parent)
+
+
+PACKING = ".packing"  # 压缩进程的临时文件。与录制端的 .tmp 分开，后者启动时会清掉上次中断的残留
 
 
 def own_directory(path: Path) -> None:
@@ -180,6 +246,12 @@ def _valid_prefix(data: bytes) -> tuple[int, list[dict], int]:
         records.append(rec)
         end = nl + 1
     return end, records, sum(_parse(x) is not None for x in data[end:].split(b"\n")[:-1])
+
+
+def adopted_segment(data: bytes) -> tuple[str | None, int]:
+    """被接管原件的有效前缀所对应的段名，及其字节数。没有完整记录时不产生段，段名为空。"""
+    end, records, _ = _valid_prefix(data)
+    return sha256(data[:end]) if len(records) > 1 else None, end
 
 
 class SegmentStore:
@@ -259,7 +331,7 @@ class SegmentStore:
 
     def verify(self, name: str) -> None:
         """一个已封段仍可读，且内容与摘要相符。"""
-        load_segment(self.root, name)
+        stored_segment(self.root, name)
 
     def flush(self, *, unless_within_s: float = 0.0) -> None:
         """返回后，此前 append 的记录不会因进程或主机重启而丢失。
@@ -381,7 +453,7 @@ class SegmentStore:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
         for d in ("sealed", "blobs"):
             for tmp in (self.root / d).glob("*.tmp"):
-                tmp.unlink(missing_ok=True)  # 压缩进程可能同时在清理自己的临时文件
+                tmp.unlink(missing_ok=True)
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
@@ -419,13 +491,23 @@ class SegmentStore:
         if known - present:
             raise StoreFailed("清单引用的段文件缺失，须先从备份恢复")
         for name in sorted(present - known):
-            self._register(name, load_segment(self.root, name)[1])
+            self._register(name, load_segment(self.root, name))
 
     def _adopt_orphans(self) -> None:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
 
         段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
+        清单重建之后，由 adopted/ 中的原件补回登记；对应的段若已丢失，按同样的规则由原件重新封出，否则新记录会占用它的序号。
         """
+        for path in sorted((self.root / "adopted").glob("*.jsonl")):
+            if self.db.execute("SELECT 1 FROM adoptions WHERE original=?", (path.name,)).fetchone():
+                continue
+            data = path.read_bytes()
+            name, end = adopted_segment(data)
+            if name and not self.db.execute("SELECT 1 FROM raw_segments WHERE sha256=?", (name,)).fetchone():
+                self._publish(path, data[:end])
+            self.db.execute("INSERT INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
+
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
@@ -457,9 +539,21 @@ class SegmentStore:
 
 
 def _read_sealed(root: Path, name: str):
-    _, data, rows, _ = load_segment(root, name)
-    header, *body = rows or (json.loads(x) for x in data.splitlines())
-    del data
+    f, packed = open_segment(root, name)
+    with f:
+        stored = f.read()
+    if packed:  # 边还原边核对，只留解析结果，不同时持有原文
+        h, rows = hashlib.sha256(), []
+        for line, row in _unpacked(stored, True):
+            h.update(line)
+            rows.append(row)
+        found = h.hexdigest()
+    else:
+        found, rows = sha256(stored), (json.loads(x) for x in stored.splitlines())
+    if found != name:
+        raise StoreFailed(f"段文件 {name[:12]} 摘要不符")
+    header, *body = rows
+    del stored, rows
     if header.get("format") != FORMAT:
         raise StoreFailed(f"段文件 {name[:12]} 的格式为 {header.get('format')}，本版本只读 {FORMAT}")
     for i, rec in enumerate(body, 1):

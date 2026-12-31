@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+import kqr
 from kqr.catalog.markets import PageError, market_rows
 from kqr.core.canonical import utc_ns
 from kqr.core.durable import out_of_space
@@ -261,8 +262,8 @@ async def _until_signal(live: Live) -> None:
 class Compactor:
     """在独立的低优先级进程里压缩已封段，不占用录制进程。它启动不了或意外退出都不影响录制，隔一段时间再试，间隔逐次加倍。"""
 
-    def __init__(self, root: Path):
-        self.root, self.process = root, None
+    def __init__(self, root: Path, grace_s: float = 5.0):
+        self.root, self.process, self.grace_s = root, None, grace_s
         self._failures, self._retry_at, self._started, self._told = 0, 0.0, 0.0, float("-inf")
 
     def ensure(self) -> None:
@@ -278,7 +279,7 @@ class Compactor:
         if now < self._retry_at:
             return
         try:
-            self.process = subprocess.Popen([sys.executable, "-m", "kqr.ingest.compact", "--data-dir", str(self.root), "--watch"], stdin=subprocess.DEVNULL)
+            self.process = subprocess.Popen([sys.executable, "-m", "kqr.ingest.compact", "--data-dir", str(self.root), "--watch"], stdin=subprocess.DEVNULL, env={**os.environ, "PYTHONPATH": str(Path(kqr.__file__).parents[1])})
             self._started = now
         except Exception as e:  # 进程数、内存或文件句柄不足等
             self._failures += 1
@@ -294,11 +295,11 @@ class Compactor:
             _notice(alert, "", f"{reason}；录制不受影响，自动重试，期间数据不压缩")
 
     def stop(self) -> None:
-        """随时终止都安全：原文只在压缩结果核对并落盘之后才删除。至多等 5 秒，之后强杀。"""
+        """随时终止都安全：原文只在压缩结果核对并落盘之后才删除。至多等 grace_s 秒，之后强杀。"""
         if self.process:
             self.process.terminate()
             try:
-                self.process.wait(5)
+                self.process.wait(self.grace_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
