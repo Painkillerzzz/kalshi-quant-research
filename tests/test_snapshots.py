@@ -550,7 +550,8 @@ FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01}
 
 
 def window(rows):
-    return {"start_ns": rows[0]["received_at_ns"], "end_ns": rows[-1]["received_at_ns"] + 1}
+    times = [r["received_at_ns"] for r in rows]  # REST 响应在线程中计时、稍后才写入，首尾记录未必最早最晚
+    return {"start_ns": min(times), "end_ns": max(times) + 1}
 
 
 def test_b4_recorder_checks_periodically_and_spot_checks_share_the_store(tmp_path):

@@ -212,7 +212,10 @@ def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: st
     seen_cursors, previous = set(), set()
     while True:
         r = client.get(path, {**params, "cursor": cursor})
-        body = r.json()
+        try:
+            body = r.json()
+        except (ValueError, RecursionError):
+            raise PaginationError(f"{path} 响应不是完整的 JSON") from None
         if not isinstance(body, dict) or not isinstance(body.get(items), list):
             raise PaginationError(f"{path} 响应缺少 {items}")
         rows = body[items]
