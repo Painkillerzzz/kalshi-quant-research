@@ -25,6 +25,11 @@ def _instant(value, name: str) -> None:
         raise ValueError(f"{name} 须为整数纳秒")
 
 
+def _shape(value):
+    """键的类型结构。同一实体须一致，否则无法比较先后。"""
+    return tuple(map(_shape, value)) if type(value) is tuple else type(value)
+
+
 def _sortable(value) -> bool:
     return type(value) in (int, str) or (type(value) is tuple and all(map(_sortable, value)))
 
@@ -107,8 +112,11 @@ class _Step:
 
 class FactTable:
     def __init__(self, facts: Iterable[Fact]):
-        proven, self._unproven = {}, {}
+        proven, self._unproven, first = {}, {}, {}
         for f in facts:
+            known = first.setdefault(f.entity, f)
+            if _shape(known.order) != _shape(f.order):
+                raise ValueError(f"{f.entity} 的业务先后键模式不一致：{known.evidence_id} 与 {f.evidence_id}")
             (self._unproven if f.tier == "V3" else proven).setdefault(f.entity, []).append(f)
         self._latest, self._slots = {}, {}
         for entity, rows in proven.items():
