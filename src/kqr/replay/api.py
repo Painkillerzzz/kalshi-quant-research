@@ -31,6 +31,8 @@ def frozen(value):
 
 
 def _require_immutable(value) -> None:
+    if isinstance(value, Decimal) and not value.is_finite():
+        raise ValueError(f"{value} 不是有限数")
     if value is None or isinstance(value, (str, int, Decimal)):
         return
     if type(value) is tuple:
