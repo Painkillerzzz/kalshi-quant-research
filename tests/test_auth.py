@@ -200,6 +200,10 @@ class Exchange:
                 seq += 1
                 await ws.send(json.dumps(snapshot(seq, m)))
 
+    def subscribed(self):
+        """已发出盘口订阅的连接数。此时客户端必已记下 ws_open；握手完成时则未必。"""
+        return sum(c["cmd"] == "subscribe" and c["params"]["channels"] == ["orderbook_delta"] for c in self.commands)
+
     def list(self, *events):
         """(事件, [市场], 开盘偏移秒, 收盘偏移秒)"""
         now = time.time_ns()
@@ -405,7 +409,7 @@ def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, key
         assert not live.lanes["SYNB-1#a"][2].done()
         ex.refuse = lambda n: 307 if n == 2 else None
         ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60), ("SYNB-2", ["SYNB-2-T"], -60, 60))
-        await until(lambda: len(ex.shakes) == 3 and len(live.lanes) == 2)
+        await until(lambda: len(live.lanes) == 2 and ex.subscribed() == 2)
 
     root = live_run(tmp_path, keys, ex, steps, copies=1, retry_stopped_s=0.2)
     assert opened(root) == ["SYNB-1#a", "SYNB-2#a"]
@@ -463,7 +467,7 @@ def test_full_disk_waits_for_space_then_resumes_in_the_same_directory(tmp_path, 
         shakes = len(ex.shakes)
         task = asyncio.ensure_future(live.run())
         try:
-            await asyncio.wait([task, waiting := asyncio.ensure_future(until(lambda: len(ex.shakes) == shakes + 2 and len(ex.commands) >= 6 + 3 * shakes))], return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait([task, waiting := asyncio.ensure_future(until(lambda: ex.subscribed() == shakes + 2))], return_when=asyncio.FIRST_COMPLETED)
             if shakes == 0:
                 state["full"] = True
                 await asyncio.wait_for(task, 5)
@@ -540,7 +544,7 @@ def test_command_line_checks_then_records_until_terminated(tmp_path, keys, capsy
             assert len(ex.shakes) == 1 and not (tmp_path / "out").exists()
             env = {**os.environ, "PYTHONPATH": str(HERE.parent / "src")}
             proc = subprocess.Popen([sys.executable, "-B", "-m", "kqr.ingest.live", *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            await until(lambda: len(ex.shakes) == 3 and len(ex.commands) >= 6, 15)
+            await until(lambda: ex.subscribed() == 2, 15)
             proc.send_signal(signal.SIGTERM)
             out, err = await asyncio.to_thread(proc.communicate, None, 15)
             assert proc.returncode == 0 and err == "" and "开始录制" in out
