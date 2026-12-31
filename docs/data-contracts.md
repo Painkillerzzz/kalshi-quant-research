@@ -31,12 +31,19 @@
 | `source`、`environment`、`schema_version` | 来源、环境（`prod`/`demo`/`paper`/`synthetic`）、模式版本 |
 | `entity_key` | 实体键，例如市场 ticker、站点加指标 |
 | `event_time` | 来源声明的事件时间，可为空 |
-| `published_at` | 来源发布时间，可为空，附 `published_basis` |
-| `received_at` | 本机收到时刻 |
+| `published_at` | 来源声明的发布时间，可为空，不参与可见性计算 |
+| `complete_at` | 最后一个必需输入变为可读的时刻，未知时为空 |
+| `retrieval_mode` | `forward` 前向录制，`backfill` 历史回补 |
+| `received_at` | 前向录制的本机收到时刻；回补记录为空 |
+| `backfilled_at` | 回补的实际下载时刻；前向记录为空，不参与可见性计算 |
+| `publication_evidence` | 发布证据的种类、引用与保守延迟，V2 必填 |
+| `processed_at` | 本机处理完成时刻 |
 | `available_at` | 可供策略使用的时刻，见第 4 节 |
 | `visibility_tier` | `V1`、`V2`、`V3` |
 | `ingest_seq` | 单调采集序号 |
-| `connection_epoch`、`sid`、`source_seq` | 连接代次、订阅、源序号，REST 记录为空 |
+| `recorder_instance_id` | 录制进程每次启动生成的 UUID |
+| `connection_instance_id` | 每次建立连接生成的 UUID，跨进程、跨重启、跨并发连接唯一；REST 记录为空 |
+| `sid`、`source_seq` | 订阅与源序号，只在同一 `connection_instance_id` 内有意义，REST 记录为空 |
 | `raw_sha256`、`raw_ref` | 原文摘要与段内位置 |
 | `quality_flags` | 质量标志集合 |
 
@@ -44,19 +51,29 @@
 
 ## 4. 可见性
 
-```text
-available_at = max(published_at, received_at, processed_at)
-```
-
 | 档 | 条件 | `available_at` | 用途 |
 |---|---|---|---|
-| V1 实测 | 前向录制，本机时钟受监控 | 按上式 | 认证 |
-| V2 可证 | 历史回补，但有独立发布时间证据 | 发布时间 + 保守延迟，延迟写入清单 | 认证，单列报告 |
-| V3 未知 | 无法证明当时是否已发布 | 空 | 仅探索，查询默认不返回 |
+| V1 实测 | 前向录制，本机时钟受监控 | `max(complete_at, received_at, processed_at)`，`complete_at` 为空时省去首项 | 认证 |
+| V2 可证 | 历史回补，且有可核验的**可读**时间证据 | `complete_at + 保守延迟`，延迟大于零 | 认证，单列报告 |
+| V3 未知 | 其余全部 | 空 | 仅探索，查询默认不返回 |
+
+`complete_at` 是该事实**最后一个必需输入**变为可读的时刻。单文件事实即该文件；多文件批次取全部必需文件的最大值，缺一个则整批不可用。
+
+V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用最大值会让所有样本不可见；反过来，把下载时间改写成历史时刻则是伪造。因此下载时间只存 `backfilled_at`。
+
+**可接受的 V2 证据**：来源的发布日志或发布通知；独立第三方当时收到该对象的记录。
+
+**不足以单独支持 V2**：
+
+- 对象存储的 `Last-Modified`。分段上传时它是[发起时间](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html)，完整对象要到[上传完成](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)后才可读。
+- 报告正文或接口中的签发时间。它说明内容何时签发，不说明接口何时可取。
+- 模型初始化时间，以及按典型时延推算的发布时间。
+
+这些值可以保存，档位仍为 V3。
 
 查询接口只有一种：`as_of(entity, decision_time, max_age, min_tier)`，返回值、证据 ID 或缺失原因（`not_yet_available`、`stale`、`unknown_visibility`、`invalid_book`）。
 
-以下字段永不通过该接口返回，存放在单独的标签表：`result`、`expiration_value`、`settlement_value`、`settlement_ts`、最终 `volume`、最终 `open_interest`，以及回补得到的最终规则文本。
+以下字段永不通过该接口返回，存放在单独的标签表：`result`、`expiration_value`、`settlement_value`、`settlement_ts`、最终 `volume`、最终 `open_interest`，以及回补得到的最终定义。
 
 **不得回填的已知实例**：KXBTC15M 的 `floor_strike` 在开盘前不存在，规则文本只给出两个时间窗。历史接口返回的市场对象已带有该值。若把它当作创建时已知，就构成未来信息。
 
@@ -64,24 +81,50 @@ available_at = max(published_at, received_at, processed_at)
 
 | 数据 | 键 | 同键不同内容 |
 |---|---|---|
-| 逐笔 | `(source, trade_id)` | 冲突表，阻断该市场认证 |
-| 盘口增量 | `(connection_epoch, sid, source_seq)` | 冲突表，该订阅失效 |
-| 冗余连接对齐 | `(market, clock, side, price, delta)` 加同 `clock` 内序号，仅实时模式 | 视为一侧缺失，触发快照 |
-| 市场定义字段 | `(ticker, rule_fingerprint)` | 新版本，不覆盖 |
-| 市场易变字段 | `(ticker, received_at)` | 正常，按观测追加 |
+| 原始帧 | `(source, environment, connection_instance_id, sid, source_seq)` | 冲突表，该订阅失效 |
+| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 冲突表，阻断该市场认证 |
+| 逐笔证据 | `(逐笔事实键, raw_sha256, raw_ref)` | — |
+| 合约定义版本 | `(environment, ticker, definition_sha256)` | 不可能，内容即键 |
+| 合约观测 | `(environment, ticker, observed_at, ingest_seq)` | 正常，按时间追加 |
 | 外部数据 | `(entity, valid_time, run_id, revision)` | 冲突表 |
 
 绝不按价格、数量、时间去重。
 
-市场字段分三类：**定义**（规则、行权、时间、网格、支付、结算源）、**易变**（报价、量、持仓、状态）、**标签**（结果、结算值）。只有定义字段参与指纹。
+**连接命名空间。** 两条连接都从 `sid=1`、`source_seq=1` 开始是常态，不构成重复。旧连接的迟到帧带旧的 `connection_instance_id`，只写入原始层与隔离表，不进入当前簿。冗余连接之间可以用 `(market, clock, 同 clock 内次序)` 做**对齐比较**，但不据此删除任何一条原始帧。
 
-## 6. 合约版本
+**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比 `price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
 
-一个市场在生命周期内可有多个版本，每版记录首次与末次观测时刻。必填：
+## 6. 合约：定义、模板、观测
 
-`ticker`、`event_ticker`、`series_ticker`、`exchange_index`、`market_type`、`strike_type`、`floor_strike_raw`、`cap_strike_raw`、`strike_unit`、`open_time`、`close_time`、`can_close_early`、`latest_expiration_time`、`settlement_timer_seconds`、`price_ranges`、`count_step_e2`、`payout_model`、`settlement_source`、`station_or_index`、`observation_window`、`fee_version_id`、`rule_fingerprint`、`terms_url`、`terms_sha256`。
+三个概念分开保存，互不代替。
 
-`rule_fingerprint` 是定义字段规范化后的 SHA-256，规则文本先剔除日期与行权数字。结算源改变必然改变指纹。指纹首次出现时该品种进入 `needs_mapping`，人工确认映射后才供策略使用。
+| 对象 | 内容 | 何时新增 | 需要人工审批 |
+|---|---|---|---|
+| 定义版本 `contract_versions` | 某一时刻的完整定义，含时间、行权、网格、分片等动态字段 | 任一定义字段变化 | 否 |
+| 规则模板 `rule_templates` | 去掉动态值后的规则含义：规范化规则文本、结算源与优先级、站点或指数、观测窗、比较方式、支付方式 | 规则含义变化 | **是** |
+| 观测 `contract_observations` | 何时看到该 ticker 处于哪个定义版本 | 每次内容变化，另加周期性确认 | 否 |
+
+### 定义版本
+
+必填：`environment`、`ticker`、`event_ticker`、`series_ticker`、`exchange_index`、`market_type`、`strike_type`、`strike_status`（`pending` / `known`）、`floor_strike_raw`、`cap_strike_raw`、`strike_unit`、`open_time`、`close_time`、`can_close_early`、`latest_expiration_time`、`settlement_timer_seconds`、`price_ranges`、`count_step_e2`、`fee_version_id`、`template_fingerprint`、`terms_url`、`terms_sha256`。
+
+`definition_sha256` 是上述字段规范化 JSON 的摘要。报价、量、持仓、状态是**易变**字段，结果与结算值是**标签**字段，两类都不参与。
+
+同一 ticker 可以先后有多个定义版本，也可以回到旧版本。回到旧版本时不新增定义，只追加一条观测。
+
+### 规则模板
+
+`template_fingerprint` 是模板字段的摘要。规范化只替换**能在结构化字段中找到对应值**的日期、时间与行权数字，替换后仍残留的数字原样保留。因此未知的规则改动会产生新指纹，宁可多审一次，不会被悄悄抹平。
+
+审批以 `(environment, series_ticker, template_fingerprint)` 为单位：
+
+- 正常换期：动态值不同，模板相同，自动沿用已审批的映射。
+- 结算源、站点、观测窗、比较方式变化：新指纹，状态为 `needs_mapping`，审批前该品种不供策略使用，原始数据照录。
+- 各系列单独审批。不把一个城市的切换日期套到其他城市。
+
+### 按时点查询
+
+`contract_as_of(ticker, t)` 取 `available_at ≤ t` 的最后一条观测所指的定义。历史回补只能得到最终定义，这种观测为 V3，不能回答开盘前的状态。
 
 ## 7. 费率版本
 
@@ -94,7 +137,7 @@ available_at = max(published_at, received_at, processed_at)
 | 层 | 表 |
 |---|---|
 | 原始 | `raw_segments`（清单）、段文件 |
-| 标准 | `contract_versions`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
+| 标准 | `contract_versions`、`rule_templates`、`contract_observations`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`trade_evidence`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
 | 标签 | `settlements`、`settlement_corrections` |
 | 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
 
@@ -116,4 +159,4 @@ available_at = max(published_at, received_at, processed_at)
 | `maintenance` | 公告维护或交易暂停 | 单列 |
 | `not_open` | 未开盘或已收盘 | 否 |
 
-覆盖率为 `valid / (valid + gap + resync)`，同时报告分子与分母秒数。安静盘口属于 `valid`。持仓期间的 `gap` 保留仓位与风险，不删除样本。
+覆盖率为 `valid / (valid + gap + resync)`，同时报告分子与分母秒数。安静盘口属于 `valid`，前提是所在订阅的序号连续。`gap` 指没有可用连接或连续性已断，`resync` 指已重新订阅但本市场尚未收到新快照。二者起点是最后可证明连续点，见 [architecture.md](architecture.md) 第 5 节。持仓期间的 `gap` 保留仓位与风险，不删除样本。

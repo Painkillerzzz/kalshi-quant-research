@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "逐笔证据",
+  "type": "object",
+  "required": [
+    "venue",
+    "environment",
+    "trade_id",
+    "transport",
+    "raw_sha256",
+    "raw_ref",
+    "yes_price_e4",
+    "count_e2",
+    "taker_outcome_side",
+    "is_block_trade",
+    "trade_time_ms"
+  ],
+  "properties": {
+    "venue": {
+      "type": "string",
+      "minLength": 1
+    },
+    "environment": {
+      "enum": [
+        "prod",
+        "demo",
+        "paper",
+        "synthetic"
+      ]
+    },
+    "trade_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "transport": {
+      "enum": [
+        "rest",
+        "ws"
+      ]
+    },
+    "raw_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "raw_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "yes_price_e4": {
+      "type": "integer"
+    },
+    "count_e2": {
+      "type": "integer"
+    },
+    "taker_outcome_side": {
+      "enum": [
+        "yes",
+        "no"
+      ]
+    },
+    "is_block_trade": {
+      "type": "boolean"
+    },
+    "trade_time_ms": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": false
+}

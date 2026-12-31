@@ -9,13 +9,17 @@
     "entity_key",
     "event_time_ns",
     "published_at_ns",
-    "published_basis",
+    "retrieval_mode",
+    "complete_at_ns",
+    "publication_evidence",
     "received_at_ns",
+    "backfilled_at_ns",
     "processed_at_ns",
     "available_at_ns",
     "visibility_tier",
     "ingest_seq",
-    "connection_epoch",
+    "recorder_instance_id",
+    "connection_instance_id",
     "sid",
     "source_seq",
     "raw_sha256",
@@ -24,7 +28,8 @@
   ],
   "properties": {
     "source": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "environment": {
       "enum": [
@@ -35,10 +40,12 @@
       ]
     },
     "schema_version": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "entity_key": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "event_time_ns": {
       "type": [
@@ -54,16 +61,59 @@
       ],
       "description": "UTC 纳秒"
     },
-    "published_basis": {
+    "retrieval_mode": {
       "enum": [
-        "source_field",
-        "object_metadata",
-        "estimated",
-        "none"
+        "forward",
+        "backfill"
       ]
     },
+    "complete_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "publication_evidence": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "kind",
+        "ref",
+        "conservative_delay_ns"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "source_publication_log",
+            "third_party_receipt"
+          ]
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conservative_delay_ns": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "received_at_ns": {
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "UTC 纳秒"
+    },
+    "backfilled_at_ns": {
+      "type": [
+        "integer",
+        "null"
+      ],
       "description": "UTC 纳秒"
     },
     "processed_at_ns": {
@@ -87,11 +137,16 @@
     "ingest_seq": {
       "type": "integer"
     },
-    "connection_epoch": {
+    "recorder_instance_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+    },
+    "connection_instance_id": {
       "type": [
-        "integer",
+        "string",
         "null"
-      ]
+      ],
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
     },
     "sid": {
       "type": [
@@ -110,12 +165,14 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "raw_ref": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "quality_flags": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1
       },
       "uniqueItems": true
     }
@@ -126,19 +183,15 @@
       "if": {
         "properties": {
           "visibility_tier": {
-            "const": "V3"
+            "const": "V1"
           }
         }
       },
       "then": {
         "properties": {
-          "available_at_ns": {
-            "type": "null"
-          }
-        }
-      },
-      "else": {
-        "properties": {
+          "retrieval_mode": {
+            "const": "forward"
+          },
           "available_at_ns": {
             "type": "integer"
           }
@@ -155,14 +208,71 @@
       },
       "then": {
         "properties": {
-          "published_at_ns": {
+          "retrieval_mode": {
+            "const": "backfill"
+          },
+          "complete_at_ns": {
             "type": "integer"
           },
-          "published_basis": {
-            "enum": [
-              "source_field",
-              "object_metadata"
-            ]
+          "publication_evidence": {
+            "type": "object"
+          },
+          "available_at_ns": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "visibility_tier": {
+            "const": "V3"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "available_at_ns": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "retrieval_mode": {
+            "const": "forward"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "received_at_ns": {
+            "type": "integer"
+          },
+          "backfilled_at_ns": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "retrieval_mode": {
+            "const": "backfill"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "received_at_ns": {
+            "type": "null"
+          },
+          "backfilled_at_ns": {
+            "type": "integer"
           }
         }
       }

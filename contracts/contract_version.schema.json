@@ -1,8 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "合约版本",
+  "title": "合约定义版本",
   "type": "object",
   "required": [
+    "definition_sha256",
     "environment",
     "ticker",
     "event_ticker",
@@ -10,29 +11,27 @@
     "exchange_index",
     "market_type",
     "strike_type",
+    "strike_status",
     "floor_strike_raw",
     "cap_strike_raw",
     "strike_unit",
     "open_time",
     "close_time",
-    "latest_expiration_time",
     "can_close_early",
+    "latest_expiration_time",
     "settlement_timer_seconds",
     "price_ranges",
     "count_step_e2",
-    "payout_model",
-    "settlement_source",
-    "station_or_index",
-    "observation_window",
     "fee_version_id",
-    "rule_fingerprint",
+    "template_fingerprint",
     "terms_url",
-    "terms_sha256",
-    "mapping_status",
-    "first_observed_at_ns",
-    "last_observed_at_ns"
+    "terms_sha256"
   ],
   "properties": {
+    "definition_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "environment": {
       "enum": [
         "prod",
@@ -42,13 +41,16 @@
       ]
     },
     "ticker": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "event_ticker": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "series_ticker": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "exchange_index": {
       "type": "integer",
@@ -69,32 +71,44 @@
         "between"
       ]
     },
+    "strike_status": {
+      "enum": [
+        "pending",
+        "known"
+      ]
+    },
     "floor_strike_raw": {
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "minLength": 1
     },
     "cap_strike_raw": {
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "minLength": 1
     },
     "strike_unit": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "open_time": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "close_time": {
-      "type": "string"
-    },
-    "latest_expiration_time": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "can_close_early": {
       "type": "boolean"
+    },
+    "latest_expiration_time": {
+      "type": "string",
+      "minLength": 1
     },
     "settlement_timer_seconds": {
       "type": "integer"
@@ -130,51 +144,43 @@
       "type": "integer",
       "minimum": 1
     },
-    "payout_model": {
-      "enum": [
-        "binary_1usd",
-        "scalar",
-        "floor"
-      ]
-    },
-    "settlement_source": {
-      "type": "string"
-    },
-    "station_or_index": {
-      "type": "string"
-    },
-    "observation_window": {
-      "type": "string"
-    },
     "fee_version_id": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
-    "rule_fingerprint": {
+    "template_fingerprint": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
     "terms_url": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "terms_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
-    },
-    "mapping_status": {
-      "enum": [
-        "needs_mapping",
-        "mapped",
-        "blocked"
-      ]
-    },
-    "first_observed_at_ns": {
-      "type": "integer",
-      "description": "UTC 纳秒"
-    },
-    "last_observed_at_ns": {
-      "type": "integer",
-      "description": "UTC 纳秒"
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "strike_status": {
+            "const": "pending"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "floor_strike_raw": {
+            "type": "null"
+          },
+          "cap_strike_raw": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
 }

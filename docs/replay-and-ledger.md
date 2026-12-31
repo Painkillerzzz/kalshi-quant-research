@@ -50,12 +50,17 @@ net_fee        = trade_fee + rounding_fee - rebate
 
 `quadratic` 模型费：`k × multiplier × C × P × (1−P)`。
 
-| 项 | 状态 |
-|---|---|
-| taker `k = 0.07` | 与官方舍入文档的算例一致（1 张、价 0.055 → 0.00363825）。费表 PDF 本轮返回 429，未取得原文，**待验** |
-| maker 系数 | 仅二手来源，**待验**，首版不用 |
-| 每日/月度返佣计划 | 不建模，不计入收益 |
-| 历史费率 | 无生效区间证据时标 `scenario` |
+[2026-07-07 官方费表](https://kalshi.com/docs/kalshi-fee-schedule.pdf)第 1 页由 PM 核验，开发侧未能独立下载：
+
+| 项 | 值 | 状态 |
+|---|---|---|
+| taker `k` | 0.07，默认乘数 1 | PM 核验；与官方舍入文档算例一致（1 张、价 0.055 → 0.00363825） |
+| maker `k` | 0.0175，默认乘数 0 | PM 核验；首版不用 maker |
+| 系列乘数与类型 | 以 `/series`、`/series/fee_changes` 与事件覆盖为准 | KXBTC15M 与 KXHIGHNY 当前为 `quadratic`、乘数 1，实测 |
+| 2026-07-07 之前 | — | 无原文，标 `scenario`，不以现行费表认证旧收益 |
+| 特殊品种 | 费表中另列 | 逐系列确认后才标 `verified` |
+| 账户舍入精度 | 直接会员 0.0001，否则 0.01 | **待验**，须由账户类别或真实账单确认 |
+| 返佣计划 | 不建模，不计入收益 | — |
 
 ### 手算样例
 
@@ -82,7 +87,7 @@ net_fee        = trade_fee + rounding_fee - rebate
 
 ### 分录
 
-复式、只追加。科目：`cash_available`、`cash_reserved`、`position_cost`、`fees`、`settlement`、`realized_pnl`、`external_flow`、`adjustment`。每条分录带 `cause_id`（成交、结算、更正）与 `evidence_id`。更正用冲销加补记，不改旧行。现金按 `exchange_index` 分户。
+复式、只追加。科目：`cash_available`、`cash_reserved`、`position_cost`、`fees`、`settlement`、`realized_pnl`、`external_flow`、`adjustment`。每条分录带 `cause_id`（成交、结算、更正）与 `evidence_id`。更正用冲销加补记，不改旧行。现金与预留按 `(environment, subaccount, exchange_index)` 分户，权益汇总报告。首版 `subaccount` 固定为 0，其他值拒绝或隔离。分片号读自合约定义版本，不按类别推断（[依据](https://docs.kalshi.com/getting_started/balances.md)）。
 
 ### 预留
 

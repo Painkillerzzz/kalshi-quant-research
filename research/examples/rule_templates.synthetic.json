@@ -1,0 +1,75 @@
+[
+  {
+    "environment": "synthetic",
+    "series_ticker": "SYNBTC15M",
+    "template_fingerprint": "f2cec1270c5c6268df774c7c01da5a3bc62305b445e8a7f37dadade692ddb90e",
+    "normalized_rule": "average of 60s of BRTI before {close_time} is at least average of 60s of BRTI before {open_time}",
+    "settlement_sources": [
+      "CF Benchmarks"
+    ],
+    "station_or_index": "BRTI",
+    "observation_window": "60s average ending at close_time",
+    "comparison": "greater_or_equal",
+    "payout_model": "binary_1usd",
+    "mapping_status": "mapped"
+  },
+  {
+    "environment": "synthetic",
+    "series_ticker": "SYNHIGH",
+    "template_fingerprint": "0011b38fbf86427dbf32256e6fa64620bebad4e53d3c32d96bf6d4e70e7a51f9",
+    "normalized_rule": "maximum temperature at station for {market_day} is less than {cap} according to first settlement source",
+    "settlement_sources": [
+      "The Weather Company",
+      "National Weather Service"
+    ],
+    "station_or_index": "CLINYC",
+    "observation_window": "climate day, local standard time (assumed)",
+    "comparison": "less",
+    "payout_model": "binary_1usd",
+    "mapping_status": "mapped"
+  },
+  {
+    "environment": "synthetic",
+    "series_ticker": "SYNHIGH",
+    "template_fingerprint": "9fe2dcc18b7284fe4db9ed7270c91de1c8c8d592265768ef8ed8a8bc6b2ff629",
+    "normalized_rule": "maximum temperature at station for {market_day} is between {floor} and {cap} according to first settlement source",
+    "settlement_sources": [
+      "The Weather Company",
+      "National Weather Service"
+    ],
+    "station_or_index": "CLINYC",
+    "observation_window": "climate day, local standard time (assumed)",
+    "comparison": "between",
+    "payout_model": "binary_1usd",
+    "mapping_status": "mapped"
+  },
+  {
+    "environment": "synthetic",
+    "series_ticker": "SYNHIGH",
+    "template_fingerprint": "b1c7b36aa1f87b1bde68f8b4cf0fa6bd6955402a5bb874bdffc57cfdc9465420",
+    "normalized_rule": "maximum temperature at station for {market_day} is greater than {floor} according to first settlement source",
+    "settlement_sources": [
+      "The Weather Company",
+      "National Weather Service"
+    ],
+    "station_or_index": "CLINYC",
+    "observation_window": "climate day, local standard time (assumed)",
+    "comparison": "greater",
+    "payout_model": "binary_1usd",
+    "mapping_status": "mapped"
+  },
+  {
+    "environment": "synthetic",
+    "series_ticker": "SYNHIGH",
+    "template_fingerprint": "9bb4e2e4cbc2ad95d064c787c0599916e828a949e696692936a49056c655b8d9",
+    "normalized_rule": "maximum temperature at station for {market_day} is less than {cap} according to first settlement source",
+    "settlement_sources": [
+      "Synthetic Agency"
+    ],
+    "station_or_index": "CLINYC",
+    "observation_window": "climate day, local standard time (assumed)",
+    "comparison": "less",
+    "payout_model": "binary_1usd",
+    "mapping_status": "needs_mapping"
+  }
+]

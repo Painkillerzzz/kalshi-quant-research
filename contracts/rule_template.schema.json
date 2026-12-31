@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "规则模板",
+  "type": "object",
+  "required": [
+    "environment",
+    "series_ticker",
+    "template_fingerprint",
+    "normalized_rule",
+    "settlement_sources",
+    "station_or_index",
+    "observation_window",
+    "comparison",
+    "payout_model",
+    "mapping_status"
+  ],
+  "properties": {
+    "environment": {
+      "enum": [
+        "prod",
+        "demo",
+        "paper",
+        "synthetic"
+      ]
+    },
+    "series_ticker": {
+      "type": "string",
+      "minLength": 1
+    },
+    "template_fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "normalized_rule": {
+      "type": "string",
+      "minLength": 1
+    },
+    "settlement_sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "station_or_index": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observation_window": {
+      "type": "string",
+      "minLength": 1
+    },
+    "comparison": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payout_model": {
+      "enum": [
+        "binary_1usd",
+        "scalar",
+        "floor"
+      ]
+    },
+    "mapping_status": {
+      "enum": [
+        "needs_mapping",
+        "mapped",
+        "blocked"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,6 +1,6 @@
 [
   {
-    "market": "SYN-BTC15M-A",
+    "market": "SYN-M1",
     "start_ns": 1893509100000000000,
     "end_ns": 1893509700000000000,
     "state": "valid",
@@ -8,27 +8,59 @@
     "evidence_ref": "segment-0001"
   },
   {
-    "market": "SYN-BTC15M-A",
+    "market": "SYN-M1",
     "start_ns": 1893509700000000000,
-    "end_ns": 1893509703000000000,
+    "end_ns": 1893509720000000000,
     "state": "gap",
-    "cause": "seq_gap",
-    "evidence_ref": "segment-0001"
+    "cause": "process_killed",
+    "evidence_ref": "segment-0001:last-durable"
   },
   {
-    "market": "SYN-BTC15M-A",
-    "start_ns": 1893509703000000000,
-    "end_ns": 1893509704000000000,
+    "market": "SYN-M1",
+    "start_ns": 1893509720000000000,
+    "end_ns": 1893509740000000000,
     "state": "resync",
-    "cause": "seq_gap",
-    "evidence_ref": "segment-0001"
+    "cause": "awaiting_snapshot",
+    "evidence_ref": "segment-0002"
   },
   {
-    "market": "SYN-BTC15M-A",
-    "start_ns": 1893509704000000000,
+    "market": "SYN-M1",
+    "start_ns": 1893509740000000000,
     "end_ns": 1893510000000000000,
     "state": "valid",
     "cause": null,
+    "evidence_ref": "segment-0002:snapshot-SYN-M1"
+  },
+  {
+    "market": "SYN-M2",
+    "start_ns": 1893509100000000000,
+    "end_ns": 1893509700000000000,
+    "state": "valid",
+    "cause": null,
     "evidence_ref": "segment-0001"
+  },
+  {
+    "market": "SYN-M2",
+    "start_ns": 1893509700000000000,
+    "end_ns": 1893509720000000000,
+    "state": "gap",
+    "cause": "process_killed",
+    "evidence_ref": "segment-0001:last-durable"
+  },
+  {
+    "market": "SYN-M2",
+    "start_ns": 1893509720000000000,
+    "end_ns": 1893509760000000000,
+    "state": "resync",
+    "cause": "awaiting_snapshot",
+    "evidence_ref": "segment-0002"
+  },
+  {
+    "market": "SYN-M2",
+    "start_ns": 1893509760000000000,
+    "end_ns": 1893510000000000000,
+    "state": "valid",
+    "cause": null,
+    "evidence_ref": "segment-0002:snapshot-SYN-M2"
   }
 ]

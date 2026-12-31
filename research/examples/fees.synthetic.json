@@ -1,5 +1,5 @@
 {
-  "note": "价格 e4，数量 e2，金额 e6。coefficient 为十进制字符串，待官方费表原文确认。",
+  "note": "价格 e4，数量 e2，金额 e6。每个 case 为一单，累积器在 case 之间重置。taker 系数 0.07 见 2026-07-07 官方费表，由 PM 核验。",
   "cases": [
     {
       "id": "DOC-FCM",
@@ -104,6 +104,69 @@
           "rounding_e6": 75,
           "rebate_e6": 100,
           "cash_e6": -567300
+        }
+      ]
+    },
+    {
+      "id": "N14-order-1",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        }
+      ]
+    },
+    {
+      "id": "N14-order-2",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
+        }
+      ]
+    },
+    {
+      "id": "N14-order-3",
+      "coefficient": "0.07",
+      "multiplier": "1",
+      "precision_e6": 100,
+      "fills": [
+        {
+          "side": "buy",
+          "price_e4": 5500,
+          "count_e2": 100
+        }
+      ],
+      "expected": [
+        {
+          "trade_fee_e6": 17325,
+          "rounding_e6": 75,
+          "rebate_e6": 0,
+          "cash_e6": -567400
         }
       ]
     }

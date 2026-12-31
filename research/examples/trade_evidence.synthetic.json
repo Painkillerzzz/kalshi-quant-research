@@ -1,0 +1,41 @@
+[
+  {
+    "venue": "kalshi",
+    "environment": "synthetic",
+    "trade_id": "00000000-0000-4000-8000-000000000501",
+    "transport": "ws",
+    "raw_sha256": "e27a125297c754ffddd136023336679326971df0933128733456f8e49ce48323",
+    "raw_ref": "segment-0001:9",
+    "yes_price_e4": 5500,
+    "count_e2": 100,
+    "taker_outcome_side": "yes",
+    "is_block_trade": false,
+    "trade_time_ms": 1893509460000
+  },
+  {
+    "venue": "kalshi",
+    "environment": "synthetic",
+    "trade_id": "00000000-0000-4000-8000-000000000501",
+    "transport": "rest",
+    "raw_sha256": "b709858bf43b7981afbc702c6499a296bb45db1e788454ef4fc6fcce63e240b9",
+    "raw_ref": "segment-0003:0",
+    "yes_price_e4": 5500,
+    "count_e2": 100,
+    "taker_outcome_side": "yes",
+    "is_block_trade": false,
+    "trade_time_ms": 1893509460000
+  },
+  {
+    "venue": "kalshi",
+    "environment": "synthetic",
+    "trade_id": "00000000-0000-4000-8000-000000000502",
+    "transport": "ws",
+    "raw_sha256": "b2a00d684a571e6eac4d5f3a297db7fa47ebe20d3235832ac0954c1b13d15f21",
+    "raw_ref": "segment-0001:10",
+    "yes_price_e4": 5500,
+    "count_e2": 100,
+    "taker_outcome_side": "yes",
+    "is_block_trade": false,
+    "trade_time_ms": 1893509460000
+  }
+]
