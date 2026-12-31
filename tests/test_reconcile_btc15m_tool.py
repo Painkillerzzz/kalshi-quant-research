@@ -3,7 +3,7 @@
 import importlib.util
 import json
 import random
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -51,7 +51,7 @@ ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
 
 @pytest.fixture
 def check(tmp_path, run, capsys):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600):
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28):
         source = Source()
         for h in range(3):
             start = START + h * 3600
@@ -63,7 +63,9 @@ def check(tmp_path, run, capsys):  # noqa: F811
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
         before()
-        code = tool.main(["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / "c"), "--from", t(first), "--to", t(last), *args])
+        window = ["--from", t(first), "--to", t(last)]
+        with localcontext(prec=digits):  # 只有被测的工具在这个精度下运行
+            code = tool.main(["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / "c"), *window, *args])
         text = capsys.readouterr().out
         return code, json.loads(text) if text else None, text
 
@@ -251,6 +253,47 @@ def test_a_contract_without_a_usable_published_value_is_not_counted_as_compared(
     code, out, _ = check([{**a, **change}, *rest], *frozen)
     assert (code, out["contracts"], out["compared"], out["unusable"].popitem()[1]) == (3, 4, 3, 1)
     assert out["covers_every_quarter"] and not out["sample_complete"] and out["anomaly_denominator"] is None
+
+
+LONG = "0" * 30 + "1"
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+@pytest.mark.parametrize("digits", [6, 28, 60])
+def test_digits_beyond_the_cent_are_never_rounded_away(check, frozen, key, digits):
+    """超出默认计算精度的非零尾数也算超精度，与当时的 Decimal 精度无关。"""
+    a, *rest = (contract(e) for e in ENDS)
+    odd = {**a, key: f"{Decimal(str(a[key])):.2f}{LONG}"}
+    code, out, _ = check([odd, *rest], *frozen, digits=digits)
+    assert (code, out["compared"], out["unusable"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, {"unexpected_precision": 1}, False, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+def test_a_copy_with_a_long_tail_is_a_conflict(check, frozen, swap, key):
+    rows = [contract(e) for e in ENDS]
+    copy = lambda tail: [{**rows[0], key: f"{Decimal(str(rows[0][key])):.2f}{tail}"}]  # noqa: E731
+    pages = [rows, copy(LONG)]
+    code, out, _ = check(pages[::-1] if swap else pages, *frozen)
+    assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
+
+
+@pytest.mark.parametrize("digits", [6, 28])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+def test_trailing_zeros_do_not_make_another_value(check, digits, key):
+    rows = [contract(e) for e in ENDS]
+    code, out, _ = check([rows, [{**rows[0], key: f"{Decimal(str(rows[0][key])):.2f}{'0' * 40}"}]], digits=digits)
+    assert (code, out["anomaly_denominator"], out["skipped"]) == (0, 4, {})
+
+
+@pytest.mark.parametrize(("value", "text"), [
+    (None, ""), ("60000.00", "60000"), ("60000", "60000"), (60000, "60000"), ("0.10", "0.1"), (Decimal("60000.10" + LONG), "60000.10" + LONG), (Decimal("6E+4"), "60000"),
+    ("6E4", "6E4"), ("60000.", "60000."), (" 60000.10", " 60000.1"), ("x.0", "x"), (True, "True"),
+])  # fmt: skip
+def test_numbers_are_compared_as_text(value, text):
+    assert tool.number(value) == text
 
 
 @pytest.mark.parametrize("at", [FIRST - 10, FIRST + QUARTER - 10])

@@ -19,7 +19,7 @@ import hashlib
 import json
 import sys
 from collections import Counter
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -42,12 +42,12 @@ def second(text) -> int | None:
 
 
 def number(value) -> str:
-    """公布的数字，去掉无意义的末尾零；60000 与 60000.00 是同一个值。不是数字的保留原样，由复算判为不可用。"""
-    text = "" if value is None else str(value)
-    try:
-        return format(Decimal(text).normalize(), "f")
-    except InvalidOperation:
-        return text
+    """公布数字的原文，只去掉小数末尾的零；60000 与 60000.00 是同一个值。
+
+    按文本处理，不用 Decimal 运算：运算先舍入到上下文精度，超长的非零尾数会在核对之前消失。写法不合规的由复算判为不可用。
+    """
+    text = "" if value is None else format(value, "f") if isinstance(value, Decimal) else str(value)
+    return text.rstrip("0").rstrip(".") if text.partition(".")[2] else text
 
 
 def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
