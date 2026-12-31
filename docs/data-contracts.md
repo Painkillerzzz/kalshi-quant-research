@@ -159,6 +159,12 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 | 标签 | `settlements`、`settlement_corrections` |
 | 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
 
+标签表由 `src/kqr/catalog/settlements.py` 建立，`known_at` 返回某一刻为止收到的最后一条，只供记账、训练与评估，不经 `as_of`，不得进入策略特征。
+
+- 结果、最终值与到账时刻先后到达，各自从收到时起可知。补全缺项不算更正；结果、支付或最终值改变时 `revision` 加一，此前的行不变，更正即同一合约的后续修订。
+- 结果被撤回、同一帧键内容矛盾、内容无法辨认时，新增一条带 `reason` 的修订，其结果为空，直到再次收到有效结果。
+- 历史接口回补的为 V3，没有可知时刻，只经 `unproven` 列出；其到账时刻是来源所述，不是我方所知。
+
 私有成交 `fills` 与公开逐笔 `trades_public` 是两张表，没有联合视图。
 
 ## 9. 清单
