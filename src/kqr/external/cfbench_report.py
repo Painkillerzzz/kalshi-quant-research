@@ -43,12 +43,13 @@ def _tick(record: dict, msg: dict) -> Tick:
 
 
 def read(root: Path) -> Iterator[tuple[str, object]]:
-    """依次产出 ("open", 记录)、("tick", Tick)、("seq", (连接, 序号)) 与 ("unreadable", 记录)。"""
+    """依次产出 ("open" / "close" / "backlog", 记录)、("frame", 连接)、("tick", Tick)、("seq", (连接, 序号)) 与 ("unreadable", 记录)。"""
     for r in SegmentReader(root).records():
-        if r["kind"] == "ws_open":
-            yield "open", r
+        if r["kind"] in ("ws_open", "ws_close", "ws_backlog"):
+            yield r["kind"].removeprefix("ws_"), r
         if r["kind"] != "ws_frame":
             continue
+        yield "frame", r["connection_instance_id"]
         try:
             msg = loads(r["raw"])
             if whole(msg.get("seq")):
@@ -57,6 +58,42 @@ def read(root: Path) -> Iterator[tuple[str, object]]:
                 yield "tick", _tick(r, msg)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             yield "unreadable", r
+
+
+class _Lane:
+    """一路订阅跨连接的连续性。断口为上一个连接最后一个点到下一个连接第一个点的本机时间差。"""
+
+    def __init__(self):
+        self.connections, self.closed, self.seconds, self.breaks = 0, Counter(), set(), []
+        self.received, self.kept, self.counted, self.longest = 0, 0, 0, None
+        self.backlogs, self.behind_since, self.last = [], None, None  # last 为 (连接, 收到时刻)
+
+    def tick(self, x: Tick) -> None:
+        self.seconds.add(x.source_ms // SECOND_MS)
+        if self.last and self.last[0] != x.connection:
+            self.breaks.append((x.received_at_ns - self.last[1]) // 10**6)
+        self.last = x.connection, x.received_at_ns
+
+    def close(self, record: dict, kept: int) -> None:
+        self.closed[record["reason"]] += 1
+        if "frames" in record:
+            self.received, self.kept, self.counted = self.received + record["frames"], self.kept + kept, self.counted + 1
+            self.longest = max(self.longest or 0, record["longest_block_ms"])
+
+    def backlog(self, record: dict) -> None:
+        if record["state"] == "started":
+            self.behind_since = record["received_at_ns"]
+        elif self.behind_since is not None:
+            self.backlogs.append((record["received_at_ns"] - self.behind_since) // 10**6)
+            self.behind_since = None
+
+    def summary(self) -> dict:
+        unfinished = self.behind_since is not None
+        return {
+            "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(self.breaks),
+            "frames_received": self.received, "frames_kept": self.kept, "connections_uncounted": self.connections - self.counted, "longest_block_ms": self.longest,
+            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": int(unfinished), "backlog_ms": _spread(self.backlogs),
+        }  # fmt: skip
 
 
 def _spread(values: list[int]) -> dict:
@@ -87,11 +124,21 @@ def _quarters(values: dict[int, set[Fraction]], averages: dict[int, set[Fraction
 
 def report(root: Path, against: Path | None = None) -> dict:
     opened, last_seq, values, averages = {}, {}, {}, {}
+    lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), [], []
     n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, seq_gaps=0)
     for kind, x in read(root):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
+            lane = lane_of[x["connection_instance_id"]] = lanes.setdefault(x["subscription_id"], _Lane())
+            lane.connections += 1
+        elif kind == "frame":
+            frames[x] += 1
+        elif kind == "close":
+            if x["connection_instance_id"] in lane_of:
+                lane_of[x["connection_instance_id"]].close(x, frames[x["connection_instance_id"]])
+        elif kind == "backlog":
+            lanes.setdefault(x["subscription_id"], _Lane()).backlog(x)
         elif kind == "unreadable":
             n["unreadable"] += 1
         elif kind == "seq":
@@ -100,6 +147,8 @@ def report(root: Path, against: Path | None = None) -> dict:
             last_seq[connection] = seq
         else:
             n["ticks"] += 1
+            if x.connection in lane_of:
+                lane_of[x.connection].tick(x)
             if x.source_ms not in values:
                 n["off_grid"] += x.source_ms % SECOND_MS != 0
             values.setdefault(x.source_ms, set()).add(Fraction(x.value))  # 按数值比较：100.2 与 100.20 不是冲突
@@ -116,7 +165,7 @@ def report(root: Path, against: Path | None = None) -> dict:
         "connections": len(opened), **n, "distinct_times": len(values), "conflicts": sum(len(v) > 1 for v in values.values()),
         "first_ms": min(values, default=None), "last_ms": max(values, default=None), "missing_seconds": sum(g["seconds"] for g in gaps), "gaps": gaps[:MAX_GAPS],
         "decimals": dict(sorted(decimals.items())), "extra_fields": dict(sorted(extra.items())),
-        "source_to_exchange_ms": _spread(exchange), "source_to_local_ms": _spread(local), "quarter_average": _quarters(values, averages),
+        "source_to_exchange_ms": _spread(exchange), "source_to_local_ms": _spread(local), "quarter_average": _quarters(values, averages), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
     }  # fmt: skip
     if against:
         fast = {}

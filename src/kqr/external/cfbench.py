@@ -225,7 +225,7 @@ class IndexFeed:
         params = _subscription(self.channel)
         with self._local():
             note("ws_open", subscription=params, subscription_id=name)
-        reason = "cancelled"
+        reason, frames, longest = "cancelled", 0, 0.0
         try:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": params}))
             now = asyncio.get_running_loop().time
@@ -236,14 +236,16 @@ class IndexFeed:
                     raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
                 arrived = now()
                 watch.received(started, arrived - started - (self._busy - busy), timed_out=raw is None)
-                self._report_backlog(name, watch.blocked)
+                frames += raw is not None
                 with self._local():
+                    self._report_backlog(name, watch.blocked, note)
                     if raw is not None and self._take(raw, name, note):
                         watch.advanced(arrived)
                     if watch.silent > self.stall_s:
                         raise _Ended("stalled")
                     self.store.flush(unless_within_s=self.flush_interval_s)
                 watch.blocked += self._busy - busy
+                longest = max(longest, self._busy - busy)
         except ConnectionClosed as e:
             reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
             raise
@@ -253,7 +255,7 @@ class IndexFeed:
         finally:
             if not self.store.failed:
                 with self._local():
-                    note("ws_close", reason=reason)
+                    note("ws_close", reason=reason, frames=frames, longest_block_ms=round(longest * 1000))  # 帧数供离线核对收到与留存是否一致
                     self.store.flush()
 
     def _take(self, raw: str | bytes, name: str, note: Callable) -> bool:
@@ -272,12 +274,14 @@ class IndexFeed:
             _notice("capture_resumed", name, "已恢复")
         return True
 
-    def _report_backlog(self, name: str, blocked_s: float) -> None:
+    def _report_backlog(self, name: str, blocked_s: float, note: Callable) -> None:
         if blocked_s > self.stall_s and name not in self._behind:
             self._behind.add(name)
+            note("ws_backlog", subscription_id=name, state="started")
             _notice("capture_backlogged", name, "本机处理或写盘跟不上推送，连接保持")
         elif not blocked_s and name in self._behind:
             self._behind.discard(name)
+            note("ws_backlog", subscription_id=name, state="ended")
             _notice("capture_caught_up", name, "积压已读完")
 
 

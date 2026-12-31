@@ -295,6 +295,31 @@ def test_a_local_backlog_is_reported_but_never_mistaken_for_silence(tmp_path, mo
     assert "stalled" not in closings(tmp_path / "d") and spans[0] == pytest.approx(1990)
     assert all(len(got) >= len(plan) - 1 and got == [f[1] if isinstance(f, tuple) else f for f in plan[: len(got)]] for got in kept)
     assert sorted(a for a, _ in alerts(capsys)) == ["capture_backlogged"] * copies + ["capture_caught_up"] * copies
+    assert sorted((r["state"], r["subscription_id"]) for r in SegmentReader(tmp_path / "d").records() if r["kind"] == "ws_backlog") == [(s, n) for s in ("ended", "started") for n in ("BRTI#a", "BRTI#b")[:copies]]
+    for lane in report(tmp_path / "d")["lanes"].values():
+        assert lane["frames_received"] == lane["frames_kept"] > 0 and lane["longest_block_ms"] >= 10_000
+        assert (lane["backlogs"], lane["backlogs_unfinished"]) == (1, 0)
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_a_ten_minute_block_loses_nothing_that_had_arrived(tmp_path, monkeypatch, capsys, copies):
+    """单次阻塞 600 秒，其间每秒一点照常到达。恢复后逐帧读完，两路都不断开。库的心跳不在此模拟之内。"""
+    base = FROZEN - 1_000_000
+    plan = [(1 + i, tick(base + i * 1000)) for i in range(900)]
+    kept, _ = replay(tmp_path / "d", monkeypatch, [plan] * copies, disk_s=600, disk_until=2, copies=copies)
+    assert "stalled" not in closings(tmp_path / "d")
+    assert all(len(x) >= 899 and x == [f for _, f in plan[: len(x)]] for x in kept)
+    lanes = report(tmp_path / "d")["lanes"]
+    assert len(lanes) == copies and all(x["missing_seconds"] == 0 and x["breaks"] == 0 for x in lanes.values())
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize("pace_s", [0.02, 0.2, 1])
+def test_silence_behind_useless_frames_is_found_soon_after_the_disk_recovers(tmp_path, monkeypatch, capsys, pace_s, copies):
+    """最坏情形：对方只推旧帧，前 120 秒每次刷盘还卡 1 秒。读完积压后，至多再过一个停滞时限就断开。"""
+    plan = [(0, tick(FROZEN)), *((i * pace_s, tick(FROZEN - 1000)) for i in range(1, int(200 / pace_s)))]
+    _, spans = replay(tmp_path / "d", monkeypatch, [plan] * copies, disk_s=1, disk_until=120, copies=copies)
+    assert max(spans) <= 120 + 1 + 15.5 and "stalled" in closings(tmp_path / "d")
 
 
 @pytest.mark.parametrize(("disk_s", "latest"), [(0, 15.5), (0.05, 15.6), (10, 36)])
@@ -555,6 +580,37 @@ def test_report_compares_with_the_fast_channel(tmp_path, capsys):
     fast = store_of(tmp_path / "f", [(CLOSE + i * 200, tick(CLOSE + i * 200, "100.00" if i < 5 else "7", channel=CHANNEL_5HZ)) for i in range(8)])
     assert report_main(["--data-dir", str(slow), "--against", str(fast)]) == 0
     assert json.loads(capsys.readouterr().out)["against"] == {"common_times": 2, "equal": 1}
+
+
+def test_report_accounts_for_each_lane(tmp_path):
+    """断口、各路缺秒、收到与留存的帧数分路列出；没有记录帧数的旧数据不算作丢失。"""
+    t = CLOSE
+
+    def rows():
+        for lane, n, start, seconds, close in (("a", 0, 0, 3, {"reason": "stalled", "frames": 4, "longest_block_ms": 70}), ("a", 1, 9, 2, {"reason": "closed_1001"}), ("b", 2, 0, 11, None)):
+            base = {"source": "kalshi_ws", "connection_instance_id": f"c{n}"}
+            at = lambda s: (t + s * 1000 + 50) * 10**6  # noqa: E731
+            yield {**base, "kind": "ws_open", "subscription_id": f"BRTI#{lane}", "received_at_ns": at(start) - 10**9}
+            for s in range(start, start + seconds):
+                yield {**base, "kind": "ws_frame", "received_at_ns": at(s), "raw": json.dumps(tick(t + s * 1000, seq=s + 1))}
+            if n == 2:
+                yield {**base, "kind": "ws_backlog", "subscription_id": "BRTI#b", "state": "started", "received_at_ns": at(4)}
+                yield {**base, "kind": "ws_backlog", "subscription_id": "BRTI#b", "state": "ended", "received_at_ns": at(6)}
+                yield {**base, "kind": "ws_backlog", "subscription_id": "BRTI#b", "state": "started", "received_at_ns": at(8)}
+            if close:
+                yield {**base, "kind": "ws_close", "received_at_ns": at(start + seconds), **close}
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        for row in rows():
+            store.append(row)
+    r = report(tmp_path / "d")
+    assert r["missing_seconds"] == 0
+    assert r["lanes"] == {
+        "BRTI#a": {"connections": 2, "closed": {"closed_1001": 1, "stalled": 1}, "missing_seconds": 6, "breaks": 1, "break_ms": {"p50": 7000, "p95": 7000, "p99": 7000, "max": 7000},
+                   "frames_received": 4, "frames_kept": 3, "connections_uncounted": 1, "longest_block_ms": 70, "backlogs": 0, "backlogs_unfinished": 0, "backlog_ms": {}},
+        "BRTI#b": {"connections": 1, "closed": {}, "missing_seconds": 0, "breaks": 0, "break_ms": {},
+                   "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}},
+    }  # fmt: skip
 
 
 def test_report_on_an_empty_directory(tmp_path, capsys):
