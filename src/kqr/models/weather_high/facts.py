@@ -4,14 +4,18 @@ models 只依赖 core，所以这里不导入上游类型：合约为 kqr.catalo
 字段是否相符由测试用真实类型核对。
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
 
+from kqr.core.strict import strict
 from kqr.core.visibility import Answer
+from kqr.models.interface import Label as MarketLabel
 from kqr.models.interface import MarketTerms
 from kqr.models.weather_high import model as core
+from kqr.models.weather_high.buckets import bucket
 from kqr.models.weather_high.day import STATIONS, Station, civil_day, climate_day
 from kqr.models.weather_high.inputs import Obs, Run, to_f
 
@@ -20,6 +24,32 @@ class WeatherQuery(Protocol):
     def forecasts_as_of(self, environment: str, station: str, decision_time_ns: int, *, since_ns: int | None = None, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]: ...
 
     def observations_as_of(self, environment: str, station: str, start_ns: int, end_ns: int, decision_time_ns: int, *, min_tier: str = "V2") -> tuple[tuple[int, Answer], ...]: ...
+
+
+NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+@dataclass(frozen=True)
+@strict
+class Product:
+    """一种预报产品及其时效步长。误差分布随两者改变，训练与预测都只在同一产品内进行。"""
+
+    source: str
+    model: str
+    step_ns: int
+
+    def __post_init__(self):
+        if not NAME.fullmatch(self.source) or not NAME.fullmatch(self.model) or self.step_ns < 1:
+            raise ValueError("产品名称或步长不合法")
+
+    @property
+    def key(self) -> str:
+        return f"{self.source}:{self.model}:{self.step_ns}"
+
+    def made(self, run) -> bool:
+        """批次全部相邻时效的间隔都须等于声明的步长。只有一个时效时无从判断，按不符处理。"""
+        times = [v.valid_time_ns for v in run.values]
+        return (run.source, run.model) == (self.source, self.model) and {b - a for a, b in zip(times, times[1:])} == {self.step_ns}
 
 
 RULE_FIELDS = ("station", "standard_utc_offset_s", "unit", "day_boundary", "regime")  # 日最高温规则特有的结构
@@ -56,6 +86,8 @@ def event(answers: Sequence[Answer]) -> Event:
         raise Unsupported(f"站点 {rule.station} 不在首批，或标准时差不符")
     if day is None or rule.unit != "degF" or rule.day_boundary != "assumed_local_standard":
         raise Unsupported("观测日、单位或日界口径不受支持")
+    if len({c.definition.ticker for c in contracts}) != len(contracts):
+        raise Unsupported("同一市场列出多次")
     if any(c.definition.strike_status != "known" or c.comparison != c.definition.strike_type for c in contracts):
         raise Unsupported("行权价待定，或比较方式与行权类型不一致")
     terms = tuple(
@@ -65,10 +97,14 @@ def event(answers: Sequence[Answer]) -> Event:
     return Event(environment, series, ticker, station, date.fromisoformat(day), rule.regime, terms)
 
 
-def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, *, min_tier: str = "V2", max_step_ns: int = 3 * core.HOUR) -> core.Features | core.Absent:  # fmt: skip
-    """max_step_ns 只排除更粗的步长，不能证明批次步长一致。"""
+def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2") -> core.Features | core.Absent:  # fmt: skip
+    """读到的批次有一个不属于 product 即放弃，不挑选。
+
+    只读仍可使用的批次，逐时回放因此不随历史变长而变慢。窗口内一个也没有时才读全部，以便如实给出原因。
+    """
     start, end = climate_day(station, day)
-    found = query.forecasts_as_of(environment, station.code, decision_ns, min_tier=min_tier)
+    recent = query.forecasts_as_of(environment, station.code, decision_ns, since_ns=decision_ns - core.MAX_RUN_AGE, min_tier=min_tier)
+    found = recent or query.forecasts_as_of(environment, station.code, decision_ns, min_tier=min_tier)
     first = min(start, civil_day(station, day)[0])
     seen = query.observations_as_of(environment, station.code, first, end, decision_ns, min_tier=min_tier)
     for key, a, at in [*((k, a, a.value.initialized_at_ns) for k, a in found if a.ok), *((k, a, a.value.observed_at_ns) for k, a in seen if a.ok)]:
@@ -76,6 +112,8 @@ def features(query: WeatherQuery, environment: str, station: Station, day: date,
             return _mismatch(a, decision_ns)
     if outside := next((a for k, a in seen if not first <= k < end), None):
         return _mismatch(outside, decision_ns)
+    if other := next((a for _, a in found if a.ok and not product.made(a.value)), None):
+        return _mismatch(other, decision_ns, "product_mismatch")
     if found and decision_ns < end and not (newest := max(found, key=lambda x: x[0])[1]).ok:
         return core.Absent("forecast_conflict", core.Source("inputs", (newest.evidence_id, *newest.related_evidence), newest.available_at_ns, newest.tier))  # 不退回旧批次
     runs = [
@@ -85,10 +123,60 @@ def features(query: WeatherQuery, environment: str, station: Station, day: date,
     ]
     # 冲突的读数按没有温度处理，由断档规则决定是否放弃
     readings = [Obs(at, a.value.temperature_c if a.ok else None, a.available_at_ns, a.tier, a.evidence_id) for at, a in seen]
-    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=max_step_ns)
+    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=product.step_ns, product=product.key)
 
 
-def _mismatch(a: Answer, decision_ns: int) -> core.Absent:
-    """答案与所问的站点或时刻不符。整次放弃，不剔除该条后继续，否则等于悄悄换用别的输入。"""
+def _mismatch(a: Answer, decision_ns: int, reason: str = "facts_mismatch") -> core.Absent:
+    """答案与所问的站点、时刻或产品不符。整次放弃，不剔除该条后继续，否则等于悄悄换用别的输入。"""
     known = a.available_at_ns is not None and a.available_at_ns <= decision_ns
-    return core.Absent("facts_mismatch", core.Source("inputs", (a.evidence_id,), a.available_at_ns, a.tier) if known else None)
+    return core.Absent(reason, core.Source("inputs", (a.evidence_id,), a.available_at_ns, a.tier) if known else None)
+
+
+# ---- 标签 ----
+
+
+@dataclass(frozen=True)
+class Labels:
+    day: core.Label
+    markets: tuple[MarketLabel, ...]
+
+
+def label(e: Event, settlements: Sequence) -> Labels | core.Absent:
+    """settlements 为 kqr.catalog.settlements.Settlement，同一事件每个市场在同一时刻所知的一条。
+
+    任一市场未知或不可用即不给标签。只用于训练与评估，不得进入特征。历史回补以结算时刻为假定的可知时刻。
+    """
+    given, names = [s for s in settlements if s is not None], {m.ticker for m in e.markets}
+    if any(s.ticker not in names or s.environment != e.environment or s.event_ticker not in (None, e.event_ticker) for s in given):
+        raise ValueError("结算记录不属于该事件")
+    rows = {s.ticker: s for s in given}
+    if any(s != rows[s.ticker] for s in given):
+        return core.Absent("label_conflict")  # 同一市场有两份不同的记录；不按先后取舍
+    if bad := next((rows[m.ticker].reason for m in e.markets if m.ticker in rows and rows[m.ticker].reason), None):
+        return core.Absent(f"label_{bad}")
+    if len(rows) != len(e.markets) or any(s.result is None for s in rows.values()):
+        return core.Absent("label_incomplete")
+    known = {t: s.settled_at_ns if s.tier == "V3" else s.available_at_ns for t, s in rows.items()}
+    if None in known.values():
+        return core.Absent("label_time_unknown")
+    ordered = [rows[m.ticker] for m in e.markets]
+    finals = {s.final_value for s in ordered if s.final_value}
+    if len(finals) > 1:
+        return core.Absent("label_inconsistent")
+    last = max(ordered, key=lambda s: (known[s.ticker], s.ticker))
+    day = core.Label(e.day, next(iter(finals), None), any(s.result == "scalar" for s in ordered), known[last.ticker], e.regime, max(s.tier for s in ordered), last.evidence_id)
+    if not day.scalar and not _agrees(e, day, ordered):
+        return core.Absent("label_inconsistent")
+    markets = tuple(
+        MarketLabel(s.ticker, s.result, s.evidence_id, s.tier, *((None, known[s.ticker]) if s.tier == "V3" else (known[s.ticker], None))) for s in ordered
+    )
+    return Labels(day, markets)
+
+
+def _agrees(e: Event, day: core.Label, rows: Sequence) -> bool:
+    """整数最终值须恰好解释每个市场的结果；没有整数最终值时，至多一个市场为 YES。"""
+    yes = {s.ticker for s in rows if s.result == "yes"}
+    if day.whole is None:
+        return len(yes) <= 1
+    ranges = [bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in e.markets]
+    return yes == {b.ticker for b in ranges if (b.lo is None or day.whole >= b.lo) and (b.hi is None or day.whole <= b.hi)}
