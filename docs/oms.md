@@ -100,6 +100,7 @@ stateDiagram-v2
 | `unknown_order_overdue`、`duplicate_external_order`、`order_resurfaced`、`order_mismatch`、`foreign_order` | 人工复核 |
 | `fill_unmatched`、`fill_invalid`、`fill_conflict`、`fill_not_booked`、`fill_after_close` | 人工复核。未入账的成交须同时处理，否则下次对账再次告警 |
 | `reconcile_mismatch`、`daily_loss`、`drawdown`、`manual_halt` | 人工复核 |
+| `ledger_failed` | 不可解除。账本恒等式不成立，作废的事实随告警一起提交；本库不再接受新单，撤单照常发出，须查明原因后另建 |
 
 每条告警记录类型、影响市场、意图、开始与解除时刻、开启证据、恢复证据、复核人与说明。解除 `drawdown` 会把最高水位重置为当前值。停机不等于平仓：持仓与未确认的撤单一直计入风险。停机期间减仓单同样被拒，须先复核。
 

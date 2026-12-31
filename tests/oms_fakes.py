@@ -206,7 +206,7 @@ def intent(intent_id="i1", ticker="SYN-A", **patch):
     from kqr.ledger.types import MarketRef
     event = scopes(ticker).event if scopes(ticker) else "SYN-X"
     base = dict(
-        environment="synthetic", intent_id=intent_id, strategy_id="s", market=MarketRef(ticker, event, "SYN", 0, 100, "binary"),
+        environment="synthetic", intent_id=intent_id, strategy_id="s", market=MarketRef(ticker, event, "SYN", 0, 100, "binary_1usd"),
         outcome_side="yes", limit_yes_e4=5000, count_e2=1000, tif="ioc", decided_at_ns=0, valid_until_ns=4 * 10**9 * NS,
         signal_evidence=("e",), expected_edge_e6=None,
     )

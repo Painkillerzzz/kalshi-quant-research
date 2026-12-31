@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from kqr.oms.engine import Refused
-from kqr.oms.ports import VenueFill, VenueOrder, VenueRejected
+from kqr.oms.ports import AccountFailed, VenueFill, VenueOrder, VenueRejected
 from kqr.oms.risk import RiskConfig
 from kqr.oms.store import Corrupt, Fenced
 from oms_fakes import NS, intent
@@ -325,3 +325,34 @@ def test_ledger_crash_on_parked_fill_does_not_hide_the_order(w):
     w.oms.account.book = lambda *a: 1 / 0
     w.oms.tick()
     assert w.oms.order("i1").state == "CLOSING" and w.alerts() == ["fill_not_booked"]
+
+
+def test_failed_ledger_is_committed_and_halts_but_still_cancels(w):
+    """账本作废须提交：回滚后重启会看不出这次运行已作废。"""
+    rest(w)
+    db = w.oms.store.db
+
+    def fail(*_):
+        db.execute("INSERT INTO fa_fills VALUES ('marker','SYN-A','{}')")
+        raise AccountFailed("identity broken")
+
+    good = w.venue.trade("X1", 400)
+    w.oms.account.book = fail
+    w.oms.on_fills([good])
+    assert db.execute("SELECT count(*) FROM fa_fills WHERE id='marker'").fetchone() == (1,)
+    assert w.alerts() == ["fill_not_booked", "ledger_failed"] and w.oms.order("i1").booked_e2 == 0
+    assert w.oms.submit(intent("i2")).state == "REFUSED"
+
+    def broken(*_):
+        raise AccountFailed("identity broken")
+
+    for name in ("cancel_requested", "close", "positions", "cash_e6"):
+        setattr(w.oms.account, name, broken)
+    with pytest.raises(AccountFailed):
+        w.oms.tick()
+    assert w.venue.open_orders() == []
+    for name in ("positions", "cash_e6"):  # 作废后重新打开的账本同样不可读
+        setattr(w.oms.account, name, broken)
+    assert "ledger_failed" in w.oms.sync()
+    with pytest.raises(Refused):
+        clear_all(w)

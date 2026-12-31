@@ -16,7 +16,7 @@ FULL = {
     "risk_day_timezone": "America/New_York",
     "limits": {**{k: 100_000_000 for k in LIMITS}, "inflight_orders": 10},
 }
-MARKET = MarketRef("SYN-A", "SYN-E", "SYN", 0, 100, "binary")
+MARKET = MarketRef("SYN-A", "SYN-E", "SYN", 0, 100, "binary_1usd")
 INTENT = Intent(
     environment="synthetic", intent_id="i1", strategy_id="s", market=MARKET, outcome_side="yes", limit_yes_e4=5000,
     count_e2=1000, tif="ioc", decided_at_ns=0, valid_until_ns=HOUR, signal_evidence=("e",), expected_edge_e6=None,

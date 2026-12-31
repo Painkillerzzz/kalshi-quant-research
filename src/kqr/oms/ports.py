@@ -18,8 +18,15 @@ class Scopes:
     underlying: str | None
 
 
+class AccountFailed(Exception):
+    """账本恒等式不成立，该次运行作废。已写入的事实须提交而不是回滚，否则重启后看不出作废。"""
+
+
 class Account(Protocol):
-    """账本的窄视图。写入发生在 OMS 的事务里：不得自行 BEGIN 或提交。回滚后实例作废，由 OMS 重新打开。"""
+    """账本的窄视图。写入发生在 OMS 的事务里：不得自行 BEGIN 或提交。回滚后实例作废，由 OMS 重新打开。
+
+    账本作废时，任何写入与读取都抛 AccountFailed。
+    """
 
     def quote_e6(self, intent: Intent) -> int | None:
         """最坏新增占用，随数量单调不减。费率未知时为 None。"""

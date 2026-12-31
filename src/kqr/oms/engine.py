@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from kqr.ledger.types import Fill, Intent, Reserve, decode, encode
-from kqr.oms.ports import LOCAL_ENVIRONMENTS, Account, Scopes, Venue, VenueFill, VenueOrder, VenueRejected
+from kqr.oms.ports import LOCAL_ENVIRONMENTS, Account, AccountFailed, Scopes, Venue, VenueFill, VenueOrder, VenueRejected
 from kqr.oms.risk import Exposure, RiskConfig, evaluate
 from kqr.oms.store import Fenced, Store
 
@@ -115,8 +115,15 @@ class Oms:
     @contextmanager
     def _tx(self):
         try:
+            failure = None
             with self.store.tx():
-                yield
+                try:
+                    yield
+                except AccountFailed as e:  # 提交作废的事实与告警；状态表与日志总是成对写入，提交不会破坏二者一致
+                    failure = e
+                    self._alert("ledger_failed", "oms:ledger")
+            if failure:
+                raise failure
         except Fenced:
             self._ready = False
             raise  # 已被取代，不再碰库
@@ -436,7 +443,10 @@ class Oms:
         order = self.order(intent_id)
         if order.state in ("SENDING", "UNKNOWN", *RESTING) and not order.cancel_requested:
             with self._tx():
-                self.account.cancel_requested(intent_id, evidence_id, self.clock())
+                try:
+                    self.account.cancel_requested(intent_id, evidence_id, self.clock())
+                except AccountFailed:  # 账本只为留痕，作废也不能妨碍撤单
+                    self._alert("ledger_failed", "oms:ledger")
                 state = "CANCEL_PENDING" if order.state in RESTING else order.state
                 order = self._save(order, "cancel_requested", state=state, cancel_requested=True)
         if order.state == "CANCEL_PENDING":
@@ -568,7 +578,12 @@ class Oms:
             elif o.seen_e2 > o.booked_e2:
                 diffs.append(f"fills_behind:{o.intent.intent_id}")
         diffs += [f"fill_{status}:{f['fill_id']}" for status in ("parked", "held") for f in self.store.fills(status)]
-        for name, ours, theirs in (("position", self.account.positions(), positions), ("cash", self.account.cash_e6(), cash)):
+        try:
+            mine = self.account.positions(), self.account.cash_e6()
+        except AccountFailed:
+            diffs.append("ledger_failed")
+            mine = positions, cash
+        for name, ours, theirs in (("position", mine[0], positions), ("cash", mine[1], cash)):
             diffs += [f"{name}:{k}" for k in sorted(ours.keys() | theirs.keys()) if ours.get(k, 0) != theirs.get(k, 0)]
         self._diff_since = {d: self._diff_since.get(d, now) for d in diffs}
         with self._tx():
@@ -600,6 +615,8 @@ class Oms:
         alert = self.alerts().get(alert_id)
         if alert is None or not alert["needs_review"]:
             raise Refused("告警不存在、已解除，或只能由查证解除")
+        if alert["kind"] == "ledger_failed":
+            raise Refused("账本已作废，本库不能恢复交易，须查明原因后另建")
         if alert["kind"] in ("order_resurfaced", "duplicate_external_order") and self.order(alert["intent_id"]).state in LIVE:
             raise Refused("订单仍可能在场，须先撤掉或了结")
         with self._tx():
