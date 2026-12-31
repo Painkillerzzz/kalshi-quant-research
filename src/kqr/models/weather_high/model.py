@@ -13,6 +13,7 @@ from decimal import Decimal
 from statistics import NormalDist
 
 from kqr.core.canonical import digest, sha256
+from kqr.core.strict import strict
 from kqr.models.weather_high.buckets import Bucket
 from kqr.models.weather_high.day import Station, civil_day, climate_day
 from kqr.models.weather_high.inputs import NUMBER, Obs, Run, floor_f, to_f
@@ -28,6 +29,7 @@ Cdf = Callable[[int], float]
 
 
 @dataclass(frozen=True)
+@strict
 class Source:
     """某个特征或缺失的依据。at_ns 为最后一个依据的可用时刻；V3 时是假定的时刻。"""
 
@@ -38,6 +40,7 @@ class Source:
 
 
 @dataclass(frozen=True)
+@strict
 class Absent:
     """不能给出概率及其原因。不以默认概率代替。"""
 
@@ -49,6 +52,7 @@ class Absent:
 
 
 @dataclass(frozen=True)
+@strict
 class Features:
     station: str
     regime: str  # 结算制度，由规则映射给出
@@ -71,6 +75,8 @@ def features(
     max_run_age_ns: int = 24 * HOUR, max_step_ns: int = 3 * HOUR, max_obs_gap_ns: int = 75 * 60 * 10**9, assumed_delay_ns: int | None = None,
 ) -> Features | Absent:  # fmt: skip
     """只使用决策时刻已可见的输入。assumed_delay_ns 只供探索：为没有发布证据的批次假设一个时延，结果恒为 V3。"""
+    if type(decision_ns) is not int:
+        raise ValueError("决策时刻须为整数纳秒")
     start, end = climate_day(station, day)
     civil_start, civil_end = civil_day(station, day)
     phase = "before" if decision_ns < start else "during" if decision_ns < end else "after"
@@ -176,6 +182,7 @@ def _run_at(run: Run, t: int) -> float:
 
 
 @dataclass(frozen=True)
+@strict
 class Label:
     """交易所最终值。scalar 表示标量支付，即支付无法由规则事先确定。"""
 
@@ -200,6 +207,7 @@ class Label:
 
 
 @dataclass(frozen=True)
+@strict
 class Sample:
     """一个站日在某一决策时刻的预报误差。"""
 
@@ -215,6 +223,7 @@ class Sample:
 
 
 @dataclass(frozen=True)
+@strict
 class Outcome:
     """一个站日的结算情况。excess 为结算值减全天观测的最低可能值，观测不全时为空。
 
@@ -242,7 +251,9 @@ def rest_high(f: Features, observations: Iterable[Obs], label: Label, *, max_obs
 def day_floor(station: Station, label: Label, observations: Iterable[Obs]) -> tuple[int, Source] | None:
     """标签公布时可见的全天观测最高的最低可能值。观测不全时为空。"""
     _, end = climate_day(station, label.day)
-    f = features(station, label.day, label.regime, max(label.known_at_ns, end), [], observations)
+    if label.known_at_ns < end:
+        return None  # 标签早于日终时，当时还没有全天观测
+    f = features(station, label.day, label.regime, label.known_at_ns, [], observations)
     return None if isinstance(f, Absent) else (f.floor, f.sources[0])
 
 
@@ -270,6 +281,7 @@ def outcome(station: Station, label: Label, observations: Iterable[Obs]) -> Outc
 
 
 @dataclass(frozen=True)
+@strict
 class Params:
     window_days: int
     shrink: int  # 收缩强度，以等效样本数计：季节向全窗口收缩，全窗口方差向先验收缩
@@ -284,6 +296,7 @@ class Params:
 
 
 @dataclass(frozen=True)
+@strict
 class BucketProbability:
     ticker: str
     p: float
@@ -292,6 +305,7 @@ class BucketProbability:
 
 
 @dataclass(frozen=True)
+@strict
 class Prediction:
     model_id: str
     history_id: str
@@ -309,8 +323,8 @@ def predict(kind: str, params: Params, f: Features, buckets: tuple[Bucket, ...],
             fit_ns: int | None = None) -> Prediction | Absent:  # fmt: skip
     """buckets 须经 partition 核对。历史中在 fit_ns（默认为决策时刻）尚未公布的、同一站日及以后的，一律不用。"""
     fit_ns = f.decision_ns if fit_ns is None else fit_ns
-    if fit_ns > f.decision_ns:
-        raise ValueError("模型在决策之后才拟合")
+    if type(fit_ns) is not int or fit_ns > f.decision_ns:
+        raise ValueError("拟合时刻须为整数纳秒，且不晚于决策")
     if f.regime not in params.regimes:
         return Absent("regime_not_registered")
     if kind == NOWCAST and f.phase == "during" and f.error_f is None:
