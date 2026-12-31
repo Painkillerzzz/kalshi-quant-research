@@ -823,6 +823,39 @@ def test_overlapping_versions_are_ambiguous_and_refused():
         assert feed(book(deposit()), reserve("O1", fees=fees))[0].reason == "unknown_fee"
 
 
+def rates(first_ends, second_starts, second_rate):
+    return replace(FEES, effective_to_ns=first_ends), replace(FEES, fee_version_id="NEXT", taker_rate=second_rate, effective_from_ns=second_starts)
+
+
+@pytest.mark.parametrize("fees", [
+    rates(500, 501, "0.14"),  # 中间缺 1 纳秒
+    rates(1_000, 1_001, "0.14"),  # 只缺有效期最后一刻
+    rates(1_000, 1_000, "0.14")[:1],
+    rates(501, 500, "0.14"),  # 重叠 1 纳秒
+    (replace(FEES, effective_from_ns=2),),  # 决策时刻早于生效 1 纳秒
+])
+def test_one_nanosecond_of_unknown_fee_freezes_nothing(fees):
+    b = book(deposit(), reserve("O0", m=market("SYN-B")))
+    before, r = b.snapshot(), reserve("O1", fees=fees)
+    with pytest.raises(FeeUnknown):
+        b.quote(r.intent, fees)
+    assert feed(b, r)[0].reason == "unknown_fee" and b.snapshot() == before
+
+
+@pytest.mark.parametrize("ends", [
+    2, 500,
+    1_000,  # 恰在最后一刻换费率，该刻仍可能成交
+    1_001,  # 有效期后才换：调用方多给的段也按最高费率占用，宁多勿少
+])
+def test_quote_and_reserve_agree_when_the_rate_changes_at_the_edge(ends):
+    fees = rates(ends, ends, "0.14")
+    alone = book(deposit(), reserve("O1", fees=(replace(FEES, taker_rate="0.14"),))).order("O1").reserved_e6
+    for order in (fees, fees[::-1]):
+        b, r = book(deposit()), reserve("O1", fees=order)
+        quoted = b.quote(r.intent, order)
+        assert feed(b, r)[0].status == "applied" and quoted == b.order("O1").reserved_e6 == alone
+
+
 ONCE = {"元组": tuple, "列表": list, "迭代器": iter, "生成器": lambda x: (t for t in x)}
 
 
