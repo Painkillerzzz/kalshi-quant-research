@@ -18,7 +18,7 @@ CARD = ModelCard("m", "1", "raw", "f1", fit_time_ns=0)
 def case(i, p, result, *, day=0, hour=1, close=10, abnormal=0.0, strata=None, flags=(), reason=None):
     event = f"E{i}"
     t = day * D + hour * H
-    m = MarketTerms(event + "-A", "sha", "greater", "1", None, "degF", day * D + close * H)
+    m = MarketTerms(event + "-A", "sha", "greater", "1", None, "degF", day * D + close * H, "def", "V1", -(10**18))
     req = PredictionRequest("synthetic", "S", event, (m,), t, "f1", ())
     ex = TrainingExample(req, (Label(m.ticker, result, "e", "V1", day * D + 20 * H),), event)
     if reason:

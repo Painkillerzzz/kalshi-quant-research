@@ -42,7 +42,7 @@ def world(start, days):
     for d in range(days):
         for i in range(6):
             q, t = rng.choice(["0.2", "0.8"]), start + d * D + H
-            m = MarketTerms(f"E{d}-{i}-A", "sha", "greater", q, None, "x", t + 8 * H)
+            m = MarketTerms(f"E{d}-{i}-A", "sha", "greater", q, None, "x", t + 8 * H, "def", "V1", -(10**18))
             result = "yes" if rng.random() < float(q) else "no"
             req = PredictionRequest("synthetic", "SYN-HIGH", f"E{d}-{i}", (m,), t, "f", ())
             out.append(TrainingExample(req, (Label(m.ticker, result, "e", "V1", t + 12 * H),), f"day{d}"))
