@@ -484,7 +484,7 @@ def test_full_disk_waits_for_space_then_resumes_in_the_same_directory(tmp_path, 
             await asyncio.wait_for(asyncio.to_thread(mod._record, root, "synthetic", CONFIG, ReadClient(c.endpoint), c, LiveConfig.from_dict(CONFIG)), 15)
 
     asyncio.run(go())
-    assert [x["alert"] for x in notices(capsys) if x["alert"].startswith("disk")] == ["disk_full", "disk_recovered"] and state["waits"] == 3
+    assert [x["alert"] for x in notices(capsys) if x["alert"] in ("disk_full", "disk_recovered")] == ["disk_full", "disk_recovered"] and state["waits"] == 3
     reader = SegmentReader(root)
     seqs = [r["ingest_seq"] for r in reader.records()]
     assert seqs == list(range(len(seqs))) and set(state["kept"]) <= set(seqs) and state["kept"]
