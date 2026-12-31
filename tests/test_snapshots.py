@@ -564,7 +564,15 @@ def test_b4_recorder_checks_periodically_and_spot_checks_share_the_store(tmp_pat
     async def go(store, port):
         async with serve(book_server, "127.0.0.1", 0) as srv:
             r = Recorder(store, [M1, M2], port=srv.sockets[0].getsockname()[1], subscription_id="a", snapshot_interval_s=0.1, **FAST)
-            await asyncio.gather(run_for(r.run(), 0.8), spot_check(store, client(port), [M1, M2], interval_s=0.02, rounds=4))
+            record, books = r._record, []
+            r._record = lambda kind, connection, **x: (record(kind, connection, **x), books.append(1) if M1 in x.get("raw", "") and "orderbook_snapshot" in x["raw"] else None)
+            task = asyncio.ensure_future(r.run())
+            await spot_check(store, client(port), [M1, M2], interval_s=0.02, rounds=4)
+            async with asyncio.timeout(20):
+                while len(books) < 5:  # 首个快照与四次周期核对。按次数等，机器繁忙时只是更久
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     with http_server(respond) as (port, seen), SegmentStore(tmp_path, environment="synthetic") as s:
         asyncio.run(go(s, port))
