@@ -23,20 +23,42 @@ from kqr.ingest.segments import SegmentStore, StoreFailed
 NS = 10**9
 TERMS_HOST = "assets.kalshi.com"
 PDF_TAIL = re.compile(rb"startxref\s+(\d{1,10})\s+%%EOF\s*\Z")
-PDF_INDEX = re.compile(rb"\s*(?:xref\b|\d+\s+\d+\s+obj\b)")
+PDF_TABLE = re.compile(rb"xref\s+((?:\d+ \d+\s*[\r\n]+(?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)+)trailer\s*<<(.*?)>>\s*startxref\b", re.S)
+PDF_SECTION = re.compile(rb"(\d+) (\d+)\s*[\r\n]+((?:\d{10} \d{5} [nf](?: [\r\n]|\r\n))*)")
 TERMS_URL = re.compile(rf"https://{re.escape(TERMS_HOST)}((?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+)")
 
 
 def pdf_problem(data: bytes) -> str | None:
-    """首、尾与尾部所指的交叉引用表都在才算完整。只证明没有被截断或缺段，不验证内容。"""
+    """核对首、尾、交叉引用表，以及表中每个对象确在所指位置。只证明结构完整，内容仍须人工核定。
+
+    只认传统的交叉引用表。交叉引用流无法在此验证，一律按有问题处理。
+    """
     if not data.startswith(b"%PDF-"):
         return "不是 PDF"
     tail = PDF_TAIL.search(data, max(0, len(data) - 1024))
     if not tail:
         return "缺少完整尾部"
-    at = int(tail[1])
-    if not 0 < at < tail.start() or not PDF_INDEX.match(data, at):
-        return "尾部没有指向交叉引用表"
+    at, limit, used, root, first = int(tail[1]), tail.start(), {}, None, True
+    while at is not None:
+        table = PDF_TABLE.match(data, at) if at < limit else None
+        if not table:
+            return "没有可验证的交叉引用表"
+        for start, count, rows in PDF_SECTION.findall(table[1]):
+            if len(rows) != 20 * int(count):
+                return "交叉引用表条目数不符"
+            for k in range(int(count)):
+                row = rows[20 * k : 20 * k + 20]
+                used.setdefault(int(start) + k, (int(row[:10]), int(row[11:16])) if row[17:18] == b"n" else None)
+        if first:
+            found = re.search(rb"/Root\s+(\d+)\s+(\d+)\s+R\b", table[2])
+            root, first = found and (int(found[1]), int(found[2])), False
+        previous = re.search(rb"/Prev\s+(\d{1,10})\b", table[2])
+        at, limit = int(previous[1]) if previous else None, at  # 只能指向更早的位置，不会成环
+    for number, place in used.items():
+        if place and not re.compile(rb"%d\s+%d\s+obj\b" % (number, place[1])).match(data, place[0]):
+            return "交叉引用表所指位置没有对应对象"
+    if not root or not (place := used.get(root[0])) or place[1] != root[1]:
+        return "没有根对象"
     return None
 
 
@@ -112,7 +134,7 @@ def capture_reference(store: SegmentStore, client: ReadClient, terms: TermsClien
         if problem:  # 原文照留备查，但换一个种类，使读取条款的一方无从误用
             store.append({"kind": "contract_terms_rejected", "reason": problem, **row})
             raise RequestFailed(f"条款不可用: {problem}")
-        store.append({"kind": "contract_terms", **row})
+        store.append({"kind": "contract_terms", "checked": "structure", **row})  # 内容是否为所需规则，由映射审批按摘要核定
 
     attempt("series_fee_changes", lambda: save(client.get("/series/fee_changes", {"show_historical": "true"})))
     attempt("event_fee_changes", lambda: walk("/events/fee_changes", {"limit": 200}, "event_fee_changes", "id"))

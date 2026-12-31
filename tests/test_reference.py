@@ -8,7 +8,7 @@ from helpers import http_server
 
 from kqr.core.canonical import sha256
 from kqr.ingest.evidence import verify_evidence
-from kqr.ingest.reference import TermsClient, capture_reference, main
+from kqr.ingest.reference import TermsClient, capture_reference, main, pdf_problem
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
 
@@ -69,6 +69,13 @@ def test_unusable_terms_are_not_kept(tmp_path, pdf):
 
 
 CUT = {
+    "偏移指向普通对象": f"{HEAD}startxref\n9\n%%EOF\n",
+    "空交叉引用表": f"{HEAD}xref\n0 0\ntrailer\n<< /Size 0 /Root 1 0 R >>\nstartxref\n{len(HEAD)}\n%%EOF\n",
+    "只有空闲条目": PDF.replace("00000 n", "00000 f"), "没有 xref 条目": f"{HEAD}xref\nstartxref\n{len(HEAD)}\n%%EOF\n", "没有 trailer": PDF.replace("trailer", "tr"),
+    "没有 Root": PDF.replace("/Root 1 0 R", ""), "Root 不在表中": PDF.replace("/Root 1 0 R", "/Root 5 0 R"), "条目指错位置": PDF.replace("0000000009", "0000000010"),
+    "条目数不足": PDF.replace("0 2\n", "0 3\n"),
+    "交叉引用流缺流体": f"{HEAD}2 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Length 12 >>\nendobj\nstartxref\n{len(HEAD)}\n%%EOF\n",
+    "交叉引用流": f"{HEAD}2 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R /W [1 2 1] /Length 4 >>\nstream\n1234\nendstream\nendobj\nstartxref\n{len(HEAD)}\n%%EOF\n",
     "只剩文件头": "%PDF-1.7\n", "缺尾部": PDF[:-20], "少末字符": PDF[:-2], "尾部无偏移": PDF.replace("startxref", "startxxxx"), "偏移越界": PDF.replace(f"{len(HEAD)} ", "9999999 "),
     "偏移不指向交叉引用表": PDF.replace(f"{len(HEAD)} ", "3 "), "中间缺一段": PDF.replace("<< /Type /Catalog >>", ""), "尾部后有多余内容": PDF + "x", "网页": "<html>",
 }  # fmt: skip
@@ -103,12 +110,29 @@ def test_one_bad_document_does_not_stop_the_next(tmp_path):
     assert failed == [f"terms:{URL}"] and [r["url"] for r in rows if r["kind"] == "contract_terms"] == [good]
 
 
-@pytest.mark.parametrize("tail", ["%%EOF", "%%EOF\r\n", "%%EOF\n\n"])
-def test_complete_terms_with_a_cross_reference_stream_are_accepted(tmp_path, tail):
-    body = f"{HEAD}2 0 obj\n<< /Type /XRef >>\nendobj\nstartxref\r\n{len(HEAD)}\r\n{tail}"
+def pdf(objects=("<< /Type /Catalog >>",), prev="", tail="%%EOF\n", root="1 0 R"):
+    body, at = "%PDF-1.7\n", []
+    for n, x in enumerate(objects, 1):
+        at.append(len(body))
+        body += f"{n} 0 obj\n{x}\nendobj\n"
+    rows = "".join(f"{x:010} 00000 n \n" for x in at)
+    return f"{body}xref\n0 {len(at) + 1}\n0000000000 65535 f \n{rows}trailer\n<< /Size {len(at) + 1} /Root {root}{prev} >>\nstartxref\n{len(body)}\n{tail}"
+
+
+@pytest.mark.parametrize("body", [pdf(tail="%%EOF"), pdf(tail="%%EOF\r\n"), pdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages >>"])], ids=["无换行", "回车换行", "两个对象"])
+def test_structurally_complete_terms_are_kept_as_structure_checked_only(tmp_path, body):
     with http_server(site(pdf=(200, {}, body))) as (port, _):
         failed, rows = run(tmp_path, port)
-    assert failed == [] and [r["blob_sha256"] for r in rows if r["kind"] == "contract_terms"] == [sha256(body)]
+    assert failed == [] and [(r["blob_sha256"], r["checked"]) for r in rows if r["kind"] == "contract_terms"] == [(sha256(body), "structure")]
+
+
+def test_an_updated_document_is_checked_through_its_earlier_sections():
+    old = pdf()
+    at = len(old)
+    entry = f"2 1\n{at:010} 00000 n \n"
+    new = lambda prev: f"{old}2 0 obj\n<< >>\nendobj\nxref\n{entry}trailer\n<< /Size 3 /Root 1 0 R /Prev {prev} >>\nstartxref\n{at + 21}\n%%EOF\n"  # noqa: E731
+    assert pdf_problem(new(len(HEAD)).encode()) is None
+    assert pdf_problem(new(at + 21).encode()) and pdf_problem(new(3).encode())  # 自指或指错
 
 
 @pytest.mark.parametrize("url", ["http://assets.kalshi.com/contract_terms/a.pdf", "https://assets.kalshi.com.evil.example/a.pdf", "https://assets.kalshi.com:444/a.pdf", "https://u" + "@assets.kalshi.com/a.pdf",
