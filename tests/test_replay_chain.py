@@ -213,7 +213,7 @@ def test_回报乱序送达不改变最终账():
 
 
 def test_撤单与委托竞争时不提前释放预留():
-    """同一决策发出委托与撤单，抖动使先后不定。撤单先到则被拒，委托继续挂单并占用预留，直到自身终结。"""
+    """同一决策发出委托与撤单，抖动使先后不定。撤单先到则被拒，委托继续挂单并占用预留，直到自身到期。"""
     order = replace(intent(tif="gtc"), valid_until_ns=4900 * MS)
     outcomes = set()
     for seed in range(20):
@@ -221,9 +221,10 @@ def test_撤单与委托竞争时不提前释放预留():
         arrived = [t["request_id"] for t in r.trace if t["type"] == "arrival"]
         record = venue.record("i1")
         outcomes.add((arrived[0], record.closed_reason))
-        assert record.filled_e2 == 200 and cash(ledger)[0] + cash(ledger)[1] == CASH - 1_114_800 + 2_000_000
-        assert (cash(ledger)[1] == 0) == (record.closed_reason is not None)
-    assert outcomes == {("i1", "cancelled"), ("cancel:i1", None)}
+        assert record.filled_e2 == 200 and cash(ledger) == (CASH - 1_114_800 + 2_000_000, 0)
+        freed = [e.at_ns for e in ledger.entries if e.cause_type == "release"][-1]
+        assert (freed > 4900 * MS) == (record.closed_reason == "expired")
+    assert outcomes == {("i1", "cancelled"), ("cancel:i1", "expired")}
 
 
 # G4-SIM-06：重复回报、重启重放、撤单在途时成交，资金只变动一次
@@ -366,3 +367,25 @@ def test_两档部分成交迟到_结果公布后或到账后才送达_最终账
         _, ledger, _ = run(market(), order, latency=LatencyModel(10 * MS, 40 * MS, delay_ms * MS, jitter_ns=20 * MS), seed=seed, venue_type=venue_type)
         conserved(ledger)
         assert len(ledger.postings()) == 2 and cash(ledger) == cash(prompt)
+
+
+# G4-CHAIN-02：没有新行情、新请求时，挂单也按时到期或收盘
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("valid_until_ns,closed_ns,reason", [
+    (2500 * MS, 2500 * MS + 1, "expired"),  # 有效期含末刻
+    (5000 * MS - 1, 5000 * MS, "expired"),  # 有效期在收盘前一刻用完，按到期
+    (5000 * MS, 5000 * MS, "cancelled"),  # 有效期含收盘时刻，按收盘
+    (8000 * MS, 5000 * MS, "cancelled"),  # 收盘早于有效期
+])  # fmt: skip
+def test_无新行情与新请求时挂单按时终结且只释放一次(policy, valid_until_ns, closed_ns, reason):
+    order = replace(intent(tif="gtc"), valid_until_ns=valid_until_ns)
+    r, ledger, venue = run([market()[0]], order, gtc="rest", policy=policy)
+    record = venue.record("i1")
+    assert (record.closed_at_ns, record.closed_reason, record.open_e2) == (closed_ns, reason, 0)
+    freed = [e for e in ledger.entries if e.cause_type == "release" and e.at_ns > 1080 * MS]
+    assert [e.at_ns for e in freed] == [closed_ns + 30 * MS]
+    assert [t["report"]["kind"] for t in r.trace if t["type"] == "report"].count("closed") == 1
+    conserved(ledger)
+    assert cash(ledger) == (AFTER_FILL, 0)
