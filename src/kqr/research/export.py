@@ -1,0 +1,431 @@
+"""把一次回放的账本与运行记录转成 `TradingRun`。只读，不改动传入对象，也不自行计算成交价、费用或收益。
+
+不采信调用方的汇总，一律重新推出再比较，任一不符即拒绝：
+- 事实重放到新账本，分录与状态须与原账本相同；
+- 用同一回放清单重跑交易所线，请求到达、同刻取舍、回报与结算送达须与原记录相同，撮合记录取自重跑；
+- 估值只用当时已可见的盘口事件与费率公告，内容不由调用方给出。
+"""
+
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from itertools import accumulate
+
+from kqr.book.types import Book as Shown
+from kqr.catalog.types import FeeQuery
+from kqr.core.canonical import digest, sha256
+from kqr.ledger.book import Book, Result
+from kqr.ledger.fees import FeeSegment, fee_segments_as_of
+from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
+from kqr.replay.api import Event, Kind, Report, Submission
+from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, lines, plain
+from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
+from kqr.sim.evidence import Grade
+from kqr.sim.taker import InvalidBook, check_book
+from kqr.sim.venue import OrderRecord, SimVenue
+
+BOOKS = (Kind.BOOK, Kind.BOOK_INVALID)
+STATUS = (Kind.MARKET_OPEN, Kind.MARKET_HALT, Kind.MARKET_CLOSE)
+
+
+@dataclass(frozen=True)
+class Source:
+    """一次回放及重跑所需的输入。`venue` 须是同样设定、尚未用过的模拟交易所。"""
+
+    result: ReplayResult
+    config: ReplayConfig
+    events: tuple[Event, ...]
+    venue: SimVenue
+    grade: Callable[[str, int], Grade]  # 与撮合所用相同，另用于估值时刻
+    fees: FeeQuery
+
+
+def export_run(
+    book: Book,
+    facts: Iterable[tuple[object, int]],
+    source: Source,
+    *,
+    start_ns: int,
+    end_ns: int,
+    group_of: Callable[[MarketRef], str],
+    max_quote_age_ns: int,
+    marks: Iterable[int] = (),
+) -> TradingRun:
+    """`facts` 为按送达次序的 (事实, 送达时刻)。报价超龄或费率当时未公布的持仓按没有报价处理。
+
+    `marks` 为额外估值时刻；回撤只在估值时刻可见，不是连续路径的上界。
+    """
+    facts, marks = list(facts), list(marks)
+    if any(type(t) is not int for t in (start_ns, end_ns, max_quote_age_ns, *marks, *(at for _, at in facts))):
+        raise ValueError("时刻与时长须为整数纳秒")
+    marks = sorted(set(marks))
+    _check_manifest(source)
+    environment, markets = source.config.environment, _by_market(source.events, source.config.latency.feed_stress_ns)
+    refs: dict[str, MarketRef] = {}  # 只由获批的预留按次序绑定，被拒的与后来的都不能改写
+    ledger = Book(book.environment, book.precision, book.precision_verified)
+    fee_rates: dict[str, tuple] = {}
+    points: list[EquityPoint] = []
+    valuations: list[Valuation] = []
+    reserves: dict[str, tuple[Reserve, Result]] = {}
+    fills: dict[str, list[FillBooking]] = defaultdict(list)
+    issues: set[str] = set()
+
+    fee_evidence: list[dict] = []
+
+    def fees_known(purpose: str, ref: MarketRef, first_ns: int, last_ns: int, known_ns: int) -> tuple[FeeSegment, ...]:
+        """在 known_ns 时已公布的、覆盖 [first_ns, last_ns] 的费率及公告。查不到为空，答案不合约定则报错。"""
+        found = fee_segments_as_of(source.fees, environment, ref.series_ticker, ref.event_ticker, first_ns, last_ns, known_ns, ledger.precision)
+        fee_evidence.append({"purpose": purpose, "ticker": ref.ticker, "window": [first_ns, last_ns], "known_ns": known_ns, "segments": [plain(x) for x in found]})
+        for x in found:
+            _same_rate(fee_rates, x.terms)
+        return found
+
+    def mark(at: int) -> None:
+        quotes, basis = {}, {}
+        for ticker, position in ledger.positions().items():
+            if ticker in determined:
+                continue  # 已公布结果的由账本按结果计值
+            levels, basis[ticker] = _quote(markets.get(ticker), position, at, max_quote_age_ns)
+            if levels is not None:
+                if fee := fees_known("exit", refs[ticker], at, at, at):
+                    quotes[ticker] = levels, fee[0].terms
+                    basis[ticker] |= {
+                        "fee_version_id": fee[0].terms.fee_version_id, "fee_status": fee[0].terms.status,
+                        "fee_evidence_id": fee[0].evidence_id, "fee_available_at_ns": fee[0].available_at_ns, "fee_tier": fee[0].tier,
+                    }  # fmt: skip
+                else:
+                    basis[ticker] = {"basis": "exit_fee_unknown"}
+            if source.grade(ticker, at) < Grade.C or ticker in markets and markets[ticker].untimed:
+                issues.add(f"valuation_below_c: {ticker}")
+        values = ledger.values(quotes)
+        for ticker, (low, high) in values.items():
+            if ticker in basis or low or high:
+                valuations.append(Valuation(at, ticker, low, high, **basis.get(ticker, {"basis": "result"})))
+        cash = sum(ledger.cash_totals().values())
+        points.append(EquityPoint(at, cash + sum(v[0] for v in values.values()), cash + sum(v[1] for v in values.values()), -ledger.balance("external_flow")))
+
+    # 日界时刻的变化属于次日，所以每天另在日界前一刻估值
+    pending = sorted({*marks, *range(start_ns + DAY - 1, end_ns, DAY), end_ns})
+    if pending[0] < start_ns or pending[-1] > end_ns:
+        raise ValueError("估值时刻须在评估时段内")
+    begun, determined, approved = False, set(), {}
+    for n, (fact, at) in enumerate(facts):
+        funding = isinstance(fact, CashMove)
+        if at > end_ns:
+            raise ValueError(f"评估终点之后仍有事实: {type(fact).__name__} {at}")
+        if not begun and (at > start_ns or not funding):
+            if at < start_ns:
+                raise ValueError("评估起点之前已有交易，须从没有持仓的账户开始")
+            mark(start_ns)  # 起点时刻的成交另记一点，不覆盖期初
+            begun = True
+        if funding and fact.move_type == "adjustment":
+            raise ValueError(f"调整 {fact.move_id} 无法归到市场，不能评估")
+        while pending[0] < at:
+            mark(pending.pop(0))
+        result = ledger.apply(fact, at)
+        if isinstance(fact, Reserve):
+            if result.status in ("applied", "rejected"):
+                i = fact.intent
+                reserves[i.intent_id] = fact, result
+                if result.status == "applied":
+                    if refs.setdefault(i.market.ticker, i.market) != i.market:
+                        raise ValueError(f"{i.market.ticker} 的系列、赛事或合约设定前后不一: {refs[i.market.ticker]} / {i.market}")
+                    approved[at, i.intent_id] = replace(i, count_e2=result.approved_count_e2)
+                    for terms in fact.fees:
+                        _same_rate(fee_rates, terms)
+                # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
+                if tuple(x.terms for x in fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
+                    issues.add(f"reserve_fee_unproven: {i.intent_id}")
+        elif isinstance(fact, FillBooking) and result.status == "applied":
+            fills[fact.fill.intent_id].append(fact)
+            _same_rate(fee_rates, fact.fee)
+            known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
+            # 生效终点可能后来才公布，不参与比较
+            if not known or replace(known[0].terms, effective_to_ns=fact.fee.effective_to_ns) != fact.fee:
+                issues.add(f"fee_unproven: {fact.fee.fee_version_id}")
+        elif isinstance(fact, Determination) and result.status == "applied":
+            determined.add(fact.ticker)
+        if begun and (n + 1 == len(facts) or facts[n + 1][1] != at):
+            mark(at)
+    if not begun:
+        mark(start_ns)
+    for at in pending:
+        if points[-1].at_ns != at or at == start_ns:
+            mark(at)
+    if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
+        raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
+    exchange = _rerun(source, facts, approved)
+
+    groups = {t: group_of(r) for t, r in sorted(refs.items())}
+    final = {v.market: (v.low_e6, v.high_e6) for v in valuations if v.at_ns == end_ns}
+    orders, found = _orders(ledger, reserves, exchange, fills, source.grade)
+    booked = {digest(encode(f)) for f, _ in facts if isinstance(f, (Determination, SettlementPaid))}
+    issues |= {f"settlement_not_booked: {f.ticker}" for at, f in exchange.settled if f.ticker in refs and at <= end_ns and digest(encode(f)) not in booked}
+    issues |= {f"scenario_exit_fee: {v.fee_version_id}" for v in valuations if v.fee_status not in (None, "verified")} | found
+    ledger_digest = digest([[book.environment, book.precision, book.precision_verified], [[at, encode(f)] for f, at in facts]])
+    inputs = {
+        "ledger": ledger_digest, "manifest": source.result.manifest_sha256, "trace": source.result.trace_sha256,  # 清单已含全部事件的摘要
+        "period": [start_ns, end_ns], "marks": marks, "max_quote_age_ns": max_quote_age_ns, "groups": groups,
+        "records": [plain(r) for r in exchange.venue.records()], "valuations": [plain(v) for v in valuations],
+        "fees": fee_evidence, "issues": sorted(issues),
+    }  # fmt: skip
+    return TradingRun(
+        ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
+        (*ledger.certification_issues(), *sorted(issues)),
+    )  # fmt: skip
+
+
+# 重跑交易所线
+
+
+class _Exchange(_Run):
+    """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
+
+    def __init__(self, source: Source, bodies: dict[str, object]):
+        super().__init__(source.config, source.events, {}, None, source.venue, None)
+        self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
+        self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
+        self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
+        index = None
+        for t in source.result.trace:
+            if t["type"] == "decision":
+                index = t["index"]
+            elif t["type"] == "gate":
+                for s in t["submissions"]:
+                    body = bodies.get((t["at_ns"], digest(s["body"])))
+                    if body is None:
+                        raise ValueError(f"请求 {s['request_id']} 在账本中没有同一时刻获批的预留或撤单")
+                    delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s["request_id"], index)
+                    self.push(t["at_ns"] + delay, ARRIVAL, (Submission(s["request_id"], tuple(s["entity"]), body), None))
+
+    def decision(self, at_ns, index) -> None:
+        pass
+
+    def market(self, at_ns, placed) -> None:
+        if id(placed) not in self.applied and placed.event.kind in BOOKS:
+            self.current[placed.event.entity] = placed.event.payload if placed.event.kind is Kind.BOOK else None
+        super().market(at_ns, placed)
+
+    def arrival(self, at_ns, item) -> None:
+        super().arrival(at_ns, item)
+        body = item[0].body
+        if not isinstance(body, CancelRequested):
+            self.shown.setdefault(body.intent_id, self.current.get(item[0].entity))
+
+    def delivery(self, at_ns, item) -> None:
+        if isinstance(item, Report):
+            self.log(at_ns, "report", report=plain(item))
+        else:
+            self.log(at_ns, "account_event", kind=str(item.kind), entity=list(item.entity), evidence_id=item.evidence_id)
+            if isinstance(item.payload, (Determination, SettlementPaid)):
+                if item.entity[1] != item.payload.ticker:
+                    raise ValueError(f"{item.evidence_id} 的市场与内容不符")
+                self.settled.append((at_ns, item.payload))
+
+
+def _outcome(trace) -> list[dict]:
+    return [{k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report", "account_event")]
+
+
+def _check_manifest(source: Source) -> None:
+    r, c = source.result, source.config
+    if any(e.entity[0] != c.environment for e in source.events):
+        raise ValueError("输入混有其他环境的事件")
+    expected = {k: plain(getattr(c, k)) for k in c.__dataclass_fields__} | {
+        "venue": {"type": f"{type(source.venue).__module__}.{type(source.venue).__qualname__}", "config": plain(source.venue.config)},
+        "events_sha256": sha256(lines(plain(e) for e in sorted(source.events, key=lambda e: (e.stream, e.source_seq)))),
+    }
+    if wrong := [k for k, v in expected.items() if r.manifest.get(k) != v]:
+        raise ValueError(f"与回放清单不符: {wrong}")
+    if (sha256(lines([r.manifest])), sha256(lines(r.trace))) != (r.manifest_sha256, r.trace_sha256):
+        raise ValueError("回放清单或记录与其摘要不符")
+    if source.venue.records():
+        raise ValueError("重跑须用尚未用过的模拟交易所")
+
+
+def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent]) -> _Exchange:
+    """`approved` 为账本重放得出的获批意图，数量已按批准的缩减。发出的请求须与之逐一对应，不多不少。"""
+    r = source.result
+    bodies = {(at, digest(plain(i))): i for (at, _), i in approved.items()}
+    sent = Counter((t["at_ns"], digest(s["body"])) for t in r.trace if t["type"] == "gate" for s in t["submissions"])
+    if wrong := [i.intent_id for key, i in bodies.items() if sent[key] != 1]:
+        raise ValueError(f"账本批准的意图没有恰好发出一次，或发出的内容、数量与批准的不同: {wrong}")
+    bodies |= {(at, digest(plain(f))): f for f, at in facts if isinstance(f, CancelRequested)}
+    exchange = _Exchange(source, bodies)
+    exchange.go()
+    if _outcome(exchange.trace) != _outcome(r.trace):
+        raise ValueError("重跑得到的到达、回报与结算送达同原记录不符")
+
+    delivered = {(t["at_ns"], digest(t["report"]["body"])) for t in r.trace if t["type"] == "report"}
+    settled = {(at, digest(encode(f))) for at, f in exchange.settled}
+    for f, at in facts:
+        body = f.fill if isinstance(f, FillBooking) else f
+        if isinstance(body, (Fill, OrderClosed)) and (at, digest(plain(body))) not in delivered:
+            raise ValueError(f"{body.intent_id} 的成交或终态不在该时刻送达的回报中")
+        if isinstance(body, (Determination, SettlementPaid)) and (at, digest(encode(body))) not in settled:
+            raise ValueError(f"{body.ticker} 的结果或到账不在该时刻送达的事件中")
+    return exchange
+
+
+def _same_rate(seen: dict[str, tuple], terms: FeeTerms) -> None:
+    """同一费率版本号在预留、入账与估值中须是同一费率。核实状态随公告的时效变化，另按每次使用时的状态认定。"""
+    content = terms.taker_rate, terms.maker_rate
+    if seen.setdefault(terms.fee_version_id, content) != content:
+        raise ValueError(f"费率版本 {terms.fee_version_id} 前后不一: {seen[terms.fee_version_id]} / {content}")
+
+
+# 估值
+
+
+class _Market:
+    """一个市场送达本方的盘口与状态，用于估值。"""
+
+    def __init__(self, events: list[Event], stress_ns: int):
+        if len({e.stream for e in events if e.kind in BOOKS}) > 1:
+            raise ValueError(f"{events[0].entity[1]} 的盘口来自多条流，先后不清")
+        self.untimed = any(e.available_at_ns is None for e in events)
+        rows = sorted(events, key=lambda e: (e.stream, e.source_seq))
+        self._book = _delivered([e for e in rows if e.kind in BOOKS], stress_ns)
+        status: dict[str, list[Event]] = defaultdict(list)
+        for e in rows:
+            if e.kind in STATUS:
+                status[e.stream].append(e)
+        self._status = [_delivered(r, stress_ns) for r in status.values()]
+
+    def at(self, at_ns: int) -> tuple[Event | None, Kind]:
+        """当时已送达的最新盘口与市场状态。不同流的状态只在时间上确有先后时才取代，先后不清的按停市或收盘计，与流名无关。"""
+        latest = [e for rows in self._status if (e := _latest(rows, at_ns))]
+        standing = {e.kind for e in latest if not any(x.exchange_at_ns is not None and x.exchange_at_ns >= _happened_before(e) for x in latest if x is not e)}
+        return _latest(self._book, at_ns), next((k for k in (Kind.MARKET_CLOSE, Kind.MARKET_HALT) if k in standing), Kind.MARKET_OPEN)
+
+
+def _happened_before(e: Event) -> int:
+    """事件真实时刻的上界（不含）。没有来源时间的，至迟在可用时刻发生。"""
+    return e.available_at_ns + 1 if e.exchange_at_ns is None else e.exchange_at_ns + e.exchange_precision_ns
+
+
+def _delivered(events: list[Event], stress_ns: int) -> list[tuple[int, Event]]:
+    """同一条流的 (送达时刻, 到那时为止次序最后的事件)。送达不早于来源时刻，另加附加延迟。没有可用时刻的不参与估值。"""
+    rows = sorted((max(e.available_at_ns, e.exchange_at_ns or e.available_at_ns) + stress_ns, i) for i, e in enumerate(events) if e.available_at_ns is not None)
+    latest = accumulate((i for _, i in rows), max)
+    return [(at, events[i]) for (at, _), i in zip(rows, latest, strict=True)]
+
+
+def _latest(rows: list[tuple[int, Event]], at_ns: int) -> Event | None:
+    return rows[i - 1][1] if (i := bisect_right(rows, at_ns, key=lambda r: r[0])) else None
+
+
+def _by_market(events: Iterable[Event], stress_ns: int) -> dict[str, _Market]:
+    rows: dict[str, list[Event]] = defaultdict(list)
+    for e in events:
+        if e.kind in BOOKS + STATUS:
+            rows[e.entity[1]].append(e)
+    return {t: _Market(r, stress_ns) for t, r in rows.items()}
+
+
+def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
+    """当时可用于平仓的对侧各档，以及依据。"""
+    shown, status = market.at(at) if market else (None, Kind.MARKET_OPEN)
+    if shown is None:
+        return None, {"basis": "no_quote"}
+    if status is not Kind.MARKET_OPEN:
+        return None, {"basis": str(status)}
+    if shown.kind is Kind.BOOK_INVALID:
+        return None, {"basis": "book_invalid"}
+    try:
+        check_book(shown.payload.bids, shown.payload.asks)
+    except InvalidBook as e:
+        return None, {"basis": e.cause}
+    if at - shown.available_at_ns > max_age:
+        return None, {"basis": "quote_stale"}
+    levels = shown.payload.bids if position > 0 else shown.payload.asks
+    return levels, {"basis": "quote", "evidence_id": shown.evidence_id, "available_at_ns": shown.available_at_ns, "tier": str(shown.tier)}
+
+
+# 持仓与订单
+
+
+def _positions(ledger: Book, groups: dict[str, str], values: dict[str, tuple[int, int]]) -> tuple[PositionOutcome, ...]:
+    """每个市场一条。占用取累计净流出的最大值，不含成交前的冻结；中途平仓再开的，间隔期间也按占用计。"""
+    postings, owner = ledger.postings(), {}
+    flows: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    for e in ledger.entries:
+        if e.cause_type not in ("fill", "settlement", "correction"):
+            continue  # 预留与释放只在现金内部转移，外部资金不属于任何市场
+        ticker = owner[e.entry_id] = owner[e.reverses] if e.reverses else postings[e.cause_id].ticker if e.cause_type == "fill" else e.cause_id.rsplit("#", 1)[0]
+        flows[ticker][e.at_ns] += sum(v for account, v in e.legs if account in ("cash_available", "cash_reserved"))
+    held, out = ledger.positions(), []
+    for ticker, by_time in flows.items():
+        still_open = ticker in held or any(values.get(ticker, (0, 0)))
+        out.append(PositionOutcome(
+            ticker, groups[ticker], min(by_time), None if still_open else max(by_time),
+            max(0, *(-x for x in accumulate(by_time.values()))), sum(by_time.values()) + values.get(ticker, (0, 0))[0],
+        ))  # fmt: skip
+    return tuple(out)
+
+
+def _orders(ledger, reserves, exchange: _Exchange, fills, grade) -> tuple[list[OrderOutcome], set[str]]:
+    arrived, issues = {}, set()
+    for r in exchange.venue.records():
+        name = r.intent.intent_id
+        fact, result = reserves.get(name, (None, None))
+        if fact is None or result.status != "applied" or r.intent != replace(fact.intent, count_e2=result.approved_count_e2):
+            raise ValueError(f"{name} 的请求与账本批准的不符")
+        if grade(r.intent.market.ticker, r.arrived_at_ns) != r.grade:
+            raise ValueError(f"{name} 的证据等级与撮合所用不符")
+        arrived[name] = _arrived(ledger, fact, r, fills.get(name, ()), exchange.shown[name])
+        if r.grade < Grade.C:
+            issues.add(f"evidence_below_c: {name}")
+        if r.maker_unmodeled:
+            issues.add(f"maker_unmodeled: {name}")
+    out = list(arrived.values())
+    for name, (fact, result) in reserves.items():
+        if name not in arrived:
+            i, reason = fact.intent, f"ledger:{result.reason}"  # 获批的都已核对到达；被拒的没有可用深度，仍计入成交率分母
+            out.append(OrderOutcome(name, i.market.ticker, i.outcome_side, None, i.count_e2, 0, (), (), reason))
+    return out, issues
+
+
+def _arrived(ledger: Book, fact: Reserve, r: OrderRecord, booked: Sequence[FillBooking], shown: Shown | None) -> OrderOutcome:
+    i = fact.intent
+    filled = _match_fills(ledger, r, [b.fill for b in booked])
+    book_id, visible = None, ()  # 被拒绝或盘口不可用时没有可用深度
+    if r.book_evidence_id is not None and _tradable(r) and (levels := _levels(shown, r)):
+        book_id, visible = r.book_evidence_id, levels
+    if r.maker_unmodeled:
+        visible = None
+    if filled < r.filled_e2:
+        reason = "fill_not_booked"
+    elif r.result.unfilled_e2:
+        reason = r.cause or ("fill_model" if r.unfilled_model_e2 else "insufficient_depth")
+    else:
+        reason = "reduced" if filled < i.count_e2 else None
+    takes = tuple((t.level_price_e4, t.count_e2, t.level_consumed_before_e2) for t in r.result.takes)
+    return OrderOutcome(i.intent_id, i.market.ticker, i.outcome_side, book_id, i.count_e2, filled, visible, takes, reason)
+
+
+def _match_fills(ledger: Book, r: OrderRecord, fills: Sequence[Fill]) -> int:
+    """每笔入账成交对应一次逐档消耗：价、量、时刻、证据都须相同，且一档至多一笔。费用由账本重放核对。"""
+    left = {(t.yes_price_e4, t.count_e2) for t in r.result.takes}
+    for f in fills:
+        if (f.yes_price_e4, f.count_e2) not in left or (f.exec_at_ns, f.evidence_id, f.role) != (r.arrived_at_ns, r.book_evidence_id, "taker"):
+            raise ValueError(f"成交 {f.fill_id} 在 {r.intent.intent_id} 的撮合记录中没有对应的一档")
+        left.remove((f.yes_price_e4, f.count_e2))
+    filled = sum(f.count_e2 for f in fills)
+    if filled != ledger.order(r.intent.intent_id).booked_e2:
+        raise ValueError(f"{r.intent.intent_id} 的入账数量与成交不符")
+    return filled
+
+
+def _tradable(r: OrderRecord) -> bool:
+    """到达时盘口可用且未被拒绝。零成交并当场关闭的，除自成交保护外，原因都在盘口或市场状态。"""
+    return r.cause in (None, "self_trade_prevented") or r.closed_at_ns != r.arrived_at_ns
+
+
+def _levels(book: Shown, r: OrderRecord) -> tuple[tuple[int, int], ...]:
+    """限价以内的公开各档。"""
+    limit = r.intent.limit_yes_e4
+    if r.intent.outcome_side == "yes":
+        return tuple(x for x in book.asks if x[0] <= limit)
+    return tuple(x for x in book.bids if x[0] >= limit)
