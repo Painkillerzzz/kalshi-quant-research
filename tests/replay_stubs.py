@@ -58,6 +58,12 @@ class StubVenue:
         filled, cost = self._match(self.books.get(s.entity), s.body)
         return (Report(f"{s.request_id}/1", s.request_id, s.entity, at_ns, "fill" if filled else "canceled", {"count_e2": filled, "cost_e6": cost}),)
 
+    def next_deadline_ns(self):
+        return None
+
+    def on_time(self, at_ns):
+        return ()
+
     def preview(self, s, events, at_ns):
         states = [self.books.get(s.entity), *(e.payload if e.kind is Kind.BOOK else None for e in events)]
         return [(n, -c) for n, c in (self._match(b, s.body) for b in states)]
