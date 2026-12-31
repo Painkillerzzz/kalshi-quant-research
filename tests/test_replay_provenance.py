@@ -46,10 +46,9 @@ def test_自带预热的窗口经核验得到可存档的记录(store):  # noqa:
     assert (w.first_seq, w.count, changes[0].book is not None) == (changes[0].seq, len(changes), True) and w.line_count > w.count
     events = [*events_of(changes), Event("life", 1, Kind.RESULT, ("synthetic", M1), 24 * S, 1, 24 * S, Tier.V1, "r", {"yes_value_e4": 0})]
     r = run(books, events, 15 * S)
-    record = verify_book_events(r.manifest, events, books, [w])
+    record = verify_book_events(r.manifest, books, [w])
     assert record["replay_manifest_sha256"] == r.manifest_sha256 and record["unverified_streams"] == ["life"]  # 结算事件不在核验范围内
     assert record["policy_book"] == "unverified"  # 事后无从得知策略实际读了哪一份
-    assert record == verify_book_events(r.manifest, reversed(events), books, [w])
 
 
 @pytest.mark.parametrize("damage", ["earliest", "settled", "depth", "missing_warmup", "missing_last", "swapped", "foreign", "duplicate_market"])
@@ -75,7 +74,7 @@ def test_篡改乱序与缺预热一律不通过(store, damage):  # noqa: F811
     else:
         windows = [w, w]
     with pytest.raises(Unverified):
-        verify_book_events(run(books, events, 15 * S).manifest, events, books, windows)
+        verify_book_events(run(books, events, 15 * S).manifest, books, windows)
 
 
 def test_清单本身被改或窗口不够长也不通过(store):  # noqa: F811
@@ -85,14 +84,16 @@ def test_清单本身被改或窗口不够长也不通过(store):  # noqa: F811
     r = run(books, events, 15 * S)
     for bad in (replace(w, start_ns=2 * S), replace(w, count=1), replace(w, line_sha256="0" * 64), replace(w, first_seq=0), replace(w, books_sha256="0" * 64)):
         with pytest.raises(Unverified):
-            verify_book_events(r.manifest, events, books, [bad])
+            verify_book_events(r.manifest, books, [bad])
     with pytest.raises(Unverified, match="摘要"):
-        verify_book_events(r.manifest, events[1:], books, [w])
+        verify_book_events({**r.manifest, "streams": {}}, books, [w])
+    with pytest.raises(Unverified, match="没有对应"):
+        verify_book_events(r.manifest, books, [])
     with pytest.raises(Unverified, match="策略盘口"):
-        verify_book_events(run(books, events, 15 * S, sha="0" * 64).manifest, events, books, [w])
+        verify_book_events(run(books, events, 15 * S, sha="0" * 64).manifest, books, [w])
     for at, latency in ((14 * S, LAG), (15 * S, replace(LAG, send_ns=10 * S))):  # 决策早于窗口；请求到达晚于窗口
         with pytest.raises(Unverified, match="没有盖住"):
-            verify_book_events(run(books, events, at, latency=latency).manifest, events, books, [w])
+            verify_book_events(run(books, events, at, latency=latency).manifest, books, [w])
     with pytest.raises(ValueError):
         books.window(M1, 5 * S, 5 * S)
 
@@ -108,11 +109,15 @@ def test_随机时段的窗口与全段回放逐单一致(store, policy):  # noq
         assert changes == tuple(whole[w.first_seq : w.first_seq + w.count])
         a, b = (run(books, events_of(x), at, policy, zero) for x in (whole, changes))
         assert a.trace == b.trace
-        verify_book_events(b.manifest, events_of(changes), books, [w])
+        verify_book_events(b.manifest, books, [w])
 
 
-def test_没有记录的市场给出空窗口(store):  # noqa: F811
-    w, changes = store(tape()).window("SYN-NEVER", 0, S)
+def test_没有记录的市场给出空窗口_核验时视同没有该来源(store):  # noqa: F811
+    books = store(tape())
+    w, changes = books.window("SYN-NEVER", 0, S)
+    r, _ = replay_from_books(settings(15 * S), books.root, sha(books), [M1, "SYN-NEVER"], 25 * S, [], {}, BuyAtSeenAsk(), StubVenue(), StubAccount())
+    assert list(r.manifest["streams"]) == [f"book:{M1}"]
+    assert verify_book_events(r.manifest, books, [books.window(m, 15 * S, 25 * S)[0] for m in (M1, "SYN-NEVER")])
     assert changes == () and (w.first_seq, w.count, w.line_count) == (0, 0, 0)
 
 
@@ -162,7 +167,7 @@ def test_策略读另一份盘口时得不到同源记录(store, policy):  # noq
     misled = BuyAtSeenAsk()
     mixed = replay(settings(at, policy, inputs={"book": sha(a)}), events_of(changes), {"book": b}, misled, StubVenue(), StubAccount())
     assert misled.seen == [7000]
-    assert verify_book_events(mixed.manifest, events_of(changes), a, [w])["policy_book"] == "unverified"
+    assert verify_book_events(mixed.manifest, a, [w])["policy_book"] == "unverified"
     # 入口不接受任何一种混用
     for kw in ({"sources": {"book": b}}, {"root": b.root}, {"inputs": {"book": sha(b)}}, {"events": events_of(b.window(M1, at, end)[1])},
                {"events": [replace(e, stream="other") for e in events_of(changes)]}):  # fmt: skip
@@ -177,9 +182,7 @@ def test_入口给出的事件通过事后核对且列出未核验的输入(stor
     config = settings(15 * S, inputs={"signal": "1" * 64})
     r, record = replay_from_books(config, books.root, sha(books), [M1, M2], 25 * S, [life], {"signal": FactTable(())}, BuyAtSeenAsk(), StubVenue(), StubAccount())
     assert (record["unverified_streams"], record["unverified_sources"]) == (["life"], ["signal"])
-    parts = [books.window(m, 15 * S, 25 * S) for m in (M1, M2)]
-    events = [life, *(e for (w, c) in parts for e in events_of(c, w.market))]
-    assert verify_book_events(r.manifest, events, books, [w for w, _ in parts])["windows"] == record["windows"]
+    assert verify_book_events(r.manifest, books, [books.window(m, 15 * S, 25 * S)[0] for m in (M1, M2)])["windows"] == record["windows"]
     with pytest.raises(Unverified, match="没有盖住"):
         replay_from_books(config, books.root, sha(books), [M1], 15 * S + 5, [], {"signal": FactTable(())}, BuyAtSeenAsk(), StubVenue(), StubAccount())
 

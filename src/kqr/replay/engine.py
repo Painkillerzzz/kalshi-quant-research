@@ -259,7 +259,7 @@ def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, 
         raise ValueError("可见数据源与输入摘要不一一对应")
     run = _Run(config, events, feeds, sources, strategy, venue, account)
     run.go()  # 先跑完：流式来源读尽之后才有摘要
-    streams = {name: t.row() for name, t in sorted(run.digests.items())}
+    streams = {name: t.row() for name, t in sorted(run.digests.items()) if t.kinds}  # 空来源等于没有给出
     manifest = {
         **{k: plain(getattr(config, k)) for k in config.__dataclass_fields__},
         "strategy": {"id": strategy.strategy_id, "version": strategy.version, "config": plain(strategy.config)},
