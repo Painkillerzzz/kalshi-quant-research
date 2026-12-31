@@ -180,6 +180,7 @@ class Recorder:
             "market_lifecycle_v2": {"channels": ["market_lifecycle_v2"]},  # 该频道不支持市场过滤
         }
         self._down: dict[str, _Down] = {}  # 本连接中降级的辅助频道
+        self._sids: dict[str, int] = {}  # 本连接中已确认的辅助频道 → 订阅标识
         self._unsure, self._listing = False, None  # 重复订阅的回应判明不了归属，须列出现有订阅核对；及其命令 ID
         for channel, p in channels.items():
             pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
@@ -254,7 +255,7 @@ class Recorder:
     def _answer(self, text: str, pending: dict, connection: str) -> None:
         """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
 
-        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，且不是盘口的那一个；命令 ID 可以省略，给出（包括空值）则须是整数且与命令相符；
+        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，且各频道互不相同，不论确认先后；命令 ID 可以省略，给出（包括空值）则须是整数且与命令相符；
         不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
         """
         try:
@@ -271,9 +272,12 @@ class Recorder:
             if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
                 for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
                     del pending[c]
+                for name in [name for name, sid in self._sids.items() if sid == self.state.sid]:  # 辅助频道的确认先到，此时才看出冲突
+                    del self._sids[name]
+                    self._channel_failed(name, "sid_conflict", connection)
             return
         command = msg.get("id")
-        if kind == "subscribed" and (not self._auxiliary(body.get("sid")) or "id" in msg and not whole(command)):
+        if kind == "subscribed" and (not self._auxiliary(body.get("channel"), body.get("sid")) or "id" in msg and not whole(command)):
             return
         if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
@@ -288,14 +292,15 @@ class Recorder:
             code = body.get("code")
             self._channel_failed(channel, f"rejected_{code if whole(code) else 'unreadable'}", connection, stop=whole(code) and code not in TRANSIENT)
         elif body.get("channel") == channel:
-            self._established(command, pending, connection)
+            self._established(command, body["sid"], pending, connection)
 
-    def _auxiliary(self, sid: object) -> bool:
-        """可以是辅助频道的订阅标识：真正的整数，且不是盘口的那一个。"""
-        return whole(sid) and sid != self.state.sid
+    def _auxiliary(self, channel: object, sid: object) -> bool:
+        """可以是该辅助频道的订阅标识：真正的整数，且不是盘口或另一辅助频道的那一个。盘口后确认的，由盘口确认时回查。"""
+        return whole(sid) and sid != self.state.sid and all(other == channel or sid != used for other, used in self._sids.items())
 
-    def _established(self, command: int, pending: dict, connection: str) -> None:
+    def _established(self, command: int, sid: int, pending: dict, connection: str) -> None:
         channel, _ = pending.pop(command)
+        self._sids[channel] = sid
         if channel in self._down:
             self._regained("channel_recovered", connection, self._down.pop(channel), [channel])
 
@@ -309,13 +314,13 @@ class Recorder:
             return
         if command == self._listing and isinstance(body, list):
             self._listing = None
-            present = {x["channel"] for x in body if isinstance(x, dict) and isinstance(x.get("channel"), str) and self._auxiliary(x.get("sid"))}
+            present = {x["channel"]: x.get("sid") for x in body if isinstance(x, dict) and isinstance(x.get("channel"), str)}
             for c, (channel, _) in list(pending.items()):
-                if channel != "orderbook_delta" and channel in present:
-                    self._established(c, pending, connection)
+                if channel != "orderbook_delta" and self._auxiliary(channel, present.get(channel)):
+                    self._established(c, present[channel], pending, connection)
         elif command in pending and pending[command][0] != "orderbook_delta":
-            if self._auxiliary(msg.get("sid")):
-                self._established(command, pending, connection)
+            if self._auxiliary(pending[command][0], msg.get("sid")):
+                self._established(command, msg["sid"], pending, connection)
             else:
                 self._unsure = True
 
