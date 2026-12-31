@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,9 @@ import pytest
 from kqr.ledger.book import BookFailed
 from kqr.ledger.store import LedgerStore, connect, transaction
 from kqr.ledger.types import CashMove
-from test_ledger_book import BAD_ACCOUNTS, EARLY, ENV, LATE, USD, closed, deposit, fill, market, reserve, settle
+from test_ledger_book import (
+    BAD_ACCOUNTS, EARLY, ENV, LATE, USD, closed, deposit, fill, held_long, market, recount, reserve, settle,
+)
 
 FACTS = [deposit(), reserve("O1"), fill("F2", "O1", 5500, 100, at=101), fill("F1", "O1", 5400, 200, at=100), closed("O1", 300)]
 
@@ -215,3 +218,37 @@ def test_conflicting_rates_in_one_request_stay_isolated_after_reopen(path, flip)
     again = LedgerStore(conn, ENV, 100, True)
     assert again.book.snapshot() == s.book.snapshot() and again.book.shard(2).reserved_e6 == 0
     assert again.book.certification_issues() == s.book.certification_issues() != [] and again.book.blocked
+
+
+def test_close_corrections_survive_a_restart_after_every_fact(path):
+    """重复、异文、迟到旧修订与重启交错，结果须与连续执行一致（G3-CLOSE-01）。"""
+    r2 = recount(300, 2, "A")
+    steps = [
+        (reserve("A", "no", 6000, 300), "applied", None),
+        (closed("A", 0), "applied", None),
+        (reserve("B", "no", 6000, 300), "applied", None),
+        (r2, "applied", None),
+        (replace(r2, evidence_id="ev-again"), "duplicate", None),  # 同一更正换证据重送
+        (recount(200, 2, "A"), "quarantined", "conflicting_repeat"),
+        (recount(200, 2, "A"), "duplicate", "conflicting_repeat"),
+        (recount(100, 1, "A"), "applied", "superseded"),
+        (recount(100, 1, "A"), "duplicate", "superseded"),
+    ]
+    head = list(held_long())
+    conn, plain = connect(path), connect(":memory:")
+    fill_up(conn, head)
+    straight = fill_up(plain, head)
+    for fact, status, reason in steps:
+        s = LedgerStore(conn, ENV, 100, True)
+        with transaction(conn):
+            got = s.apply(fact, s.book.last_at_ns + 1)
+        with transaction(plain):
+            assert straight.apply(fact, straight.book.last_at_ns + 1) == got
+        assert (got.status, got.reason) == (status, reason), fact
+        again = LedgerStore(conn, ENV, 100, True).book
+        assert again.snapshot() == s.book.snapshot() == straight.book.snapshot()
+        assert again.certification_issues() == straight.book.certification_issues()
+    # A 提交在先，平仓额度仍归 A；更正只占用一次
+    assert (again.order("A").final_e2, again.order("A").reserved_e6, again.order("B").reserved_e6) == (300, 30_100, 1_280_500)
+    assert "close_corrected: A" in again.certification_issues() and again.blocked
+    assert rows(conn) == rows(plain)
