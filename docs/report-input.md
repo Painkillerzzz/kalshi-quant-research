@@ -20,7 +20,7 @@
 
 ## `account`
 
-- `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算与更正分录的 `cause_id` 等于 `settlement_id`。
+- `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
 - `fills.fee_e6` 是净费用。
 - `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
@@ -40,7 +40,7 @@
 | 点差 | `−d(T0 − M)`，开平仓各一次 | 是 |
 | 延迟 | `−d(T1 − T0)` | 是 |
 | 深度滑点 | `−d(p − T1)` | 是 |
-| 费用 | 每笔成交的净费用 | 是 |
+| 费用 | 每笔成交的净费用，加账本在标量结算时记入 `fees` 的舍入 | 是 |
 | 调整 | 账本 `adjustment` 科目 | 是 |
 | 无基准 | 开仓或平仓缺任一报价时，该批全部价差 | 是 |
 | 残差 | 账本净损益减以上各项 | 单列，非零即告警 |

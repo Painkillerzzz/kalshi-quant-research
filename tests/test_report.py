@@ -1,0 +1,389 @@
+import copy
+import json
+import re
+from html.parser import HTMLParser
+
+import pytest
+
+from kqr.core.canonical import digest
+from kqr.report import alerts, demo
+from kqr.report.__main__ import main, render
+from kqr.report.attribution import attribute
+from kqr.report.html import Book, hours, scaled, usd
+from kqr.report.inputs import InputRejected, check_quality, check_section
+
+S, T0, M = demo.S, demo.T0, "SYN-X"
+
+
+def desk(cash=100_000_000):
+    d = demo.Desk()
+    d.deposit(0, cash)
+    return d
+
+
+def dollars(result, *names):
+    return [usd(result["total"]["items_half"][n]) for n in names]
+
+
+def failed(result):
+    return [c["name"] for c in result["checks"] if c["status"] == "fail"]
+
+
+def resealed(build):
+    build["quality"]["report_sha256"] = digest({k: v for k, v in build["quality"].items() if k != "report_sha256"})
+    build["build_sha256"] = digest({k: v for k, v in build.items() if k != "build_sha256"})
+    return build
+
+
+# ---- 归因：逐笔手算 ----
+
+
+def test_settlement_costs_are_measured_from_the_mid_and_counted_once():
+    d = desk()
+    # 决策 0.52/0.53，到达 0.53/0.54，吃 2 张 0.54、1 张 0.55，到期 1 美元
+    d.order("O", M, "yes", 300, 5500, 10, (5200, 5300), (5300, 5400))
+    d.fill("F1", "O", 200, 5400)
+    d.fill("F2", "O", 100, 5500)
+    d.settle(M, 100, 10_000)
+    r = attribute(d.section())
+    # 3 × (1 − 0.525)；3 × 0.005；3 × 0.01；1 × 0.01
+    assert dollars(r, "settlement", "spread", "latency", "slippage", "early_exit", "no_benchmark") == ["1.425", "−0.015", "−0.03", "−0.01", "0.00", "0.00"]
+    fees = sum(f["fee_e6"] for f in d.fills)
+    assert r["total"]["net_half"] == 2 * (2 * 460_000 + 450_000 - fees)  # 收款 3 − 成本 1.63 − 费用
+    assert r["total"]["residual_half"] == 0 and not failed(r)
+
+
+def test_buying_no_is_the_mirror_image():
+    d = desk()
+    d.order("O", M, "no", 100, 4500, 10, (4700, 4800), (4600, 4700))
+    d.fill("F", "O", 100, 4600)
+    d.settle(M, 100, 0)
+    r = attribute(d.section())
+    assert dollars(r, "settlement", "spread", "latency", "slippage") == ["0.475", "−0.005", "−0.01", "0.00"]
+    assert r["total"]["net_half"] == 2 * (460_000 - d.fills[0]["fee_e6"])
+
+
+def test_early_exit_uses_both_mids_first_in_first_out():
+    d = desk()
+    d.order("A", M, "yes", 100, 5000, 10, (3900, 4100), (3900, 4100))
+    d.fill("F1", "A", 100, 4100)
+    d.order("B", M, "yes", 100, 5000, 20, (4900, 5000), (4900, 5000))
+    d.fill("F2", "B", 100, 5000)
+    d.order("C", M, "no", 150, 5000, 30, (6000, 6200), (5900, 6100))
+    d.fill("F3", "C", 150, 5900)
+    s = d.section()
+    s["positions"] = [{"market": M, "side": "yes", "qty_e2": 50, "cost_e6": 250_000, "value_low_e6": 0, "value_high_e6": 500_000, "at_ns": T0 + 40 * S, "evidence_id": "FUND"}]
+    r = attribute(check_section("account", s))
+    assert [(p["qty_e2"], p["fill_ids"]) for p in r["pieces"]] == [(100, ["F1", "F3"]), (50, ["F2", "F3"])]
+    # 1 × (0.61 − 0.40) + 0.5 × (0.61 − 0.495)；点差 1×(0.01+0.01) + 0.5×(0.005+0.01)；延迟 1.5×0.01
+    assert dollars(r, "early_exit", "spread", "latency", "slippage", "settlement") == ["0.2675", "−0.0275", "−0.015", "0.00", "0.00"]
+    assert r["total"]["residual_half"] == 0 and not failed(r)
+
+
+def test_missing_benchmark_is_not_replaced_by_another_price():
+    for decision, arrival in ((None, (5200, 5300)), ((5200, 5300), None)):
+        d = desk()
+        d.order("O", M, "yes", 100, 5500, 10, decision, arrival)
+        d.fill("F", "O", 100, 5300)
+        d.settle(M, 100, 10_000)
+        r = attribute(d.section())
+        assert dollars(r, "no_benchmark", "settlement", "spread", "latency", "slippage") == ["0.47", "0.00", "0.00", "0.00", "0.00"]
+        assert r["total"]["residual_half"] == 0
+
+
+def test_correction_replaces_the_reversed_settlement():
+    d = desk()
+    d.order("O", M, "yes", 100, 5500, 10, (5200, 5300), (5200, 5300))
+    d.fill("F", "O", 100, 5300)
+    d.settle(M, 100, 10_000)
+    before = attribute(d.section())
+    d.settle(M, 300, 0, revision=2)
+    after = attribute(check_section("account", d.section()))
+    assert before["total"]["net_half"] - after["total"]["net_half"] == 2_000_000
+    assert dollars(after, "settlement") == ["−0.525"] and after["total"]["residual_half"] == 0 and not failed(after)
+    assert len(d.entries) == 5  # 原分录与冲销都保留
+
+
+def test_unfilled_opportunity_and_capital_stay_outside_net_pnl():
+    d = desk()
+    d.order("O", M, "yes", 1000, 5400, 10, (5200, 5300), (5300, 5400), "canceled", "fok_unfilled")
+    d.order("P", "SYN-Y", "yes", 100, 5400, 10, (5200, 5300), (5300, 5400), "canceled", "ioc_remainder")
+    d.order("Q", M, "yes", 100, 5400, 10, (5200, 5300), (5300, 5400), "unknown")
+    d.settlements.append({"settlement_id": f"{M}#1", "market": M, "yes_value_e4": 10_000, "announced_at_ns": T0 + 50 * S, "paid_at_ns": None, "supersedes": None, "evidence_id": "FUND"})
+    r = attribute(d.section())
+    assert r["total"]["net_half"] == 0 and not failed(r)
+    assert [(o["order_id"], o["half"], o["unknown"]) for o in r["opportunities"]] == [("O", 9_400_000, None), ("P", None, "尚无结算")]
+
+
+def test_capital_usage_integrates_cost_over_time():
+    d = desk()
+    d.order("O", M, "yes", 100, 5500, 10, (5200, 5300), (5200, 5300))
+    d.fill("F", "O", 100, 5300)
+    d.settle(M, 100, 10_000)
+    r = attribute(d.section())
+    assert r["capital_e6_ns"] == 530_000 * 150 * S and r["capital_peak_e6"] == 530_000
+
+
+def test_reordering_unrelated_input_lists_changes_nothing():
+    a = demo.account()
+    b = copy.deepcopy(a)
+    for k in ("orders", "fills", "settlements", "evidence", "equity"):
+        b[k].reverse()
+    x, y = attribute(a), attribute(b)
+    assert (x["total"], x["markets"], x["pieces"]) == (y["total"], y["markets"], y["pieces"])
+
+
+# ---- 对账与告警 ----
+
+
+@pytest.mark.parametrize("change,name", [
+    (lambda s: s["fills"][0].update(fee_e6=s["fills"][0]["fee_e6"] + 1), "账本费用等于成交费用之和"),
+    (lambda s: s["entries"].append({**s["entries"][1], "entry_id": "DUP"}), "同一成交至多一条有效分录"),
+    (lambda s: s["entries"][1]["legs"][0].update(debit_e6=1), "每条分录借贷相等"),
+    (lambda s: s["entries"].pop(1), "成交与结算均已入账"),
+    (lambda s: s["equity"][-1].update(cash_available_e6=1), "权益记录的现金与账本一致"),
+    (lambda s: s["positions"].clear(), "持仓数量与成交推算一致"),
+    (lambda s: s["positions"][0].update(cost_e6=1), "持仓成本与账本一致"),
+    (lambda s: s["entries"][0]["legs"][0].update(debit_e6=1), "可用现金不为负"),
+    (lambda s: s["fills"][0].update(yes_price_e4=5300), "归因残差为零"),
+    (lambda s: s["entries"][1].update(cause_id="NOWHERE"), "分录原因可查"),
+])  # fmt: skip
+def test_each_reconciliation_fault_is_reported_as_an_alert(change, name):
+    s = demo.account()
+    change(s)
+    r = attribute(s)
+    assert name in failed(r)
+    found = [a for a in alerts.from_account(s, r) if a["effect"].startswith(name)]
+    assert found and found[0]["severity"] == "critical" and found[0]["recovery"] is None
+    page = render(sections={"account": s})["account.html"]
+    assert name in page and "此数不可采用" in page
+
+
+def test_unknown_order_is_critical_and_unresolved():
+    s = demo.account()
+    a = next(a for a in alerts.from_account(s, attribute(s)) if a["kind"] == "unknown_order")
+    assert (a["severity"], a["end_ns"], a["recovery"], a["markets"]) == ("critical", None, None, ["SYN-HIGH-B72"])
+
+
+def test_gap_alert_covers_the_wait_for_a_snapshot_and_cites_the_recovery():
+    b = demo.quality()
+    found = [a for a in alerts.from_quality(b) if a["markets"] == ["SYN-BTC15M-2"]]
+    assert [((a["start_ns"] - T0) // S, (a["end_ns"] - T0) // S) for a in found] == [(1440, 1532)]
+    good = next(s for s in b["quality"]["markets"]["SYN-BTC15M-2"]["intervals"] if s["start_ns"] == T0 + 1532 * S)
+    assert good["state"] == "valid" and found[0]["recovery"] == good["evidence_ref"]
+
+
+def test_end_of_gap_without_valid_book_is_not_called_a_recovery():
+    by = {tuple(a["markets"]): a for a in alerts.from_quality(demo.quality()) if a["recovery"] is None}
+    never, tail = by[("SYN-BTC15M-3",)], by[("SYN-HIGH-B70", "SYN-HIGH-B72")]
+    assert never["end_ns"] == T0 + 2700 * S and "没有恢复" in never["effect"]
+    assert tail["end_ns"] is None
+
+
+def test_every_lost_nanosecond_is_covered_by_an_alert():
+    b = demo.quality()
+    found = alerts.from_quality(b)
+    for m, r in b["quality"]["markets"].items():
+        covered = sum((a["end_ns"] or b["quality"]["end_ns"]) - a["start_ns"] for a in found if m in a["markets"])
+        assert covered == r["time_ns"]["gap"] + r["time_ns"]["resync"]
+
+
+def test_unknown_cause_and_unplaced_damage_are_shown():
+    b = demo.quality()
+    spans = b["quality"]["markets"]["SYN-BTC15M-3"]["intervals"]
+    next(s for s in spans if s["state"] == "gap")["cause"] = "brand_new"
+    b["damaged"] = [{"name": "x.seg", "start_ns": None, "end_ns": None}]
+    found = alerts.from_quality(b)
+    assert any(a["kind"] == "damaged_segment" for a in found)
+    assert next(a for a in found if a["markets"] == ["SYN-BTC15M-3"])["severity"] == "critical"
+
+
+def test_failed_replay_check_is_an_alert():
+    s = demo.replay()
+    s["checks"][0]["status"] = "fail"
+    assert "收益不可采用" in render(sections={"replay": s})["replay.html"]
+
+
+# ---- 输入 ----
+
+
+@pytest.mark.parametrize("name,change", [
+    ("account", lambda s: s.update(extra=1)),
+    ("account", lambda s: s.pop("fills")),
+    ("account", lambda s: s["fills"][0].update(qty_e2=1.0)),
+    ("account", lambda s: s["fills"][0].update(qty_e2=True)),
+    ("account", lambda s: s["fills"][0].update(evidence_id="MISSING")),
+    ("account", lambda s: s["fills"][0].update(side="no")),
+    ("account", lambda s: s["fills"][0].update(qty_e2=10**6)),
+    ("account", lambda s: s["fills"].append(s["fills"][0])),
+    ("account", lambda s: s["orders"][0]["decision_quote"].update(yes_bid_e4=5300)),
+    ("account", lambda s: s["settlements"][-1].update(supersedes=None)),
+    ("account", lambda s: s.update(environment="live")),
+    ("account", lambda s: s.update(lot_method="average")),
+    ("account", lambda s: s["positions"][0].update(value_low_e6=9 * 10**6)),
+    ("model", lambda s: s["evaluations"][0].update(brier=0.1)),
+    ("model", lambda s: s["evaluations"][0].update(brier="1.2")),
+    ("model", lambda s: s["evaluations"][0].update(brier="nan")),
+    ("replay", lambda s: s["spans"].append(s["spans"][0])),
+    ("replay", lambda s: s["alerts"][0].update(end_ns=0)),
+    ("replay", lambda s: s["alerts"][0].update(recovery_evidence_id="MISSING")),
+])  # fmt: skip
+def test_malformed_sections_are_refused(name, change):
+    s = getattr(demo, name)()
+    check_section(name, s)
+    change(s)
+    with pytest.raises(InputRejected):
+        check_section(name, s)
+
+
+def test_edited_quality_report_is_refused():
+    b = demo.quality()
+    check_quality(b)
+    b["quality"]["total"]["coverage_ppm"] = 1_000_000
+    with pytest.raises(InputRejected):
+        check_quality(b)
+    with pytest.raises(InputRejected):
+        check_quality({"quality": {}})
+
+
+# ---- 页面 ----
+
+
+class Page(HTMLParser):
+    def __init__(self, text):
+        super().__init__()
+        self.tags, self.ids, self.hrefs, self.attrs = [], set(), [], []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        self.attrs += [k for k, _ in attrs]
+        d = dict(attrs)
+        if "id" in d:
+            assert d["id"] not in self.ids, "锚点重复"
+            self.ids.add(d["id"])
+        if "href" in d:
+            self.hrefs.append(d["href"])
+
+
+def everything():
+    return render(demo.quality(), "synthetic", {k: getattr(demo, k)() for k in ("replay", "model", "account")})
+
+
+def test_pages_are_inert_and_every_link_resolves():
+    files = everything()
+    pages = {k: Page(v) for k, v in files.items()}
+    assert len(pages) == 8
+    for name, p in pages.items():
+        assert not {"script", "form", "button", "input", "select", "textarea", "iframe", "object", "link", "img"} & set(p.tags)
+        assert not [a for a in p.attrs if a.startswith("on")]
+        assert "default-src 'none'" in files[name] and "合成数据" in files[name]
+        for h in p.hrefs:
+            target, _, mark = h.partition("#")
+            assert (target or name) in pages and (not mark or mark in pages[target or name].ids), h
+
+
+def test_every_metric_reaches_raw_evidence():
+    for name, text in everything().items():
+        if not name.startswith("evidence-"):
+            continue
+        links = {}
+        for block in re.findall(r'<article id="(\w+)">(.*?)</article>', text, re.S):
+            links[block[0]] = re.findall(r'href="#(\w+)"', block[1])
+        kind = "原始段清单" if name == "evidence-index.html" else "synthetic:"
+        roots = {i for i, body in re.findall(r'<article id="(\w+)">(.*?)</article>', text, re.S) if not links[i] and kind in body or "质量报告摘要" in body[:60]}
+        for start in links:
+            seen, todo = set(), [start]
+            while todo:
+                x = todo.pop()
+                if x not in seen:
+                    seen.add(x)
+                    todo += links[x]
+            assert seen & roots, f"{name} 的 {start} 追不到证据"
+
+
+def test_metric_without_source_or_with_missing_source_cannot_be_published():
+    b = Book("x")
+    with pytest.raises(ValueError):
+        b.metric("a", "1", "f", [])
+    b.metric("a", "1", "f", [("fill", "gone")])
+    with pytest.raises(ValueError):
+        b.evidence()
+
+
+def test_missing_input_is_said_not_shown_as_zero():
+    files = render(sections={"model": demo.model()})
+    for page in ("index", "replay", "account"):
+        assert "没有输入" in files[f"{page}.html"] and "0.00" not in files[f"{page}.html"]
+
+
+def test_text_from_inputs_is_escaped():
+    s = demo.replay()
+    s["excluded"][0]["reason"] = s["evidence"][0]["ref"] = '<script>alert(1)</script>"'
+    files = render(sections={"replay": s})
+    assert all("<script" not in v for v in files.values()) and "&lt;script&gt;" in files["evidence-replay.html"]
+
+
+def test_empty_ledger_and_empty_lists_render():
+    s = demo.account()
+    s |= {k: [] for k in ("entries", "orders", "fills", "settlements", "positions", "equity", "evidence")}
+    assert "没有分录" in render(sections={"account": s})["account.html"]
+    m = demo.model() | {"evaluations": []}
+    r = demo.replay() | {"spans": [], "funnel": [], "checks": [], "excluded": []}
+    render(sections={"model": m, "replay": r})
+
+
+def test_weather_coverage_shape_is_displayed():
+    b = demo.quality()
+    b["external"] = {
+        "configured": True, "config": {}, "unlisted_products": [],
+        "batches": [{"batch": ["synthetic", "noaa_gfs", "gfs_0p25", "h", "2030010100"], "status": "incomplete", "available_at_ns": None, "available_by_end": False, "missing": ["f006"]}],
+        "observations": [{"station": "SYNX", "slots": 4, "answered": 3, "timely": 3, "with_temperature": 2, "unanswered_from_ns": [T0], "failed_from_ns": [], "untimely_from_ns": [], "without_temperature_from_ns": [], "responses": {}, "observations": []}],
+        "climate": [{"location": "SYN", "slots": 1, "answered": 1, "usable": 1, "unanswered_from_ns": [], "failed_from_ns": [], "unusable_from_ns": [], "empty_listings": 0, "products": [{"product": "p", "status": "missing"}]}],
+    }  # fmt: skip
+    page = render(resealed(b), "synthetic")["index.html"]
+    assert "3/4" in page and page.count("外部数据缺失") == 3
+
+
+def test_numbers_are_exact():
+    assert (usd(1), usd(-1), usd(2_000_000), scaled(1_234_567_890, 6)) == ("0.0000005", "−0.0000005", "1.00", "1,234.56789")
+    assert (hours(0), hours(1), hours(1_500_000_000), hours(3600 * S)) == ("0.000 秒", "<0.001 秒（1 纳秒）", "1.500 秒", "1.000 小时")
+
+
+# ---- 命令行 ----
+
+
+def test_cli_writes_once_and_is_reproducible(tmp_path, capsys):
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert main(["--demo", "--out", str(a)]) == 0 and main(["--demo", "--out", str(b)]) == 0
+    assert {p.name: p.read_bytes() for p in a.iterdir()} == {p.name: p.read_bytes() for p in b.iterdir()}
+    assert main(["--demo", "--out", str(a)]) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a", "b"]
+
+
+def test_cli_refuses_real_data_inside_a_repository(tmp_path):
+    source = tmp_path / "q.json"
+    source.write_text(json.dumps(demo.quality()))
+    before = source.read_bytes()
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    argv = ["--quality", str(source), "--quality-environment", "prod", "--out"]
+    assert main([*argv, str(tmp_path / "repo" / "out")]) == 1 and not (tmp_path / "repo" / "out").exists()
+    assert main([*argv, str(tmp_path / "out")]) == 0
+    page = (tmp_path / "out" / "index.html").read_text()
+    assert "合成数据" not in page and "没有输入" in (tmp_path / "out" / "account.html").read_text()
+    assert source.read_bytes() == before
+
+
+def test_report_depends_on_nothing_that_can_write_the_ledger_or_reach_the_network():
+    import ast
+    from pathlib import Path
+
+    import kqr.report
+
+    allowed = {"kqr.report", "kqr.core", "kqr.standard"}
+    for path in Path(kqr.report.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []
+            for n in names:
+                assert n.split(".")[0] not in {"socket", "http", "urllib", "sqlite3", "subprocess", "websockets"}
+                assert not n.startswith("kqr") or ".".join(n.split(".")[:2]) in allowed, f"{path.name} 导入 {n}"
