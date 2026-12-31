@@ -7,6 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
 
+def encode_body(body) -> bytes:
+    return body.encode() if isinstance(body, str) else json.dumps(body).encode()
+
+
 @contextlib.contextmanager
 def http_server(respond):
     """respond(path, params, n) -> (status, headers, body)。产出 (端口, 收到的请求列表)。"""
@@ -17,7 +21,7 @@ def http_server(respond):
             u = urlsplit(self.path)
             seen.append((self.command, u.path, dict(parse_qsl(u.query)), dict(self.headers)))
             status, headers, body = respond(u.path.removeprefix("/trade-api/v2"), dict(parse_qsl(u.query)), len(seen))
-            data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            data = encode_body(body)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)

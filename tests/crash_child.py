@@ -19,10 +19,11 @@ def fault(name):
             os.kill(os.getpid(), signal.SIGKILL)
 
 
+os.umask(0o022)
 store = SegmentStore(root, environment="synthetic", fault=fault)
 start = store._seq
 for i in range(start, start + 12):
-    store.append({"kind": "note", "raw": f"r{i}", "received_at_ns": i})
+    store.append({"kind": "note", "raw": f"r{i}", "received_at_ns": i, "blob_sha256": store.put_blob(b"same")})
     if i % 2:
         store.flush()
         os.write(1, f"{i}\n".encode())  # 只有 fsync 返回后才声明持久

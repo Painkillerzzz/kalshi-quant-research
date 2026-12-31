@@ -1,6 +1,4 @@
 """天气批次与文本产品留存。只发 GET，主机写在代码里，不跟随重定向，不带任何凭据。
-
-尚未实现按字节范围取 GRIB 分量，大文件受 max_bytes 限制。
 """
 
 import http.client
@@ -11,8 +9,8 @@ from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
-from kqr.core.canonical import loads
-from kqr.external.batches import RequiredSet
+from kqr.core.canonical import digest, loads
+from kqr.external.batches import BatchPlan
 from kqr.ingest.rest import RequestFailed, RequestRefused
 from kqr.ingest.segments import SegmentStore
 
@@ -35,7 +33,7 @@ class ObjectClient:
     def environment(self) -> str:
         return "prod" if self.loopback_port is None else "synthetic"
 
-    def fetch(self, path: str) -> dict | None:
+    def fetch(self, path: str, byte_range: tuple[int, int] | None = None) -> dict | None:
         """返回正文与对象元数据；404 表示尚未发布，返回 None。截断的正文照样返回，由长度判定残缺。"""
         if not path.startswith("/") or path.startswith("//") or ".." in path:
             raise RequestRefused("路径不合法")
@@ -44,14 +42,17 @@ class ObjectClient:
         else:
             conn = http.client.HTTPConnection("127.0.0.1", self.loopback_port, timeout=self.timeout_s)
         try:
-            conn.request("GET", quote(path), headers={"User-Agent": "kqr-capture"})
+            headers = {"User-Agent": "kqr-capture"} | ({"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range else {})
+            conn.request("GET", quote(path), headers=headers)
             r = conn.getresponse()
             if r.status == 404:
                 return None
             if 300 <= r.status < 400:
                 raise RequestRefused(f"{self.source} 返回 {r.status}，不跟随重定向")
-            if r.status != 200:
+            if r.status != (206 if byte_range else 200):
                 raise RequestFailed(f"{self.source} 返回 {r.status}", r.status)
+            if byte_range and not (r.getheader("Content-Range") or "").startswith(f"bytes {byte_range[0]}-{byte_range[1]}/"):
+                raise RequestFailed(f"{self.source} 返回的字节范围与请求不符")
             declared = int(r.getheader("Content-Length") or -1)
             if declared > self.max_bytes:
                 raise RequestFailed(f"{self.source} 对象超过大小上限")
@@ -82,29 +83,50 @@ def _http_date(text: str | None) -> int | None:
         return None
 
 
-def _format_ok(name: str, data: bytes) -> bool:
-    return data[:4] == b"GRIB" and data[-4:] == b"7777" if name.endswith("grib2") else True
+def grib2_ok(data: bytes) -> bool:
+    """逐条报文核对：起始标识、第 2 版、声明长度、结束标识，且首尾相接不留余字节。不解码内容。"""
+    at = 0
+    while at < len(data):
+        size = int.from_bytes(data[at + 8 : at + 16], "big")
+        if data[at : at + 4] != b"GRIB" or data[at + 7 : at + 8] != b"\x02" or size < 20 or data[at + size - 4 : at + size] != b"7777":
+            return False
+        at += size
+    return at == len(data) > 0
 
 
-def capture_batch(store: SegmentStore, client: ObjectClient, required: RequiredSet, run_id: str, paths: dict[str, str], *, retrieval_mode: str) -> None:
-    """取一遍尚未完整收到的必需文件。可反复调用，直到齐套。"""
-    if client.environment != store.environment:
-        raise ValueError("客户端与存储的环境不一致")
-    if set(paths) != set(required.names):
-        raise ValueError("路径表必须与预先定义的必需集合完全一致")
+def register_plan(store: SegmentStore, plan: BatchPlan) -> None:
+    """取数之前写入清单。同一批次已有不同清单时拒绝，避免事后改口。"""
+    if plan.environment != store.environment:
+        raise ValueError("清单与存储的环境不一致")
+    stream = "plan:" + digest(list(plan.batch))
+    known = store.checkpoint(stream)
+    if known == plan.plan_id:
+        return
+    if known is not None:
+        raise ValueError("该批次已有不同清单")
+    store.append({"kind": "batch_plan", "plan_id": plan.plan_id, "plan": plan.as_dict()})
+    store.seal({stream: plan.plan_id})
+
+
+def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *, retrieval_mode: str) -> None:
+    """按清单取一遍。可反复调用，直到齐套。"""
+    if not client.environment == store.environment == plan.environment:
+        raise ValueError("客户端、存储与清单的环境不一致")
+    if client.source != plan.source:
+        raise ValueError("客户端来源与清单不符")
     if retrieval_mode not in ("forward", "backfill"):
         raise ValueError("必须声明前向或回补")
-    for name in required.names:
-        got = client.fetch(paths[name])
+    register_plan(store, plan)
+    for item in plan.inputs:
+        got = client.fetch(item.path, item.byte_range)
         if got is None:
             continue
         data = got.pop("data")
         at = got.pop("received_at_ns")
         forward = retrieval_mode == "forward"
         store.append({
-            "kind": "external_object", "source": client.source, "model": required.model, "run_id": run_id,
-            "required_set_id": required.required_set_id, "name": name, "retrieval_mode": retrieval_mode,
-            "blob_sha256": store.put_blob(data), "size_bytes": len(data), "format_ok": _format_ok(paths[name], data), **got,
+            "kind": "external_object", "source": client.source, "plan_id": plan.plan_id, **item.as_dict(), "retrieval_mode": retrieval_mode,
+            "blob_sha256": store.put_blob(data), "size_bytes": len(data), "format_ok": item.format == "opaque" or grib2_ok(data), **got,
             "received_at_ns": at if forward else None, "backfilled_at_ns": None if forward else at, "processed_at_ns": client.clock(),
         })  # fmt: skip
     store.flush()

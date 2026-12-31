@@ -78,19 +78,24 @@ class ReadClient:
     timeout_s: float = 10.0
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     clock: Callable[[], int] = field(default=time.time_ns, repr=False)
+    _proved: bool = field(default=False, init=False, repr=False)
 
     def get(self, path: str, params: dict | None = None) -> Response:
         if not PUBLIC_PATHS.fullmatch(path) or "/." in path:
             raise RequestRefused("路径不在公开数据白名单")
+        if self.auth_headers and not self._proved:
+            raise RequestRefused("密钥权限尚未证明，不签名发送请求")
         return self._get(path, params)
 
     def require_read_only(self, own_key_id: str) -> None:
-        """认证启动前调用。请求失败或证明不完整一律拒绝。"""
+        """认证启动前调用，也是证明之前唯一允许签名的请求。请求失败或证明不完整一律拒绝。"""
+        self._proved = False
         try:
             payload = self._get(KEYS_PATH, None).json()
         except (RequestFailed, ValueError):
             raise ScopeRefused("无法取得权限证明") from None
         require_read_only(payload, own_key_id)
+        self._proved = True
 
     def _get(self, path: str, params: dict | None) -> Response:
         params = {k: v for k, v in (params or {}).items() if v is not None}

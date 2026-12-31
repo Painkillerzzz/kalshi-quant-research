@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import re
 import subprocess
@@ -14,6 +13,9 @@ from fractions import Fraction
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from kqr.core.canonical import digest as canonical_digest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EX = ROOT / "research/examples"
@@ -29,8 +31,8 @@ TEMPLATE_FIELDS = "normalized_rule settlement_sources station_or_index observati
 
 
 def digest(row: dict, fields: list[str]) -> str:
-    body = json.dumps({k: row[k] for k in fields}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(body.encode()).hexdigest()
+    """与产品代码同一套规范化，避免两处算出不同摘要。"""
+    return canonical_digest({k: row[k] for k in fields})
 
 
 def check(ok: bool, msg: str) -> None:
@@ -59,7 +61,7 @@ def schemas() -> None:
         "contract_observations": "contract_observation",
         "forecast_runs": "forecast_run",
         "envelopes": "envelope",
-        "batch_requirements": "batch_requirement",
+        "batch_plans": "batch_plan",
         "trade_evidence": "trade_evidence",
         "quality_intervals": "quality_interval",
         "ledger_entries": "ledger_entry",
@@ -84,7 +86,10 @@ def visibility() -> None:
     runs, rows = example("forecast_runs"), example("envelopes")
     envelopes = {(e["recorder_instance_id"], e["ingest_seq"]): e for e in rows}
     check(len(envelopes) == len(rows), "观测标识重复")
-    needed = {b["required_set_id"]: set(b["names"]) for b in example("batch_requirements")}
+    plans = {b["plan_id"]: b for b in example("batch_plans")}
+    for b in plans.values():
+        check(b["plan_id"] == digest(b, [k for k in b if k != "plan_id"]), "清单摘要不符")
+        check(len({(i["path"], str(i["byte_range"])) for i in b["inputs"]}) == len(b["inputs"]), "清单内对象位置重复")
     day = runs[0]["initialized_at_ns"] - 6 * 3600 * 10**9
 
     def as_of(run_id: str, h: int, m: int):
@@ -99,7 +104,9 @@ def visibility() -> None:
         ready = [i["readable_at_ns"] for i in r["required_inputs"]]
         check(r["complete_at_ns"] == (max(ready) if all(ready) else None), f"{r['run_id']} complete_at 不是最后必需输入")
         names = [i["name"] for i in r["required_inputs"]]
-        check(len(names) == len(set(names)) and set(names) == needed.get(r["required_set_id"]), f"{r['run_id']} 未按预定义集合齐套")
+        plan = plans.get(r["plan_id"], {})
+        check(sorted(names) == sorted(i["name"] for i in plan.get("inputs", [])), f"{r['run_id']} 未按清单齐套")
+        check(all(plan.get(k) == r[k] for k in ("environment", "source", "model", "run_id")), f"{r['run_id']} 与清单身份不符")
         e = envelopes.get((r["recorder_instance_id"], r["ingest_seq"]))
         check(e is not None and e["raw_sha256"] == r["envelope_raw_sha256"], f"{r['run_id']} 原文摘要不符")
         shared = "environment source entity_key retrieval_mode complete_at_ns publication_evidence received_at_ns backfilled_at_ns processed_at_ns available_at_ns visibility_tier".split()

@@ -22,6 +22,9 @@ def main(argv=None) -> int:
         with SegmentStore(a.data_dir, environment=a.environment, config={"series": a.series}) as store:
             for s in a.series:
                 print(f"{s}: {capture_series(store, client, s)} 条市场观测")
+            if store.damages:
+                print(f"警告：{len(store.damages)} 个段中部损坏，已移入 damaged/，相应时段不可认证", file=sys.stderr)
+                return 3
     except (RequestRefused, RequestFailed, PaginationError, ScopeRefused, StoreFailed) as e:
         print(f"采集中止：{e}", file=sys.stderr)
         return 1

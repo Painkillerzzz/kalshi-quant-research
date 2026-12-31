@@ -29,7 +29,9 @@ class _Market:
 class Continuity:
     """一个逻辑订阅。current 是当前连接，其他连接的帧一律隔离。"""
 
-    def __init__(self, markets: list[str], start_ns: int):
+    def __init__(self, markets: list[str], start_ns: int, conflicted: frozenset | set = frozenset()):
+        self.conflicted = conflicted
+        self.book_command: int | None = None
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
@@ -78,6 +80,7 @@ class Continuity:
             self._break("recorder_killed")
         self.current = rec["connection_instance_id"]
         self.sid = self.last_seq = self.last_raw = None
+        self.book_command = rec.get("book_command_id")
         self.need_snapshot = self.need_reconnect = False
         self._resync(rec)
 
@@ -115,6 +118,8 @@ class Continuity:
             self.sid, self.last_seq = body["sid"], None
             return
         if kind == "error" and body.get("code") in ENDS_SUBSCRIPTION:
+            if msg.get("id") is not None and self.book_command is not None and msg["id"] != self.book_command:
+                return  # 其他频道的命令出错，与盘口无关
             self._break(f"server_error_{body['code']}")
             self._resync(rec)
             self.need_reconnect = True
@@ -137,6 +142,11 @@ class Continuity:
         seq = msg.get("seq")
         if not isinstance(seq, int):
             self._lost(rec, "missing_seq")
+            return False
+        if rec["raw_ref"] in self.conflicted:
+            self._isolate(rec, "sequence_conflict")
+            self._lost(rec, "sequence_conflict")
+            self.last_seq, self.last_raw = max(seq, self.last_seq or seq), None
             return False
         if self.last_seq is not None and seq == self.last_seq and rec["raw"] == self.last_raw:
             return False  # 同键同内容，重复送达
@@ -198,9 +208,16 @@ class Continuity:
         m.enter(max(rec["received_at_ns"], self.good_ns), "not_open", "book_closed", rec["raw_ref"])
 
 
-def unique_frames(records) -> tuple[list, list]:
-    """原始帧去重。键含连接标识，因此不同连接的同 sid 同 seq 互不影响。"""
-    seen, kept, conflicts = {}, [], []
+@dataclass(frozen=True)
+class FrameAudit:
+    kept: list  # 可作证据的帧；完全相同的重复送达只留最早一次
+    conflicts: list  # 同键不同内容的全部帧，任何一条都不能单独作证
+    affected: set  # 受影响的订阅 (connection_instance_id, sid)
+
+
+def audit_frames(records) -> FrameAudit:
+    """原始帧判定，结果与读入顺序无关。键含连接标识，因此不同连接的同 sid 同 seq 互不影响。"""
+    groups, kept = {}, []
     for rec in records:
         if rec["kind"] != "ws_frame":
             continue
@@ -210,9 +227,22 @@ def unique_frames(records) -> tuple[list, list]:
         except (ValueError, KeyError, TypeError):
             kept.append(rec)  # 无序号的帧不参与去重
             continue
-        if key not in seen:
-            seen[key] = rec["raw_sha256"]
-            kept.append(rec)
-        elif seen[key] != rec["raw_sha256"]:
-            conflicts.append(rec)
-    return kept, conflicts
+        groups.setdefault(key, []).append(rec)
+    conflicts, affected = [], set()
+    for key, rows in groups.items():
+        if len({r["raw_sha256"] for r in rows}) == 1:
+            kept.append(min(rows, key=lambda r: r["ingest_seq"]))
+        else:
+            conflicts += rows
+            affected.add((key[2], key[3]))
+    order = lambda r: r["ingest_seq"]  # noqa: E731
+    return FrameAudit(sorted(kept, key=order), sorted(conflicts, key=order), affected)
+
+
+def rebuild(records, markets: list[str], start_ns: int, end_ns: int) -> tuple[list[dict], Continuity]:
+    """由已封记录重算质量区间，这是权威结果。先判定帧冲突，再推进状态。"""
+    records = sorted(records, key=lambda r: r["ingest_seq"])
+    c = Continuity(markets, start_ns, {r["raw_ref"] for r in audit_frames(records).conflicts})
+    for rec in records:
+        c.feed(rec)
+    return c.finish(end_ns), c

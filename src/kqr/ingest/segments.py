@@ -1,7 +1,7 @@
 """追加写段文件、清单与检查点。
 
 持久化边界是 fsync 返回的那一刻。清单可以由已封段文件重建，所以段文件是唯一事实来源。
-目录：open/ 正在写，sealed/<sha256>.jsonl 不可变，adopted/ 被接管孤段的原文件，blobs/<sha256> 二进制对象。
+目录：open/ 正在写，sealed/<sha256>.jsonl 不可变，adopted/ 被接管孤段的原文件，damaged/ 中部损坏的段（保全证据，不进清单），blobs/<sha256> 二进制对象。
 
 内容按摘要复用，观测按 (recorder_instance_id, ingest_seq) 唯一：同样的字节收到两次就是两次观测。
 """
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS raw_segments(
 CREATE TABLE IF NOT EXISTS checkpoints(stream TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS adoptions(
   original TEXT PRIMARY KEY, segment_sha256 TEXT, kept_bytes INTEGER NOT NULL, dropped_bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS damages(
+  original TEXT PRIMARY KEY, sha256 TEXT NOT NULL, intact_prefix_bytes INTEGER NOT NULL, intact_after_damage INTEGER NOT NULL);
 """
 
 
@@ -46,33 +48,28 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _write_once(target: Path, data: bytes) -> None:
-    if target.exists():
-        return
-    tmp = target.with_suffix(".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o444)
-    os.replace(tmp, target)
-    _fsync_dir(target.parent)
+def _parse(line: bytes) -> dict | None:
+    try:
+        rec = json.loads(line)
+        ok = isinstance(rec, dict) and "kind" in rec and ("raw" not in rec or sha256(rec["raw"]) == rec["raw_sha256"])
+    except (ValueError, KeyError, AttributeError):
+        return None
+    return rec if ok else None
 
 
-def _valid_prefix(data: bytes) -> tuple[int, list[dict]]:
-    """返回完整且自校验通过的前缀长度与记录。首个坏行之后一律不采信。"""
+def _valid_prefix(data: bytes) -> tuple[int, list[dict], int]:
+    """返回完整前缀的长度、其中的记录，以及首个坏行之后仍完好的记录数。
+
+    后者为零是普通的残缺尾部；大于零说明段中部损坏，不能当作尾部截掉。
+    """
     end, records = 0, []
     while (nl := data.find(b"\n", end)) >= 0:
-        try:
-            rec = json.loads(data[end:nl])
-            ok = isinstance(rec, dict) and ("raw" not in rec or sha256(rec["raw"]) == rec["raw_sha256"])
-        except (ValueError, KeyError, UnicodeError):
-            ok = False
-        if not ok or (not records and rec.get("kind") != "header"):
+        rec = _parse(data[end:nl])
+        if rec is None or (not records and rec["kind"] != "header"):
             break
         records.append(rec)
         end = nl + 1
-    return end, records
+    return end, records, sum(_parse(x) is not None for x in data[end:].split(b"\n")[:-1])
 
 
 class SegmentStore:
@@ -82,7 +79,7 @@ class SegmentStore:
         self.root, self.environment, self._fault, self._clock = Path(root), environment, fault, clock
         self.recorder_instance_id = str(uuid.uuid4())
         self._config = config or {}
-        for d in ("open", "sealed", "adopted", "blobs"):
+        for d in ("open", "sealed", "adopted", "damaged", "blobs"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         self._lock = open(self.root / "writer.lock", "w")
         try:
@@ -97,6 +94,7 @@ class SegmentStore:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.executescript(SCHEMA)
+            self._clear_temporaries()
             self.rebuild_manifest()
             self._adopt_orphans()
             if self.db.execute("SELECT 1 FROM raw_segments WHERE environment<>?", (environment,)).fetchone():
@@ -129,7 +127,7 @@ class SegmentStore:
         if self.failed:
             raise StoreFailed("存储此前写入失败")
         name = sha256(data)
-        self._guard(lambda: _write_once(self.root / "blobs" / name, data))
+        self._guard(lambda: self._write_once(self.root / "blobs" / name, name, data))
         return name
 
     def blob(self, name: str) -> bytes:
@@ -224,17 +222,39 @@ class SegmentStore:
 
     # ---- 封段与恢复 ----
 
+    def _write_once(self, target: Path, name: str, data: bytes) -> None:
+        """临时名每次不同，因此上次中断留下的只读残留不会挡住重试。"""
+        if target.exists():
+            if sha256(target.read_bytes()) != name:
+                raise StoreFailed(f"已有文件 {name[:12]} 内容与摘要不符")
+            return
+        tmp = target.with_name(f"{uuid.uuid4()}.tmp")
+        with open(tmp, "xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o444)
+        self._fault("before_rename")
+        os.replace(tmp, target)
+        _fsync_dir(target.parent)
+
+    def _clear_temporaries(self) -> None:
+        """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
+        for d in ("sealed", "blobs"):
+            for tmp in (self.root / d).glob("*.tmp"):
+                tmp.unlink()
+
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
         name = sha256(data)
-        _write_once(self.root / "sealed" / f"{name}.jsonl", data)
+        self._write_once(self.root / "sealed" / f"{name}.jsonl", name, data)
         self._fault("after_seal")
         self._register(name, data)
         self._fault("after_manifest")
         return name
 
     def _register(self, name: str, data: bytes) -> None:
-        end, records = _valid_prefix(data)
+        end, records, _ = _valid_prefix(data)
         if sha256(data) != name or end != len(data):
             raise StoreFailed(f"段文件 {name[:12]} 与摘要不符或内容损坏")
         header, body = records[0], records[1:]
@@ -257,15 +277,33 @@ class SegmentStore:
             self._register(name, (self.root / "sealed" / f"{name}.jsonl").read_bytes())
 
     def _adopt_orphans(self) -> None:
-        """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。"""
+        """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
+
+        段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
+        """
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
-            end, records = _valid_prefix(data)
+            end, records, after = _valid_prefix(data)
+            if after:
+                os.replace(path, self.root / "damaged" / path.name)
+                _fsync_dir(self.root / "damaged")
+                _fsync_dir(self.root / "open")
+                continue
             name = self._publish(path, data[:end]) if len(records) > 1 else None
             self.db.execute("INSERT OR IGNORE INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
             os.replace(path, self.root / "adopted" / path.name)
             _fsync_dir(self.root / "adopted")
             _fsync_dir(self.root / "open")
+
+        for path in sorted((self.root / "damaged").glob("*.jsonl")):
+            data = path.read_bytes()
+            end, _, after = _valid_prefix(data)
+            self.db.execute("INSERT OR IGNORE INTO damages VALUES(?,?,?,?)", (path.name, sha256(data), end, after))
+
+    @property
+    def damages(self) -> list[tuple]:
+        """中部损坏的段。非空时，相应时段不得用于认证。"""
+        return self.db.execute("SELECT * FROM damages ORDER BY original").fetchall()
 
     def records(self):
         """按采集顺序读出全部已封记录。"""

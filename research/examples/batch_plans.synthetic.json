@@ -1,0 +1,68 @@
+[
+  {
+    "plan_id": "64a17211b4e935d4e420edd863e315eec209b26e135e3ce19d48c10fbaf80890",
+    "environment": "synthetic",
+    "source": "synthetic_nwp",
+    "model": "synthetic-nwp",
+    "horizon": "f012",
+    "run_id": "FORWARD",
+    "inputs": [
+      {
+        "name": "part-0",
+        "path": "/FORWARD/part-0",
+        "format": "opaque",
+        "byte_range": null
+      },
+      {
+        "name": "part-1",
+        "path": "/FORWARD/part-1",
+        "format": "opaque",
+        "byte_range": null
+      }
+    ]
+  },
+  {
+    "plan_id": "5c83a04a8df0378993bc39b97402480254c851d77ca2b1b7e77bd05274e3e778",
+    "environment": "synthetic",
+    "source": "synthetic_nwp",
+    "model": "synthetic-nwp",
+    "horizon": "f012",
+    "run_id": "BACKFILL-PROVED",
+    "inputs": [
+      {
+        "name": "part-0",
+        "path": "/BACKFILL-PROVED/part-0",
+        "format": "opaque",
+        "byte_range": null
+      },
+      {
+        "name": "part-1",
+        "path": "/BACKFILL-PROVED/part-1",
+        "format": "opaque",
+        "byte_range": null
+      }
+    ]
+  },
+  {
+    "plan_id": "07d63080dab57a43c1d4855dfbe0eae7912ac21a5ec123b44d300be5a5d01855",
+    "environment": "synthetic",
+    "source": "synthetic_nwp",
+    "model": "synthetic-nwp",
+    "horizon": "f012",
+    "run_id": "BACKFILL-LASTMOD-ONLY",
+    "inputs": [
+      {
+        "name": "part-0",
+        "path": "/BACKFILL-LASTMOD-ONLY/part-0",
+        "format": "opaque",
+        "byte_range": null
+      },
+      {
+        "name": "part-1",
+        "path": "/BACKFILL-LASTMOD-ONLY/part-1",
+        "format": "opaque",
+        "byte_range": null
+      }
+    ]
+  }
+]

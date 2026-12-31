@@ -9,8 +9,8 @@ from websockets.asyncio.server import serve
 
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.ingest.ws import Recorder
-from kqr.standard.continuity import Continuity, unique_frames
+from kqr.ingest.ws import CaptureStopped, Recorder
+from kqr.standard.continuity import Continuity, audit_frames, rebuild
 from kqr.standard.trades import merge_trades
 
 M1, M2 = "SYN-M1", "SYN-M2"
@@ -74,8 +74,8 @@ def test_a3_n13_connections_do_not_collide_and_late_frames_are_isolated():
     assert c.markets[M1].book == {("yes", 4000): 600}
     assert [q["raw_ref"] for q in c.quarantine] == [late["raw_ref"]]
     assert got[M1][-1] == ("valid", 13, 15)
-    kept, conflicts = unique_frames(tape.rows)
-    assert len(kept) == sum(r["kind"] == "ws_frame" for r in tape.rows) and not conflicts
+    audit = audit_frames(tape.rows)
+    assert len(audit.kept) == sum(r["kind"] == "ws_frame" for r in tape.rows) and not audit.conflicts
 
 
 def test_duplicate_and_conflicting_sequence():
@@ -88,8 +88,7 @@ def test_duplicate_and_conflicting_sequence():
     tape.delta(7, 3, M1, d="2.00")  # 同序号不同内容
     c = Continuity([M1, M2], 0)
     assert intervals(tape, 8, state=c)[M2][-1][0] == "resync" and c.need_snapshot
-    kept, conflicts = unique_frames(tape.rows)
-    assert len(conflicts) == 1
+    assert len(audit_frames(tape.rows).conflicts) == 3  # 重复送达的两份与冲突的一份全部保全
 
 
 def test_n7_empty_snapshot_after_determination_is_closed_not_zero_depth():
@@ -133,32 +132,77 @@ def test_unreadable_frame_and_unproven_tail():
     assert intervals(healthy(), 30)[M1] == [("gap", 0, 30)]  # 开头一帧之后再无证据
 
 
-def test_d3_trades_counted_once_across_transports():
-    def ws(tid, price="0.5500"):
-        return {"type": "trade", "sid": 2, "seq": 1, "msg": {"trade_id": tid, "market_ticker": M1, "yes_price_dollars": price,
-                "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": 1893509460123}}  # fmt: skip
-
-    tape = Tape()
-    tape.frame(1, ws("t1"))
-    tape.frame(1, ws("t2"))
-    rest = {"trades": [{"trade_id": "t1", "ticker": M1, "yes_price_dollars": "0.55", "count_fp": "1.00", "taker_outcome_side": "yes",
-                        "is_block_trade": False, "created_time": "2030-01-01T14:51:00.123456Z"}]}  # fmt: skip
-    tape.add(2, "rest_page", None, path="/markets/trades", raw=json.dumps(rest), raw_sha256="x")
-    facts, evidence, conflicts = merge_trades(tape.rows)
-    assert (len(facts), len(evidence), conflicts) == (2, 3, [])
-    tape.frame(3, ws("t1", "0.5600"))
-    facts, _, conflicts = merge_trades(tape.rows)
-    assert len(facts) == 1 and len(conflicts) == 3
+def trade(tid, seq, m=M1, price="0.5500", sid=2):
+    return {"type": "trade", "sid": sid, "seq": seq, "msg": {"trade_id": tid, "market_ticker": m, "yes_price_dollars": price,
+            "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": 1893509460123}}  # fmt: skip
 
 
-def test_g1_03_same_trade_id_in_another_market_is_quarantined():
-    tape = Tape()
-    for m in (M1, M2):
-        tape.frame(1, {"type": "trade", "sid": 2, "seq": 1, "msg": {"trade_id": "t1", "market_ticker": m, "yes_price_dollars": "0.55",
-                       "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": 1}})  # fmt: skip
+REST_T1 = {"trades": [{"trade_id": "t1", "ticker": M1, "yes_price_dollars": "0.55", "count_fp": "1.00", "taker_outcome_side": "yes",
+                       "is_block_trade": False, "created_time": "2030-01-01T14:51:00.123456Z"}]}  # fmt: skip
+
+
+def stored(tmp_path, *frames, rest=None):
+    """写入段文件再读回，证明结论来自已封记录。"""
+    with SegmentStore(tmp_path, environment="synthetic") as s:
+        for f in frames:
+            s.append({"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "c1", "received_at_ns": 1, "raw": json.dumps(f)})
+        if rest:
+            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets/trades", "received_at_ns": 2, "raw": json.dumps(rest)})
+        s.seal()
+        rows = list(s.records())
+    a, b = merge_trades(rows), merge_trades(rows[::-1])
+    assert a == b  # 正反序一致
+    return {k[2]: v for k, v in a.facts.items()}, a
+
+
+def test_d3_trades_counted_once_across_transports(tmp_path):
+    facts, m = stored(tmp_path, trade("t1", 1), trade("t2", 2), rest=REST_T1)
+    assert set(facts) == {"t1", "t2"} and len(m.evidence) == 3 and not m.conflicts and not m.affected_subscriptions
+
+
+def test_g1_05_conflicting_frames_certify_nothing(tmp_path):
+    facts, m = stored(tmp_path, trade("t1", 1), trade("t2", 1), trade("t3", 2))
+    assert set(facts) == {"t3"} and m.affected_subscriptions == {("c1", 2)}
+    assert {c["key"][2] for c in m.conflicts} == {"t1", "t2"} and {c["conflict"] for c in m.conflicts} == {"frame_conflict"}
+
+
+def test_g1_05_independent_rest_evidence_still_certifies(tmp_path):
+    facts, m = stored(tmp_path, trade("t1", 1, price="0.9900"), trade("t2", 1), rest=REST_T1)
+    assert set(facts) == {"t1"} and facts["t1"]["yes_price_e4"] == 5500 and len(m.evidence) == 3 and len(m.conflicts) == 2
+
+
+def test_g1_03_same_trade_id_in_another_market_is_quarantined(tmp_path):
+    facts, m = stored(tmp_path, trade("t1", 1), trade("t1", 2, m=M2))
+    assert facts == {} and len(m.conflicts) == 2 and {c["content"]["ticker"] for c in m.conflicts} == {M1, M2}
+
+
+def test_g1_05_book_frame_conflict_breaks_from_the_frame_before(tmp_path):
+    tape = healthy()
+    tape.delta(5, 3, M1)
+    tape.delta(10, 4, M1)
+    tape.delta(12, 4, M1, d="2.00")
+    tape.snap(15, 5, M1)
+    tape.snap(15, 6, M2)
+    tape.delta(20, 7, M1)
     for rows in (tape.rows, tape.rows[::-1]):
-        facts, evidence, conflicts = merge_trades(rows)
-        assert facts == {} and len(evidence) == len(conflicts) == 2 and {c["content"]["ticker"] for c in conflicts} == {M1, M2}
+        out, c = rebuild(rows, [M1, M2], 0, 20 * 10**9)
+        spans = [(r["state"], r["start_ns"] // 10**9, r["end_ns"] // 10**9) for r in out if r["market"] == M1]
+        assert spans[0] == ("valid", 0, 5) and spans[-1] == ("valid", 15, 20) and {s for s, *_ in spans[1:-1]} <= {"gap", "resync"}
+        assert len(c.quarantine) == 2
+
+
+def test_no_side_snapshot_and_delta_cancel():
+    tape = Tape()
+    tape.open(0)
+    tape.frame(0, {"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {"market_ticker": M1, "yes_dollars_fp": [["0.4000", "3.00"]],
+               "no_dollars_fp": [["0.4000", "2.00"], ["0.6100", "1.50"]]}})  # fmt: skip
+    for seq, d in ((2, "-0.50"), (3, "-1.50")):
+        msg = delta(seq, M1, d=d)
+        msg["msg"]["side"] = "no"
+        tape.frame(seq, msg)
+    c = Continuity([M1], 0)
+    intervals(tape, 3, state=c)
+    assert c.markets[M1].book == {("yes", 4000): 300, ("no", 6100): 150}  # 两侧同价互不影响
 
 
 def recorder(root, port, **kw):
@@ -236,3 +280,112 @@ def test_import_direction():
     for layer in ("core", "catalog", "standard", "sim", "research"):
         for f in (src / layer).rglob("*.py"):
             assert "kqr.ingest" not in f.read_text(), f
+
+
+ACK = {"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}
+
+
+def run_against(tmp_path, on_book, *, stops=None, others=lambda ws, cid: None, max_connections=2, **kw):
+    """盘口订阅到达后执行 on_book，同时持续推送 trade 帧，证明期限检查不依赖静默。返回已封记录与连接数。"""
+    connections = []
+
+    async def server(ws):
+        connections.append(1)
+
+        async def chatter():
+            for n in range(1, 10_000):
+                await ws.send(json.dumps(trade(f"x{len(connections)}-{n}", n)))
+                await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(chatter())
+        try:
+            async for text in ws:
+                c = json.loads(text)
+                if c["cmd"] == "subscribe":
+                    msg = on_book(c["id"]) if c["params"]["channels"] == ["orderbook_delta"] else others(ws, c["id"])
+                    for m in msg or ():
+                        await ws.send(json.dumps(m))
+        finally:
+            task.cancel()
+
+    async def go():
+        async with serve(server, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], ack_timeout_s=0.1, snapshot_timeout_s=0.05, **kw)
+            with s:
+                if stops:
+                    with pytest.raises(CaptureStopped, match=stops):
+                        await asyncio.wait_for(r.run(), 5)
+                else:
+                    await asyncio.wait_for(r.run(max_connections=max_connections), 5)
+                s.seal()
+                return list(s.records())
+
+    rows = asyncio.run(go())
+    return rows, len(connections)
+
+
+def reasons(rows):
+    return [r["reason"] for r in rows if r["kind"] == "ws_close"]
+
+
+def only_gaps(rows):
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"] + 1)
+    return {r["state"] for r in out} <= {"gap", "resync"}
+
+
+def test_g1_06_no_ack_while_other_channels_push(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: None)
+    assert n == 2 and reasons(rows) == ["subscribe_ack_timeout"] * 2 and only_gaps(rows)
+
+
+def test_g1_06_protocol_failures_are_bounded(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: None, stops="ack_timeout", max_protocol_failures=3)
+    assert n == 3
+
+
+@pytest.mark.parametrize("with_id", [True, False])
+def test_g1_06_rejected_subscription_stops_capture(tmp_path, with_id):
+    rows, n = run_against(tmp_path, lambda cid: [{"type": "error", "msg": {"code": 9}, **({"id": cid} if with_id else {})}], stops="rejected_9")
+    assert n == 1 and reasons(rows) == ["subscribe_rejected_9"] and only_gaps(rows)
+
+
+def test_g1_06_transient_rejection_reconnects(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: [{"type": "error", "id": cid, "msg": {"code": 27}}])
+    assert n == 2 and reasons(rows) == ["subscribe_rejected_27"] * 2
+
+
+def test_g1_06_snapshot_never_arrives(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}])
+    assert n == 2 and reasons(rows) == ["snapshot_timeout"] * 2 and only_gaps(rows)
+
+
+def closing(errors=False):
+    """其他频道：可选地返回错误，半秒后由服务端正常关闭。"""
+
+    async def later(ws):
+        await asyncio.sleep(0.5)
+        await ws.close()
+
+    def reply(ws, cid):
+        ws.closer = asyncio.ensure_future(later(ws))
+        return [{"type": "error", "id": cid, "msg": {"code": 10}}] if errors else []
+
+    return reply
+
+
+def test_g1_06_one_market_without_snapshot_does_not_break_the_other(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1)], max_connections=1, others=closing())
+    events = [r for r in rows if r["kind"] == "ws_event" and r["event"] == "snapshot_abandoned"]
+    assert len(events) == 1 and events[0]["markets"] == [M2] and reasons(rows) == ["closed_1000"]
+
+
+def test_g1_06_other_channel_error_only_degrades(tmp_path):
+    rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2)], max_connections=1, others=closing(True))
+    degraded = {r["channel"]: r["reason"] for r in rows if r["kind"] == "ws_event"}
+    assert degraded == {"trade": "rejected_10", "market_lifecycle_v2": "rejected_10"} and reasons(rows) == ["closed_1000"]
+
+
+def test_backoff_is_capped_without_huge_powers(tmp_path):
+    s, r = recorder(tmp_path, 1, max_delay_s=2.0)
+    with s:
+        assert 1.0 <= r._backoff(10**9) <= 2.0

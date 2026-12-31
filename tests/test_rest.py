@@ -11,6 +11,7 @@ from kqr.ingest.scopes import ScopeRefused, require_read_only
 from kqr.ingest.segments import SegmentStore
 
 SECRET = "synthetic-signature-value"
+PROOF = {"api_keys": [{"api_key_id": "me", "scopes": ["read"]}]}
 
 
 def client(port, **kw):
@@ -123,8 +124,11 @@ def test_client_errors_not_retried():
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_a6_redirect_refused_and_target_untouched(status):
     with http_server(lambda *a: (200, {}, {})) as (other, reached):
-        with http_server(lambda *a: (status, {"Location": f"http://127.0.0.1:{other}/steal"}, {})) as (port, seen):
+        moved = (status, {"Location": f"http://127.0.0.1:{other}/steal"}, {})
+        with http_server(lambda path, q, n: (200, {}, PROOF) if path == "/api_keys" else moved) as (port, seen):
             c = client(port, auth_headers=lambda path: {"KALSHI-ACCESS-SIGNATURE": SECRET})
+            c.require_read_only("me")
+            seen.clear()
             with pytest.raises(RequestRefused) as e:
                 c.get("/markets")
     assert len(seen) == 1 and seen[0][3]["KALSHI-ACCESS-SIGNATURE"] == SECRET
@@ -181,3 +185,21 @@ def test_a5_key_proof_is_checked_but_never_exposed():
     for reply in ((401, {}, {}), (200, {}, "not json"), (200, {}, {})):
         with http_server(lambda *a, r=reply: r) as (port, _), pytest.raises(ScopeRefused):
             client(port).require_read_only("me")
+
+
+def test_a5_nothing_is_signed_before_scope_is_proved():
+    signed, wide = [], {"api_keys": [{"api_key_id": "me", "scopes": ["read", "write::trade"]}]}
+    reply = [PROOF]
+    with http_server(lambda *a: (200, {}, reply[0])) as (port, seen):
+        c = client(port, auth_headers=lambda path: signed.append(path) or {})
+        with pytest.raises(RequestRefused):
+            c.get("/markets")
+        assert signed == [] and seen == []
+        c.require_read_only("me")
+        c.get("/markets")
+        reply[0] = wide  # 复核时权限变宽，立即失去资格
+        with pytest.raises(ScopeRefused):
+            c.require_read_only("me")
+        with pytest.raises(RequestRefused):
+            c.get("/markets")
+    assert [p.rsplit("/", 1)[1] for p in signed] == ["api_keys", "markets", "api_keys"]

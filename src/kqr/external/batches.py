@@ -1,39 +1,85 @@
-"""多文件批次的齐套判定。
+"""多文件批次的清单与齐套判定。
 
-必需集合在采集之前定义。实际收到什么不能反过来决定需要什么，否则漏掉的文件不会被发现。
+清单在取数之前写入段文件，绑定环境、来源、模型、批次，以及每个输入的路径、字节范围与格式。
+实际收到什么不能反过来决定需要什么，也不能只凭名称认定某个对象就是所需输入。
 """
 
+import re
 from dataclasses import dataclass
 
 from kqr.core.canonical import digest
 
+FORMATS = ("grib2", "opaque")
+
 
 @dataclass(frozen=True)
-class RequiredSet:
+class Input:
+    name: str
+    path: str
+    format: str = "opaque"
+    byte_range: tuple[int, int] | None = None  # 闭区间
+
+    def __post_init__(self):
+        if not self.name or self.format not in FORMATS:
+            raise ValueError("输入缺名称或格式未知")
+        if not re.fullmatch(r"(/[A-Za-z0-9_.=-]+)+", self.path) or "/." in self.path:
+            raise ValueError("对象路径不合法")
+        if self.byte_range and not 0 <= self.byte_range[0] <= self.byte_range[1]:
+            raise ValueError("字节范围不合法")
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "path": self.path, "format": self.format, "byte_range": list(self.byte_range) if self.byte_range else None}
+
+
+@dataclass(frozen=True)
+class BatchPlan:
+    environment: str
     source: str
     model: str
     horizon: str
-    names: tuple[str, ...]
+    run_id: str
+    inputs: tuple[Input, ...]
 
     def __post_init__(self):
-        if not self.names or len(set(self.names)) != len(self.names):
-            raise ValueError("必需集合不能为空或重复")
+        if not self.inputs or not all((self.environment, self.source, self.model, self.horizon, self.run_id)):
+            raise ValueError("清单不完整")
+        if len({i.name for i in self.inputs}) != len(self.inputs) or len({(i.path, i.byte_range) for i in self.inputs}) != len(self.inputs):
+            raise ValueError("输入名称与对象位置都必须互不相同")
+
+    def as_dict(self) -> dict:
+        return {"environment": self.environment, "source": self.source, "model": self.model, "horizon": self.horizon, "run_id": self.run_id,
+                "inputs": [i.as_dict() for i in sorted(self.inputs, key=lambda i: i.name)]}  # fmt: skip
 
     @property
-    def required_set_id(self) -> str:
-        return digest({"source": self.source, "model": self.model, "horizon": self.horizon, "names": sorted(self.names)})
+    def batch(self) -> tuple:
+        return (self.environment, self.source, self.model, self.horizon, self.run_id)
+
+    @property
+    def plan_id(self) -> str:
+        return digest(self.as_dict())
+
+
+def plan_from_record(rec: dict) -> BatchPlan:
+    """由段文件重建清单，并核对其摘要与所在环境。"""
+    d = rec["plan"]
+    inputs = tuple(Input(i["name"], i["path"], i["format"], tuple(i["byte_range"]) if i["byte_range"] else None) for i in d["inputs"])
+    plan = BatchPlan(d["environment"], d["source"], d["model"], d["horizon"], d["run_id"], inputs)
+    if plan.plan_id != rec["plan_id"] or plan.environment != rec["environment"]:
+        raise ValueError("清单与其摘要或环境不符")
+    return plan
 
 
 @dataclass(frozen=True)
 class Batch:
-    run_id: str
-    required_set_id: str
+    plan: BatchPlan
     visibility_tier: str
     complete_at_ns: int | None
     available_at_ns: int | None
     inputs: tuple[dict, ...]
     missing: tuple[str, ...]
-    changed_later: tuple[dict, ...]  # 齐套后内容又变的文件，需人工判定修订，不自动混用
+    blocked: str | None  # 齐套之前内容被替换，无法证明各文件属于同一版本
+    changed_later: tuple[dict, ...]  # 齐套后的变化，只提示，不回写原结论
+    rejected: tuple[tuple[str, dict], ...]  # (原因, 记录)
 
     @property
     def usable(self) -> bool:
@@ -44,24 +90,69 @@ def _intact(r: dict) -> bool:
     return r["size_bytes"] > 0 and r["declared_size_bytes"] == r["size_bytes"] and r["format_ok"]
 
 
-def assess(required: RequiredSet, run_id: str, records) -> list[Batch]:
-    """前向与回补分开判定，互不影响；结果与读入顺序无关。回补没有发布证据，恒为 V3。"""
-    mine = [r for r in records if r["kind"] == "external_object" and r["run_id"] == run_id and r["required_set_id"] == required.required_set_id]
+def _mismatch(plan: BatchPlan, planned_seq: int, r: dict) -> str | None:
+    want = next((i.as_dict() for i in plan.inputs if i.name == r["name"]), None)
+    if r["environment"] != plan.environment:
+        return "wrong_environment"
+    if r["source"] != plan.source:
+        return "wrong_source"
+    if want is None or (r["path"], r["byte_range"], r["format"]) != (want["path"], want["byte_range"], want["format"]):
+        return "wrong_object"
+    if r["ingest_seq"] <= planned_seq:
+        return "before_plan"
+    return None
+
+
+def _changed(rows: list[dict]) -> set[str]:
+    """内容或对象标识变过的输入名。残缺读取也带有对象标识，可以证明替换发生过。"""
+    out = set()
+    for name in {r["name"] for r in rows}:
+        mine = [r for r in rows if r["name"] == name]
+        if len({r["blob_sha256"] for r in mine if _intact(r)}) > 1:
+            out.add(name)
+        for k in ("object_version", "etag", "last_modified_ns"):
+            if len({r[k] for r in mine if r[k] is not None}) > 1:
+                out.add(name)
+    return out
+
+
+def assess(records, batch: tuple) -> list[Batch]:
+    """对一个批次按前向、回补分别判定。结果与读入顺序无关。
+
+    同一批次以最早写入的清单为准，后来的不同清单不改变结论。回补没有发布证据，恒为 V3。
+    """
+    records = sorted(records, key=lambda r: r["ingest_seq"])
+    plans = [(r["ingest_seq"], plan_from_record(r)) for r in records if r["kind"] == "batch_plan"]
+    planned_seq, plan = next(((s, p) for s, p in plans if p.batch == batch), (None, None))
+    if plan is None:
+        return []  # 没有清单就没有齐套可言
+    mine = [r for r in records if r["kind"] == "external_object" and r["plan_id"] == plan.plan_id]
+    names = [i.name for i in plan.inputs]
     out = []
-    for mode, stamp in (("forward", "received_at_ns"), ("backfill", "backfilled_at_ns")):
-        rows = sorted((r for r in mine if r["retrieval_mode"] == mode), key=lambda r: (r[stamp], r["recorder_instance_id"], r["ingest_seq"]))
-        if not rows:
-            continue
-        first = {}
-        for r in rows:
-            if _intact(r) and r["name"] in required.names:
+    for mode in ("forward", "backfill"):
+        rows, rejected, first = [], [], {}
+        completed_at = None  # 齐套时的序号
+        for r in (r for r in mine if r["retrieval_mode"] == mode):
+            if why := _mismatch(plan, planned_seq, r):
+                rejected.append((why, r))
+                continue
+            rows.append(r)
+            if _intact(r) and completed_at is None:
                 first.setdefault(r["name"], r)
-        missing = tuple(n for n in required.names if n not in first)
-        changed = tuple(r for r in rows if _intact(r) and r["name"] in first and r["blob_sha256"] != first[r["name"]]["blob_sha256"])
+                if len(first) == len(names):
+                    completed_at = r["ingest_seq"]
+        if not rows and not rejected:
+            continue
+        before = [r for r in rows if completed_at is None or r["ingest_seq"] <= completed_at]
+        replaced = _changed(before)
+        later = tuple(r for r in rows if completed_at is not None and r["ingest_seq"] > completed_at and _changed([first[r["name"]], r]))
         complete = available = None
-        if mode == "forward" and not missing:
+        if mode == "forward" and completed_at is not None and not replaced:
             complete = max(r["received_at_ns"] for r in first.values())
             available = max(complete, *(r["processed_at_ns"] for r in first.values()))
-        inputs = tuple(first[n] for n in required.names if n in first)
-        out.append(Batch(run_id, required.required_set_id, "V1" if mode == "forward" else "V3", complete, available, inputs, missing, changed))
+        out.append(Batch(
+            plan, "V1" if mode == "forward" else "V3", complete, available,
+            tuple(first[n] for n in names if n in first), tuple(n for n in names if n not in first),
+            "replaced_before_complete" if replaced else None, later, tuple(rejected),
+        ))  # fmt: skip
     return out

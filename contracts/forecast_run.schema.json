@@ -10,7 +10,7 @@
     "run_id",
     "revision",
     "initialized_at_ns",
-    "required_set_id",
+    "plan_id",
     "required_inputs",
     "envelope_raw_sha256",
     "recorder_instance_id",
@@ -58,10 +58,10 @@
       "type": "integer",
       "description": "UTC 纳秒"
     },
-    "required_set_id": {
+    "plan_id": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "description": "采集前定义的必需集合，见 batch_requirement"
+      "description": "取数之前写入的批次清单，见 batch_plan"
     },
     "required_inputs": {
       "type": "array",

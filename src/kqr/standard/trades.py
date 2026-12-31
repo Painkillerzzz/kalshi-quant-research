@@ -1,8 +1,10 @@
 """逐笔去重：事实按 trade_id，证据全部保留。绝不按价格、数量、时间去重。"""
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from kqr.core.canonical import fixed, loads
+from kqr.standard.continuity import audit_frames
 
 
 def _fact(t: dict, ticker: str, ts_ms: int) -> dict:
@@ -37,17 +39,43 @@ def _from_record(rec: dict):
             yield t["trade_id"], _fact(t, t["market_ticker"], t["ts_ms"])
 
 
-def merge_trades(records) -> tuple[dict, list, list]:
-    """返回事实、证据、冲突。
+@dataclass(frozen=True)
+class TradeMerge:
+    facts: dict
+    evidence: list
+    conflicts: list
+    affected_subscriptions: set
 
-    同 ID 而内容（含市场）不同时，该成交整体隔离：不进事实表，全部证据进冲突表。结果与读入顺序无关。
+
+def merge_trades(records) -> TradeMerge:
+    """从已封记录到成交事实的唯一路径：帧判定 → 逐笔解析 → 按 trade_id 归并。
+
+    - 同帧键不同内容：两帧都进冲突，对任何成交既不能认证也不能否决。
+    - 独立的 REST 证据，或其他正常帧，仍可单独认证同一成交。
+    - 有效证据之间同 ID 而内容（含市场）不同：整笔隔离，不进事实表。
+
+    结果与读入顺序无关。
     """
-    seen, evidence = {}, []
-    for rec in records:
-        for trade_id, fact in _from_record(rec):
-            key = ("kalshi", rec["environment"], trade_id)
-            row = {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact}
-            evidence.append(row)
-            seen.setdefault(key, []).append(row)
-    facts = {k: rows[0]["content"] for k, rows in seen.items() if all(r["content"] == rows[0]["content"] for r in rows)}
-    return facts, evidence, [r for k, rows in seen.items() if k not in facts for r in rows]
+    records = list(records)
+    audit = audit_frames(records)
+    seen, evidence, conflicts = {}, [], []
+
+    def rows(source, reason):
+        for rec in source:
+            for trade_id, fact in _from_record(rec):
+                key = ("kalshi", rec["environment"], trade_id)
+                yield {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact, "conflict": reason}
+
+    for row in rows(audit.conflicts, "frame_conflict"):
+        evidence.append(row)
+        conflicts.append(row)
+    for row in rows([*audit.kept, *(r for r in records if r["kind"] == "rest_page")], None):
+        evidence.append(row)
+        seen.setdefault(row["key"], []).append(row)
+    facts = {}
+    for key, group in seen.items():
+        if all(r["content"] == group[0]["content"] for r in group):
+            facts[key] = group[0]["content"]
+        else:
+            conflicts += [{**r, "conflict": "content_conflict"} for r in group]
+    return TradeMerge(facts, evidence, conflicts, audit.affected)
