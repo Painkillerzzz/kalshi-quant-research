@@ -47,18 +47,25 @@
 - 结算制度不同的样本默认不合并，合并须在参数中登记。
 - 标签、观测、预报任一为 V3，样本即为 V3，训练出的模型标为探索。历史批次为 V3，只有显式给出假定时延才能使用，结果标为探索。
 
+## 取数
+
+`facts.event` 由同一事件全部合约的查询结果得出站点、观测日、结算制度与合约条款；任一合约不可用，或站点、单位、标准时差、日界口径、比较方式与模型假设不符，整个事件拒绝。`facts.features` 由天气查询取得当时可见的批次与观测：最新批次冲突时放弃，不退回旧批次；冲突的读数按没有温度处理，由断档规则决定；任一答案的站点、初始化或观测时刻与所问不符时整次放弃。
+
+标签早于日终公布时，当时还没有全天观测，不计算结算差，也不读取之后的观测。
+
 ## 放弃原因
 
-`no_visible_run`、`run_too_old`、`run_does_not_cover_day`、`observation_gap`、`observation_conflict`、`forecast_conflict`、`no_current_error`、`insufficient_history`、`regime_not_registered`、`buckets_not_a_partition`、`unit_not_supported`。
+`no_visible_run`、`run_too_old`、`run_does_not_cover_day`、`observation_gap`、`observation_conflict`、`forecast_conflict`、`facts_mismatch`、`no_current_error`、`insufficient_history`、`regime_not_registered`、`buckets_not_a_partition`、`unit_not_supported`。
 
 ## 数据要求
 
 - 批次须覆盖到气候日结束。纽约气候日结束于次日 05 UTC，只到 36 小时的采集最早可用前一日 18 UTC 批次；到 48 小时则为前一日 06 UTC 批次。
-- 时效步长影响误差分布：3 小时步长会错过两点之间的高温。不同步长的批次不应混在同一训练窗口，事实适配时须按采集范围区分。
+- 时效步长影响误差分布：3 小时步长会错过两点之间的高温。不同步长的批次不应混在同一训练窗口，`max_step_ns` 只能排除更粗的步长，不能证明步长一致；接入真实数据前须按预报产品与步长分层。
 
 ## 未完成
 
-- 取数适配：等待天气事实表与结算制度映射。
+- 标签适配：等待结算标签表合入。
+- 天气事实查询的实现合入前，取数适配只针对其类型测试；规则映射未获批准前，真实合约一律不可用。
 - 校准层：先看未校准结果，再决定是否需要。
 
 合成检验可直接运行：`python tests/weather_synthetic.py`。

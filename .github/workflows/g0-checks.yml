@@ -5,6 +5,12 @@ on:
     branches: [master]
 permissions:
   contents: read
+# 同一 PR 或 master 上，后进入的运行取消先前的，让出执行机。进入顺序不保证等于推送顺序，重跑旧版本也会取消当前检查。
+# 取消不算通过：最新提交的检查缺失或被取消时，重跑最新提交那次运行（Re-run all jobs），等它成功。
+# master 中间提交的检查可以被取消，前提是该提交的树已有 merge-check 双平台逐步成功的记录且 SHA 一致；否则须重跑它的检查。
+concurrency:
+  group: g0-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
     strategy:
