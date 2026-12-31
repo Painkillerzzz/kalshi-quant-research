@@ -761,3 +761,29 @@ def test_overlapping_versions_are_ambiguous_and_refused():
     other = replace(FEES, fee_version_id="B", effective_from_ns=400)
     for fees in ((EARLY, other), (other, EARLY)):
         assert feed(book(deposit()), reserve("O1", fees=fees))[0].reason == "unknown_fee"
+
+
+ONCE = {"元组": tuple, "列表": list, "迭代器": iter, "生成器": lambda x: (t for t in x)}
+
+
+@pytest.mark.parametrize("wrap", ONCE.values(), ids=ONCE)
+@pytest.mark.parametrize("fees", [(FEES,), (EARLY, replace(LATE, fee_version_id="NEXT", taker_rate="0.14"))], ids=["单段", "跨版本"])
+def test_quote_reads_the_fees_once_and_equals_the_reserve(fees, wrap):
+    """只能读一次的输入不得被当成零费率（G3-LED-05）。"""
+    b, r = book(deposit()), reserve("O1", fees=fees)
+    before = b.snapshot()
+    quoted = b.quote(r.intent, wrap(fees))
+    assert b.snapshot() == before
+    feed(b, r)
+    # 本金 4 × 0.55 与缓冲 401 步之外必须含费用
+    assert quoted == b.order("O1").reserved_e6 > 2_200_000 + 40_100
+
+
+@pytest.mark.parametrize("wrap", ONCE.values(), ids=ONCE)
+@pytest.mark.parametrize("fees", [(EARLY, LATE), (LATE, EARLY), ()], ids=["正序冲突", "反序冲突", "空"])
+def test_quote_refuses_bad_fees_however_they_are_passed(fees, wrap):
+    b = book(deposit(), reserve("O0", m=market("SYN-B")))
+    before = b.snapshot()
+    with pytest.raises(FeeUnknown):
+        b.quote(reserve("O1").intent, wrap(fees))
+    assert b.snapshot() == before
