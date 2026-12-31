@@ -23,7 +23,7 @@ from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
 
 KEY_ID = "synthetic-key-0001"
 KEY = ed25519.Ed25519PrivateKey.generate()
-FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01, "stall_s": 0.4}
+FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01, "max_delay_s": 0.02, "stall_s": 0.4}
 MINUTE = 60_000
 CLOSE = 1_893_456_900_000  # 整刻钟
 
@@ -199,6 +199,21 @@ def test_useless_frames_do_not_count_as_healthy(tmp_path, keys, capsys, frame):
     assert alerts(capsys) == [("capture_interrupted", "stalled")]
     raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
     assert ex.sent[0] in raw and ex.sent[1] in raw
+
+
+@pytest.mark.parametrize(("offsets", "recovers"), [([0, 0, 0], False), ([0, -1000, -2000], False), ([-1000, 0, 1000], True)])
+def test_only_a_newer_source_time_recovers_after_reconnect(tmp_path, keys, capsys, offsets, recovers):
+    """首次连接给出一个有效点；之后先静默到提示中断，再重连后推送同时刻、倒序或真正更新的点。"""
+    ex = Exchange()
+    plans = {1: [0], 8: offsets}
+    ex.ticks = 3
+    ex.frame = lambda i, now, channel: tick(FROZEN + plan[i], f"10{i}.5", seq=i + 1) if i < len(plan := plans.get(ex.shakes, [])) else {"type": "noise"}
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 10, stall_s=0.03)
+    assert [a for a, _ in alerts(capsys)] == ["capture_interrupted"] + ["capture_resumed"] * recovers
+    eighth = [r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"][7]
+    kept = [json.loads(r["raw"]) for r in rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == eighth]
+    times = [json.loads(m["msg"]["data"])["time"] - FROZEN for m in kept if m["type"] == CHANNEL]
+    assert times == offsets
 
 
 def not_a_quote(value):

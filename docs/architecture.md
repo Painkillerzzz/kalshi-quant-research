@@ -76,8 +76,8 @@ src/kqr/
   external/    weather/、index/
   standard/    建簿、去重、可见性
   models/      概率模型接口与各模型，只依赖 core
-  sim/         事件排序、撮合、费用
-  ledger/      分录、恒等式、结算
+  sim/         事件排序、撮合
+  ledger/      费用、预留、分录、恒等式、结算
   research/    实验登记、评估
   report/
 tests/         仅合成夹具
