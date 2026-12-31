@@ -1,7 +1,9 @@
 import json
+import os
+import signal
 
 import pytest
-from helpers import http_server
+from helpers import child, http_server
 
 from kqr.external.batches import BatchPlan, Input, assess
 from kqr.external.capture import ObjectClient, capture_batch, capture_text, grib2_ok, register_plan
@@ -167,13 +169,88 @@ def test_g1_01_same_bytes_forward_then_backfill(site, tmp_path):
         assert len({tuple(i["blob_sha256"] for i in b.inputs) for b in got}) == 1  # 同一业务事实
 
 
+def ranged(site, served, tag="ETag"):
+    """A、B 是同一对象的两个分段。served: 起点 -> (版本, 实际范围, 总长, 正文)。贯穿清单、取数、封段、重建。"""
+    both = BatchPlan("synthetic", "noaa_gfs", "synthetic-nwp", "f000-f001", "R1", (Input("A", A, "opaque", (0, 9)), Input("B", A, "opaque", (10, 19))))
+
+    def respond(path, q, n):
+        version, (s, e), total, body = served[0 if n == 1 else 10]
+        return 206, {"Content-Range": f"bytes {s}-{e}/{total}", **({tag: version} if version else {})}, body
+
+    site.respond = respond
+    return judge(site.capture(p=both), both)[0]
+
+
+HALF = "0123456789"
+
+
+@pytest.mark.parametrize("a,b,usable,blocked", [
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (10, 19), 20, HALF), True, None),
+    (('"v1"', (0, 9), 20, HALF), ('"v2"', (10, 19), 20, HALF), False, "replaced_before_complete"),
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (10, 19), 30, HALF), False, "replaced_before_complete"),
+    ((None, (0, 9), 20, HALF), (None, (10, 19), 20, HALF), False, "segments_not_proven_same_object"),
+    (('W/"v1"', (0, 9), 20, HALF), ('W/"v1"', (10, 19), 20, HALF), False, "segments_not_proven_same_object"),
+    (('"v1"', (0, 9), 20, HALF), (None, (10, 19), 20, HALF), False, "segments_not_proven_same_object"),
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (10, 19), 20, "01234"), False, None),  # 声称给足，正文只有 5 字节
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (10, 14), 20, "01234"), False, None),
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (0, 9), 20, HALF), False, None),  # 给错范围
+    (('"v1"', (0, 9), 20, HALF), ('"v1"', (10, 19), "*", HALF), False, None),  # 总长未知
+])  # fmt: skip
+def test_g1_02_segments_of_one_object(site, a, b, usable, blocked):
+    got = ranged(site, {0: a, 10: b})
+    assert (got.usable, got.blocked) == (usable, blocked)
+    assert got.missing == (() if usable or blocked else ("B",))
+    assert len([r for r in site.rows() if r["kind"] == "external_object"]) == 2  # 证据保留
+
+
+def test_g1_02_object_version_also_proves_segments(site):
+    assert ranged(site, {0: ("x1", (0, 9), 20, HALF), 10: ("x1", (10, 19), 20, HALF)}, tag="x-amz-version-id").usable
+
+
+def test_g1_02_different_paths_need_not_share_etag(site):
+    site.meta = {A: {"ETag": '"a"'}, B: {"ETag": '"b"'}}
+    site.bodies = {A: OK, B: OK}
+    assert judge(site.capture())[0].usable
+
+
+@pytest.mark.parametrize("how", ["killed", "manifest_lost"])
+def test_g1_07_plan_survives_lost_checkpoint(plain_dir, how):
+    """清单已封段，检查点未写或 SQLite 被重建：同一清单可继续，不同清单在发出请求前被拒绝。"""
+    p = child("plan_child.py", plain_dir, "after_manifest" if how == "killed" else "none", B)
+    assert p.returncode == (-signal.SIGKILL if how == "killed" else 0), p.stderr
+    if how == "manifest_lost":
+        for f in plain_dir.glob("manifest.sqlite3*"):
+            f.unlink()
+    for _ in range(3):
+        assert child("plan_child.py", plain_dir, "none", B).returncode == 0
+        q = child("plan_child.py", plain_dir, "none", "/run/other.grib2")
+        assert q.returncode == 1 and "该批次已有不同清单" in q.stderr
+    if os.geteuid() == 0:
+        for f in [plain_dir, *plain_dir.rglob("*")]:
+            os.chown(f, 0, 0)
+    with http_server(lambda *a: (404, {}, {})) as (port, reached), SegmentStore(plain_dir, environment="synthetic") as s:
+        with pytest.raises(ValueError):
+            capture_batch(s, ObjectClient("noaa_gfs", port), plan(b="/run/other.grib2"), retrieval_mode="forward")
+        assert reached == []
+        assert [r["plan_id"] for r in s.records()] == [plan().plan_id]
+
+
+def test_g1_07_evidence_under_another_plan_is_reported(site):
+    site.bodies = {A: OK, B: OK}
+    rows, q = site.capture(), plan(b="/run/other.grib2")
+    late = {**next(r for r in rows if r["kind"] == "batch_plan"), "plan": q.as_dict(), "plan_id": q.plan_id, "ingest_seq": 50}
+    extra = {**rows[-1], "plan_id": q.plan_id, "ingest_seq": 51}
+    (b,) = judge([*rows, late, extra])
+    assert b.usable and b.plan == plan() and [w for w, _ in b.rejected] == ["other_plan"]
+
+
 def test_byte_range_must_be_honoured(tmp_path):
-    good = {"Content-Range": "bytes 10-19/100"}
-    for status, headers, ok in ((206, good, True), (200, {}, False), (206, {"Content-Range": "bytes 0-9/100"}, False)):
+    for status, headers, ok in ((206, {"Content-Range": "bytes 10-19/100"}, True), (200, {}, False)):
         with http_server(lambda *a, r=(status, headers, "0123456789"): r) as (port, seen):
             c = ObjectClient("noaa_gfs", port)
             if ok:
-                assert c.fetch("/x", (10, 19))["declared_size_bytes"] == 10 and seen[0][3]["Range"] == "bytes=10-19"
+                got = c.fetch("/x", (10, 19))
+                assert (got["served_range"], got["object_size_bytes"]) == ([10, 19], 100) and seen[0][3]["Range"] == "bytes=10-19"
             else:
                 with pytest.raises(RequestFailed):
                     c.fetch("/x", (10, 19))

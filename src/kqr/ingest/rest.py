@@ -68,34 +68,51 @@ class Response:
         return loads(self.text)
 
 
+@dataclass(frozen=True)
+class Signer:
+    """一个签名身份。sign(path) 返回请求头，其中的密钥标识必须就是 key_id。"""
+
+    key_id: str = field(repr=False)
+    sign: Callable[[str], dict] = field(repr=False)
+
+    def headers(self, path: str) -> dict:
+        h = self.sign(path)
+        if h.get("KALSHI-ACCESS-KEY") != self.key_id:
+            raise RequestRefused("签名所用密钥与声明的身份不符")
+        return h
+
+
 @dataclass
 class ReadClient:
     endpoint: Endpoint
-    auth_headers: Callable[[str], dict] | None = field(default=None, repr=False)
+    signer: Signer | None = field(default=None, repr=False)
     max_attempts: int = 5
     base_delay_s: float = 0.5
     max_delay_s: float = 60.0
     timeout_s: float = 10.0
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     clock: Callable[[], int] = field(default=time.time_ns, repr=False)
-    _proved: bool = field(default=False, init=False, repr=False)
+    _proof: tuple | None = field(default=None, init=False, repr=False)  # 权限证明所对应的 (签名身份, 端点)
 
     def get(self, path: str, params: dict | None = None) -> Response:
         if not PUBLIC_PATHS.fullmatch(path) or "/." in path:
             raise RequestRefused("路径不在公开数据白名单")
-        if self.auth_headers and not self._proved:
+        if self.signer and self._proof != (self.signer, self.endpoint):
             raise RequestRefused("密钥权限尚未证明，不签名发送请求")
         return self._get(path, params)
 
-    def require_read_only(self, own_key_id: str) -> None:
+    def require_read_only(self) -> None:
         """认证启动前调用，也是证明之前唯一允许签名的请求。请求失败或证明不完整一律拒绝。"""
-        self._proved = False
+        self._proof = None
+        if self.signer is None:
+            raise ScopeRefused("未配置签名身份")
+        subject = (self.signer, self.endpoint)
         try:
             payload = self._get(KEYS_PATH, None).json()
         except (RequestFailed, ValueError):
             raise ScopeRefused("无法取得权限证明") from None
-        require_read_only(payload, own_key_id)
-        self._proved = True
+        require_read_only(payload, self.signer.key_id)
+        self._proof = subject  # 之后更换签名身份或端点，证明即失效
 
     def _get(self, path: str, params: dict | None) -> Response:
         params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -120,8 +137,8 @@ class ReadClient:
         conn = self.endpoint.connect(self.timeout_s)
         try:
             headers = {"Accept": "application/json"}
-            if self.auth_headers:
-                headers |= self.auth_headers(PREFIX + path)
+            if self.signer:
+                headers |= self.signer.headers(PREFIX + path)
             conn.request("GET", target, headers=headers)
             r = conn.getresponse()
             return r.status, r.getheader("Retry-After"), r.read()

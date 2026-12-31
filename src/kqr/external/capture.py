@@ -2,6 +2,7 @@
 """
 
 import http.client
+import re
 import ssl
 import time
 from collections.abc import Callable
@@ -51,8 +52,7 @@ class ObjectClient:
                 raise RequestRefused(f"{self.source} 返回 {r.status}，不跟随重定向")
             if r.status != (206 if byte_range else 200):
                 raise RequestFailed(f"{self.source} 返回 {r.status}", r.status)
-            if byte_range and not (r.getheader("Content-Range") or "").startswith(f"bytes {byte_range[0]}-{byte_range[1]}/"):
-                raise RequestFailed(f"{self.source} 返回的字节范围与请求不符")
+            served, total = _content_range(r.getheader("Content-Range")) if byte_range else (None, None)
             declared = int(r.getheader("Content-Length") or -1)
             if declared > self.max_bytes:
                 raise RequestFailed(f"{self.source} 对象超过大小上限")
@@ -66,6 +66,8 @@ class ObjectClient:
                 "data": data,
                 "received_at_ns": self.clock(),
                 "declared_size_bytes": declared,
+                "served_range": served,
+                "object_size_bytes": total if byte_range else (declared if declared >= 0 else None),
                 "last_modified_ns": _http_date(r.getheader("Last-Modified")),
                 "object_version": r.getheader("x-amz-version-id"),
                 "etag": r.getheader("ETag"),
@@ -74,6 +76,12 @@ class ObjectClient:
             raise RequestFailed(f"{self.source} 连接失败: {type(e).__name__}") from None
         finally:
             conn.close()
+
+
+def _content_range(text: str | None) -> tuple[list[int] | None, int | None]:
+    """返回实际给出的闭区间与对象总长。无法解析或总长未知时为空，由判定方视为没有证据。"""
+    m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", text or "")
+    return ([int(m[1]), int(m[2])], int(m[3])) if m else (None, None)
 
 
 def _http_date(text: str | None) -> int | None:
@@ -98,14 +106,15 @@ def register_plan(store: SegmentStore, plan: BatchPlan) -> None:
     """取数之前写入清单。同一批次已有不同清单时拒绝，避免事后改口。"""
     if plan.environment != store.environment:
         raise ValueError("清单与存储的环境不一致")
-    stream = "plan:" + digest(list(plan.batch))
-    known = store.checkpoint(stream)
+    key = "plan:" + digest(list(plan.batch))
+    store.seal()  # 未封的清单也要先进入索引
+    known = store.first_indexed(key)
     if known == plan.plan_id:
         return
     if known is not None:
         raise ValueError("该批次已有不同清单")
-    store.append({"kind": "batch_plan", "plan_id": plan.plan_id, "plan": plan.as_dict()})
-    store.seal({stream: plan.plan_id})
+    store.append({"kind": "batch_plan", "plan_id": plan.plan_id, "plan": plan.as_dict(), "index": [key, plan.plan_id]})
+    store.seal()
 
 
 def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *, retrieval_mode: str) -> None:

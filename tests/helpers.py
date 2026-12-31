@@ -2,9 +2,15 @@
 
 import contextlib
 import json
+import os
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
+
+HERE = Path(__file__).parent
 
 
 def encode_body(body) -> bytes:
@@ -87,3 +93,9 @@ def snapshot(seq, m, sid=1, yes=(("0.4000", "10.00"),)):
 def delta(seq, m, sid=1, d="1.00"):
     return {"type": "orderbook_delta", "sid": sid, "seq": seq,
             "msg": {"market_ticker": m, "market_id": "", "clock": seq, "price_dollars": "0.4000", "delta_fp": d, "side": "yes"}}
+
+
+def child(script, *args):
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(HERE.parent / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    who = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
+    return subprocess.run([sys.executable, str(HERE / script), *map(str, args)], env=env, cwd="/", capture_output=True, text=True, **who)

@@ -191,6 +191,76 @@ def test_g1_05_book_frame_conflict_breaks_from_the_frame_before(tmp_path):
         assert len(c.quarantine) == 2
 
 
+def life(seq, event="determined", m=M1, sid=9):
+    return {"type": "market_lifecycle_v2", "sid": sid, "seq": seq, "msg": {"market_ticker": m, "event_type": event}}
+
+
+def spans_of(rows, end, m=M1):
+    out, c = rebuild(rows, [M1, M2], 0, end * 10**9)
+    return [(r["state"], r["start_ns"] // 10**9, r["end_ns"] // 10**9, r["cause"]) for r in out if r["market"] == m], c
+
+
+@pytest.mark.parametrize("order", ["determined_first", "metadata_first"])
+@pytest.mark.parametrize("empty_at", [9, 13])
+def test_g1_05_conflicting_lifecycle_frames_cannot_close_a_market(order, empty_at):
+    """空快照先到（9 秒）或后到（13 秒）；冲突的两条消息在 10、11 秒。"""
+    tape = healthy()
+    a, b = life(1), life(1, "metadata_updated")
+    steps = [(10, a), (11, b)] if order == "determined_first" else [(10, b), (11, a)]
+    for t, what in sorted([*steps, (empty_at, None)], key=lambda x: x[0]):
+        tape.frame(t, what) if what else tape.snap(t, 3, M1, yes=())
+    tape.delta(20, 4, M2)
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    spans, c = spans_of(tape.rows, 20)
+    assert spans == [("valid", 0, empty_at, None), ("gap", empty_at, 20, "close_unproven")]
+    assert len([q for q in c.quarantine if q["reason"] == "sequence_conflict"]) == 2 and not c.markets[M1].closed
+    assert not live.markets[M1].closed and [r["state"] for r in live.finish(20 * 10**9) if r["market"] == M1][-1] in ("gap", "resync")
+    assert spans_of(tape.rows, 20, M2)[0] == [("valid", 0, 20, None)]  # 不牵连其他市场
+
+    # 重连后收到有深度的快照，证明市场仍开放
+    tape.add(21, "ws_close", reason="x")
+    tape.open(22, "c2")
+    tape.snap(23, 1, M1, "c2")
+    tape.snap(23, 2, M2, "c2")
+    tape.delta(30, 3, M1, "c2")
+    assert spans_of(tape.rows, 30)[0][-1] == ("valid", 23, 30, None)
+    # 或者收到一条无冲突的判定消息，则正常关闭
+    tape.frame(31, life(1), "c2")
+    tape.snap(32, 4, M1, "c2", yes=())
+    tape.delta(35, 5, M2, "c2")
+    assert spans_of(tape.rows, 35)[0][-1] == ("not_open", 32, 35, "book_closed")
+
+
+def test_g1_05_clean_determination_outweighs_a_conflict():
+    tape = healthy()
+    tape.frame(8, life(1))
+    tape.frame(9, life(2, "settled"))
+    tape.frame(10, life(2, "metadata_updated"))
+    tape.snap(12, 3, M1, yes=())
+    tape.delta(20, 4, M2)
+    assert spans_of(tape.rows, 20)[0] == [("valid", 0, 12, None), ("not_open", 12, 20, "book_closed")]
+
+
+def test_g1_05_late_exact_resend_changes_nothing():
+    def run(resend):
+        tape = healthy()
+        three = tape.delta(5, 3, M1)
+        tape.delta(6, 4, M1)
+        if resend == "same":
+            tape.frame(7, three["raw"])
+        elif resend == "different":
+            tape.delta(7, 3, M1, d="9.00")
+        tape.delta(8, 5, M1)
+        out, c = rebuild(tape.rows, [M1, M2], 0, 8 * 10**9)
+        return [(r["market"], r["state"], r["start_ns"], r["end_ns"]) for r in out], c.markets[M1].book, c.quarantine
+
+    assert run("same") == run(None)
+    states, book, quarantine = run("different")
+    assert book is None and len(quarantine) == 2 and "valid" not in {s for _, s, *_ in states}
+
+
 def test_no_side_snapshot_and_delta_cancel():
     tape = Tape()
     tape.open(0)
@@ -347,6 +417,25 @@ def test_g1_06_protocol_failures_are_bounded(tmp_path):
 def test_g1_06_rejected_subscription_stops_capture(tmp_path, with_id):
     rows, n = run_against(tmp_path, lambda cid: [{"type": "error", "msg": {"code": 9}, **({"id": cid} if with_id else {})}], stops="rejected_9")
     assert n == 1 and reasons(rows) == ["subscribe_rejected_9"] and only_gaps(rows)
+
+
+def wrong_ack(cid):
+    return [{**ACK, "id": cid + 900}, snapshot(1, M1), snapshot(2, M2), delta(3, M1)]
+
+
+def test_g1_06_ack_with_wrong_id_builds_nothing_and_is_bounded(tmp_path):
+    rows, n = run_against(tmp_path, wrong_ack, stops="ack_timeout", max_protocol_failures=3)
+    assert n == 3 and reasons(rows) == ["subscribe_ack_timeout"] * 3 and only_gaps(rows)
+    _, c = rebuild(rows, [M1, M2], 0, 1)
+    assert [q["reason"] for q in c.quarantine].count("ack_mismatch") == 3
+
+
+@pytest.mark.parametrize("ack", [lambda cid: {**ACK, "id": cid}, lambda cid: ACK])
+def test_g1_06_correct_or_absent_id_recovers(tmp_path, ack):
+    """不带 ID 的确认只在尚无盘口订阅时接受；带错 ID 的确认之后，正确的仍然有效。"""
+    rows, n = run_against(tmp_path, lambda cid: [wrong_ack(cid)[0], ack(cid), snapshot(1, M1), snapshot(2, M2), delta(3, M1)], max_connections=1, others=closing())
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"])
+    assert reasons(rows) == ["closed_1000"] and "valid" in {r["state"] for r in out}
 
 
 def test_g1_06_transient_rejection_reconnects(tmp_path):

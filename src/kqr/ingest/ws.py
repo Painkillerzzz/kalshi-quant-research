@@ -174,6 +174,11 @@ class Recorder:
             return
         if kind not in ("subscribed", "error"):
             return
+        if kind == "subscribed" and body.get("channel") == "orderbook_delta":
+            if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
+                for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
+                    del pending[c]
+            return
         command = msg.get("id")
         if command is None:
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"

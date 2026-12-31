@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS raw_segments(
   records INTEGER NOT NULL, bytes INTEGER NOT NULL,
   first_ingest_seq INTEGER, last_ingest_seq INTEGER, first_received_at_ns INTEGER, last_received_at_ns INTEGER,
   header TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS record_index(
+  key TEXT NOT NULL, ingest_seq INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(key, ingest_seq));
 CREATE TABLE IF NOT EXISTS checkpoints(stream TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS adoptions(
   original TEXT PRIMARY KEY, segment_sha256 TEXT, kept_bytes INTEGER NOT NULL, dropped_bytes INTEGER NOT NULL);
@@ -171,6 +173,11 @@ class SegmentStore:
                 [(k, json.dumps(v)) for k, v in checkpoints.items()],
             )
 
+    def first_indexed(self, key: str) -> str | None:
+        """已封段中该键最早的登记值。"""
+        row = self.db.execute("SELECT value FROM record_index WHERE key=? ORDER BY ingest_seq LIMIT 1", (key,)).fetchone()
+        return row[0] if row else None
+
     def checkpoint(self, stream: str):
         row = self.db.execute("SELECT value FROM checkpoints WHERE stream=?", (stream,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -260,12 +267,16 @@ class SegmentStore:
         header, body = records[0], records[1:]
         times = [r["received_at_ns"] for r in body if r.get("received_at_ns") is not None]
         seqs = [r["ingest_seq"] for r in body]
+        self.db.execute("BEGIN IMMEDIATE")
+        # 索引来自段内记录，与清单行同一事务写入，因此丢失检查点或重建 SQLite 后仍然完整
+        self.db.executemany("INSERT OR IGNORE INTO record_index VALUES(?,?,?)", [(r["index"][0], r["ingest_seq"], r["index"][1]) for r in body if "index" in r])
         self.db.execute(
             "INSERT OR IGNORE INTO raw_segments VALUES(?,?,?,?,?,?,?,?,?,?)",
             (name, header["recorder_instance_id"], header["environment"], len(body), len(data),
              min(seqs, default=None), max(seqs, default=None), min(times, default=None), max(times, default=None),
              json.dumps(header, ensure_ascii=False, sort_keys=True)),
         )
+        self.db.execute("COMMIT")
 
     def rebuild_manifest(self) -> None:
         """清单缺行时由段文件补齐。已登记的段不重读。"""

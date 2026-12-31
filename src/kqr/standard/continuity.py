@@ -4,18 +4,22 @@
 只用于质量区间，不对策略开放。
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from kqr.core.canonical import fixed, loads
 
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
+SEEN_LIMIT = 200_000
 
 
 @dataclass
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
-    determined: bool = False
+    determined_by: set = field(default_factory=set)  # 可采信的判定帧
+    uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
+    empty_since: int | None = None  # 空快照时刻，其后尚无增量
     closed: bool = False
 
     def enter(self, at: int, state: str, cause: str | None, ref: str) -> None:
@@ -32,12 +36,12 @@ class Continuity:
     def __init__(self, markets: list[str], start_ns: int, conflicted: frozenset | set = frozenset()):
         self.conflicted = conflicted
         self.book_command: int | None = None
+        self.seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场, 时刻)
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
         self.sid: int | None = None
         self.last_seq: int | None = None
-        self.last_raw: str | None = None
         self.good_ns = start_ns  # 最后可证明连续的时刻
         self.good_ref = "start"
         self.quarantine: list[dict] = []
@@ -79,15 +83,16 @@ class Continuity:
         if self.current is not None:  # 上一连接没有关闭记录，说明录制进程被杀
             self._break("recorder_killed")
         self.current = rec["connection_instance_id"]
-        self.sid = self.last_seq = self.last_raw = None
+        self.sid = self.last_seq = None
         self.book_command = rec.get("book_command_id")
+        self.seen.clear()
         self.need_snapshot = self.need_reconnect = False
         self._resync(rec)
 
     def _break(self, cause: str) -> None:
         """从最后可证明连续点起全部失效。"""
         for m in self._live():
-            m.book = None
+            m.book = m.empty_since = None
             m.enter(self.good_ns, "gap", cause, self.good_ref)
 
     def _resync(self, rec: dict) -> None:
@@ -112,7 +117,13 @@ class Continuity:
             self._isolate(rec, "unreadable_frame")
             return self._lost(rec, "unreadable_frame")
         body = msg.get("msg") or {}
+        if not self._admissible(rec, msg, kind, body):
+            return
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
+            # 在线与重算共用此规则：确认带命令 ID 时必须等于盘口订阅命令；不带 ID 时仅在尚无订阅时接受
+            command = msg.get("id")
+            if self.book_command is not None and (command != self.book_command if command is not None else self.sid is not None):
+                return self._isolate(rec, "ack_mismatch")
             if self.sid is not None and self.sid != body["sid"]:
                 self._lost(rec, "resubscribed")
             self.sid, self.last_seq = body["sid"], None
@@ -125,7 +136,7 @@ class Continuity:
             self.need_reconnect = True
             return
         if kind == "market_lifecycle_v2":
-            return self._lifecycle(rec, body)
+            return self._lifecycle(rec, msg, body)
         if self.sid is None or msg.get("sid") != self.sid:
             if kind in ("orderbook_snapshot", "orderbook_delta"):
                 self._isolate(rec, "unknown_subscription")
@@ -143,20 +154,13 @@ class Continuity:
         if not isinstance(seq, int):
             self._lost(rec, "missing_seq")
             return False
-        if rec["raw_ref"] in self.conflicted:
-            self._isolate(rec, "sequence_conflict")
-            self._lost(rec, "sequence_conflict")
-            self.last_seq, self.last_raw = max(seq, self.last_seq or seq), None
-            return False
-        if self.last_seq is not None and seq == self.last_seq and rec["raw"] == self.last_raw:
-            return False  # 同键同内容，重复送达
         if self.last_seq is not None and seq <= self.last_seq:
             self._isolate(rec, "sequence_conflict")
             self._lost(rec, "sequence_conflict")
             return False
         if self.last_seq is not None and seq != self.last_seq + 1:
             self._lost(rec, "sequence_gap")
-        self.last_seq, self.last_raw = seq, rec["raw"]
+        self.last_seq = seq
         self._previous_good = (self.good_ns, self.good_ref)
         self.good_ns, self.good_ref = max(rec["received_at_ns"], self.good_ns), rec["raw_ref"]
         return True
@@ -175,11 +179,17 @@ class Continuity:
                         book[side, fixed(price, 4)] = fixed(count, 2)
                 if any(c <= 0 for c in book.values()):
                     raise ValueError("快照含非正深度")
-                m.book = book
-                if m.determined and not book:
+                m.book, m.empty_since = book, None if book else self.good_ns
+                if m.determined_by and not book:
                     return self._close(m, rec)
+                if m.uncertain and not book:
+                    return m.enter(self.good_ns, "gap", "close_unproven", rec["raw_ref"])
+                m.uncertain = False  # 仍有深度，说明市场未关闭
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
+                if m.empty_since is not None:  # 判定后不再有增量，因此增量证明市场仍开放
+                    m.empty_since, m.uncertain = None, False
+                    m.enter(self.good_ns, "valid", None, rec["raw_ref"])
                 level = body["side"], fixed(body["price_dollars"], 4)
                 left = m.book.get(level, 0) + fixed(body["delta_fp"], 2)
                 if left < 0:
@@ -191,16 +201,60 @@ class Continuity:
         except (ValueError, KeyError, TypeError, ArithmeticError):
             # 只影响该市场：订阅序号仍连续
             at, ref = self._previous_good
-            m.book = None
+            m.book = m.empty_since = None
             m.enter(at, "gap", "inconsistent_book", ref)
             m.enter(self.good_ns, "resync", "awaiting_snapshot", rec["raw_ref"])
             self.need_snapshot = True
 
-    def _lifecycle(self, rec: dict, body: dict) -> None:
+    def _admissible(self, rec: dict, msg: dict, kind: str, body: dict) -> bool:
+        """帧判定，先于一切改变状态的分支。
+
+        原样重复送达的帧直接忽略；同键不同内容的帧全部留痕，且不得影响状态。
+        重算时冲突名单已知，首条即被排除；在线时只能在第二条到达后撤回首条的作用。
+        """
+        sid, seq = msg.get("sid"), msg.get("seq")
+        if sid is None or not isinstance(seq, int):
+            return True
+        named = body.get("market_ticker") if kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
+        first = self.seen.get((sid, seq))
+        if rec["raw_ref"] not in self.conflicted:
+            if first is None:
+                self.seen[sid, seq] = (rec["raw_sha256"], named, rec["received_at_ns"])
+                if len(self.seen) > SEEN_LIMIT:
+                    self.seen.popitem(last=False)  # 更早的重复会按冲突处理，结果偏保守
+                return True
+            if first[0] == rec["raw_sha256"]:
+                return False
+        self._isolate(rec, "sequence_conflict")
+        for market in {named, first[1] if first else None} - {None}:
+            self._doubt(market, (self.current, sid, seq), rec)
+        if sid == self.sid:
+            self._lost(rec, "sequence_conflict")
+            self.last_seq = max(seq, self.last_seq or seq)
+        return False
+
+    def _doubt(self, market: str, key: tuple, rec: dict) -> None:
+        """撤回一条相互冲突的判定消息。没有其他证据时，空簿的含义不再可知。"""
+        m = self.markets.get(market)
+        if m is None:
+            return
+        m.determined_by.discard(key)
+        if m.determined_by:
+            return
+        m.uncertain = True
+        if m.closed:
+            m.closed = False
+            m.enter(m.spans[-1][0], "gap", "close_unproven", rec["raw_ref"])
+            self.need_snapshot = True
+        elif m.empty_since is not None:
+            m.enter(m.empty_since, "gap", "close_unproven", rec["raw_ref"])
+
+    def _lifecycle(self, rec: dict, msg: dict, body: dict) -> None:
         m = self.markets.get(body.get("market_ticker"))
         if m and body.get("event_type") in ("determined", "settled"):
-            m.determined = True
-            if m.book == {} and not m.closed:  # 空快照先到
+            m.determined_by.add((self.current, msg.get("sid"), msg.get("seq")))
+            m.uncertain = False
+            if m.empty_since is not None and m.book == {} and not m.closed:  # 空快照先到
                 self._close(m, rec)
 
     def _close(self, m: _Market, rec: dict) -> None:

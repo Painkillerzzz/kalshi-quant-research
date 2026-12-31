@@ -6,12 +6,20 @@ from helpers import http_server, market
 from kqr.catalog.markets import merge_markets
 from kqr.ingest.__main__ import main
 from kqr.ingest.catalog import capture_series
-from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
+from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, Signer, paginate
 from kqr.ingest.scopes import ScopeRefused, require_read_only
 from kqr.ingest.segments import SegmentStore
 
 SECRET = "synthetic-signature-value"
 PROOF = {"api_keys": [{"api_key_id": "me", "scopes": ["read"]}]}
+
+
+def signer(key_id, log=None, actual=None):
+    def sign(path):
+        (log if log is not None else []).append((key_id, path.rsplit("/", 1)[1]))
+        return {"KALSHI-ACCESS-KEY": actual or key_id, "KALSHI-ACCESS-SIGNATURE": SECRET}
+
+    return Signer(key_id, sign)
 
 
 def client(port, **kw):
@@ -126,8 +134,8 @@ def test_a6_redirect_refused_and_target_untouched(status):
     with http_server(lambda *a: (200, {}, {})) as (other, reached):
         moved = (status, {"Location": f"http://127.0.0.1:{other}/steal"}, {})
         with http_server(lambda path, q, n: (200, {}, PROOF) if path == "/api_keys" else moved) as (port, seen):
-            c = client(port, auth_headers=lambda path: {"KALSHI-ACCESS-SIGNATURE": SECRET})
-            c.require_read_only("me")
+            c = client(port, signer=signer("me"))
+            c.require_read_only()
             seen.clear()
             with pytest.raises(RequestRefused) as e:
                 c.get("/markets")
@@ -178,28 +186,53 @@ def test_a5_public_mode_runs_without_key(tmp_path, capsys):
 
 
 def test_a5_key_proof_is_checked_but_never_exposed():
-    good = {"api_keys": [{"api_key_id": "me", "name": "n", "scopes": ["read"]}]}
-    with http_server(lambda *a: (200, {}, good)) as (port, seen):
-        assert client(port).require_read_only("me") is None
+    with http_server(lambda *a: (200, {}, PROOF)) as (port, seen):
+        assert client(port, signer=signer("me")).require_read_only() is None
         assert seen[0][1].endswith("/api_keys")
+        with pytest.raises(ScopeRefused):
+            client(port).require_read_only()
     for reply in ((401, {}, {}), (200, {}, "not json"), (200, {}, {})):
         with http_server(lambda *a, r=reply: r) as (port, _), pytest.raises(ScopeRefused):
-            client(port).require_read_only("me")
+            client(port, signer=signer("me")).require_read_only()
 
 
 def test_a5_nothing_is_signed_before_scope_is_proved():
-    signed, wide = [], {"api_keys": [{"api_key_id": "me", "scopes": ["read", "write::trade"]}]}
-    reply = [PROOF]
+    log, reply = [], [PROOF]
     with http_server(lambda *a: (200, {}, reply[0])) as (port, seen):
-        c = client(port, auth_headers=lambda path: signed.append(path) or {})
+        c = client(port, signer=signer("me", log))
         with pytest.raises(RequestRefused):
             c.get("/markets")
-        assert signed == [] and seen == []
-        c.require_read_only("me")
+        assert log == [] and seen == []
+        c.require_read_only()
         c.get("/markets")
-        reply[0] = wide  # 复核时权限变宽，立即失去资格
+        reply[0] = {"api_keys": [{"api_key_id": "me", "scopes": ["read", "write::trade"]}]}  # 复核时权限变宽，立即失去资格
         with pytest.raises(ScopeRefused):
-            c.require_read_only("me")
+            c.require_read_only()
         with pytest.raises(RequestRefused):
             c.get("/markets")
-    assert [p.rsplit("/", 1)[1] for p in signed] == ["api_keys", "markets", "api_keys"]
+    assert [p for _, p in log] == ["api_keys", "markets", "api_keys"]
+
+
+def test_a5_proof_is_bound_to_signer_and_endpoint():
+    two = {"api_keys": [{"api_key_id": "ro", "scopes": ["read"]}, {"api_key_id": "rw", "scopes": ["read", "write"]}]}
+    log = []
+    with http_server(lambda *a: (200, {}, two)) as (port, _), http_server(lambda *a: (200, {}, two)) as (other, reached):
+        c = client(port, signer=signer("ro", log, actual="rw"))  # 声明与实际签名身份不一致
+        with pytest.raises(RequestRefused):
+            c.require_read_only()
+        c = client(port, signer=signer("ro", log))
+        c.require_read_only()
+        c.get("/markets")
+        mine, c.signer = c.signer, signer("rw", log)
+        with pytest.raises(RequestRefused):
+            c.get("/markets")
+        with pytest.raises(ScopeRefused):
+            c.require_read_only()
+        c.signer = mine
+        c.require_read_only()
+        for endpoint in (Endpoint("synthetic", other), Endpoint("demo")):
+            c.endpoint = endpoint
+            with pytest.raises(RequestRefused):
+                c.get("/markets")
+    assert reached == [] and ("rw", "markets") not in log
+    assert "ro" not in repr(mine) and SECRET not in repr(c)

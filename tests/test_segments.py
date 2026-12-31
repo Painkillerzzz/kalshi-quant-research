@@ -1,17 +1,11 @@
 import json
 import os
-import shutil
 import signal
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
 
 import pytest
+from helpers import child
 
 from kqr.ingest.segments import SegmentStore, StoreFailed
-
-HERE = Path(__file__).parent
 
 
 def open_store(root, **kw):
@@ -31,22 +25,6 @@ def note(i):
 
 
 POINTS = ["after_write", "before_fsync", "after_fsync", "before_rename", "after_seal", "after_manifest", "after_checkpoint"]
-
-
-@pytest.fixture
-def plain_dir():
-    """普通用户可写的目录。root 会绕过只读位，掩盖恢复失败，所以子进程一律以普通用户运行。"""
-    d = Path(tempfile.mkdtemp(prefix="kqr-", dir="/tmp"))
-    if os.geteuid() == 0:
-        os.chown(d, 65534, 65534)
-    yield d
-    shutil.rmtree(d)
-
-
-def child(script, *args):
-    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(HERE.parent / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
-    who = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
-    return subprocess.run([sys.executable, str(HERE / script), *map(str, args)], env=env, cwd="/", capture_output=True, text=True, **who)
 
 
 # before_rename 第 1 次是对象发布，第 2 次是段发布

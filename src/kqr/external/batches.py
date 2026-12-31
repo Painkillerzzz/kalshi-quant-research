@@ -77,7 +77,7 @@ class Batch:
     available_at_ns: int | None
     inputs: tuple[dict, ...]
     missing: tuple[str, ...]
-    blocked: str | None  # 齐套之前内容被替换，无法证明各文件属于同一版本
+    blocked: str | None  # 齐套之前对象被替换，或无法证明同一对象的各分段属于同一版本
     changed_later: tuple[dict, ...]  # 齐套后的变化，只提示，不回写原结论
     rejected: tuple[tuple[str, dict], ...]  # (原因, 记录)
 
@@ -87,11 +87,18 @@ class Batch:
 
 
 def _intact(r: dict) -> bool:
-    return r["size_bytes"] > 0 and r["declared_size_bytes"] == r["size_bytes"] and r["format_ok"]
+    if r["size_bytes"] <= 0 or r["declared_size_bytes"] != r["size_bytes"] or not r["format_ok"]:
+        return False
+    if r["byte_range"] is None:
+        return True
+    start, end = r["byte_range"]
+    return r["served_range"] == r["byte_range"] and r["size_bytes"] == end - start + 1 and r["object_size_bytes"] is not None and r["object_size_bytes"] > end
 
 
 def _mismatch(plan: BatchPlan, planned_seq: int, r: dict) -> str | None:
     want = next((i.as_dict() for i in plan.inputs if i.name == r["name"]), None)
+    if r["plan_id"] != plan.plan_id:
+        return "other_plan"
     if r["environment"] != plan.environment:
         return "wrong_environment"
     if r["source"] != plan.source:
@@ -103,17 +110,35 @@ def _mismatch(plan: BatchPlan, planned_seq: int, r: dict) -> str | None:
     return None
 
 
-def _changed(rows: list[dict]) -> set[str]:
-    """内容或对象标识变过的输入名。残缺读取也带有对象标识，可以证明替换发生过。"""
-    out = set()
+def _changed(rows: list[dict]) -> bool:
+    """同一输入的内容，或同一路径的对象标识，是否变过。
+
+    对象标识按路径比较，因为一个对象可以拆成多个范围；不同路径互不要求一致。
+    残缺读取也带有对象标识，可以证明替换发生过。
+    """
     for name in {r["name"] for r in rows}:
-        mine = [r for r in rows if r["name"] == name]
-        if len({r["blob_sha256"] for r in mine if _intact(r)}) > 1:
-            out.add(name)
-        for k in ("object_version", "etag", "last_modified_ns"):
-            if len({r[k] for r in mine if r[k] is not None}) > 1:
-                out.add(name)
-    return out
+        if len({r["blob_sha256"] for r in rows if r["name"] == name and _intact(r)}) > 1:
+            return True
+    for path in {r["path"] for r in rows}:
+        same = [r for r in rows if r["path"] == path]
+        if any(len({r[k] for r in same if r[k] is not None}) > 1 for k in ("object_version", "etag", "last_modified_ns")):
+            return True
+        if len({r["object_size_bytes"] for r in same if _intact(r)}) > 1:
+            return True
+    return False
+
+
+def _unproven(rows: list[dict]) -> bool:
+    """同一对象的多个分段必须都带有相同的版本号或强 ETag。Last-Modified 精度只到秒，不能作证。"""
+    for path in {r["path"] for r in rows}:
+        same = [r for r in rows if r["path"] == path]
+        if len(same) < 2:
+            continue
+        versions, etags = {r["object_version"] for r in same}, {r["etag"] for r in same}
+        strong = len(etags) == 1 and None not in etags and not next(iter(etags)).startswith("W/")
+        if not strong and (len(versions) != 1 or None in versions):
+            return True
+    return False
 
 
 def assess(records, batch: tuple) -> list[Batch]:
@@ -126,7 +151,8 @@ def assess(records, batch: tuple) -> list[Batch]:
     planned_seq, plan = next(((s, p) for s, p in plans if p.batch == batch), (None, None))
     if plan is None:
         return []  # 没有清单就没有齐套可言
-    mine = [r for r in records if r["kind"] == "external_object" and r["plan_id"] == plan.plan_id]
+    siblings = {p.plan_id for _, p in plans if p.batch == batch}  # 按其他清单取得的观测列为拒绝，不静默丢弃
+    mine = [r for r in records if r["kind"] == "external_object" and r["plan_id"] in siblings]
     names = [i.name for i in plan.inputs]
     out = []
     for mode in ("forward", "backfill"):
@@ -144,15 +170,17 @@ def assess(records, batch: tuple) -> list[Batch]:
         if not rows and not rejected:
             continue
         before = [r for r in rows if completed_at is None or r["ingest_seq"] <= completed_at]
-        replaced = _changed(before)
+        blocked = "replaced_before_complete" if _changed(before) else None
+        if not blocked and _unproven(list(first.values())):
+            blocked = "segments_not_proven_same_object"
         later = tuple(r for r in rows if completed_at is not None and r["ingest_seq"] > completed_at and _changed([first[r["name"]], r]))
         complete = available = None
-        if mode == "forward" and completed_at is not None and not replaced:
+        if mode == "forward" and completed_at is not None and not blocked:
             complete = max(r["received_at_ns"] for r in first.values())
             available = max(complete, *(r["processed_at_ns"] for r in first.values()))
         out.append(Batch(
             plan, "V1" if mode == "forward" else "V3", complete, available,
             tuple(first[n] for n in names if n in first), tuple(n for n in names if n not in first),
-            "replaced_before_complete" if replaced else None, later, tuple(rejected),
+            blocked, later, tuple(rejected),
         ))  # fmt: skip
     return out
