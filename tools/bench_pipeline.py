@@ -669,6 +669,22 @@ def differences(count: int, levels: int, live: bool) -> dict:
     return {"kept": len(c.differences), "found": c.checks["M"]["differed"]}
 
 
+def metered_backup(work: Path) -> dict:
+    """一次备份，另记每个真正复制的成员的起止时刻与复用的个数。"""
+    copies, reused = [], 0
+
+    def member(name, copied, began, ended):
+        nonlocal reused
+        if copied:
+            copies.append((began, ended))
+        else:
+            reused += 1
+
+    began_at = time.monotonic()
+    path = backup(work / "d", work / "live", member)
+    return {"path": str(path), "from": began_at, "to": time.monotonic(), "copies": copies, "reused": reused}
+
+
 def stage(name: str, work: Path, arg: int) -> dict:
     began, (r0, w0), out = time.perf_counter(), io(), {}
     if name.startswith("build:"):
@@ -677,18 +693,7 @@ def stage(name: str, work: Path, arg: int) -> dict:
         (work / f"observed-{target}.json").write_text(json.dumps(observed(r)))
         out = {"build_sha256": r["build_sha256"], "coverage_ppm": r["quality"]["total"]["coverage_ppm"], "trades": r["counts"]["trades"]}
     elif name == "backup_live":
-        copies, reused = [], 0
-
-        def member(name, copied, began, ended):
-            nonlocal reused
-            if copied:
-                copies.append((began, ended))
-            else:
-                reused += 1
-
-        began_at = time.monotonic()
-        path = backup(work / "d", work / "live", member)
-        out = {"path": str(path), "from": began_at, "to": time.monotonic(), "copies": copies, "reused": reused}
+        out = metered_backup(work)
     elif name.startswith("backup"):
         out = {"path": str(backup(work / "d", work / "b"))}
     elif name == "restore":

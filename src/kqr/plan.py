@@ -57,8 +57,9 @@ def make_plan(records, series: list[str], start: int, end: int, evidence_sha256:
     if not start < end:
         raise PlanRefused("报告时段为空")
     environments = {r["environment"] for r in records()}
-    # 最终所用的每次请求都须在报告时段结束之后才发出。没有记下发出时刻的早期数据只能按收到时刻判断，在来源中标明
-    since = lambda v: v["began_at_ns"] if v["began_at_ns"] is not None else v["received_from_ns"]  # noqa: E731
+    # 最终所用的每次请求都须在报告时段结束之后才发出：已知的发出时刻有一个更早即不用，不因别的请求缺少时刻而放过。
+    # 没有记下发出时刻的早期数据只能按收到时刻判断，在来源中标明
+    since = lambda v: min(t for t in (v["began_at_ns"], v["received_from_ns"]) if t is not None)  # noqa: E731
     complete = {k: v for k, v in verify_runs(records()).items() if v["chain_complete"] and since(v) >= end}
     chosen = {s: max((k for k, v in complete.items() if v["series"] == s), key=lambda k: since(complete[k]), default=None) for s in series}
     if missing := [s for s, k in chosen.items() if k is None]:
@@ -78,7 +79,7 @@ def make_plan(records, series: list[str], start: int, end: int, evidence_sha256:
             if live[t][0] != past[t][0]:
                 conflicts.append({"ticker": t, "chosen": SIDES[1], **{side: {"span_ns": x[t][0], "raw_ref": x[t][1]} for side, x in zip(SIDES, sides)}})
         markets |= {t: span for t, (span, _) in (live | past).items()}  # 历史侧后读，且是市场结束后的定稿
-        sources[s] = {"run_id": k, "began_at_ns": v["began_at_ns"], "received_from_ns": v["received_from_ns"], "start_proven": v["began_at_ns"] is not None,
+        sources[s] = {"run_id": k, "began_at_ns": v["began_at_ns"], "received_from_ns": v["received_from_ns"], "start_proven": v["start_proven"],
                       "pages": v["pages"], "cutoffs": v["cutoffs"], "cutoff_moved": v["cutoff_moved"]}  # fmt: skip
     if len(environments) != 1:
         raise PlanRefused(f"目录采集混有多个环境：{', '.join(sorted(environments))}")

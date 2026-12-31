@@ -182,20 +182,63 @@ def mark(root: Path) -> None:
 PACKING = ".packing"  # 压缩进程的临时文件。与录制端的 .tmp 分开，后者启动时会清掉上次中断的残留
 
 
-def own_directory(path: Path) -> None:
-    """原始数据只许所有者进入：不存在则以 0700 新建，已有而过宽的先收紧，不能确认的一律拒绝。须在写入任何数据之前调用。
+PARTS = ("open", "sealed", "adopted", "damaged", "blobs")
+_STORE_FILES = re.compile(r"writer\.lock|compact\.lock|manifest\.sqlite3(-wal|-shm|-journal)?")
+_BACKUP_FILES = re.compile(r"manifest-\d+\.sqlite3(-wal|-shm|-journal)?|backup-\d+\.json|[0-9a-f-]{36}\.tmp")
+_MEMBERS = re.compile(r"[0-9a-f]{64}(\.jsonl(\.xz)?)?|[0-9a-f-]{36}-\d+\.jsonl|[0-9a-f-]{36}\.(tmp|packing)")
 
-    只收紧空目录与本系统的目录（含 sealed/），避免路径填错时改动别处的权限。最外层挡住之后，里面的文件他人都读不到。
+
+def own_directory(path: Path, *, backup: bool = False) -> None:
+    """确认或新建只许所有者进入的目录。先只读核对，全部符合才动手；须在写入任何数据之前调用。
+
+    已有的非空目录须认得出是本系统的：子目录与文件类型都对、属于当前用户、没有链接，并且有本系统的标志文件，或除本系统的成员外别无他物。
+    认不出的一律拒绝，不论权限宽窄，也不改动它。认得出的目录里若有别的文件，不碰。
     """
+    mine = _BACKUP_FILES if backup else _STORE_FILES
+    sign = re.compile(r"backup-\d+\.json") if backup else re.compile(r"writer\.lock|manifest\.sqlite3")
+    if os.path.lexists(path):
+        top = path.lstat()
+        if not stat.S_ISDIR(top.st_mode):
+            raise StoreFailed(f"{path} 不是真实目录")
+        if top.st_uid != os.geteuid():
+            raise StoreFailed(f"{path} 不属于当前用户")
+        signed, strange = False, []
+        for p in path.iterdir():
+            s, part, file = p.lstat(), p.name in PARTS, bool(mine.fullmatch(p.name))
+            if not (part or file):
+                strange.append(p.name)
+                continue
+            if not (stat.S_ISDIR(s.st_mode) if part else stat.S_ISREG(s.st_mode)) or s.st_uid != os.geteuid() or file and s.st_nlink != 1:
+                raise StoreFailed(f"{path} 中的 {p.name} 类型不对、是链接，或不属于当前用户；未改动任何内容")
+            signed = signed or bool(sign.fullmatch(p.name))
+        if strange and not (signed and (path / "sealed").is_dir()):
+            raise StoreFailed(f"{path} 不是本系统的目录（其中有 {strange[0][:40]}）；未改动任何内容，请另选空目录或不存在的路径")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not path.is_dir() or path.stat().st_uid != os.geteuid():
-        raise StoreFailed(f"{path} 不是目录，或不属于当前用户")
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
-        if any(path.iterdir()) and not (path / "sealed").is_dir():
-            raise StoreFailed(f"{path} 可被其他用户访问，且不是本系统的数据目录，不改动它；请另选目录或自行改为 700")
         path.chmod(0o700)
         if stat.S_IMODE(path.stat().st_mode) & 0o077:
             raise StoreFailed(f"{path} 所在的文件系统不支持权限控制，不能存放原始数据")
+
+
+def lock_file(path: Path, *, wait: bool = False):
+    """打开锁文件并加锁：不截断，不跟随链接，须是独立的普通文件。已被占用时返回空。"""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        raise StoreFailed(f"{path.name} 无法作为锁文件打开（{type(e).__name__}）") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+        os.close(fd)
+        raise StoreFailed(f"{path.name} 不是独立的普通文件")
+    f = os.fdopen(fd, "r+b")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        f.close()
+        return None
+    except BaseException:
+        f.close()
+        raise
+    return f
 
 
 def private(path, flags) -> int:
@@ -204,12 +247,14 @@ def private(path, flags) -> int:
 
 
 def _tighten(root: Path) -> None:
-    """早期版本写下的子目录与文件也收紧，拷到别处时不再带着宽松的权限。"""
-    for p in root.rglob("*"):
+    """早期版本写下的子目录与文件也收紧，拷到别处时不再带着宽松的权限。只碰认得出的成员，不递归，不跟随链接。持锁后调用。"""
+    members = [root / d for d in PARTS] + [p for p in root.iterdir() if _STORE_FILES.fullmatch(p.name)]
+    members += [p for d in PARTS for p in (root / d).iterdir() if _MEMBERS.fullmatch(p.name)]
+    for p in members:
         with contextlib.suppress(FileNotFoundError):  # 压缩进程可能恰好换下原文
-            mode = stat.S_IMODE(p.lstat().st_mode)
-            if mode & 0o077 and not p.is_symlink():
-                p.chmod(mode & 0o700)
+            mode = p.lstat().st_mode
+            if stat.S_IMODE(mode) & 0o077 and (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                p.chmod(stat.S_IMODE(mode) & 0o700)
 
 
 def _dump(record: dict) -> bytes:
@@ -248,10 +293,19 @@ def _valid_prefix(data: bytes) -> tuple[int, list[dict], int]:
     return end, records, sum(_parse(x) is not None for x in data[end:].split(b"\n")[:-1])
 
 
-def adopted_segment(data: bytes) -> tuple[str | None, int]:
-    """被接管原件的有效前缀所对应的段名，及其字节数。没有完整记录时不产生段，段名为空。"""
+def adopted_segment(data: bytes) -> tuple[str | None, int, bool]:
+    """被接管原件的有效前缀所对应的段名、字节数，以及其后是否还有完整的坏行。没有完整记录时不产生段，段名为空。
+
+    残缺尾部只有半行。其后还有整行坏数据，就分不清是接管时已有的，还是原件后来受损；前缀对不上现有的段时不得采信。
+    """
     end, records, _ = _valid_prefix(data)
-    return sha256(data[:end]) if len(records) > 1 else None, end
+    return sha256(data[:end]) if len(records) > 1 else None, end, b"\n" in data[end:]
+
+
+def _origin(path: Path) -> tuple[str, int]:
+    """未封段的文件名：写它的录制实例与首个采集序号。"""
+    instance, _, first = path.name.removesuffix(".jsonl").rpartition("-")
+    return instance, int(first)
 
 
 class SegmentStore:
@@ -262,14 +316,11 @@ class SegmentStore:
         self.recorder_instance_id = str(uuid.uuid4())
         self._config = config or {}
         own_directory(self.root)
-        for d in ("open", "sealed", "adopted", "damaged", "blobs"):
+        self._lock = lock_file(self.root / "writer.lock")
+        if self._lock is None:
+            raise StoreFailed("另一个写进程正在使用该目录")
+        for d in PARTS:
             (self.root / d).mkdir(mode=0o700, exist_ok=True)
-        self._lock = open(self.root / "writer.lock", "w", opener=private)
-        try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._lock.close()
-            raise StoreFailed("另一个写进程正在使用该目录") from None
         _tighten(self.root)
         os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
@@ -497,17 +548,37 @@ class SegmentStore:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
 
         段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
-        清单重建之后，由 adopted/ 中的原件补回登记；对应的段若已丢失，按同样的规则由原件重新封出，否则新记录会占用它的序号。
+        """
+        self._resettle_adopted()
+        self._adopt_open()
+
+    def _resettle_adopted(self) -> None:
+        """清单重建之后，由 adopted/ 中的原件补回登记。
+
+        前缀正是某个已封段的，照原样登记。段已丢失而原件完好的，由原件重新封出同一段，否则新记录会占用它的序号。
+        原件后来受损，或其序号已被别的段占用的，不发布任何段，原样移入 damaged/：相应时段记为缺口；
+        完整的段若仍在，以段为准，不因原件受损而产生缺口（见 SegmentReader.damaged_spans）。
         """
         for path in sorted((self.root / "adopted").glob("*.jsonl")):
             if self.db.execute("SELECT 1 FROM adoptions WHERE original=?", (path.name,)).fetchone():
                 continue
             data = path.read_bytes()
-            name, end = adopted_segment(data)
-            if name and not self.db.execute("SELECT 1 FROM raw_segments WHERE sha256=?", (name,)).fetchone():
-                self._publish(path, data[:end])
+            name, end, torn = adopted_segment(data)
+            if not (name and self.db.execute("SELECT 1 FROM raw_segments WHERE sha256=?", (name,)).fetchone()):
+                first, last = _origin(path)[1], None
+                if name:
+                    last = _parse(data[:end].splitlines()[-1])["ingest_seq"]
+                taken = name and self.db.execute("SELECT 1 FROM raw_segments WHERE first_ingest_seq<=? AND last_ingest_seq>=?", (last, first)).fetchone()
+                if torn or taken:
+                    os.replace(path, self.root / "damaged" / path.name)
+                    _fsync_dir(self.root / "damaged")
+                    _fsync_dir(self.root / "adopted")
+                    continue
+                if name:
+                    self._publish(path, data[:end])
             self.db.execute("INSERT INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
 
+    def _adopt_open(self) -> None:
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
@@ -567,15 +638,17 @@ class SegmentReader:
         self.root = Path(root)
         if not (self.root / "sealed").is_dir():
             raise StoreFailed("不是数据目录")
-        found = []
+        found, self._origins = [], set()
         for name in segment_names(self.root):
             f, packed = open_segment(self.root, name)
             try:
                 with f, lzma.open(f) if packed else f as lines:
                     if packed and lines.readline() != PACKED_HEAD:
                         raise ValueError
-                    lines.readline()
-                    found.append((json.loads(lines.readline())["ingest_seq"], name))
+                    instance = json.loads(lines.readline())["recorder_instance_id"]
+                    first = json.loads(lines.readline())["ingest_seq"]
+                    found.append((first, name))
+                    self._origins.add((instance, first))
             except (OSError, EOFError, lzma.LZMAError, ValueError, KeyError, TypeError):
                 raise StoreFailed(f"段文件 {name[:12]} 不可读或内容损坏") from None
         self._names = [name for _, name in sorted(found)]
@@ -597,9 +670,14 @@ class SegmentReader:
         return _read_sealed(self.root, name)
 
     def damaged_spans(self) -> list[dict]:
-        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。"""
+        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。
+
+        同一录制实例从同一序号写起的段仍在的，不算缺口：那是接管时由它封出的完整段，受损的只是留作证据的原件。
+        """
         out = []
         for p in sorted((self.root / "damaged").glob("*.jsonl")):
+            if _origin(p) in self._origins:
+                continue
             rows = [r for x in read_regular(p).split(b"\n") if (r := _parse(x))]
             times = [t for r in rows for t in (r.get("opened_at_ns"), r.get("received_at_ns")) if t is not None]
             out.append({"name": p.name, "start_ns": min(times, default=None), "end_ns": max(times, default=None)})

@@ -635,3 +635,68 @@ def test_backoff_is_capped_without_huge_powers(tmp_path):
     s, r = recorder(tmp_path, 1, max_delay_s=2.0)
     with s:
         assert 1.0 <= r._backoff(10**9) <= 2.0
+
+
+OK = {"type": "ok", "seq": 1}
+LISTED = [{"channel": "orderbook_delta", "sid": 1}, {"channel": "trade", "sid": 7}]
+
+
+@pytest.mark.parametrize("reply,listed,recovers", [
+    (lambda i: {**OK, "id": i, "sid": 7}, None, True),
+    (lambda i: {"type": "ok", "id": i}, LISTED, True),
+    (lambda i: {"type": "error", "id": i, "msg": {"code": 6}}, LISTED, True),
+    (lambda i: {**OK, "id": i, "sid": [7]}, LISTED, True),
+    (lambda i: {"type": "ok", "id": i}, LISTED[:1], False),
+    (lambda i: {"type": "ok", "id": i}, [{"channel": "trade", "sid": True}, {"channel": ["trade"], "sid": 7}, "x"], False),
+    (lambda i: {"type": "ok", "id": i}, {"channel": "trade"}, False),
+    (lambda i: {**OK, "id": i, "sid": 1}, LISTED[:1], False),
+    (lambda i: {**OK, "id": 999, "sid": 7}, LISTED, False),
+    (lambda i: {**OK, "id": [i], "sid": 7}, LISTED, False),
+    (lambda i: {"type": "subscribed", "id": i, "msg": {"channel": "trade", "sid": [7]}}, LISTED, False),
+    (lambda i: {"type": "subscribed", "id": i, "msg": {"channel": "trade", "sid": 1}}, LISTED, False),
+], ids=["ok带标识", "ok无标识而已列出", "旧错误码而已列出", "坏标识而已列出", "未列出", "列表不合格", "列表不是数组", "标识是盘口的", "错ID", "坏ID", "确认坏标识", "确认用盘口标识"])  # fmt: skip
+def test_g1_41_lost_first_acknowledgement(tmp_path, capsys, reply, listed, recovers):
+    """首次确认丢失而服务端已订阅。能判明才恢复，恰好报一次；判不明就保持降级继续重试。盘口始终是同一条连接。"""
+    tries, lists = [], []
+
+    async def go():
+        async def handler(ws):
+            async for text in ws:
+                c = json.loads(text)
+                if c["cmd"] == "list_subscriptions":
+                    lists.append(c["id"])
+                    await ws.send(json.dumps({"id": c["id"], "type": "ok", "msg": listed}))
+                elif c["cmd"] == "subscribe" and c["params"]["channels"] == ["trade"]:
+                    tries.append(c["id"])
+                    if len(tries) > 1:
+                        for _ in range(2):  # 同一回应送达两次
+                            await ws.send(json.dumps(reply(c["id"])))
+                elif c["cmd"] == "subscribe":
+                    book = c["params"]["channels"] == ["orderbook_delta"]
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": c["params"]["channels"][0], "sid": 1 if book else 9}}))
+                    if book:
+                        await ws.send(json.dumps(snapshot(1, M1)))
+                        await ws.send(json.dumps(snapshot(2, M2)))
+
+        async with serve(handler, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], ack_timeout_s=0.05, degraded_retry_s=0.02)
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(8):
+                while len(tries) < (2 if recovers else 4) or recovers and r._down:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.15)
+            assert bool(r._down) is not recovers
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            s.close()
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path).records())
+    events = [r["event"] for r in rows if r["kind"] == "ws_event" and r["event"].startswith("channel_")]
+    assert sum(r["kind"] == "ws_open" for r in rows) == 1 and events.count("channel_recovered") == recovers and events[0] == "channel_degraded"
+    alerts = [json.loads(x)["alert"] for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+    assert alerts == ["channel_degraded"] + ["channel_recovered"] * recovers
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"])
+    if '"seq": 1, "id"' in json.dumps(reply(1)) and '"sid": 1' in json.dumps(reply(1)):
+        return  # 这条回应自称占用盘口的 1 号序号，与快照冲突，盘口理应失效重取
+    assert {s["cause"] for s in out} <= {None, "not_connected", "awaiting_snapshot", "connection_closed"} and any(s["state"] == "valid" for s in out)
