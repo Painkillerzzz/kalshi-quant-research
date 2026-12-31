@@ -92,10 +92,19 @@ def _valid_prefix(data: bytes) -> tuple[int, list[dict], int]:
     return end, records, sum(_parse(x) is not None for x in data[end:].split(b"\n")[:-1])
 
 
-def adopted_segment(data: bytes) -> tuple[str | None, int]:
-    """被接管原件的有效前缀所对应的段名，及其字节数。没有完整记录时不产生段，段名为空。"""
+def adopted_segment(data: bytes) -> tuple[str | None, int, bool]:
+    """被接管原件的有效前缀所对应的段名、字节数，以及其后是否还有完整的坏行。没有完整记录时不产生段，段名为空。
+
+    残缺尾部只有半行。其后还有整行坏数据，就分不清是接管时已有的，还是原件后来受损；前缀对不上现有的段时不得采信。
+    """
     end, records, _ = _valid_prefix(data)
-    return sha256(data[:end]) if len(records) > 1 else None, end
+    return sha256(data[:end]) if len(records) > 1 else None, end, b"\n" in data[end:]
+
+
+def _origin(path: Path) -> tuple[str, int]:
+    """未封段的文件名：写它的录制实例与首个采集序号。"""
+    instance, _, first = path.name.removesuffix(".jsonl").rpartition("-")
+    return instance, int(first)
 
 
 class SegmentStore:
@@ -321,17 +330,37 @@ class SegmentStore:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
 
         段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
-        清单重建之后，由 adopted/ 中的原件补回登记；对应的段若已丢失，按同样的规则由原件重新封出，否则新记录会占用它的序号。
+        """
+        self._resettle_adopted()
+        self._adopt_open()
+
+    def _resettle_adopted(self) -> None:
+        """清单重建之后，由 adopted/ 中的原件补回登记。
+
+        前缀正是某个已封段的，照原样登记。段已丢失而原件完好的，由原件重新封出同一段，否则新记录会占用它的序号。
+        原件后来受损，或其序号已被别的段占用的，不发布任何段，原样移入 damaged/：相应时段记为缺口；
+        完整的段若仍在，以段为准，不因原件受损而产生缺口（见 SegmentReader.damaged_spans）。
         """
         for path in sorted((self.root / "adopted").glob("*.jsonl")):
             if self.db.execute("SELECT 1 FROM adoptions WHERE original=?", (path.name,)).fetchone():
                 continue
             data = path.read_bytes()
-            name, end = adopted_segment(data)
-            if name:
-                self._publish(path, data[:end])
+            name, end, torn = adopted_segment(data)
+            if not (name and self.db.execute("SELECT 1 FROM raw_segments WHERE sha256=?", (name,)).fetchone()):
+                first, last = _origin(path)[1], None
+                if name:
+                    last = _parse(data[:end].splitlines()[-1])["ingest_seq"]
+                taken = name and self.db.execute("SELECT 1 FROM raw_segments WHERE first_ingest_seq<=? AND last_ingest_seq>=?", (last, first)).fetchone()
+                if torn or taken:
+                    os.replace(path, self.root / "damaged" / path.name)
+                    _fsync_dir(self.root / "damaged")
+                    _fsync_dir(self.root / "adopted")
+                    continue
+                if name:
+                    self._publish(path, data[:end])
             self.db.execute("INSERT INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
 
+    def _adopt_open(self) -> None:
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
@@ -380,12 +409,14 @@ class SegmentReader:
         self.root = Path(root)
         if not (self.root / "sealed").is_dir():
             raise StoreFailed("不是数据目录")
-        found = []
+        found, self._origins = [], set()
         for p in (self.root / "sealed").glob("*.jsonl"):
             try:
                 with open_regular(p) as f:
-                    f.readline()
-                    found.append((json.loads(f.readline())["ingest_seq"], p))
+                    instance = json.loads(f.readline())["recorder_instance_id"]
+                    first = json.loads(f.readline())["ingest_seq"]
+                    found.append((first, p))
+                    self._origins.add((instance, first))
             except (OSError, ValueError, KeyError, TypeError):
                 raise StoreFailed(f"段文件 {p.name[:12]} 不可读或内容损坏") from None
         self._paths = [p for _, p in sorted(found)]
@@ -407,9 +438,14 @@ class SegmentReader:
         return _read_sealed(self.root / "sealed" / f"{name}.jsonl")
 
     def damaged_spans(self) -> list[dict]:
-        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。"""
+        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。
+
+        同一录制实例从同一序号写起的段仍在的，不算缺口：那是接管时由它封出的完整段，受损的只是留作证据的原件。
+        """
         out = []
         for p in sorted((self.root / "damaged").glob("*.jsonl")):
+            if _origin(p) in self._origins:
+                continue
             rows = [r for x in read_regular(p).split(b"\n") if (r := _parse(x))]
             times = [t for r in rows for t in (r.get("opened_at_ns"), r.get("received_at_ns")) if t is not None]
             out.append({"name": p.name, "start_ns": min(times, default=None), "end_ns": max(times, default=None)})
