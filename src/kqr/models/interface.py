@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import Protocol
 
 from kqr.core.canonical import digest
+from kqr.core.strict import strict
 
 TOLERANCE = 1e-9
 PROVEN = ("V1", "V2")
@@ -25,7 +26,7 @@ EVIDENCED_REASONS = ("conflict", "stale")  # 看到了证据才能得出的缺�
 
 
 def _probability(p: float) -> bool:
-    return isinstance(p, (int, float)) and math.isfinite(p) and 0 <= p <= 1
+    return 0 <= p <= 1
 
 
 def _visibility(tier: str | None, available_at_ns: int | None, assumed_at_ns: int | None) -> None:
@@ -47,6 +48,7 @@ def _visible(what: str, item: Feature | MarketTerms, decision_time_ns: int, expl
 
 
 @dataclass(frozen=True)
+@strict
 class Feature:
     """有值必有证据，缺失必有原因，二者恰居其一。
 
@@ -65,8 +67,6 @@ class Feature:
     def __post_init__(self):
         if not self.name or (self.value is None) != bool(self.reason):
             raise ValueError(f"特征 {self.name!r} 须恰有取值与缺失原因之一")
-        if self.value is not None and not math.isfinite(self.value):
-            raise ValueError(f"特征 {self.name} 的取值不是有限数")
         if self.evidence_ids:
             _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
         elif self.value is not None or self.reason in EVIDENCED_REASONS or (self.tier, self.available_at_ns, self.assumed_at_ns) != (None, None, None):
@@ -74,6 +74,7 @@ class Feature:
 
 
 @dataclass(frozen=True)
+@strict
 class MarketTerms:
     """模型计算概率所需的合约条款，取自决策时可见的定义版本。行权价保留原文。"""
 
@@ -96,6 +97,7 @@ class MarketTerms:
 
 
 @dataclass(frozen=True)
+@strict
 class PredictionRequest:
     environment: str
     series_ticker: str
@@ -135,6 +137,7 @@ class PredictionRequest:
 
 
 @dataclass(frozen=True)
+@strict
 class ModelCard:
     model_id: str
     model_version: str
@@ -154,6 +157,7 @@ class ModelCard:
 
 
 @dataclass(frozen=True)
+@strict
 class State:
     """一种结算状态。同一状态可令多个市场同时为 YES；不令任何市场为 YES 的普通状态也须列出。
 
@@ -173,6 +177,7 @@ class State:
 
 
 @dataclass(frozen=True)
+@strict
 class Prediction:
     """用 answer 构造，标识、时刻与探索属性一律取自请求。"""
 
@@ -244,6 +249,7 @@ class Prediction:
 
 
 @dataclass(frozen=True)
+@strict
 class Abstention:
     """不给概率。不得用 0.5 代替；评估把它计入覆盖率分母。"""
 
@@ -281,6 +287,7 @@ class ProbabilityModel(Protocol):
 
 
 @dataclass(frozen=True)
+@strict
 class Label:
     ticker: str
     result: str  # yes、no 或 scalar
@@ -299,6 +306,7 @@ class Label:
 
 
 @dataclass(frozen=True)
+@strict
 class Target:
     """数值型训练目标，例如交易所最终值或剩余时段的最高温。保留原文，由模型自行解析。"""
 
@@ -318,6 +326,7 @@ class Target:
 
 
 @dataclass(frozen=True)
+@strict
 class TrainingExample:
     request: PredictionRequest
     labels: tuple[Label, ...]

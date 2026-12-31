@@ -13,6 +13,7 @@ from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.canonical import FIXED, digest
+from kqr.core.strict import strict
 
 KINDS = ("forecast", "trading")  # forecast 只比较概率，没有成本与成交，不能晋级
 EFFECTS = ("promote", "reject")
@@ -54,6 +55,7 @@ def _text(obj) -> None:
 
 
 @dataclass(frozen=True)
+@strict
 class ConditionalPrediction:
     """收益来源若成立，还应当看到什么；看不到则假设被证伪。"""
 
@@ -66,6 +68,7 @@ class ConditionalPrediction:
 
 
 @dataclass(frozen=True)
+@strict
 class Hypothesis:
     edge_source: str
     counterparty: str
@@ -78,6 +81,7 @@ class Hypothesis:
 
 
 @dataclass(frozen=True)
+@strict
 class Scope:
     environment: str
     series: tuple[str, ...]
@@ -95,6 +99,7 @@ class Scope:
 
 
 @dataclass(frozen=True)
+@strict
 class SplitPlan:
     """滚动切分。区间一律左闭右开；盲测段在全部滚动段之后，开封之前任何阶段都不读取。"""
 
@@ -126,6 +131,7 @@ class SplitPlan:
 
 
 @dataclass(frozen=True)
+@strict
 class Costs:
     fee_version_ids: tuple[str, ...]
     decision_latency_ns: int
@@ -144,6 +150,7 @@ class Costs:
 
 
 @dataclass(frozen=True)
+@strict
 class GridAxis:
     name: str
     values: tuple[str, ...]
@@ -154,6 +161,7 @@ class GridAxis:
 
 
 @dataclass(frozen=True)
+@strict
 class Criterion:
     metric: str
     op: str
@@ -178,6 +186,7 @@ class Criterion:
 
 
 @dataclass(frozen=True)
+@strict
 class PowerPlan:
     """样本量事先算出。方差来自先导样本，先导样本不得取自测试段或盲测段。"""
 
@@ -196,6 +205,7 @@ class PowerPlan:
 
 
 @dataclass(frozen=True)
+@strict
 class Resampling:
     """分块重采样。没有交易的日子也是一块，计为零。"""
 
@@ -210,6 +220,7 @@ class Resampling:
 
 
 @dataclass(frozen=True)
+@strict
 class Experiment:
     schema_version: str
     kind: str
@@ -281,6 +292,7 @@ class Experiment:
 
 
 @dataclass(frozen=True)
+@strict
 class Trial:
     """一次运行。失败与中止同样登记，尝试次数由登记数得出，不由报告人自述。"""
 
