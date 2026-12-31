@@ -51,7 +51,9 @@
 
 ## 天气样本核对
 
-由 `tools/check_weather_rules.py` 逐指纹计算，不含温度与价格。范围是现行六个指纹的全部已结算合约：市场日 2026-09-03 至 2026-12-30，每系列 119 天、714 份。更早的合约文本不同，指纹不在登记内，不计入。
+由 `tools/check_weather_rules.py` 逐指纹计算，不含温度与价格。范围固定为市场日 2026-09-03 至 2026-12-30，两系列各 119 天、714 份，全部属于现行六个指纹。更早的合约文本不同，不计入。
+
+两系列的结论都是 `complete`：每天的合约都已结算，行权区间首尾相接、恰好覆盖全部温度，所以没有漏页或缺桶；每天有正式日报；夏令时的 59 天每天观测足够；重复收到的合约内容一致。它只说明样本完整且没有反例，不等于批准映射。
 
 | 系列 | 指纹 | 份数 | 其中 YES | 下界：低 1 度内 / 相等 / 高 1 度内 | 上界：低 1 度内 / 相等 / 高 1 度内 | 相等的样本（省略系列前缀） |
 |---|---|---|---|---|---|---|
@@ -81,18 +83,27 @@
 
 ### 复跑
 
-以下均为公开数据，自行下载，不入库。接口返回会随时间变化，应比对份数而不是文件摘要。
+以下均为公开数据，自行下载。原始文件与摘要只留在本地审计目录，不入库。
 
-1. 合约：`/series/{系列}`，以及 `/historical/markets?series_ticker={系列}&limit=1000` 与 `/markets?series_ticker={系列}&status=settled&limit=1000`。
+1. 合约：`/series/{系列}`、`/historical/markets?series_ticker={系列}&limit=1000`、`/markets?series_ticker={系列}&limit=1000`。[历史接口](https://docs.kalshi.com/getting_started/historical_data)与现行接口以截止时刻分界，两边都要取，并沿 `cursor` 翻到覆盖起始市场日为止。是否取全由逐日核对判断，不靠页数。
 2. 日报原文：IEM `https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CLINYC&sdate=2026-06-11T00:00Z&edate=2027-01-01T00:00Z&limit=9999&fmt=text&order=asc`，芝加哥用 `CLIMDW`。
 3. 观测：IEM `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?station=NYC&data=tmpf&year1=2026&month1=6&day1=10&year2=2026&month2=11&day2=3&tz=Etc/UTC&format=onlycomma&missing=M&report_type=3&report_type=4`，芝加哥用 `MDW`。
 
-```
-python tools/check_weather_rules.py --series KXHIGHNY --series-file series.json --markets historical.json settled.json \
-  --reports CLINYC.txt --location CLINYC --observations NYC.csv --standard-offset-hours -5 --summer 2026-06-11 2026-11-01
+下载后立即写清单，把输入冻结下来。摘要不符时工具拒绝运行；复核同一结论须用同一份清单与文件，重新下载的是另一份快照。
+
+```json
+{"series": {"path": "series.json", "url": "…", "fetched_at": "2026-12-31T00:00:00Z", "sha256": "…"},
+ "markets": [{"path": "historical.json", "…": "…"}, {"path": "live.json", "…": "…"}],
+ "reports": {"path": "CLINYC.txt", "…": "…"}, "observations": {"path": "NYC.csv", "…": "…"}}
 ```
 
-芝加哥的时差为 -6。退出码 0 表示没有不符。
+```
+python tools/check_weather_rules.py --manifest KXHIGHNY.json --series KXHIGHNY --timezone America/New_York --from 2026-09-03 --to 2026-12-30
+```
+
+芝加哥用 `America/Chicago`。退出码 0 为 `complete`；3 为 `incomplete`（样本不全、重复矛盾、日报或观测缺失）或 `contradicted`（有反例），只可作诊断。
+
+日报按报头的 UTC 签发时刻排序，更正版会沿用正文里的旧时刻，所以不用正文时刻。“正式”指写 YESTERDAY 且在气候日之后签发，“初步”指写 TODAY 且当天签发，其余组合算作认不出。同一时刻有两份不同的首个正式日报时，不任选。
 
 ## 请核定的范围
 
