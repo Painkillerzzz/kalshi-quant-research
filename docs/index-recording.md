@@ -7,8 +7,8 @@
 | 事项 | 官方说明 | 状态 |
 |---|---|---|
 | 频道 | [`cfbenchmarks_value`](https://docs.kalshi.com/websockets/cfbenchmarks-value.md)，约每秒一条，附滚动 60 秒均值；整刻钟前一分钟另附 `(收盘−60 秒, 收盘]` 的均值 | 文档 |
-| 权限 | 频道只写明须认证；可用指数以 `indexlist` 为准，订阅得到确认不代表该指数可用 | 本账户**待验** |
-| 历史 | [REST 转发](https://docs.kalshi.com/cfbenchmarks/rest-passthrough.md)，账户须另行开通；每次请求 50 个读取令牌 | 本账户**待验** |
+| 权限 | 频道只写明须认证；可用指数以 `indexlist` 为准，订阅得到确认不代表该指数可用 | **实测**可用（2026-12-31 自检，只读密钥） |
+| 历史 | [REST 转发](https://docs.kalshi.com/cfbenchmarks/rest-passthrough.md)，账户须另行开通；每次请求 50 个读取令牌。[上游说明](https://docs.cfbenchmarks.com/api/rest/historical-values)：`timestamp` 是时段起点，须取整到时段；数据至多在时段结束一小时后齐全 | **实测**可用，覆盖范围待探测 |
 | 费用 | 两份文档均未提到单独收费 | 文档 |
 | 留存 | [Developer Agreement](https://assets.kalshi.com/Kalshi-Developer-Agreement.pdf) 3.1：只可为便利自己在 Kalshi 的交易而存储，不得以任何方式分享给第三方 | 文档 |
 | 指数方条款 | [CF Benchmarks](https://www.cfbenchmarks.com/legal/terms-of-service)：使用与分发其数据须取得许可，未经书面许可不得存储或传播 | 经交易所取得的数据是否另需许可**未见说明**，由负责人判断 |
@@ -31,7 +31,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench --environment prod --key
 | `录制中止：… 已授权，但没有足够的可用数据` | 有权限，但推送缺失、读不出或一直是旧值；附收到与有效的条数 |
 | `录制中止：… rejected_9` | 账户没有该频道的权限 |
 | `录制中止：… BRTI 不在可用列表中` | 权限之外的可用性问题，核对频道文档 |
-| `历史接口，…：可用，N 个点` / `不可用（状态码）` | 历史是否开通，不影响录制。可用时，录制之前的样本可以另行回补 |
+| `历史接口，…：可用，N 个点` / `不可用（状态码）` | 历史是否开通，不影响录制。可用时，录制之前的样本可以按下文回补。整小时每秒 5 点时恰为 18000 个 |
 
 ## 录制
 
@@ -68,3 +68,23 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 `quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。
 
 需要核对每秒 5 次的频道时，加 `--channel cfbenchmarks_value_5hz` 与另一个目录录一小段，再用 `--against <该目录>` 比较同一时刻的值。
+
+## 历史回补
+
+历史接口按小时返回逐点值。先探测，再回补；探测不写数据，两者都不显示数值。
+
+```bash
+PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_history --environment prod --key-dir <密钥目录> --probe
+PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_history --environment prod --key-dir <密钥目录> --data-dir <回补目录> \
+  --from 2030-01-01T00:00:00Z --to 2030-01-31T00:00:00Z
+PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_history --report <回补目录> --live <前向录制目录>
+```
+
+- **可见性为 V3**：没有当时可读的证据，下载时刻写入 `backfilled_at_ns`。只供事后复算与探索，不得作为认证模型的输入，也不能代替前向录制。
+- 历史值可能是修订后的值，而合约条款不采纳到期后的修订。`--live` 把两边同一毫秒的值逐点比对，报告相同、不同与历史中缺少的数量。
+- 与前向录制分目录存放，混用时拒绝启动。原文整页留存，另记请求参数、发出与收到时刻、摘要。
+- 每小时一段，取得后记检查点；中断或失败后用同一命令重跑，只补缺的。结束不满一小时的时段不取。
+- 报告分开列出没有抓取的小时（`hours_not_fetched`）、抓取过但没有数据的（`hours_without_data`）与内容不可用的（`hours_unusable`）。不补值、不抽样，同一毫秒的不同值都保留。
+- 默认每秒至多一次请求。30 天为 720 次，原文按 5Hz 估算约 600 MB，压缩前。
+
+`cfbench_history.read(<目录>)` 按时段升序给出每小时的请求窗口、摘要与全部 `(源时间毫秒, 数值原文)`。
