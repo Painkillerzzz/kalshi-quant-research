@@ -414,6 +414,46 @@ def test_rollover_overlaps_and_leaves_other_lanes_alone(tmp_path, keys):
     assert not [h for p, _, h in ex.rest if not p.endswith("/api_keys") and any(k.upper().startswith("KALSHI") for k in h)]  # 公开请求不签名
 
 
+def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
+    """行权价、规则文本与未知字段变化也留存目录页；频繁变化时限频，但最终版本不漏。价格变化不留存。"""
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod, "TERMS_EVERY_S", 0.4)
+    ex = Exchange()
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    ex.rows[0] |= {"floor_strike": 1.5, "rules_primary": "甲"}
+
+    async def polls(n):
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + n)
+
+    def kept(root):
+        return [json.loads(r["raw"])["markets"] for r in SegmentReader(root).records() if r["kind"] == "rest_page" and r["path"] == "/markets" and "SYNB" in r["raw"]]
+
+    async def steps(live):
+        await until(lambda: live._shape.get("SYNB"))
+        first = live._shape["SYNB"][2]
+        for n in range(20):
+            ex.rows[0]["last_price_dollars"] = f"0.{n + 10}00"
+            await polls(2)
+        await asyncio.sleep(max(0.0, first + 0.4 - time.monotonic()))
+        await polls(4)
+        assert live._shape["SYNB"][2] == first  # 只有价格变化
+        began = time.monotonic()
+        for n in range(30):
+            ex.rows[0]["unlisted_field"] = n
+            await polls(2)
+        ex.rows[0] |= {"floor_strike": 2.5, "rules_primary": "乙", "unlisted_field": "last"}
+        await asyncio.sleep(0.5)  # 超过一个限频间隔
+        await polls(4)
+        steps.lasted = time.monotonic() - began
+
+    pages = kept(live_run(tmp_path, keys, ex, steps))
+    assert [pages[0][0][k] for k in ("floor_strike", "rules_primary")] == [1.5, "甲"]
+    assert [pages[-1][0][k] for k in ("floor_strike", "rules_primary", "unlisted_field")] == [2.5, "乙", "last"]
+    assert 2 <= len(pages) <= 2 + steps.lasted / 0.4
+
+
 def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, keys, capsys):
     ex = Exchange()
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))
