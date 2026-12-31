@@ -218,7 +218,9 @@ def test_an_unreadable_page_blocks_the_verdict(check, frozen, tmp_path):
 def test_an_unreadable_directory_is_refused_without_its_path(check, tmp_path, capsys, how):
     check([contract(e) for e in ENDS])
     if how == "坏段":
-        next((tmp_path / "c" / "sealed").iterdir()).write_bytes(b"{")
+        segment = next((tmp_path / "c" / "sealed").iterdir())
+        segment.chmod(0o644)  # 已封段是只读文件
+        segment.write_bytes(b"{")
     args = ["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / ("none" if how == "缺目录" else "c")), "--from", iso(FIRST), "--to", iso(FIRST + 3600)]
     assert tool.main(args) == 1 and capsys.readouterr() == ("", "输入不可用：StoreFailed\n")
 
