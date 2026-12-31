@@ -11,10 +11,16 @@ import test_replay_chain as chain
 from test_ledger_book import USD, book, cash, deposit, feed, fill, reserve
 from test_replay_chain import CASH, ENV
 from test_structure import NO_SET, NOW, TICKERS, YES_SET, answered, basket, every, refee
+from test_structure_evidence import ENV as KEPT
+from test_structure_evidence import EVENT, SERIES, TICKERS as KEPT_TICKERS
+from test_structure_evidence import SCHEDULE, S, T0, anonymous, look, morning, replay, yes_set  # noqa: F401  replay 是夹具
 from test_structure_replay import GRID, PAIR, Splitting, depth, played, same, scan_of
 
+from kqr.catalog.fees import FeeTable
 from kqr.catalog.types import PriceRange
-from kqr.ledger.fees import charge, fee_segments_as_of
+from kqr.ledger.book import Book as Ledger
+from kqr.ledger.fees import charge, fee_segments_as_of, terms_as_of
+from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
 from kqr.sim.venue import SimVenue
 from kqr.structure.costs import order_fee
 
@@ -115,5 +121,76 @@ def test_maker_fill_is_free_only_when_the_announcement_says_zero(precision):
     assert sum(dict(e.legs).get("fees", 0) for e in b.entries) == 0 and sum(cash(b)) == 100 * USD - 5400 * 200
 
 
-def test_all_names_are_covered():
-    assert set(SETS) == set(BOOKS) and all(set(b) == set(TICKERS) for b in BOOKS.values())
+# 公告变更: 扫描与账本都从同一份留存记录查费率，金额另由手算核对
+
+HALF, DOUBLE = ("half", 0.5, 150), ("double", 2, 300)
+# 每腿 10 张、价 0.20: 模型费 0.07 × 乘数 × 10 × 0.2 × 0.8 = 0.112 × 乘数，本金恰好落在精度上，净费即向上取整
+BY_HAND = {("1", 100): 112_000, ("0.5", 100): 56_000, ("2", 100): 224_000, ("1", 10_000): 120_000, ("0.5", 10_000): 60_000, ("2", 10_000): 230_000}
+
+
+def booked(fees, decided, traded, precision):
+    """四腿各一笔，按成交时刻有效、决策时刻可见的费率入账。返回（所用版本, 逐笔净费, 现金变动），没有费率则为 None。"""
+    ledger = Ledger(KEPT, precision, True)
+    ledger.apply(CashMove(KEPT, "D", "external_flow", 0, CASH, "ev"), T0)
+    at, end, versions = T0 + decided * S, T0 + 400 * S, set()
+    for t in KEPT_TICKERS:
+        intent = Intent(KEPT, t, "S", MarketRef(t, EVENT, SERIES, 0, 1, "binary_1usd"), "yes", 2000, 1000, "ioc", at, end, ("syn",), None)
+        got = ledger.apply(Reserve(intent, terms_as_of(fees, KEPT, SERIES, EVENT, at, end, at, precision), False, "ev"), at)
+        if got.status != "applied":
+            assert got.reason == "unknown_fee" and cash(ledger, 0) == (CASH, 0)
+            return None
+    when = T0 + traded * S
+    for i, t in enumerate(KEPT_TICKERS):
+        (terms,) = terms_as_of(fees, KEPT, SERIES, EVENT, when, when, when, precision)
+        versions.add(terms.fee_version_id)
+        assert ledger.apply(FillBooking(Fill(KEPT, t, t, t, "yes", 2000, 1000, "taker", when, i, "ev"), terms), when).status == "applied"
+    paid = [p.trade_fee_e6 + p.rounding_e6 - p.rebate_e6 for p in ledger.postings().values()]
+    return versions, paid, sum(p.cash_e6 for p in ledger.postings().values())
+
+
+def two_announcements():
+    """费率 1，已公告 150 秒起减半；120 秒时才公告 300 秒起加倍。"""
+    day = morning(HALF)
+    return day.fees(120, HALF, DOUBLE)
+
+
+@pytest.mark.parametrize("precision", [100, 10_000])
+def test_each_side_of_a_change_uses_the_version_in_effect_and_visible_then(replay, precision):  # noqa: F811
+    tables = replay(two_announcements())[1]
+    seen = set()
+    for at, multiplier in ((100, "1"), (149, "1"), (150, "0.5"), (299, "0.5"), (300, "2")):
+        b = yes_set(look(tables, at, precisions_e6=(precision,)))
+        versions, paid, moved = booked(tables[2], at, at, precision)
+        assert versions == {x["fee_version_id"] for x in b["legs"]}, at
+        assert paid == [BY_HAND[multiplier, precision]] * 4 and b["fee_e6"] == sum(paid), at
+        assert moved == -(8_000_000 + sum(paid)) == b["net_by_state_e6"]["grid"] - 10_000_000, at
+        seen |= versions
+    assert len(seen) == 3
+
+
+def test_revision_unseen_at_decision_time_never_changes_the_scan(replay):  # noqa: F811
+    """决策后同一公告改为提前到决策时刻之前生效且费率更高，原扫描不变；知道以后才按新版计。"""
+    before = replay(morning(HALF), "before")[1]
+    revised = replay(morning(HALF).fees(120, ("half", 3, 90)), "revised")[1]
+    assert anonymous(look(before, 100)) == anonymous(look(revised, 100))
+    now = [yes_set(look(tables, 121, precisions_e6=(100,)))["fee_e6"] for tables in (before, revised)]
+    assert now == [4 * 112_000, 4 * 336_000]
+
+
+def test_missing_announcement_is_unknown_for_both_never_free(replay):  # noqa: F811
+    contracts, books, _ = replay(morning())[1]
+    tables = contracts, books, FeeTable([], SCHEDULE)
+    report = look(tables, 100)
+    assert set(report["unusable"].values()) == {"fee_not_yet_available"} and not report["baskets"]
+    assert booked(tables[2], 100, 100, 100) is None
+
+
+def test_fill_after_an_announced_rise_can_exceed_the_declared_bound_so_it_blocks(replay):  # noqa: F811
+    """决策时已知稍后加价。成交拖过生效时刻便按新价收，费用上界不再成立，因此不得认证。"""
+    tables = replay(two_announcements())[1]
+    b = yes_set(look(tables, 299, precisions_e6=(100,)))
+    late = booked(tables[2], 299, 301, 100)[1]
+    assert sum(late) == 4 * 224_000 > b["fee_upper_e6"]
+    assert "fee_change_scheduled" in b["blocking"] and {x["fee_effective_to_ns"] for x in b["legs"]} == {T0 + 300 * S}
+    after = yes_set(look(tables, 300, precisions_e6=(100,)))
+    assert "fee_change_scheduled" not in after["blocking"] and {x["fee_effective_to_ns"] for x in after["legs"]} == {None}

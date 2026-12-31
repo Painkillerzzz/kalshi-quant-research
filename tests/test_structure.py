@@ -429,7 +429,7 @@ def test_every_leg_keeps_its_book_and_fee_evidence():
     assert leg == {"ticker": TICKERS[0], "side": "yes", "book_evidence_id": "syn-book-0", "book_available_at_ns": NOW,
                    "definition_sha256": WEATHER[0].definition.definition_sha256, "definition_evidence_id": "syn-page", "definition_available_at_ns": NOW,
                    "fee_version_id": FEE.fee_version_id, "definition_fee_version_id": FEE.fee_version_id, "taker_rate": "0.07", "fee_status": "verified",
-                   "fee_status_reason": None, "fee_source": "synthetic:fee-schedule", "fee_evidence_id": "syn-page", "fee_available_at_ns": NOW}  # fmt: skip
+                   "fee_status_reason": None, "fee_source": "synthetic:fee-schedule", "fee_evidence_id": "syn-page", "fee_available_at_ns": NOW, "fee_effective_to_ns": None}  # fmt: skip
 
 
 @pytest.mark.parametrize("ref", ["", " ", "\t\n", None])
