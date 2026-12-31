@@ -16,11 +16,11 @@ from kqr.build import build  # noqa: E402
 def day(tmp_path_factory):
     root = tmp_path_factory.mktemp("bench") / "d"
     made = bench.generate(root, 12_000, 4096, check_every=1800, fault_every=300)
-    return made, bench.observed(build(root, made["plan"]))
+    return made, bench.observed(build(root, made["plan"])), root
 
 
 def test_g1_14_rebuild_matches_the_independent_ledger(day):
-    made, actual = day
+    made, actual, _ = day
     assert bench.mismatches(made["expected"], actual) == []
     f = made["faults"]
     assert f["copies_quarantined"] > 0 and f["injected"][0] > f["judgeable"][0] > 0 and f["injected"][1] > f["judgeable"][1] > 0
@@ -52,7 +52,7 @@ def _double(a):
     lambda a: a["observations"]["KNYC"].__setitem__(1, 288),
 ])  # fmt: skip
 def test_g1_14_any_wrong_output_is_noticed(day, spoil):
-    made, actual = day
+    made, actual, _ = day
     actual = copy.deepcopy(actual)
     spoil(actual)
     assert bench.mismatches(made["expected"], actual)
@@ -72,3 +72,27 @@ def test_g1_29_boundary_check_notices_a_swapped_member(tmp_path):
     assert [k for k in files if k.startswith("sealed/")] == order[:200] and bench.mismatches({"f": files}, {"f": files}) == []
     swapped = {**{k: v for k, v in files.items() if k != order[5]}, order[300]: order[300][7:-6]}
     assert len(swapped) == len(files) and bench.mismatches({"f": bench.boundary(root, swapped)}, {"f": swapped})
+
+
+def test_g1_34_published_segments_and_records_match_the_directory(day):
+    """登记清单、关闭时的隐式封段都要计入；空封、漏收与崩溃不得计入。"""
+    made, _, root = day
+    segments = {p.stem: p.read_bytes().count(b"\n") - 1 for p in (root / "sealed").iterdir()}
+    names = [n for n, _ in made["published"]]
+    assert sorted(names) == sorted(segments) and all(segments.values())
+    w = made["writer"]
+    damaged = sum(p.read_bytes().count(b"\n") - 1 for p in (root / "damaged").iterdir())
+    assert w["records_written"] == sum(segments.values()) + damaged == made["records"] + damaged == w["alone"]["records"]
+    assert w["alone"]["busy_s"] <= w["wall_s"]
+
+
+def test_g1_35_absent_checks_never_pass(day):
+    """没有一次备份成功，或最后一次备份已含全部段，都要得到明确结论。"""
+    made, _, root = day
+    assert bench.verdict(dict.fromkeys(bench.REQUIRED, True))[1] == 0
+    for k in bench.REQUIRED:
+        lines, code = bench.verdict({x: True for x in bench.REQUIRED if x != k})
+        assert code == 1 and f"MISSING {k}" in lines
+    checks, _ = bench.live_copies(root.parent, made["published"], [{"code": 1}, {"code": 1}])
+    lines, code = bench.verdict(checks)
+    assert code == 1 and checks["边界核对能发现换掉的成员"] and lines[1].startswith("FAIL") and lines[2].startswith("MISSING")
