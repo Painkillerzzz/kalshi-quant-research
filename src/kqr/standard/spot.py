@@ -6,22 +6,16 @@ REST 没有序号，只知道它反映请求发出到收到之间的某一刻。
 
 import re
 
-from kqr.core.canonical import fixed, loads
-from kqr.standard.continuity import book_difference
+from kqr.core.canonical import loads
+from kqr.standard.continuity import book_difference, full_book
 
 PATH = re.compile(r"/markets/([A-Za-z0-9_.-]+)/orderbook")
 TOLERANCE_NS = 2 * 10**9
 
 
 def rest_book(raw: str) -> dict:
-    book = {}
     sides = loads(raw)["orderbook_fp"]
-    for side in ("yes", "no"):
-        for price, count in sides[f"{side}_dollars"]:
-            book[side, fixed(price, 4)] = fixed(count, 2)
-    if any(c <= 0 for c in book.values()):
-        raise ValueError("快照含非正深度")
-    return book
+    return full_book({side: sides[f"{side}_dollars"] for side in ("yes", "no")})
 
 
 def spot_checks(records) -> dict[str, list[dict]]:

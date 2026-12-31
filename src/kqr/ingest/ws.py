@@ -17,7 +17,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from kqr.core.canonical import loads
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.standard.continuity import Continuity
+from kqr.standard.continuity import Continuity, whole
 
 
 class _NoRedirect(connect):
@@ -188,21 +188,28 @@ class Recorder:
                 self._record("ws_event", connection, event="snapshot_abandoned", markets=waiting)
 
     def _answer(self, text: str, pending: dict, connection: str) -> None:
-        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。"""
+        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
+
+        形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，且不是盘口的那一个；命令 ID 可以省略，给出（包括空值）则须是整数且与命令相符；
+        不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
+        """
         try:
             msg = loads(text)
-            kind, body = msg["type"], msg.get("msg") or {}
+            kind, body = msg["type"], msg.get("msg")
         except (ValueError, KeyError, TypeError):
             return
         if kind not in ("subscribed", "error"):
             return
+        body = body if isinstance(body, dict) else {}
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
             if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
                 for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
                     del pending[c]
             return
         command = msg.get("id")
-        if command is None:
+        if kind == "subscribed" and (not self._auxiliary(body.get("sid")) or "id" in msg and not whole(command)):
+            return
+        if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
             command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)
         if command not in pending:
@@ -210,9 +217,14 @@ class Recorder:
         channel, _ = pending[command]
         if kind == "error":
             del pending[command]
-            self._channel_failed(channel, f"rejected_{body.get('code')}", connection, stop=body.get("code") not in TRANSIENT)
+            code = body.get("code")
+            self._channel_failed(channel, f"rejected_{code if whole(code) else 'unreadable'}", connection, stop=whole(code) and code not in TRANSIENT)
         elif body.get("channel") == channel:
             del pending[command]
+
+    def _auxiliary(self, sid: object) -> bool:
+        """可以是辅助频道的订阅标识：真正的整数，且不是盘口的那一个。"""
+        return whole(sid) and sid != self.state.sid
 
     def _channel_failed(self, channel: str, why: str, connection: str, *, stop: bool = False) -> None:
         """盘口失败则结束连接；其他频道失败只降级并留痕。"""
