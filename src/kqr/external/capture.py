@@ -11,7 +11,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 from kqr.core.canonical import digest, loads
-from kqr.external.batches import BatchPlan
+from kqr.external.batches import BatchPlan, intact
 from kqr.ingest.rest import RequestFailed, RequestRefused
 from kqr.ingest.segments import SegmentStore
 
@@ -117,8 +117,8 @@ def register_plan(store: SegmentStore, plan: BatchPlan) -> None:
     store.seal()
 
 
-def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *, retrieval_mode: str) -> None:
-    """按清单取一遍。可反复调用，直到齐套。"""
+def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *, retrieval_mode: str, done: set[str] | None = None) -> None:
+    """按清单取一遍，可反复调用。done 为已完整取得的输入名，不再重取；本次新取得的随取随加，中途失败也不丢。"""
     if not client.environment == store.environment == plan.environment:
         raise ValueError("客户端、存储与清单的环境不一致")
     if client.source != plan.source:
@@ -127,22 +127,31 @@ def capture_batch(store: SegmentStore, client: ObjectClient, plan: BatchPlan, *,
         raise ValueError("必须声明前向或回补")
     register_plan(store, plan)
     for item in plan.inputs:
+        if done is not None and item.name in done:
+            continue
         got = client.fetch(item.path, item.byte_range)
         if got is None:
             continue
         data = got.pop("data")
         at = got.pop("received_at_ns")
         forward = retrieval_mode == "forward"
-        store.append({
+        rec = store.append({
             "kind": "external_object", "source": client.source, "plan_id": plan.plan_id, **item.as_dict(), "retrieval_mode": retrieval_mode,
             "blob_sha256": store.put_blob(data), "size_bytes": len(data), "format_ok": item.format == "opaque" or grib2_ok(data), **got,
             "received_at_ns": at if forward else None, "backfilled_at_ns": None if forward else at, "processed_at_ns": client.clock(),
         })  # fmt: skip
+        if done is not None and intact(rec):
+            done.add(item.name)
     store.flush()
 
 
-def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_field: str) -> dict | None:
-    """留存一份 CLI 报告或观测。签发时间说明内容何时签发，不说明何时可取，两者分开保存。"""
+def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_field: str | None = None, *, check: Callable[[str, int], str | None] | None = None,
+                 index: str | None = None) -> dict | None:  # fmt: skip
+    """留存一份文本的原始响应：日报、观测、产品列表或数据索引。404 返回 None。
+
+    签发时间说明内容何时签发，不说明何时可取，两者分开保存。check(正文, 收到时刻) 给出内容问题，记入 problem；
+    有问题的响应照样留证，但不占用 index，因此以后仍会重取。
+    """
     if client.environment != store.environment:
         raise ValueError("客户端与存储的环境不一致")
     got = client.fetch(path)
@@ -150,10 +159,20 @@ def capture_text(store: SegmentStore, client: ObjectClient, path: str, issued_fi
         return None
     if got["declared_size_bytes"] not in (-1, len(got["data"])):
         raise RequestFailed(f"{client.source} 正文被截断")
-    raw = got["data"].decode("utf-8")
-    body = loads(raw)
-    issued = body.get(issued_field) or (body.get("properties") or {}).get(issued_field)
+    try:
+        raw = got["data"].decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestFailed(f"{client.source} 正文不是 UTF-8") from None
+    issued = None
+    if issued_field:
+        try:
+            body = loads(raw)
+            issued = body.get(issued_field) or (body.get("properties") or {}).get(issued_field)
+        except (ValueError, AttributeError):
+            pass  # 由 check 说明
+    problem = check(raw, got["received_at_ns"]) if check else None
     rec = store.append({"kind": "external_text", "source": client.source, "path": path, "retrieval_mode": "forward", "issued_at": issued,
-                        "received_at_ns": got["received_at_ns"], "backfilled_at_ns": None, "raw": raw})  # fmt: skip
+                        "received_at_ns": got["received_at_ns"], "backfilled_at_ns": None, "raw": raw, **({"problem": problem} if problem else {}),
+                        **({"index": [index, path]} if index and not problem else {})})  # fmt: skip
     store.flush()
     return rec

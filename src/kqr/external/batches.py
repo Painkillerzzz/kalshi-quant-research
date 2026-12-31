@@ -59,11 +59,14 @@ class BatchPlan:
         return digest(self.as_dict())
 
 
+def plan_from_dict(d: dict) -> BatchPlan:
+    inputs = tuple(Input(i["name"], i["path"], i["format"], tuple(i["byte_range"]) if i["byte_range"] else None) for i in d["inputs"])
+    return BatchPlan(d["environment"], d["source"], d["model"], d["horizon"], d["run_id"], inputs)
+
+
 def plan_from_record(rec: dict) -> BatchPlan:
     """由段文件重建清单，并核对其摘要与所在环境。"""
-    d = rec["plan"]
-    inputs = tuple(Input(i["name"], i["path"], i["format"], tuple(i["byte_range"]) if i["byte_range"] else None) for i in d["inputs"])
-    plan = BatchPlan(d["environment"], d["source"], d["model"], d["horizon"], d["run_id"], inputs)
+    plan = plan_from_dict(rec["plan"])
     if plan.plan_id != rec["plan_id"] or plan.environment != rec["environment"]:
         raise ValueError("清单与其摘要或环境不符")
     return plan
@@ -86,7 +89,7 @@ class Batch:
         return self.available_at_ns is not None
 
 
-def _intact(r: dict) -> bool:
+def intact(r: dict) -> bool:
     if r["size_bytes"] <= 0 or r["declared_size_bytes"] != r["size_bytes"] or not r["format_ok"]:
         return False
     if r["byte_range"] is None:
@@ -117,13 +120,13 @@ def _changed(rows: list[dict]) -> bool:
     残缺读取也带有对象标识，可以证明替换发生过。
     """
     for name in {r["name"] for r in rows}:
-        if len({r["blob_sha256"] for r in rows if r["name"] == name and _intact(r)}) > 1:
+        if len({r["blob_sha256"] for r in rows if r["name"] == name and intact(r)}) > 1:
             return True
     for path in {r["path"] for r in rows}:
         same = [r for r in rows if r["path"] == path]
         if any(len({r[k] for r in same if r[k] is not None}) > 1 for k in ("object_version", "etag", "last_modified_ns")):
             return True
-        if len({r["object_size_bytes"] for r in same if _intact(r)}) > 1:
+        if len({r["object_size_bytes"] for r in same if intact(r)}) > 1:
             return True
     return False
 
@@ -171,7 +174,7 @@ def assess(records, batch: tuple) -> list[Batch]:
                 rejected.append((why, r))
                 continue
             rows.append(r)
-            if _intact(r) and completed_at is None:
+            if intact(r) and completed_at is None:
                 first.setdefault(r["name"], r)
                 if len(first) == len(names):
                     completed_at = r["ingest_seq"]

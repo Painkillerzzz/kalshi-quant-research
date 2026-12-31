@@ -18,6 +18,15 @@ def _fact(t: dict, ticker: str, ts_ms: int) -> dict:
     }
 
 
+def _identified(trade_id, ticker, t: dict) -> str:
+    """归并主键与参与比较的必要字段。不合格的记录不得进入去重。"""
+    if not all(isinstance(x, str) and x.strip() for x in (trade_id, ticker)):
+        raise ValueError("缺少合法的 trade_id 或市场")
+    if t["taker_outcome_side"] not in ("yes", "no") or not isinstance(t.get("is_block_trade", False), bool):
+        raise ValueError("成交方向或大宗标记不合法")
+    return trade_id
+
+
 def _iso_ms(text: str) -> int:
     whole = datetime.fromisoformat(text)
     if whole.tzinfo is None:
@@ -28,7 +37,7 @@ def _iso_ms(text: str) -> int:
 def _from_record(rec: dict):
     if rec["kind"] == "rest_page" and rec["path"] in ("/markets/trades", "/historical/trades"):
         for t in loads(rec["raw"])["trades"]:
-            yield t["trade_id"], _fact(t, t["ticker"], _iso_ms(t["created_time"]))
+            yield _identified(t["trade_id"], t["ticker"], t), _fact(t, t["ticker"], _iso_ms(t["created_time"]))
     elif rec["kind"] == "ws_frame":
         try:
             msg = loads(rec["raw"])
@@ -36,7 +45,7 @@ def _from_record(rec: dict):
             return
         if isinstance(msg, dict) and msg.get("type") == "trade":
             t = msg["msg"]
-            yield t["trade_id"], _fact(t, t["market_ticker"], t["ts_ms"])
+            yield _identified(t["trade_id"], t["market_ticker"], t), _fact(t, t["market_ticker"], t["ts_ms"])
 
 
 @dataclass(frozen=True)
@@ -45,6 +54,7 @@ class TradeMerge:
     evidence: list
     conflicts: list
     affected_subscriptions: set
+    rejected: list  # 结构不合法的记录，整条不用
 
 
 def merge_trades(records) -> TradeMerge:
@@ -58,12 +68,17 @@ def merge_trades(records) -> TradeMerge:
     """
     source = ordered(records)
     verdicts = judge_frames(source)
-    seen, evidence, conflicts = {}, [], []
+    seen, evidence, conflicts, rejected = {}, [], [], []
     for rec in source():
         if rec["raw_ref"] in verdicts.duplicates:
             continue
         reason = "frame_conflict" if rec["raw_ref"] in verdicts.conflicts else None
-        for trade_id, fact in _from_record(rec):
+        try:
+            rows = list(_from_record(rec))
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as e:
+            rejected.append({"raw_ref": rec["raw_ref"], "reason": type(e).__name__})
+            continue
+        for trade_id, fact in rows:
             key = ("kalshi", rec["environment"], trade_id)
             row = {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact, "conflict": reason}
             evidence.append(row)
@@ -77,4 +92,4 @@ def merge_trades(records) -> TradeMerge:
             facts[key] = group[0]["content"]
         else:
             conflicts += [{**r, "conflict": "content_conflict"} for r in group]
-    return TradeMerge(facts, evidence, conflicts, verdicts.affected)
+    return TradeMerge(facts, evidence, conflicts, verdicts.affected, rejected)

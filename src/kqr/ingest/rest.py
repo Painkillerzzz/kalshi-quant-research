@@ -64,6 +64,7 @@ class Response:
     text: str
     received_at_ns: int
     endpoint: Endpoint
+    requested_at_ns: int  # 末次尝试的发出时刻
 
     def json(self):
         return loads(self.text)
@@ -120,10 +121,11 @@ class ReadClient:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         target = PREFIX + path + ("?" + urlencode(params) if params else "")
         for attempt in range(1, self.max_attempts + 1):
+            asked = self.clock()
             status, retry_after, body = self._once(target, path, signer, endpoint)
             if status == 200:
                 try:
-                    return Response(path, params, body.decode("utf-8"), self.clock(), endpoint)
+                    return Response(path, params, body.decode("utf-8"), self.clock(), endpoint, asked)
                 except UnicodeDecodeError:
                     raise RequestFailed(f"GET {path} 返回非 UTF-8 内容", status) from None
             if status is not None and 300 <= status < 400:
@@ -200,6 +202,8 @@ def paginate(client: ReadClient, path: str, params: dict, *, items: str, key: st
         if not isinstance(body, dict) or not isinstance(body.get(items), list):
             raise PaginationError(f"{path} 响应缺少 {items}")
         rows = body[items]
+        if not all(isinstance(row, dict) and isinstance(row.get(key), str) and row[key] for row in rows):
+            raise PaginationError(f"{path} 有条目缺少 {key}")
         keys = [row[key] for row in rows]
         if replay is not None and replay not in keys:
             raise PaginationError(f"{path} 续传页与检查点不符，游标可能已失效")

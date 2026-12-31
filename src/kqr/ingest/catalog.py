@@ -7,6 +7,7 @@
 import json
 import uuid
 
+from kqr.catalog.markets import PageError, market_rows
 from kqr.core.canonical import loads, utc_ns
 from kqr.ingest.rest import PaginationError, ReadClient, RequestRefused, next_cursor, paginate
 from kqr.ingest.segments import SegmentStore
@@ -88,10 +89,10 @@ def _settled(raw: str) -> str | None:
 def _page(raw: str) -> tuple:
     """(下一游标, 市场)。None 表示明确结束，False 表示坏页：既没有后续，也不能证明结束。"""
     try:
-        body = loads(raw)
-        tickers = tuple(m["ticker"] for m in body["markets"])
-    except (ValueError, KeyError, TypeError):
+        rows, body = market_rows(raw)
+    except PageError:
         return False, ()
+    tickers = tuple(m["ticker"] for m in rows)
     try:
         return next_cursor(body), tickers
     except PaginationError:
