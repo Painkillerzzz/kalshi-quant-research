@@ -12,6 +12,7 @@ from test_oms import World, rest
 from test_research_flow import D, Fixed, world
 
 from kqr.book.types import Book as Depth
+from kqr.core.canonical import sha256
 from kqr.ledger.book import Book as Ledger
 from kqr.ledger.book import BookFailed
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
@@ -19,7 +20,7 @@ from kqr.models.interface import ModelCard
 from kqr.oms import engine as oms_engine
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
-from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
+from kqr.replay.engine import ReplayConfig, lines, replay, tie_sensitivity
 from kqr.report.__main__ import render
 from kqr.report.adapt import OMS_STATES, _Evidence, _oms_alerts, account_section, blind, evaluation, model_section, replay_section
 from kqr.report.alerts import declared, from_account
@@ -224,6 +225,8 @@ def test_fill_that_disagrees_with_the_venue_record_is_refused():
     with pytest.raises(ValueError, match="与撮合记录不符"):
         account_section(ledger, other.records(), r.trace, run_id="x", end_ns=9000 * MS)
     with pytest.raises(ValueError, match="不在回放记录里"):
+        account_section(ledger, (), (), run_id="x", end_ns=9000 * MS)
+    with pytest.raises(ValueError, match="与撮合记录不符"):
         account_section(ledger, venue.records(), [t for t in r.trace if t["type"] != "report"], run_id="x", end_ns=9000 * MS)
 
 
@@ -361,7 +364,7 @@ def test_two_orders_with_swapped_reports_are_refused():
         if t["type"] == "report" and t["report"]["kind"] == "fill":
             b = t["report"]["body"]
             b["intent_id"] = {"a": "b", "b": "a"}[b["intent_id"]]
-    with pytest.raises(ValueError, match="内容不同"):
+    with pytest.raises(ValueError, match="它答复的请求不同"):
         account_section(ledger, venue.records(), trace, run_id="x", end_ns=9000 * MS)
 
 
@@ -509,6 +512,49 @@ def test_funnel_counts_reductions_and_refusals_but_not_cancels():
     r, _, venue = run([BOOK], intent(), account=Desk(reduce=True))
     got = {(f["stage"], f["reason"]): f["count"] for f in replay_section(r, venue.records(), (), run_id="r")["funnel"]}
     assert got["reduced", None] == 1 and got["filled", None] == 1
+
+
+def test_arrived_orders_are_never_counted_as_not_arrived():
+    """撮合记录缺一部分、缺全部、多一份或换成别的成交结果，都拒绝生成漏斗，账户页同样拒绝。"""
+    r, ledger, venue = run([BOOK], intent("a", 100), intent("b", 100), later={2000 * MS: (CancelRequested(ENV, "a", "user"),)})
+    a, b = venue.records()
+    ghost = replace(b, intent=replace(b.intent, intent_id="ghost"))
+    none = replace(b, result=run([event(1, 100, Kind.BOOK, depth())], intent("b", 100))[2].record("b").result)
+    worse = replace(b, result=replace(b.result, takes=(replace(b.result.takes[0], yes_price_e4=5500),)))
+    bad = {"不对应": [(), (a,), (a, b, ghost)], "成交回报": [(a, none), (a, worse)], "终态": [(a, replace(b, closed_reason="ioc_remainder")), (a, replace(b, closed_reason=None))], "同一份委托": [(a, replace(b, arrived_at_ns=1))]}
+    for why, sets in bad.items():
+        for records in sets:
+            with pytest.raises(ValueError, match=why):
+                replay_section(r, records, (), run_id="r", rerun=r)
+            with pytest.raises(ValueError, match=why):
+                account_section(ledger, records, r.trace, run_id="x", end_ns=9000 * MS)
+    assert funnel(r, (a, b))["filled", None] == 2
+    for changed in (replace(r, trace=r.trace[:-1]), replace(r, manifest=r.manifest | {"seed": 2})):
+        with pytest.raises(ValueError, match="摘要不符"):
+            replay_section(changed, (a, b), (), run_id="r")
+
+
+def cut(r, trace):
+    return replace(r, trace=trace, trace_sha256=sha256(lines(trace)))
+
+
+def funnel(r, records):
+    return {(f["stage"], f["reason"]): f["count"] for f in replay_section(r, records, (), run_id="r")["funnel"]}
+
+
+def test_only_an_order_without_an_arrival_is_not_arrived():
+    """记录止于请求送达之前：委托确实未到达。撤单先到、委托后到时，撤单的到达不算委托的到达。"""
+    r, _, _ = run([BOOK], intent(), later={2000 * MS: (CancelRequested(ENV, "i1", "user"),)})
+    cancel = [t for t in r.trace if t["type"] == "arrival" and t["request_id"] == "cancel:i1"]
+    before = [t for t in r.trace if t["at_ns"] <= 1000 * MS]
+    assert len(cancel) == 1
+    for trace in (before, [t for t in r.trace if t["type"] in ("decision", "gate")] + cancel):
+        got = funnel(cut(r, tuple(trace)), ())
+        assert got["unfilled", "not_arrived"] == 1 and not {"filled", "partially_filled"} & {k for k, _ in got}
+    with pytest.raises(ValueError, match="没有送出记录"):
+        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "gate")), ())
+    with pytest.raises(ValueError, match="未到达的委托却有回报"):
+        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "arrival")), ())
 
 
 def test_scenario_names_are_the_same_everywhere():

@@ -8,7 +8,7 @@ import math
 from collections import Counter
 from dataclasses import asdict, replace
 
-from kqr.core.canonical import digest
+from kqr.core.canonical import digest, sha256
 from kqr.report.inputs import ALERT_KINDS, VERSION, check_section
 
 OMS_STATES = {
@@ -127,24 +127,10 @@ def _quote(q, seen, books) -> dict | None:
 
 
 def _fills(ledger, records, trace, seen) -> list[dict]:
-    """以账本已入账的成交为准，回放中同编号的回报须逐字段相同。
-
-    公开价位只在撮合记录里，按交易所序号与逐档成交一一对应；回报可能乱序送达，不能按送达次序对。
-    """
-    booked, by_order, out = ledger.accepted_fills(), {}, []
-    for t in trace:
-        if t["type"] == "report" and t["report"]["kind"] == "fill":
-            f = t["report"]["body"]
-            if by_order.setdefault(f["intent_id"], {}).setdefault(f["fill_id"], f) != f:
-                raise ValueError(f"成交 {f['fill_id']} 有两份不同的内容")
-    for name, mine in by_order.items():
-        if name not in records:
-            raise ValueError(f"成交的委托 {name} 不在撮合记录里")
-        takes = records[name].result.takes
-        rows = sorted(mine.values(), key=lambda f: (f["exec_at_ns"], f["exec_seq"]))
-        if [(f["yes_price_e4"], f["count_e2"]) for f in rows] != [(x.yes_price_e4, x.count_e2) for x in takes[: len(rows)]]:
-            raise ValueError(f"{name} 的成交回报与撮合记录不符")
-        for f, take in zip(rows, takes):
+    """以账本已入账的成交为准，回放中同编号的回报须逐字段相同；公开价位取自撮合记录的对应一档。"""
+    booked, out = ledger.accepted_fills(), []
+    for name, rows in _fill_reports(trace).items():
+        for f, take in zip(rows, records[name].result.takes, strict=True):
             if f["fill_id"] not in booked:
                 continue  # 账本没有接受的成交不冒充已入账，由账本的认证条件说明
             own, p = booked[f["fill_id"]]
@@ -159,26 +145,60 @@ def _fills(ledger, records, trace, seen) -> list[dict]:
     return out
 
 
+def _fill_reports(trace) -> dict[str, list[dict]]:
+    """委托 → 成交回报，按交易所序号排列。回报可能乱序或重复送达，不能按送达次序对应各档。"""
+    found: dict[str, dict] = {}
+    for t in trace:
+        if t["type"] == "report" and t["report"]["kind"] == "fill":
+            f = t["report"]["body"]
+            if found.setdefault(f["intent_id"], {}).setdefault(f["fill_id"], f) != f:
+                raise ValueError(f"成交 {f['fill_id']} 有两份不同的内容")
+    return {k: sorted(v.values(), key=lambda f: (f["exec_at_ns"], f["exec_seq"])) for k, v in found.items()}
+
+
 def _order_body(i) -> dict:
     return {"environment": i.environment, "intent_id": i.intent_id, "ticker": i.market.ticker, "side": i.outcome_side, "limit_yes_e4": i.limit_yes_e4, "count_e2": i.count_e2, "tif": i.tif, "decided_at_ns": i.decided_at_ns}
 
 
 def _records(records, trace) -> dict:
-    """撮合记录须与回放中送出的委托逐项相同，防止拿错另一次运行的记录。"""
+    """撮合记录与回放记录双向核对：到达的委托、成交与终态须一一对应，多一项、少一项或内容不同都拒绝。
+
+    请求按 request_id 区分委托与撤单。没有到达记录的委托才是真正未到达。撮合记录的 `cause` 不在回报里，无从核对。
+    """
     out = {}
     for r in records:
         if out.setdefault(r.intent.intent_id, r) != r:
             raise ValueError(f"{r.intent.intent_id} 有两份不同的撮合记录")
-    sent = {}
+    requests, arrived, closed = {}, {}, {}
     for t in trace:
         if t["type"] == "gate":
-            for s in t["submissions"]:
-                b = s["body"]
-                if "outcome_side" in b:
-                    sent.setdefault(b["intent_id"], {k: b[k] for k in ("environment", "intent_id", "limit_yes_e4", "count_e2", "tif", "decided_at_ns")} | {"ticker": b["market"]["ticker"], "side": b["outcome_side"]})
+            requests |= {s["request_id"]: s["body"] for s in t["submissions"]}
+        elif t["type"] == "arrival":
+            if (body := requests.get(t["request_id"])) is None:
+                raise ValueError(f"到达的请求 {t['request_id']} 没有送出记录")
+            if "outcome_side" in body:
+                arrived.setdefault(body["intent_id"], (body, t["at_ns"]))
+        elif t["type"] == "report" and t["report"]["kind"] in ("fill", "closed", "rejected"):
+            body, asked = t["report"]["body"], requests.get(t["report"]["request_id"], {})
+            if "outcome_side" not in asked or asked["intent_id"] != body["intent_id"]:
+                raise ValueError(f"回报 {t['report']['report_id']} 的委托与它答复的请求不同")
+            if t["report"]["kind"] != "fill" and closed.setdefault(body["intent_id"], body) != body:
+                raise ValueError(f"{body['intent_id']} 有两份不同的终态")
+    if out.keys() != arrived.keys():
+        raise ValueError(f"撮合记录与到达记录不对应: 只有到达 {sorted(arrived.keys() - out.keys())}，只有撮合记录 {sorted(out.keys() - arrived.keys())}")
+    fills = _fill_reports(trace)
+    if stray := (fills.keys() | closed.keys()) - out.keys():
+        raise ValueError(f"未到达的委托却有回报: {sorted(stray)}")
     for name, r in out.items():
-        if sent.get(name) != _order_body(r.intent):
+        b, at = arrived[name]
+        body = {k: b[k] for k in ("environment", "intent_id", "limit_yes_e4", "count_e2", "tif", "decided_at_ns")} | {"ticker": b["market"]["ticker"], "side": b["outcome_side"]}
+        if (body, at) != (_order_body(r.intent), r.arrived_at_ns):
             raise ValueError(f"{name} 的撮合记录与回放记录不是同一份委托")
+        if [(f["yes_price_e4"], f["count_e2"]) for f in fills.get(name, [])] != [(x.yes_price_e4, x.count_e2) for x in r.result.takes]:
+            raise ValueError(f"{name} 的成交回报与撮合记录不符")
+        end = closed.get(name)
+        if (end and (end["reason"], end["filled_count_e2"])) != (r.closed_reason and (r.closed_reason, r.filled_e2)):
+            raise ValueError(f"{name} 的终态回报与撮合记录不符")
     return out
 
 
@@ -239,6 +259,8 @@ def replay_section(result, records, intervals, *, run_id: str, ties=None, rerun=
     没有传入的检查写“未运行”。区间截到决策时段内。excluded 为 (市场, 原因)。
     """
     seen, m = _Evidence(), result.manifest
+    if (_lines_sha256([m]), _lines_sha256(result.trace)) != (result.manifest_sha256, result.trace_sha256):
+        raise ValueError("运行清单或回放记录与其摘要不符")
     records = _records(records, result.trace)
     if ties is not None and result.manifest_sha256 not in {r.manifest_sha256 for r in ties.results.values()}:
         raise ValueError("同刻次序比较不是针对这次运行的")
@@ -273,6 +295,11 @@ def replay_section(result, records, intervals, *, run_id: str, ties=None, rerun=
             "depth_haircut": json.dumps(fill_model, sort_keys=True), "start_ns": start, "end_ns": end, "evidence_id": manifest,
         },
     )  # fmt: skip
+
+
+def _lines_sha256(rows) -> str:
+    """与回放写文件的格式相同，因此摘要也能对上落盘的 manifest.json 与 trace.jsonl。"""
+    return sha256("".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows))
 
 
 def _funnel(trace, records, ref) -> list[dict]:
