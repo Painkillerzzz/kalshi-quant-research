@@ -26,14 +26,18 @@ from kqr.standard.trades import merge_trades
 
 
 def _plan_source(plan: dict, reader) -> dict:
-    """计划的摘要与来源写进报告。计划生成后被改动、或目录与录制来自不同环境的，拒绝。手写的计划没有来源，如实为空。
+    """计划的摘要与来源写进报告。带来源的计划必须带摘要且与内容相符；目录与录制来自不同环境的也拒绝。手写的计划没有来源，如实为空。
+
+    这只防意外改动；来源是否真实，要用原目录独立复算。
 
     报告中的 catalog_runs 是录制目录自己的目录页，不能证明分母的来源。
     """
     body = {k: v for k, v in plan.items() if k not in ("plan_sha256", "weather")}  # 天气要求在生成计划之后另给
+    source = plan.get("source")
+    if "source" in plan and "plan_sha256" not in plan:
+        raise ValueError("计划带有来源却没有摘要，无法核对是否改动过")
     if plan.get("plan_sha256", digest(body)) != digest(body):
         raise ValueError("计划与其摘要不符，生成后被改动过")
-    source = plan.get("source")
     recorded = next((r["environment"] for r in reader.records()), None)
     if source and recorded and source["environment"] != recorded:
         raise ValueError(f"计划的目录来自 {source['environment']}，录制数据来自 {recorded}")

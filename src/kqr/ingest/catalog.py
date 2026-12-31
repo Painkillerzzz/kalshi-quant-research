@@ -63,7 +63,7 @@ def verify_runs(records) -> dict[str, dict]:
     problems 为空时 chain_complete 为真，含义是：开始时已存在的市场至少出现一次。这依赖两条假设：
     市场只从实时迁往历史；游标翻页期间，未迁移的市场不会从未读部分移到已读部分。
     pages 为两侧最终有效的页，按翻页顺序；续传重取之后被丢弃的旧页不在其中。使用市场内容时只能读这些页。
-    began_at_ns 是最终所用各次请求中最早的发出时刻；早期数据没有记发出时刻，为空，此时 received_from_ns 只说明最早何时收到。
+    began_at_ns 是最终所用各次请求中已知的最早发出时刻；早期数据没有记发出时刻，有一次缺失则 start_proven 为假，received_from_ns 只说明最早何时收到。
     分页不是静态快照，因此 universe_verified 恒为假，市场全集须另行独立核对。
     """
     runs = {}
@@ -151,5 +151,5 @@ def _prove(run: dict) -> dict:
         "series": run["series"], "problems": problems, "chain_complete": not problems, "universe_verified": False, "cutoff_moved": len(set(times)) > 1,
         "tickers": sorted({t for s in (*live, *past) for t in s[4]}), "observed": sorted(observed),
         "pages": {side: [s[5][0] for s in chain] for side, chain in chains.items()}, "cutoffs": [t for _, t in cutoffs],
-        "began_at_ns": min(asked) if asked and None not in asked else None, "received_from_ns": min((t[2] for t in timed if t[2] is not None), default=None),
+        "began_at_ns": min((a for a in asked if a is not None), default=None), "start_proven": bool(asked) and None not in asked, "received_from_ns": min((t[2] for t in timed if t[2] is not None), default=None),
     }  # fmt: skip
