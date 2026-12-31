@@ -24,17 +24,17 @@ JOINT_STRESS = "joint"
 LOWER_BOUND = "net_daily_mean_lower_e6"  # 日净收益均值的分块置信下界，已按尝试次数校正
 STRESS_LOSS = "worst_loss_e6"
 PHASES = ("train", "validation", "test", "blind")
-STATUSES = ("completed", "failed", "abandoned")
+STATUSES = ("started", "completed", "failed", "abandoned")
 
 
-def _number(text: str) -> Decimal:
+def number(text: str) -> Decimal:
     if not FIXED.fullmatch(text):
         raise ValueError(f"{text!r} 不是定点文本")
     return Decimal(text)
 
 
 def _open_unit(name: str, text: str) -> None:
-    if not 0 < _number(text) < 1:
+    if not 0 < number(text) < 1:
         raise ValueError(f"{name} 须为 0 与 1 之间的概率")
 
 
@@ -130,7 +130,7 @@ class Costs:
         if not self.fee_version_ids or min(self.decision_latency_ns, self.order_latency_ns, self.report_latency_ns, self.extra_cost_e6) < 0:
             raise ValueError("成本假设不完整")
         for name in ("depth_discount", "max_participation"):
-            if not 0 < _number(getattr(self, name)) <= 1:
+            if not 0 < number(getattr(self, name)) <= 1:
                 raise ValueError(f"{name} 须大于 0 且不超过 1")
 
 
@@ -155,7 +155,7 @@ class Criterion:
     def __post_init__(self):
         if not self.metric or not self.scenario or self.op not in OPS or self.effect not in EFFECTS:
             raise ValueError("判定标准不完整")
-        _number(self.threshold)
+        number(self.threshold)
 
     def holds(self, value: Decimal) -> bool:
         return OPS[self.op](value, Decimal(self.threshold))
@@ -263,14 +263,16 @@ class Trial:
             raise ValueError("阶段或状态未知")
         if (self.phase == "blind") != (self.fold is None):
             raise ValueError("滚动阶段须有轮次，盲测没有轮次")
-        if (self.status == "completed") == bool(self.failure):
-            raise ValueError("未完成的尝试须写明原因，已完成的不写")
+        if (self.status in ("failed", "abandoned")) != bool(self.failure):
+            raise ValueError("失败与中止须写明原因，其余状态不写")
+        if self.status == "started" and (self.metrics is not None or self.ledger_digest is not None):
+            raise ValueError("刚开始的运行还没有结果")
         if self.phase == "blind" and self.metrics is not None:
             raise ValueError("盲测数字只进封存文件")
         if self.status == "completed" and self.phase != "blind" and not self.metrics:
             raise ValueError("已完成的尝试须有指标")
         for value in (self.metrics or {}).values():
-            _number(value)
+            number(value)
 
     @property
     def trial_id(self) -> str:

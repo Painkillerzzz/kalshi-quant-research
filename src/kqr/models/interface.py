@@ -250,21 +250,43 @@ class Label:
 
 
 @dataclass(frozen=True)
+class Target:
+    """数值型训练目标，例如交易所最终值或剩余时段的最高温。保留原文，由模型自行解析。"""
+
+    name: str
+    value_raw: str
+    evidence_id: str
+    tier: str
+    available_at_ns: int | None
+    assumed_at_ns: int | None = None  # 仅 V3
+
+    def __post_init__(self):
+        if not (self.name and self.value_raw and self.evidence_id):
+            raise ValueError("训练目标不完整")
+        _visibility(self.tier, self.available_at_ns, self.assumed_at_ns)
+
+    known_at_ns = Label.known_at_ns
+
+
+@dataclass(frozen=True)
 class TrainingExample:
     request: PredictionRequest
     labels: tuple[Label, ...]
     group_id: str  # 同一赛事、同一站日或同一合约的样本取同一个值，切分时不拆开
+    targets: tuple[Target, ...] = ()
 
     def __post_init__(self):
         if not self.group_id or sorted(x.ticker for x in self.labels) != sorted(self.request.tickers):
             raise ValueError("缺少分组，或标签与市场不是一一对应")
-        for x in self.labels:
+        if len({x.name for x in self.targets}) != len(self.targets):
+            raise ValueError("训练目标重名")
+        for x in (*self.labels, *self.targets):
             if x.known_at_ns(exploratory=True) <= self.request.decision_time_ns:
-                raise ValueError(f"{x.ticker} 的结果在决策时已知")
+                raise ValueError("结果或训练目标在决策时已知")
 
     def known_at_ns(self, *, exploratory: bool = False) -> int | None:
-        """最后一个标签可知的时刻；任一标签没有时间证据则为空，不能用于认证训练。"""
-        times = [x.known_at_ns(exploratory=exploratory) for x in self.labels]
+        """最后一个标签或训练目标可知的时刻；任一项没有时间证据则为空，不能用于认证训练。"""
+        times = [x.known_at_ns(exploratory=exploratory) for x in (*self.labels, *self.targets)]
         return None if None in times else max(times)
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from kqr.models import interface
-from kqr.models.interface import Abstention, Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
+from kqr.models.interface import Abstention, Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, Target, TrainingExample
 
 T = 1_000
 CARD = ModelCard("syn", "1", "raw", "f1", fit_time_ns=500, training_digest=None, exploratory=False)
@@ -139,6 +139,15 @@ def test_example_needs_one_label_per_market_known_after_the_decision():
         TrainingExample(request("A", "B"), (Label("A", "yes", "e1", "V1", 3_000),), "g")
     with pytest.raises(ValueError, match="决策"):
         TrainingExample(request("A"), (Label("A", "yes", "e1", "V1", T),), "g")
+
+
+def test_numeric_targets_delay_when_an_example_may_be_used():
+    """标签先公布、复核后的最终值后公布时，样本以较晚者为准。"""
+    ex = TrainingExample(request("A"), (Label("A", "yes", "e1", "V1", 3_000),), "g", (Target("final", "47", "e2", "V1", 5_000),))
+    assert ex.known_at_ns() == 5_000
+    assert dataclasses.replace(ex, targets=(Target("final", "47", "e2", "V3", None, 5_000),)).known_at_ns() is None
+    with pytest.raises(ValueError, match="决策"):
+        dataclasses.replace(ex, targets=(Target("max_so_far", "40", "e2", "V1", T),))
 
 
 def test_request_type_has_no_label_fields():

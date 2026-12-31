@@ -128,7 +128,7 @@
         "pilot_source": "合成先导样本，不属于测试段",
         "alpha": "0.05",
         "power": "0.8",
-        "required_blocks": 99
+        "required_blocks": 168
       },
       "loss_budget_e6": 50000000,
       "supersedes": null
@@ -201,7 +201,7 @@
   ],
   "trials": [
     {
-      "experiment_id": "9def5bd36297492e17a9947e2b8547372729b1235598c58ee6b4c51af54a4b17",
+      "experiment_id": "ba1cccbf3ba19d3f530461913a76bd5b57877829a0e9987cc5808d0cb0dc705d",
       "params": {
         "lookback": "60",
         "min_edge_e4": "100"
@@ -220,7 +220,7 @@
       "failure": null
     },
     {
-      "experiment_id": "9def5bd36297492e17a9947e2b8547372729b1235598c58ee6b4c51af54a4b17",
+      "experiment_id": "ba1cccbf3ba19d3f530461913a76bd5b57877829a0e9987cc5808d0cb0dc705d",
       "params": {
         "lookback": "120",
         "min_edge_e4": "100"
