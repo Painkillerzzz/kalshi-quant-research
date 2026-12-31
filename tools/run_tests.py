@@ -45,13 +45,13 @@ def run_one(path: str, record: str) -> int:
 
 def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
     """返回（计数，问题）。每项选中的用例须恰好有一组完整阶段：准备、执行、清理；跳过的可以没有执行。"""
-    counts, problems, phases = Counter(收集=len(collected)), [], {}
+    counts, problems, phases, selected = Counter(收集=len(collected)), [], {}, set(collected)
     for node, when, outcome in reports:
         phases.setdefault(node, []).append((when, outcome))
     if not collected:
         problems.append("没有用例")
     problems += [f"重复选中 {n}" for n, k in Counter(collected).items() if k > 1]
-    problems += [f"未选中却有结果 {n}" for n in phases if n not in set(collected)]
+    problems += [f"未选中却有结果 {n}" for n in phases if n not in selected]
     for node in dict.fromkeys(collected):
         got = phases.get(node, [])
         if got == [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]:
