@@ -13,7 +13,7 @@ from kqr.ledger.types import (
 )
 
 ROOT = Path(__file__).parents[1]
-MARKET = MarketRef("SYN-A", "SYN-EV", "SYN", 2, 1, "binary")
+MARKET = MarketRef("SYN-A", "SYN-EV", "SYN", 2, 1, "binary_1usd")
 FEES = FeeTerms("FV", "0.07", "0.0175", 0, None, "verified")
 INTENT = Intent("synthetic", "I1", "S1", MARKET, "yes", 5500, 400, "ioc", 1_000, 2_000, ("ev-book",), 7_000)
 FILL = Fill("synthetic", "F1", "I1", "SYN-A", "yes", 5400, 200, "taker", 1_100, 0, "ev-fill")
@@ -72,3 +72,69 @@ def test_entry_matches_frozen_contract_and_examples():
 def test_unbalanced_entry_cannot_be_built():
     with pytest.raises(ValueError, match="借贷不平"):
         LedgerEntry("E1", "fill", "F1", "ev", 2, 1, (("fees", 1), ("cash_available", -2)), None)
+
+
+ROW = json.loads((ROOT / "research/examples/ledger_entries.synthetic.json").read_text())[0]
+
+
+def leg(account="cash_available", debit=1, credit=0, **extra):
+    return {"account": account, "debit_e6": debit, "credit_e6": credit} | extra
+
+
+@pytest.mark.parametrize("legs", [
+    [leg(debit=-1), leg("external_flow", 1)],  # 负数借方会被读成贷方
+    [leg(debit=0, credit=-1), leg("external_flow", 0, 1)],
+    [leg(debit=True), leg("external_flow", 0, 1)],
+    [leg(debit=1, credit=False), leg("external_flow", 0, 1)],
+    [leg(debit=1.0), leg("external_flow", 0, 1)],
+    [leg(debit="1"), leg("external_flow", 0, 1)],
+    [leg(debit=3, credit=2), leg("external_flow", 0, 1)],  # 双边非零会被合成净额
+    [leg(debit=0), leg("external_flow", 0, 0)],
+    [leg(note="x"), leg("external_flow", 0, 1)],
+    [{"account": "cash_available", "debit_e6": 1}, leg("external_flow", 0, 1)],
+    [leg("cash_other"), leg("external_flow", 0, 1)],
+    [leg(), leg("external_flow", 0, 2)],
+    [leg()], [], {}, None, "ab", ["ab", "cd"], [["cash_available", 1, 0], leg("external_flow", 0, 1)],
+], ids=str)
+def test_malformed_legs_are_rejected_not_normalised(legs):
+    with pytest.raises(ValueError):
+        LedgerEntry.from_row(ROW | {"legs": legs})
+
+
+@pytest.mark.parametrize("row", [
+    ROW | {"extra": 1}, {k: v for k, v in ROW.items() if k != "reverses"}, ROW | {"at_ns": True}, ROW | {"exchange_index": "2"}, [], None,
+])
+def test_malformed_entry_is_rejected(row):
+    with pytest.raises(ValueError):
+        LedgerEntry.from_row(row)
+
+
+def wired(fact):
+    return json.loads(json.dumps(encode(fact)))
+
+
+RESERVE, STATEMENT = wired(FACTS[1]), wired(FACTS[8])
+
+
+@pytest.mark.parametrize("bad", [
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": "AB"}},  # 会被拆成两条引用
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": {}}},
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": {"a": 1}}},
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": None}},
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": [""]}},
+    RESERVE | {"intent": RESERVE["intent"] | {"signal_evidence": [["a"]]}},
+    RESERVE | {"intent": RESERVE["intent"] | {"market": None}},
+    RESERVE | {"intent": RESERVE["intent"] | {"extra": 1}},
+    RESERVE | {"intent": "x"}, RESERVE | {"fees": {}}, RESERVE | {"fees": RESERVE["fees"][0]}, RESERVE | {"fees": ["x"]},
+    STATEMENT | {"positions": [["SYN-A"]]}, STATEMENT | {"positions": [["SYN-A", 1, 2]]}, STATEMENT | {"positions": ["AB"]},
+    STATEMENT | {"positions": [["", 1]]}, STATEMENT | {"positions": [["SYN-A", True]]}, STATEMENT | {"positions": [["SYN-A", 1], ["SYN-A", 2]]},
+    STATEMENT | {"fact": "Nope"}, STATEMENT | {"fact": ["x"]}, {k: v for k, v in STATEMENT.items() if k != "fact"}, STATEMENT | {"extra": 1}, [], None,
+], ids=lambda b: str(b)[-60:])
+def test_malformed_facts_are_rejected(bad):
+    with pytest.raises(ValueError):
+        decode(bad)
+
+
+def test_evidence_order_is_preserved():
+    refs = ("b", "a", "c", "a")
+    assert decode(wired(replace(FACTS[1], intent=replace(INTENT, signal_evidence=refs)))).intent.signal_evidence == refs

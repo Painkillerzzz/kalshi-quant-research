@@ -6,12 +6,30 @@
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from kqr.core.canonical import fixed, loads
 
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
+BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
+CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅上占用序号的控制消息：命令成功、命令出错、退订
 SEEN_LIMIT = 200_000
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
+
+
+class _Emptied(NamedTuple):
+    """有深度的簿突然收到空快照，等判定消息或本市场的后续深度说明原因。"""
+
+    since: int  # 核对起点：此前最近一份快照
+    at: int  # 最初清空的时刻与快照
+    ref: str
+    base: int  # 当前连续序列的基准快照。断号或断线后重新建簿即更换，解除疑点最早只追溯到此
+    base_ref: str
+
+
+def whole(x) -> bool:
+    """协议中的整数标识。布尔值在 Python 中也是整数，且 True == 1，不排除就会与 1 号订阅混同。"""
+    return type(x) is int
 
 
 @dataclass
@@ -23,7 +41,7 @@ class _Market:
     empty_since: int | None = None  # 空快照时刻，其后尚无增量
     closed: bool = False
     verified: tuple | None = None  # 最近一次快照 (ns, ref)，此前的簿以它为起点
-    emptied: tuple | None = None  # 有深度的簿突然收到空快照：(核对起点, 清空时刻, ref, 可追溯起点)，等判定消息或本市场的后续深度说明原因
+    emptied: _Emptied | None = None
     had_depth: bool = False  # 最近一次可用的簿是否有深度
 
     def enter(self, at: int, state: str, cause: str | None, ref: str) -> None:
@@ -48,6 +66,36 @@ class _Market:
         self.spans += [(start, "gap", cause, ref), (stop, *after[1:]), *reversed(later)]
 
 
+def level(side, price, count) -> tuple[tuple[str, int], int]:
+    """一档挂单的唯一合法性规则，快照、增量与 REST 盘口共用：((方向, 价格 e4), 数量 e2)。
+
+    方向只有 yes 与 no，价量须为文本，二元合约的价格严格介于 0 与 1 之间。各市场的最小变动价位不在此核对。
+    """
+    if side not in ("yes", "no") or not all(isinstance(x, str) for x in (price, count)):
+        raise ValueError("方向或价量类型不合法")
+    at = fixed(price, 4)
+    if not 0 < at < 10_000:
+        raise ValueError("价格超出二元合约范围")
+    return (side, at), fixed(count, 2)
+
+
+def full_book(sides: dict) -> dict:
+    """{方向: [[价格, 数量], …]} 转为簿。快照不含零档，也不会重复同一档。
+
+    先核对形状：每侧必须是数组，每档必须是恰有两项的数组。空数组是合法的空侧；false、0、空文本、空对象都不是。
+    """
+    book = {}
+    for side, rows in sides.items():
+        if not isinstance(rows, list) or not all(isinstance(r, list) and len(r) == 2 for r in rows):
+            raise ValueError("快照的一侧不是由二元数组组成的数组")
+        for price, count in rows:
+            key, n = level(side, price, count)
+            if n <= 0 or key in book:
+                raise ValueError("快照含非正深度或重复档位")
+            book[key] = n
+    return book
+
+
 def book_difference(local: dict, other: dict) -> list:
     """逐档差异 [方向, 价格, 本地数量, 对方数量]。"""
     return [[*k, local.get(k, 0), other.get(k, 0)] for k in sorted(local.keys() | other.keys()) if local.get(k, 0) != other.get(k, 0)]
@@ -67,7 +115,8 @@ class Continuity:
         self.current: str | None = None
         self.sid: int | None = None
         self.last_seq: int | None = None
-        self.good_ns = start_ns  # 最后可证明连续的时刻
+        # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
+        self.good_ns = min(0, start_ns)  # 最后可证明连续的时刻
         self.good_ref = "start"
         self.quarantine: list[dict] = []
         # 流内快照与本地簿的核对。只计收到时刻在 [start_ns, end_ns) 内的事件，更早的只用来建立状态
@@ -75,11 +124,12 @@ class Continuity:
         self.checks = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in markets}
         self.differences: deque | list = deque(maxlen=DIFFERENCE_LIMIT) if conflicted is None else []
         self.closes: list[dict] = []  # 先清空、后判定的收盘：清空时刻与获知时刻
+        self.resumptions: list[dict] = []  # 清空之后由本市场增量证实仍在交易：基准快照与证实它的增量
         self.conflated = False
         self.need_snapshot = False
         self.need_reconnect = False
         for m in self.markets.values():
-            m.enter(start_ns, "gap", "not_connected", "start")
+            m.enter(self.good_ns, "gap", "not_connected", "start")
 
     def feed(self, rec: dict) -> None:
         kind = rec["kind"]
@@ -108,13 +158,13 @@ class Continuity:
         out = []
         for name, m in self.markets.items():
             if m.emptied:  # 始终没有说明：上一份快照至清空之间同样无法证实
-                m.revoke(m.emptied[0], m.emptied[1], "empty_unexplained", m.emptied[2])
+                m.revoke(m.emptied.since, m.emptied.at, "empty_unexplained", m.emptied.ref)
                 m.emptied = None
             if m.spans[-1][1] == "valid":
-                m.enter(max(self.good_ns, self.start_ns), "gap", "unproven_tail", self.good_ref)
+                m.enter(self.good_ns, "gap", "unproven_tail", self.good_ref)
             edges = [s for s in m.spans if s[0] < end_ns]
             for (start, state, cause, ref), stop in zip(edges, [s[0] for s in edges[1:]] + [end_ns]):
-                if stop < self.start_ns:
+                if stop <= self.start_ns:
                     continue  # 报告时段之前的记录只用来建立状态
                 out.append({"market": name, "start_ns": max(start, self.start_ns), "end_ns": stop, "state": state, "cause": cause, "evidence_ref": ref})
         return out
@@ -167,42 +217,65 @@ class Continuity:
             self._isolate(rec, "unreadable_frame")
             return self._lost(rec, "unreadable_frame")
         body = msg.get("msg") or {}
+        if not isinstance(body, dict):
+            body = {}
         if not self._admissible(rec, msg, kind, body):
             return
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
-            return self._acknowledged(rec, msg.get("id"), body.get("sid"))
-        if kind == "error" and body.get("code") in ENDS_SUBSCRIPTION:
-            if msg.get("id") is not None and self.book_command is not None and msg["id"] != self.book_command:
+            return self._acknowledged(rec, msg, body.get("sid"))
+        if kind == "error" and whole(body.get("code")) and body["code"] in ENDS_SUBSCRIPTION:
+            if whole(msg.get("id")) and self.book_command is not None and msg["id"] != self.book_command:
                 return  # 其他频道的命令出错，与盘口无关
             self._break(f"server_error_{body['code']}")
             self._resync(rec)
             self.need_reconnect = True
             return
-        if kind == "market_lifecycle_v2":
-            return self._lifecycle(rec, msg, body)
-        if self.sid is None or msg.get("sid") != self.sid:
-            if kind in ("orderbook_snapshot", "orderbook_delta"):
-                self._isolate(rec, "unknown_subscription")
-            return
+        sid = msg.get("sid")
+        if self.sid is None or not whole(sid) or sid != self.sid:
+            return self._elsewhere(rec, msg, kind, body)
         if not self._sequence(rec, msg):
             return
+        if kind not in BOOK_FRAMES + CONTROL_FRAMES:  # 占用了盘口的序号却读不懂，不知道哪个市场漏了一次变化
+            return self._unexplained(rec)
         if kind == "unsubscribed":
             self._break("unsubscribed")
             self.need_reconnect = True
-        elif kind in ("orderbook_snapshot", "orderbook_delta"):
+        elif kind in BOOK_FRAMES:
             self._book(rec, kind, body)
 
-    def _acknowledged(self, rec: dict, command: int | None, sid: int | None) -> None:
+    def _elsewhere(self, rec: dict, msg: dict, kind: object, body: dict) -> None:
+        """不属于盘口订阅，或订阅标识本身不可读的帧。一律不推进盘口序号，因此它若真的占用了序号，下一帧必然断号。"""
+        if kind == "market_lifecycle_v2":
+            return self._lifecycle(rec, msg, body)
+        sid = msg.get("sid")
+        if kind in BOOK_FRAMES:
+            if whole(sid) or self.sid is None:
+                return self._isolate(rec, "unknown_subscription")
+            self._isolate(rec, "unreadable_frame")  # 盘口消息而不知属于哪个订阅，不等断号
+            return self._lost(rec, "unreadable_frame")
+        if not isinstance(kind, str) or sid is not None and not whole(sid):
+            self._isolate(rec, "unreadable_frame")
+
+    def _unexplained(self, rec: dict) -> None:
+        """序号已计入，但内容不可采信：整个订阅从上一可信点起失效并重取快照。"""
+        self._isolate(rec, "unreadable_frame")
+        self.good_ns, self.good_ref = self._previous_good
+        self._lost(rec, "unreadable_frame")
+
+    def _acknowledged(self, rec: dict, msg: dict, sid: object) -> None:
         """确认只完成一次订阅建立，在线与重算共用此规则。
 
-        带命令 ID 时必须等于盘口订阅命令；不带 ID 时仅在本连接尚无确认时接受。
+        带命令 ID 时（包括空值）必须是整数，且等于盘口订阅命令；完全没有该字段时仅在本连接尚无确认时接受。
         原样再次确认不改变任何状态，尤其不重置序号。同一命令给出不同 sid 时，本连接不再可信。
+        标识不是整数的确认不算确认，录制端按未确认超时处理。
         """
-        if command is not None and self.book_command is not None and command != self.book_command:
+        if "id" in msg and (not whole(msg["id"]) or self.book_command is not None and msg["id"] != self.book_command):
             return self._isolate(rec, "ack_mismatch")
         if not self.acknowledged:
+            if not whole(sid):
+                return self._isolate(rec, "unreadable_frame")
             self.acknowledged, self.sid = True, sid
-        elif sid != self.sid:
+        elif not whole(sid) or sid != self.sid:
             self._isolate(rec, "ack_conflict")
             self._break("ack_conflict")
             self.sid = None
@@ -210,7 +283,8 @@ class Continuity:
 
     def _sequence(self, rec: dict, msg: dict) -> bool:
         seq = msg.get("seq")
-        if not isinstance(seq, int):
+        if not whole(seq):
+            self._isolate(rec, "missing_seq")
             self._lost(rec, "missing_seq")
             return False
         if self.last_seq is not None and seq <= self.last_seq:
@@ -225,20 +299,18 @@ class Continuity:
         return True
 
     def _book(self, rec: dict, kind: str, body: dict) -> None:
-        m = self.markets.get(body.get("market_ticker"))
+        name = body.get("market_ticker")
+        if not isinstance(name, str) or not name.strip():  # 不知道哪个市场漏了一次变化，整个订阅都不再可信
+            return self._unexplained(rec)
+        m = self.markets.get(name)
         if m is None:
             return self._isolate(rec, "unplanned_market")
         if m.closed:
             return
         try:
             if kind == "orderbook_snapshot":
-                book = {}
-                for side in ("yes", "no"):
-                    for price, count in body.get(f"{side}_dollars_fp") or []:
-                        book[side, fixed(price, 4)] = fixed(count, 2)
-                if any(c <= 0 for c in book.values()):
-                    raise ValueError("快照含非正深度")
-                self._check(m, body["market_ticker"], book, rec)
+                book = full_book({side: body.get(f"{side}_dollars_fp", []) for side in ("yes", "no")})  # 缺省等于空侧，其余形状一律核对
+                self._check(m, name, book, rec)
                 m.book, m.empty_since = book, None if book else self.good_ns
                 m.verified = self.good_ns, rec["raw_ref"]
                 m.had_depth = bool(book)
@@ -251,21 +323,22 @@ class Continuity:
                 m.uncertain = False  # 仍有深度，说明市场未关闭
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
-                level = body["side"], fixed(body["price_dollars"], 4)
-                left = m.book.get(level, 0) + fixed(body["delta_fp"], 2)
+                key, change = level(body["side"], body["price_dollars"], body["delta_fp"])
+                left = m.book.get(key, 0) + change
                 if left < 0:
                     raise ValueError("负深度")
                 if m.empty_since is not None:  # 判定后不再有增量，因此合法增量证明市场仍开放
-                    self._reopened(m, resumed=True)
+                    self._reopened(m, name, rec)
                     m.empty_since, m.uncertain = None, False
                     m.enter(self.good_ns, "valid", None, rec["raw_ref"])
                 if left:
-                    m.book[level] = left
+                    m.book[key] = left
                 else:
-                    m.book.pop(level, None)
+                    m.book.pop(key, None)
                 m.had_depth = bool(m.book)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             # 只影响该市场：订阅序号仍连续
+            self._isolate(rec, "inconsistent_book")
             at, ref = self._previous_good
             m.book = m.empty_since = None
             m.enter(at, "gap", "inconsistent_book", ref)
@@ -279,21 +352,21 @@ class Continuity:
         只适用于实时模式：聚合模式的快照可能含有尚未下发的变化。
         """
         if book:
-            self._reopened(m)
+            self._reopened(m, name)
         if m.emptied:
             if m.book is None:
-                m.emptied = *m.emptied[:3], self.good_ns
+                m.emptied = m.emptied._replace(base=self.good_ns, base_ref=rec["raw_ref"])
             return
         if not book and (m.determined_by or m.uncertain):
             return
         if m.book is None:
             # 断开之前有深度，重新建簿后为空：同样可能是断开期间已收盘。连续序列由此重新开始，不得追溯到断开之前
             if m.had_depth and not book:
-                m.emptied = self.good_ns, self.good_ns, rec["raw_ref"], self.good_ns
+                m.emptied = _Emptied(self.good_ns, self.good_ns, rec["raw_ref"], self.good_ns, rec["raw_ref"])
             return
         levels = book_difference(m.book, book)
         if levels and not book:
-            m.emptied = m.verified[0], self.good_ns, rec["raw_ref"], self.good_ns
+            m.emptied = _Emptied(m.verified[0], self.good_ns, rec["raw_ref"], self.good_ns, rec["raw_ref"])
         if self.conflated:
             return
         if levels and book:
@@ -303,20 +376,20 @@ class Continuity:
             if levels:
                 self.differences.append({"market": name, "source": "stream", "evidence_ref": rec["raw_ref"], "since_ref": m.verified[1], "at_ns": rec["received_at_ns"], "levels": levels})
 
-    @staticmethod
-    def _reopened(m: _Market, resumed: bool = False) -> None:
+    def _reopened(self, m: _Market, name: str, confirmed: dict | None = None) -> None:
         """清空之后本市场又有深度或增量，说明那不是收盘。清空之前的一段按不一致处理。
 
-        resumed：连续序号上收到本市场的增量，证明这一段连续序列内一直在订阅中，自该段的空快照起恢复有效；
+        confirmed：连续序号上收到的本市场增量，证明这一段连续序列内一直在订阅中，自该段的空快照起恢复有效；
         其间断过号或断过线的，断开前后仍是缺口。只有其他市场的帧不算。
+        恢复的区间引用基准快照；这一结论要到收到该增量时才成立，因此两者及各自时刻另行列出。
         """
         if not m.emptied:
             return
-        since, at, ref, resume = m.emptied
-        m.emptied = None
-        m.revoke(since, at, "snapshot_mismatch", ref)
-        if resumed:
-            m.enter(resume, "valid", None, ref)
+        e, m.emptied = m.emptied, None
+        m.revoke(e.since, e.at, "snapshot_mismatch", e.ref)
+        if confirmed:
+            m.enter(e.base, "valid", None, e.base_ref)
+            self.resumptions.append({"market": name, "emptied_at_ns": e.at, "emptied_ref": e.ref, "valid_from_ns": e.base, "baseline_ref": e.base_ref, "known_at_ns": confirmed["received_at_ns"], "evidence_ref": confirmed["raw_ref"]})
 
     def _admissible(self, rec: dict, msg: dict, kind: str, body: dict) -> bool:
         """帧判定，先于一切改变状态的分支。
@@ -325,9 +398,9 @@ class Continuity:
         重算时冲突名单已知，首条即被排除；在线时只能在第二条到达后撤回首条的作用。
         """
         sid, seq = msg.get("sid"), msg.get("seq")
-        if sid is None or not isinstance(seq, int):
+        if not whole(sid) or not whole(seq):
             return True
-        named = body.get("market_ticker") if kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
+        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
         first = self.seen.get((sid, seq))
         if self.conflicted is not None:
             if rec["raw_ref"] not in self.conflicted:
@@ -365,7 +438,10 @@ class Continuity:
             m.enter(m.empty_since, "gap", "close_unproven", rec["raw_ref"])
 
     def _lifecycle(self, rec: dict, msg: dict, body: dict) -> None:
-        m = self.markets.get(body.get("market_ticker"))
+        name = body.get("market_ticker")
+        m = self.markets.get(name) if isinstance(name, str) else None
+        if not all(x is None or whole(x) for x in (msg.get("sid"), msg.get("seq"))):
+            return self._isolate(rec, "unreadable_frame")
         if m and body.get("event_type") in ("determined", "settled"):
             m.determined_by.add((self.current, msg.get("sid"), msg.get("seq")))
             m.uncertain = False
@@ -374,7 +450,7 @@ class Continuity:
 
     def _close(self, m: _Market, rec: dict) -> None:
         if m.emptied:  # 清空之前有效；清空至获知之间仍留作缺口，不把事后判定提前
-            self.closes.append({"emptied_at_ns": m.emptied[1], "known_at_ns": rec["received_at_ns"], "evidence_ref": rec["raw_ref"], "market": next(k for k, v in self.markets.items() if v is m)})
+            self.closes.append({"emptied_at_ns": m.emptied.at, "known_at_ns": rec["received_at_ns"], "evidence_ref": rec["raw_ref"], "market": next(k for k, v in self.markets.items() if v is m)})
         m.closed, m.book, m.emptied = True, None, None
         m.enter(max(rec["received_at_ns"], self.good_ns), "not_open", "book_closed", rec["raw_ref"])
 
@@ -416,7 +492,7 @@ def _frame_key(rec: dict) -> tuple | None:
         sid, seq = msg["sid"], msg["seq"]
     except (ValueError, KeyError, TypeError):
         return None
-    if not isinstance(sid, int) or not isinstance(seq, int):
+    if not whole(sid) or not whole(seq):
         return None
     return rec["source"], rec["environment"], rec["connection_instance_id"], sid, seq
 

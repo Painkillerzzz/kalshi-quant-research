@@ -48,6 +48,10 @@ def _matches(value, hint) -> bool:
     return value is None if hint is NoneType else type(value) is hint
 
 
+def _has_blank(value) -> bool:
+    return value == "" or type(value) is tuple and any(map(_has_blank, value))
+
+
 _hints = cache(get_type_hints)
 
 
@@ -59,7 +63,7 @@ class _Checked:
             value = getattr(self, name)
             bad = not _matches(value, hint)
             bad = bad or name in ALLOWED and value not in ALLOWED[name]
-            bad = bad or value == "" and name not in MAY_BE_EMPTY
+            bad = bad or _has_blank(value) and name not in MAY_BE_EMPTY
             bad = bad or name in POSITIVE and value <= 0 or name in NON_NEGATIVE and value < 0
             if bad:
                 raise ValueError(f"{type(self).__name__}.{name} 不合法: {value!r}")
@@ -252,6 +256,11 @@ class Statement(_Checked):
     positions: tuple[tuple[str, int], ...]
     evidence_id: str
 
+    def __post_init__(self):
+        super().__post_init__()
+        if len({t for t, _ in self.positions}) != len(self.positions):
+            raise ValueError("对账单内同一市场出现多次")
+
 
 @dataclass(frozen=True)
 class Reviewed(_Checked):
@@ -277,22 +286,39 @@ def encode(fact) -> dict:
 
 
 def _build(hint, value):
+    """按类型还原。形状不符即拒绝，不把字符串或映射当作数组遍历；标量由构造时校验。"""
     if isinstance(hint, UnionType):
         return None if value is None else _build(next(h for h in get_args(hint) if h is not NoneType), value)
     if get_origin(hint) is tuple:
         args = get_args(hint)
+        if type(value) not in (list, tuple) or args[-1] is not Ellipsis and len(value) != len(args):
+            raise ValueError(f"应为数组 {hint}: {value!r}")
         return tuple(_build(args[0] if args[-1] is Ellipsis else args[i], v) for i, v in enumerate(value))
     if is_dataclass(hint):
-        if set(value) != {f.name for f in fields(hint)}:
-            raise ValueError(f"{hint.__name__} 字段不符: {sorted(value)}")
+        _require_keys(value, {f.name for f in fields(hint)}, hint.__name__)
         hints = _hints(hint)
         return hint(**{k: _build(hints[k], v) for k, v in value.items()})
     return value
 
 
+def _require_keys(row, keys: set[str], what: str) -> None:
+    if type(row) is not dict or set(row) != keys:
+        raise ValueError(f"{what} 字段不符: {row!r}")
+
+
 def decode(row: dict):
-    body = dict(row)
-    return _build(FACTS[body.pop("fact")], body)
+    if type(row) is not dict or type(row.get("fact")) is not str or row["fact"] not in FACTS:
+        raise ValueError(f"不是账本事实: {row!r}")
+    return _build(FACTS[row["fact"]], {k: v for k, v in row.items() if k != "fact"})
+
+
+def _read_leg(row) -> tuple[str, int]:
+    """逐腿核对原始两列再合为带符号金额。负数、布尔、双边非零都会在相减后伪装成另一笔，须先拒绝。"""
+    _require_keys(row, {"account", "debit_e6", "credit_e6"}, "分录腿")
+    debit, credit = row["debit_e6"], row["credit_e6"]
+    if type(debit) is not int or type(credit) is not int or min(debit, credit) != 0 or debit == credit:
+        raise ValueError(f"借贷两列须为非负整数且恰有一列非零: {row!r}")
+    return row["account"], debit - credit
 
 
 @dataclass(frozen=True)
@@ -321,7 +347,10 @@ class LedgerEntry(_Checked):
 
     @classmethod
     def from_row(cls, row: dict) -> "LedgerEntry":
-        return cls(**row | {"legs": tuple((x["account"], x["debit_e6"] - x["credit_e6"]) for x in row["legs"])})
+        _require_keys(row, {f.name for f in fields(cls)}, cls.__name__)
+        if type(row["legs"]) is not list:
+            raise ValueError(f"legs 应为数组: {row['legs']!r}")
+        return cls(**row | {"legs": tuple(map(_read_leg, row["legs"]))})
 
 
 @dataclass(frozen=True)
