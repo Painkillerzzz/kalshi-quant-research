@@ -141,6 +141,11 @@ class Registry:
             raise BlindRefused("盲测评估中断，本次机会已使用，详情见封存文件")
         return verdict
 
+    def interrupted_blinds(self) -> tuple[tuple[Trial, Terms], ...]:
+        """已开封但没有结论的盲测，连同开封时固定的条件。机会已用掉，这里只供查证。"""
+        rows = self._db.execute("SELECT body FROM log o WHERE kind='blind_open' AND NOT EXISTS (SELECT 1 FROM log c WHERE c.kind='blind_close' AND c.key=CAST(o.seq AS TEXT)) ORDER BY seq")
+        return tuple((Trial.from_dict(b["trial"]), Terms(**b["terms"])) for b in (json.loads(r[0]) for r in rows))
+
     def _seal(self, attempt: int, record: dict) -> str:
         self._sealed.mkdir(mode=0o700, parents=True, exist_ok=True)
         text = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)

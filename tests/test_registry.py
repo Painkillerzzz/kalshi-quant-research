@@ -2,7 +2,10 @@
 
 import copy
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,7 +16,7 @@ from kqr.research.experiment import Experiment, Trial
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.splits import folds
 from kqr.research.stats import required_blocks
-from kqr.research.verdict import judge
+from kqr.research.verdict import Terms, judge
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "research/examples/experiments.synthetic.json"
 ROWS = json.loads(EXAMPLE.read_text(encoding="utf-8"))
@@ -359,3 +362,43 @@ def test_concurrent_openings_call_the_evaluator_once(tmp_path):
     [t.join() for t in threads]
     assert len(calls) == 1 and results.count("meets_criteria") == 1
     assert sum("已使用" in r for r in results) == 3
+
+
+KILLED = """
+import json, os, sys
+from pathlib import Path
+from kqr.research.experiment import Trial
+from kqr.research.registry import Registry
+d = Path(sys.argv[1])
+with Registry(d / "r.sqlite", sealed=d / "s") as r:
+    r.blind(Trial.from_dict(json.loads(sys.argv[2])), lambda terms: os._exit(9))
+"""
+
+
+def test_a_process_killed_after_opening_leaves_the_window_spent_and_its_terms_readable(tmp_path):
+    """开封已提交、评估未完成时进程被杀：重开后不再调用评估器，当时固定的条件仍可读出。"""
+    e = experiment()
+    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "s") as r:
+        r.register(e)
+        run_tests(r, e)
+    trial_row = json.dumps(started(e, phase="blind", fold=None).as_dict())
+    src = Path(__file__).resolve().parents[1] / "src"
+    done = subprocess.run([sys.executable, "-c", KILLED, str(tmp_path), trial_row], env=os.environ | {"PYTHONPATH": str(src)})
+    assert done.returncode == 9
+    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "s") as r:
+        r.verify()
+        r.begin(started(e, seed=99))
+        calls = []
+        with pytest.raises(BlindRefused, match="已使用"):
+            r.blind(started(e, phase="blind", fold=None), calls.append)
+        assert calls == []
+        (left,) = r.interrupted_blinds()
+        assert left == (started(e, phase="blind", fold=None), Terms(6, 168))
+
+
+def test_finished_blinds_are_not_reported_as_interrupted(reg):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    reg.blind(started(e, phase="blind", fold=None), passing)
+    assert reg.interrupted_blinds() == ()
