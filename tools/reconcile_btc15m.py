@@ -8,10 +8,10 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
 
-异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；covers_every_quarter 为假时样本不完整，比例不可引用。
+异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；sample_complete 为假时比例不可引用：它要求每个刻钟恰有一份合约，且范围内出现过的合约份份可比，没有冲突、未结算、读不出或未回补的。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
-退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比，没有异常、损坏段或不可读的目录页；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
+退出码：0 口径确定（或冻结的口径逐份相符）、样本完整，没有异常或损坏段；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
 """
 
 import argparse
@@ -63,7 +63,9 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
             skipped["unreadable_page"] += 1
             continue
         for row in rows:
-            if str(row.get("event_ticker")).partition("-")[0] != SERIES:
+            ours = [str(row.get(k)).partition("-")[0] == SERIES for k in ("ticker", "event_ticker")]
+            if not all(ours):
+                skipped["series_unclear"] += any(ours)  # 两个代码所指系列不同，不猜
                 continue
             said = seen.setdefault(row["ticker"], [])
             version = (second(row.get("open_time")), second(row.get("close_time")), number(row.get("floor_strike")), number(row.get("expiration_value")), str(row.get("result") or ""))
@@ -83,7 +85,7 @@ def settled(records, first: int, last: int) -> tuple[list[Settled], Counter]:
             skipped["unreadable_time"] += 1
         else:
             out.append(Settled(ticker, *final[0]))
-    return out, skipped
+    return out, +skipped
 
 
 def fetched(pages, contracts: list[Settled]) -> tuple[list[tuple[int, str]], list[Settled], int]:
@@ -131,19 +133,21 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
     missing, extra = (due - got).total(), (got - due).total()
     whole = not (missing or extra or odd_span)
+    # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
+    unused = sum(skipped.values()) + unfetched
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
     out = {
         "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": len(kept),
         "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
-        "agrees_with_every_contract": agrees, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
+        "agrees_with_every_contract": agrees, "sample_complete": whole and not unused, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
         "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept),
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    return out, agrees and whole and odd == 0 and not damaged and not skipped["unreadable_page"]  # 损坏段与坏页里可能有与现存内容矛盾的记录
+    return out, agrees and whole and not unused and odd == 0 and not damaged  # 损坏段里可能有与现存内容矛盾的记录
 
 
 def convention(text: str) -> Candidate:

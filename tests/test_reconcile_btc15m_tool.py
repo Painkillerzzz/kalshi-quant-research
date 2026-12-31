@@ -76,7 +76,7 @@ TRUTH = "last,close_inclusive,half_up"
 def test_the_convention_used_is_found_and_no_value_is_printed(check):
     code, out, text = check([contract(e) for e in ENDS])
     assert (code, out["convention"], out["contracts"], out["compared"], out["quarters"]) == (0, TRUTH, 4, 4, 4)
-    assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and (out["verdict"], out["anomalous_contracts"], out["anomaly_denominator"]) == ("unique", 0, 4) and len(out["candidates"]) == 18
+    assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and (out["verdict"], out["anomalous_contracts"], out["anomaly_denominator"]) == ("unique", 0, 4) and out["sample_complete"] and len(out["candidates"]) == 18
     assert out["candidates"][TRUTH] == {"matched": 4, "mismatched": 0, "unresolved": {}, "target_mismatched": 0, "target_unresolved": 0}
     values = {v for e in (*ENDS, FIRST) for v in (average(e), average(e).split(".")[0])}
     assert not [v for v in values if v in text]
@@ -95,7 +95,7 @@ def test_a_wrong_frozen_convention_fails(check):
 
 def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(check):
     code, out, _ = check([contract(e) for e in ENDS], hours=(0, 2))  # 最后一份的收盘点在第三个小时
-    assert (code, out["contracts"], out["compared"], out["index_not_fetched"], out["covers_every_quarter"]) == (3, 4, 3, 1, False)
+    assert (code, out["contracts"], out["compared"], out["index_not_fetched"], out["covers_every_quarter"]) == (3, 4, 3, 1, False) and not out["sample_complete"]
 
 
 def test_missing_points_are_unresolved_not_a_mismatch(check):
@@ -221,6 +221,24 @@ def test_an_unreadable_directory_is_refused_without_its_path(check, tmp_path, ca
         next((tmp_path / "c" / "sealed").iterdir()).write_bytes(b"{")
     args = ["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / ("none" if how == "缺目录" else "c")), "--from", iso(FIRST), "--to", iso(FIRST + 3600)]
     assert tool.main(args) == 1 and capsys.readouterr() == ("", "输入不可用：StoreFailed\n")
+
+
+EXTRA = {"ticker": "KXBTC15M-EXTRA"}
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(("one", "two", "reason"), [
+    ({}, {"expiration_value": "1.00"}, "published_conflict"), ({"result": ""}, None, "not_settled"), ({"open_time": "x"}, None, "unreadable_time"), ({"event_ticker": "KXBTC-1"}, None, "series_unclear"),
+])  # fmt: skip
+def test_a_full_set_of_quarters_does_not_hide_an_unusable_extra_contract(check, frozen, swap, one, two, reason):
+    """每个刻钟都有正常合约，另有一份有争议或不能取用的：分母不含它，但不得通过。"""
+    rows = [contract(e) for e in ENDS]
+    extra = {**rows[0], **EXTRA, **one}
+    pages = [[*rows, extra], [{**extra, **(two or {})}]]
+    code, out, _ = check(pages[::-1] if swap else pages, *frozen)
+    assert (code, out["anomaly_denominator"], out["covers_every_quarter"], out["sample_complete"], out["agrees_with_every_contract"]) == (3, 4, True, False, True)
+    assert list(out["skipped"]) == [reason]
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
