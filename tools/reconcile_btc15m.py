@@ -11,7 +11,7 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
 异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；covers_every_quarter 为假时样本不完整，比例不可引用。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
-退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比，没有异常也没有损坏段；3 其中任一不满足；1 输入不可用，或两个目录不属同一环境。
+退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比，没有异常、损坏段或不可读的目录页；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
 """
 
 import argparse
@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.core.canonical import utc_ns  # noqa: E402
 from kqr.external.cfbench_history import HOUR, read  # noqa: E402
-from kqr.ingest.segments import SegmentReader  # noqa: E402
+from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
@@ -117,6 +117,9 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     environment, damaged = one_environment(catalog, history), len(catalog.damaged_spans()) + len(history.damaged_spans())
     contracts, skipped = settled(catalog.records(), first, last)
     points, kept, unfetched = fetched(read(index_dir), contracts)
+    # read 自行列出段。段只增不改，读完再列一次，两次相同才说明结果出自所报的版本
+    if any(version(SegmentReader(d)) != version(r) or len(SegmentReader(d).damaged_spans()) != len(r.damaged_spans()) for d, r in ((catalog_dir, catalog), (index_dir, history))):
+        raise ValueError("读取期间目录有变化")
     r = reconcile(points, kept)
     name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
     chosen = frozen or r.determined
@@ -140,7 +143,7 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    return out, agrees and whole and odd == 0 and not damaged  # 损坏段里可能有与现存内容矛盾的记录
+    return out, agrees and whole and odd == 0 and not damaged and not skipped["unreadable_page"]  # 损坏段与坏页里可能有与现存内容矛盾的记录
 
 
 def convention(text: str) -> Candidate:
@@ -163,7 +166,7 @@ def main(argv=None) -> int:
         p.error("--from 与 --to 须为整刻钟且先后有序")
     try:
         out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen)
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, TypeError, StoreFailed) as e:
         print(f"输入不可用：{type(e).__name__}", file=sys.stderr)  # 不转述内容，免得带出数值
         return 1
     print(json.dumps(out, ensure_ascii=False, indent=1))

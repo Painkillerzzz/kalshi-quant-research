@@ -182,6 +182,47 @@ def test_a_damaged_segment_blocks_the_verdict(check, tmp_path, where):
     assert code == 3 and out["damaged_segments"] == 1 and out["agrees_with_every_contract"]
 
 
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("where", ["i", "c"])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_segment_sealed_while_reading_stops_the_run(check, tmp_path, monkeypatch, where, late, frozen):
+    """不得用旧版本的摘要报告新数据的结果。"""
+    real = tool.read
+
+    def grow():
+        with SegmentStore(tmp_path / where, environment="synthetic") as s:
+            s.append({"kind": "rest_event", "event": "x", "received_at_ns": 9})
+
+    def reading(root):
+        if not late:
+            grow()
+        yield from real(root)
+        if late:
+            grow()
+
+    monkeypatch.setattr(tool, "read", reading)
+    assert check([contract(e) for e in ENDS], *frozen)[:2] == (1, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_an_unreadable_page_blocks_the_verdict(check, frozen, tmp_path):
+    def spoil():
+        with SegmentStore(tmp_path / "c", environment="synthetic") as s:
+            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets", "params": {}, "received_at_ns": 99, "raw": "{"})
+
+    code, out, _ = check([contract(e) for e in ENDS], *frozen, before=spoil)
+    assert code == 3 and out["skipped"] == {"unreadable_page": 1} and out["agrees_with_every_contract"] and out["covers_every_quarter"]
+
+
+@pytest.mark.parametrize("how", ["缺目录", "坏段"])
+def test_an_unreadable_directory_is_refused_without_its_path(check, tmp_path, capsys, how):
+    check([contract(e) for e in ENDS])
+    if how == "坏段":
+        next((tmp_path / "c" / "sealed").iterdir()).write_bytes(b"{")
+    args = ["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / ("none" if how == "缺目录" else "c")), "--from", iso(FIRST), "--to", iso(FIRST + 3600)]
+    assert tool.main(args) == 1 and capsys.readouterr() == ("", "输入不可用：StoreFailed\n")
+
+
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
                                   ["--from", "2030-01-01T00:00:00Z", "--to", "2030-01-01T01:00:00Z", "--frozen", "last"]])  # fmt: skip
 def test_bad_arguments_are_refused(args):
