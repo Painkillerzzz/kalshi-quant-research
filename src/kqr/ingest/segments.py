@@ -476,8 +476,7 @@ class SegmentStore:
             self.flush()
             self._file.close()
             path, self._file = self._path, None
-            digest = self._guard(lambda: self._publish(path, path.read_bytes()))
-            self._guard(path.unlink)
+            digest = self._guard(lambda: self._promote(path))
         if checkpoints:
             self._guard(lambda: self._advance(checkpoints))
             self._fault("after_checkpoint")
@@ -572,6 +571,23 @@ class SegmentStore:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
         for d in ("sealed", "blobs"):
             clear_leftovers(self.root / d, ".tmp")
+
+    def _promote(self, path: Path) -> str:
+        """写完并已刷盘的段直接改名进入 sealed/，不再写第二遍。改名是原子的，中断时文件恰在其中一处：在 open/ 的下次接管，在 sealed/ 的下次补登记。"""
+        data = path.read_bytes()
+        name = sha256(data)
+        target = self.root / "sealed" / f"{name}.jsonl"
+        if target.exists():
+            raise StoreFailed(f"已有段文件 {name[:12]}，不应再次封出")  # 段头含录制实例与时刻，不会相同
+        os.chmod(path, 0o400)
+        self._fault("before_rename")
+        os.replace(path, target)
+        _fsync_dir(self.root / "sealed")
+        _fsync_dir(self.root / "open")
+        self._fault("after_seal")
+        self._register(name, data)
+        self._fault("after_manifest")
+        return name
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
