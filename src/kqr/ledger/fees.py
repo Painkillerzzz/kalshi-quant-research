@@ -94,18 +94,40 @@ class FeeSegment:
     available_at_ns: int  # 该公告何时为本系统所知
     decided_at_ns: int  # 查询所用的决策时刻
     status_reason: str | None  # scenario 的原因
+    tier: str  # V1 实测或 V2 可证
+
+
+def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None:
+    """答案须有证据、可见时间可证且不晚于决策、对象与时刻相符。不符是查询方的错误，直接报错，不当作未知。环境不在答案中，由查询方按所传环境保证，这里没有核对。"""
+    v, known = answer.value, answer.available_at_ns
+    wrong = None
+    if not isinstance(answer.evidence_id, str) or not answer.evidence_id:
+        wrong = "没有公告证据"
+    elif answer.tier not in ("V1", "V2"):  # V3 没有可证的可见时间，所带时刻不可信
+        wrong = f"可见档位不可信: {answer.tier!r}"
+    elif type(known) is not int or not 0 <= known <= decided_at_ns:
+        wrong = f"决策时尚不可知: {known} / {decided_at_ns}"
+    elif v is None or {"series": series, "event": event}.get(v.scope) != v.scope_ticker:
+        wrong = "不是所问的系列或事件"
+    elif v.status not in ("verified", "scenario"):
+        wrong = f"状态不认识: {v.status!r}"
+    elif v.effective_from_ns > at or v.effective_to_ns is not None and v.effective_to_ns <= at:
+        wrong = f"生效区间不含所问时刻 {at}"
+    if wrong:
+        raise ValueError(f"费率答案不合约定，{wrong}")
 
 
 def fee_segments_as_of(query, environment: str, series: str, event: str, start_ns: int, end_ns: int, decided_at_ns: int, precision_e6: int) -> tuple[FeeSegment, ...]:
-    """按决策时刻已公布的公告，从合约目录（`FeeQuery`）查出 [start, end] 的费率及证据。任何一段查不到、有冲突或不认识即返回空。"""
+    """按决策时刻已公布的公告，从合约目录（`FeeQuery`）查出 [start, end] 的费率及证据。任何一段查不到、有冲突或不认识即返回空，答案不合约定则报错。"""
     out: list[FeeSegment] = []
 
     def lookup(at):
         answer = query.fee_as_of(environment, series, event, at, decided_at_ns)
         if answer.reason:
             return None
+        _sound(answer, series, event, at, decided_at_ns)
         terms = terms_from_version(answer.value, precision_e6)
-        out.append(FeeSegment(terms, answer.evidence_id, answer.available_at_ns, decided_at_ns, answer.value.status_reason))
+        out.append(FeeSegment(terms, answer.evidence_id, answer.available_at_ns, decided_at_ns, answer.value.status_reason, answer.tier))
         return terms
 
     try:
