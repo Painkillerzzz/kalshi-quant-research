@@ -24,6 +24,9 @@ from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import _fsync_dir
 
 
+INPUT_FIELDS = {"segments", "evidence_sha256"}  # 其余清单字段都由构建得出
+
+
 def code_sha256() -> str:
     root = Path(kqr.__file__).parent
     return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sorted(root.rglob("*.py"))})
@@ -48,6 +51,8 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
     """重建并发布到新目录，返回清单。先写在旁边的临时目录，全部成功后改名；失败不留半份输出。"""
     if os.path.lexists(out):
         raise ValueError("输出目录已存在，不覆盖")
+    if extra := set(inputs or {}) - INPUT_FIELDS:
+        raise ValueError(f"输入清单不能给出这些字段：{', '.join(sorted(extra))}")
     source, environments, through = _one_environment(records)
     tmp = out.with_name(f".{uuid.uuid4()}.partial")
     tmp.mkdir(mode=0o700)

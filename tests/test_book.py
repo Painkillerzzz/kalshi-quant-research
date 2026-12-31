@@ -11,6 +11,7 @@ from helpers import Tape
 
 from kqr.book.build import main, write_books
 from kqr.book.store import BookStore, StoreInvalid
+from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
 from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
@@ -835,3 +836,29 @@ def test_command_line_builds_from_sealed_segments_and_never_overwrites(tmp_path,
     assert pq.read_table(out / next(f for f in s.manifest["files"] if f.startswith("book_deltas/"))).num_rows == 1
     assert main(["--data-dir", str(data), "--out", str(out)]) == 1 and "不覆盖" in capsys.readouterr().err
     assert main(["--data-dir", str(data), "--out", str(data / "sealed" / "x")]) == 1
+
+
+# ---- 清单的保留字段与版本 ----
+
+
+@pytest.mark.parametrize("name", ["records_through_ns", "schema_version", "environment", "damaged", "files", "rows", "books_sha256", "markets", "unknown"])
+def test_input_list_cannot_replace_what_the_build_states(tmp_path, name):
+    """输入清单只说明读了哪些段；其余字段由构建得出，冒名即拒绝，且不留输出。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    with pytest.raises(ValueError, match=name):
+        write_books(t.rows, tmp_path / "o", inputs={"segments": ["s"], name: 9 * S})
+    assert list(tmp_path.iterdir()) == []
+    m = write_books(t.rows, tmp_path / "o", inputs={"segments": ["s"], "evidence_sha256": "e"})
+    assert (m["segments"], m["evidence_sha256"], m["records_through_ns"]) == (["s"], "e", S)
+
+
+def test_store_of_the_previous_version_must_be_rebuilt(tmp_path):
+    """上一版没有记录截止时刻。摘要自洽也不接受，不补默认值。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    m = write_books(t.rows, tmp_path / "o")
+    old = {k: v for k, v in m.items() if k not in ("records_through_ns", "books_sha256")} | {"schema_version": "book-tables/1"}
+    (tmp_path / "o" / "manifest.json").write_text(json.dumps(old | {"books_sha256": digest(old)}))
+    with pytest.raises(StoreInvalid, match="重建"):
+        BookStore(tmp_path / "o")

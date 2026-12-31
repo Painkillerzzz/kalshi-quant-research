@@ -149,7 +149,7 @@ class BookStore:
             self.manifest = json.loads((self.root / "manifest.json").read_text())
             stated = {k: v for k, v in self.manifest.items() if k != "books_sha256"}
             if self.manifest["schema_version"] != SCHEMA_VERSION or digest(stated) != self.manifest["books_sha256"]:
-                raise StoreInvalid("清单的版本或摘要不符")
+                raise StoreInvalid(f"清单的版本或摘要不符。版本须为 {SCHEMA_VERSION}，旧版须由原始段重建")
             for name, sha in self.manifest["files"].items():
                 with open(self.root / name, "rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:
