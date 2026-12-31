@@ -1,5 +1,6 @@
 """天气日最高温模型。全部输入为合成数据。"""
 
+import itertools
 import math
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -262,7 +263,8 @@ def test_during_the_day_the_target_is_the_remaining_observed_high():
     everything = hourly(START, d, "20.0") + hourly(d, END, "5.0")
     s = mdl.sample(f, everything, label(DAY, "68"))
     assert s.residual == pytest.approx(41 - 40)
-    assert s.known_at_ns == everything[-1].available_at_ns
+    assert s.known_at_ns == END + 10 * H  # 是否可用还取决于最终值为整数，因此不早于标签
+    assert mdl.sample(f, everything, label(DAY, "68", tier="V3")).tier == "V3"
     assert mdl.sample(f, everything[:-3], label(DAY, "68")) is None
 
 
@@ -456,8 +458,8 @@ def test_nowcast_learns_how_much_of_the_current_error_persists():
 
 # ---- 接口适配 ----
 
-UNITS = {"strike_unit": "degF", "close_time_ns": END, "definition_sha256": "0" * 64}
-TERMS = tuple(api.MarketTerms(ticker=t, strike_type=k, floor_strike_raw=a, cap_strike_raw=b, **UNITS) for t, k, a, b in SIX)
+UNITS = {"strike_unit": "degF", "close_time_ns": END, "definition_sha256": "0" * 64, "tier": "V1", "available_at_ns": START - 400 * 24 * H}
+TERMS = tuple(api.MarketTerms(ticker=t, strike_type=k, floor_strike_raw=a, cap_strike_raw=b, evidence_id=f"terms-{t}", **UNITS) for t, k, a, b in SIX)
 
 
 def ask(f, terms=TERMS, day=DAY, decision=None):
@@ -542,7 +544,7 @@ def lessons(slot, n=40, tier="V1"):
         lab = label(day, None if i == 5 else "47.5" if i == 6 else str(43 + i % 2), scalar=i == 5)
         req = ask(f, day=day)
         labels = tuple(api.Label(t, "scalar" if lab.scalar else "no", lab.evidence_id, "V1", lab.known_at_ns) for t in sorted(req.tickers))
-        examples.append(api.TrainingExample(req, labels, f"KNYC/{day}", adapter.targets(NY, f, seen, lab)))
+        examples.append(api.TrainingExample(req, labels, adapter.group_id(NY, day), adapter.targets(NY, f, seen, lab)))
         samples.append(mdl.sample(f, seen, lab))
         outcomes.append(mdl.outcome(NY, lab, seen))
     return examples, [s for s in samples if s], outcomes
@@ -593,3 +595,88 @@ def test_decisions_after_the_day_train_alone_and_together_with_earlier_ones():
     fit = adapter.Trainer(NY, "W3").fit
     a, b, c = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late, late + early))
     assert a.states == b.states == c.states
+
+
+# ---- 审核反例 ----
+
+
+def test_g5_wx_01_later_targets_do_not_change_an_earlier_fit():
+    """标签已知、数值目标晚到：追加晚到目标前后，训练样本、模型摘要与预测都不变；拟合晚于该时刻才生效。"""
+    for slot in (-3, 12):
+        examples = lessons(slot)[0]
+        d = START + slot * H
+        f = feats(d, [run(START - 5 * H, START - 3 * H)], hourly(START, d))
+        fit = d - 1
+        for late in ("final_value", "rest_high_f", "day_floor_f"):
+            without = [replace(x, targets=tuple(t for t in x.targets if t.name != late)) if i < 8 else x for i, x in enumerate(examples)]
+            delayed = [replace(x, targets=tuple(replace(t, available_at_ns=fit) if t.name == late else t for t in x.targets)) if i < 8 else x for i, x in enumerate(examples)]
+            a, b, c = (adapter.Trainer(NY, "W3").fit(x, fit_time_ns=t, params=FIT, seed=0) for x, t in ((without, fit), (delayed, fit), (delayed, d)))
+            assert a.card == b.card and a.predict(ask(f)) == b.predict(ask(f))
+            if any(t.name == late for x in examples[:8] for t in x.targets):
+                assert c.card.training_digest != b.card.training_digest
+
+
+def test_g5_wx_01_sample_waits_for_every_fact_it_depends_on():
+    x = lessons(12, n=1)[0][0]
+    at = {"final_value": START - 9 * H, "rest_high_f": START - 8 * H, "day_floor_f": START - 7 * H}
+    x = replace(x, targets=tuple(replace(t, available_at_ns=at[t.name]) for t in x.targets), labels=tuple(replace(y, available_at_ns=START - 10 * H) for y in x.labels))
+    counts = [adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._outcomes for h in (10, 9, 8, 7)]
+    assert [(o[0].kind, o[0].excess is None) for o in counts] == [("text", True), ("whole", True), ("whole", True), ("whole", False)]
+    samples = [adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - h * H + 1, params=FIT, seed=0)._samples for h in (10, 9, 8, 7)]
+    assert [len(s) for s in samples] == [0, 0, 1, 1]
+    assert adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START - 10 * H, params=FIT, seed=0).card.training_samples == 0
+
+
+def test_g5_wx_01_worst_evidence_tier_reaches_the_model():
+    for name in ("final_value", "rest_high_f", "day_floor_f"):
+        x = lessons(12, n=1)[0][0]
+        x = replace(x, targets=tuple(replace(t, tier="V3", assumed_at_ns=t.available_at_ns, available_at_ns=None) if t.name == name else t for t in x.targets))
+        assert adapter.Trainer(NY, "W3").fit([x], fit_time_ns=START + 11 * H, params=FIT, seed=0).card.exploratory
+
+
+def test_conflicting_facts_of_one_day_are_refused():
+    a, b = lessons(-3, n=1)[0][0], lessons(12, n=1)[0][0]
+    for name in ("final_value", "day_floor_f"):
+        c = replace(b, targets=tuple(replace(t, value_raw="60") if t.name == name else t for t in b.targets))
+        with pytest.raises(ValueError):
+            adapter.Trainer(NY, "W3").fit([a, c], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+    with pytest.raises(ValueError):
+        adapter.Trainer(NY, "W3").fit([replace(a, group_id="other")], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+
+
+def test_g5_wx_02_newest_revision_is_chosen_before_judging_conflict():
+    d = START + 10 * H
+    r, seen = run(START - 5 * H, START - 3 * H), hourly(START, d)
+    at = seen[3].observed_at_ns
+    others = seen[:3] + seen[4:]
+    versions = [obs(at, "10.0", available=d - 100), obs(at, "20.0", available=d - 100), obs(at, "30.0", available=d - 50)]
+    for order in itertools.permutations(versions):
+        rows = [*order, *others]
+        early = [x for x in rows if x.available_at_ns <= d - 75]
+        assert mdl.features(NY, DAY, "W3", d - 75, [r], rows) == mdl.Absent("observation_conflict") == mdl.features(NY, DAY, "W3", d - 75, [r], early)
+        assert mdl.features(NY, DAY, "W3", d - 50, [r], rows).floor == 86
+
+
+def test_run_revisions_follow_the_same_rule():
+    init = START - 5 * H
+    versions = [run(init, START - 3 * H, lambda t: 40.0, name="a"), run(init, START - 3 * H, lambda t: 50.0, name="a"), run(init, START - 2 * H, lambda t: 60.0, name="a")]
+    for order in itertools.permutations(versions):
+        assert feats(START - 2 * H - 1, order) == mdl.Absent("forecast_conflict")
+        assert feats(START - 2 * H, order).rest_f == 60
+
+
+def test_absence_carries_the_visible_evidence_it_rests_on():
+    d = START - 2 * H
+    short = run(START - 5 * H, START - 3 * H, hours=24, name="short")
+    req = ask(feats(d, [short]), decision=d)
+    assert req.features[0].evidence_ids == ("short",) and req.features[0].available_at_ns == START - 3 * H
+    s, o = past()
+    out = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", d, s, o).predict(req)
+    out.check(req)
+    assert out.evidence_ids == ("short",)
+    assert ask(feats(d, []), decision=d).features[0].evidence_ids == ()
+
+
+def test_unproven_contract_terms_make_the_request_exploratory():
+    f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
+    assert ask(f, tuple(replace(t, tier="V3", available_at_ns=None, assumed_at_ns=START - 5 * H) for t in TERMS)).exploratory

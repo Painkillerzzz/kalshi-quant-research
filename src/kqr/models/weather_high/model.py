@@ -7,7 +7,7 @@
 import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from decimal import Decimal
 from statistics import NormalDist
@@ -28,23 +28,24 @@ Cdf = Callable[[int], float]
 
 
 @dataclass(frozen=True)
-class Absent:
-    """不能给出概率及其原因。不以默认概率代替。"""
-
-    reason: str
-
-
-# ---- 特征 ----
-
-
-@dataclass(frozen=True)
 class Source:
-    """某个特征的依据。at_ns 为最后一个依据的可用时刻；V3 时是假定的时刻。"""
+    """某个特征或缺失的依据。at_ns 为最后一个依据的可用时刻；V3 时是假定的时刻。"""
 
     name: str
     evidence_ids: tuple[str, ...]
     at_ns: int
     tier: str
+
+
+@dataclass(frozen=True)
+class Absent:
+    """不能给出概率及其原因。不以默认概率代替。"""
+
+    reason: str
+    source: Source | None = field(default=None, compare=False)  # 由哪些可见证据得出；没有任何可见证据时为空
+
+
+# ---- 特征 ----
 
 
 @dataclass(frozen=True)
@@ -82,24 +83,28 @@ def features(
             return rows
         inside = [o for o in rows if o.observed_at_ns >= start]
         if not _dense([o.observed_at_ns for o in inside], start, min(decision_ns, end), max_obs_gap_ns):
-            return Absent("observation_gap")
+            return Absent("observation_gap", _source("inputs", inside) if inside else None)
         floor = max(floor_f(o.temperature_c) for o in inside)
         sources.append(_source("floor", inside))
         highs["standard"].append(floor)
         highs["civil"] += [floor_f(o.temperature_c) for o in rows if civil_start <= o.observed_at_ns < civil_end]
 
     if phase != "after":
-        visible = [(r.initialized_at_ns, r.run_id, r) for r in runs if (at := _run_available(r, assumed_delay_ns)) is not None and at <= decision_ns]
+        visible = [(r.initialized_at_ns, at, r) for r in runs if (at := _run_available(r, assumed_delay_ns)) is not None and at <= decision_ns]
         if not visible:
             return Absent("no_visible_run")
-        run = max(visible, key=lambda x: x[:2])[2]
+        newest = max(x[:2] for x in visible)
+        same = [r for init, at, r in visible if (init, at) == newest]
+        run, run_at = min(same, key=lambda r: r.evidence_id), newest[1]
+        basis = Source("inputs", tuple(sorted({r.evidence_id for r in same})), run_at, max(r.tier for r in same))
+        if len({(r.run_id, r.points) for r in same}) > 1:
+            return Absent("forecast_conflict", basis)
         if decision_ns - run.initialized_at_ns > max_run_age_ns:
-            return Absent("run_too_old")
+            return Absent("run_too_old", basis)
         begin = max(start, decision_ns)
         rest = _run_max(run, begin, end, max_step_ns)
         if rest is None:
-            return Absent("run_does_not_cover_day")
-        run_at = _run_available(run, assumed_delay_ns)
+            return Absent("run_does_not_cover_day", basis)
         sources.append(Source("rest_f", (run.evidence_id,), run_at, run.tier))
         if phase == "during":
             recent = [o for o in inside if o.observed_at_ns > decision_ns - ERROR_WINDOW and o.observed_at_ns >= run.points[0][0]]
@@ -129,17 +134,21 @@ def _run_available(run: Run, assumed_delay_ns: int | None) -> int | None:
 
 
 def _readings(observations: Iterable[Obs], start: int, end: int, decision_ns: int) -> list[Obs] | Absent:
-    """每个观测时刻取当时可见的最新版本，再去掉没有温度的。"""
-    latest: dict[int, Obs] = {}
+    """每个观测时刻先取当时可见的最新版本，再判断该版本是否自相矛盾，最后去掉没有温度的。结果与读入顺序无关。"""
+    latest: dict[int, list[Obs]] = {}
     for o in observations:
         if o.available_at_ns is None or o.available_at_ns > decision_ns or not start <= o.observed_at_ns < min(end, decision_ns + 1):
             continue
         old = latest.get(o.observed_at_ns)
-        if old and old.available_at_ns == o.available_at_ns and old.temperature_c != o.temperature_c:
-            return Absent("observation_conflict")
-        if old is None or o.available_at_ns > old.available_at_ns:
-            latest[o.observed_at_ns] = o
-    return [latest[t] for t in sorted(latest) if latest[t].temperature_c is not None]
+        if old is None or o.available_at_ns > old[0].available_at_ns:
+            latest[o.observed_at_ns] = [o]
+        elif o.available_at_ns == old[0].available_at_ns:
+            old.append(o)
+    clash = [o for t in sorted(latest) if len({o.temperature_c for o in latest[t]}) > 1 for o in latest[t]]
+    if clash:
+        return Absent("observation_conflict", _source("inputs", sorted(clash, key=lambda o: o.evidence_id)))
+    chosen = [min(latest[t], key=lambda o: o.evidence_id) for t in sorted(latest)]
+    return [o for o in chosen if o.temperature_c is not None]
 
 
 def _dense(times: list[int], start: int, end: int, gap: int) -> bool:
@@ -244,7 +253,8 @@ def sample(f: Features, observations: Iterable[Obs], label: Label) -> Sample | N
     if f.phase == "before":
         target, known, tier = label.whole, label.known_at_ns, max(f.tier, label.tier)
     elif found := rest_high(f, observations, label):
-        target, known, tier = found[0], found[1].at_ns, max(f.tier, found[1].tier)
+        # 是否入样取决于最终值为整数，因此同样依赖标签
+        target, known, tier = found[0], max(found[1].at_ns, label.known_at_ns), max(f.tier, found[1].tier, label.tier)
     else:
         return None
     return Sample(f.station, f.regime, f.day, f.slot_h, f.lead_h, target - f.rest_f, f.error_f, known, tier)

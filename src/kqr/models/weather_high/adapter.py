@@ -4,7 +4,7 @@
 """
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass
 from datetime import date
 
 from kqr.core.canonical import digest
@@ -26,24 +26,31 @@ def request(
 ) -> api.PredictionRequest:  # fmt: skip
     """day 与 regime 由决策时可见的合约定义映射而来。"""
     version = feature_version(station, regime)
+    unproven = any(m.tier == "V3" for m in markets)
     if isinstance(f, core.Absent):
-        return api.PredictionRequest(environment, series, event, markets, decision_ns, version, (api.Feature("inputs", None, f.reason),))
+        s = f.source
+        row = api.Feature("inputs", None, f.reason, s.evidence_ids, tier=s.tier, **_at(s)) if s else api.Feature("inputs", None, f.reason)
+        return api.PredictionRequest(environment, series, event, markets, decision_ns, version, (row,), exploratory=unproven or row.tier == "V3")
     if (f.station, f.day, f.regime, f.decision_ns) != (station.code, day, regime, decision_ns):
         raise ValueError("特征与合约的站点、日期、制度或决策时刻不符")
     sources = {s.name: s for s in f.sources}
 
     def backed(name: str, value: float, s: core.Source) -> api.Feature:
-        at = {"assumed_at_ns": s.at_ns} if s.tier == "V3" else {"available_at_ns": s.at_ns}
-        return api.Feature(name, float(value), None, s.evidence_ids, tier=s.tier, **at)
+        return api.Feature(name, float(value), None, s.evidence_ids, tier=s.tier, **_at(s))
 
-    # 日期来自合约定义。请求只含决策时可见的定义，故以决策时刻为其可用时刻的上界。
-    terms = core.Source("day", tuple(m.definition_sha256 for m in markets), decision_ns, "V1")
+    # 日期由合约定义得出，依据与合约定义相同。
+    at = max(m.assumed_at_ns if m.tier == "V3" else m.available_at_ns for m in markets)
+    terms = core.Source("day", tuple(m.evidence_id for m in markets), at, max(m.tier for m in markets))
     rows = [backed("day", day.toordinal(), terms)]
     rows += [backed(n, getattr(f, n), sources[n]) if getattr(f, n) is not None else api.Feature(n, None, "not_applicable") for n in VALUES]
     if f.lead_h is not None:
         rows.append(backed("lead_h", f.lead_h, sources["rest_f"]))
     rows.append(backed("boundary_uncertain", bool(f.flags), sources["floor" if f.rest_f is None else "rest_f"]))
-    return api.PredictionRequest(environment, series, event, markets, decision_ns, version, tuple(rows), exploratory=f.tier == "V3")
+    return api.PredictionRequest(environment, series, event, markets, decision_ns, version, tuple(rows), exploratory=unproven or f.tier == "V3")
+
+
+def _at(s: core.Source) -> dict[str, int]:
+    return {"assumed_at_ns" if s.tier == "V3" else "available_at_ns": s.at_ns}
 
 
 class Model:
@@ -67,7 +74,7 @@ class Model:
             raise ValueError("请求属于其他站点、结算制度或特征版本")
         given = {f.name: f for f in req.features}
         if "inputs" in given:
-            return api.Abstention.answer(req, given["inputs"].reason)
+            return api.Abstention.answer(req, given["inputs"].reason, given["inputs"].evidence_ids)
         if any(m.strike_unit != "degF" for m in req.markets):
             return api.Abstention.answer(req, "unit_not_supported")
         try:
@@ -106,6 +113,11 @@ def _features(station: Station, regime: str, req: api.PredictionRequest) -> core
 FINAL, REST_HIGH, DAY_FLOOR = "final_value", "rest_high_f", "day_floor_f"
 
 
+def group_id(station: Station, day: date) -> str:
+    """同一站日的全部分桶、决策时刻与高低温市场共用。"""
+    return f"{station.code}/{day.isoformat()}"
+
+
 def targets(station: Station, f: core.Features, observations: Sequence[core.Obs], label: core.Label) -> tuple[api.Target, ...]:
     """由决策之后的事实构造数值目标。得不到的不给，训练时按缺失处理。"""
 
@@ -133,36 +145,71 @@ class Trainer:
             raise ValueError("参数名不符或模型未知")
         p = core.Params(int(params["window_days"]), int(params["shrink"]), float(params["prior_sd_f"]), int(params["min_samples"]),
                         tuple(params["regimes"].split(",")), float(params["confidence"]))  # fmt: skip
-        samples, outcomes = [], {}
+        days: dict[tuple[date, str], list[_Lesson]] = {}
         for x in examples:
             regime = x.request.feature_version.rpartition("/")[2]
             if x.request.feature_version != feature_version(self._station, regime) or regime not in p.regimes:
                 raise ValueError("样本属于其他站点、特征版本，或未登记的结算制度")
             if any(f.name == "inputs" for f in x.request.features):
                 continue  # 当时就放弃的样本没有特征可学
-            s, o = self._row(x, regime)
-            samples += [s] if s else []
-            old = outcomes.get((o.day, regime), o)
-            if replace(old, excess=None, tier="") != replace(o, excess=None, tier="") or (None not in (old.excess, o.excess) and old.excess != o.excess):
-                raise ValueError(f"{o.day} 各决策时刻给出的结算情况不一致")
-            outcomes[o.day, regime] = max(old, o, key=lambda y: (y.excess is not None, y.tier))  # 有结算差的优先，档位取较差者
-        return Model(params["kind"], p, self._station, self._regime, fit_time_ns, samples, outcomes.values())
+            f = _features(self._station, regime, x.request)
+            if x.group_id != group_id(self._station, f.day):
+                raise ValueError(f"分组 {x.group_id!r} 与站日不符")
+            # 先按拟合时刻去掉尚不可知的事实，再归并；否则晚到的目标会改变更早的拟合。
+            if all(_known_at(y) < fit_time_ns for y in x.labels):
+                days.setdefault((f.day, regime), []).append(_Lesson(f, x.labels, {t.name: t for t in x.targets if _known_at(t) < fit_time_ns}))
+        samples, outcomes = [], []
+        for rows in days.values():
+            label = _settled(rows)
+            outcomes.append(_outcome(rows, label))
+            samples += [s for r in rows if (s := _sample(r, label))]
+        return Model(params["kind"], p, self._station, self._regime, fit_time_ns, samples, outcomes)
 
-    def _row(self, x: api.TrainingExample, regime: str) -> tuple[core.Sample | None, core.Outcome]:
-        f, given = _features(self._station, regime, x.request), {t.name: t for t in x.targets}
-        final, rest, floor = (given.get(n) for n in (FINAL, REST_HIGH, DAY_FLOOR))
-        basis = [*x.labels, *([final] if final else [])]
-        label = core.Label(f.day, final and final.value_raw, any(y.result == "scalar" for y in x.labels),
-                           max(y.known_at_ns(exploratory=True) for y in basis), regime, max(y.tier for y in basis), basis[-1].evidence_id)  # fmt: skip
-        excess, tier = None, label.tier
-        if label.whole is not None and floor:
-            excess, tier = label.whole - int(floor.value_raw), max(tier, floor.tier)
-        elif label.whole is not None and f.phase == "after":  # 日后决策时全天观测已在特征里
-            excess, tier = label.whole - f.floor, max(tier, f.tier)
-        o = core.Outcome(self._station.code, regime, f.day, excess, label.kind, label.known_at_ns, tier)
-        goal = final if f.phase == "before" else rest
-        if f.phase == "after" or label.whole is None or goal is None:
-            return None, o
-        value = label.whole if f.phase == "before" else int(goal.value_raw)
-        known, worst = (label.known_at_ns, label.tier) if f.phase == "before" else (goal.known_at_ns(exploratory=True), goal.tier)
-        return core.Sample(self._station.code, regime, f.day, f.slot_h, f.lead_h, value - f.rest_f, f.error_f, known, max(f.tier, worst)), o
+
+@dataclass(frozen=True)
+class _Lesson:
+    f: core.Features
+    labels: tuple[api.Label, ...]
+    targets: Mapping[str, api.Target]
+
+
+def _known_at(x: api.Label | api.Target) -> int:
+    return x.known_at_ns(exploratory=True)
+
+
+def _agreed(rows: list[_Lesson], name: str) -> list[api.Target]:
+    found = [r.targets[name] for r in rows if name in r.targets]
+    if len({t.value_raw for t in found}) > 1:
+        raise ValueError(f"{rows[0].f.day} 各样本给出的 {name} 不一致")
+    return found
+
+
+def _settled(rows: list[_Lesson]) -> core.Label:
+    """同一站日的结算情况，依赖全部市场结果与最终值。"""
+    final = _agreed(rows, FINAL)
+    kinds = {any(y.result == "scalar" for y in r.labels) for r in rows}
+    if len(kinds) > 1:
+        raise ValueError(f"{rows[0].f.day} 各样本给出的结算情况不一致")
+    basis = [*(y for r in rows for y in r.labels), *final]
+    value = final[0].value_raw if final else None
+    return core.Label(rows[0].f.day, value, kinds.pop(), max(map(_known_at, basis)), rows[0].f.regime, max(y.tier for y in basis), basis[-1].evidence_id)
+
+
+def _outcome(rows: list[_Lesson], label: core.Label) -> core.Outcome:
+    f, excess, known, tier = rows[0].f, None, label.known_at_ns, label.tier
+    floor = _agreed(rows, DAY_FLOOR)
+    if label.whole is not None and floor:
+        excess, known, tier = label.whole - int(floor[0].value_raw), max(known, *map(_known_at, floor)), max(tier, *(t.tier for t in floor))
+    elif label.whole is not None and (after := [r.f for r in rows if r.f.phase == "after"]):  # 日后决策时全天观测已在特征里
+        last = max(after, key=lambda g: g.decision_ns)
+        excess, tier = label.whole - last.floor, max(tier, last.tier)
+    return core.Outcome(f.station, f.regime, f.day, excess, label.kind, known, tier)
+
+
+def _sample(r: _Lesson, label: core.Label) -> core.Sample | None:
+    f, goal = r.f, r.targets.get(FINAL if r.f.phase == "before" else REST_HIGH)
+    if f.phase == "after" or label.whole is None or goal is None:
+        return None
+    value = label.whole if f.phase == "before" else int(goal.value_raw)
+    known, tier = max(label.known_at_ns, _known_at(goal)), max(f.tier, label.tier, goal.tier)
+    return core.Sample(f.station, f.regime, f.day, f.slot_h, f.lead_h, value - f.rest_f, f.error_f, known, tier)
