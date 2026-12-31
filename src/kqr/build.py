@@ -2,6 +2,7 @@
 
 只读原始段，不联网，不需要密钥。相同的段与计划得到逐字节相同的输出。
 重建前核对全部原始证据，缺段或缺对象时拒绝产出报告。
+结构不合法的目录页与逐笔记录整条隔离，列入 rejected_records，相关采集不签发完整链。
 """
 
 import argparse
@@ -14,6 +15,7 @@ from pathlib import Path
 from kqr.catalog.markets import merge_markets
 from kqr.core.canonical import digest
 from kqr.external.batches import assess, plan_from_record
+from kqr.external.coverage import external_coverage
 from kqr.ingest.catalog import verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import StoreFailed
@@ -24,13 +26,15 @@ from kqr.standard.trades import merge_trades
 def build(root: Path, plan: dict) -> dict:
     evidence = verify_evidence(root)
     reader = evidence.reader
-    definitions, observations = merge_markets(reader.records())
+    bad_pages = []
+    definitions, observations = merge_markets(reader.records(), bad_pages)
     trades = merge_trades(reader.records)
     external = [r for r in reader.records() if r["kind"] in ("batch_plan", "external_object")]
+    judged = [(key, b) for key in sorted({plan_from_record(r).batch for r in external if r["kind"] == "batch_plan"}) for b in assess(external, key)]
     batches = [
         {"batch": list(key), "tier": b.visibility_tier, "available_at_ns": b.available_at_ns, "missing": list(b.missing), "blocked": b.blocked,
          "inputs": [i["blob_sha256"] for i in b.inputs], "rejected": [[why, r["raw_ref"]] for why, r in b.rejected]}
-        for key in sorted({plan_from_record(r).batch for r in external if r["kind"] == "batch_plan"}) for b in assess(external, key)
+        for key, b in judged
     ]  # fmt: skip
     pairs = lambda d: [[list(k), v] for k, v in sorted(d.items())]  # noqa: E731
     out = {
@@ -46,6 +50,8 @@ def build(root: Path, plan: dict) -> dict:
             "batches": digest(batches),
         },
         "counts": {"definitions": len(definitions), "trades": len(trades.facts), "trade_conflicts": len(trades.conflicts), "batches": len(batches)},
+        "rejected_records": bad_pages + trades.rejected,
+        "external": external_coverage(reader.records(), judged, plan.get("external", {}), plan["start_ns"], plan["end_ns"]),
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"])} for k, v in sorted(verify_runs(reader.records()).items())},
         "quality": quality_report(reader.records, plan, reader.damaged_spans()),
     }

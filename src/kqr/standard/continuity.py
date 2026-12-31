@@ -21,6 +21,8 @@ class _Market:
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
     empty_since: int | None = None  # 空快照时刻，其后尚无增量
     closed: bool = False
+    verified: tuple | None = None  # 最近一次快照 (ns, ref)，此前的簿以它为起点
+    emptied: tuple | None = None  # 有深度的簿突然收到空快照：(核对起点, 时刻)，等判定消息或后续深度说明原因
 
     def enter(self, at: int, state: str, cause: str | None, ref: str) -> None:
         """从 at 起进入新状态；at 之后的旧结论作废。"""
@@ -28,6 +30,20 @@ class _Market:
             self.spans.pop()
         if not self.spans or self.spans[-1][1] != state:
             self.spans.append((at, state, cause, ref))
+
+
+    def revoke(self, start: int, stop: int, cause: str, ref: str) -> None:
+        """把 [start, stop) 改为缺口，stop 起恢复原有状态。"""
+        if start >= stop:
+            return
+        after = [s for s in self.spans if s[0] <= stop][-1]
+        later = [s for s in self.spans if s[0] > stop]
+        self.spans = [*(s for s in self.spans if s[0] < start), (start, "gap", cause, ref), (stop, *after[1:]), *later]
+
+
+def book_difference(local: dict, other: dict) -> list:
+    """逐档差异 [方向, 价格, 本地数量, 对方数量]。"""
+    return [[*k, local.get(k, 0), other.get(k, 0)] for k in sorted(local.keys() | other.keys()) if local.get(k, 0) != other.get(k, 0)]
 
 
 class Continuity:
@@ -47,6 +63,8 @@ class Continuity:
         self.good_ns = start_ns  # 最后可证明连续的时刻
         self.good_ref = "start"
         self.quarantine: list[dict] = []
+        self.checks = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in markets}  # 流内快照与本地簿的核对
+        self.differences: list[dict] = []
         self.need_snapshot = False
         self.need_reconnect = False
         for m in self.markets.values():
@@ -66,6 +84,11 @@ class Continuity:
         elif kind == "ws_close":
             self._break("connection_closed")
             self.current = None
+        elif kind == "ws_event":
+            if rec.get("event") == "snapshot_check":
+                for name in rec["markets"]:
+                    if name in self.checks:
+                        self.checks[name]["requested"] += 1
         elif kind == "ws_frame":
             self._frame(rec)
 
@@ -197,7 +220,9 @@ class Continuity:
                         book[side, fixed(price, 4)] = fixed(count, 2)
                 if any(c <= 0 for c in book.values()):
                     raise ValueError("快照含非正深度")
+                self._check(m, body["market_ticker"], book, rec)
                 m.book, m.empty_since = book, None if book else self.good_ns
+                m.verified = self.good_ns, rec["raw_ref"]
                 if m.determined_by and not book:
                     return self._close(m, rec)
                 if m.uncertain and not book:
@@ -206,6 +231,7 @@ class Continuity:
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
                 if m.empty_since is not None:  # 判定后不再有增量，因此增量证明市场仍开放
+                    self._reopened(m)
                     m.empty_since, m.uncertain = None, False
                     m.enter(self.good_ns, "valid", None, rec["raw_ref"])
                 level = body["side"], fixed(body["price_dollars"], 4)
@@ -223,6 +249,34 @@ class Continuity:
             m.enter(at, "gap", "inconsistent_book", ref)
             m.enter(self.good_ns, "resync", "awaiting_snapshot", rec["raw_ref"])
             self.need_snapshot = True
+
+    def _check(self, m: _Market, name: str, book: dict, rec: dict) -> None:
+        """流内快照与本地簿同处一个序号，必须完全一致。不一致说明上次快照以来的某一段簿是错的。
+
+        原始增量不改动，差异单独留证，该段改记缺口，此后以新快照为准。空快照可能是收盘，先存疑。
+        """
+        if book:
+            self._reopened(m)
+        if m.book is None or not book and (m.determined_by or m.uncertain):
+            return
+        if not (levels := book_difference(m.book, book)):
+            self.checks[name]["agreed"] += 1
+            return
+        self.checks[name]["differed"] += 1
+        since, ref = m.verified
+        self.differences.append({"market": name, "source": "stream", "evidence_ref": rec["raw_ref"], "since_ref": ref, "at_ns": self.good_ns, "levels": levels})
+        if book:
+            m.revoke(since, self.good_ns, "snapshot_mismatch", rec["raw_ref"])
+        else:
+            m.emptied = since, self.good_ns, rec["raw_ref"]
+
+    @staticmethod
+    def _reopened(m: _Market) -> None:
+        """空快照之后又有深度或增量，说明那不是收盘，按不一致处理。始终没有说明的只留差异，不改区间。"""
+        if m.emptied:
+            since, at, ref = m.emptied
+            m.emptied = None
+            m.revoke(since, at, "snapshot_mismatch", ref)
 
     def _admissible(self, rec: dict, msg: dict, kind: str, body: dict) -> bool:
         """帧判定，先于一切改变状态的分支。
@@ -262,7 +316,7 @@ class Continuity:
         m.determined_by.discard(key)
         if m.determined_by:
             return
-        m.uncertain = True
+        m.uncertain, m.emptied = True, None
         if m.closed:
             m.closed = False
             m.enter(m.spans[-1][0], "gap", "close_unproven", rec["raw_ref"])
@@ -279,7 +333,7 @@ class Continuity:
                 self._close(m, rec)
 
     def _close(self, m: _Market, rec: dict) -> None:
-        m.closed, m.book = True, None
+        m.closed, m.book, m.emptied = True, None, None  # 空快照由收盘解释
         m.enter(max(rec["received_at_ns"], self.good_ns), "not_open", "book_closed", rec["raw_ref"])
 
 
@@ -354,12 +408,16 @@ def judge_frames(source) -> FrameVerdicts:
     return FrameVerdicts(duplicates, conflicts, affected)
 
 
-def rebuild(records, markets: list[str], start_ns: int, end_ns: int) -> tuple[list[dict], Continuity]:
+def rebuild(records, markets: list[str], start_ns: int, end_ns: int, probe=None) -> tuple[list[dict], Continuity]:
     """由已封记录重算质量区间，这是权威结果。先判定帧冲突，再推进状态。"""
     source = ordered(records)
     verdicts = judge_frames(source)
     c = Continuity(markets, start_ns, verdicts.conflicts)
     for rec in source():
         if rec["raw_ref"] not in verdicts.duplicates:
+            if probe:
+                probe.before(rec, c)
             c.feed(rec)
+            if probe:
+                probe.after(c)
     return c.finish(end_ns), c

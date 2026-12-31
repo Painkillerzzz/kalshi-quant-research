@@ -45,6 +45,7 @@ class TradeMerge:
     evidence: list
     conflicts: list
     affected_subscriptions: set
+    rejected: list  # 结构不合法的记录，整条不用
 
 
 def merge_trades(records) -> TradeMerge:
@@ -58,12 +59,17 @@ def merge_trades(records) -> TradeMerge:
     """
     source = ordered(records)
     verdicts = judge_frames(source)
-    seen, evidence, conflicts = {}, [], []
+    seen, evidence, conflicts, rejected = {}, [], [], []
     for rec in source():
         if rec["raw_ref"] in verdicts.duplicates:
             continue
         reason = "frame_conflict" if rec["raw_ref"] in verdicts.conflicts else None
-        for trade_id, fact in _from_record(rec):
+        try:
+            rows = list(_from_record(rec))
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as e:
+            rejected.append({"raw_ref": rec["raw_ref"], "reason": type(e).__name__})
+            continue
+        for trade_id, fact in rows:
             key = ("kalshi", rec["environment"], trade_id)
             row = {"key": key, "raw_sha256": rec["raw_sha256"], "raw_ref": rec["raw_ref"], "content": fact, "conflict": reason}
             evidence.append(row)
@@ -77,4 +83,4 @@ def merge_trades(records) -> TradeMerge:
             facts[key] = group[0]["content"]
         else:
             conflicts += [{**r, "conflict": "content_conflict"} for r in group]
-    return TradeMerge(facts, evidence, conflicts, verdicts.affected)
+    return TradeMerge(facts, evidence, conflicts, verdicts.affected, rejected)

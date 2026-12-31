@@ -20,13 +20,38 @@ def source_definition(market: dict) -> dict:
     return {k: v for k, v in market.items() if k not in VOLATILE | LABEL}
 
 
-def merge_markets(records) -> tuple[dict, list]:
-    """返回 {(环境, ticker, 摘要): 定义} 与逐次观测。同一定义从两侧各来一次，只留一条定义、两条观测。"""
+class PageError(ValueError):
+    """目录页结构不合法。整页不用，不从中挑出看似完好的行。"""
+
+
+def market_rows(raw: str) -> tuple[list[dict], dict]:
+    """目录页的唯一结构规则：正文是对象，markets 是数组，每行是对象且 ticker 为非空字符串。返回 (行, 正文)。"""
+    try:
+        body = loads(raw)
+    except ValueError:
+        raise PageError("正文不是合法 JSON") from None
+    rows = body.get("markets") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise PageError("缺少 markets 数组")
+    if not all(isinstance(r, dict) and isinstance(r.get("ticker"), str) and r["ticker"] for r in rows):
+        raise PageError("有市场缺少 ticker")
+    return rows, body
+
+
+def merge_markets(records, rejected: list | None = None) -> tuple[dict, list]:
+    """坏页整页隔离并记入 rejected；没有给出 rejected 时直接报错。返回 {(环境, ticker, 摘要): 定义} 与逐次观测。同一定义从两侧各来一次，只留一条定义、两条观测。"""
     definitions, observations = {}, []
     for rec in records:
         if rec["kind"] != "rest_page" or rec["path"] not in ("/markets", "/historical/markets"):
             continue
-        for market in loads(rec["raw"])["markets"]:
+        try:
+            rows, _ = market_rows(rec["raw"])
+        except PageError as e:
+            if rejected is None:
+                raise
+            rejected.append({"raw_ref": rec["raw_ref"], "path": rec["path"], "reason": str(e)})
+            continue
+        for market in rows:
             definition = source_definition(market)
             key = (rec["environment"], market["ticker"], digest(definition))
             definitions.setdefault(key, definition)

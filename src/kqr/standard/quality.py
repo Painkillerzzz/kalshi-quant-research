@@ -2,13 +2,14 @@
 
 from kqr.core.canonical import digest
 from kqr.standard.continuity import ordered, rebuild
+from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
 # 能说明原因的失效。不在此列的一律计为未知缺口。
 KNOWN_CAUSES = {
     "not_connected", "never_subscribed", "recorder_killed", "connection_closed", "sequence_gap", "sequence_conflict", "missing_seq",
     "unreadable_frame", "resubscribed", "server_error_10", "server_error_25", "unsubscribed", "ack_conflict", "inconsistent_book",
-    "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail",
+    "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch",
 }  # fmt: skip
 # 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
 RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
@@ -113,6 +114,8 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
     connections = _connections(source)
+    spots, outcomes = spot_checks(source()), {}
+    checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection, lanes = {c["connection"]: c for c in connections}, {}
     for c in connections:
         lanes.setdefault((c["id"], c["markets"]), []).append(c["connection"])
@@ -120,7 +123,13 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
         wanted = [m for m in sorted(markets) if m in layers]
         if not wanted:
             continue
-        spans, _ = rebuild(lambda x=lane: _lane_records(source, x, by_connection), sorted(markets), start, end)
+        spans, c = rebuild(lambda x=lane: _lane_records(source, x, by_connection), sorted(markets), start, end, probe := SpotProbe({m: spots[m] for m in wanted if m in spots}))
+        differences += [d for d in c.differences if d["market"] in layers]
+        for ref, outcome in probe.outcomes.items():
+            outcomes[ref] = min(outcomes.get(ref, outcome), outcome, key=lambda o: ("agreed", "differed", "incomparable").index(o[0]))
+        for m in wanted:
+            for k in checks[m]:
+                checks[m][k] += c.checks[m][k]
         for m in wanted:
             layers[m].append([{k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")} for s in spans if s["market"] == m and s["start_ns"] < s["end_ns"]])
     windows = [(d["name"], *_damage_window(d, source, start, end)) for d in damages]
@@ -152,7 +161,13 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
             raise AssertionError(f"{m} 的区间不守恒")
         for k in STATES:
             totals[k] += time[k]
-        result[m] = {**_summary(time, lost), "intervals": spans}
+        rest = {"agreed": 0, "differed": 0, "incomparable": 0}
+        for s in spots.get(m, []):
+            verdict, levels = outcomes.get(s["ref"], ("incomparable", None))
+            rest[verdict] += 1
+            if verdict == "differed":
+                differences.append({"market": m, "source": "rest", "evidence_ref": s["ref"], "at_ns": s["at"], "levels": levels})
+        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "intervals": spans}
     lost = {}
     for r in result.values():
         for k, v in r["lost_ns"].items():
@@ -162,7 +177,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

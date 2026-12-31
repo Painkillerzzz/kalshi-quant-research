@@ -110,6 +110,7 @@ class SegmentStore:
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
         self._file = None
         self.failed = False
+        self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")

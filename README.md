@@ -4,7 +4,7 @@ Kalshi 预测市场的量化研究基础设施：只读采集、点时可见数�
 
 目标是从任意一笔模拟交易反查决策时可见的信息、价格与数量、模型版本、成交假设、费用和资金变化。先证明结果可信，再判断是否值得投入资金。研究结论可以是放弃策略。
 
-G0 设计已通过 PM 审核，G1 的只读采集离线部分已通过，质量与恢复部分待审核。只有采集代码，没有交易能力。进度见 [STATUS.md](STATUS.md)。
+G0 设计已通过 PM 审核，G1 的只读采集离线部分已通过，质量与恢复第一批附条件通过，第二批待审核。只有采集代码，没有交易能力。进度见 [STATUS.md](STATUS.md)。
 
 ## 阅读顺序
 
@@ -47,6 +47,16 @@ PYTHONPATH=src .venv/bin/python -m kqr.ingest --environment prod --series <系�
 ```bash
 PYTHONPATH=src .venv/bin/python -m kqr.build --data-dir <目录> --plan <计划> --out <报告>
 ```
+
+## 定时采集天气
+
+公开数据，不需要密钥。配置示例见 [examples/weather.json](examples/weather.json)：
+
+```bash
+PYTHONPATH=src .venv/bin/python -m kqr.external --environment prod --config examples/weather.json --data-dir <目录>
+```
+
+常驻运行，重启后自动续上；加 `--once` 只执行一次。目录须与盘口录制分开。
 
 ## 使用边界
 

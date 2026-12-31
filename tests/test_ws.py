@@ -338,7 +338,7 @@ def test_no_side_snapshot_and_delta_cancel():
 
 def recorder(root, port, **kw):
     s = SegmentStore(root, environment="synthetic")
-    return s, Recorder(s, [M1, M2], port=port, flush_interval_s=0.02, base_delay_s=0.01, **kw)
+    return s, Recorder(s, [M1, M2], port=port, flush_interval_s=0.02, base_delay_s=0.01, **{"subscription_id": "primary", **kw})
 
 
 def test_recorder_against_mock_server(tmp_path):
@@ -403,7 +403,7 @@ def test_a6_ws_redirect_refused(tmp_path):
 
 def test_authenticated_environments_refused(tmp_path):
     with SegmentStore(tmp_path, environment="prod") as s, pytest.raises(RequestRefused):
-        Recorder(s, [M1], port=1)
+        Recorder(s, [M1], port=1, subscription_id="x")
 
 
 def test_import_direction():
