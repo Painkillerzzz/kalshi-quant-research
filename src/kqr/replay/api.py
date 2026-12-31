@@ -1,0 +1,262 @@
+"""回放的公共类型：事件、时钟、延迟、策略接口，以及撮合与账户接入点。只有类型，没有调度逻辑。
+
+两条时间线分开：交易所线按 exchange_at_ns 推进真实可观测路径，策略线只看得到 available_at_ns 已过的内容。
+订单与成交的字段由账户内核定义，这里只看外壳（请求、回报的标识与所属市场），正文原样传递。
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, is_dataclass
+from decimal import Decimal
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Protocol
+
+ENVIRONMENTS = ("prod", "demo", "paper", "synthetic")
+Entity = tuple[str, ...]  # 首项为环境，与可见性查询一致；市场为（环境, ticker）
+
+
+def frozen(value):
+    """深层冻结。拒绝浮点与集合：前者不得进入价格与数量，后者没有稳定顺序。"""
+    if isinstance(value, Mapping):
+        if not all(isinstance(k, str) for k in value):
+            raise TypeError("键必须是文本")
+        return MappingProxyType({k: frozen(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(frozen(v) for v in value)
+    if value is None or isinstance(value, (str, int, Decimal)):
+        return value
+    if is_dataclass(value) and not isinstance(value, type) and value.__dataclass_params__.frozen:
+        return value
+    raise TypeError(f"{type(value).__name__} 不能进入回放")
+
+
+def _entity(value) -> None:
+    if not isinstance(value, tuple) or len(value) < 2 or value[0] not in ENVIRONMENTS or not all(isinstance(x, str) and x for x in value):
+        raise ValueError("实体须为元组，首项为环境")
+
+
+def _int(name: str, value, minimum: int | None = None) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{name} 须为整数")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} 不能小于 {minimum}")
+
+
+class Tier(StrEnum):
+    V1 = "V1"
+    V2 = "V2"
+    V3 = "V3"
+
+
+class Kind(StrEnum):
+    # 交易所线：改变撮合所见的市场
+    BOOK_SNAPSHOT = "book_snapshot"
+    BOOK_DELTA = "book_delta"
+    BOOK_INVALID = "book_invalid"  # exchange_at_ns 为缺口起点，available_at_ns 为发现时刻
+    TRADE = "trade"
+    MARKET_OPEN = "market_open"
+    MARKET_HALT = "market_halt"
+    MARKET_CLOSE = "market_close"
+    # 三个结算时刻分开；这四类只交给账户，不进入策略的可见状态
+    RESULT = "result"
+    FUNDS_AVAILABLE = "funds_available"
+    RESULT_CORRECTION = "result_correction"
+    FEE_CORRECTION = "fee_correction"
+    # 只有策略线
+    BAR = "bar"  # exchange_at_ns 为收线时刻，未完成的 K 线不得生成事件
+    EXTERNAL = "external"
+
+
+ACCOUNT_ONLY = frozenset({Kind.RESULT, Kind.FUNDS_AVAILABLE, Kind.RESULT_CORRECTION, Kind.FEE_CORRECTION})
+VISIBLE_ONLY = frozenset({Kind.BAR, Kind.EXTERNAL})
+
+
+@dataclass(frozen=True)
+class Event:
+    """一条已标准化的输入。stream 与 source_seq 给出同源先后；不同 stream 之间同刻的先后未知。"""
+
+    stream: str
+    source_seq: int
+    kind: Kind
+    entity: Entity
+    exchange_at_ns: int | None  # 来源时间；缺失时为空，不以接收时间冒充
+    exchange_precision_ns: int  # 来源时间的精度，毫秒时间戳为 1_000_000：真实时刻在 [t, t+精度) 内
+    available_at_ns: int | None  # V1 已含真实接收延迟，V2 已含保守延迟，调度器都不再叠加
+    tier: Tier
+    evidence_id: str
+    payload: object = None
+
+    def __post_init__(self):
+        _entity(self.entity)
+        object.__setattr__(self, "kind", Kind(self.kind))
+        object.__setattr__(self, "tier", Tier(self.tier))
+        _int("source_seq", self.source_seq)
+        _int("exchange_precision_ns", self.exchange_precision_ns, 1)
+        for name in ("exchange_at_ns", "available_at_ns"):
+            if getattr(self, name) is not None:
+                _int(name, getattr(self, name))
+        if not self.stream or not self.evidence_id:
+            raise ValueError("缺少来源或证据标识")
+        if (self.available_at_ns is None) != (self.tier is Tier.V3):
+            raise ValueError("可见档位与可用时刻不符")
+        if self.exchange_at_ns is None and (self.available_at_ns is None or self.kind is Kind.BAR):
+            raise ValueError("缺少可用于排序的时刻")
+        object.__setattr__(self, "payload", frozen(self.payload))
+
+
+@dataclass(frozen=True)
+class Clock:
+    """策略唯一的时间来源。seed 由运行种子与决策序号导出，需要随机数的策略以它初始化自己的生成器。"""
+
+    now_ns: int
+    decision_index: int
+    seed: int
+
+
+@dataclass(frozen=True)
+class LatencyModel:
+    """决策 → 计算 → 发单 → 到达；成交 → 回报 → 送达。行情延迟已在 available_at_ns 中，这里没有对应项。
+
+    jitter_ns 是发单与回报各自的附加延迟上限，按种子逐笔确定。feed_stress_ns 只供压力情景，基准运行须为 0。
+    """
+
+    compute_ns: int
+    send_ns: int
+    report_ns: int
+    jitter_ns: int = 0
+    feed_stress_ns: int = 0
+
+    def __post_init__(self):
+        for name in self.__dataclass_fields__:
+            _int(name, getattr(self, name), 0)
+
+
+class TiePolicy(StrEnum):
+    """先后未知时本方请求的位置。两种都要跑，结论不同则报告区间。"""
+
+    ADVERSE_FIRST = "adverse_first"  # 默认：取对本方最差的位置
+    ADVERSE_LAST = "adverse_last"  # 反向敏感性：取最好的位置
+
+
+@dataclass(frozen=True)
+class Decision:
+    """意图或放弃原因，二者恰有其一。意图的字段由账户内核定义。"""
+
+    intents: tuple = ()
+    reason: str | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "intents", tuple(frozen(i) for i in self.intents))
+        if bool(self.intents) == bool(self.reason):
+            raise ValueError("须给出意图或放弃原因，且只给其一")
+
+    @classmethod
+    def abstain(cls, reason: str) -> "Decision":
+        return cls((), reason)
+
+    @classmethod
+    def submit(cls, *intents) -> "Decision":
+        return cls(intents)
+
+
+class Answer(Protocol):
+    """kqr.core.visibility.Answer 的只读形状。"""
+
+    @property
+    def value(self) -> object: ...
+    @property
+    def reason(self) -> str | None: ...
+    @property
+    def evidence_id(self) -> str | None: ...
+
+
+class AsOf(Protocol):
+    """可见性查询的数据源。盘口、合约、外部数据各实现一个，只由回放持有。"""
+
+    def as_of(self, entity: Entity, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+
+class VisibleState(Protocol):
+    """交给策略的可见状态，已绑定当前时刻：策略不能指定时刻，因此问不到未来。domain 如 book、contract、external。"""
+
+    def as_of(self, domain: str, entity: Entity, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+
+class Strategy(Protocol):
+    """只接收这四个参数。抛出异常按放弃处理并留痕。"""
+
+    strategy_id: str
+    version: str
+
+    def decide(self, clock: Clock, state: VisibleState, account: object, params: Mapping) -> Decision: ...
+
+
+@dataclass(frozen=True)
+class Submission:
+    """已获批准、发往交易所的请求（下单或撤单）。body 为账户内核的订单类型。"""
+
+    request_id: str  # 全程唯一；重发沿用同一标识
+    entity: Entity
+    body: object = None
+
+    def __post_init__(self):
+        _entity(self.entity)
+        object.__setattr__(self, "body", frozen(self.body))
+
+
+@dataclass(frozen=True)
+class Report:
+    """交易所侧产生的回报，经回报延迟后才送达账户。occurred_at_ns 须等于产生它的那次调用的时刻。"""
+
+    report_id: str  # 成交回报即唯一成交标识
+    request_id: str
+    entity: Entity
+    occurred_at_ns: int
+    kind: str  # accepted / rejected / fill / canceled 等，由撮合定义
+    body: object = None
+
+    def __post_init__(self):
+        _entity(self.entity)
+        _int("occurred_at_ns", self.occurred_at_ns)
+        object.__setattr__(self, "body", frozen(self.body))
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """rejections 为（意图标识, 原因）。缩量在 submissions 的正文中体现，并在 rejections 中说明。"""
+
+    submissions: tuple[Submission, ...] = ()
+    rejections: tuple[tuple[str, str], ...] = field(default=())
+
+
+class Venue(Protocol):
+    """模拟交易所，由撮合实现。只在交易所线上被调用，不接触策略。"""
+
+    def on_event(self, event: Event, at_ns: int) -> Sequence[Report]: ...
+
+    def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]: ...
+
+    def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
+        """请求排在 events 每个前缀之后各会得到什么，返回 len(events)+1 个分数，越大对本方越有利。
+
+        分数为（成交数量, −总成本）这样的整数元组，零成交为最低。只在副本上试算，不得改变任何状态。
+        """
+        ...
+
+
+class Account(Protocol):
+    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用。"""
+
+    def view(self, now_ns: int) -> object:
+        """交给策略的只读快照。"""
+        ...
+
+    def on_intents(self, intents: Sequence[object], now_ns: int) -> GateResult:
+        """先原子预留再返回请求。"""
+        ...
+
+    def on_report(self, report: Report, now_ns: int) -> None: ...
+
+    def on_account_event(self, event: Event, now_ns: int) -> None:
+        """RESULT、FUNDS_AVAILABLE 与更正。"""
+        ...
