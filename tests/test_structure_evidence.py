@@ -18,7 +18,7 @@ from kqr.core.canonical import sha256
 from kqr.core.visibility import Answer
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import SegmentStore
-from kqr.structure.query import answers
+from kqr.structure.query import Query, answers, hindsight
 from kqr.structure.scan import scan
 
 EVENT, SERIES = "SYNHIGH-30JAN01", "SYNHIGH"
@@ -104,7 +104,7 @@ def approvals():
 def look(tables, at, **kw):
     now = T0 + at * S
     ages = {"max_contract_age_ns": AGE, "max_book_age_ns": AGE} | kw
-    return scan(**answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=now, **ages), decision_ns=now)
+    return scan(**answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=now, **ages))
 
 
 def yes_set(report):
@@ -128,6 +128,81 @@ def test_scan_from_retained_records_traces_every_input_to_its_record(replay):
             assert received[leg[f"{name}_evidence_id"]] == leg[f"{name}_available_at_ns"] <= report["decision_ns"], name
 
 
+def anonymous(report):
+    """去掉证据标识再比较：段名随整段内容而变，与决策无关。"""
+    for b in report["baskets"]:
+        for leg in b["legs"]:
+            for name in ("definition", "book", "fee"):
+                leg.pop(f"{name}_evidence_id")
+    return report
+
+
+FUTURES = {"continuous": (200, 5), "gap": (200, 9), "silence": None}
+
+
+def test_later_gap_changes_only_the_hindsight_label_never_the_scan(replay):
+    """三份记录在决策前完全相同，之后分别连续、跳号、再无记录。"""
+    reports, labels = {}, {}
+    for name, later in FUTURES.items():
+        day = morning()
+        if later:
+            day.delta(*later, A)
+        tables = replay(day, name)[1]
+        reports[name] = look(tables, 100)
+        labels[name] = hindsight(reports[name], tables[1])
+    baskets = len(reports["gap"]["baskets"])
+    assert baskets and anonymous(reports["continuous"]) == anonymous(reports["gap"]) == anonymous(reports["silence"])
+    assert labels["continuous"]["coverage"] == {"markets": [4, 4], "baskets": [baskets, baskets]}
+    for name in ("gap", "silence"):
+        assert labels[name]["coverage"] == {"markets": [0, 4], "baskets": [0, baskets]}
+        assert not any(b["certified"] for b in labels[name]["baskets"]) and len(labels[name]["baskets"]) == baskets  # 只标注，不删去
+    assert {m["cause"] for m in labels["gap"]["markets"].values()} != {None}
+
+
+def test_hindsight_judges_the_lane_the_scan_used_not_a_healthier_one(replay):
+    """先选中的一路事后被推翻，另一路完好。认证查询会改用另一路，标注不能因此算作通过。"""
+    day = morning()
+    day.open(START + 5, conn="c2", markets=TICKERS, sub="b")
+    for i, t in enumerate(TICKERS):
+        day.snap(START + 20 + i, 1 + i, t, conn="c2", levels=LEVELS)
+    day.delta(200, 9, A)
+    day.delta(200, 5, A, conn="c2")
+    tables = replay(day)[1]
+    report = look(tables, 100)
+    assert all(tables[1].certified_as_of(t, T0 + 100 * S).ok for t in TICKERS)
+    assert hindsight(report, tables[1])["coverage"]["markets"] == [0, 4]
+
+
+def test_hindsight_states_its_scope_and_refuses_another_store(replay):
+    day, other = morning(), morning()
+    day.delta(200, 5, A)
+    other.delta(50, 5, A)
+    tables = replay(day)[1]
+    report = look(tables, 100)
+    label = hindsight(report, tables[1])
+    assert label["decision_input"] is False and label["books_sha256"] == tables[1].manifest["books_sha256"]
+    assert (label["decision_ns"], label["query"]) == (report["decision_ns"], report["query"])
+    a = label["markets"][A]
+    assert a["certified"] and a["start_ns"] <= report["decision_ns"] < a["end_ns"] and a["evidence_through_ns"] == T0 + 200 * S
+    with pytest.raises(ValueError, match="不是同一份"):
+        hindsight(report, replay(other, "other")[1][1])
+
+
+def test_report_records_how_its_inputs_were_queried(replay):
+    tables = replay(morning())[1]
+    assert look(tables, 100, max_book_age_ns=90 * S)["query"] == {"book_mode": "visible", "max_contract_age_ns": AGE, "max_book_age_ns": 90 * S}
+    given = answers(*tables, environment=ENV, tickers=TICKERS, decision_ns=T0 + 100 * S, max_contract_age_ns=AGE, max_book_age_ns=AGE)
+    bare = scan(**given | {"query": None})
+    assert bare["query"] is None and "query_unspecified" in yes_set(bare)["blocking"]
+    with pytest.raises(ValueError):
+        hindsight(bare, tables[1])
+    for bad in ("visible", {"book_mode": "visible"}):
+        with pytest.raises(ValueError):
+            scan(**given | {"query": bad})
+    with pytest.raises(ValueError):
+        Query("certified", AGE, AGE)
+
+
 def test_nothing_received_later_changes_an_earlier_scan(replay):
     quiet, busy = morning(), morning()
     quiet.delta(200, 5, A)
@@ -135,11 +210,7 @@ def test_nothing_received_later_changes_an_earlier_scan(replay):
     busy.fees(102, ("later", 0.5, 101)).terms(103, "b").markets(104, close_time="2030-01-01T20:00:00Z")
     busy.delta(200, 6, A)
     before, after = look(replay(quiet, "quiet")[1], 100), look(replay(busy, "busy")[1], 100)
-    for report in (before, after):
-        for b in report["baskets"]:
-            for leg in b["legs"]:
-                leg.pop("definition_evidence_id"), leg.pop("book_evidence_id"), leg.pop("fee_evidence_id")  # 段名随整段内容而变
-    assert before == after and before["baskets"]
+    assert anonymous(before) == anonymous(after) and before["baskets"]
 
 
 def test_each_input_is_unusable_until_its_record_arrives(replay):

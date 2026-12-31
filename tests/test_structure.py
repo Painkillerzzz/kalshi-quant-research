@@ -21,6 +21,7 @@ from kqr.ledger.fees import charge
 from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, fee_bound, order_fee, take
 from kqr.structure.load import load
+from kqr.structure.query import Query
 from kqr.structure.scan import fee_content_id, next_price, scan
 from kqr.structure.states import Evidence, state_matrix
 
@@ -34,6 +35,7 @@ TICKERS = [c.definition.ticker for c in WEATHER]
 FEE = LOADED["fees"][TICKERS[0]].value
 TERMS = WEATHER[0].definition.terms_sha256
 RATES = FeeTerms("syn", "0.07", None, 0, None, "verified")
+QUERY = Query("visible", 0, 0)
 ALL_KINDS = ("off_grid", "no_data", "split", "refund", "non_atomic")
 
 
@@ -86,7 +88,7 @@ def run(books=None, contracts=WEATHER, fees=None, **kw):
     tickers = [c.definition.ticker for c in contracts]
     fees = {t: answered(fees or FEE) for t in tickers} if not isinstance(fees, dict) else {t: answered(FEE) for t in tickers} | fees
     books = {t: book() for t in tickers} | (books or {})
-    return scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,)} | kw)
+    return scan({c.definition.ticker: answered(c) for c in contracts}, books, fees, **{"decision_ns": NOW, "precisions_e6": (100,), "query": QUERY} | kw)
 
 
 def basket(report, *legs):
@@ -619,7 +621,7 @@ def without_first(kind, answer):
     }
     if answer is not None:
         given[kind][TICKERS[0]] = answer
-    return scan(**given, decision_ns=NOW, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
+    return scan(**given, decision_ns=NOW, query=QUERY, precisions_e6=(100,), exclusions=excluded(*ALL_KINDS))
 
 
 def first_answer(kind):

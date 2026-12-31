@@ -24,6 +24,7 @@ from kqr.core.visibility import Answer, _instant
 from kqr.ledger.fees import terms_from_version
 from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, sale_proceeds, take
+from kqr.structure.query import Query
 from kqr.structure.states import EXECUTION_KIND, ONE_E4, SETTLEMENT_KINDS, blank, leg_payouts, state_matrix, strikes, worst_payout
 
 MAX_LEGS = 8  # 组合数为 3^n
@@ -286,12 +287,15 @@ def _apply_exclusions(exclusions, environment, terms_sha256, value_step, now) ->
     return trace, verified, assumed
 
 
-def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
-    """三个参数均为 {ticker: 时点查询的答案}，依次来自 contract_as_of、盘口的 certified_as_of、fee_as_of（成交时刻取决策时刻）。
+def scan(contracts, books, fees, *, decision_ns, query: Query | None = None, precisions_e6=(100, 10_000), exclusions=None, value_step=Fraction(1)) -> dict:
+    """三个参数均为 {ticker: 时点查询的答案}，依次来自 contract_as_of、盘口的 as_of、fee_as_of（成交时刻取决策时刻）。
 
+    query 是取得答案的口径，由 query.answers 给出；没有它就无从得知盘口是否经过事后筛选，只能计算，不得认证。
     时效由查询方按 max_age 判定，这里再次核对可见时刻、出处与内容摘要。precisions_e6 在账户类别确认前保留两种。
     """
     _instant(decision_ns, "decision_ns")
+    if query is not None and type(query) is not Query:
+        raise ValueError("query 须为 Query")
     if not contracts or not precisions_e6 or any(type(q) is not int or q <= 0 for q in precisions_e6):
         raise ValueError("缺少合约，或账户精度不是正整数")
     if type(value_step) is not Fraction or value_step <= 0:
@@ -311,7 +315,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
         raise ValueError(f"合约超过 {MAX_LEGS} 个")
 
     about = {f: next(iter(shared[f]), None) for f in ("environment", "event_ticker", "terms_sha256")}
-    report = {"decision_ns": decision_ns, **about, "precisions_e6": list(precisions_e6), "value_step": str(value_step),
+    report = {"decision_ns": decision_ns, **about, "query": query and asdict(query), "precisions_e6": list(precisions_e6), "value_step": str(value_step),
               "exclusions": {}, "hypothetical": None, "unusable": unusable,
               "event": None, "timing": None, "counts": {}, "baskets": [], "skipped": []}  # fmt: skip
     if not defined:
@@ -387,7 +391,7 @@ def scan(contracts, books, fees, *, decision_ns, precisions_e6=(100, 10_000), ex
             report["skipped"].append(head | {"no_depth": [leg.ticker for leg in basket.legs if leg.depth < basket.step]})
             continue
         head["legs"] = [x | inputs[x["ticker"]] for x in head["legs"]]
-        doubts = []
+        doubts = [] if query else ["query_unspecified"]
         if any(x["fee_status"] != "verified" or blank(x["fee_source"]) for x in head["legs"]):
             doubts.append("fee_unverified")
         if any(x["fee_version_id"] != x["definition_fee_version_id"] for x in head["legs"]):
