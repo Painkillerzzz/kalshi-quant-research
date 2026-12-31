@@ -241,6 +241,22 @@ def docs() -> None:
     check(len(ids) == len(set(ids)) > 0, "风险编号缺失或重复")
 
 
+def plan(text: str | None = None) -> None:
+    """阶段编号齐全，依赖只指向更早的阶段（因此无环），两张表的验收前置一致，G7 须单独批准。批准是否真实由人工核对。"""
+    text = (ROOT / "PLAN.md").read_text(encoding="utf-8") if text is None else text
+    rows = [[c.strip() for c in line.strip("|").split("|")] for line in text.splitlines() if re.match(r"\| G\d ", line)]
+    stages, first, second = [f"G{n}" for n in range(8)], rows[:8], rows[8:]
+    for name, table in (("阶段表", first), ("合入与验收表", second)):
+        check([r[0].split()[0] for r in table] == stages, f"PLAN.md {name} 的阶段编号不是 G0 至 G7 各一行")
+    needs = lambda cell: set(re.findall(r"G\d", cell))  # noqa: E731
+    for a, b in zip(first, second):
+        stage = a[0].split()[0]
+        check(all(d < stage for d in needs(a[2])), f"PLAN.md {stage} 依赖了自身或更晚的阶段")
+        if stage != "G7":
+            check(needs(a[2]) == needs(b[3]), f"PLAN.md {stage} 的验收前置与依赖不一致")
+    check(len(rows) == 16 and all("单独批准" in " ".join(r) for r in (rows[7], rows[15])), "PLAN.md 缺少 G7 单独批准的要求")
+
+
 def tracked() -> list[Path]:
     out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True, check=True)
     return [ROOT / p for p in out.stdout.split("\n") if p and (ROOT / p).is_file()]
@@ -272,7 +288,7 @@ def read_only() -> None:
         check(not re.search(r"portfolio/(events/)?orders|\.(post|put|delete|patch)\(", text), f"{f.name} 含写操作")
 
 
-CHECKS = [schemas, visibility, contract_versions, namespaces, buckets, fees, ledger, coverage, docs, secrets, read_only]
+CHECKS = [schemas, visibility, contract_versions, namespaces, buckets, fees, ledger, coverage, docs, plan, secrets, read_only]
 
 if __name__ == "__main__":
     for fn in CHECKS:
