@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import json
+import tracemalloc
 from http import HTTPStatus
 from pathlib import Path
 
@@ -7,6 +9,7 @@ import pytest
 from helpers import Tape, delta, http_server, snapshot
 from websockets.asyncio.server import serve
 
+from kqr.core.canonical import sha256
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
@@ -157,14 +160,49 @@ def stored(tmp_path, *frames, rest=None):
             s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets/trades", "received_at_ns": 2, "raw": json.dumps(rest)})
         s.seal()
         rows = list(s.records())
-    a, b = merge_trades(rows), merge_trades(rows[::-1])
-    assert a == b  # 正反序一致
-    return {k[2]: v for k, v in a.facts.items()}, a
+    a = merge_trades(rows)
+    for other in (merge_trades(rows[::-1]), merge_trades(rows, batch=1)):  # 正反序一致，与批大小无关
+        assert list(other.facts()) == list(a.facts()) and other.evidence_sha256 == a.evidence_sha256 and other.conflicts == a.conflicts
+    return {k[2]: v for k, v in a.facts()}, a
 
 
 def test_d3_trades_counted_once_across_transports(tmp_path):
     facts, m = stored(tmp_path, trade("t1", 1), trade("t2", 2), rest=REST_T1)
-    assert set(facts) == {"t1", "t2"} and len(m.evidence) == 3 and not m.conflicts and not m.affected_subscriptions
+    assert set(facts) == {"t1", "t2"} and m.evidence_count == 3 and not m.conflicts and not m.affected_subscriptions
+
+
+def test_escaped_trade_type_is_still_a_trade(tmp_path):
+    with SegmentStore(tmp_path, environment="synthetic") as s:
+        s.append({"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "c1", "received_at_ns": 1, "raw": json.dumps(trade("t1", 1)).replace('"trade"', '"tr\\u0061de"')})
+        s.seal()
+        assert len(list(merge_trades(list(s.records())).facts())) == 1
+
+
+def test_trade_merge_memory_does_not_grow_with_trades():
+    """成交与证据都不得留在内存里：每多一笔只允许增加排序批次的读取缓冲，远低于一笔成交本身。"""
+
+    def peak(n):
+        def records():
+            for i in range(n):
+                tid, price = f"t{i * 7919 % n:06}", "0.5500" if i % 1000 else "0.5600"
+                for lane in (0, 1):  # 两路冗余；每千笔有一笔两路内容不同
+                    raw = json.dumps(trade(tid, i + 1, price=price if lane else "0.5500"))
+                    yield {"kind": "ws_frame", "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": f"c{lane}", "received_at_ns": 1,
+                           "ingest_seq": 2 * i + lane, "raw_ref": f"r:{2 * i + lane}", "raw": raw, "raw_sha256": sha256(raw)}  # fmt: skip
+
+        gc.collect()
+        tracemalloc.start()
+        m = merge_trades(records, batch=1000)
+        ids = 0
+        for (_, _, tid), fact in m.facts():
+            ids += 1
+            assert fact["yes_price_e4"] == 5500
+        top = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert ids == n - n // 1000 and m.evidence_count == 2 * n and len(m.conflicts) == 2 * (n // 1000)
+        return top
+
+    assert (peak(6000) - peak(2000)) / 4000 < 150
 
 
 def test_g1_05_conflicting_frames_certify_nothing(tmp_path):
@@ -175,7 +213,7 @@ def test_g1_05_conflicting_frames_certify_nothing(tmp_path):
 
 def test_g1_05_independent_rest_evidence_still_certifies(tmp_path):
     facts, m = stored(tmp_path, trade("t1", 1, price="0.9900"), trade("t2", 1), rest=REST_T1)
-    assert set(facts) == {"t1"} and facts["t1"]["yes_price_e4"] == 5500 and len(m.evidence) == 3 and len(m.conflicts) == 2
+    assert set(facts) == {"t1"} and facts["t1"]["yes_price_e4"] == 5500 and m.evidence_count == 3 and len(m.conflicts) == 2
 
 
 def test_g1_03_same_trade_id_in_another_market_is_quarantined(tmp_path):
