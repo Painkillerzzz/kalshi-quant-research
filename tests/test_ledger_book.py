@@ -880,3 +880,30 @@ def test_quote_refuses_bad_fees_however_they_are_passed(fees, wrap):
     with pytest.raises(FeeUnknown):
         b.quote(reserve("O1").intent, wrap(fees))
     assert b.snapshot() == before
+
+
+# 逐市场估值
+
+
+def test_values_add_up_to_equity_and_keep_negative_corrections():
+    b = book(deposit())
+    for name in "ABCD":
+        m = market(f"SYN-{name}")
+        feed(b, reserve(name, m=m, count=200), fill(f"F{ord(name)}", name, ticker=m.ticker), closed(name, 200, "filled"))
+    feed(b, settle(10_000, ticker="SYN-A")[0])  # 公布未到账
+    feed(b, *settle(10_000, ticker="SYN-B"), settle(0, 1, "SYN-B")[0])  # 到账 2 美元后更正为 0，尚未收回
+    feed(b, *settle(10_000, ticker="SYN-C"))  # 到账且无差额
+    free = FeeTerms("F0", "0", "0", 0, None, "verified")
+    quotes = {"SYN-D": (((5000, 150),), free)}  # 深度只够 1.5 张，余 0.5 张界为 [0, 0.5]
+    got = b.values(quotes)
+    assert got == {"SYN-A": (2 * USD, 2 * USD), "SYN-B": (-2 * USD, -2 * USD), "SYN-C": (0, 0), "SYN-D": (750_000, 1_250_000)}
+    total = sum(b.cash_totals().values())
+    assert b.equity(quotes) == (total + 750_000, total + 1_250_000)
+
+
+def test_values_of_a_failed_book_are_refused():
+    b = book(deposit())
+    b.failed = "x"
+    for read in (b.values, b.equity):
+        with pytest.raises(BookFailed):
+            read({})
