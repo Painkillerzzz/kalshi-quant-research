@@ -14,6 +14,7 @@ from pathlib import Path
 
 from kqr.catalog.markets import merge_markets
 from kqr.core.canonical import digest
+from kqr.core.durable import sync
 from kqr.external.batches import assess, plan_from_record
 from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
@@ -77,7 +78,7 @@ def _publish(out: Path, text: str) -> None:
         with open(tmp, "x") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            sync(f.fileno())
         os.link(tmp, out)
     finally:
         tmp.unlink(missing_ok=True)

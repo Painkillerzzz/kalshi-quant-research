@@ -1,0 +1,6 @@
+{
+  "series": ["KXBTC15M", "KXHIGHNY"],
+  "copies": 2,
+  "discovery_interval_s": 30,
+  "spot_interval_s": 60
+}

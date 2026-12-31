@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from kqr.core.canonical import digest, sha256
+from kqr.core.durable import sync
 from kqr.ingest.evidence import NAMES, SHA, member_ok, real_directory, verify_evidence
 from kqr.ingest.segments import StoreFailed, read_regular
 
@@ -22,7 +23,7 @@ FORMAT = "backup/1"
 def _sync(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(fd)
+        sync(fd)
     finally:
         os.close(fd)
 
@@ -32,7 +33,7 @@ def _write(target: Path, data: bytes, expected: str) -> None:
     with open(target, "xb") as f:
         f.write(data)
         f.flush()
-        os.fsync(f.fileno())
+        sync(f.fileno())
     if sha256(read_regular(target)) != expected:
         raise StoreFailed(f"写入后读回不符: {target.name[:12]}")
 

@@ -15,6 +15,8 @@ from kqr.ingest.scopes import ScopeRefused, require_read_only
 
 PREFIX = "/trade-api/v2"
 HOSTS = {"prod": "external-api-read.kalshi.com", "demo": "external-api-read.demo.kalshi.co"}
+WS_HOSTS = {"prod": "external-api-ws.kalshi.com", "demo": "external-api-ws.demo.kalshi.co"}
+WS_PATH = "/trade-api/ws/v2"
 
 _T = r"[A-Za-z0-9_.-]+"
 # read 权限也能读到余额、仓位与订单，所以除主机外还限制路径。响应会落盘，此处只放公开数据。
@@ -55,6 +57,11 @@ class Endpoint:
         if self.environment == "synthetic":
             return http.client.HTTPConnection("127.0.0.1", self.loopback_port, timeout=timeout)
         return http.client.HTTPSConnection(HOSTS[self.environment], timeout=timeout, context=ssl.create_default_context())
+
+    def websocket_url(self) -> str:
+        if self.environment == "synthetic":
+            return f"ws://127.0.0.1:{int(self.loopback_port)}{WS_PATH}"
+        return f"wss://{WS_HOSTS[self.environment]}{WS_PATH}"
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,13 @@ class ReadClient:
             raise ScopeRefused("无法取得权限证明") from None
         require_read_only(payload, subject[0].key_id)
         self._proof = subject  # 之后更换签名身份或端点，证明即失效
+
+    def websocket(self) -> tuple[str, dict]:
+        """行情 WebSocket 的地址与签名头。签名有时效，每次建连都要重新调用；权限未经证明时拒绝。"""
+        signer, endpoint = self.signer, self.endpoint
+        if signer is None or self._proof != (signer, endpoint):
+            raise RequestRefused("密钥权限尚未证明，不建立认证连接")
+        return endpoint.websocket_url(), signer.headers(WS_PATH)
 
     def _get(self, path: str, params: dict | None, signer: Signer | None, endpoint: Endpoint) -> Response:
         params = {k: v for k, v in (params or {}).items() if v is not None}

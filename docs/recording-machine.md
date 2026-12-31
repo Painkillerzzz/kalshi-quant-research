@@ -1,0 +1,144 @@
+# 录制机器部署
+
+适用于一台常驻的 Linux 主机或 Apple 芯片的 Mac。云端开发容器不能用于录制：不支持 WebSocket，且会被回收。
+
+录制程序只读：只请求公开目录与盘口，只发送行情订阅命令，没有下单能力。启动时先核对密钥权限，不是恰好 `read` 就拒绝运行。
+
+## 选哪种机器
+
+| | 常驻 Linux | Mac |
+|---|---|---|
+| 睡眠 | 无 | 程序运行时阻止空闲睡眠；**合盖仍会睡眠**，笔记本须开盖并接电源 |
+| 重启后自动恢复 | 是 | 登录后才恢复；开启 FileVault 时须人工登录 |
+| 断电时的落盘保证 | `fsync` | `F_FULLFSYNC`，程序已自动使用 |
+| 适合 | 24 小时试录与长期录制 | 开盖接电的试录；长期录制以台式机为宜 |
+
+睡眠、断网、重启期间的行情无法补回，报告会如实列为缺口。Intel 芯片的 Mac 没有现成的 `cryptography` 安装包，不在支持范围。
+
+## 1. 安装
+
+需要 Python 3.13 与 git。Mac 可用 `brew install python@3.13`。
+
+```bash
+git clone https://github.com/Painkillerzzz/kalshi-quant-research.git ~/kqr && cd ~/kqr
+git checkout g1/auth-recording   # 合并到 master 之后省略此行
+python3.13 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements.txt
+```
+
+本机时钟须自动校时，误差超过 30 秒时交易所会拒绝签名。
+
+## 2. 放置密钥
+
+在 Kalshi 账户的 API 密钥页面新建一把**只含 `read` 权限**的密钥。接口在不指定权限时默认同时授予 `write`，所以必须明确只选读取；已有的读写密钥不能用，须另建。
+
+密钥只放在这台机器上。不要发到聊天、邮件或网盘，也不要放进代码仓库。Mac 上不要放在“桌面”“文稿”，它们可能同步到 iCloud。
+
+```bash
+mkdir -m 700 ~/.kqr-key
+install -m 600 <下载的私钥文件> ~/.kqr-key/private_key.pem && rm <下载的私钥文件>
+(umask 077; cat > ~/.kqr-key/key_id)   # 粘贴密钥标识，回车，再按 Ctrl-D
+```
+
+目录须为 700，文件须为 600，否则程序拒绝读取。支持 Ed25519 与 2048 位以上的 RSA，不支持带口令的私钥。
+
+## 3. 配置与自检
+
+示例见 [examples/live.json](../examples/live.json)，复制到仓库之外再改。`series` 为要录制的系列，`copies` 为每个事件的冗余连接数。
+
+```bash
+mkdir -p ~/kqr-data && cp examples/live.json ~/kqr-data/live.json
+PYTHONPATH=src .venv/bin/python -m kqr.ingest.live --environment prod \
+  --config ~/kqr-data/live.json --key-dir ~/.kqr-key --data-dir ~/kqr-data/market --check
+```
+
+依次显示“密钥权限：恰为 read”“行情连接：握手成功”与各系列此刻应录的数量，即可开始。自检不写任何数据。输出不含密钥，可以转述。
+
+## 4. 常驻运行
+
+### Linux（systemd 用户服务）
+
+写入 `~/.config/systemd/user/kqr-live.service`：
+
+```ini
+[Unit]
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/kqr
+Environment=PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/kqr/.venv/bin/python -m kqr.ingest.live --environment prod --config %h/kqr-data/live.json --key-dir %h/.kqr-key --data-dir %h/kqr-data/market
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now kqr-live
+loginctl enable-linger          # 退出登录后继续运行
+journalctl --user -u kqr-live -f
+systemctl --user stop kqr-live  # 正常停止，会封段
+```
+
+### Mac（launchd）
+
+写入 `~/Library/LaunchAgents/local.kqr.live.plist`，launchd 不识别 `~`，因此用占位路径，由下面的 `sed` 换成实际目录：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.kqr.live</string>
+  <key>WorkingDirectory</key><string>/Users/USER/kqr</string>
+  <key>EnvironmentVariables</key><dict><key>PYTHONPATH</key><string>src</string><key>PYTHONDONTWRITEBYTECODE</key><string>1</string></dict>
+  <key>ProgramArguments</key><array>
+    <string>/Users/USER/kqr/.venv/bin/python</string><string>-m</string><string>kqr.ingest.live</string>
+    <string>--environment</string><string>prod</string>
+    <string>--config</string><string>/Users/USER/kqr-data/live.json</string>
+    <string>--key-dir</string><string>/Users/USER/.kqr-key</string>
+    <string>--data-dir</string><string>/Users/USER/kqr-data/market</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>/Users/USER/kqr-data/live.log</string>
+  <key>StandardErrorPath</key><string>/Users/USER/kqr-data/live.log</string>
+</dict></plist>
+```
+
+```bash
+sed -i '' "s#/Users/USER#$HOME#g" ~/Library/LaunchAgents/local.kqr.live.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kqr.live.plist
+tail -f ~/kqr-data/live.log
+launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
+```
+
+`ProcessType` 设为 `Interactive`，避免系统把后台任务降速。
+
+## 5. 运行中
+
+日志只在有事时出现，每行一个 JSON：
+
+| `alert` | 含义 | 处理 |
+|---|---|---|
+| `capture_interrupted` / `capture_resumed` | 一路连续 5 次未恢复；之后恢复 | 持续不恢复时查网络 |
+| `capture_stopped` | 一路停采，其余继续；默认 5 分钟后重试 | 按 `reason` 处理。401、403 先查密钥是否被撤销、时钟是否准确 |
+| `discovery_failed` | 一次目录查询失败，现有各路不受影响 | 持续出现时查网络；期间不会接上新合约 |
+| 进程退出（`录制中止`） | 写盘失败或权限失效等 | 先查磁盘空间，再看原因 |
+
+日志只写到本机，目前不会主动推送提醒，试录期间须有人定时查看。
+
+天气采集不需要密钥，作为另一个服务运行，数据目录必须分开，命令见 [README](../README.md)。
+
+备份可在录制期间进行，目标应在另一块磁盘：
+
+```bash
+PYTHONPATH=src .venv/bin/python -c "import sys; from pathlib import Path; from kqr.ingest.backup import backup; backup(Path(sys.argv[1]), Path(sys.argv[2]))" ~/kqr-data/market <备份目录>
+```
+
+原始数据只留在所有者控制的机器上，不上传仓库，不转交第三方。录制期间最好不要用同一账户交易：账户自己的订单引起盘口变化时，交易所会在推送中附带订单标识，它会随原文落盘。

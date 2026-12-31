@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 from kqr.core.canonical import sha256
+from kqr.core.durable import sync
 
 FORMAT = "raw-segment/1"  # 已冻结，不兼容的变更须换版本。/0 为早期试验格式，明确拒读
 
@@ -63,7 +64,7 @@ def _dump(record: dict) -> bytes:
 def _fsync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(fd)
+        sync(fd)
     finally:
         os.close(fd)
 
@@ -110,10 +111,13 @@ class SegmentStore:
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
         self._file = None
         self.failed = False
+        self._synced = float("-inf")
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA fullfsync=ON")  # 以下两项只在 macOS 起作用，含义同 core/durable.py
+            self.db.execute("PRAGMA checkpoint_fullfsync=ON")
             self.db.executescript(SCHEMA)
             self._clear_temporaries()
             self.rebuild_manifest()
@@ -160,17 +164,21 @@ class SegmentStore:
             raise StoreFailed(f"对象 {name[:12]} 摘要不符")
         return data
 
-    def flush(self) -> None:
-        """返回后，此前 append 的记录不会因进程或主机重启而丢失。"""
-        if self._file is None:
+    def flush(self, *, unless_within_s: float = 0.0) -> None:
+        """返回后，此前 append 的记录不会因进程或主机重启而丢失。
+
+        unless_within_s 供多路定时刷盘共用：该时长内已刷过则跳过。各路都按同一间隔调用时，最长未落盘时间不超过间隔的两倍。
+        """
+        if self._file is None or unless_within_s and time.monotonic() - self._synced < unless_within_s:
             return
 
-        def sync():
+        def push():
             self._file.flush()
             self._fault("before_fsync")
-            os.fsync(self._file.fileno())
+            sync(self._file.fileno())
 
-        self._guard(sync)
+        self._guard(push)
+        self._synced = time.monotonic()
         self._fault("after_fsync")
 
     def seal(self, checkpoints: dict | None = None) -> str | None:
@@ -261,7 +269,7 @@ class SegmentStore:
         with open(tmp, "xb") as f:
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())
+            sync(f.fileno())
         os.chmod(tmp, 0o444)
         self._fault("before_rename")
         os.replace(tmp, target)

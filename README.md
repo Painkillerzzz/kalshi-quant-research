@@ -58,6 +58,10 @@ PYTHONPATH=src .venv/bin/python -m kqr.external --environment prod --config exam
 
 常驻运行，重启后自动续上；加 `--once` 只执行一次。目录须与盘口录制分开。
 
+## 录制行情
+
+需要只读密钥与常驻机器，步骤见 [docs/recording-machine.md](docs/recording-machine.md)。
+
 ## 使用边界
 
 仓库公开，只接受代码、工程规范与合成夹具，不接受真实行情样本、凭据或账户信息。规则见 [AGENTS.md](AGENTS.md)。本仓库未授予开源许可，非投资建议。

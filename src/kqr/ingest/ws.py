@@ -1,21 +1,24 @@
 """WebSocket 录制。先落原始帧，再更新连续性状态。
 
-认证连接尚未实现：生产与 Demo 的行情频道需要密钥，因此本模块目前只接受本机模拟服务器。
+生产与 Demo 必须给出已证明只读的客户端；地址与签名都由它产生，本模块不接触密钥。
+只发送 subscribe 与 update_subscription 两种命令，没有任何交易命令。
 """
 
 import asyncio
 import json
+import logging
 import random
+import ssl
 import sys
 import time
 import uuid
 from collections.abc import Callable
 
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
 from kqr.core.canonical import loads
-from kqr.ingest.rest import RequestRefused
+from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
 from kqr.standard.continuity import Continuity
 
@@ -27,9 +30,12 @@ class _NoRedirect(connect):
         return exc
 
 
-def synthetic_url(port: int) -> str:
-    return f"ws://127.0.0.1:{int(port)}/trade-api/ws/v2"
+# websockets 在 DEBUG 级别会记下握手请求头，其中有签名。固定级别，不受全局日志配置影响
+_quiet = logging.getLogger("kqr.ws")
+_quiet.setLevel(logging.WARNING)
 
+MAX_RETRY_AFTER_S = 900.0
+NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断线都打扰
 
 # 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
 TRANSIENT = {1, 10, 18, 25, 27}
@@ -45,18 +51,38 @@ class _EndSession(Exception):
         self.stop = stop
 
 
+def _refused(e: InvalidStatus) -> tuple[_EndSession | None, float]:
+    """握手被拒。限流与服务端故障按要求等待后重试；重定向立即停采；其余（含 401、403）计入协议失败，达到上限停采。"""
+    status = e.response.status_code
+    if status == 429 or status >= 500:
+        try:
+            asked = float(e.response.headers.get("Retry-After") or 0)
+        except ValueError:
+            asked = 0.0
+        return None, min(max(asked, 0.0), MAX_RETRY_AFTER_S) if asked == asked else 0.0
+    hint = "，请核对密钥是否仍有效、本机时钟误差是否在 30 秒内" if status in (401, 403) else ""
+    return _EndSession(f"handshake_{status}{hint}", stop=300 <= status < 400), 0.0
+
+
 class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
-    def __init__(self, store: SegmentStore, markets: list[str], *, port: int, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
+    def __init__(self, store: SegmentStore, markets: list[str], *, port: int | None = None, client: ReadClient | None = None, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
                  max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, subscription_id: str):
         """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。"""
         if not isinstance(subscription_id, str) or not subscription_id.strip() or subscription_id != subscription_id.strip():
             raise ValueError("逻辑订阅标识须为非空白字符串，首尾不含空白")
-        if store.environment != "synthetic":
-            raise RequestRefused("认证录制尚未实现，拒绝以公开模式冒充")
+        if (port is None) == (client is None):
+            raise ValueError("port 与 client 必须恰好给出一个")
+        if client is None and store.environment != "synthetic":
+            raise RequestRefused("行情频道需要认证，拒绝以公开模式冒充")
+        if client is not None:
+            if client.endpoint.environment != store.environment:
+                raise ValueError("客户端与存储的环境不一致")
+            client.websocket()  # 权限未证明时在启动前就拒绝
         self.subscription_id = subscription_id
-        self.store, self.markets, self.url, self.clock = store, markets, synthetic_url(port), clock
+        self.store, self.markets, self.clock = store, markets, clock
+        self.client, self._loopback = client, None if port is None else Endpoint("synthetic", port).websocket_url()
         self.flush_interval_s, self.ack_timeout_s, self.snapshot_timeout_s = flush_interval_s, ack_timeout_s, snapshot_timeout_s
         self.max_snapshot_requests, self.max_protocol_failures = max_snapshot_requests, max_protocol_failures
         self.snapshot_interval_s, self.close_timeout_s = snapshot_interval_s, close_timeout_s
@@ -84,14 +110,19 @@ class Recorder:
             self.store.claims.discard(self.subscription_id)
 
     async def _run(self, max_connections: int | None) -> None:
-        failures = protocol_failures = n = 0
+        failures = protocol_failures = noticed = n = 0
         while max_connections is None or n < max_connections:
             n += 1
             self._recovered = False
-            ended = None
+            ended, wait_s = None, 0.0
+            url, headers = self.client.websocket() if self.client else (self._loopback, None)
             try:
-                async with _NoRedirect(self.url, proxy=None, max_size=32 * 2**20, open_timeout=10, close_timeout=self.close_timeout_s) as ws:
+                async with _NoRedirect(url, additional_headers=headers, logger=_quiet, proxy=None, max_size=32 * 2**20, open_timeout=10, close_timeout=self.close_timeout_s) as ws:
                     ended = await self._session(ws)
+            except ssl.SSLCertVerificationError:
+                ended = _EndSession("certificate_rejected", stop=True)
+            except InvalidStatus as e:
+                ended, wait_s = _refused(e)
             except (OSError, WebSocketException, TimeoutError):
                 pass  # 断线原因已记入 ws_close；建连失败时缺口本来就开着
             self.store.seal()
@@ -100,8 +131,13 @@ class Recorder:
             protocol_failures = 0 if self._recovered else protocol_failures + (ended is not None)
             if ended and (ended.stop or protocol_failures >= self.max_protocol_failures):
                 raise CaptureStopped(f"停止录制：{ended}，连续协议失败 {protocol_failures} 次")
+            if failures == NOTICE_AFTER:
+                _notice("capture_interrupted", self.subscription_id, f"连续 {failures} 次未能恢复，仍在重试；{ended or '无法建立或保持连接'}")
+            elif failures == 0 and noticed >= NOTICE_AFTER:
+                _notice("capture_resumed", self.subscription_id, "已恢复")
+            noticed = failures
             if max_connections is None or n < max_connections:
-                await asyncio.sleep(self._backoff(failures))
+                await asyncio.sleep(max(wait_s, self._backoff(failures)))
 
     async def _send(self, ws, cmd: str, params: dict) -> int:
         self._command += 1
@@ -148,7 +184,7 @@ class Recorder:
                 self._answer(text, pending, connection)
             # 以下检查不依赖是否有帧到达：其他频道持续推送时同样生效
             if now() - flushed >= self.flush_interval_s:
-                self.store.flush()
+                self.store.flush(unless_within_s=self.flush_interval_s)
                 flushed = now()
             for command, (channel, deadline) in list(pending.items()):
                 if now() > deadline:
@@ -221,11 +257,16 @@ class Recorder:
         self._record("ws_event", connection, event="channel_degraded", channel=channel, reason=why)
 
 
+def _notice(alert: str, name: str, reason: str) -> None:
+    row = {"alert": alert, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "subscription_id": name, "reason": reason}
+    print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
 def _announce(name: str, error: BaseException) -> None:
-    print(json.dumps({"alert": "capture_stopped", "subscription_id": name, "reason": f"{type(error).__name__}: {error}"}, ensure_ascii=False), file=sys.stderr, flush=True)
+    _notice("capture_stopped", name, f"{type(error).__name__}: {error}")
 
 
-async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, port: int, max_connections: int | None = None, on_stop: Callable[[str, BaseException], None] = _announce, **options) -> None:
+async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, port: int | None = None, client: ReadClient | None = None, max_connections: int | None = None, on_stop: Callable[[str, BaseException], None] = _announce, **options) -> None:
     """多路录制入口。jobs 为 (逻辑订阅标识, 市场)；同一任务重启须沿用标识，冗余录制须另起标识。
 
     任一路停采不影响其余各路：停采后即在独立线程中调用 on_stop(标识, 原因)，不等其余各路；全部结束后再报错。
@@ -234,7 +275,7 @@ async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, 
     names = [name for name, _ in jobs]
     if len(set(names)) != len(names):
         raise ValueError("逻辑订阅标识重复")
-    recorders = [Recorder(store, markets, port=port, subscription_id=name, **options) for name, markets in jobs]
+    recorders = [Recorder(store, markets, port=port, client=client, subscription_id=name, **options) for name, markets in jobs]
 
     async def watched(name: str, recorder: Recorder) -> None:
         try:
@@ -244,7 +285,7 @@ async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, 
                 await asyncio.to_thread(on_stop, name, e)
             except Exception as failed:
                 _announce(name, e)
-                print(json.dumps({"alert": "on_stop_failed", "subscription_id": name, "reason": f"{type(failed).__name__}: {failed}"}, ensure_ascii=False), file=sys.stderr, flush=True)
+                _notice("on_stop_failed", name, f"{type(failed).__name__}: {failed}")
             raise
 
     results = await asyncio.gather(*(watched(n, r) for n, r in zip(names, recorders)), return_exceptions=True)

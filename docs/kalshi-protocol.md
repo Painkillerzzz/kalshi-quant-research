@@ -18,10 +18,13 @@
 |---|---|---|
 | 生产读取 | `external-api-read.kalshi.com` | 实测 |
 | 生产 WebSocket | `external-api-ws.kalshi.com` | 文档，需认证 |
+| Demo WebSocket | `external-api-ws.demo.kalshi.co` | 文档，需认证 |
 | 生产交易 | `external-api.kalshi.com` | 本项目 G6 前不访问 |
 | Demo 读取 | `external-api-read.demo.kalshi.co` | 文档 |
 
 **2027-01-14 03:00 ET 起，`external-api.kalshi.com` 停止接受 `GET`**，返回 `410 read_endpoint_moved`。Demo 已于 2026-12-28 切换。OpenAPI 的默认 server 仍是交易主机，按默认值生成的客户端届时会全部读取失败。本项目一律使用读取主机。（[依据](https://docs.kalshi.com/getting_started/api_environments.md)）
+
+WebSocket 握手须带签名头。签名文本为毫秒时间戳、`GET`、`/trade-api/ws/v2` 直接相连，用 Ed25519，或 RSA-PSS（SHA-256，盐长 32）；与服务端时钟相差不得超过 30 秒。基础档每个用户至多 200 条并发连接。握手返回 429 时须退避。（[依据](https://docs.kalshi.com/getting_started/quick_start_websockets.md)）
 
 ## 3. 能力矩阵
 

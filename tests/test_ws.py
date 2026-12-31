@@ -401,7 +401,7 @@ def test_a6_ws_redirect_refused(tmp_path):
         async def go():
             async with serve(lambda ws: None, "127.0.0.1", 0, process_request=redirect) as srv:
                 s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1])
-                with s:
+                with s, pytest.raises(CaptureStopped, match="handshake_302"):
                     await asyncio.wait_for(r.run(max_connections=1), 10)
 
         asyncio.run(go())
