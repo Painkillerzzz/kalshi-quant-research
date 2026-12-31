@@ -22,7 +22,13 @@ def make(daily, *, orders=(), hold=6 * H, cost=10 * M):
         pts.append(EquityPoint(d * D + 12 * H, eq, eq, 0))
         if x:
             pos.append(PositionOutcome(f"M{d}", f"G{d}", d * D + 12 * H - hold, d * D + 12 * H, cost, x))
-    return TradingRun("digest", 0, len(daily) * D, tuple(pts), tuple(pos), tuple(orders))
+    return TradingRun("digest", 0, len(daily) * D, tuple(pts), tuple(pos), tuple(orders), ())
+
+
+def order(name, requested, filled, visible, *, market=None, book_id=None, reason=None, side="yes"):
+    """visible 为各档，或只有一档时的数量；默认各意图在不同市场。"""
+    levels = visible if visible is None or isinstance(visible, tuple) else ((5000, visible),) if visible else ()
+    return OrderOutcome(name, market or name, side, book_id or f"b-{name}" if levels else None, requested, filled, levels, reason)
 
 
 def ev(run, **kw):
@@ -70,10 +76,10 @@ def test_positions_must_reconcile_with_equity():
 
 
 def test_fill_rate_and_capacity():
-    orders = (OrderOutcome("a", 400, 200, 1000, None), OrderOutcome("b", 100, 0, 0, "book_invalid"), OrderOutcome("c", 100, 100, 100, None))
+    orders = (order("a", 400, 200, 1000, reason="depth"), order("b", 100, 0, 0, reason="book_invalid"), order("c", 100, 100, 100))
     r = ev(make([M, M], orders=orders))
     assert r.fill_rate == pytest.approx(0.5)
-    assert r.unfilled == {"book_invalid": 1}
+    assert r.unfilled == {"book_invalid": 1, "depth": 1}
     assert r.max_participation == 1.0
     assert r.capacity_e2 == 550
 
@@ -125,7 +131,7 @@ def test_ledger_exports_must_be_exact_integers(bad):
     for build in (
         lambda: EquityPoint(0, bad, 1, 0),
         lambda: PositionOutcome("M", "G", 0, 1, 1, bad),
-        lambda: OrderOutcome("a", 1, bad, 1, None),
+        lambda: order("a", 1, bad, 1),
     ):
         with pytest.raises(ValueError):
             build()
@@ -135,11 +141,40 @@ def test_ledger_exports_must_be_exact_integers(bad):
 def test_fills_beyond_visible_depth_are_refused(filled, available):
     """G5-EVAL-03：吃单撮合受可见深度限制，超出即数据有误。"""
     with pytest.raises(ValueError, match="深度"):
-        OrderOutcome("a", 200, filled, available, None)
+        order("a", 200, filled, available)
 
 
 def test_fills_without_a_depth_limit_are_marked_as_not_estimable():
-    orders = (OrderOutcome("a", 100, 50, None, None), OrderOutcome("b", 100, 20, 100, None))
+    orders = (order("a", 100, 50, None), order("b", 100, 20, 100))
     r = ev(make([M, M], orders=orders))
     assert (r.depth_unknown, r.max_participation, r.capacity_e2) == (1, None, None)
     assert r.fill_rate == pytest.approx(0.35)
+
+
+def test_two_intents_cannot_both_use_the_same_depth():
+    """G5-EVAL-04：各自都不超出可见的 100，合计 160 超出。"""
+    same = dict(market="M", book_id="b")
+    with pytest.raises(ValueError, match="合计成交 160"):
+        make([M, M], orders=(order("a", 100, 80, 100, **same), order("b", 100, 80, 100, **same)))
+    r = ev(make([M, M], orders=(order("a", 100, 80, 100, **same), order("b", 100, 20, 100, **same))))
+    assert (r.max_participation, r.capacity_e2) == (1.0, 50)
+
+
+def test_opposite_sides_and_later_books_are_separate_depth():
+    orders = (order("a", 100, 100, 100, market="M", book_id="b1"), order("b", 100, 100, 100, market="M", book_id="b1", side="no"), order("c", 100, 100, 100, market="M", book_id="b2"))
+    assert ev(make([M, M], orders=orders)).max_participation == 1.0
+
+
+def test_capacity_counts_each_price_level_once():
+    """同一价位两次所见 100 与 300，另有一次多看到一档 40：按 300 与 40 各计一次。"""
+    levels = [((5000, 100),), ((5000, 300),), ((5000, 200), (5100, 40))]
+    orders = [order(f"o{i}", 100, 10, x, market="M", book_id=f"b{i}") for i, x in enumerate(levels)]
+    assert ev(make([M, M], orders=orders)).capacity_e2 == 150 + 20
+
+
+def test_issues_withhold_the_lower_bound_but_keep_the_losses():
+    rng = random.Random(1)
+    run = make([int(rng.gauss(2, 1) * M) for _ in range(60)])
+    clean, flawed = metrics(ev(run)), metrics(ev(dataclasses.replace(run, issues=("scenario_fee: x",))))
+    assert clean.keys() - flawed.keys() == {"net_daily_mean_lower_e6"}
+    assert flawed["worst_loss_e6"] == clean["worst_loss_e6"]
