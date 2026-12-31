@@ -53,7 +53,7 @@ def world(day, rng):
         seen.append(inp.Obs(t, f"{(f - 32) * 5 / 9:.1f}", t + H // 10, "V1", str(t)))
     top = round(max(predicted(t) + error(t) for t in range(start, end, H // 4)))
     final = top + (rng.choice((-1, 1)) if rng.random() < MISMATCH else 0)
-    return run, seen, mdl.Label(day, str(final), False, end + 10 * H, "SYN"), high
+    return run, seen, mdl.Label(day, str(final), False, end + 10 * H, "SYN", "V1", day.isoformat()), high
 
 
 def ladder(centre):

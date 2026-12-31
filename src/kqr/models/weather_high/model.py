@@ -173,8 +173,10 @@ class Label:
     day: date
     value: str | None  # 原文，出现过区间文本
     scalar: bool
-    known_at_ns: int
+    known_at_ns: int  # V3 时为假定的时刻
     regime: str
+    tier: str
+    evidence_id: str
 
     @property
     def kind(self) -> str:
@@ -219,28 +221,39 @@ class Outcome:
     tier: str
 
 
-def sample(f: Features, observations: Iterable[Obs], label: Label, *, max_obs_gap_ns: int = 75 * 60 * 10**9) -> Sample | None:
+def rest_high(f: Features, observations: Iterable[Obs], label: Label, *, max_obs_gap_ns: int = 75 * 60 * 10**9) -> tuple[int, Source] | None:
+    """决策之后至气候日结束的观测最高及其依据。观测不全时为空。"""
+    end = f.decision_ns - f.decision_ns % HOUR + (24 - f.slot_h) * HOUR  # 气候日边界总在整点
+    rows = _readings((o for o in observations if o.observed_at_ns > f.decision_ns), f.decision_ns, end, label.known_at_ns)
+    if isinstance(rows, Absent) or not _dense([o.observed_at_ns for o in rows], f.decision_ns, end, max_obs_gap_ns):
+        return None
+    return max(round(to_f(o.temperature_c, "degC")) for o in rows), _source("rest_high", rows)
+
+
+def day_floor(station: Station, label: Label, observations: Iterable[Obs]) -> tuple[int, Source] | None:
+    """标签公布时可见的全天观测最高的最低可能值。观测不全时为空。"""
+    _, end = climate_day(station, label.day)
+    f = features(station, label.day, label.regime, max(label.known_at_ns, end), [], observations)
+    return None if isinstance(f, Absent) else (f.floor, f.sources[0])
+
+
+def sample(f: Features, observations: Iterable[Obs], label: Label) -> Sample | None:
     """开始前以交易所最终值为目标。进行中以剩余时段的观测最高为目标，因为全天最高可能早已出现。"""
     if f.phase == "after" or label.whole is None or (label.day, label.regime) != (f.day, f.regime):
         return None
     if f.phase == "before":
-        target, known, tier = label.whole, label.known_at_ns, f.tier
+        target, known, tier = label.whole, label.known_at_ns, max(f.tier, label.tier)
+    elif found := rest_high(f, observations, label):
+        target, known, tier = found[0], found[1].at_ns, max(f.tier, found[1].tier)
     else:
-        end = f.decision_ns - f.decision_ns % HOUR + (24 - f.slot_h) * HOUR  # 气候日边界总在整点
-        rows = [o for o in observations if f.decision_ns < o.observed_at_ns < end and o.available_at_ns is not None]
-        rows = _readings(rows, f.decision_ns, end, label.known_at_ns)
-        if isinstance(rows, Absent) or not _dense([o.observed_at_ns for o in rows], f.decision_ns, end, max_obs_gap_ns):
-            return None
-        target = max(round(to_f(o.temperature_c, "degC")) for o in rows)
-        known, tier = max(o.available_at_ns for o in rows), max(f.tier, *(o.tier for o in rows))
+        return None
     return Sample(f.station, f.regime, f.day, f.slot_h, f.lead_h, target - f.rest_f, f.error_f, known, tier)
 
 
 def outcome(station: Station, label: Label, observations: Iterable[Obs]) -> Outcome:
-    start, end = climate_day(station, label.day)
-    f = features(station, label.day, label.regime, max(label.known_at_ns, end), [], observations)
-    seen = isinstance(f, Features) and label.whole is not None
-    return Outcome(station.code, label.regime, label.day, label.whole - f.floor if seen else None, label.kind, label.known_at_ns, f.tier if seen else "V1")
+    found = day_floor(station, label, observations) if label.whole is not None else None
+    excess, tier = (label.whole - found[0], max(label.tier, found[1].tier)) if found else (None, label.tier)
+    return Outcome(station.code, label.regime, label.day, excess, label.kind, label.known_at_ns, tier)
 
 
 # ---- 概率 ----

@@ -245,8 +245,8 @@ def test_run_from_contract_record():
 # ---- 训练样本 ----
 
 
-def label(day, value, known=None, regime="W3", scalar=False):
-    return mdl.Label(day, value, scalar, climate_day(NY, day)[1] + 10 * H if known is None else known, regime)
+def label(day, value, known=None, regime="W3", scalar=False, tier="V1"):
+    return mdl.Label(day, value, scalar, climate_day(NY, day)[1] + 10 * H if known is None else known, regime, tier, f"label-{day}")
 
 
 def test_before_the_day_the_target_is_the_exchange_value():
@@ -481,7 +481,7 @@ def test_interface_gives_the_same_numbers_as_the_core(kind, where):
 def test_absence_becomes_an_abstention_with_its_reason():
     s, o = past()
     m = adapter.Model(mdl.ROLLING, PARAMS, NY, "W3", START - 2 * H, s, o)
-    assert m.predict(ask(mdl.Absent("no_visible_run"), decision=START - 2 * H)) == api.Abstention("no_visible_run")
+    assert m.predict(ask(mdl.Absent("no_visible_run"), decision=START - 2 * H)) .reason == "no_visible_run"
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
     assert m.predict(ask(f, TERMS[1:])).reason == "buckets_not_a_partition"
     assert m.predict(ask(f, tuple(replace(t, strike_unit="degC") for t in TERMS))).reason == "unit_not_supported"
@@ -517,3 +517,79 @@ def test_unproven_inputs_make_request_and_model_exploratory():
     assert not ask(proven).exploratory
     with pytest.raises(ValueError):
         m.predict(ask(proven)).check(ask(proven))
+
+
+def test_unproven_label_makes_the_sample_unproven():
+    f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
+    lab = label(DAY, "43", tier="V3")
+    assert mdl.sample(f, [], lab).tier == mdl.outcome(NY, lab, []).tier == mdl.outcome(NY, lab, hourly(START, END)).tier == "V3"
+
+
+FIT = {"kind": "nowcast", "window_days": "365", "shrink": "20", "prior_sd_f": "6", "min_samples": "20", "regimes": "W3", "confidence": "0.9"}
+
+
+def lessons(slot, n=40, tier="V1"):
+    """同一批站日的两种表示：接口的训练样本，与直接由原始事实得到的核心样本。"""
+    examples, samples, outcomes = [], [], []
+    for i in range(1, n + 1):
+        day = DAY - timedelta(days=i)
+        start, end = climate_day(NY, day)
+        d = start + slot * H
+        r = run(start - 5 * H, None if tier == "V3" else start - 3 * H, lambda t, i=i: 40.0 + i % 3, tier=tier)
+        noon = start + 12 * H
+        seen = hourly(start, noon, "4.4") + hourly(noon, end, "6.1")
+        f = mdl.features(NY, day, "W3", d, [r], seen, assumed_delay_ns=2 * H)
+        lab = label(day, None if i == 5 else "47.5" if i == 6 else str(43 + i % 2), scalar=i == 5)
+        req = ask(f, day=day)
+        labels = tuple(api.Label(t, "scalar" if lab.scalar else "no", lab.evidence_id, "V1", lab.known_at_ns) for t in sorted(req.tickers))
+        examples.append(api.TrainingExample(req, labels, f"KNYC/{day}", adapter.targets(NY, f, seen, lab)))
+        samples.append(mdl.sample(f, seen, lab))
+        outcomes.append(mdl.outcome(NY, lab, seen))
+    return examples, [s for s in samples if s], outcomes
+
+
+@pytest.mark.parametrize("slot", [-3, 12])
+def test_training_through_the_interface_equals_training_from_facts(slot):
+    examples, samples, outcomes = lessons(slot)
+    d = START + slot * H
+    f = feats(d, [run(START - 5 * H, START - 3 * H)], hourly(START, d))
+    a = adapter.Trainer(NY, "W3").fit(examples, fit_time_ns=d, params=FIT, seed=0)
+    b = adapter.Model(mdl.NOWCAST, PARAMS, NY, "W3", d, samples, outcomes)
+    p, q = a.predict(ask(f)), b.predict(ask(f))
+    p.check(ask(f))
+    assert [s.probability for s in p.states] == [s.probability for s in q.states] and p.intervals == q.intervals
+    assert a.card.fit_time_ns == d and not a.card.exploratory
+
+
+def test_two_decision_times_of_one_day_count_as_one_outcome():
+    early, late = lessons(-3)[0], lessons(12)[0]
+    d = START + 12 * H
+    f = feats(d, [run(START - 5 * H, START - 3 * H)], hourly(START, d))
+    fit = adapter.Trainer(NY, "W3").fit
+    a, b = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late))
+    assert a.states == b.states
+
+
+def test_training_refuses_foreign_samples_and_unknown_parameters():
+    examples = lessons(-3, n=1)[0]
+    with pytest.raises(ValueError):
+        adapter.Trainer(CHI, "W3").fit(examples, fit_time_ns=START, params=FIT, seed=0)
+    for bad in ({**FIT, "extra": "1"}, {k: v for k, v in FIT.items() if k != "shrink"}, {**FIT, "kind": "other"}):
+        with pytest.raises(ValueError):
+            adapter.Trainer(NY, "W3").fit(examples, fit_time_ns=START, params=bad, seed=0)
+
+
+def test_training_on_unproven_runs_marks_the_model_exploratory():
+    m = adapter.Trainer(NY, "W3").fit(lessons(-3, tier="V3")[0], fit_time_ns=START - 3 * H, params=FIT, seed=0)
+    assert m.card.exploratory
+
+
+def test_decisions_after_the_day_train_alone_and_together_with_earlier_ones():
+    """日后决策时全天观测已在特征里，不能再作为训练目标，但仍是结算差的依据。"""
+    late, early = lessons(25)[0], lessons(12)[0]
+    assert all(t.name == "final_value" for x in late for t in x.targets)
+    d = START + 25 * H
+    f = feats(d, [], hourly(START, END))
+    fit = adapter.Trainer(NY, "W3").fit
+    a, b, c = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late, late + early))
+    assert a.states == b.states == c.states
