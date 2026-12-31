@@ -291,14 +291,29 @@ def test_lost_reports_are_an_issue_not_a_missing_order():
     assert run.issues == ("order_not_final: a",)
 
 
-def test_weak_evidence_and_unmodeled_makers_cannot_be_certified():
+def resting(until):
     w = World(grade=lambda t, at: Grade.B, gtc="rest")
     w.show(H)
-    w.order("a", 2 * H, limit=4500, tif="gtc", until=2 * D)
+    w.order("a", 2 * H, limit=4500, tif="gtc", until=until)
     w.show(3 * H, asks=((4500, 100),))
+    return w
+
+
+def test_weak_evidence_and_unmodeled_makers_cannot_be_certified():
+    """挂单没有新行情也按时到期：有效期含末刻，其后一纳秒恰为评估终点，终结仍在时段内。"""
+    w = resting(2 * D - 1)
     run = w.export()
-    assert set(run.issues) == {"evidence_below_c: a", "maker_unmodeled: a", "order_not_final: a"}
+    assert [(f.reason, at) for f, at in w.go()[3] if isinstance(f, OrderClosed)] == [("expired", 2 * D)]
+    assert set(run.issues) == {"evidence_below_c: a", "maker_unmodeled: a"}
     assert run.orders[0].visible is None
+
+
+def test_an_order_outliving_the_period_is_refused():
+    """到期晚于评估终点一纳秒：该次回放须用更长的时段评估，不得截去终结。"""
+    w = resting(2 * D)
+    with pytest.raises(ValueError, match="终点之后"):
+        w.export()
+    assert w.export(days=3).orders[0].filled_e2 == 0
 
 
 def test_ledger_issues_reach_the_verdict_inputs():
