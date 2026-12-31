@@ -325,6 +325,9 @@ class SimVenue:
             market.due_ns = due_ns
             if due_ns is not None:
                 heapq.heappush(self._deadlines, (due_ns, ticker))
+                if len(self._deadlines) > 2 * len(self._markets) + 16:  # 过期项过半才重建，均摊为常数
+                    self._deadlines = [(m.due_ns, t) for t, m in self._markets.items() if m.due_ns is not None]
+                    heapq.heapify(self._deadlines)
 
     @staticmethod
     def _due(market: _Market, rules: MarketRules | None, at_ns: int) -> list[tuple[str, str]]:
