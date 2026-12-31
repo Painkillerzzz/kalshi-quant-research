@@ -4,13 +4,13 @@
 
 | 阶段 | 状态 | 说明 |
 |---|---|---|
-| G0 | 待审核 | PM 对 `6081314` 的结论为附条件通过；G0-01 至 G0-06 已修订，待复审 |
-| G1 | 待开始 | PM 允许并行启动 PR-02 中无凭据的段文件、REST 分页、模拟 WebSocket；数据格式冻结与连续录制须待复审 |
+| G0 | 设计已通过，未合并 | PM 对 `c265f18a4f81faf49a151a8e0f4527b28ae85574` 的结论为通过（设计阶段） |
+| G1 | 进行中 | PR-02 离线部分：PR-02 三审（`29b0156f3fad798f9b5e8a8eba1c8e9140bd20fb`）退回修改，剩余的 G1-02、G1-06 已修订，待复审。数据格式待 PM 审核后冻结；认证连接与真实录制未做 |
 | G2–G7 | 待开始 | — |
 
 - 基线：`8d617a17bcc6a851bb269f03b2ea6b1e8c02bf46`（`master`，仅 `README.md`、`AGENTS.md`、`.gitignore`）
-- 最近一次审核：`608131452c18f246b731584a14add60d59bdeff8`，附条件通过，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/1#issuecomment-8251040121)
-- 下一个可交付成果：PR-02 只读采集
+- 最近一次审核：`c265f18a4f81faf49a151a8e0f4527b28ae85574`，G0 设计通过，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/1#issuecomment-8251231908)
+- 下一个可交付成果：PR-03 质量与恢复
 
 ## 阻塞
 

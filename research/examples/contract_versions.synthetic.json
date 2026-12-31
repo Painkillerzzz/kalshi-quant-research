@@ -1,6 +1,6 @@
 [
   {
-    "definition_sha256": "f734d81d16cdfb3d2b3a83bc6c7dce795935c864aae10f4f11c4bf3656a92f44",
+    "definition_sha256": "d361932baf532d550d05c33b5a2c93db7f6c6c9cccfd6583af82dcf0b409e12c",
     "environment": "synthetic",
     "ticker": "SYN-BTC15M-A",
     "event_ticker": "SYN-BTC15M-EA",
@@ -41,7 +41,7 @@
     "terms_sha256": "9e90dcc27249abb118ae9427f6c0702950eeef142a561839b6698bb6ab9eb096"
   },
   {
-    "definition_sha256": "bbae2c56173b35ae6aad1cafe84cf92367ba63923664a0026a6a5641f3c929a1",
+    "definition_sha256": "1192b59ad9375024d81aaa3f815e814639605c4bb2a40447f0052f61c0c7ed33",
     "environment": "synthetic",
     "ticker": "SYN-BTC15M-A",
     "event_ticker": "SYN-BTC15M-EA",
@@ -82,7 +82,7 @@
     "terms_sha256": "9e90dcc27249abb118ae9427f6c0702950eeef142a561839b6698bb6ab9eb096"
   },
   {
-    "definition_sha256": "91a566a5d1138ef0fc4df5bf1d41dad66ae2ea5deda3cecc3a22791b58a99f0a",
+    "definition_sha256": "b0c63ae7d7f0cd3539279fcd12bece9eea8f135e6fbd242ce5b33ae90fcb2665",
     "environment": "synthetic",
     "ticker": "SYN-BTC15M-A",
     "event_ticker": "SYN-BTC15M-EA",
@@ -123,7 +123,7 @@
     "terms_sha256": "9e90dcc27249abb118ae9427f6c0702950eeef142a561839b6698bb6ab9eb096"
   },
   {
-    "definition_sha256": "f16f504d93e50f2d4bb051de2ecd6b6398e91ce6614e40ea13104790af2cb924",
+    "definition_sha256": "205d596bcedd37d649fcdbbbc2cb217d87e09d988c71830b10593d274f2cf184",
     "environment": "synthetic",
     "ticker": "SYN-BTC15M-B",
     "event_ticker": "SYN-BTC15M-EB",
@@ -164,7 +164,7 @@
     "terms_sha256": "9e90dcc27249abb118ae9427f6c0702950eeef142a561839b6698bb6ab9eb096"
   },
   {
-    "definition_sha256": "32faa7d71077aa2df8449eed1fb9bec752d89e2498cb3e8819d668bbe232adef",
+    "definition_sha256": "d901994cfa6a3715b65a6ccbed8749aaa0ac92978566c4004655b79fe1f37627",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-T42",
     "event_ticker": "SYN-HIGH",
@@ -195,7 +195,7 @@
     "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153"
   },
   {
-    "definition_sha256": "a5f0784789a440ca6d4009c4afc8c5642faaad3f41ec0457514efb94c7d24b1e",
+    "definition_sha256": "26fe491cff16496511afed0ee0d4bd10d889e9d2432383c9ea28209627e7e1d5",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-B42.5",
     "event_ticker": "SYN-HIGH",
@@ -226,7 +226,7 @@
     "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153"
   },
   {
-    "definition_sha256": "5e9dc56836b71170b08d96767a29acd980bf030b35d7796a0ff2ecce04ee0bb5",
+    "definition_sha256": "062ea454c9003a06c1b0ce9339cc775eadbf50df9d9724024bdac5246959ed61",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-B44.5",
     "event_ticker": "SYN-HIGH",
@@ -257,7 +257,7 @@
     "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153"
   },
   {
-    "definition_sha256": "4355acf5e73d098f9900722bd0cb5d2c6b0e9bcae19f4565b9bc65c0aa39e0b3",
+    "definition_sha256": "25885f8019f1410ac129e5525a7715fecafa16383f453233e9a761cf93bed104",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-B46.5",
     "event_ticker": "SYN-HIGH",
@@ -288,7 +288,7 @@
     "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153"
   },
   {
-    "definition_sha256": "c672db22ce3203adb3bdc02c2e29fdec4153afe23e73af2a286100ddabc047b1",
+    "definition_sha256": "9d27e23c10c96662447a953874a416d6bbd1220f6e3548c13ea673d25106f327",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-B48.5",
     "event_ticker": "SYN-HIGH",
@@ -319,7 +319,7 @@
     "terms_sha256": "b9c9375a78b361c0758c55a118a6f055bc0d7e124b0550e3c4e9c1cb778db153"
   },
   {
-    "definition_sha256": "6989f603abf11c40ee8be7df9109884133d214294c5d6350e770bd3d29c4b770",
+    "definition_sha256": "8454208bf3618bb420289c1d44a16db6330bc6424b837e5230498da9372edfbf",
     "environment": "synthetic",
     "ticker": "SYN-HIGH-T49",
     "event_ticker": "SYN-HIGH",

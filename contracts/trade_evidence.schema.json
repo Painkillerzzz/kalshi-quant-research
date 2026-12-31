@@ -6,6 +6,7 @@
     "venue",
     "environment",
     "trade_id",
+    "market_ticker",
     "transport",
     "raw_sha256",
     "raw_ref",
@@ -31,6 +32,11 @@
     "trade_id": {
       "type": "string",
       "minLength": 1
+    },
+    "market_ticker": {
+      "type": "string",
+      "minLength": 1,
+      "description": "REST 的 ticker 与 WS 的 market_ticker 归一"
     },
     "transport": {
       "enum": [

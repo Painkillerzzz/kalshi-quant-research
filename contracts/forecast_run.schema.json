@@ -10,8 +10,11 @@
     "run_id",
     "revision",
     "initialized_at_ns",
+    "plan_id",
     "required_inputs",
     "envelope_raw_sha256",
+    "recorder_instance_id",
+    "ingest_seq",
     "retrieval_mode",
     "complete_at_ns",
     "publication_evidence",
@@ -54,6 +57,11 @@
     "initialized_at_ns": {
       "type": "integer",
       "description": "UTC 纳秒"
+    },
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "取数之前写入的批次清单，见 batch_plan"
     },
     "required_inputs": {
       "type": "array",
@@ -109,6 +117,14 @@
     "envelope_raw_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
+    },
+    "recorder_instance_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+    },
+    "ingest_seq": {
+      "type": "integer",
+      "description": "与录制实例一起唯一标识一次观测；摘要只标识内容"
     },
     "retrieval_mode": {
       "enum": [
@@ -306,6 +322,22 @@
             "type": "null"
           },
           "backfilled_at_ns": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "visibility_tier": {
+            "const": "V1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "complete_at_ns": {
             "type": "integer"
           }
         }

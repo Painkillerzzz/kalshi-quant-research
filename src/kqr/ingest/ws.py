@@ -1,0 +1,199 @@
+"""WebSocket 录制。先落原始帧，再更新连续性状态。
+
+认证连接尚未实现：生产与 Demo 的行情频道需要密钥，因此本模块目前只接受本机模拟服务器。
+"""
+
+import asyncio
+import json
+import random
+import time
+import uuid
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
+from kqr.core.canonical import loads
+from kqr.ingest.rest import RequestRefused
+from kqr.ingest.segments import SegmentStore
+from kqr.standard.continuity import Continuity
+
+
+class _NoRedirect(connect):
+    """库默认跟随重定向，跨源时只剥离 Authorization 与 Cookie，不认识交易所的签名头，因此整体关掉。"""
+
+    def process_redirect(self, exc):
+        return exc
+
+
+def synthetic_url(port: int) -> str:
+    return f"ws://127.0.0.1:{int(port)}/trade-api/ws/v2"
+
+
+# 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
+TRANSIENT = {1, 10, 18, 25, 27}
+
+
+class CaptureStopped(RuntimeError):
+    """需要人工处理，录制已停止。原因也已写入段文件。"""
+
+
+class _EndSession(Exception):
+    def __init__(self, reason: str, *, stop: bool = False):
+        super().__init__(reason)
+        self.stop = stop
+
+
+class Recorder:
+    """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
+
+    def __init__(self, store: SegmentStore, markets: list[str], *, port: int, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
+                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, base_delay_s=0.5, max_delay_s=30.0, clock=time.time_ns):
+        if store.environment != "synthetic":
+            raise RequestRefused("认证录制尚未实现，拒绝以公开模式冒充")
+        self.store, self.markets, self.url, self.clock = store, markets, synthetic_url(port), clock
+        self.flush_interval_s, self.ack_timeout_s, self.snapshot_timeout_s = flush_interval_s, ack_timeout_s, snapshot_timeout_s
+        self.max_snapshot_requests, self.max_protocol_failures = max_snapshot_requests, max_protocol_failures
+        self.records_per_segment, self.base_delay_s, self.max_delay_s = records_per_segment, base_delay_s, max_delay_s
+        self.state = Continuity(markets, clock())
+        self._since_seal = 0
+        self._command = 0
+        self._recovered = False
+
+    def _record(self, kind: str, connection: str, **extra) -> None:
+        rec = self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
+        self.state.feed({**rec, "raw_ref": f"live:{rec['ingest_seq']}"})
+        self._since_seal += 1
+
+    def _backoff(self, failures: int) -> float:
+        return min(self.max_delay_s, self.base_delay_s * 2 ** min(failures, 16)) * random.uniform(0.5, 1)
+
+    async def run(self, *, max_connections: int | None = None) -> None:
+        failures = protocol_failures = n = 0
+        while max_connections is None or n < max_connections:
+            n += 1
+            self._recovered = False
+            ended = None
+            try:
+                async with _NoRedirect(self.url, proxy=None, max_size=32 * 2**20, open_timeout=10) as ws:
+                    ended = await self._session(ws)
+            except (OSError, WebSocketException, TimeoutError):
+                pass  # 断线原因已记入 ws_close；建连失败时缺口本来就开着
+            self.store.seal()
+            self._since_seal = 0
+            failures = 0 if self._recovered else failures + 1
+            protocol_failures = 0 if self._recovered else protocol_failures + (ended is not None)
+            if ended and (ended.stop or protocol_failures >= self.max_protocol_failures):
+                raise CaptureStopped(f"停止录制：{ended}，连续协议失败 {protocol_failures} 次")
+            if max_connections is None or n < max_connections:
+                await asyncio.sleep(self._backoff(failures))
+
+    async def _send(self, ws, cmd: str, params: dict) -> int:
+        self._command += 1
+        await ws.send(json.dumps({"id": self._command, "cmd": cmd, "params": params}))
+        return self._command
+
+    async def _session(self, ws) -> _EndSession | None:
+        connection = str(uuid.uuid4())
+        params = {"channels": ["orderbook_delta"], "market_tickers": self.markets, "use_yes_price": True}
+        self._record("ws_open", connection, subscription=params, book_command_id=self._command + 1)
+        reason = "cancelled"
+        try:
+            await self._pump(ws, connection, params)
+        except ConnectionClosed as e:
+            reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
+            raise
+        except _EndSession as e:
+            reason = str(e)
+            return e  # 不向外抛，连接按正常方式关闭
+        finally:
+            if not self.store.failed:
+                self._record("ws_close", connection, reason=reason)
+                self.store.flush()
+
+    async def _pump(self, ws, connection: str, params: dict) -> None:
+        now = asyncio.get_running_loop().time
+        pending = {}  # 命令 ID → (频道, 确认期限)
+        for channel, p in (
+            ("orderbook_delta", params),
+            ("trade", {"channels": ["trade"], "market_tickers": self.markets}),
+            ("market_lifecycle_v2", {"channels": ["market_lifecycle_v2"]}),  # 该频道不支持市场过滤
+        ):
+            pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
+        flushed = now()
+        requests, asked, abandoned = 0, None, False
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
+            except TimeoutError:
+                pass
+            else:
+                text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
+                self._record("ws_frame", connection, raw=text)
+                self._answer(text, pending, connection)
+            # 以下检查不依赖是否有帧到达：其他频道持续推送时同样生效
+            if now() - flushed >= self.flush_interval_s:
+                self.store.flush()
+                flushed = now()
+            for command, (channel, deadline) in list(pending.items()):
+                if now() > deadline:
+                    del pending[command]
+                    self._channel_failed(channel, "ack_timeout", connection)
+            if self.state.need_reconnect:
+                raise _EndSession("subscription_ended")
+            if self._since_seal >= self.records_per_segment:
+                self.store.seal()
+                self._since_seal = 0
+            if self.state.sid is None:
+                continue
+            open_markets = {name: m for name, m in self.state.markets.items() if not m.closed}
+            waiting = [name for name, m in open_markets.items() if m.book is None]
+            if len(waiting) < len(open_markets) or not open_markets:
+                self._recovered = True
+            if not waiting:
+                requests, asked, abandoned, self.state.need_snapshot = 0, None, False, False
+                continue
+            asked = now() if asked is None else asked
+            due = now() - asked > self.snapshot_timeout_s
+            if self.state.need_snapshot and abandoned:
+                requests, abandoned = 0, False  # 新的断档，重新计数
+            if self.state.need_snapshot and requests == 0 or due and requests < self.max_snapshot_requests:
+                requests, asked, self.state.need_snapshot = requests + 1, now(), False
+                await self._send(ws, "update_subscription", {"sids": [self.state.sid], "action": "get_snapshot", "market_tickers": waiting})
+            elif due and not abandoned:
+                if len(waiting) == len(open_markets):
+                    raise _EndSession("snapshot_timeout")
+                abandoned = True  # 部分市场无快照：保留其缺口，不为它们打断其余市场
+                self._record("ws_event", connection, event="snapshot_abandoned", markets=waiting)
+
+    def _answer(self, text: str, pending: dict, connection: str) -> None:
+        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。"""
+        try:
+            msg = loads(text)
+            kind, body = msg["type"], msg.get("msg") or {}
+        except (ValueError, KeyError, TypeError):
+            return
+        if kind not in ("subscribed", "error"):
+            return
+        if kind == "subscribed" and body.get("channel") == "orderbook_delta":
+            if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
+                for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
+                    del pending[c]
+            return
+        command = msg.get("id")
+        if command is None:
+            wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
+            command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)
+        if command not in pending:
+            return
+        channel, _ = pending[command]
+        if kind == "error":
+            del pending[command]
+            self._channel_failed(channel, f"rejected_{body.get('code')}", connection, stop=body.get("code") not in TRANSIENT)
+        elif body.get("channel") == channel:
+            del pending[command]
+
+    def _channel_failed(self, channel: str, why: str, connection: str, *, stop: bool = False) -> None:
+        """盘口失败则结束连接；其他频道失败只降级并留痕。"""
+        if channel == "orderbook_delta":
+            raise _EndSession(f"subscribe_{why}", stop=stop)
+        self._record("ws_event", connection, event="channel_degraded", channel=channel, reason=why)

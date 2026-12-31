@@ -40,11 +40,11 @@
 | `processed_at` | 本机处理完成时刻 |
 | `available_at` | 可供策略使用的时刻，见第 4 节 |
 | `visibility_tier` | `V1`、`V2`、`V3` |
-| `ingest_seq` | 单调采集序号 |
+| `ingest_seq` | 单调采集序号，与 `recorder_instance_id` 一起唯一标识**一次观测** |
 | `recorder_instance_id` | 录制进程每次启动生成的 UUID |
 | `connection_instance_id` | 每次建立连接生成的 UUID，跨进程、跨重启、跨并发连接唯一；REST 记录为空 |
 | `sid`、`source_seq` | 订阅与源序号，只在同一 `connection_instance_id` 内有意义，REST 记录为空 |
-| `raw_sha256`、`raw_ref` | 原文摘要与段内位置 |
+| `raw_sha256`、`raw_ref` | 原文摘要与段内位置。摘要标识**内容**，不标识观测 |
 | `quality_flags` | 质量标志集合 |
 
 时间统一为 UTC 纳秒整数，另存源精度与源时区。缺失的源时间记空值，不用接收时间顶替。
@@ -58,6 +58,15 @@
 | V3 未知 | 其余全部 | 空 | 仅探索，查询默认不返回 |
 
 `complete_at` 是该事实**最后一个必需输入**变为可读的时刻。单文件事实即该文件；多文件批次取全部必需文件的最大值，缺一个则整批不可用。
+
+必需输入由**批次清单**（`batch_plan`）规定。清单在取数之前写入段文件，绑定环境、来源、模型、预测范围、批次，以及每个输入的名称、路径、字节范围和格式，不从实际收到的文件推断。判定规则：
+
+- 对象的环境、来源、位置必须与清单一致，否则隔离；两个输入不能指向同一对象的同一范围。内容摘要相同的两个独立对象是合法的。
+- 长度与声明不符或格式残缺视为未收到。GRIB2 逐条核对报文头尾与声明长度，不解码内容。
+- 一个对象可拆成多个字节范围。各分段的版本号、ETag、总长度按**对象路径**比较，且必须有相同的版本号或强 ETag 才算同一版本；`Last-Modified` 只到秒，不能作证；空白值、S3 的字面版本 `null`、弱标签和不合语法的标签同样不能，但原始头照存。不同路径不要求共享 ETag。分段须给足请求的范围，长度不够即使与 `Content-Length` 相符也视为残缺。
+- 齐套之前，任一输入的内容或对象标识（版本、ETag、`Last-Modified`）变过，就无法证明各文件属于同一版本，整批保持不可用。
+- 齐套之后的变化只提示，不回写原结论。同一批次以最早写入的清单为准，按其他清单取得的观测列为拒绝。清单索引随段登记，由段文件即可重建，不依赖检查点。
+- `complete_at` 为空时省去首项的规则只适用于单帧，不适用于多文件批次。
 
 V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用最大值会让所有样本不可见；反过来，把下载时间改写成历史时刻则是伪造。因此下载时间只存 `backfilled_at`。
 
@@ -81,18 +90,25 @@ V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用�
 
 | 数据 | 键 | 同键不同内容 |
 |---|---|---|
+| 任一观测 | `(recorder_instance_id, ingest_seq)` | 不可能，由单写者保证 |
 | 原始帧 | `(source, environment, connection_instance_id, sid, source_seq)` | 冲突表，该订阅失效 |
-| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 冲突表，阻断该市场认证 |
+| 逐笔事实 | `(venue, environment, trade_id)`，与传输方式无关 | 整笔隔离，不进事实表，全部证据进冲突表，阻断相关市场认证 |
 | 逐笔证据 | `(逐笔事实键, raw_sha256, raw_ref)` | — |
 | 合约定义版本 | `(environment, ticker, definition_sha256)` | 不可能，内容即键 |
 | 合约观测 | `(environment, ticker, observed_at, ingest_seq)` | 正常，按时间追加 |
 | 外部数据 | `(entity, valid_time, run_id, revision)` | 冲突表 |
 
+**从原始记录到成交事实只有一条路径**：已封段 → 帧判定 → 逐笔解析 → 按 `trade_id` 归并。同帧键不同内容时，两帧都进冲突表并标记该订阅，对任何成交既不能认证也不能否决；独立的 REST 证据或其他正常帧仍可单独认证。结果与读入顺序无关。
+
+帧判定同样先于盘口、生命周期等一切改变状态的分支。原样重复送达的帧忽略；相互冲突的判定消息不能关闭市场，其后的空簿记为 `gap`，原因 `close_unproven`，直到出现深度、增量或一条无冲突的判定消息。
+
+REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收到一次、回补一次，是两次观测、两档可见性，内容只存一份，业务事实只计一次。
+
 绝不按价格、数量、时间去重。
 
 **连接命名空间。** 两条连接都从 `sid=1`、`source_seq=1` 开始是常态，不构成重复。旧连接的迟到帧带旧的 `connection_instance_id`，只写入原始层与隔离表，不进入当前簿。冗余连接之间可以用 `(market, clock, 同 clock 内次序)` 做**对齐比较**，但不据此删除任何一条原始帧。
 
-**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比 `price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
+**REST 与 WS 的同一笔成交。** 两条原始证据都保留，标准层只计一次。比较内容时只比市场、`price`、`count`、`taker_outcome_side`、`is_block_trade`，时间统一截到毫秒，因为两种传输的时间精度不同。
 
 ## 6. 合约：定义、模板、观测
 
@@ -108,7 +124,7 @@ V2 不使用 V1 公式：回补的下载时间必然晚于历史决策，套用�
 
 必填：`environment`、`ticker`、`event_ticker`、`series_ticker`、`exchange_index`、`market_type`、`strike_type`、`strike_status`（`pending` / `known`）、`floor_strike_raw`、`cap_strike_raw`、`strike_unit`、`open_time`、`close_time`、`can_close_early`、`latest_expiration_time`、`settlement_timer_seconds`、`price_ranges`、`count_step_e2`、`fee_version_id`、`template_fingerprint`、`terms_url`、`terms_sha256`。
 
-`definition_sha256` 是上述字段规范化 JSON 的摘要。报价、量、持仓、状态是**易变**字段，结果与结算值是**标签**字段，两类都不参与。
+`definition_sha256` 是上述字段规范化 JSON 的摘要。规范化规则全项目只有一处（`src/kqr/core/canonical.py`）：键排序，数字转为无多余零的十进制文本，空值与缺失等同。报价、量、持仓、状态是**易变**字段，结果与结算值是**标签**字段，两类都不参与。
 
 同一 ticker 可以先后有多个定义版本，也可以回到旧版本。回到旧版本时不新增定义，只追加一条观测。
 
