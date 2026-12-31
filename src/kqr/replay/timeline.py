@@ -49,14 +49,17 @@ def by_stream(events: Iterable[Event]) -> dict[str, list[Event]]:
 class _Stream:
     """一个来源尚未生效的事件。只读到能判断当前时刻为止。"""
 
-    def __init__(self, name: str, rank: int, rows: Iterable[tuple[Event, int, int]], stats: Counter):
-        self.name, self.rank, self.rows, self.stats = name, rank, iter(rows), stats
+    def __init__(self, name: str, rank: int, rows: Iterable[tuple[Event, int, int]], stats: Counter, limit: int | None):
+        self.name, self.rank, self.rows, self.stats, self.limit = name, rank, iter(rows), stats, limit
+        self.peak = 0  # 同时留在内存里的最多条数
         self.buffer: deque[Placed] = deque()
         self.last = None
 
     def pull(self) -> bool:
         if (row := next(self.rows, None)) is None:
             return False
+        if self.limit is not None and len(self.buffer) >= self.limit:
+            raise TooManyUndecided(f"{self.name} 同时有超过 {self.limit} 条事件先后未决")
         e, earliest, settled = row
         if self.last and (earliest < self.last[0] or settled < self.last[1]):
             raise ValueError(f"{self.name} 给出的时刻范围与次序矛盾")
@@ -69,6 +72,7 @@ class _Stream:
             if e.available_at_ns is not None and e.available_at_ns < e.exchange_at_ns:
                 self.stats["available_before_source_time"] += 1
         self.buffer.append(Placed(e, earliest, settled, self.rank))
+        self.peak = max(self.peak, len(self.buffer))
         return True
 
     def head(self) -> tuple | None:
@@ -91,14 +95,19 @@ def _order(p: Placed) -> tuple:
     return p.settled_ns, p.rank, p.event.source_seq
 
 
+class TooManyUndecided(RuntimeError):
+    """一个来源先后未决的事件超过限额。不能截断候选：少看一条，最差位置就可能取错。"""
+
+
 class ExchangeLine:
     """交易所线：各来源按生效时刻归并。同一来源的时刻范围不随次序减小，所以每个来源只需看最前一条。"""
 
-    def __init__(self, streams: Mapping[str, list[Event]], feeds: Sequence[Feed], digests: dict, reverse: bool, stats: Counter):
+    def __init__(self, streams: Mapping[str, list[Event]], feeds: Sequence[Feed], digests: dict, reverse: bool, stats: Counter, limit: int | None = None):
         by_name = {f.stream: f for f in feeds}
         if len(by_name) != len(feeds) or by_name.keys() & streams.keys():
             raise ValueError("来源重复")
         self.heads: list[tuple] = []
+        self.streams: list[_Stream] = []
         self.of: dict[Entity, list[_Stream]] = {}
         for rank, name in enumerate(sorted([*streams, *by_name], reverse=reverse)):
             if feed := by_name.get(name):
@@ -106,7 +115,8 @@ class ExchangeLine:
             else:
                 market = [e for e in streams[name] if e.kind not in ACCOUNT_ONLY]
                 entities, rows = {e.entity for e in market}, _spans(name, market)
-            stream = _Stream(name, rank, rows, stats)
+            stream = _Stream(name, rank, rows, stats, limit)
+            self.streams.append(stream)
             for entity in entities:
                 self.of.setdefault(entity, []).append(stream)
             self._requeue(stream)
@@ -114,6 +124,11 @@ class ExchangeLine:
     def _requeue(self, stream: _Stream) -> None:
         if (head := stream.head()) is not None:
             heapq.heappush(self.heads, head)  # 名次各不相同，比较不会到达来源对象
+
+    @property
+    def peak(self) -> int:
+        """单个来源的最大缓存条数。"""
+        return max((s.peak for s in self.streams), default=0)
 
     def next_ns(self) -> int | None:
         return self.heads[0][0] if self.heads else None

@@ -15,7 +15,7 @@ from kqr.book.store import BookStore
 from kqr.book.types import BookWindow
 from kqr.core.canonical import digest, sha256
 from kqr.replay.api import Account, AsOf, Event, Kind, Strategy, Venue
-from kqr.replay.engine import ReplayConfig, ReplayResult, replay
+from kqr.replay.engine import SCHEMA, ReplayConfig, ReplayResult, replay, stream_order
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import book_events, book_feed
 
@@ -75,9 +75,15 @@ def verify_book_events(manifest: Mapping, books: BookStore, windows: Sequence[Bo
 
     由标准层按裁窗清单逐市场重取一遍，算出来源摘要与清单比对，不需要保留当时的事件。清单声明的策略盘口摘要须一致，但声明不能证明实际读取的内容。
     """
+    if manifest.get("schema") != SCHEMA:
+        raise Unverified(f"清单格式不是 {SCHEMA}")
     streams = dict(manifest["streams"])
     if digest(streams) != manifest["events_sha256"]:
         raise Unverified("清单中各来源的摘要与汇总不符")
+    if any(t["count"] != sum(t["kinds"].values()) for t in streams.values()) or manifest["event_count"] != sum(t["count"] for t in streams.values()):
+        raise Unverified("清单中的事件条数与分项之和不符")
+    if manifest["stream_order"] != stream_order(streams, manifest["tie_policy"]):
+        raise Unverified("清单中的来源次序与同刻规则不符")
     if manifest["environment"] != books.environment:
         raise Unverified("回放与标准层的环境不同")
     if manifest["inputs"].get("book") != books.manifest["books_sha256"]:

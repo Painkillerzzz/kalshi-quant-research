@@ -8,6 +8,7 @@ from replay_stubs import StubAccount, StubVenue, buy
 from test_book import M1, M2, S, Books, noisy, store  # noqa: F401
 
 from kqr.book.store import StoreInvalid
+from kqr.core.canonical import digest
 from kqr.core.visibility import FactTable
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents
@@ -96,6 +97,24 @@ def test_清单本身被改或窗口不够长也不通过(store):  # noqa: F811
             verify_book_events(run(books, events, at, latency=latency).manifest, books, [w])
     with pytest.raises(ValueError):
         books.window(M1, 5 * S, 5 * S)
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_清单格式版本总数与来源次序不符时不通过(store, policy):  # noqa: F811
+    """G4-STREAM-03。"""
+    books = store(tape())
+    w, changes = books.window(M1, 15 * S, 25 * S)
+    life = Event("life", 1, Kind.RESULT, ("synthetic", M1), 24 * S, 1, 24 * S, Tier.V1, "r", {"yes_value_e4": 0})
+    good = run(books, [*events_of(changes), life], 15 * S, policy).manifest
+    assert verify_book_events(good, books, [w])["policy_book"] == "unverified"
+    row = {**good["streams"]["life"], "count": 2}
+    split = {**good["streams"], "life": row}
+    missing = {k: v for k, v in good.items() if k != "schema"}
+    for bad in (missing, {**good, "schema": "replay-manifest/1"}, {**good, "schema": "replay-manifest/3"}, {**good, "event_count": good["event_count"] + 1},
+                {**good, "stream_order": good["stream_order"][::-1]}, {**good, "stream_order": good["stream_order"][:1]}, {**good, "tie_policy": str(next(p for p in TiePolicy if p is not policy))},
+                {**good, "streams": split, "events_sha256": digest(split), "event_count": good["event_count"] + 1}):  # fmt: skip
+        with pytest.raises(Unverified, match="格式|条数|次序"):
+            verify_book_events(bad, books, [w])
 
 
 @pytest.mark.parametrize("policy", TiePolicy)

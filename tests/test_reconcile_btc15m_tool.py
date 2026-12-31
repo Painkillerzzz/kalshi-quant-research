@@ -1,0 +1,371 @@
+"""结算复算命令：从两个目录读取，只输出份数。指数与合约全部合成。"""
+
+import importlib.util
+import json
+import random
+import shutil
+from decimal import ROUND_HALF_UP, Decimal, localcontext
+from pathlib import Path
+
+import pytest
+from test_cfbench import keys  # noqa: F401  夹具
+from test_cfbench_history import START, Source, iso, run, span  # noqa: F401  夹具
+
+from kqr.ingest.segments import SegmentStore
+
+spec = importlib.util.spec_from_file_location("reconcile_btc15m", Path(__file__).parents[1] / "tools/reconcile_btc15m.py")
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+
+QUARTER, FIRST = 900, START + 3600  # 前一小时只供开盘前的窗口
+
+
+def walk(hours=3):
+    rng, value, out = random.Random(5), 6_000_000, {}
+    for ms in range(START * 1000, (START + hours * 3600) * 1000, 200):
+        value += rng.randrange(-300, 301)
+        out[ms] = value
+    # 把一个窗口的均值调成恰好半分且前一位为偶数，否则分不出两种四舍五入
+    end = FIRST + QUARTER
+    total = sum(out[s * 1000] for s in range(end - 59, end + 1))
+    out[end * 1000] += (30 - total) % 120
+    return {ms: f"{v // 100}.{v % 100:02}" for ms, v in out.items()}
+
+
+INDEX = walk()
+
+
+def average(end):
+    """(收盘−60, 收盘] 内 60 个整秒点的均值，四舍五入到两位。"""
+    total = sum(Decimal(INDEX[s * 1000]) for s in range(end - 59, end + 1))
+    return str((total / 60).quantize(Decimal("0.01"), ROUND_HALF_UP))
+
+
+def contract(end, **kw):
+    target, final = average(end - QUARTER), average(end)
+    return {"ticker": f"KXBTC15M-T{end}", "event_ticker": f"KXBTC15M-E{end}", "open_time": iso(end - QUARTER), "close_time": iso(end), "floor_strike": json.loads(target, parse_float=float),
+            "expiration_value": final, "result": "yes" if Decimal(final) >= Decimal(target) else "no", "status": "finalized", "settlement_ts": iso(end + 5), **kw}  # fmt: skip
+
+
+ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
+
+
+@pytest.fixture(scope="module")
+def made():
+    return {}
+
+
+@pytest.fixture
+def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets"):
+        if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
+            if not (tmp_path / "i").exists():
+                shutil.copytree(made[hours], tmp_path / "i")
+        else:
+            source = Source()
+            for h in range(3):
+                start = START + h * 3600
+                source.answers[start] = {"data": {"payload": [{"time": ms, "value": v} for ms, v in (index or INDEX).items() if start * 1000 <= ms < (start + 3600) * 1000]}}
+            assert run(source, *span(*hours), "--data-dir", tmp_path / "i") == 0
+            if index is None:
+                made[hours] = shutil.copytree(tmp_path / "i", tmp_path_factory.mktemp("made") / "i")
+        with SegmentStore(tmp_path / "c", environment=env) as s:
+            for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):
+                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": {}, "received_at_ns": n + 1, "raw": json.dumps({"markets": page, "cursor": ""})})
+        capsys.readouterr()
+        t = lambda s: contract(s)["close_time"]  # noqa: E731
+        before()
+        window = ["--from", t(first), "--to", t(last)]
+        with localcontext(prec=digits):  # 只有被测的工具在这个精度下运行
+            code = tool.main(["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / "c"), *window, *args])
+        text = capsys.readouterr().out
+        return code, json.loads(text) if text else None, text
+
+    return go
+
+
+TRUTH = "last,close_inclusive,half_up"
+
+
+def test_the_convention_used_is_found_and_no_value_is_printed(check):
+    code, out, text = check([contract(e) for e in ENDS])
+    assert (code, out["convention"], out["contracts"], out["compared"], out["quarters"]) == (0, TRUTH, 4, 4, 4)
+    assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and (out["verdict"], out["anomalous_contracts"], out["anomaly_denominator"]) == ("unique", 0, 4) and out["sample_complete"] and len(out["candidates"]) == 18
+    assert out["candidates"][TRUTH] == {"matched": 4, "mismatched": 0, "unresolved": {}, "target_mismatched": 0, "target_unresolved": 0}
+    values = {v for e in (*ENDS, FIRST) for v in (average(e), average(e).split(".")[0])}
+    assert not [v for v in values if v in text]
+
+
+def test_a_frozen_convention_is_judged_alone(check):
+    rows = [contract(e) for e in ENDS]
+    code, out, _ = check(rows, "--frozen", TRUTH)
+    assert (code, out["mode"], list(out["candidates"])) == (0, "holdout", [TRUTH])
+
+
+def test_a_wrong_frozen_convention_fails(check):
+    code, out, _ = check([contract(e) for e in ENDS], "--frozen", "first,close_exclusive,down")
+    assert code == 3 and not out["agrees_with_every_contract"] and list(out["candidates"]) == ["first,close_exclusive,down"]
+
+
+def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(check):
+    code, out, _ = check([contract(e) for e in ENDS], hours=(0, 2))  # 最后一份的收盘点在第三个小时
+    assert (code, out["contracts"], out["compared"], out["index_not_fetched"], out["covers_every_quarter"]) == (3, 4, 3, 1, False) and not out["sample_complete"]
+
+
+def test_missing_points_are_unresolved_not_a_mismatch(check):
+    gap = {ms: v for ms, v in INDEX.items() if ms != (FIRST + QUARTER - 10) * 1000}
+    code, out, _ = check([contract(e) for e in ENDS], index=gap)
+    assert code == 3 and out["convention"] is out["anomalous_contracts"] is None and out["verdict"] == "incomplete" and out["compared"] == 3 and out["index_not_fetched"] == 0
+    assert out["candidates"][TRUTH]["matched"] == 3 and out["candidates"][TRUTH]["unresolved"] == {"local_incomplete": 1}
+
+
+def test_unusual_contracts_are_counted_never_silently_dropped(check):
+    a, b, c, d = (contract(e) for e in ENDS)
+    code, out, _ = check([a, {**b, "result": "", "expiration_value": ""}, c, {**d, "close_time": "x"}, {**a, "ticker": "Z", "event_ticker": "KXBTC-1"}])
+    assert code == 3 and out["skipped"] == {"not_settled": 1, "unreadable_time": 1} and out["contracts"] == 2 and not out["covers_every_quarter"]
+
+
+def test_a_repeated_contract_counts_once(check):
+    """完全重复，或只差写法与结算前的页，都只算一份。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([[{**a, "result": "", "expiration_value": "", "floor_strike": None}], [a, a, *rest], [{**a, "expiration_value": a["expiration_value"] + "00"}]])
+    assert (code, out["contracts"], out["anomaly_denominator"], out["skipped"]) == (0, 4, 4, {})
+
+
+@pytest.mark.parametrize("change", [{"expiration_value": "1.00"}, {"result": "void"}, {"floor_strike": 1}, {"open_time": iso(FIRST - 900)}, {"close_time": iso(FIRST + 7200)}, {"result": "", "expiration_value": ""}])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_contract_with_conflicting_settlements_is_refused(check, change, swap):
+    a, *rest = (contract(e) for e in ENDS)
+    pages = [[a, *rest], [{**a, **change}]]
+    code, out, _ = check(pages[::-1] if swap else pages)
+    if swap and change.get("result") == "":  # 先未结算后结算是正常次序
+        assert (code, out["contracts"], out["skipped"]) == (0, 4, {})
+    else:
+        assert (code, out["contracts"], out["compared"], out["anomaly_denominator"], out["skipped"], out["covers_every_quarter"]) == (3, 3, 3, None, {"published_conflict": 1}, False)
+
+
+def test_equally_good_conventions_are_reported_as_ambiguous_and_none_is_picked(check):
+    flat = dict.fromkeys(INDEX, "60000.00")
+    rows = [{**contract(e), "floor_strike": 60000.0, "expiration_value": "60000.00", "result": "yes"} for e in ENDS]
+    code, out, _ = check(rows, index=flat)
+    assert (code, out["verdict"], out["convention"], out["anomalous_contracts"]) == (3, "ambiguous", None, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_anomalies_block_the_verdict_and_each_contract_counts_once(check, frozen):
+    """同一份合约的目标价与结果都不对：两项异常，一份合约。"""
+    rows = [contract(e) for e in ENDS]
+    final = Decimal(rows[1]["expiration_value"])
+    rows[1] |= {"floor_strike": float(final + 1), "result": "yes"}
+    code, out, _ = check(rows, *frozen)
+    assert (code, out["convention"], out["agrees_with_every_contract"], out["anomaly_items"], out["anomalous_contracts"], out["anomaly_denominator"]) == (3, TRUTH, True, 2, 1, 4)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_a_missing_quarter_is_not_offset_by_a_second_contract_of_another(check, frozen):
+    """四份都逐份相符，但末刻钟缺、首刻钟有两个代码。"""
+    rows = [contract(e) for e in ENDS[:3]]
+    code, out, _ = check([*rows, {**rows[0], "ticker": "KXBTC15M-AGAIN"}], *frozen)
+    assert (code, out["compared"], out["agrees_with_every_contract"], out["convention"]) == (3, 4, True, TRUTH)
+    assert (out["covers_every_quarter"], out["quarters_missing"], out["contracts_repeated_or_off_quarter"]) == (False, 1, 1)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize(("change", "counted"), [({"close_time": iso(ENDS[2] - 60)}, "contracts_repeated_or_off_quarter"), ({"open_time": iso(ENDS[1] - 60)}, "contracts_of_other_length")])
+def test_contracts_off_the_quarter_or_of_another_length_break_the_coverage(check, change, counted, frozen):
+    rows = [contract(e) for e in ENDS]
+    rows[2] |= change
+    code, out, _ = check(rows, *frozen)
+    assert code == 3 and not out["covers_every_quarter"] and out[counted] == 1
+
+
+def test_the_input_version_changes_with_the_content(check):
+    rows = [contract(e) for e in ENDS]
+    first = check(rows)[1]["inputs"]
+    again = check(rows)[1]["inputs"]
+    assert first["index"]["segments"] and len(first["index"]["sha256"]) == 64 and first["catalog"] != again["catalog"]  # 又采了一页，目录版本随之改变
+
+
+def test_directories_of_different_environments_are_refused(check):
+    assert check([contract(e) for e in ENDS], env="demo")[:2] == (1, None)
+
+
+@pytest.mark.parametrize("where", ["i", "c"])
+def test_a_damaged_segment_blocks_the_verdict(check, tmp_path, where):
+    code, out, _ = check([contract(e) for e in ENDS], before=lambda: (tmp_path / where / "damaged" / "lost-000000000999.jsonl").write_bytes(b"{broken"))
+    assert code == 3 and out["damaged_segments"] == 1 and out["agrees_with_every_contract"]
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("where", ["i", "c"])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_segment_sealed_while_reading_stops_the_run(check, tmp_path, monkeypatch, where, late, frozen):
+    """不得用旧版本的摘要报告新数据的结果。"""
+    real = tool.read
+
+    def grow():
+        with SegmentStore(tmp_path / where, environment="synthetic") as s:
+            s.append({"kind": "rest_event", "event": "x", "received_at_ns": 9})
+
+    def reading(root):
+        if not late:
+            grow()
+        yield from real(root)
+        if late:
+            grow()
+
+    monkeypatch.setattr(tool, "read", reading)
+    assert check([contract(e) for e in ENDS], *frozen)[:2] == (1, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_an_unreadable_page_blocks_the_verdict(check, frozen, tmp_path):
+    def spoil():
+        with SegmentStore(tmp_path / "c", environment="synthetic") as s:
+            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/markets", "params": {}, "received_at_ns": 99, "raw": "{"})
+
+    code, out, _ = check([contract(e) for e in ENDS], *frozen, before=spoil)
+    assert code == 3 and out["skipped"] == {"unreadable_page": 1} and out["agrees_with_every_contract"] and out["covers_every_quarter"]
+
+
+@pytest.mark.parametrize("how", ["缺目录", "坏段"])
+def test_an_unreadable_directory_is_refused_without_its_path(check, tmp_path, capsys, how):
+    check([contract(e) for e in ENDS])
+    if how == "坏段":
+        segment = next((tmp_path / "c" / "sealed").iterdir())
+        segment.chmod(0o644)  # 已封段是只读文件
+        segment.write_bytes(b"{")
+    args = ["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / ("none" if how == "缺目录" else "c")), "--from", iso(FIRST), "--to", iso(FIRST + 3600)]
+    assert tool.main(args) == 1 and capsys.readouterr() == ("", "输入不可用：StoreFailed\n")
+
+
+EXTRA = {"ticker": "KXBTC15M-EXTRA"}
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(("one", "two", "reason"), [
+    ({}, {"expiration_value": "1.00"}, "published_conflict"), ({"result": ""}, None, "not_settled"), ({"open_time": "x"}, None, "unreadable_time"), ({"event_ticker": "KXBTC-1"}, None, "series_unclear"),
+])  # fmt: skip
+def test_a_full_set_of_quarters_does_not_hide_an_unusable_extra_contract(check, frozen, swap, one, two, reason):
+    """每个刻钟都有正常合约，另有一份有争议或不能取用的：不得通过，也不给分母。"""
+    rows = [contract(e) for e in ENDS]
+    extra = {**rows[0], **EXTRA, **one}
+    pages = [[*rows, extra], [{**extra, **(two or {})}]]
+    code, out, _ = check(pages[::-1] if swap else pages, *frozen)
+    assert (code, out["compared"], out["anomaly_denominator"], out["covers_every_quarter"], out["sample_complete"], out["agrees_with_every_contract"]) == (3, 4, None, True, False, True)
+    assert list(out["skipped"]) == [reason]
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("change", [{"expiration_value": ""}, {"expiration_value": "60000.123"}, {"expiration_value": "x"}, {"floor_strike": None}, {"floor_strike": 60000.123}])
+def test_a_contract_without_a_usable_published_value_is_not_counted_as_compared(check, frozen, change):
+    """结果、时刻、指数都正常，只有公布值不能用：没有比过，就不能算进比例。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([{**a, **change}, *rest], *frozen)
+    assert (code, out["contracts"], out["compared"], out["unusable"].popitem()[1]) == (3, 4, 3, 1)
+    assert out["covers_every_quarter"] and not out["sample_complete"] and out["anomaly_denominator"] is None
+
+
+LONG = "0" * 30 + "1"
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+@pytest.mark.parametrize("digits", [6, 28, 60])
+def test_digits_beyond_the_cent_are_never_rounded_away(check, frozen, key, digits):
+    """超出默认计算精度的非零尾数也算超精度，与当时的 Decimal 精度无关。"""
+    a, *rest = (contract(e) for e in ENDS)
+    odd = {**a, key: f"{Decimal(str(a[key])):.2f}{LONG}"}
+    code, out, _ = check([odd, *rest], *frozen, digits=digits)
+    assert (code, out["compared"], out["unusable"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, {"unexpected_precision": 1}, False, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+def test_a_copy_with_a_long_tail_is_a_conflict(check, frozen, swap, key):
+    rows = [contract(e) for e in ENDS]
+    copy = lambda tail: [{**rows[0], key: f"{Decimal(str(rows[0][key])):.2f}{tail}"}]  # noqa: E731
+    pages = [rows, copy(LONG)]
+    code, out, _ = check(pages[::-1] if swap else pages, *frozen)
+    assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+@pytest.mark.parametrize("tail", [".", "..0"])
+@pytest.mark.parametrize("copies", ["only", "after", "before"])
+def test_a_malformed_number_is_never_tidied_into_a_valid_one(check, frozen, key, tail, copies):
+    """在正常数值后多写一点东西：单独出现时不可用，与正常副本并存时是冲突，都不得算作比过。"""
+    a, *rest = (contract(e) for e in ENDS)
+    odd = {**a, key: f"{Decimal(str(a[key])):.2f}{tail}"}
+    code, out, _ = check({"only": [odd, *rest], "after": [[a, *rest], [odd]], "before": [[odd], [a, *rest]]}[copies], *frozen)
+    assert (code, out["compared"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, False, None)
+    assert (out["unusable"], out["skipped"]) == (({"unexpected_precision": 1}, {}) if copies == "only" else ({}, {"published_conflict": 1}))
+
+
+@pytest.mark.parametrize("digits", [6, 28])
+@pytest.mark.parametrize("key", ["expiration_value", "floor_strike"])
+def test_trailing_zeros_do_not_make_another_value(check, digits, key):
+    rows = [contract(e) for e in ENDS]
+    code, out, _ = check([rows, [{**rows[0], key: f"{Decimal(str(rows[0][key])):.2f}{'0' * 40}"}]], digits=digits)
+    assert (code, out["anomaly_denominator"], out["skipped"]) == (0, 4, {})
+
+
+@pytest.mark.parametrize(("value", "text"), [
+    (None, ""), ("60000.00", "60000"), ("60000", "60000"), (60000, "60000"), ("0.10", "0.1"), (Decimal("60000.10" + LONG), "60000.10" + LONG), (Decimal("6E+4"), "60000"),
+    ("6E4", "6E4"), ("60000.", "60000."), ("60000.10.", "60000.10."), ("60000..0", "60000..0"), (" 60000.10", " 60000.10"), ("60000.10\n", "60000.10\n"), ("1_0.10", "1_0.10"), ("x.0", "x.0"), (".10", ".10"), (True, "True"), ([1.0], "[1.0]"),
+])  # fmt: skip
+def test_numbers_are_compared_as_text(value, text):
+    assert tool.number(value) == text
+
+
+@pytest.mark.parametrize("at", [FIRST - 10, FIRST + QUARTER - 10])
+def test_a_frozen_run_with_missing_points_gives_no_ratio_but_keeps_the_diagnosis(check, at):
+    """缺的是首个开盘窗口时只有目标价没核对，缺的是收盘窗口时那份没有比过。"""
+    code, out, _ = check([contract(e) for e in ENDS], "--frozen", TRUTH, index={ms: v for ms, v in INDEX.items() if ms != at * 1000})
+    row = out["candidates"][TRUTH]
+    assert code == 3 and not out["sample_complete"] and out["anomaly_denominator"] is None and row["target_unresolved"] == 1
+    assert (out["compared"], row["unresolved"]) == ((4, {}) if at < FIRST else (3, {"local_incomplete": 1}))
+
+
+OPEN = {"result": "", "expiration_value": "", "status": "closed", "settlement_ts": None}
+EARLY = {"status": "determined", "settlement_ts": None}
+AMENDED = {"status": "amended", "settlement_ts": None}
+both = pytest.mark.parametrize("path", ["/markets", "/historical/markets"])
+
+
+@both
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize("change", [EARLY, AMENDED, {"status": "disputed"}, {"status": None}, {"status": "determined"}, {"settlement_ts": None}, {"settlement_ts": "x"}, {"settlement_ts": iso(FIRST)}])
+def test_a_result_that_can_still_change_is_not_a_settlement(check, frozen, change, path):
+    """数值与结果都正确，但状态不是终态，或没有不早于收盘的结算时刻。"""
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([{**a, **change}, *rest], *frozen, path=path)
+    assert (code, out["contracts"], out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, 3, {"not_final": 1}, False, None)
+
+
+@both
+def test_only_the_final_result_is_used_after_determination_and_amendment(check, path):
+    a, *rest = (contract(e) for e in ENDS)
+    wrong = {"expiration_value": "1.00", "result": "no"}
+    code, out, _ = check([[{**a, **OPEN}, *rest], [{**a, **wrong, **EARLY}], [{**a, **AMENDED}], [a], [a]], path=path)
+    assert (code, out["contracts"], out["anomalous_contracts"], out["anomaly_denominator"], out["skipped"]) == (0, 4, 0, 4, {})
+
+
+@both
+@pytest.mark.parametrize("later", [EARLY, AMENDED, OPEN, {"settlement_ts": iso(FIRST + 3600)}, {"expiration_value": "1.00"}])
+@pytest.mark.parametrize("restored", [False, True])
+def test_going_back_from_the_final_result_or_changing_it_is_a_conflict(check, later, restored, path):
+    a, *rest = (contract(e) for e in ENDS)
+    code, out, _ = check([[a, *rest], [{**a, **later}], *([[a]] if restored else [])], path=path)
+    assert (code, out["skipped"], out["sample_complete"], out["anomaly_denominator"]) == (3, {"published_conflict": 1}, False, None)
+
+
+@pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
+                                  ["--from", "2030-01-01T00:00:00Z", "--to", "2030-01-01T01:00:00Z", "--frozen", "last"]])  # fmt: skip
+def test_bad_arguments_are_refused(args):
+    with pytest.raises(SystemExit) as e:
+        tool.main(["--index-dir", "x", "--catalog-dir", "y", *args])
+    assert e.value.code == 2

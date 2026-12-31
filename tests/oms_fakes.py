@@ -159,16 +159,23 @@ class FakeAccount:
     def cancel_requested(self, intent_id, evidence_id, at_ns):
         assert self.db.in_transaction
 
-    def book(self, fill, at_ns):
+    def book(self, fill, market, at_ns):
         assert self.db.in_transaction
         if self.fail_booking:
             return self.fail_booking
+        booked, declared = self.db.execute("SELECT booked, declared FROM fa_orders WHERE id=?", (fill.intent_id,)).fetchone()
+        if declared is not None and booked + fill.count_e2 > declared:  # 与正式账本一致
+            return "overfill"
         if self.db.execute("INSERT OR IGNORE INTO fa_fills VALUES (?,?,?)", (fill.fill_id, fill.ticker, json.dumps(dataclasses.asdict(fill)))).rowcount == 0:
             return "duplicate_fill_id"
         self.db.execute("UPDATE fa_orders SET booked=booked+? WHERE id=?", (fill.count_e2, fill.intent_id))
 
     def close(self, intent_id, filled_count_e2, reason, evidence_id, at_ns):
         assert self.db.in_transaction
+        self.db.execute("UPDATE fa_orders SET declared=? WHERE id=?", (filled_count_e2, intent_id))
+
+    def correct_close(self, intent_id, revision, filled_count_e2, note, evidence_id, at_ns):
+        assert self.db.in_transaction and revision > 0 and note
         self.db.execute("UPDATE fa_orders SET declared=? WHERE id=?", (filled_count_e2, intent_id))
 
     def reserved_e6(self, intent_id):

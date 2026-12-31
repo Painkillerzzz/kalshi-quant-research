@@ -5,7 +5,7 @@ import random
 import subprocess
 import sys
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
@@ -23,6 +23,7 @@ from kqr.structure.costs import buy_cost, fee_bound, order_fee, take
 from kqr.structure.load import load
 from kqr.structure.scan import Query, _scan, fee_content_id, next_price, scan
 from kqr.structure.states import Evidence, state_matrix
+from test_ledger_fees import ODD_DECIMALS
 
 ROOT = Path(__file__).parents[1]
 EX = ROOT / "research/examples"
@@ -347,12 +348,30 @@ def test_every_content_field_is_covered_by_the_version_number(field, value):
     (answered(refee(multiplier="NaN")), "fee_unsupported"),
     (answered(refee(taker_coefficient="x")), "fee_unsupported"),
     (answered(refee(multiplier="-1")), "fee_unsupported"),
+    *((answered(refee(taker_coefficient=x, multiplier="1")), "fee_unsupported") for x in ODD_DECIMALS),  # 摘要相符不证明格式合法
     (answered(replace(FEE, account_precision_e6=10_000)), "fee_precision_mismatch"),
 ])
 def test_unusable_fee_removes_only_its_own_baskets(fee, reason):
     report = run(fees={TICKERS[0]: fee}, exclusions=excluded(*ALL_KINDS))
     assert report["unusable"] == {TICKERS[0]: reason} and report["baskets"]
     assert all(x["ticker"] != TICKERS[0] for b in report["baskets"] for x in b["legs"])
+
+
+@pytest.mark.parametrize("precision", [3, 28, 100])
+def test_scan_uses_the_exact_rate_whatever_the_ambient_precision(precision):
+    a, b = "0.000999999999", "999.999999999999"
+    fee = refee(taker_coefficient=a, multiplier=b)
+    with localcontext(prec=precision):
+        report = run(fees=fee, contracts=every(fee_version_id=fee.fee_version_id))
+    rates = {Fraction(x["taker_rate"]) for y in report["baskets"] for x in y["legs"]}
+    assert not report["unusable"] and rates == {Fraction(a) * Fraction(b)}
+
+
+@pytest.mark.parametrize("text", ["7e-2", "0.0_7"])
+def test_odd_fee_text_bound_by_matching_digests_is_still_never_priced(text):
+    fee = refee(taker_coefficient=text, multiplier="1")
+    report = run(fees=fee, contracts=every(fee_version_id=fee.fee_version_id), exclusions=excluded(*ALL_KINDS))
+    assert set(report["unusable"].values()) == {"fee_unsupported"} and not report["baskets"]
 
 
 def test_event_override_is_charged_but_cannot_certify_until_the_definition_catches_up():

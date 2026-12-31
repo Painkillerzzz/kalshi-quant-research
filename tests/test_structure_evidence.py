@@ -10,7 +10,7 @@ from test_book import Books
 from test_contracts import ENV, HIGH, S, T0, TERMS, approve, common, series_body
 from test_rules import high
 
-from kqr.book.build import main
+from kqr.book.build import main, write_books
 from kqr.book.store import BookStore
 from kqr.catalog.contracts import ContractTable
 from kqr.catalog.fees import FeeSchedule, FeeTable
@@ -196,6 +196,22 @@ def test_records_end_is_the_last_record_not_the_last_book_change(replay):
     day.markets(300)
     tables = replay(day)[1]
     assert hindsight(look(tables, 100), tables[1])["records_through_ns"] == T0 + 300 * S
+
+
+def test_records_end_survives_a_source_that_edits_the_input_list(replay, tmp_path):
+    """重开盘口库与事后标注都取由记录得出的截止时刻。"""
+    day = morning()
+    day.delta(200, 5, A)
+    records, (contracts, _, fees) = replay(day)
+    given = {"segments": ["s"]}
+
+    def source():
+        given["records_through_ns"] = T0 + 900 * S
+        yield from records
+
+    write_books(source, tmp_path / "edited", inputs=given)
+    books = BookStore(tmp_path / "edited")
+    assert hindsight(look((contracts, books, fees), 100), books)["records_through_ns"] == books.manifest["records_through_ns"] == T0 + 200 * S
 
 
 def test_report_records_how_its_inputs_were_queried(replay):

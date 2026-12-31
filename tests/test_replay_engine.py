@@ -20,7 +20,7 @@ from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
 from kqr.replay.record import Tally, lines, plain
-from kqr.replay.timeline import Feed, book_events
+from kqr.replay.timeline import Feed, TooManyUndecided, book_events
 
 SHA = "0" * 64
 LATENCY = LatencyModel(compute_ns=10 * MS, send_ns=40 * MS, report_ns=30 * MS)
@@ -574,3 +574,101 @@ def test_流式来源不得与其他来源同名或属于别的环境():
     for events, feeds in ((rows, [Feed("a", MARKET, rows)]), ([], [Feed("a", MARKET, rows)] * 2), ([], [Feed("a", ("demo", "KXSYN-A"), rows)])):
         with pytest.raises(ValueError):
             go(events, *feeds)
+
+
+# G4-STREAM-01：清单写运行前的设定
+
+
+@pytest.mark.parametrize("fed", [False, True])
+def test_组件在运行中改动自己的配置时清单仍写初值(fed):
+    """两组阈值跨过同一信号，结束时都清成同样的内容：决策不同，清单也必须不同，且按清单的初值能重跑出原轨迹。"""
+
+    class Threshold:
+        strategy_id = "threshold"
+
+        def __init__(self, limit_e4):
+            self.version, self.config = "1", {"rule": {"limits": [limit_e4]}}
+
+        def decide(self, clock, state, account, params):
+            ask = state.as_of((ENV, "book", MARKET[1]), max_age_ns=None).value.asks[0][0]
+            hit = ask <= self.config["rule"]["limits"][0]
+            self.config["rule"]["limits"][0], self.version, self.strategy_id = 0, "reset", "reset"
+            return Decision.submit(buy()) if hit else Decision.abstain("too_high")
+
+    class Drifting:
+        """撮合与账户同样在被调用时改动配置。"""
+
+        def __init__(self, inner, n):
+            self.inner, self.config = inner, {"nested": {"n": [n]}}
+
+        def __getattr__(self, name):
+            self.config["nested"]["n"][0] = 0
+            return getattr(self.inner, name)
+
+    def go(limit, n=1):
+        events = [spanned(ev(1, 100, book((5000, 100))))]
+        given = {"events": [], "feeds": [Feed("ws", MARKET, iter(events))]} if fed else {"events": events}
+        books = {"book": visible_books(events)}
+        return replay(config(), sources=books, strategy=Threshold(limit), venue=Drifting(StubVenue(), n), account=Drifting(StubAccount(), n), **given)
+
+    low, high = go(4900), go(5100)
+    assert [rows(r, "decision")[0]["reason"] for r in (low, high)] == ["too_high", None]
+    assert [r.manifest["strategy"] for r in (low, high)] == [{"id": "threshold", "version": "1", "config": {"rule": {"limits": [n]}}} for n in (4900, 5100)]
+    assert low.manifest_sha256 != high.manifest_sha256
+    assert all(high.manifest[k]["config"] == {"nested": {"n": [1]}} for k in ("venue", "account"))
+    again = go(high.manifest["strategy"]["config"]["rule"]["limits"][0], high.manifest["venue"]["config"]["nested"]["n"][0])
+    assert (again.manifest_sha256, again.trace_sha256) == (high.manifest_sha256, high.trace_sha256)
+
+
+# G4-STREAM-02：同窗长串的缓存有上限
+
+
+def crowd(n, start=1000, settled=1200):
+    """n 条递增序号共用一个盖住请求到达时刻的范围，其后接一条普通行情。"""
+    same = [spanned(ev(i, start, book((5000 + 100 * (i % 3), 50 + i % 5)), seen=900), start, settled) for i in range(1, n + 1)]
+    return [spanned(ev(0, 100, book((5000, 80)))), *same, *(spanned(ev(n + 1 + k, 1300 + 10 * k, book((5000, 80)))) for k in range(200))]
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_同窗长串与重复到达_限额内与一次读入相同且每条只生效一次(policy):
+    events, taken = crowd(40), []
+
+    class Watching(StubVenue):
+        def on_event(self, event, at_ns):
+            taken.append(event.source_seq)
+            return super().on_event(event, at_ns)
+
+    times = dict(start_ns=1000 * MS, end_ns=1100 * MS, step_ns=20 * MS, tie_policy=policy, max_undecided=41)
+    plan = lambda: FixedIntents({t * MS: (buy(intent_id=f"i{t}"),) for t in (1000, 1020, 1040)}, range(1000 * MS, 1100 * MS, 20 * MS))  # noqa: E731
+    go = lambda given, feeds: replay(config(**times), given, {"book": visible_books(events)}, plan(), Watching(), StubAccount(), feeds=feeds)  # noqa: E731
+    whole, fed = go(events, []), go([], [Feed("ws", MARKET, iter(events))])
+    assert taken == [*range(241)] * 2
+    assert (whole.manifest_sha256, whole.trace_sha256, whole.stats) == (fed.manifest_sha256, fed.trace_sha256, fed.stats)
+    assert fed.stats["tied_arrivals"] == 3 and fed.stats["peak_buffered"] == 41  # 同窗 40 条，加用来判断读到头的一条
+
+
+@pytest.mark.parametrize("fed", [False, True])
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_同窗长串超过限额时明确失败_至多读到限额(policy, fed):
+    events, read = crowd(40), []
+
+    def reading():
+        for e in events:
+            read.append(e)
+            yield e
+
+    given = ([], [Feed("ws", MARKET, reading())]) if fed else (events, [])
+    with pytest.raises(TooManyUndecided, match="ws.*40"):
+        replay(config(max_undecided=40, tie_policy=policy), given[0], {"book": visible_books(events)}, fixed(1000), StubVenue(), StubAccount(), feeds=given[1])
+    assert not fed or len(read) == 42  # 首条早已生效，缓存 40 条，再读一条时拒绝
+
+
+def test_没有同窗长串时缓存不随条数增长():
+    peaks = {n: run(ladder("ws", MARKET, 100, n), cfg=config(end_ns=2000 * MS))[0].stats["peak_buffered"] for n in (300, 3000)}
+    assert peaks[300] == peaks[3000] <= 2
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.0, True, None])
+def test_缓存限额须为正整数(bad):
+    with pytest.raises((TypeError, ValueError)):
+        config(max_undecided=bad)

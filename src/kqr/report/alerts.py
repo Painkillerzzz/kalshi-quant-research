@@ -72,9 +72,9 @@ def from_replay(replay: dict) -> list[dict]:
 
 
 def from_account(account: dict, result: dict) -> list[dict]:
-    out = []
+    out, told = [], {a["order_id"] for a in account["alerts"] if a["kind"] == "unknown_order" and a["end_ns"] is None}
     for o in account["orders"]:
-        if o["state"] == "unknown":
+        if o["state"] == "unknown" and o["order_id"] not in told:  # 订单管理已告警的这一张不重复列出
             out.append(alert("unknown_order", "critical", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "状态未核实，预留不释放，禁止换号重发", None, ("order", o["order_id"])))
         if o["maker_unmodeled"]:
             out.append(alert("maker_unmodeled", "serious", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "挂单期间可能已成交而未计，本次损益不可认证", None, ("order", o["order_id"])))

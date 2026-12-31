@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from kqr.ledger.types import Fill, Intent
+from kqr.ledger.types import Fill, Intent, MarketRef
 
 # 仓库里没有真实网关，所以真实环境在这一层就拒绝
 LOCAL_ENVIRONMENTS = frozenset({"synthetic", "paper", "replay"})
@@ -16,6 +16,10 @@ class Scopes:
     event: str
     station_day: str | None
     underlying: str | None
+
+
+class FeeInvalid(Exception):
+    """费率来源给出不合约定的答案，或查询本身出错。不得据此报价或入账。"""
 
 
 class AccountFailed(Exception):
@@ -36,11 +40,17 @@ class Account(Protocol):
 
     def cancel_requested(self, intent_id: str, evidence_id: str, at_ns: int) -> None: ...
 
-    def book(self, fill: Fill, at_ns: int) -> str | None:
+    def book(self, fill: Fill, market: MarketRef, at_ns: int) -> str | None:
         """入账。返回 None 表示已入账，否则为未入账原因。OMS 不会重复送入，账本若认为重复，说明标识撞了，也须给出原因。"""
 
-    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> None:
-        """声明终态与累计成交。成交未到齐的差额由账本继续占用。"""
+    def close(self, intent_id: str, filled_count_e2: int, reason: str, evidence_id: str, at_ns: int) -> str | None:
+        """声明终态与累计成交。成交未到齐的差额由账本继续占用。返回未受理原因；为空时账本终态须已是该数量，重复声明同样如此。"""
+
+    def correct_close(self, intent_id: str, revision: int, filled_count_e2: int, note: str, evidence_id: str, at_ns: int) -> str | None:
+        """人工更正已声明的终态。返回未受理原因。"""
+
+    def record(self, fact, at_ns: int) -> str | None:
+        """记入资金进出、结果公布或到账。返回未入账原因。"""
 
     def reserved_e6(self, intent_id: str) -> int: ...
 
@@ -60,10 +70,11 @@ class VenueOrder:
     client_order_id: str
     ticker: str
     exchange_index: int
-    status: str  # resting / canceled / executed
+    status: str  # resting / canceled / executed / rejected
     filled_e2: int
     remaining_e2: int
     evidence_id: str
+    reason: str | None = None  # 对方给出的终态原因，用账本 OrderClosed 的取值；没有给出就留空
 
 
 @dataclass(frozen=True, slots=True)
