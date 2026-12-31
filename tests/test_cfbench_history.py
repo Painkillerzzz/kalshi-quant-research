@@ -131,27 +131,83 @@ def test_points_keep_text_order_and_conflicts():
     assert unreadable == 1 and extra == {"amendTime": 1}
 
 
-def test_probe_explains_coverage_without_values_or_writing(tmp_path, run, capsys):
-    source = Source()
-    source.answers = {h: body(h, value="777.77") for h in range(START - 24 * HOUR * 2000, NOW, 24 * HOUR)}
-    earliest = (NOW // 86400 - 100) * 86400
-    original = Source.__call__
+DAY = 24 * HOUR
+TODAY = NOW // DAY
 
-    def answer(path, params, n):
-        status, headers, b = original(source, path, params, n)
-        if source.asked and source.asked[-1] < earliest:
+
+class Coverage(Source):
+    """最近 days 天有数据，更早为空；个别日期可以改写。按请求生成，不预建。"""
+
+    def __init__(self, days, special=None):
+        super().__init__()
+        self.first, self.special = TODAY - days, special or {}
+
+    def __call__(self, path, params, n):
+        status, headers, answer = super().__call__(path, params, n)
+        if path == "/api_keys":
+            return status, headers, answer
+        at = self.asked[-1]
+        if at // DAY in self.special:
+            answer = self.special[at // DAY]
+            return answer if isinstance(answer, tuple) else (200, {}, answer)
+        if at // DAY < self.first:
             return 200, {}, {"data": {"payload": []}}
-        return (status, headers, body(source.asked[-1], value="777.77")) if path != "/api_keys" else (status, headers, b)
+        return 200, {}, body(at, 200 if len(self.asked) == 1 else 600_000, value="777.77")
 
-    before = sorted(tmp_path.rglob("*"))
-    assert run(answer, "--probe") == 0
+
+def test_probe_explains_coverage_without_values_or_writing(tmp_path, run, capsys):
+    source, before = Coverage(100), sorted(tmp_path.rglob("*"))
+    assert run(source, "--probe") == 0
     got = json.loads(capsys.readouterr().out)
     assert got["sample"]["points"] == 18_000 and got["sample"]["spacing_ms"] == {"200": 17_999} and got["sample"]["first_offset_ms"] == 0 and got["sample"]["last_offset_ms"] == 3_599_800
-    assert got["earliest_day"] == iso(earliest)[:10] and "777" not in json.dumps(got)
-    assert sorted(tmp_path.rglob("*")) == before and len(source.asked) < 25
+    assert got["earliest_day"] == iso((TODAY - 100) * DAY)[:10] and got["unresolved"] is None and "连续" in got["assumption"]
+    assert "777" not in json.dumps(got) and sorted(tmp_path.rglob("*")) == before and len(source.asked) < 25
 
 
-def test_report_separates_not_fetched_from_no_data_and_compares_with_live(tmp_path, run, capsys):
+@pytest.mark.parametrize("answer", [(400, {}, {}), (404, {}, {}), "not json", {"data": {"payload": None}}, body(START, 600_000)])
+@pytest.mark.parametrize("back", [128, 96])
+def test_probe_never_takes_an_unclear_answer_for_no_data(run, capsys, answer, back):
+    """倍增途中（128）与二分中点（96）各一次：说不清的回答不得当作没有数据，也就不给出最早日期。"""
+    assert run(Coverage(100, {TODAY - back: answer}), "--probe") == 1
+    got = json.loads(capsys.readouterr().out)
+    assert got["earliest_day"] is None and got["unresolved"]["day"] == iso((TODAY - back) * DAY)[:10] and got["unresolved"]["reason"]
+    assert got["earliest_day_with_data"] == iso((TODAY - 64) * DAY)[:10]
+
+
+def states(d):
+    r = report(d)
+    assert sum(r["states"].values()) == r["planned_hours"]
+    return {k: v for k, v in r["states"].items() if v}, r["hours_by_state"]
+
+
+def test_report_accounts_for_every_planned_hour(tmp_path, run):
+    d, source = tmp_path / "h", Source()
+    source.answers = {START + 24 * HOUR: (404, {}, {}), START + 26 * HOUR: {"data": {"payload": []}}, START + 27 * HOUR: "not json", START + 28 * HOUR: (404, {}, {})}
+    assert run(source, *span(24, 32), "--data-dir", d) == 1
+    counts, hours = states(d)
+    assert counts == {"ok": 1, "empty": 1, "unusable": 1, "failed": 2, "not_mature": 3}
+    assert hours["failed"] == [iso(START + 24 * HOUR), iso(START + 28 * HOUR)] and hours["not_mature"][0] == iso(START + 29 * HOUR)
+    source.answers.clear()
+    assert run(source, *span(24, 29), "--data-dir", d) == 0
+    assert states(d)[0] == {"ok": 5, "not_mature": 3}  # 重试成功只计一次
+
+
+def test_an_aborted_run_leaves_its_tail_on_record_until_completed(tmp_path, run):
+    """30 天全部失败：第五次后中止，其余小时须报为未尝试；补齐后恰为 720。"""
+    d = tmp_path / "h"
+    first = NOW - HOUR - 720 * HOUR
+    args = ["--from", iso(first), "--to", iso(first + 720 * HOUR), "--data-dir", d]
+    down = Source()
+    down.answers = {first + h * HOUR: (404, {}, {}) for h in range(720)}
+    assert run(down, *args) == 1 and len(down.asked) == 5
+    assert states(d)[0] == {"failed": 5, "not_attempted": 715}
+    partly = Source()
+    partly.answers = {first + h * HOUR: (403, {}, {}) for h in range(6, 720)}
+    assert run(partly, *args) == 1
+    assert states(d)[0] == {"ok": 6, "failed": 1, "not_attempted": 713}
+
+
+def test_report_compares_with_live(tmp_path, run, capsys):
     d, source = tmp_path / "h", Source()
     source.answers = {START: body(START, skip=(7,)), START + HOUR: {"data": {"payload": []}}}
     run(source, *span(0, 2), "--data-dir", d)
@@ -159,7 +215,7 @@ def test_report_separates_not_fetched_from_no_data_and_compares_with_live(tmp_pa
     at = START * 1000
     live = store_of(tmp_path / "live", [(at + 100, tick(at, "100.250")), (at + 1100, tick(at + 1000, "100.3")), (at + 7100, tick(at + 7000, "100.25")), (at + 5 * HOUR * 1000, tick(at + 5 * HOUR * 1000, "1"))])
     r = report(d, live)
-    assert r["hours"] == 2 and r["hours_without_data"] == [START + HOUR] and r["hours_not_fetched"] == [START + 2 * HOUR]
+    assert r["planned_ranges"] == [[iso(START), iso(START + 2 * HOUR)], [iso(START + 3 * HOUR), iso(START + 4 * HOUR)]]
     assert r["points"] == 17_995 + 60 and r["decimals"] == {"2": 18_055}
     assert r["seconds_without_whole_second_point"] == 1 + 3540
     assert r["live"] == {"compared": 3, "equal": 1, "different": 1, "absent_from_history": 1}

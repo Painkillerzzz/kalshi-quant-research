@@ -8,9 +8,11 @@
 """
 
 import argparse
+import itertools
 import json
 import sys
 import time
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -40,10 +42,14 @@ def iso(s: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s))
 
 
+class Empty(ValueError):
+    """上游明确给出空列表：该时段没有数据。其余读不出的情形都只说明“不清楚”。"""
+
+
 def points(text: str, start_s: int) -> tuple[list[tuple[int, str]], int, dict[str, int]]:
     """一小时响应里的 (按源时间升序的 (毫秒, 数值原文), 读不出的条数, 附加字段计数)。
 
-    同一毫秒的多个值全部给出，不合并。整页不可用时抛 ValueError：结构不符、为空，或含有所问时段以外的点。
+    同一毫秒的多个值全部给出，不合并。整页不可用时抛 ValueError：结构不符，或含有所问时段以外的点；空列表抛 Empty。
     """
     try:
         rows = loads(text)["data"]["payload"]
@@ -52,7 +58,7 @@ def points(text: str, start_s: int) -> tuple[list[tuple[int, str]], int, dict[st
     if not isinstance(rows, list):
         raise ValueError("响应结构不符")
     if not rows:
-        raise ValueError("没有数据")
+        raise Empty("没有数据")
     out, unreadable, extra = [], 0, Counter()
     for row in rows:
         try:
@@ -80,6 +86,7 @@ class Page:
     unreadable: int = 0
     extra: dict | None = None
     problem: str | None = None
+    empty: bool = False
 
 
 def _page(record: dict) -> Page:
@@ -88,28 +95,49 @@ def _page(record: dict) -> Page:
     try:
         return Page(*head, *points(record["raw"], start))
     except ValueError as e:
-        return Page(*head, None, problem=str(e))
+        return Page(*head, None, problem=str(e), empty=isinstance(e, Empty))
 
 
-def read(root: Path) -> Iterator[Page]:
-    """按时段升序，每小时一页。没有出现的小时就是没有抓取。同一小时抓过多次时取首个可用的，都不可用则取最后一次。"""
-    source, where = SegmentReader(root), {}
+def _index(source: SegmentReader) -> tuple[list[dict], dict[int, list[tuple[str, int, str]]]]:
+    """(各次运行的计划, {小时: [(段, 序号, 记录类型)]})，均按采集先后。"""
+    plans, attempts = [], {}
     for name in source.segments:
         for r in source.segment(name):
-            if r["kind"] == "rest_page" and r["path"] == HISTORY_PATH:
-                where.setdefault(r["period_start_s"], []).append((name, r["ingest_seq"]))
-    for start in sorted(where):
-        for name, seq in where[start]:
+            if r.get("event") == "history_planned":
+                plans.append(r)
+            elif r.get("path") == HISTORY_PATH and "period_start_s" in r:
+                attempts.setdefault(r["period_start_s"], []).append((name, r["ingest_seq"], r["kind"]))
+    return plans, attempts
+
+
+def _best(source: SegmentReader, tries: list[tuple[str, int, str]]) -> Page | None:
+    """首个可用的页；都不可用则取最后一页；只有失败记录时为空。"""
+    page = None
+    for name, seq, kind in tries:
+        if kind == "rest_page":
             page = next(_page(r) for r in source.segment(name) if r.get("ingest_seq") == seq)
             if page.points is not None:
                 break
-        yield page
+    return page
 
 
-def backfill(store: SegmentStore, client: IndexClient, start_s: int, end_s: int, *, pause_s: float, out: Callable[[str], None]) -> list[int]:
-    """抓取 [start_s, end_s) 内尚未取得的各小时，返回未能取得的小时。每小时封段并记检查点，中断后重跑只补缺的。"""
+def read(root: Path) -> Iterator[Page]:
+    """按时段升序，每小时一页，重取过的只给一次。没有出现的小时是没有取得响应，原因见报告的 states。"""
+    source = SegmentReader(root)
+    for _, tries in sorted(_index(source)[1].items()):
+        if page := _best(source, tries):
+            yield page
+
+
+def backfill(store: SegmentStore, client: IndexClient, start_s: int, end_s: int, ready_s: int, *, pause_s: float, out: Callable[[str], None]) -> list[int]:
+    """抓取 [start_s, end_s) 内尚未取得的各小时，返回未能取得的小时。每小时封段并记检查点，中断后重跑只补缺的。
+
+    先把计划范围与成熟边界 ready_s 落盘，之后无论在哪里中断，每个小时的去向都能对账。ready_s 起的小时可能尚未齐全，不取。
+    """
+    store.append({"kind": "rest_event", "source": "kalshi_rest", "event": "history_planned", "range_start_s": start_s, "range_end_s": end_s, "mature_until_s": ready_s, "received_at_ns": client.clock()})
+    store.seal()
     failed, streak = [], 0
-    for hour in range(start_s, end_s, HOUR):
+    for hour in range(start_s, min(end_s, ready_s), HOUR):
         key = f"cfbench_history/{INDEX}/{hour}"
         if store.checkpoint(key):
             continue
@@ -117,10 +145,10 @@ def backfill(store: SegmentStore, client: IndexClient, start_s: int, end_s: int,
             r = client.history(INDEX, hour)
         except RequestFailed as e:
             problem = f"请求失败（{e.status or '无响应'}）"
-            if e.status in (401, 403):
-                raise
             store.append({"kind": "rest_event", "source": "kalshi_rest", "path": HISTORY_PATH, "event": "history_failed", "period_start_s": hour, "reason": problem, "received_at_ns": client.clock()})
             store.seal()
+            if e.status in (401, 403):
+                raise
         else:
             record = store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "period_start_s": hour, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns,
                                    "backfilled_at_ns": r.received_at_ns, "visibility_tier": "V3", "raw": r.text})  # fmt: skip
@@ -144,19 +172,24 @@ def _spacing(times: list[int]) -> Counter:
     return Counter(str(b - a) for a, b in zip(times, times[1:]))
 
 
+class _Unclear(Exception):
+    pass
+
+
 def probe(client: IndexClient, *, pause_s: float) -> dict:
-    """取一个样本小时说明点的时间规律，再二分最早有数据的日期（假定从某日起连续可得）。"""
+    """取一个样本小时说明点的时间规律，再二分最早有数据的日期。
+
+    只有上游明确给出空列表才算没有数据。请求失败、内容读不出或时段不符都是“不清楚”：立即停止，不给出最早日期，只给出已证实有数据的日期。
+    """
 
     def available(day: int) -> bool:
         time.sleep(pause_s)
         try:
             points(client.history(INDEX, day * DAY).text, day * DAY)
-        except RequestFailed as e:
-            if e.status not in (400, 404):
-                raise
+        except Empty:
             return False
-        except ValueError:
-            return False
+        except (RequestFailed, ValueError) as e:
+            raise _Unclear(day, f"请求失败（{e.status or '无响应'}）" if isinstance(e, RequestFailed) else str(e)) from None
         return True
 
     hour = now_s() // HOUR * HOUR - 2 * DAY
@@ -169,53 +202,80 @@ def probe(client: IndexClient, *, pause_s: float) -> dict:
         "spacing_ms": dict(_spacing(times).most_common(5)), "decimals": dict(Counter(str(len(v.partition(".")[2])) for _, v in got)),
     }  # fmt: skip
     today = now_s() // DAY
-    good, back = today - 2, 4
-    while back <= MAX_BACK_DAYS and available(today - back):
-        good, back = today - back, back * 2
-    bad = today - back
-    if back <= MAX_BACK_DAYS:
-        while good - bad > 1:
+    good, bad, back, unresolved = None, None, 2, None
+    try:
+        while back <= MAX_BACK_DAYS:
+            if not available(today - back):
+                bad = today - back
+                break
+            good, back = today - back, back * 2
+        while good is not None and bad is not None and good - bad > 1:
             middle = (good + bad) // 2
             good, bad = (middle, bad) if available(middle) else (good, middle)
-    return {"sample": sample, "earliest_day": iso(good * DAY)[:10], "earliest_day_is_limit_of_search": back > MAX_BACK_DAYS}
+    except _Unclear as e:
+        unresolved = {"day": iso(e.args[0] * DAY)[:10], "reason": e.args[1]}
+
+    def date(day: int | None) -> str | None:
+        return None if day is None else iso(day * DAY)[:10]
+
+    return {
+        "sample": sample, "earliest_day": date(good) if bad is not None and unresolved is None else None, "earliest_day_with_data": date(good), "latest_day_known_empty": date(bad), "unresolved": unresolved,
+        "assumption": "每个日期只查 00:00 起的一小时，并假定从最早日期起连续可得；其间是否有缺，以回补后的报告为准",
+    }  # fmt: skip
+
+
+STATES = ("ok", "empty", "unusable", "failed", "not_attempted", "not_mature")
 
 
 def report(root: Path, live: Path | None = None) -> dict:
-    """逐小时读取，内存不随天数增长；只有前向录制的值整体留在内存。"""
+    """逐小时读取，内存不随天数增长；只有前向录制的值整体留在内存。计划内每个小时恰有一种状态，合计等于计划小时数。"""
     forward = {}
     if live:
         for kind, x in read_live(live):
             if kind == "tick":
                 forward.setdefault(x.source_ms, set()).add(Fraction(x.value))
-    fetched, empty, unusable = [], [], {}
+    ordered = sorted(forward)
+    source = SegmentReader(root)
+    plans, attempts = _index(source)
+    mature = {}  # 计划内的小时 → 是否曾在某次运行中已经成熟
+    for p in plans:
+        for hour in range(p["range_start_s"], p["range_end_s"], HOUR):
+            mature[hour] = mature.get(hour, False) or hour < p["mature_until_s"]
+    by_state = {s: [] for s in STATES}
     n = Counter(points=0, unreadable=0, conflicts=0, seconds_without_whole_second_point=0)
     spacing, decimals, extra, compared = Counter(), Counter(), Counter(), Counter(compared=0, equal=0, different=0, absent_from_history=0)
-    for page in read(root):
-        fetched.append(page.start_s)
-        if page.points is None:
-            if page.problem == "没有数据":
-                empty.append(page.start_s)
-            else:
-                unusable[iso(page.start_s)] = page.problem
+    for hour in sorted(mature):
+        tries = attempts.get(hour)
+        if not tries:
+            by_state["not_attempted" if mature[hour] else "not_mature"].append(iso(hour))
             continue
+        page = _best(source, tries)
+        if page is None or page.points is None:
+            by_state["failed" if tries[-1][2] != "rest_page" else "empty" if page.empty else "unusable"].append(iso(hour))
+            continue
+        by_state["ok"].append(iso(hour))
         values = {}
         for at, value in page.points:
             values.setdefault(at, set()).add(Fraction(value))
             decimals[str(len(value.partition(".")[2]))] += 1
         n.update(points=len(page.points), unreadable=page.unreadable, conflicts=sum(len(v) > 1 for v in values.values()),
-                 seconds_without_whole_second_point=sum((page.start_s + s) * 1000 not in values for s in range(HOUR)))  # fmt: skip
+                 seconds_without_whole_second_point=sum((hour + s) * 1000 not in values for s in range(HOUR)))  # fmt: skip
         spacing += _spacing(sorted(values))
         extra.update(page.extra)
-        for at in [t for t in forward if page.start_s * 1000 <= t < (page.start_s + HOUR) * 1000]:
+        for at in ordered[bisect_left(ordered, hour * 1000) : bisect_left(ordered, (hour + HOUR) * 1000)]:
             compared["compared"] += 1
             compared["absent_from_history" if at not in values else "equal" if values[at] == forward[at] else "different"] += 1
-    whole_range = range(fetched[0], fetched[-1] + 1, HOUR) if fetched else []
     out = {
-        "first_hour": iso(fetched[0]) if fetched else None, "last_hour": iso(fetched[-1]) if fetched else None, "hours": len(fetched) - len(empty) - len(unusable),
-        "hours_without_data": empty, "hours_unusable": unusable, "hours_not_fetched": sorted(set(whole_range) - set(fetched)), **n,
+        "planned_ranges": _ranges(sorted(mature)), "planned_hours": len(mature), "states": {k: len(v) for k, v in by_state.items()}, "hours_by_state": {k: v for k, v in by_state.items() if k != "ok"}, **n,
         "spacing_ms": dict(spacing.most_common(10)), "decimals": dict(sorted(decimals.items())), "extra_fields": dict(sorted(extra.items())),
     }  # fmt: skip
     return out | ({"live": dict(compared)} if live else {})
+
+
+def _ranges(hours: list[int]) -> list[list[str]]:
+    """连续的小时合成 [起, 止)。"""
+    groups = [[h for _, h in g] for _, g in itertools.groupby(enumerate(hours), lambda x: x[1] - x[0] * HOUR)]
+    return [[iso(g[0]), iso(g[-1] + HOUR)] for g in groups]
 
 
 def _range(first: str | None, last: str | None) -> tuple[int, int]:
@@ -252,14 +312,15 @@ def main(argv=None) -> int:
         client = IndexClient(Endpoint(a.environment, a.loopback_port), load_signer(a.key_dir), timeout_s=60.0, max_attempts=4)
         client.require_read_only()
         if a.probe:
-            print(json.dumps(probe(client, pause_s=a.pause_s), ensure_ascii=False, indent=1))
-            return 0
+            found = probe(client, pause_s=a.pause_s)
+            print(json.dumps(found, ensure_ascii=False, indent=1))
+            return 1 if found["unresolved"] else 0
         ready = (now_s() - SETTLE_S) // HOUR * HOUR
         if end > ready:
             print(f"{iso(ready)} 起的数据可能尚未齐全，本次不取", file=sys.stderr)
         with SegmentStore(a.data_dir, environment=a.environment, config=CONFIG) as store:
             _claim(store, CONFIG)
-            failed = backfill(store, client, start, min(end, ready), pause_s=a.pause_s, out=lambda s: print(s, file=sys.stderr))
+            failed = backfill(store, client, start, end, ready, pause_s=a.pause_s, out=lambda s: print(s, file=sys.stderr))
         print(f"完成，未能取得 {len(failed)} 小时")
         return 1 if failed else 0
     except (RequestRefused, RequestFailed, StoreFailed, ValueError, RuntimeError, OSError) as e:
