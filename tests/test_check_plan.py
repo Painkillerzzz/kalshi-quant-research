@@ -57,11 +57,11 @@ def test_trailing_empty_column_is_reported(found):
     assert found(row, row + "|") and found(row, row + " |")
 
 
-def test_dependency_is_read_as_a_whole_number(found):
-    """两张表同时把 G1 写成 G10：两边一致，但指向不存在的更晚阶段。"""
+@pytest.mark.parametrize("fake", ["G10", "G01", "G8", "G001"])
+def test_dependency_must_name_a_real_stage(found, fake):
+    """两张表同时把 G1 写成别的编号：两边一致，但没有这个阶段。"""
     text = (ROOT / "PLAN.md").read_text(encoding="utf-8")
     rows = [line for line in text.splitlines() if line.startswith("| G2")]
     assert len(rows) == 2 and all("G1" in r for r in rows)
     start, end = text.index(rows[0]), text.index(rows[1]) + len(rows[1])
-    both = text[start:end].replace(rows[0], rows[0].replace("G1", "G10")).replace(rows[1], rows[1].replace("G1", "G10"))
-    assert found(text[start:end], both) == ["PLAN.md G2 依赖了自身或更晚的阶段"]
+    assert found(text[start:end], text[start:end].replace(rows[0], rows[0].replace("G1", fake)).replace(rows[1], rows[1].replace("G1", fake))) == [f"PLAN.md 出现不存在的阶段编号 {fake}"]

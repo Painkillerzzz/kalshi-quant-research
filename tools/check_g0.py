@@ -254,6 +254,8 @@ def plan(text: str | None = None) -> None:
     stages, first, second = [f"G{n}" for n in range(8)], rows[:8], rows[8:]
     for name, table in (("阶段表", first), ("合入与验收表", second)):
         check([r[0].split()[0] for r in table] == stages, f"PLAN.md {name} 的阶段编号不是 G0 至 G7 各一行")
+    if odd := [t for r in rows for t in re.findall(r"G\d+", " ".join(r)) if t not in stages]:
+        return check(False, f"PLAN.md 出现不存在的阶段编号 {odd[0]}")
     needs = lambda cell: {int(n) for n in re.findall(r"G(\d+)", cell)}  # noqa: E731  按完整编号，G10 不是 G1
     for a, b in zip(first, second):
         stage = a[0].split()[0]
