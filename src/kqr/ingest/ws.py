@@ -10,9 +10,12 @@ import logging
 import random
 import ssl
 import sys
+import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
@@ -20,7 +23,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 from kqr.core.canonical import loads
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.standard.continuity import Continuity
+from kqr.standard.continuity import Continuity, whole
 
 
 class _NoRedirect(connect):
@@ -39,6 +42,8 @@ NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断
 
 # 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
 TRANSIENT = {1, 10, 18, 25, 27}
+ALREADY_SUBSCRIBED = 6
+MAX_DEGRADED_RETRY_S = 600.0  # 部分市场或辅助频道降级后，重试间隔逐次加倍的上限
 
 
 class CaptureStopped(RuntimeError):
@@ -68,7 +73,7 @@ class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
     def __init__(self, store: SegmentStore, markets: list[str], *, port: int | None = None, client: ReadClient | None = None, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
-                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, subscription_id: str):
+                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, degraded_retry_s=30.0, subscription_id: str):
         """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。"""
         if not isinstance(subscription_id, str) or not subscription_id.strip() or subscription_id != subscription_id.strip():
             raise ValueError("逻辑订阅标识须为非空白字符串，首尾不含空白")
@@ -88,6 +93,7 @@ class Recorder:
         self.snapshot_interval_s, self.close_timeout_s = snapshot_interval_s, close_timeout_s
         self.records_per_segment, self.base_delay_s, self.max_delay_s = records_per_segment, base_delay_s, max_delay_s
         self.state = Continuity(markets, clock())
+        self.degraded_retry_s = degraded_retry_s
         self._since_seal = 0
         self._command = 0
         self._recovered = False
@@ -165,14 +171,17 @@ class Recorder:
     async def _pump(self, ws, connection: str, params: dict) -> None:
         now = asyncio.get_running_loop().time
         pending = {}  # 命令 ID → (频道, 确认期限)
-        for channel, p in (
-            ("orderbook_delta", params),
-            ("trade", {"channels": ["trade"], "market_tickers": self.markets}),
-            ("market_lifecycle_v2", {"channels": ["market_lifecycle_v2"]}),  # 该频道不支持市场过滤
-        ):
+        channels = {
+            "orderbook_delta": params,
+            "trade": {"channels": ["trade"], "market_tickers": self.markets},
+            "market_lifecycle_v2": {"channels": ["market_lifecycle_v2"]},  # 该频道不支持市场过滤
+        }
+        self._down: dict[str, _Down] = {}  # 本连接中降级的辅助频道
+        for channel, p in channels.items():
             pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
         flushed = checked = now()
         requests, asked, abandoned = 0, None, False
+        missing: _Down | None = None  # 放弃等待快照的市场，慢速重试
         while True:
             try:
                 raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
@@ -190,6 +199,10 @@ class Recorder:
                 if now() > deadline:
                     del pending[command]
                     self._channel_failed(channel, "ack_timeout", connection)
+            for channel, down in self._down.items():
+                if down.due(now()) and all(c != channel for c, _ in pending.values()):
+                    down.next(now(), self.degraded_retry_s)
+                    pending[await self._send(ws, "subscribe", channels[channel])] = (channel, now() + self.ack_timeout_s)
             if self.state.need_reconnect:
                 raise _EndSession("subscription_ended")
             if self._since_seal >= self.records_per_segment:
@@ -207,6 +220,12 @@ class Recorder:
                     self._record("ws_event", connection, event="snapshot_check", markets=held, command_id=command)
             if len(waiting) < len(open_markets) or not open_markets:
                 self._recovered = True
+            if missing and (back := [m for m in missing.names if m not in waiting]):
+                self._regained("snapshot_recovered", connection, missing, back)
+                missing = missing if missing.names else None
+            if missing and missing.due(now()):
+                missing.next(now(), self.degraded_retry_s)
+                await self._send(ws, "update_subscription", {"sids": [self.state.sid], "action": "get_snapshot", "market_tickers": missing.names})
             if not waiting:
                 requests, asked, abandoned, self.state.need_snapshot = 0, None, False, False
                 continue
@@ -222,44 +241,116 @@ class Recorder:
                     raise _EndSession("snapshot_timeout")
                 abandoned = True  # 部分市场无快照：保留其缺口，不为它们打断其余市场
                 self._record("ws_event", connection, event="snapshot_abandoned", markets=waiting)
+                if fresh := [m for m in waiting if missing is None or m not in missing.names]:
+                    _notice("markets_degraded", self.subscription_id, f"{len(fresh)} 个市场没有快照，记为缺口，其余照常录制；继续重试：{', '.join(fresh)}")
+                    missing = _Down(sorted({*fresh, *(missing.names if missing else [])}), missing.since if missing else now(), now() + self.degraded_retry_s)
 
     def _answer(self, text: str, pending: dict, connection: str) -> None:
-        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。"""
+        """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
+
+        形状不合格的确认与错误同样要有结论：标识不可读等于没有标识；错误码不可读时无从判断能否重试，按可重试处理，
+        次数由连续协议失败上限约束。
+        """
         try:
             msg = loads(text)
-            kind, body = msg["type"], msg.get("msg") or {}
+            kind, body = msg["type"], msg.get("msg")
         except (ValueError, KeyError, TypeError):
             return
         if kind not in ("subscribed", "error"):
             return
+        body = body if isinstance(body, dict) else {}
         if kind == "subscribed" and body.get("channel") == "orderbook_delta":
             if self.state.sid is not None:  # 是否有效由状态机判定，与重算同一规则
                 for c in [c for c, (channel, _) in pending.items() if channel == "orderbook_delta"]:
                     del pending[c]
             return
         command = msg.get("id")
-        if command is None:
+        if not whole(command):
             wanted = body.get("channel") if kind == "subscribed" else "orderbook_delta"
             command = next((c for c, (channel, _) in pending.items() if channel == wanted), None)
         if command not in pending:
             return
         channel, _ = pending[command]
-        if kind == "error":
+        if channel in self._down and (kind == "subscribed" and body.get("channel") == channel or kind == "error" and body.get("code") == ALREADY_SUBSCRIBED):
             del pending[command]
-            self._channel_failed(channel, f"rejected_{body.get('code')}", connection, stop=body.get("code") not in TRANSIENT)
+            self._regained("channel_recovered", connection, self._down.pop(channel), [channel])
+        elif kind == "error":
+            del pending[command]
+            code = body.get("code")
+            self._channel_failed(channel, f"rejected_{code if whole(code) else 'unreadable'}", connection, stop=whole(code) and code not in TRANSIENT)
         elif body.get("channel") == channel:
             del pending[command]
 
     def _channel_failed(self, channel: str, why: str, connection: str, *, stop: bool = False) -> None:
-        """盘口失败则结束连接；其他频道失败只降级并留痕。"""
+        """盘口失败则结束连接；其他频道失败只降级、留痕并慢速重试。"""
         if channel == "orderbook_delta":
             raise _EndSession(f"subscribe_{why}", stop=stop)
         self._record("ws_event", connection, event="channel_degraded", channel=channel, reason=why)
+        if channel not in self._down:
+            at = asyncio.get_running_loop().time()
+            self._down[channel] = _Down([channel], at, at + self.degraded_retry_s)
+            _notice("channel_degraded", self.subscription_id, f"频道 {channel} 未能订阅（{why}），盘口照常录制；继续重试")
+
+    def _regained(self, event: str, connection: str, down: "_Down", names: list[str]) -> None:
+        lasted = round(asyncio.get_running_loop().time() - down.since, 1)
+        down.names = [m for m in down.names if m not in names]
+        self._record("ws_event", connection, event=event, markets=[] if event == "channel_recovered" else names, channel=names[0] if event == "channel_recovered" else None, lasted_s=lasted)
+        _notice(event, self.subscription_id, f"已恢复，持续 {lasted} 秒：{', '.join(names)}")
+
+
+@dataclass
+class _Down:
+    """一项部分降级：范围、起始时刻与下次重试。间隔逐次加倍。"""
+
+    names: list[str]
+    since: float
+    retry_at: float
+    tries: int = 0
+
+    def due(self, now: float) -> bool:
+        return now >= self.retry_at
+
+    def next(self, now: float, base: float) -> None:
+        self.tries += 1
+        self.retry_at = now + min(MAX_DEGRADED_RETRY_S, base * 2**self.tries)
+
+
+_backlog: deque = deque(maxlen=500)  # 没能写出的提示。日志与数据可能同在一块写满的磁盘上，写不出日志不能影响录制，恢复后补报
+_emitting = threading.Lock()
+
+
+def _emit(stream: str, text: str) -> None:
+    with _emitting:
+        _backlog.append((stream, text))
+    deliver()
+
+
+def deliver() -> None:
+    """按次序写出积压的提示，写不动就留待下次。从不抛出写入错误。"""
+    with _emitting:
+        while _backlog:
+            stream, text = _backlog[0]
+            try:
+                _write(getattr(sys, stream), text + "\n")
+            except (OSError, ValueError):
+                return
+            _backlog.popleft()
+
+
+def _write(stream, text: str) -> None:
+    """绕过缓冲直接写。经缓冲写失败时，内容会滞留其中，此后每次写入与进程退出时都再次报错。"""
+    raw = getattr(getattr(stream, "buffer", None), "raw", None)
+    if raw is None:
+        print(text, end="", file=stream, flush=True)
+        return
+    data = text.encode()
+    while data:
+        data = data[raw.write(data) or 0 :]
 
 
 def _notice(alert: str, name: str, reason: str) -> None:
     row = {"alert": alert, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "subscription_id": name, "reason": reason}
-    print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+    _emit("stderr", json.dumps(row, ensure_ascii=False))
 
 
 def _announce(name: str, error: BaseException) -> None:

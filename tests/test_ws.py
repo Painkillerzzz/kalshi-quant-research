@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 from kqr.core.canonical import sha256
 from kqr.ingest.rest import RequestRefused
-from kqr.ingest.segments import SegmentStore
+from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
 from kqr.standard.continuity import Continuity, judge_frames, ordered, rebuild
 from kqr.standard.trades import merge_trades
@@ -579,6 +579,56 @@ def test_g1_06_other_channel_error_only_degrades(tmp_path):
     rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2)], max_connections=1, others=closing(True))
     degraded = {r["channel"]: r["reason"] for r in rows if r["kind"] == "ws_event"}
     assert degraded == {"trade": "rejected_10", "market_lifecycle_v2": "rejected_10"} and reasons(rows) == ["closed_1000"]
+
+
+def test_g1_41_partial_degradation_is_visible_retried_and_recovers(tmp_path, capsys):
+    """同一连接上 M1 正常、M2 长时无快照后恢复，成交频道先被拒后接受：不重连，M2 的缺口如实保留。"""
+    asked = {"trade": 0, "M2": 0}
+
+    async def go():
+        async def handler(ws):
+            seq = 0
+            async for text in ws:
+                c = json.loads(text)
+                p = c["params"]
+                if c["cmd"] == "subscribe" and p["channels"] == ["trade"]:
+                    asked["trade"] += 1
+                    ok = asked["trade"] > 2
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": "trade", "sid": 7}} if ok else {"id": c["id"], "type": "error", "msg": {"code": 10}}))
+                elif c["cmd"] == "subscribe":
+                    book = p["channels"] == ["orderbook_delta"]
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": p["channels"][0], "sid": 1 if book else 9}}))
+                    if book:
+                        seq += 1
+                        await ws.send(json.dumps(snapshot(seq, M1)))
+                elif M2 in p["market_tickers"]:
+                    asked["M2"] += 1
+                    if asked["M2"] > 4:
+                        seq += 1
+                        await ws.send(json.dumps(snapshot(seq, M2)))
+
+        async with serve(handler, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path, srv.sockets[0].getsockname()[1], snapshot_timeout_s=0.05, degraded_retry_s=0.05)
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(8):
+                while asked["trade"] < 3 or r._down or asked["M2"] < 5 or r.state.markets[M2].book is None:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            s.close()
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path).records())
+    assert sum(r["kind"] == "ws_open" for r in rows) == 1
+    events = [r["event"] for r in rows if r["kind"] == "ws_event"]
+    assert sorted(set(events)) == ["channel_degraded", "channel_recovered", "snapshot_abandoned", "snapshot_recovered"] and events.count("snapshot_recovered") == events.count("channel_recovered") == 1
+    alerts = [json.loads(x) for x in capsys.readouterr().err.splitlines() if x.startswith("{")]
+    assert sorted(x["alert"] for x in alerts) == ["channel_degraded", "channel_recovered", "markets_degraded", "snapshot_recovered"]
+    assert [M2 in x["reason"] and M1 not in x["reason"] for x in alerts if x["alert"] == "markets_degraded"] == [True]
+    first = next(r["received_at_ns"] for r in rows if "orderbook_snapshot" in r.get("raw", "") and M2 in r["raw"])
+    out, _ = rebuild(rows, [M1, M2], rows[0]["received_at_ns"], rows[-1]["received_at_ns"])
+    assert not any(r["state"] == "valid" and r["start_ns"] < first for r in out if r["market"] == M2)
 
 
 def test_backoff_is_capped_without_huge_powers(tmp_path):

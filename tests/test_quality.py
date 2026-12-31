@@ -1031,3 +1031,86 @@ def test_list_digest_equals_the_digest_of_the_whole_list():
         for x in items[:n]:
             d.add(x)
         assert d.hexdigest() == digest(items[:n]) and d.count == n
+
+
+def orphan(root, n, tail=b'{"half', records=1):
+    """崩溃留下的未封段：若干完整记录加半行，随后由下一次启动接管。返回原件名与内容。"""
+    s = SegmentStore(root, environment="synthetic")
+    for i in range(records):
+        s.append({"kind": "note", "raw": f"r{n}-{i}", "received_at_ns": n})
+    if not records:
+        s._open_segment()
+    s.flush()
+    path = s._path
+    s._file.close(), s.db.close(), s._lock.close()
+    with open(path, "ab") as f:
+        f.write(tail)
+    return path.name, path.read_bytes()
+
+
+def fresh_manifest(root, rebuilt=True):
+    """清单丢失；rebuilt 时像早期版本那样只补回段，不补接管登记。"""
+    (root / "manifest.sqlite3").unlink()
+    with sqlite3.connect(root / "manifest.sqlite3") as db:
+        db.executescript(SCHEMA)
+    if rebuilt:
+        s = SegmentStore.__new__(SegmentStore)
+        s.root, s.db = root, sqlite3.connect(root / "manifest.sqlite3", isolation_level=None)
+        s.rebuild_manifest()
+        s.db.close()
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_g1_50_surviving_original_of_a_lost_segment_is_never_dropped(tmp_path, rebuilt):
+    """B 的封段与清单都丢失，只剩接管原件，其首序号恰等于 A 之后：备份拒绝，原件不动；重新启动由原件封回同一段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2, records=2)
+    SegmentStore(root, environment="synthetic").close()
+    a, b = SegmentReader(root).segments
+    kept = (root / "sealed" / f"{b}.jsonl").read_bytes()
+    (root / "sealed" / f"{b}.jsonl").unlink()
+    fresh_manifest(root, rebuilt)
+    with pytest.raises(StoreFailed, match="原件须保留"):
+        backup(root, tmp_path / "bad")
+    assert (root / "adopted" / name).read_bytes() == data
+    for _ in range(2):  # 重启幂等
+        SegmentStore(root, environment="synthetic").close()
+        assert SegmentReader(root).segments == [a, b] and (root / "sealed" / f"{b}.jsonl").read_bytes() == kept
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "adopted" / name).read_bytes() == data and SegmentReader(tmp_path / "back").segments == [a, b]
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_g1_50_original_without_records_is_kept_as_evidence(tmp_path, rebuilt):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2, records=0)
+    SegmentStore(root, environment="synthetic").close()
+    fresh_manifest(root, rebuilt)
+    restore(backup(root, tmp_path / "bak"), tmp_path / "back")
+    assert (tmp_path / "back" / "adopted" / name).read_bytes() == data
+    for _ in range(2):
+        with SegmentStore(tmp_path / "back", environment="synthetic") as s:
+            assert s.db.execute("SELECT original, segment_sha256 FROM adoptions").fetchall() == [(name, None)]
+
+
+def test_g1_50_adoption_during_the_backup_is_left_for_the_next_one(tmp_path, monkeypatch):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    name, data = orphan(root, 2)
+    real, raced = evidence_module.SegmentReader, []
+
+    def racing(path):
+        reader = real(path)
+        if not raced:
+            raced.append(1)
+            SegmentStore(root, environment="synthetic").close()  # 列出已封段之后才接管
+        return reader
+
+    monkeypatch.setattr(evidence_module, "SegmentReader", racing)
+    files = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert raced and not any(k.startswith("adopted/") for k in files) and sum(k.startswith("sealed/") for k in files) == 1
+    monkeypatch.undo()
+    later = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert later[f"adopted/{name}"] == sha256(data) and sum(k.startswith("sealed/") for k in later) == 2
