@@ -1,6 +1,7 @@
 """OMS 接正式账本，再接回放与模拟交易所：一条意图从决策到资金到账。金额与 docs/replay-and-ledger.md 手算一致。"""
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
@@ -605,34 +606,80 @@ def test_doubtful_fee_is_kept_as_scenario_and_never_certified(desk):
     assert any(i.startswith("scenario_fee") for i in account.ledger.certification_issues())
 
 
-@pytest.mark.parametrize("wrong", [
-    {"evidence_id": None}, {"evidence_id": ""}, {"available_at_ns": None}, {"available_at_ns": SEE + 1},
-    {"scope_ticker": "OTHER"}, {"scope": "event"}, {"effective_from_ns": SEE + 1}, {"effective_to_ns": SEE},
-])
-def test_unsound_fee_answer_is_treated_as_unknown(desk, wrong):
-    """无证据、晚一纳秒才可知、不属于该市场、不覆盖该时刻：不预留、不入账，成交留待处理。"""
-    table, broken = FeeTable(Polls().quiet(H).rows, SCHEDULE), [True]
+class Tampered:
+    """由真实费率表作答，`on` 为真时把答案改坏。`since` 之后的时段才改，用来只坏中后段。"""
 
-    class Query:
-        def fee_as_of(self, *args):
-            answer = table.fee_as_of(*args)
-            if not broken[0]:
-                return answer
-            of_version = {k: v for k, v in wrong.items() if hasattr(answer.value, k)}
-            return dataclasses.replace(answer, value=dataclasses.replace(answer.value, **of_version), **{k: v for k, v in wrong.items() if k not in of_version})
+    def __init__(self, polls, answer=None, version=None, since=0):
+        self.table, self.answer, self.version, self.since, self.on = FeeTable(polls.rows, SCHEDULE), answer or {}, version or {}, since, True
 
-    account = desk(Query())
-    gate = account.on_intents((order_at(),), SEE)
-    assert gate.submissions == () and gate.rejections == (("i1", "fee_unknown"),)
+    def fee_as_of(self, *args):
+        good = self.table.fee_as_of(*args)
+        if not self.on or args[3] < self.since:
+            return good
+        if self.answer == "raise":
+            raise OSError("disk")
+        return SimpleNamespace(**vars(good) | {"value": SimpleNamespace(**vars(good.value) | self.version)} | self.answer)
+
+
+BAD_ANSWERS = [
+    ({"value": None}, {}), ({"evidence_id": None}, {}), ({"evidence_id": ""}, {}), ({"evidence_id": 7}, {}),
+    ({"available_at_ns": None}, {}), ({"available_at_ns": True}, {}), ({"available_at_ns": SEE + 1}, {}),
+    ({"tier": "V3"}, {}), ({"tier": None}, {}), ({"tier": "V9"}, {}), ("raise", {}),
+    ({}, {"scope_ticker": "OTHER"}), ({}, {"scope": "event"}), ({}, {"scope": ["series"]}), ({}, {"status": "certified"}),
+    ({}, {"effective_from_ns": SEE + 1}), ({}, {"effective_from_ns": None}), ({}, {"effective_to_ns": SEE}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("answer,version", BAD_ANSWERS)
+def test_bad_fee_answer_stops_new_orders_and_parks_fills(desk, answer, version):
+    """坏答案不报价、不入账、不崩溃：告警落库并停止下新单，已有成交留待处理，来源修好后重试入账。"""
+    source = Tampered(Polls().quiet(H), answer, version)
+    account = desk(source)
+    oms = account.oms
+    assert account.on_intents((order_at("bad"),), SEE).rejections == (("bad", "fee_unknown"),)
+    assert [a["kind"] for a in oms.alerts().values()] == ["fee_invalid"]
     assert account.ledger.shard(0).reserved_e6 == 0 and account.fee_evidence() == []
+    source.on = False
+    assert account.on_intents((order_at("next"),), SEE).rejections == (("next", "alert:fee_invalid"),)  # 须先人工复核
 
-    broken[0] = False
-    account.on_intents((order_at("i2"),), SEE)
-    held = account.oms.account.reserved_e6("i2")
-    broken[0] = True
-    fill_at(account, SEE, SEE, "i2")
-    assert account.ledger.positions() == {} and account.oms.account.reserved_e6("i2") == held > 0
-    assert [a["kind"] for a in account.oms.alerts().values()] == ["fill_not_booked"] and len(account.fee_evidence()) == 1
+    def recover():
+        for alert_id in oms.alerts():
+            oms.clear(alert_id, "reviewer", "checked", "t")
+        oms._ready = True  # 回放账户不对账，这里只验证费率一侧
+
+    recover()
+    assert len(account.on_intents((order_at(),), SEE).submissions) == 1
+    held = oms.account.reserved_e6("i1")
+    source.on = True
+    fill_at(account, SEE, SEE)
+    assert account.ledger.positions() == {} and oms.account.reserved_e6("i1") == held > 0
+    assert sorted(a["kind"] for a in oms.alerts().values()) == ["fee_invalid", "fill_not_booked"] and len(account.fee_evidence()) == 1
+    source.on = False
+    oms._retry_fills()
+    assert account.ledger.positions() == {"SYN-E-A": 400} and [e["used_for"] for e in account.fee_evidence()] == ["reserve", "fill"]
+    assert {(e["tier"], e["fee_environment"]) for e in account.fee_evidence()} == {("V1", ENV)}
+
+
+@pytest.mark.parametrize("answer", [{"tier": "V3"}, {"evidence_id": None}, {"value": None}, {"available_at_ns": SEE + 1}])
+@pytest.mark.parametrize("since", [3 * H, 3 * H + H // 2])
+def test_bad_answer_in_a_later_stretch_refuses_the_whole_order(desk, answer, since):
+    polls = Polls().quiet(H).quiet(2 * H, CUT, ("b", "quadratic", 1, 3 * H + H // 2))
+    account = desk(Tampered(polls, answer, since=T0 + since))
+    assert account.on_intents((order_at(),), SEE).rejections == (("i1", "fee_unknown"),)
+    assert [a["kind"] for a in account.oms.alerts().values()] == ["fee_invalid"] and account.ledger.shard(0).reserved_e6 == 0
+
+
+def test_unknown_fee_is_not_an_invalid_source(desk):
+    account = desk(Polls())
+    assert account.on_intents((order_at(),), SEE).rejections == (("i1", "fee_unknown"),) and account.oms.alerts() == {}
+
+
+def test_invalid_fee_alert_survives_restart(w):
+    w.fees = Tampered(Polls().quiet(H), {"tier": "V3"})
+    w.start()
+    assert w.oms.submit(intent()).reason == "fee_unknown" and w.alerts() == ["fee_invalid"]
+    w.start(sync=False)
+    assert w.oms.sync() == [] and w.alerts() == ["fee_invalid"] and w.oms.submit(intent("i2")).reason == "alert:fee_invalid"
 
 
 def test_same_version_from_another_announcement_keeps_its_own_evidence(desk):

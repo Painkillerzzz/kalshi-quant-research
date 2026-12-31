@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from kqr.ledger.types import Fill, Intent, Reserve, decode, encode
-from kqr.oms.ports import LOCAL_ENVIRONMENTS, Account, AccountFailed, Scopes, Venue, VenueFill, VenueOrder, VenueRejected
+from kqr.oms.ports import LOCAL_ENVIRONMENTS, Account, AccountFailed, FeeInvalid, Scopes, Venue, VenueFill, VenueOrder, VenueRejected
 from kqr.oms.risk import Exposure, RiskConfig, evaluate
 from kqr.oms.store import Fenced, Store
 
@@ -34,7 +34,7 @@ ENDED = frozenset({"CLOSING", "FILLED", "CANCELED"})
 AMBIGUOUS_CODES = frozenset({"order_in_progress", "order_already_exists"})
 ALERT_KINDS = frozenset({
     "unknown_order", "unknown_order_overdue", "fills_missing", "cancel_unconfirmed", "duplicate_external_order", "order_resurfaced", "order_mismatch",
-    "foreign_order", "fill_unmatched", "fill_invalid", "fill_conflict", "fill_not_booked", "fill_after_close", "ledger_rejected", "ledger_failed",
+    "foreign_order", "fill_unmatched", "fill_invalid", "fill_conflict", "fill_not_booked", "fill_after_close", "ledger_rejected", "ledger_failed", "fee_invalid",
     "reconcile_mismatch", "daily_loss", "drawdown", "manual_halt",
 })  # 看板等下游据此核对，不得只认其中一部分
 SELF_CLOSING = frozenset({"unknown_order", "fills_missing", "cancel_unconfirmed"})  # 查证后自动解除，不接受人工解除
@@ -227,7 +227,7 @@ class Oms:
         if not reasons:
             used = self._exposure(intent)
             decision = evaluate(self.risk, self.account_id, intent, allow_reduce, used, self.scopes(intent.market.ticker),
-                                lambda n: self.account.quote_e6(replace(intent, count_e2=n)), now)
+                                lambda n: self._quote(replace(intent, count_e2=n)), now)
             reasons, count = decision.reasons, decision.count_e2
         seq = self.store.event("risk_decision", intent.intent_id, {
             "outcome": decision.outcome if decision else "reject", "count_e2": count, "reasons": reasons,
@@ -240,6 +240,17 @@ class Oms:
                 reasons = (*reasons, f"account:{reason}")
         order = Order(intent, allow_reduce, "RESERVED" if count else "REFUSED", count, ",".join(reasons), self.store.epoch, since_ns=now)
         return self._save(order, order.state.lower())
+
+    def _quote(self, intent: Intent) -> int | None:
+        try:
+            return self.account.quote_e6(intent)
+        except FeeInvalid as e:
+            self._fee_invalid(intent, e)
+            return None  # 本单按费率未知拒绝，告警使其后的新单也被拒
+
+    def _fee_invalid(self, intent: Intent, error: FeeInvalid) -> None:
+        self._alert("fee_invalid", f"oms:intent:{intent.intent_id}", market=intent.market.ticker)
+        self.store.event("fee_invalid", intent.intent_id, {"error": str(error)})
 
     def _exposure(self, intent: Intent) -> Exposure:
         """持仓最坏损失加全部在途预留。持仓市场分组不明时按同组计，宁可高估。"""
@@ -470,7 +481,12 @@ class Oms:
         ):
             self._hold(fill, "held", "fill_invalid", "contradicts_order", intent_id)
             return
-        if problem := self.account.book(entry, intent.market, self.clock()):
+        try:
+            problem = self.account.book(entry, intent.market, self.clock())
+        except FeeInvalid as e:
+            self._fee_invalid(intent, e)
+            problem = "fee_invalid"
+        if problem:
             self._hold(fill, "held", "fill_not_booked", problem, intent_id)
             return
         self.store.put_fill(*key, "booked", body)

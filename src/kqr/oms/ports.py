@@ -18,6 +18,10 @@ class Scopes:
     underlying: str | None
 
 
+class FeeInvalid(Exception):
+    """费率来源给出不合约定的答案，或查询本身出错。不得据此报价或入账。"""
+
+
 class AccountFailed(Exception):
     """账本恒等式不成立，该次运行作废。已写入的事实须提交而不是回滚，否则重启后看不出作废。"""
 

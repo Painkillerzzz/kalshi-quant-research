@@ -5,31 +5,11 @@ import sqlite3
 from collections.abc import Callable
 
 from kqr.catalog.types import FeeQuery
-from kqr.core.visibility import Answer
 from kqr.ledger.book import BookFailed
 from kqr.ledger.fees import FeeSegment, FeeUnknown, fee_segments_as_of
 from kqr.ledger.store import LedgerStore
 from kqr.ledger.types import CancelRequested, CloseCorrected, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve
-from kqr.oms.ports import AccountFailed
-
-
-class _Checked:
-    """核对费率表的每个答案。没有证据、当时尚不可知、不属于该市场或不覆盖该时刻的，一律当作未知。"""
-
-    def __init__(self, query: FeeQuery):
-        self._query = query
-
-    def fee_as_of(self, environment: str, series: str, event: str, trade_ns: int, known_ns: int) -> Answer:
-        a = self._query.fee_as_of(environment, series, event, trade_ns, known_ns)
-        if a.reason:
-            return a
-        v = a.value
-        sound = (
-            bool(a.evidence_id) and a.available_at_ns is not None and a.available_at_ns <= known_ns
-            and v.scope_ticker == {"series": series, "event": event}.get(v.scope)
-            and v.effective_from_ns <= trade_ns and (v.effective_to_ns is None or trade_ns < v.effective_to_ns)
-        )
-        return a if sound else Answer(reason="conflict")
+from kqr.oms.ports import AccountFailed, FeeInvalid
 
 
 class LedgerAccount:
@@ -40,7 +20,7 @@ class LedgerAccount:
 
     def __init__(self, db: sqlite3.Connection, environment: str, fees: FeeQuery, *, fee_environment: str, precision_e6: int, precision_verified: bool):
         self.environment, self.fee_environment, self._db, self._precision = environment, fee_environment, db, precision_e6
-        self._query, self._last = _Checked(fees), None
+        self._query, self._last = fees, None
         self.ledger = LedgerStore(db, environment, precision_e6, precision_verified)
         self.state = self.ledger.book
         db.execute(
@@ -64,7 +44,10 @@ class LedgerAccount:
         """报价与随后的预留用同一次查询的结果，证据与所用费率不会不一致。"""
         key = (market.series_ticker, market.event_ticker, start_ns, end_ns, known_ns)
         if self._last is None or self._last[0] != key or not self._last[1]:
-            self._last = key, fee_segments_as_of(self._query, self.fee_environment, *key, self._precision)
+            try:
+                self._last = key, fee_segments_as_of(self._query, self.fee_environment, *key, self._precision)
+            except Exception as e:  # 答案不合约定、缺字段或查询本身出错，都不能当作费率，也不能当作普通的未知
+                raise FeeInvalid(f"{type(e).__name__}: {e}") from e
         return self._last[1]
 
     def _planned(self, intent: Intent) -> tuple[FeeSegment, ...]:
@@ -75,7 +58,8 @@ class LedgerAccount:
             body = {
                 "fee_version_id": s.terms.fee_version_id, "taker_rate": s.terms.taker_rate, "maker_rate": s.terms.maker_rate,
                 "effective_from_ns": s.terms.effective_from_ns, "effective_to_ns": s.terms.effective_to_ns, "status": s.terms.status,
-                "status_reason": s.status_reason, "evidence_id": s.evidence_id, "available_at_ns": s.available_at_ns, "known_as_of_ns": s.decided_at_ns,
+                "status_reason": s.status_reason, "evidence_id": s.evidence_id, "tier": s.tier, "fee_environment": self.fee_environment,
+                "available_at_ns": s.available_at_ns, "known_as_of_ns": s.decided_at_ns,
             }
             row = used_for, ref, intent_id, json.dumps(body, sort_keys=True)
             self._db.execute("INSERT INTO oms_fee_evidence(used_for, ref, intent_id, body) VALUES (?,?,?,?)", row)
