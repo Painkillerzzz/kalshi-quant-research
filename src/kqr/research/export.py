@@ -2,7 +2,7 @@
 
 不采信调用方的汇总，一律重新推出再比较，任一不符即拒绝：
 - 事实重放到新账本，分录与状态须与原账本相同；
-- 用同一回放清单重跑交易所线，请求到达、同刻取舍与回报须与原记录相同，撮合记录取自重跑；
+- 用同一回放清单重跑交易所线，请求到达、同刻取舍、回报与结算送达须与原记录相同，撮合记录取自重跑；
 - 估值只用当时已可见的盘口事件与费率公告，内容不由调用方给出。
 """
 
@@ -18,7 +18,7 @@ from kqr.core.canonical import digest, sha256
 from kqr.ledger.book import Book, Result
 from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
-from kqr.replay.api import ACCOUNT_ONLY, Event, Kind, Report, Submission
+from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, lines, plain
 from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
@@ -62,7 +62,7 @@ def export_run(
     marks = sorted(set(marks))
     _check_manifest(source)
     environment, markets = source.config.environment, _by_market(source.events)
-    refs = {f.intent.market.ticker: f.intent.market for f, _ in facts if isinstance(f, Reserve)}
+    refs: dict[str, MarketRef] = {}  # 只由获批的预留按次序绑定，被拒的与后来的都不能改写
     ledger = Book(book.environment, book.precision, book.precision_verified)
     fee_rates: dict[str, tuple] = {}
     points: list[EquityPoint] = []
@@ -86,7 +86,7 @@ def export_run(
         for ticker, position in ledger.positions().items():
             if ticker in determined:
                 continue  # 已公布结果的由账本按结果计值
-            levels, basis[ticker] = _quote(markets.get(ticker), position, at, max_quote_age_ns)
+            levels, basis[ticker] = _quote(markets.get(ticker), position, at - source.config.latency.feed_stress_ns, max_quote_age_ns)
             if levels is not None:
                 if fee := fees_known("exit", refs[ticker], at, at, at):
                     quotes[ticker] = levels, fee[0].terms
@@ -125,12 +125,15 @@ def export_run(
             mark(pending.pop(0))
         result = ledger.apply(fact, at)
         if isinstance(fact, Reserve):
-            for terms in fact.fees:
-                _same_rate(fee_rates, terms)
             if result.status in ("applied", "rejected"):
                 i = fact.intent
                 reserves[i.intent_id] = fact, result
-                approved |= {(at, i.intent_id): replace(i, count_e2=result.approved_count_e2)} if result.status == "applied" else {}
+                if result.status == "applied":
+                    if refs.setdefault(i.market.ticker, i.market) != i.market:
+                        raise ValueError(f"{i.market.ticker} 的系列、赛事或合约设定前后不一: {refs[i.market.ticker]} / {i.market}")
+                    approved[at, i.intent_id] = replace(i, count_e2=result.approved_count_e2)
+                    for terms in fact.fees:
+                        _same_rate(fee_rates, terms)
                 # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
                 if tuple(x.terms for x in fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
@@ -157,6 +160,8 @@ def export_run(
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
     final = {v.market: (v.low_e6, v.high_e6) for v in valuations if v.at_ns == end_ns}
     orders, found = _orders(ledger, reserves, exchange, fills, source.grade)
+    booked = {digest(encode(f)) for f, _ in facts if isinstance(f, (Determination, SettlementPaid))}
+    issues |= {f"settlement_not_booked: {f.ticker}" for at, f in exchange.settled if f.ticker in refs and at <= end_ns and digest(encode(f)) not in booked}
     issues |= {f"scenario_exit_fee: {v.fee_version_id}" for v in valuations if v.fee_status not in (None, "verified")} | found
     ledger_digest = digest([[book.environment, book.precision, book.precision_verified], [[at, encode(f)] for f, at in facts]])
     inputs = {
@@ -175,12 +180,13 @@ def export_run(
 
 
 class _Exchange(_Run):
-    """只重跑交易所线：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
+    """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
 
     def __init__(self, source: Source, bodies: dict[str, object]):
         super().__init__(source.config, source.events, {}, None, source.venue, None)
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
+        self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
         index = None
         for t in source.result.trace:
             if t["type"] == "decision":
@@ -210,10 +216,16 @@ class _Exchange(_Run):
     def delivery(self, at_ns, item) -> None:
         if isinstance(item, Report):
             self.log(at_ns, "report", report=plain(item))
+        else:
+            self.log(at_ns, "account_event", kind=str(item.kind), entity=list(item.entity), evidence_id=item.evidence_id)
+            if isinstance(item.payload, (Determination, SettlementPaid)):
+                if item.entity[1] != item.payload.ticker:
+                    raise ValueError(f"{item.evidence_id} 的市场与内容不符")
+                self.settled.append((at_ns, item.payload))
 
 
 def _outcome(trace) -> list[dict]:
-    return [{k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report")]
+    return [{k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report", "account_event")]
 
 
 def _check_manifest(source: Source) -> None:
@@ -243,16 +255,16 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
     exchange = _Exchange(source, bodies)
     exchange.go()
     if _outcome(exchange.trace) != _outcome(r.trace):
-        raise ValueError("重跑交易所线得到的到达与回报同原记录不符")
+        raise ValueError("重跑得到的到达、回报与结算送达同原记录不符")
 
     delivered = {(t["at_ns"], digest(t["report"]["body"])) for t in r.trace if t["type"] == "report"}
-    account = [(e.payload, e.available_at_ns) for e in source.events if e.kind in ACCOUNT_ONLY and e.available_at_ns is not None]
+    settled = {(at, digest(encode(f))) for at, f in exchange.settled}
     for f, at in facts:
         body = f.fill if isinstance(f, FillBooking) else f
         if isinstance(body, (Fill, OrderClosed)) and (at, digest(plain(body))) not in delivered:
             raise ValueError(f"{body.intent_id} 的成交或终态不在该时刻送达的回报中")
-        if isinstance(body, (Determination, SettlementPaid)) and not any(p == body and seen <= at for p, seen in account):
-            raise ValueError(f"{body.ticker} 的结果或到账没有当时可见的事件")
+        if isinstance(body, (Determination, SettlementPaid)) and (at, digest(encode(body))) not in settled:
+            raise ValueError(f"{body.ticker} 的结果或到账不在该时刻送达的事件中")
     return exchange
 
 

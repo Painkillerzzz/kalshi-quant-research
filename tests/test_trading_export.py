@@ -91,7 +91,7 @@ class Account:
 class World:
     """写好行情、意图与结算，再整体回放一次。意图须在整点决定；默认没有延迟。"""
 
-    account, windows = Account, None  # windows 为预留所用的分段费率，默认只有一段
+    account, windows, stress = Account, None, 0  # windows 为预留所用的分段费率，默认只有一段
 
     def __init__(self, fee=FREE, fees=None, grade=lambda t, at: Grade.C, verified=True, cash=1000 * USD, latency=(0, 0, 0), policy=TiePolicy.ADVERSE_FIRST, **venue):
         self.terms, self.fees = terms_from_version(fee, 100), fees or Fees(fee)
@@ -114,14 +114,14 @@ class World:
         intent = Intent(ENV, name, "S", MarketRef(ticker, f"EV-{ticker}", "SYN", 0, 1, "binary_1usd"), side, limit, count, tif, at, until or at + H, ("x",), None)
         self.plan.setdefault(at, []).append(intent)
 
-    def settle(self, at, value, ticker="A", revision=0, pay=True):
-        self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, stream="life")
+    def settle(self, at, value, ticker="A", revision=0, pay=True, seen=None):
+        self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, seen, stream="life")
         if pay:
-            self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, stream="life")
+            self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, seen, stream="life")
 
     def go(self):
         if self.done is None:
-            config = ReplayConfig(ENV, 0, 3 * D, H, LatencyModel(*self.latency), self.policy, 1, {}, {}, "test")
+            config = ReplayConfig(ENV, 0, 3 * D, H, LatencyModel(*self.latency, feed_stress_ns=self.stress), self.policy, 1, {}, {}, "test")
             strategy = FixedIntents(self.plan, config.decision_times()) if self.plan else NeverTrade()
             account = self.account(self)
             result = replay(config, self.events, {}, strategy, self.venue(), account)
@@ -392,10 +392,10 @@ def test_an_order_cannot_be_matched_to_a_book_that_did_not_exist_yet(later):
     w.show(H)
     later(w)
     w.order("a", 2 * H, count=300)
-    with pytest.raises(ValueError, match="到达与回报"):
+    with pytest.raises(ValueError, match="重跑得到"):
         w.export(result=forged(w, lambda t: t.update(at_ns=t["at_ns"] + 1) if t["type"] == "arrival" else None))
     if w.go()[2].postings():
-        with pytest.raises(ValueError, match="到达与回报"):
+        with pytest.raises(ValueError, match="重跑得到"):
             w.export(result=forged(w, lambda t: book_at(t, f"q{w.n}")))
 
 
@@ -409,7 +409,7 @@ def test_fills_claimed_during_a_gap_or_after_close_are_refused(stop, reason):
     result, _, book, facts = open_.go()
     claimed = replace(result, manifest=shut.go()[0].manifest, manifest_sha256=shut.go()[0].manifest_sha256)
     shut.done = claimed, shut.done[1], book, facts
-    with pytest.raises(ValueError, match="到达与回报"):
+    with pytest.raises(ValueError, match="重跑得到"):
         shut.export()
 
 
@@ -425,7 +425,110 @@ def test_same_instant_order_follows_the_registered_policy(policy, filled):
     _, _, book, facts = other.go()
     swapped = replace(other.go()[0], manifest=w.go()[0].manifest, manifest_sha256=w.go()[0].manifest_sha256)
     w.done = swapped, w.done[1], book, facts
-    with pytest.raises(ValueError, match="到达与回报"):
+    with pytest.raises(ValueError, match="重跑得到"):
+        w.export()
+
+
+def rebuilt(w, facts):
+    """账本与事实一起改写，彼此相符，回放记录不变。"""
+    book = Book(ENV, 100, True)
+    for f, t in facts:
+        book.apply(f, t)
+    w.done = w.done[0], w.done[1], book, facts
+    return w.export()
+
+
+def settled_at(w):
+    return [t for f, t in w.go()[3] if isinstance(f, (Determination, SettlementPaid))]
+
+
+@pytest.mark.parametrize("setup, delivered", [
+    (lambda w: (setattr(w, "stress", 20), w.settle(D, 10_000)), [D + 20] * 2),  # 附加延迟
+    (lambda w: (w.settle(D, 0, "B", seen=D + 50), w.settle(D, 10_000)), [D + 50] * 2 + [D] * 2),  # 不同流，互不影响
+    (lambda w: (w.settle(D, 10_000, seen=D + 50), w.settle(D + 1, 0, revision=1, seen=D + 10)), [D + 50] * 4),  # 同流前一条推迟，修订随之推迟
+    (lambda w: w.settle(D + 30, 10_000, seen=D), [D + 30] * 2),  # 交易所时刻晚于可见时刻
+])  # fmt: skip
+def test_settlements_are_booked_exactly_when_delivered(setup, delivered):
+    w = traded()
+    setup(w)
+    assert sorted(settled_at(w)) == sorted(delivered) and w.export().issues == ()
+    facts = w.go()[3]
+    first = next(i for i, (f, _) in enumerate(facts) if isinstance(f, Determination))
+    for shift in (-1, 1):
+        moved = sorted([*facts[:first], (facts[first][0], facts[first][1] + shift), *facts[first + 1:]], key=lambda x: x[1])
+        with pytest.raises(ValueError, match="不在该时刻送达"):
+            rebuilt(w, moved)
+        w.done = w.done[0], w.done[1], None, facts
+    assert rebuilt(w, facts).issues == ()
+
+
+def test_a_forged_delivery_time_in_the_trace_is_refused():
+    w = traded()
+    w.stress = 20
+    w.settle(D, 10_000)
+    with pytest.raises(ValueError, match="重跑得到"):
+        w.export(result=forged(w, lambda t: t.update(at_ns=D) if t["type"] == "account_event" else None))
+
+
+def test_a_delivered_settlement_left_out_of_the_ledger_is_an_issue():
+    """账户漏记了亏损的结果：持仓仍按报价计值，但不得认证。"""
+    w = traded()
+    w.settle(D, 0)
+    facts = [x for x in w.go()[3] if not isinstance(x[0], (Determination, SettlementPaid))]
+    assert "settlement_not_booked: A" in rebuilt(w, facts).issues
+
+
+def test_later_events_do_not_change_earlier_valuations():
+    def world(*later):
+        w = held()
+        for act in later:
+            act(w)
+        return [v for v in w.export(marks=(5 * H, 9 * H)).valuations if v.at_ns <= 9 * H]
+
+    assert world() == world(lambda w: w.show(9 * H + 1, bids=((100, 1),)), lambda w: w.show(8 * H, bids=((9000, 9),), seen=9 * H + 1), lambda w: w.settle(D, 0))
+
+
+def test_feed_stress_also_delays_the_quotes_used_for_valuation():
+    w = held()
+    w.stress = 2 * H
+    w.show(8 * H, bids=((1000, 500),))
+    at = {v.at_ns: v.low_e6 for v in w.export(marks=(9 * H, 10 * H)).valuations}
+    assert (at[9 * H], at[10 * H]) == (400_000, 100_000)
+
+
+class ByEvent(Fees):
+    """只有赛事 EV-A 有公告。"""
+
+    def fee_as_of(self, environment, series, event, trade_ns, decision_ns):
+        return super().fee_as_of(environment, series, event, trade_ns, decision_ns) if event == "EV-A" else Answer(reason="not_yet_available")
+
+
+def test_a_later_refused_order_cannot_rewrite_the_market():
+    """后来一条同名市场、不同赛事的委托因资金不足被拒：此前的费率、分组与估值都不变。"""
+    def world(extra):
+        w = World(fees=ByEvent(FREE))
+        w.show(H, bids=((4000, 500),))
+        w.order("a", 2 * H, count=100)
+        if extra:
+            w.order("z", 5 * H, count=10_000_000)
+            i = w.plan[5 * H][0]
+            w.plan[5 * H] = [replace(i, market=replace(i.market, event_ticker="EV-Z", count_step_e2=10_000_000))]
+        return w
+
+    plain, more = world(False).export(marks=(5 * H,)), world(True).export(marks=(5 * H,))
+    assert more.orders[1].unfilled_reason == "ledger:insufficient_shard_cash"
+    assert (more.positions, more.valuations) == (plain.positions, plain.valuations) and plain.positions[0].group_id == "EV-A"
+    assert "fee_unproven: F0" not in more.issues
+
+
+def test_an_approved_order_with_another_event_for_the_same_market_is_refused():
+    w = World()
+    w.show(H)
+    w.order("a", 2 * H, count=100)
+    w.order("b", 3 * H, count=100)
+    i = w.plan[3 * H][0]
+    w.plan[3 * H] = [replace(i, market=replace(i.market, event_ticker="EV-Z"))]
+    with pytest.raises(ValueError, match="前后不一"):
         w.export()
 
 
@@ -436,24 +539,16 @@ def test_booked_facts_must_come_from_delivered_reports():
     at = next(i for i, (f, _) in enumerate(facts) if isinstance(f, FillBooking))
     fill, when = facts[at]
 
-    def rebuilt(new):
-        """账本与事实一起伪造，彼此相符。"""
-        book = Book(ENV, 100, True)
-        for f, t in new:
-            book.apply(f, t)
-        w.done = w.done[0], w.done[1], book, new
-        return w.export()
-
     cheaper = FillBooking(replace(fill.fill, yes_price_e4=4900), fill.fee)
     for new, match in (
         ([*facts[:at], (cheaper, when), *facts[at + 1:]], "回报"),
         ([*facts[:at], (fill, when - 1), *facts[at + 1:]], "回报"),
-        ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "事件"),
+        ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "不在该时刻送达"),
         ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "批准"),
     ):  # fmt: skip
         with pytest.raises(ValueError, match=match):
-            rebuilt(new)
-    assert rebuilt(facts).orders[0].filled_e2 == 300
+            rebuilt(w, new)
+    assert rebuilt(w, facts).orders[0].filled_e2 == 300
 
 
 def test_a_used_venue_or_another_grade_source_is_refused():
