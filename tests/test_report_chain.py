@@ -1,0 +1,364 @@
+"""回放、撮合、账本、订单管理与研究评估的正式输出直接进看板。数据为合成，金额取自 docs/replay-and-ledger.md 的手算样例 F1。"""
+
+import re
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from oms_fakes import intent as order
+from replay_stubs import ENV, MS, visible_books
+from test_oms import World, rest
+from test_research_flow import D, Fixed, world
+
+from kqr.book.types import Book as Depth
+from kqr.ledger.book import Book as Ledger
+from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
+from kqr.models.interface import ModelCard
+from kqr.oms import engine as oms_engine
+from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
+from kqr.replay.baselines import FixedIntents, NeverTrade
+from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
+from kqr.report.__main__ import render
+from kqr.report.adapt import OMS_STATES, account_section, blind, evaluation, model_section, replay_section
+from kqr.report.attribution import attribute
+from kqr.report.inputs import ALERT_KINDS, SCENARIOS, InputRejected
+from kqr.research import experiment
+from kqr.research.experiment import Resampling
+from kqr.research.forecast import compare, evaluate, score
+from kqr.research.verdict import Verdict
+from kqr.sim import evidence
+from kqr.sim.evidence import Grade, Interval
+from kqr.sim.taker import FillModel, PriceGrid
+from kqr.sim.venue import MarketRules, SimVenue
+
+T = "KXSYN-A"
+FEE = FeeTerms("fee-1", "0.07", "0", 0, None, "scenario")
+CASH = 100_000_000
+
+
+class Desk:
+    """最薄的账户接入：预留即批准。reduce 为真时批准一半，用于核对缩量。"""
+
+    def __init__(self, reduce=False):
+        self.ledger, self.config, self.reduce = Ledger(ENV, 100, False), {"cash_e6": CASH}, reduce
+        self.ledger.apply(CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic"), 0)
+
+    def view(self, now_ns):
+        return None
+
+    def on_intents(self, intents, now_ns):
+        ok, no = [], []
+        for i in intents:
+            if isinstance(i, CancelRequested):
+                self.ledger.apply(i, now_ns)
+                ok.append(Submission(f"cancel:{i.intent_id}", (ENV, T), i))
+                continue
+            if self.reduce:
+                i = replace(i, count_e2=i.count_e2 // 2)
+            r = self.ledger.apply(Reserve(i, (FEE,), False, i.intent_id), now_ns)
+            ok.append(Submission(f"request:{i.intent_id}", (ENV, T), i)) if r.status == "applied" else no.append((i.intent_id, r.reason))
+        return GateResult(tuple(ok), tuple(no))
+
+    def on_report(self, report, now_ns):
+        fact = FillBooking(report.body, FEE) if isinstance(report.body, Fill) else report.body
+        if isinstance(fact, (FillBooking, OrderClosed)):
+            self.ledger.apply(fact, now_ns)
+
+    def on_account_event(self, event, now_ns):
+        self.ledger.apply(event.payload, now_ns)
+
+
+class Deaf(Desk):
+    """收不到终态回报。"""
+
+    def on_report(self, report, now_ns):
+        if not isinstance(report.body, OrderClosed):
+            super().on_report(report, now_ns)
+
+
+class DropsFills(Desk):
+    def on_report(self, report, now_ns):
+        if not isinstance(report.body, Fill):
+            super().on_report(report, now_ns)
+
+
+def event(seq, ms, kind, payload=None, stream="book"):
+    return Event(stream, seq, kind, (ENV, T), ms * MS, MS, (ms + 50) * MS, Tier.V1, f"{stream}:{seq}", payload)
+
+
+def depth(*asks, bids=((5000, 1000),)):
+    return Depth(bids, asks, 0, 0, None, "snap", "lane")
+
+
+BOOK = event(1, 100, Kind.BOOK, depth((5400, 200), (5600, 300)))
+
+
+def outcome(revision, value, ms, pay_ms=None):
+    out = [event(2 * revision + 1, ms, Kind.RESULT, Determination(ENV, T, revision, value, ms * MS, f"r{revision}"), "life")]
+    return out + ([event(2 * revision + 2, pay_ms, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, T, revision, pay_ms * MS, f"p{revision}"), "life")] if pay_ms else [])
+
+
+def intent(name="i1", count=400, limit=5500, side="yes", **patch):
+    ref = MarketRef(T, "KXSYN", "KXSYN", 0, 1, "binary_1usd")
+    return replace(Intent(ENV, name, "fixed", ref, side, limit, count, "ioc", 1000 * MS, 2000 * MS, ("synthetic",), None), **patch)
+
+
+def run(events, *intents, later=None, gtc="reject", account=None, policy=TiePolicy.ADVERSE_FIRST, grade=Grade.C, model=FillModel(), jitter=0, seed=1):
+    cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), policy, seed, {}, {"book": "0" * 64}, "test")
+    strategy = FixedIntents({1000 * MS: intents, **(later or {})}, cfg.decision_times()) if intents else NeverTrade()
+    desk = account or Desk()
+    rules = MarketRules(PriceGrid(((0, 10_000, 100),)), 1, 0, 5000 * MS)
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: rules, grade=lambda *_: grade, gtc=gtc, model=model)
+    return replay(cfg, events, {"book": visible_books(events)}, strategy, venue, desk), desk.ledger, venue
+
+
+def section(events, *intents, quotes=None, extra=None, **kw):
+    r, ledger, venue = run(events, *intents, **kw)
+    ledger.audit()
+    pick = lambda t: [e.payload for e in events if isinstance(e.payload, t)]  # noqa: E731
+    s = account_section(ledger, venue.records(), r.trace, pick(Determination), pick(SettlementPaid), run_id="chain", end_ns=9000 * MS, quotes=quotes, **(extra or {}))
+    a = attribute(s)
+    assert [c for c in a["checks"] if c["status"] == "fail"] == [] and a["total"]["residual_half"] == 0
+    assert a["total"]["net_half"] == 2 * ledger.net_pnl_e6()
+    page = render(sections={"account": s})["account.html"]
+    e, last = ledger.equity(quotes or {}), s["equity"][-1]
+    assert (last["equity_low_e6"], last["equity_high_e6"]) == e
+    return s, a, page
+
+
+# ---- 账户 ----
+
+
+def test_the_hand_calculated_sample_reconciles_to_the_cent():
+    s, a, page = section([BOOK, *outcome(0, 10_000, 6000, 7000)], intent())
+    assert a["total"]["net_half"] == 2 * 885_200 and "0.8852" in page
+    (o,), (f,) = s["orders"], s["fills"]
+    assert (o["state"], o["unfilled_reason"], o["grade"]) == ("canceled", "ioc_remainder", "C")
+    assert (o["decision_quote"]["at_ns"], o["arrival_quote"]["yes_ask_e4"]) == (1000 * MS, 5400)
+    assert (f["order_id"], f["qty_e2"], f["yes_price_e4"], f["level_yes_price_e4"]) == ("i1", 200, 5400, 5400)
+    assert "account_precision_unverified" in s["certification_issues"]
+
+
+def test_outcome_corrected_twice_ends_on_the_last_version():
+    """公布、到账、改判、到账、再改判、到账。每一版都冲销重记，归因只认最后一版。"""
+    events = [BOOK, *outcome(0, 10_000, 5500, 6000), *outcome(1, 0, 6500, 7000), *outcome(2, 10_000, 7500, 8000)]
+    s, a, _ = section(events, intent())
+    assert [e["cause_type"] for e in s["entries"]].count("correction") == 2
+    assert [x["supersedes"] for x in s["settlements"]] == [None, f"{T}#0", f"{T}#1"]
+    assert a["total"]["net_half"] == 2 * 885_200 and {p["settlement_id"] for p in a["pieces"]} == {f"{T}#2"}
+
+
+@pytest.mark.parametrize("paid", [(False, True), (True, False)])
+def test_correction_with_only_one_version_paid_follows_the_ledger(paid):
+    """改判先于首次到账，或改判后尚未到账：以账本已入账的版本为准。"""
+    events = [BOOK, *outcome(0, 10_000, 5500, 6000 if paid[0] else None), *outcome(1, 0, 6500, 7000 if paid[1] else None)]
+    _, a, _ = section(events, intent())
+    assert a["total"]["net_half"] == 2 * (885_200 if paid[0] else -1_114_800)
+
+
+def test_reports_delivered_out_of_order_give_the_same_input():
+    book = event(1, 100, Kind.BOOK, depth((5400, 100), (5500, 100), (5600, 300)))
+    events = [book, *outcome(0, 10_000, 6000, 7000)]
+    want, orders = section(events, intent())[0], set()
+    for seed in range(12):
+        s, _, _ = section(events, intent(), jitter=20, seed=seed)
+        key = lambda s: sorted((f["yes_price_e4"], f["level_yes_price_e4"], f["qty_e2"], f["trade_fee_e6"], f["rounding_e6"], f["rebate_e6"]) for f in s["fills"])  # noqa: E731
+        assert key(s) == key(want) and [o["state"] for o in s["orders"]] == ["canceled"]
+        orders.add(tuple(e["cause_id"] for e in s["entries"] if e["cause_type"] == "fill"))
+    assert len(orders) > 1  # 确有后一档先送达、随后冲销重排的情形
+
+
+def test_worse_price_scenario_is_a_stress_item_not_slippage():
+    s, a, _ = section([BOOK, *outcome(0, 10_000, 6000, 7000)], intent(), model=FillModel(adverse_ticks=1), extra={"scenario": "worse_one_tick"})
+    assert (s["fills"][0]["level_yes_price_e4"], s["fills"][0]["yes_price_e4"]) == (5400, 5500)
+    assert a["total"]["items_half"]["stress"] == -2 * 100 * 200 and a["total"]["items_half"]["slippage"] == 0
+
+
+def test_closing_by_buying_the_other_side_is_an_early_exit():
+    events = [BOOK, event(2, 2500, Kind.BOOK, depth((6200, 300), bids=((6000, 300),)))]
+    sell = intent("i2", 200, 5900, "no", decided_at_ns=3000 * MS, valid_until_ns=4000 * MS)
+    s, a, _ = section(events, intent(), later={3000 * MS: (sell,)})
+    assert s["positions"] == [] and a["total"]["items_half"]["early_exit"] == (6100 - 5200) * 200 * 2
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_open_position_value_is_what_the_ledger_says(quoted):
+    quotes = {T: (((5000, 50),), FEE)} if quoted else {}
+    s, _, _ = section([BOOK], intent(), quotes=quotes)
+    (p,), last = s["positions"], s["equity"][-1]
+    cash = last["cash_available_e6"] + last["cash_reserved_e6"]
+    assert (cash + p["value_low_e6"], cash + p["value_high_e6"]) == (last["equity_low_e6"], last["equity_high_e6"])
+    assert (p["value_low_e6"] > 0) == quoted and p["cost_e6"] == 1_080_000
+
+
+def test_known_but_unpaid_result_values_the_position_exactly():
+    s, _, _ = section([BOOK, *outcome(0, 10_000, 6000)], intent())
+    (p,) = s["positions"]
+    assert p["value_low_e6"] == p["value_high_e6"] == 2_000_000 and s["settlements"][0]["paid_at_ns"] is None
+
+
+@pytest.mark.parametrize("cancel, state", [(False, "partially_filled"), (True, "canceled")])
+def test_resting_order_and_its_cancel(cancel, state):
+    later = {3000 * MS: (CancelRequested(ENV, "i1", "user"),)} if cancel else None
+    s, _, page = section([BOOK], intent(tif="gtc", valid_until_ns=9500 * MS), later=later, gtc="rest")
+    assert [o["state"] for o in s["orders"]] == [state] and s["orders"][0]["arrived_at_ns"] == 1050 * MS
+    assert (s["equity"][-1]["cash_reserved_e6"] > 0) != cancel
+    assert ("部分成交" in page) != cancel
+
+
+def test_missing_reports_are_shown_as_unknown_or_closing_never_as_canceled():
+    r, ledger, venue = run([BOOK], intent(), account=Deaf())
+    lost = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    assert lost["orders"][0]["state"] == "unknown" and "未知订单" in render(sections={"account": lost})["account.html"]
+    r, ledger, venue = run([BOOK], intent(), account=DropsFills())
+    waiting = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    assert waiting["orders"][0]["state"] == "closing" and waiting["fills"] == [] and attribute(waiting)["opportunities"] == []
+    assert waiting["equity"][-1]["cash_reserved_e6"] > 0
+
+
+def test_fill_that_disagrees_with_the_venue_record_is_refused():
+    r, ledger, venue = run([BOOK], intent())
+    other = run([event(1, 100, Kind.BOOK, depth((5300, 200)))], intent())[2]
+    with pytest.raises(ValueError, match="与撮合记录不符"):
+        account_section(ledger, other.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    with pytest.raises(ValueError, match="不在回放记录里"):
+        account_section(ledger, venue.records(), (), run_id="x", end_ns=9000 * MS)
+
+
+def test_one_sided_or_crossed_quotes_are_not_a_benchmark():
+    s, a, _ = section([event(1, 100, Kind.BOOK, depth((5400, 200), bids=())), *outcome(0, 10_000, 6000, 7000)], intent())
+    assert s["orders"][0]["decision_quote"] is None and a["total"]["items_half"]["no_benchmark"]
+
+
+def test_never_trading_has_no_orders_and_no_result():
+    s, a, _ = section([BOOK])
+    assert s["orders"] == s["fills"] == [] and a["total"]["net_half"] == 0
+
+
+# ---- 订单管理 ----
+
+
+def managed(w):
+    ledger = Ledger("synthetic", 100, True)
+    ledger.apply(CashMove("synthetic", "deposit", "external_flow", 0, CASH, "synthetic"), 0)
+    return account_section(ledger, (), (), run_id="oms", end_ns=w.now, oms=w.oms)
+
+
+@pytest.fixture
+def w(tmp_path):
+    x = World(tmp_path)
+    x.start()
+    yield x
+    x.oms.close()
+
+
+def test_every_oms_state_and_alert_kind_has_a_place():
+    assert set(OMS_STATES) == set(oms_engine.TRANSITIONS)
+    source = Path(oms_engine.__file__).read_text(encoding="utf-8")
+    docs = (Path(__file__).resolve().parents[1] / "docs/oms.md").read_text(encoding="utf-8").split("| 告警 |")[1].split("\n\n")[0]
+    kinds = set(re.findall(r'_alert\("(\w+)"', source)) | {k for k in re.findall(r"`(\w+)`", docs)}
+    assert len(kinds) >= 17 and kinds <= set(ALERT_KINDS)
+
+
+def test_unconfirmed_cancel_is_listed_as_live(w):
+    rest(w)
+    w.venue.lose_cancel_response = True
+    w.oms.request_cancel("i1", "user")
+    s = managed(w)
+    assert w.oms.order("i1").state == "CANCEL_PENDING" and s["orders"][0]["state"] == "cancel_pending"
+    assert attribute(s)["opportunities"] == [] and "撤单未确认" in render(sections={"account": s})["account.html"]
+
+
+def test_unknown_order_alert_appears_once_with_its_recovery(w):
+    w.venue.lose_request = True
+    w.oms.submit(order())
+    s = managed(w)
+    page = render(sections={"account": s})["account.html"]
+    assert s["orders"][0]["state"] == "unknown" and page.count("禁止新单") == 1 and "禁止换号重发" not in page
+    w.oms.halt("演练", "op:1")
+    w.oms.clear(max(w.oms.alerts()), "reviewer", "演练结束", "op:2")
+    halted = next(a for a in managed(w)["alerts"] if a["kind"] == "manual_halt")
+    assert halted["end_ns"] is not None and halted["recovery_evidence_id"] == "op:2" and "复核 reviewer：演练结束" in halted["effect"]
+
+
+def test_refused_order_keeps_its_size_and_reason(w):
+    w.oms.halt("演练", "op:1")
+    refused = w.oms.submit(order())
+    (o,) = managed(w)["orders"]
+    assert refused.count_e2 == 0 and (o["state"], o["qty_e2"], o["grade"]) == ("rejected", refused.intent.count_e2, None) and o["unfilled_reason"]
+
+
+# ---- 回放 ----
+
+
+def spans():
+    good = dict(book="continuous", book_valid=True, trades=True, receive_times=True, rules_known=True, fee_status="verified", bars_and_labels=True, visibility="V1")
+    return [Interval(T, 0, 3000 * MS, **good), Interval(T, 3000 * MS, 4000 * MS, **good | {"book_valid": False}), Interval(T, 4000 * MS, 20_000 * MS, **good | {"fee_status": "scenario"})]
+
+
+def test_replay_page_from_a_real_run():
+    events = [BOOK, event(2, 1050, Kind.BOOK, depth((5400, 50), (5600, 300)))]
+    r, _, venue = run(events, intent())
+    s = replay_section(r, venue.records(), spans(), run_id="r", rerun=run(events, intent())[0], ties=tie_sensitivity(lambda p: run(events, intent(), policy=p)[0]), excluded=[("KXSYN-B", "needs_mapping")])
+    assert [(x["start_ns"] // MS, x["end_ns"] // MS, x["grade"], x["state"]) for x in s["spans"]] == [(1000, 3000, "C", "valid"), (3000, 4000, "A", "gap"), (4000, 9000, "B", "valid")]
+    assert [c["status"] for c in s["checks"]] == ["pass", "fail", "pass"]  # 同刻深度减少，两种次序成交不同
+    assert {(f["stage"], f["reason"]): f["count"] for f in s["funnel"]} == {("decision", None): 8, ("abstained", next(f["reason"] for f in s["funnel"] if f["stage"] == "abstained")): 7, ("intent", None): 1, ("approved", None): 1, ("partially_filled", "ioc_remainder"): 1}
+    page = render(sections={"replay": s})["replay.html"]
+    assert "只能报告区间" in page and "needs_mapping" in page
+
+
+def test_checks_that_were_not_run_say_so():
+    r, _, venue = run([BOOK])
+    assert [c["status"] for c in replay_section(r, venue.records(), (), run_id="r")["checks"]] == ["not_run", "not_run", "pass"]
+
+
+def test_funnel_counts_reductions_and_refusals_but_not_cancels():
+    poor = intent("i2", 40_000)
+    later = {2000 * MS: (CancelRequested(ENV, "i1", "user"),)}
+    r, _, venue = run([BOOK], intent("i1", 100), poor, later=later)
+    got = {(f["stage"], f["reason"]): f["count"] for f in replay_section(r, venue.records(), (), run_id="r")["funnel"]}
+    assert got["intent", None] == 2 and got["approved", None] == 1 and got["filled", None] == 1 and [v for (k, _), v in got.items() if k == "rejected"] == [1]
+    r, _, venue = run([BOOK], intent(), account=Desk(reduce=True))
+    got = {(f["stage"], f["reason"]): f["count"] for f in replay_section(r, venue.records(), (), run_id="r")["funnel"]}
+    assert got["reduced", None] == 1 and got["filled", None] == 1
+
+
+def test_scenario_names_are_the_same_everywhere():
+    assert SCENARIOS == evidence.SCENARIOS == (experiment.BASE, *experiment.SINGLE_STRESS, experiment.JOINT_STRESS)
+
+
+# ---- 模型 ----
+
+
+RS = Resampling(0, 1, 1000, 7)
+
+
+def scored(p):
+    return score([(x, Fixed(ModelCard("m", "1", "raw", "f", 0), p).predict(x.request)) for x in world(30 * D, 40)])
+
+
+def test_model_page_from_real_evaluation():
+    model, base = scored(lambda r: float(r.markets[0].floor_strike_raw)), scored(lambda r: 0.5)
+    report, versus = evaluate(model, RS, alpha=0.05, attempts=12), compare(model, base, RS, alpha=0.05, attempts=12)
+    about = dict(model="m", version="1", series="SYN-HIGH", start_ns=30 * D, end_ns=70 * D)
+    one = evaluation(report, **about, role="candidate", split="test", attempts=3, alpha="0.05", baseline="half", comparison=versus)
+    two = blind(Verdict("not_rejected", attempts=12), **about, n=10, groups=5)
+    s = model_section([one, two], environment="synthetic", run_id="m")
+    v = s["evaluations"][0]
+    assert (v["n"], v["groups"], v["attempts"], v["corrected_for"]) == (240, 40, 3, 12) and float(v["comparison"]["high"]) < 0
+    assert float(v["brier"]) == pytest.approx(report.brier.mean) and v["log_loss"] is not None and sum(b["n"] for b in v["reliability"]) == 240
+    page = render(sections={"model": s})["model.html"]
+    assert "未被否决" in page and "÷ 12" in page
+    with pytest.raises(ValueError, match="盲测"):
+        evaluation(report, **about, role="candidate", split="blind", attempts=3, alpha="0.05")
+    with pytest.raises(ValueError, match="校正次数"):
+        evaluation(report, **about, role="candidate", split="test", attempts=3, alpha="0.05", baseline="half", comparison=compare(model, base, RS, alpha=0.05))
+
+
+def test_intervals_beyond_the_possible_range_are_cut_back():
+    few = scored(lambda r: 0.5)
+    report = evaluate(few, RS, alpha=0.05)
+    report = replace(report, brier=replace(report.brier, lower=-0.2, upper=1.3))
+    one = evaluation(report, model="m", version="1", series="S", role="baseline", split="test", start_ns=0, end_ns=1, attempts=1, alpha="0.05")
+    v = model_section([one], environment="synthetic", run_id="m")["evaluations"][0]
+    assert (float(v["brier_low"]), float(v["brier_high"])) == (0, 1)

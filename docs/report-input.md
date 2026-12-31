@@ -14,7 +14,7 @@
 `schema_version`、`section`、`environment`（`synthetic`、`replay`、`paper`、`demo`、`prod`）、`run_id`、`evidence`、`alerts`。
 
 - `evidence`：`evidence_id`、`kind`、`ref`（段内位置、表键或文件名）、`sha256`。其他记录的 `evidence_id` 都必须在这里找到。
-- `alerts`：`kind`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成。
+- `alerts`：`kind`、`severity`、`markets`、`start_ns`、`end_ns`（未恢复为 `null`）、`effect`（降级结果）、`recovery_evidence_id`、`evidence_id`。积压、时钟漂移、规则变更由产生它的模块写入；断档、资金差异、未知订单等可由输入推出的，看板自行生成；订单管理的告警种类与 [oms.md](oms.md) 第 6 节同名。同一市场的未知订单已由订单管理逐张告警时不重复列出。
 
 数值沿用 [data-contracts.md](data-contracts.md) 第 1 节：价格 `_e4`，数量 `_e2`，金额 `_e6`。概率与分数用十进制文本。价格一律在 YES 轴，买 NO 也写 YES 轴价格，不再取补。
 
@@ -22,10 +22,11 @@
 
 - `entries` 与 [`ledger_entry.schema.json`](../contracts/ledger_entry.schema.json) 相同。成交分录的 `cause_id` 等于 `fill_id`，结算分录的等于 `settlement_id`（账本写作 `<ticker>#<revision>`）。更正先写带 `reverses` 的冲销，再按原类型补记；归因只看未被冲销的分录，顺序取分录顺序。
 - `orders.side` 是买入的一侧；平仓就是买入另一侧。`decision_quote` 是策略决策时可见的最优买卖价，`arrival_quote` 是订单到达时交易所线上的最优买卖价，任一侧缺报价即写 `null`。
-- `orders.grade` 是撮合给出的证据等级，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
+- `orders.state` 为 `pending`、`open`、`partially_filled`、`cancel_pending`（撤单未确认）、`closing`（已终结、成交未到齐）、`unknown`、`filled`、`canceled`、`rejected`。前六种未了结，不算未成交机会，页面单列。
+- `orders.grade` 是撮合给出的证据等级，没有到达交易所的订单写 `null`，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
 - `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
 - `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
-- `scenario` 是本次运行的情景，`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
+- `scenario` 是本次运行的情景，名称与实验登记、撮合相同：`base`、`latency_x2`、`visible_size_half`、`worse_one_tick`、`joint`。`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
 - `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条。
 - `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。
 - `lot_method` 目前只有 `fifo`，用于把平仓成交对应到开仓成交。
@@ -36,6 +37,22 @@
 - `attempts` 是同族累计尝试次数，`corrected_for` 是区间实际校正的次数，`alpha` 是显著性水平；上下界各为单侧水平 `alpha ÷ corrected_for`。
 - `comparison` 是模型减基准的成对比较。
 - `split` 为 `blind` 时只写 `verdict`，带任何分数、分层或分箱都会被拒绝。
+
+## 从正式输出转换
+
+[`src/kqr/report/adapt.py`](../src/kqr/report/adapt.py) 只读取传入的对象，不导入账本、订单管理等模块，也不写入。
+
+| 函数 | 输入 |
+|---|---|
+| `account_section` | 账本 `Book`、撮合 `records()`、回放 `trace`、送入账本的结果与到账；可选报价、各情景结果、订单管理 `Oms` |
+| `replay_section` | `ReplayResult`、撮合记录、`sim.evidence.Interval`；可选两种同刻规则的比较与第二次运行 |
+| `evaluation`、`blind`、`model_section` | `ForecastReport` 与 `Comparison`；盲测只收 `Verdict` |
+
+- 成交回报可能乱序送达，按交易所序号与撮合的逐档成交对应；对不上，或账本里有记录中没有的成交，即报错。
+- 没有订单管理时，订单状态以账本已确认的为准：交易所已终结但终态没有入账的写 `unknown`，成交未到齐的写 `closing`。
+- 单个市场的估值取账本 `equity()` 在有无该市场报价时之差，不另算费用。
+- 盘口无效的区间写 `gap`，计入失效，即使其他输入仍够 A 级。没有传入的检查写“未运行”。同刻次序两种规则结论不同时该项不通过，只能报告区间。
+- Brier 的界限截到 0 与 1 之间。
 
 ## 归因
 

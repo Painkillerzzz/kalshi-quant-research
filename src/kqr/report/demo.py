@@ -219,6 +219,6 @@ def account() -> dict:
     d.positions.append({"market": RAIN[1], "side": "yes", "qty_e2": 300, "cost_e6": 1_200_000, "value_low_e6": 0, "value_high_e6": 3_000_000, "at_ns": T0 + 3600 * S, "evidence_id": d.seen("MARK-3600", "valuation")})
     d.mark(2801, 1_100_000, 1_170_000)
     d.mark(3600, 0, 3_000_000)
-    for name, net in (("base", -629_400), ("delay_x2", -641_000), ("depth_half", -315_000), ("adverse_tick", -649_600), ("joint", -662_000)):
+    for name, net in (("base", -629_400), ("latency_x2", -641_000), ("visible_size_half", -315_000), ("worse_one_tick", -649_600), ("joint", -662_000)):
         d.results.append({"scenario": name, "grade": "B", "net_e6": net, "evidence_id": d.seen(f"RUN-{name}", "run_manifest")})
     return d.section()

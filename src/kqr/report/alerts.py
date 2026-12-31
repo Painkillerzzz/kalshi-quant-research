@@ -1,5 +1,7 @@
 """由输入推出告警。每条都带影响市场、起止时间、降级结果与恢复证据；没有恢复证据就写未恢复，不推测。"""
 
+from collections import Counter
+
 from kqr.standard.quality import KNOWN_CAUSES
 
 LOST = ("gap", "resync")
@@ -72,9 +74,10 @@ def from_replay(replay: dict) -> list[dict]:
 
 
 def from_account(account: dict, result: dict) -> list[dict]:
-    out = []
+    out, told = [], Counter(m for a in account["alerts"] if a["kind"] == "unknown_order" and a["end_ns"] is None for m in a["markets"])
+    unknown = Counter(o["market"] for o in account["orders"] if o["state"] == "unknown")
     for o in account["orders"]:
-        if o["state"] == "unknown":
+        if o["state"] == "unknown" and told[o["market"]] < unknown[o["market"]]:  # 订单管理已逐张告警的不重复列出
             out.append(alert("unknown_order", "critical", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "状态未核实，预留不释放，禁止换号重发", None, ("order", o["order_id"])))
         if o["maker_unmodeled"]:
             out.append(alert("maker_unmodeled", "serious", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "挂单期间可能已成交而未计，本次损益不可认证", None, ("order", o["order_id"])))

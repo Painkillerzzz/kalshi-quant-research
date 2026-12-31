@@ -6,7 +6,7 @@
 
 from collections import deque
 
-from kqr.report.inputs import GRADES
+from kqr.report.inputs import GRADES, LIVE_STATES
 
 PRICE_ITEMS = ("settlement", "early_exit", "spread", "latency", "slippage", "stress", "no_benchmark")
 ITEMS = (*PRICE_ITEMS, "fees", "adjustment")
@@ -109,7 +109,7 @@ def _opportunities(orders, filled: dict, final: dict) -> list[dict]:
     out = []
     for o in orders:
         left = o["qty_e2"] - filled.get(o["order_id"], 0)
-        if not left or o["state"] in ("pending", "open", "partially_filled", "unknown"):
+        if not left or o["state"] in LIVE_STATES:
             continue
         s, q, half, why = final.get(o["market"]), o["decision_quote"], None, None
         if s is None:

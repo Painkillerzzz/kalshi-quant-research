@@ -14,8 +14,9 @@ ITEM_NAMES = {
 }  # fmt: skip
 GRADE_NAMES = {"C": "C 级", "B": "B 级", "A": "A 级", "unusable": "不可用"}
 GRADE_USE = {"C": "可复现的撮合估计", "B": "只能报情景区间", "A": "不能支持成交与收益", "unusable": "不能支持任何结论"}
-SCENARIO_NAMES = {"base": "基准", "delay_x2": "延迟加倍", "depth_half": "可见量减半", "adverse_tick": "恶化一档", "joint": "联合压力"}
+SCENARIO_NAMES = {"base": "基准", "latency_x2": "延迟加倍", "visible_size_half": "可见量减半", "worse_one_tick": "恶化一档", "joint": "联合压力"}
 STAGES = {"decision": "决策", "abstained": "放弃", "intent": "意图", "approved": "批准", "reduced": "缩量", "rejected": "拒绝", "filled": "全部成交", "partially_filled": "部分成交", "unfilled": "未成交"}
+ORDER_NAMES = {"pending": "待送达", "open": "挂单", "partially_filled": "部分成交", "cancel_pending": "撤单未确认", "closing": "已终结，成交未到齐", "unknown": "未知"}
 ROLES = {"baseline": "基准", "candidate": "候选"}
 VERDICTS = {"meets_criteria": "达到预登记标准", "not_rejected": "未被否决", "rejected": "否决", "insufficient_evidence": "证据不足", "not_met": "未达标准"}
 SPLITS = {"train": "训练", "validation": "验证", "test": "测试", "blind": "盲测"}
@@ -175,7 +176,7 @@ def model(data: dict) -> dict[str, str]:
     body += section("盲测", table(["系列", "模型", "结论", "尝试次数"], blind, (3,)), note="只公布结论，数字封存。")
     body += section("未打分的样本", table(["评估", "原因", "数量"], skipped, (2,)))
     body += section("可靠性曲线", f'<div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr))">{"".join(charts)}</div>' if charts else '<p class="note">没有分箱数据。</p>', note="横轴为平均预测概率，纵轴为实际频率，虚线为完全校准。")
-    body += section("按剩余时间分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
+    body += section("分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
     return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
 
 
@@ -252,6 +253,8 @@ def account(data: dict) -> dict[str, str]:
         full, own = {**r["items_half"], "residual": r["residual_half"]}, [("entry", x["entry_id"]) for x in data["entries"] if (known.get(x["cause_id"]) and _market(data, x["cause_id"]) == m) or (m is None and x["cause_id"] not in known)]
         by_market.append([e(m or "未归属市场"), *(usd(full[k]) for k in shown), book.metric(f"净损益 {m or '未归属市场'}", usd(r["net_half"]), "该市场的分录净损益", own)])
     body += section("分市场归因", table(["市场", *(ITEM_NAMES[k] for k in shown), "净损益"], by_market, range(1, len(shown) + 2)))
+    live = [[book.link(("order", o["order_id"]), o["order_id"]), e(o["market"]), o["side"].upper(), scaled(o["qty_e2"], 2), ORDER_NAMES[o["state"]], e(o["unfilled_reason"] or "—"), when(o["decided_at_ns"])] for o in data["orders"] if o["state"] in ORDER_NAMES]
+    body += section("未了结订单", table(["订单", "市场", "方向", "张数", "状态", "原因", "决策时刻"], live, (3,)), note="撤单未确认、成交未到齐与未知的订单都继续占用预留，不算撤销，也不算未成交机会。")
     missed = []
     for o in a["opportunities"]:
         src = [("order", o["order_id"])] + ([("settlement", o["settlement_id"])] if o["settlement_id"] else [])

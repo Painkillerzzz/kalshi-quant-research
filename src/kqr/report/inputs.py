@@ -16,10 +16,16 @@ ALERT_KINDS = {
     "backlog": "本地积压", "gap": "断档", "clock_drift": "时钟漂移", "rule_change": "规则变更", "ledger_mismatch": "资金差异",
     "unknown_order": "未知订单", "damaged_segment": "损坏段", "snapshot_mismatch": "快照不一致", "rejected_record": "记录被隔离",
     "late_connection": "旧连接迟到", "check_failed": "检查未通过", "external_missing": "外部数据缺失", "maker_unmodeled": "挂单成交未建模",
+    # 以下由订单管理产生，名称与 docs/oms.md 第 6 节相同
+    "unknown_order_overdue": "未知订单超时", "fills_missing": "成交未到齐", "duplicate_external_order": "重复外部订单", "order_resurfaced": "订单重现",
+    "order_mismatch": "订单内容不符", "foreign_order": "外来订单", "fill_unmatched": "成交无对应订单", "fill_invalid": "成交不合法", "fill_conflict": "成交内容冲突",
+    "fill_not_booked": "成交未入账", "fill_after_close": "终态后成交", "reconcile_mismatch": "对账不符", "daily_loss": "单日亏损超限", "drawdown": "回撤超限",
+    "manual_halt": "人工停机", "ledger_failed": "账本作废",
 }  # fmt: skip
 GRADES = ("unusable", "A", "B", "C")  # 从低到高
-SCENARIOS = ("base", "delay_x2", "depth_half", "adverse_tick", "joint")
-ORDER_STATES = ("pending", "open", "partially_filled", "filled", "canceled", "rejected", "unknown")
+SCENARIOS = ("base", "latency_x2", "visible_size_half", "worse_one_tick", "joint")
+LIVE_STATES = ("pending", "open", "partially_filled", "cancel_pending", "closing", "unknown")  # 仍可能占用预留，不算未成交机会
+ORDER_STATES = (*LIVE_STATES, "filled", "canceled", "rejected")
 ACCOUNTS = ("cash_available", "cash_reserved", "position_cost", "fees", "settlement", "realized_pnl", "external_flow", "adjustment")
 CAUSES = ("fill", "fee", "reserve", "release", "settlement", "correction", "external_flow", "adjustment")
 
@@ -141,7 +147,7 @@ ACCOUNT = table(
     entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
     orders=many(table(
         order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*ORDER_STATES), unfilled_reason=maybe(text),
-        unfilled_model_e2=COUNT, grade=one_of(*GRADES), maker_unmodeled=boolean,
+        unfilled_model_e2=COUNT, grade=maybe(one_of(*GRADES)), maker_unmodeled=boolean,
         decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
     )),
     fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, trade_fee_e6=COUNT, rounding_e6=COUNT, rebate_e6=COUNT, at_ns=NS, evidence_id=text)),
@@ -218,6 +224,8 @@ def _check_account(data):
         o = orders.get(f["order_id"])
         if o is None or (o["market"], o["side"]) != (f["market"], f["side"]):
             _fail("account.fills", f"{f['fill_id']} 找不到市场与方向相同的订单")
+        if o["grade"] is None:
+            _fail("account.fills", f"{f['fill_id']} 所属订单没有证据等级")
         if (f["yes_price_e4"] - f["level_yes_price_e4"]) * (1 if f["side"] == "yes" else -1) < 0:
             _fail("account.fills", f"{f['fill_id']} 的成交价优于公开价位")
         if f["rebate_e6"] > f["trade_fee_e6"] + f["rounding_e6"]:
