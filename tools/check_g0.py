@@ -252,9 +252,10 @@ def plan(text: str | None = None) -> None:
     for a, b in zip(first, second):
         stage = a[0].split()[0]
         check(all(d < stage for d in needs(a[2])), f"PLAN.md {stage} 依赖了自身或更晚的阶段")
-        if stage != "G7":
-            check(needs(a[2]) == needs(b[3]), f"PLAN.md {stage} 的验收前置与依赖不一致")
-    check(len(rows) == 16 and all("单独批准" in " ".join(r) for r in (rows[7], rows[15])), "PLAN.md 缺少 G7 单独批准的要求")
+        check(needs(a[2]) == needs(b[3]), f"PLAN.md {stage} 的验收前置与依赖不一致")
+    if len(rows) == 16:  # 整格核对，不找子串：否定或含糊的说法都不算
+        check(rows[7][1:3] == ["单独批准", "G5 晋级且 G6 通过"], "PLAN.md 阶段表的 G7 须为单独批准，且依赖 G5、G6")
+        check(rows[15][1:4] == ["不准备", "不合入", "G5、G6，且须负责人单独批准"], "PLAN.md 合入与验收表的 G7 须依赖 G5、G6，且须负责人单独批准")
 
 
 def tracked() -> list[Path]:
