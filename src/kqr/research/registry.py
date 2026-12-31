@@ -120,10 +120,7 @@ class Registry:
             raise BlindRefused("阶段须为盲测")
         with self._write():
             e = self._checked(trial)
-            done = {(t["fold"], t["scenario"]) for t in self._bodies("finish") if t["status"] == "completed" and t["phase"] == "test"
-                    and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit", "protocol_digest"))}  # fmt: skip
-            if absent := [(f.index, s) for f in folds(e.split) for s in required_scenarios(e) if (f.index, s) not in done]:
-                raise BlindRefused(f"同一参数、种子、代码与评估口径须先完成全部轮次与必跑情景的测试，尚缺 {len(absent)} 项，例如第 {absent[0][0]} 轮 {absent[0][1]}")
+            tests = self._test_batch(e, trial)
             prior = 0
             for used in map(self.experiment, (b["trial"]["experiment_id"] for b in self._bodies("blind_open"))):
                 if used.split.blind_start_ns < e.split.blind_end_ns and e.split.blind_start_ns < used.split.blind_end_ns:
@@ -134,7 +131,7 @@ class Registry:
             days = (e.split.blind_end_ns - e.split.blind_start_ns) // DAY
             if fixed.required_blocks is not None and days < fixed.required_blocks:
                 raise BlindRefused(f"盲测段只有 {days} 天，少于所需的 {fixed.required_blocks} 块，开封必然证据不足；本次机会未使用")
-            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed)})
+            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed), "tests": tests})
         # 异常信息可能带有数字，因此只写入封存文件，也不挂在抛出的异常上
         verdict, record = None, {}
         try:
@@ -188,6 +185,30 @@ class Registry:
             raise ValueError("运行开始时状态须为 started")
         trial.check(e)
         return e
+
+    def _test_batch(self, e: Experiment, trial: Trial) -> list[int]:
+        """最近一批测试的运行编号。一批从第一轮的基准情景开始，每个必跑单元恰好一次且都已完成。
+
+        只看最近一批：重跑后失败、未结束或只重跑一部分，都不能由更早的完成补齐，须整批重来。
+        """
+        same = [(seq, t) for seq, t in self._numbered("begin") if t["phase"] == "test" and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit", "protocol_digest"))]
+        units = [(f.index, s) for f in folds(e.split) for s in required_scenarios(e)]
+        batch: list[tuple[int, tuple[int, str]]] = []
+        for seq, t in same:
+            unit = t["fold"], t["scenario"]
+            if unit == units[0]:
+                batch = []
+            if unit in units:
+                batch.append((seq, unit))
+        completed = {seq for seq, _ in batch if (r := self._get("finish", str(seq))) and r["status"] == "completed"}
+        for unit in units:
+            runs = [seq for seq, u in batch if u == unit]
+            if len(runs) != 1 or runs[0] not in completed:
+                raise BlindRefused(f"同一参数、种子、代码与评估口径的最近一批测试须含全部轮次与必跑情景，各恰好一次且已完成；第 {unit[0]} 轮 {unit[1]} 不符。须从头完整重跑，本次机会未使用")
+        return [seq for seq, _ in batch]
+
+    def _numbered(self, kind: str) -> list[tuple[int, dict]]:
+        return [(r[0], json.loads(r[1])) for r in self._db.execute("SELECT seq, body FROM log WHERE kind=? ORDER BY seq", (kind,))]
 
     def _family(self, family_id: str) -> list[Experiment]:
         return [Experiment.from_dict(b) for b in self._bodies("experiment") if b["family_id"] == family_id]

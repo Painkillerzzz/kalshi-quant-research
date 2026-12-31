@@ -64,7 +64,8 @@ class Lab:
             w.settle(t + 12 * H, 10_000 if self.win(t // D) else 0, m)
         fee = setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value
         w.terms = terms_from_version(fee, 100)
-        config = ReplayConfig(setup.environment, setup.start_ns, setup.end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
+        config = ReplayConfig(setup.environment, setup.start_ns, setup.decision_end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
+        w.plan = {t: x for t, x in w.plan.items() if t < setup.decision_end_ns}
         strategy = NeverTrade() if setup.role == NO_TRADE else Fitted(w.plan, config.decision_times(), setup.fit_cutoff_ns)
         parts = {"world": w, "config": config, "strategy": strategy, "fill": setup.fill, "fees": setup.fees, "forecasts": {}}
         self.change(setup, parts)
@@ -202,6 +203,56 @@ def test_the_callers_own_objects_are_detached(registry):
     d = OutOfSample(registry, e.experiment_id, Lab(change=rewrite), fees=Fees(FREE), inputs=inputs, protocol=protocol)
     assert len(d.rolling("test", params, seed=1, code_commit=CODE)) == 10 and params["size"] == "7"
     assert {r["params"]["size"] for r in finished(registry)} == {"100"}
+
+
+def shorten(by):
+    def change(setup, parts):
+        c = parts["config"] = replace(parts["config"], end_ns=setup.end_ns - by)
+        w = parts["world"]
+        w.plan = {t: x for t, x in w.plan.items() if t < c.end_ns}
+        if setup.role != NO_TRADE:
+            parts["strategy"] = Fitted(w.plan, c.decision_times(), setup.fit_cutoff_ns)
+    return change
+
+
+@pytest.mark.parametrize("by", [1, H, D])
+def test_every_run_ending_early_together_is_refused(registry, tmp_path, by):
+    """G5-EVAL-19：对照与全部情景一致地提前结束，彼此相符也不行。盲测中发生则机会已用。"""
+    lab = Lab(change=shorten(by))
+    d = desk(registry, lab)
+    with pytest.raises(ValueError, match="end_ns"):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+    lab.change = lambda s, p: None
+    assert len(go(d)) == 10
+    lab.change = shorten(by)
+    for match in ("中断", "已使用"):
+        with pytest.raises(BlindRefused, match=match):
+            d.blind({"size": "100"}, seed=1, code_commit=CODE)
+    assert "end_ns" in next((tmp_path / "sealed").iterdir()).read_text()
+
+
+def test_a_settlement_only_tail_is_fixed_beforehand(registry):
+    lab = Lab(change=shorten(D))
+    out = go(desk(registry, lab, settlement_tail_ns=D))
+    assert {s.end_ns - s.decision_end_ns for s in lab.setups} == {D} and out[0].report.daily_net_e6 == (500_000, 0)
+    assert Protocol(CASH, D, None, "x").digest != Protocol(CASH, D, None, "x", settlement_tail_ns=D).digest
+    with pytest.raises(ValueError, match="占满"):
+        desk(registry, lab, settlement_tail_ns=2 * D)
+
+
+def test_a_strategy_that_crashes_is_not_scored(registry):
+    class Crash(Fitted):
+        def decide(self, clock, *args):
+            if clock.decision_index == 30:
+                raise RuntimeError
+            return super().decide(clock, *args)
+
+    def change(setup, parts):
+        if setup.role != NO_TRADE:
+            parts["strategy"] = Crash(parts["world"].plan, parts["config"].decision_times(), None)
+    with pytest.raises(ValueError, match="策略运行中出错"):
+        go(desk(registry, Lab(change=change)))
 
 
 def swap_inputs(setup, parts):

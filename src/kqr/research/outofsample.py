@@ -43,7 +43,8 @@ class Setup:
     scenario: str
     environment: str
     start_ns: int  # 决策与评估从此开始，此前的事件只供预热
-    end_ns: int  # 不含。决策可以更早停止；此刻及以后的事件不得传入
+    decision_end_ns: int  # 不含。决策恰到此刻为止，不得提前结束
+    end_ns: int  # 评估终点。此刻及以后的事件不得传入
     step_ns: int
     fit_cutoff_ns: int  # 策略与模型只能用此刻之前已知的数据拟合
     params: Mapping[str, str]
@@ -77,15 +78,18 @@ class Protocol:
     group_rule: str  # group_of 的名称与版本，写入摘要
     extra_scenarios: tuple[str, ...] = ()  # 登记标准之外另跑的压力情景，只供诊断
     tie_policy: TiePolicy = TiePolicy.ADVERSE_FIRST
+    settlement_tail_ns: int = 0  # 时段末尾只等结算、不再决策的时长
 
     def __post_init__(self):
         if type(self.opening_cash_e6) is not int or self.opening_cash_e6 <= 0 or not self.group_rule:
             raise ValueError("期初资金须为正整数，并写明分组规则")
+        if type(self.settlement_tail_ns) is not int or self.settlement_tail_ns < 0:
+            raise ValueError("只等结算的时长须为非负整数")
 
     @property
     def digest(self) -> str:
         """口径的身份。加跑的情景只供诊断，不改变任何登记情景的结果，不计入；输入数据的版本另写在每次运行的摘要里。"""
-        return digest({"opening_cash_e6": self.opening_cash_e6, "max_quote_age_ns": self.max_quote_age_ns, "group_rule": self.group_rule, "tie_policy": str(self.tie_policy)})
+        return digest({"opening_cash_e6": self.opening_cash_e6, "max_quote_age_ns": self.max_quote_age_ns, "group_rule": self.group_rule, "tie_policy": str(self.tie_policy), "settlement_tail_ns": self.settlement_tail_ns})
 
 
 @dataclass(frozen=True)
@@ -173,6 +177,8 @@ class OutOfSample:
         """时段内的整天。隔离期不是整天时，两端的零头不评估。"""
         offset, block = self._e.resampling.day_offset_ns, self._e.resampling.block_days
         start, end = -(-(w.start_ns - offset) // DAY) * DAY + offset, (w.end_ns - offset) // DAY * DAY + offset
+        if self._protocol.settlement_tail_ns >= end - start:
+            raise ValueError("只等结算的时长占满了整个时段")
         if (end - start) // DAY < 2 * block:
             raise ValueError(f"时段内的整天少于两块（每块 {block} 天），算不出区间")
         return Window(start, end)
@@ -180,7 +186,7 @@ class OutOfSample:
     def _setup(self, role, scenario, window, cutoff, params, seed, code_commit) -> Setup:
         s, c = self._scenarios[scenario], self._e.costs
         return Setup(
-            role, scenario, self._e.scope.environment, window.start_ns, window.end_ns, self._e.scope.decision_interval_ns, cutoff, frozen(params), seed, code_commit,
+            role, scenario, self._e.scope.environment, window.start_ns, window.end_ns - self._protocol.settlement_tail_ns, window.end_ns, self._e.scope.decision_interval_ns, cutoff, frozen(params), seed, code_commit,
             frozen(self._inputs), self._protocol.tie_policy, s.latency_model(c), s.fill_model(c), s.fees(self._fees), self._protocol.opening_cash_e6,
         )  # fmt: skip
 
@@ -224,19 +230,24 @@ class OutOfSample:
     def _check(self, setup: Setup, fees: FeeQuery, done: Completed) -> None:
         source, c = done.source, done.source.config
         wanted = {
-            "environment": setup.environment, "start_ns": setup.start_ns, "step_ns": setup.step_ns, "latency": setup.latency, "tie_policy": setup.tie_policy, "seed": setup.seed,
+            "environment": setup.environment, "start_ns": setup.start_ns, "end_ns": setup.decision_end_ns, "step_ns": setup.step_ns, "latency": setup.latency, "tie_policy": setup.tie_policy, "seed": setup.seed,
             "params": setup.params, "inputs": setup.inputs, "code_version": setup.code_version,
         }  # fmt: skip
         wrong = [k for k, v in wanted.items() if plain(getattr(c, k)) != plain(v)]
         venue = source.result.manifest["venue"]["config"]
         wrong += [k for k, v in asdict(setup.fill).items() if venue.get(k) != v]
-        wrong += ["end_ns"] * (c.end_ns > setup.end_ns) + ["fees"] * (source.fees is not fees)
+        wrong += ["fees"] * (source.fees is not fees)
         if wrong:
             raise ValueError(f"回放没有采用给定的设定: {wrong}")
         if any(t >= setup.end_ns for x in source.events for t in (x.exchange_at_ns, x.available_at_ns) if t is not None):
             raise ValueError("传入了时段结束之后的事件")
         if not self._e.scope.exploratory and any(x.tier is Tier.V3 for x in source.events):
             raise ValueError("含未证实的输入，只能登记为探索实验")
+        decisions = [t for t in source.result.trace if t["type"] == "decision"]
+        if [t["at_ns"] for t in decisions] != list(c.decision_times()):
+            raise ValueError("记录的决策时刻与登记的决策表不符")
+        if any((t["reason"] or "").startswith("strategy_error:") for t in decisions):
+            raise ValueError("策略运行中出错。出错按放弃处理会漏掉该时刻的盈亏，不能作为结果")
         strategy = source.result.manifest["strategy"]
         if setup.role == CANDIDATE:
             if "fit_cutoff_ns" not in strategy["config"]:

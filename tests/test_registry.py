@@ -363,6 +363,49 @@ def test_a_failed_required_scenario_blocks_the_blind(reg, scenario):
     assert reg._bodies("blind_open") == []
 
 
+def begin_unit(reg, e, fold=1, scenario="joint", status="completed"):
+    n = reg.begin(started(e, fold=fold, scenario=scenario))
+    if status == "completed":
+        reg.finish(n, trial(e, fold=fold, scenario=scenario))
+    elif status == "failed":
+        reg.finish(n, trial(e, fold=fold, scenario=scenario, status="failed", ledger_digest=None, evidence=None, metrics=None, failure="中断"))
+
+
+@pytest.mark.parametrize("fold, scenario", [(0, "base"), (0, "latency_x2"), (1, "joint")])
+@pytest.mark.parametrize("status", ["failed", "started", "completed"])
+def test_an_earlier_full_pass_does_not_cover_a_later_partial_one(reg, fold, scenario, status):
+    """G5-EVAL-20：整批完成后又重跑一个单元，无论失败、未结束还是完成，都不能与旧的一批拼接；整批重跑后才可开封。"""
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    begin_unit(reg, e, fold, scenario, status)
+    with pytest.raises(BlindRefused, match="未使用"):
+        reg.blind(started(e, phase="blind", fold=None), passing)
+    assert reg._bodies("blind_open") == []
+    run_tests(reg, e)
+    assert reg.blind(started(e, phase="blind", fold=None), passing).outcome == "meets_criteria"
+    tests, units = reg._bodies("blind_open")[0]["tests"], len(folds(e.split)) * len(required_scenarios(e))
+    assert tests == [seq for seq, _ in reg._numbered("begin")][-units:]  # 开封记录写明依据的是哪一批
+
+
+def test_a_leading_partial_pass_cannot_be_joined_to_the_old_tail(reg):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    for s in required_scenarios(e)[:3]:
+        begin_unit(reg, e, 0, s)
+    with pytest.raises(BlindRefused, match="第 0 轮 worse_one_tick"):
+        reg.blind(started(e, phase="blind", fold=None), passing)
+
+
+def test_diagnostic_scenarios_do_not_break_a_batch(reg):
+    e = experiment()
+    reg.register(e)
+    run_tests(reg, e)
+    begin_unit(reg, e, 1, "fee=2", "failed")
+    assert reg.blind(started(e, phase="blind", fold=None), passing).outcome == "meets_criteria"
+
+
 @pytest.mark.parametrize("bad", [None, "", "variant-a", "A" * 64])
 def test_a_trading_attempt_states_its_protocol(reg, bad):
     e = experiment()
