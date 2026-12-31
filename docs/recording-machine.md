@@ -21,7 +21,7 @@
 
 ```bash
 git clone https://github.com/Painkillerzzz/kalshi-quant-research.git ~/kqr && cd ~/kqr
-git checkout g1/auth-recording   # 合并到 master 之后省略此行
+git checkout <PM 已放行的完整提交>   # 不直接跟随分支，避免录制机跑到未审核的版本
 python3.13 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements.txt
 ```
 

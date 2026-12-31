@@ -738,6 +738,48 @@ def test_g1_37_blocked_pipe_never_stalls_recording(tmp_path, keys, monkeypatch, 
     stream.detach()
 
 
+# ---- 订阅标识冲突 ----
+
+
+@pytest.mark.parametrize("order", ["盘口先确认", "盘口最后确认", "盘口居中"])
+@pytest.mark.parametrize("shared", [None, ("orderbook_delta", "trade"), ("orderbook_delta", "market_lifecycle_v2"), ("trade", "market_lifecycle_v2")], ids=["各不相同", "成交同盘口", "生命周期同盘口", "两辅助相同"])
+def test_g1_54_shared_sid_is_never_healthy_in_any_order(tmp_path, order, shared):
+    """两个频道的确认带同一标识：不论谁先到，恰有一个辅助频道降级，不会都判健康；标识不同则不误报。盘口始终是同一条连接。"""
+    names = ["orderbook_delta", "trade", "market_lifecycle_v2"]
+    sids = dict(zip(names, (1, 2, 3)))
+    if shared:
+        sids[shared[1]] = sids[shared[0]]
+    arrival = {"盘口先确认": [0, 1, 2], "盘口最后确认": [1, 2, 0], "盘口居中": [2, 0, 1]}[order]
+
+    async def server(ws):
+        ids = {}
+        async for text in ws:
+            c = json.loads(text)
+            if c["cmd"] != "subscribe":
+                continue
+            ids[c["params"]["channels"][0]] = c["id"]
+            if len(ids) == 3:
+                for name in (names[i] for i in arrival):
+                    await ws.send(json.dumps({"id": ids[name], "type": "subscribed", "msg": {"channel": name, "sid": sids[name]}}))
+                await ws.send(json.dumps(snapshot(1, "SYN-A")))
+
+    async def go(store):
+        async with serve(server, "127.0.0.1", 0) as srv:
+            r = Recorder(store, ["SYN-A"], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=0.3, **FAST)
+            task = asyncio.ensure_future(r.run())
+            await until(lambda: r.state.markets["SYN-A"].book)
+            await asyncio.sleep(0.4)  # 超过确认期限
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        asyncio.run(go(s))
+    rows = list(SegmentReader(tmp_path / "d").records())
+    down = {r["channel"] for r in rows if r.get("event") == "channel_degraded"}
+    assert len([r for r in rows if r["kind"] == "ws_open"]) == 1
+    assert len(down) == (shared is not None) and down <= set(shared or ()) - {"orderbook_delta"}
+
+
 # ---- 坏目录 ----
 
 
