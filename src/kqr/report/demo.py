@@ -15,7 +15,7 @@ def _evidence(*rows) -> list[dict]:
 
 
 def _common(section: str) -> dict:
-    return {"schema_version": VERSION, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
+    return {"schema_version": VERSION, "converted_from": None, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
 
 
 def quality() -> dict:
@@ -74,7 +74,7 @@ def replay() -> dict:
     step = lambda stage, n, reason=None: {"stage": stage, "reason": reason, "count": n, "evidence_id": "LOG"}  # noqa: E731
     return {
         **_common("replay"), "evidence": ev,
-        "alerts": [{"kind": "rule_change", "severity": "serious", "markets": [RAIN[1]], "start_ns": T0 + 1200 * S, "end_ns": T0 + 2400 * S, "effect": "规则指纹变化，映射审批前停止供策略使用", "recovery_evidence_id": "RULE-NEW", "evidence_id": "RULE-OLD"}],
+        "alerts": [{"kind": "rule_change", "order_id": None, "severity": "serious", "markets": [RAIN[1]], "start_ns": T0 + 1200 * S, "end_ns": T0 + 2400 * S, "effect": "规则指纹变化，映射审批前停止供策略使用", "recovery_evidence_id": "RULE-NEW", "evidence_id": "RULE-OLD"}],
         "manifest": {"manifest_sha256": sha256("run"), "code_version": "synthetic", "seed": 7, "same_time_order": "adverse_first", "latency": "计算 50 ms，发单 100 ms，回报 100 ms", "depth_haircut": "0.5", "start_ns": T0, "end_ns": end, "evidence_id": "RUN"},
         "spans": [
             span(BTC[0], 0, 900, "C", "valid", "BOOK-1"), span(BTC[1], 900, 1500, "C", "valid", "BOOK-1"), span(BTC[1], 1500, 1530, "C", "gap", "BOOK-1"), span(BTC[1], 1530, 1532, "C", "resync", "BOOK-1"),

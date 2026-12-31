@@ -559,3 +559,63 @@ def test_fee_fault_in_the_rebooked_entry_is_found_even_if_the_reversed_one_was_r
     next(x for x in legs if x["account"] == "cash_available")["credit_e6"] += 100
     r = attribute(s)
     assert FEES in failed(r) and "F 相差 100 " in next(c["detail"] for c in r["checks"] if c["name"] == FEES)
+
+
+# ---- 格式版本 ----
+
+
+def v1():
+    from pathlib import Path
+
+    return json.loads((Path(__file__).resolve().parents[1] / "research/examples/report_input_v1.synthetic.json").read_text(encoding="utf-8"))
+
+
+def test_v1_files_still_read_with_the_same_numbers():
+    """旧文件由 #18 合入时的代码生成。转换只改名与补空字段，不动数值，页面注明来源。"""
+    old, untouched = v1(), v1()
+    new = {k: check_section(k, s) for k, s in old.items()}
+    assert old == untouched
+    for k, s in new.items():
+        assert (s["schema_version"], s["converted_from"]) == ("report-input/2", "report-input/1")
+        now, runs = getattr(demo, k)(), ("evidence", "scenario_results")  # 样例的情景证据编号含情景名，单独比较
+        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": "report-input/1"}
+        assert [(r["scenario"], r["grade"], r["net_e6"]) for r in s.get("scenario_results", [])] == [(r["scenario"], r["grade"], r["net_e6"]) for r in now.get("scenario_results", [])]
+        assert check_section(k, s) == s
+    assert [r["scenario"] for r in old["account"]["scenario_results"]] == ["base", "delay_x2", "depth_half", "adverse_tick", "joint"]
+    assert [r["scenario"] for r in new["account"]["scenario_results"]] == ["base", "latency_x2", "visible_size_half", "worse_one_tick", "joint"]
+    assert "由 report-input/1 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.update(schema_version="report-input/3"),
+    lambda s: s.update(schema_version=None),
+    lambda s: s.update(schema_version=["report-input/1"]),
+    lambda s: s.pop("schema_version"),
+    lambda s: s.update(schema_version="report-input/2"),  # 旧内容冒充新版
+    lambda s: s.update(scenario="latency_x2"),  # 新名字写在旧版里
+    lambda s: s["orders"][0].update(state="closing"),
+    lambda s: s["orders"][0].update(grade=None),
+])
+def test_unknown_versions_and_mixed_vocabularies_are_refused(change):
+    s = v1()["account"]
+    change(s)
+    with pytest.raises(InputRejected):
+        check_section("account", s)
+
+
+def test_v2_refuses_v1_names():
+    with pytest.raises(InputRejected):
+        check_section("account", demo.account() | {"scenario": "delay_x2"})
+
+
+def test_correction_chain_must_start_somewhere_and_may_keep_its_announcement_time():
+    s = rebooked()
+    a, b, c = s["settlements"]
+    b["announced_at_ns"] = c["announced_at_ns"] = a["announced_at_ns"]
+    s["orders"][0]["qty_e2"] = 200
+    s["settlements"].reverse()
+    assert attribute(check_section("account", s))["opportunities"][0]["settlement_id"] == f"{M}#3"
+    a["announced_at_ns"] = b["announced_at_ns"] = c["announced_at_ns"]
+    a["supersedes"] = c["settlement_id"]
+    with pytest.raises(InputRejected, match="没有起点"):
+        check_section("account", s)

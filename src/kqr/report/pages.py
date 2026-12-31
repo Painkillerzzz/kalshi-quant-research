@@ -43,6 +43,10 @@ def _sources(book: Book, data: dict) -> None:
         book.record("evidence", x["evidence_id"], f"证据 {x['evidence_id']}", x)
 
 
+def _run(data: dict) -> str:
+    return f"运行 {data['run_id']}" + (f"（由 {data['converted_from']} 转换）" if data["converted_from"] else "")
+
+
 def _finish(book: Book, title: str, environment, subtitle, body: str) -> dict[str, str]:
     # 证据页也核对本页全部链接，断链即失败
     return {f"{book.page}.html": document(book.page, title, environment, body, subtitle), f"evidence-{book.page}.html": document(book.page, f"{title}：证据", environment, book.evidence(), subtitle)}
@@ -138,7 +142,7 @@ def replay(data: dict) -> dict[str, str]:
     body += section("可复现检查", table(["检查", "结果", "说明", "证据"], checks))
     body += section("排除的市场", table(["市场", "原因", "证据"], [[e(x["market"]), e(x["reason"]), book.link(("evidence", x["evidence_id"]), "查看")] for x in data["excluded"]]))
     body += section("运行清单", table(["项", "值"], [[e(k), e(when(v) if k.endswith("_ns") else v)] for k, v in m.items()]))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def model(data: dict) -> dict[str, str]:
@@ -177,7 +181,7 @@ def model(data: dict) -> dict[str, str]:
     body += section("未打分的样本", table(["评估", "原因", "数量"], skipped, (2,)))
     body += section("可靠性曲线", f'<div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr))">{"".join(charts)}</div>' if charts else '<p class="note">没有分箱数据。</p>', note="横轴为平均预测概率，纵轴为实际频率，虚线为完全校准。")
     body += section("分层", table(["评估", "层", "样本", "分组", "Brier", "对数损失", "证据"], strata, (2, 3, 4, 5)))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def account(data: dict) -> dict[str, str]:
@@ -198,7 +202,7 @@ def account(data: dict) -> dict[str, str]:
     touching = lambda *names: [("entry", x["entry_id"]) for x in data["entries"] if any(leg["account"] in names for leg in x["legs"])]  # noqa: E731
     everything = [("entry", x["entry_id"]) for x in data["entries"]]
     if not everything:
-        return _finish(book, title, data["environment"], f"运行 {data['run_id']}", _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"))
+        return _finish(book, title, data["environment"], _run(data), _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"))
 
     def sources(item, market=None):
         if item == "fees":
@@ -271,7 +275,7 @@ def account(data: dict) -> dict[str, str]:
     body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
     mark = {"pass": ("good", "通过"), "fail": ("critical", "未通过")}
     body += section("对账", table(["检查", "结果", "说明"], [[e(c["name"]), f'<span style="color:var(--{mark[c["status"]][0]})">{SEVERITY[mark[c["status"]][0]][1]}</span> {mark[c["status"]][1]}', e(c["detail"])] for c in a["checks"]]))
-    return _finish(book, title, data["environment"], f"运行 {data['run_id']}", body)
+    return _finish(book, title, data["environment"], _run(data), body)
 
 
 def _grades(book: Book, data: dict, a: dict, held: list[str]) -> str:

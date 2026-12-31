@@ -1,21 +1,25 @@
-"""报告输入格式 report-input/1。看板只认这里定义的四份输入，格式不符即拒绝，不猜测、不补零。
+"""报告输入格式 report-input/2，兼容读取 report-input/1。看板只认这里定义的四份输入，格式不符即拒绝，不猜测、不补零。
 
 采集页直接读 kqr.build 的输出。其余三份由回放、研究评估、账本各自导出，字段说明见 docs/report-input.md。
 金额、价格、数量一律整数定点（_e6、_e4、_e2），概率与分数为十进制文本，时间为 UTC 纳秒整数。
 每条记录带 evidence_id，必须能在同一份输入的 evidence 中找到。
 """
 
+import copy
 import re
 from decimal import Decimal
 
 from kqr.core.canonical import digest
 
-VERSION = "report-input/1"
+VERSION, V1 = "report-input/2", "report-input/1"
 ENVIRONMENTS = ("synthetic", "replay", "paper", "demo", "prod")
-ALERT_KINDS = {
+V1_ALERT_KINDS = {
     "backlog": "本地积压", "gap": "断档", "clock_drift": "时钟漂移", "rule_change": "规则变更", "ledger_mismatch": "资金差异",
     "unknown_order": "未知订单", "damaged_segment": "损坏段", "snapshot_mismatch": "快照不一致", "rejected_record": "记录被隔离",
     "late_connection": "旧连接迟到", "check_failed": "检查未通过", "external_missing": "外部数据缺失", "maker_unmodeled": "挂单成交未建模",
+}  # fmt: skip
+ALERT_KINDS = V1_ALERT_KINDS | {
+    "ledger_incident": "账本隔离事实",
     # 以下由订单管理产生，名称与 docs/oms.md 第 6 节相同
     "unknown_order_overdue": "未知订单超时", "fills_missing": "成交未到齐", "duplicate_external_order": "重复外部订单", "order_resurfaced": "订单重现",
     "order_mismatch": "订单内容不符", "foreign_order": "外来订单", "fill_unmatched": "成交无对应订单", "fill_invalid": "成交不合法", "fill_conflict": "成交内容冲突",
@@ -24,8 +28,10 @@ ALERT_KINDS = {
 }  # fmt: skip
 GRADES = ("unusable", "A", "B", "C")  # 从低到高
 SCENARIOS = ("base", "latency_x2", "visible_size_half", "worse_one_tick", "joint")
+V1_SCENARIOS = {"base": "base", "delay_x2": "latency_x2", "depth_half": "visible_size_half", "adverse_tick": "worse_one_tick", "joint": "joint"}  # 含义未变，只是改名
 LIVE_STATES = ("pending", "open", "partially_filled", "cancel_pending", "closing", "unknown")  # 仍可能占用预留，不算未成交机会
 ORDER_STATES = (*LIVE_STATES, "filled", "canceled", "rejected")
+V1_ORDER_STATES = tuple(s for s in ORDER_STATES if s not in ("cancel_pending", "closing"))
 ACCOUNTS = ("cash_available", "cash_reserved", "position_cost", "fees", "settlement", "realized_pnl", "external_flow", "adjustment")
 CAUSES = ("fill", "fee", "reserve", "release", "settlement", "correction", "external_flow", "adjustment")
 
@@ -108,54 +114,61 @@ PRICE, SIDE = integer(0, 10_000), one_of("yes", "no")
 UNIT = decimal(0, 1)
 
 EVIDENCE = table(evidence_id=text, kind=text, ref=text, sha256=maybe(text))
-ALERT = table(kind=one_of(*ALERT_KINDS), severity=one_of("warning", "serious", "critical"), markets=many(text), start_ns=NS, end_ns=maybe(NS), effect=text, recovery_evidence_id=maybe(text), evidence_id=text)
-COMMON = {"schema_version": one_of(VERSION), "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
 
-REPLAY = table(
-    **COMMON,
-    section=one_of("replay"),
-    manifest=table(manifest_sha256=text, code_version=text, seed=integer(), same_time_order=text, latency=text, depth_haircut=text, start_ns=NS, end_ns=NS, evidence_id=text),
-    spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of(*GRADES), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
-    funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), count=COUNT, evidence_id=text)),
-    checks=many(table(name=text, status=one_of("pass", "fail", "not_run"), detail=text, evidence_id=text)),
-    excluded=many(table(market=text, reason=text, evidence_id=text)),
-)
 
-SCORE = {"n": COUNT, "groups": COUNT, "brier": maybe(UNIT), "log_loss": maybe(decimal(0))}
-MODEL = table(
-    **COMMON,
-    section=one_of("model"),
-    evaluations=many(table(
-        model=text, version=text, series=text, role=one_of("baseline", "candidate"), split=one_of("train", "validation", "test", "blind"),
-        start_ns=NS, end_ns=NS, **SCORE, brier_low=maybe(UNIT), brier_high=maybe(UNIT), alpha=maybe(UNIT), effective=maybe(decimal(0)), attempts=integer(1), corrected_for=integer(1), evidence_id=text,
-        coverage=maybe(UNIT), skipped=many(table(reason=text, count=COUNT)), exploratory=boolean, clipped=maybe(COUNT), verdict=maybe(text),
-        comparison=maybe(table(baseline=text, n=COUNT, only_model=COUNT, only_baseline=COUNT, brier_diff=decimal(-1, 1), low=maybe(decimal()), high=maybe(decimal()), evidence_id=text)),
-        strata=many(table(name=text, **SCORE, evidence_id=text)),
-        reliability=many(table(low=UNIT, high=UNIT, n=COUNT, mean_predicted=maybe(UNIT), observed=maybe(UNIT), evidence_id=text)),
-    )),
-)  # fmt: skip
+def _schemas(old: bool) -> dict:
+    """两个版本只差：告警的订单号与种类、情景名、两个订单状态、未到达交易所的订单可无等级。"""
+    ALERT = table(kind=one_of(*(V1_ALERT_KINDS if old else ALERT_KINDS)), **({} if old else {"order_id": maybe(text)}), severity=one_of("warning", "serious", "critical"), markets=many(text), start_ns=NS, end_ns=maybe(NS), effect=text, recovery_evidence_id=maybe(text), evidence_id=text)
+    COMMON = {"schema_version": one_of(V1 if old else VERSION), **({} if old else {"converted_from": maybe(one_of(V1))}), "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
 
-QUOTE = maybe(table(yes_bid_e4=PRICE, yes_ask_e4=PRICE, at_ns=NS, evidence_id=text))
-LEG = table(account=one_of(*ACCOUNTS), debit_e6=COUNT, credit_e6=COUNT)
-ACCOUNT = table(
-    **COMMON,
-    section=one_of("account"),
-    lot_method=one_of("fifo"),
-    scenario=one_of(*SCENARIOS),
-    certification_issues=many(text),
-    scenario_results=many(table(scenario=one_of(*SCENARIOS), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
-    entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
-    orders=many(table(
-        order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*ORDER_STATES), unfilled_reason=maybe(text),
-        unfilled_model_e2=COUNT, grade=maybe(one_of(*GRADES)), maker_unmodeled=boolean,
-        decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
-    )),
-    fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, trade_fee_e6=COUNT, rounding_e6=COUNT, rebate_e6=COUNT, at_ns=NS, evidence_id=text)),
-    settlements=many(table(settlement_id=text, market=text, yes_value_e4=PRICE, announced_at_ns=NS, paid_at_ns=maybe(NS), supersedes=maybe(text), evidence_id=text)),
-    positions=many(table(market=text, side=SIDE, qty_e2=integer(1), cost_e6=COUNT, value_low_e6=COUNT, value_high_e6=COUNT, at_ns=NS, evidence_id=text)),
-    equity=many(table(at_ns=NS, cash_available_e6=integer(), cash_reserved_e6=integer(), equity_low_e6=integer(), equity_high_e6=integer(), evidence_id=text)),
-)  # fmt: skip
-SECTIONS = {"replay": REPLAY, "model": MODEL, "account": ACCOUNT}
+    REPLAY = table(
+        **COMMON,
+        section=one_of("replay"),
+        manifest=table(manifest_sha256=text, code_version=text, seed=integer(), same_time_order=text, latency=text, depth_haircut=text, start_ns=NS, end_ns=NS, evidence_id=text),
+        spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of(*GRADES), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
+        funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), count=COUNT, evidence_id=text)),
+        checks=many(table(name=text, status=one_of("pass", "fail", "not_run"), detail=text, evidence_id=text)),
+        excluded=many(table(market=text, reason=text, evidence_id=text)),
+    )
+
+    SCORE = {"n": COUNT, "groups": COUNT, "brier": maybe(UNIT), "log_loss": maybe(decimal(0))}
+    MODEL = table(
+        **COMMON,
+        section=one_of("model"),
+        evaluations=many(table(
+            model=text, version=text, series=text, role=one_of("baseline", "candidate"), split=one_of("train", "validation", "test", "blind"),
+            start_ns=NS, end_ns=NS, **SCORE, brier_low=maybe(UNIT), brier_high=maybe(UNIT), alpha=maybe(UNIT), effective=maybe(decimal(0)), attempts=integer(1), corrected_for=integer(1), evidence_id=text,
+            coverage=maybe(UNIT), skipped=many(table(reason=text, count=COUNT)), exploratory=boolean, clipped=maybe(COUNT), verdict=maybe(text),
+            comparison=maybe(table(baseline=text, n=COUNT, only_model=COUNT, only_baseline=COUNT, brier_diff=decimal(-1, 1), low=maybe(decimal()), high=maybe(decimal()), evidence_id=text)),
+            strata=many(table(name=text, **SCORE, evidence_id=text)),
+            reliability=many(table(low=UNIT, high=UNIT, n=COUNT, mean_predicted=maybe(UNIT), observed=maybe(UNIT), evidence_id=text)),
+        )),
+    )  # fmt: skip
+
+    QUOTE = maybe(table(yes_bid_e4=PRICE, yes_ask_e4=PRICE, at_ns=NS, evidence_id=text))
+    LEG = table(account=one_of(*ACCOUNTS), debit_e6=COUNT, credit_e6=COUNT)
+    ACCOUNT = table(
+        **COMMON,
+        section=one_of("account"),
+        lot_method=one_of("fifo"),
+        scenario=one_of(*(V1_SCENARIOS if old else SCENARIOS)),
+        certification_issues=many(text),
+        scenario_results=many(table(scenario=one_of(*(V1_SCENARIOS if old else SCENARIOS)), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
+        entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
+        orders=many(table(
+            order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*(V1_ORDER_STATES if old else ORDER_STATES)), unfilled_reason=maybe(text),
+            unfilled_model_e2=COUNT, grade=one_of(*GRADES) if old else maybe(one_of(*GRADES)), maker_unmodeled=boolean,
+            decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
+        )),
+        fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, trade_fee_e6=COUNT, rounding_e6=COUNT, rebate_e6=COUNT, at_ns=NS, evidence_id=text)),
+        settlements=many(table(settlement_id=text, market=text, yes_value_e4=PRICE, announced_at_ns=NS, paid_at_ns=maybe(NS), supersedes=maybe(text), evidence_id=text)),
+        positions=many(table(market=text, side=SIDE, qty_e2=integer(1), cost_e6=COUNT, value_low_e6=COUNT, value_high_e6=COUNT, at_ns=NS, evidence_id=text)),
+        equity=many(table(at_ns=NS, cash_available_e6=integer(), cash_reserved_e6=integer(), equity_low_e6=integer(), equity_high_e6=integer(), evidence_id=text)),
+    )  # fmt: skip
+    return {"replay": REPLAY, "model": MODEL, "account": ACCOUNT}
+
+
+SECTIONS, V1_SECTIONS = _schemas(False), _schemas(True)
 KEYS = {"entries": "entry_id", "orders": "order_id", "fills": "fill_id", "settlements": "settlement_id", "evidence": "evidence_id"}
 
 
@@ -171,8 +184,25 @@ def _walk(v, path=""):
             yield from _walk(x, f"{path}[{i}]")
 
 
+def _from_v1(data: dict) -> dict:
+    """情景改名，补上旧版没有的字段；转换来源写进结果，页面会注明。"""
+    data = copy.deepcopy(data) | {"schema_version": VERSION, "converted_from": V1}
+    for a in data["alerts"]:
+        a["order_id"] = None
+    if data["section"] == "account":
+        for r in (data, *data["scenario_results"]):
+            r["scenario"] = V1_SCENARIOS[r["scenario"]]
+    return data
+
+
 def check_section(name: str, data: dict) -> dict:
-    """核对结构、主键唯一、证据可解析、区间不倒置与跨表引用。返回原对象。"""
+    """核对结构、主键唯一、证据可解析、区间不倒置与跨表引用。旧版先按旧格式核对，再转成新版副本返回，不改动传入对象。"""
+    version = data.get("schema_version") if isinstance(data, dict) else None
+    if version == V1:
+        V1_SECTIONS[name](data, name)
+        data = _from_v1(data)
+    elif version != VERSION:
+        _fail(f"{name}.schema_version", f"不支持的格式版本 {version!r}，只读 {V1} 与 {VERSION}")
     SECTIONS[name](data, name)
     for rows, key in KEYS.items():
         seen = set()
@@ -245,10 +275,16 @@ def _check_account(data):
         if s["supersedes"] is None:
             if heads.setdefault(s["market"], s) is not s:
                 _fail("account.settlements", f"{s['market']} 有两份互不取代的结算")
-        elif s["supersedes"] in targets or (old := settled.get(s["supersedes"])) is None or old["market"] != s["market"] or old["announced_at_ns"] >= s["announced_at_ns"]:
+        elif s["supersedes"] in targets or (old := settled.get(s["supersedes"])) is None or old["market"] != s["market"] or old["announced_at_ns"] > s["announced_at_ns"]:  # 更正可能沿用原公布时刻
             _fail("account.settlements", f"{s['settlement_id']} 的更正链不成立")
         else:
             targets.add(s["supersedes"])
+    following = {s["supersedes"]: k for k, s in settled.items() if s["supersedes"]}
+    reached = set(ids := [s["settlement_id"] for s in heads.values()])
+    while ids := [following[k] for k in ids if k in following]:
+        reached |= set(ids)
+    if reached != settled.keys():
+        _fail("account.settlements", f"{sorted(settled.keys() - reached)} 的更正链没有起点")
     for q in (q for o in data["orders"] for q in (o["decision_quote"], o["arrival_quote"]) if q):
         if q["yes_bid_e4"] >= q["yes_ask_e4"]:
             _fail("account.orders", "报价交叉或锁定，不能作归因基准")

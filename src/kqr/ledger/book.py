@@ -693,6 +693,14 @@ class Book:
             "fills": {k: replace(p, entry_id="-") for k, p in self.postings().items()},
         }
 
+    def outcomes(self) -> dict[str, tuple[tuple[Determination, ...], tuple[SettlementPaid, ...]]]:
+        """各市场已接受的（结果, 到账），各按修订号排列，含没有本人交易的市场；被隔离的事实不在其中。
+
+        到账可能先于结果出现，此时不能当作已结算。入账采用两者都有的最大修订号，最新公布值是结果的最大修订号，二者可能不同。
+        """
+        self._usable()
+        return {t: tuple(tuple(v for _, v in sorted(rows.items())) for rows in (o.known, o.paid)) for t, o in sorted(self._outcomes.items()) if o.known or o.paid}
+
     def audit(self) -> None:
         """从头读一遍分录，独立于运行中的累计值核对全部恒等式。不符即作废。"""
         self._usable()

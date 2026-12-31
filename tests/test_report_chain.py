@@ -1,5 +1,6 @@
 """回放、撮合、账本、订单管理与研究评估的正式输出直接进看板。数据为合成，金额取自 docs/replay-and-ledger.md 的手算样例 F1。"""
 
+import copy
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +13,7 @@ from test_research_flow import D, Fixed, world
 
 from kqr.book.types import Book as Depth
 from kqr.ledger.book import Book as Ledger
+from kqr.ledger.book import BookFailed
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.models.interface import ModelCard
 from kqr.oms import engine as oms_engine
@@ -19,9 +21,10 @@ from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Ti
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
 from kqr.report.__main__ import render
-from kqr.report.adapt import OMS_STATES, account_section, blind, evaluation, model_section, replay_section
+from kqr.report.adapt import OMS_STATES, _Evidence, account_section, blind, evaluation, model_section, replay_section
+from kqr.report.alerts import declared, from_account
 from kqr.report.attribution import attribute
-from kqr.report.inputs import ALERT_KINDS, SCENARIOS, InputRejected
+from kqr.report.inputs import ALERT_KINDS, SCENARIOS
 from kqr.research import experiment
 from kqr.research.experiment import Resampling
 from kqr.research.forecast import compare, evaluate, score
@@ -115,8 +118,7 @@ def run(events, *intents, later=None, gtc="reject", account=None, policy=TiePoli
 def section(events, *intents, quotes=None, extra=None, **kw):
     r, ledger, venue = run(events, *intents, **kw)
     ledger.audit()
-    pick = lambda t: [e.payload for e in events if isinstance(e.payload, t)]  # noqa: E731
-    s = account_section(ledger, venue.records(), r.trace, pick(Determination), pick(SettlementPaid), run_id="chain", end_ns=9000 * MS, quotes=quotes, **(extra or {}))
+    s = account_section(ledger, venue.records(), r.trace, run_id="chain", end_ns=9000 * MS, quotes=quotes, **(extra or {}))
     a = attribute(s)
     assert [c for c in a["checks"] if c["status"] == "fail"] == [] and a["total"]["residual_half"] == 0
     assert a["total"]["net_half"] == 2 * ledger.net_pnl_e6()
@@ -222,7 +224,101 @@ def test_fill_that_disagrees_with_the_venue_record_is_refused():
     with pytest.raises(ValueError, match="与撮合记录不符"):
         account_section(ledger, other.records(), r.trace, run_id="x", end_ns=9000 * MS)
     with pytest.raises(ValueError, match="不在回放记录里"):
-        account_section(ledger, venue.records(), (), run_id="x", end_ns=9000 * MS)
+        account_section(ledger, venue.records(), [t for t in r.trace if t["type"] != "report"], run_id="x", end_ns=9000 * MS)
+
+
+def direct(*facts, position=True):
+    """直接向账本送事实，返回账本与回放。"""
+    r, ledger, venue = run([BOOK], *([intent()] if position else []))
+    for n, f in enumerate(facts):
+        ledger.apply(f, (9001 + n) * MS)
+    return account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9500 * MS), ledger
+
+
+def result(value, revision=0, evidence="r"):
+    return Determination(ENV, T, revision, value, 6000 * MS, evidence)
+
+
+def paid(at=7000, revision=0, evidence="p"):
+    return SettlementPaid(ENV, T, revision, at * MS, evidence)
+
+
+@pytest.mark.parametrize("first, second", [(10_000, 0), (0, 10_000)])
+def test_two_values_for_one_revision_follow_the_ledger_and_stay_uncertified(first, second):
+    """同修订不同值：账本采信先到的，隔离后到的。报告与它一致，并列出告警。"""
+    s, ledger = direct(result(first), result(second, evidence="other"))
+    (row,), (p,), last = s["settlements"], s["positions"], s["equity"][-1]
+    assert (row["yes_value_e4"], row["paid_at_ns"], row["evidence_id"]) == (first, None, "r")
+    assert p["value_low_e6"] == p["value_high_e6"] == 200 * first and last["cash_available_e6"] + last["cash_reserved_e6"] + 200 * first == last["equity_low_e6"] == last["equity_high_e6"]
+    assert [a["kind"] for a in s["alerts"]] == ["ledger_incident"] and any("conflicting_repeat" in x for x in s["certification_issues"])
+    page = render(sections={"account": s})["account.html"]
+    assert "账本隔离事实" in page and "未满足认证条件" in page
+
+
+def test_payment_the_ledger_did_not_accept_is_not_shown_as_paid():
+    s, _ = direct(paid(7000), paid(7500, evidence="other"), result(10_000))
+    assert s["settlements"][0]["paid_at_ns"] == 7000 * MS and s["positions"] == [] and s["alerts"][0]["kind"] == "ledger_incident"
+    s, _ = direct(paid())  # 只有到账没有结果，不算结算
+    assert s["settlements"] == [] and len(s["positions"]) == 1 and any("paid_without_result" in x for x in s["certification_issues"])
+    s, _ = direct(result(10_000, 0), paid(revision=1))  # 到账属于另一版
+    assert s["settlements"][0]["paid_at_ns"] is None and len(s["positions"]) == 1
+
+
+def test_facts_of_another_environment_never_reach_the_report():
+    with pytest.raises(ValueError, match="环境不符"):
+        direct(replace(result(0), environment="replay"))
+    r, ledger, venue = run([BOOK], intent())
+    foreign = [replace(x, intent=replace(x.intent, environment="paper")) for x in venue.records()]
+    with pytest.raises(ValueError, match="不是同一份委托"):
+        account_section(ledger, foreign, r.trace, run_id="x", end_ns=9000 * MS)
+    with pytest.raises(ValueError, match="环境"):
+        account_section(Ledger("replay", 100, True), venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+
+
+def test_ledger_outcomes_are_only_what_was_accepted():
+    _, ledger = direct(paid(revision=1), result(10_000), result(0, evidence="other"), result(0, 1), position=False)
+    before = ledger.snapshot()
+    known, received = ledger.outcomes()[T]
+    assert [(d.revision, d.yes_value_e4) for d in known] == [(0, 10_000), (1, 0)] and [p.revision for p in received] == [1]
+    assert ledger.snapshot() == before and list(ledger.outcomes()) == [T] and Ledger(ENV, 100, True).outcomes() == {}
+    ledger.failed = "作废"
+    with pytest.raises(BookFailed):
+        ledger.outcomes()
+
+
+def test_conflicting_evidence_or_duplicate_fills_are_refused():
+    r, ledger, venue = run([BOOK], intent())
+    build = lambda trace, records=None: account_section(ledger, records or venue.records(), trace, run_id="x", end_ns=9000 * MS)  # noqa: E731
+    fill = next(t for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "fill")
+    assert len(build([*r.trace, fill])["fills"]) == 1  # 逐字相同的重复送达只算一笔
+    other = copy.deepcopy(fill)
+    other["report"]["body"]["evidence_id"] = "elsewhere"
+    with pytest.raises(ValueError, match="有两份不同的内容"):
+        build([*r.trace, other])
+    moved = copy.deepcopy(list(r.trace))
+    next(t for t in moved if t["type"] == "arrival")["arrival_quote"]["yes_ask_e4"] = 5700
+    with pytest.raises(ValueError, match="两种报价"):
+        build(moved)
+    (record,) = venue.records()
+    with pytest.raises(ValueError, match="两份不同的撮合记录"):
+        build(r.trace, [record, replace(record, cause="other")])
+    seen = _Evidence()
+    seen("a", "book", None, "0" * 64)
+    assert seen("a", "book", None, "0" * 64) == "a"
+    for kind, detail, sha in (("intent", None, "0" * 64), ("book", "b", "0" * 64), ("book", None, "1" * 64)):
+        with pytest.raises(ValueError, match="两份不同的内容"):
+            seen("a", kind, detail, sha)
+
+
+def test_records_of_another_run_are_refused_even_with_the_same_ids():
+    r, _, _ = run([BOOK], intent())
+    _, ledger, venue = run([BOOK], intent(count=300))
+    with pytest.raises(ValueError, match="不是同一份委托"):
+        account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    with pytest.raises(ValueError, match="不是同一份委托"):
+        replay_section(r, venue.records(), (), run_id="x")
+    with pytest.raises(ValueError, match="不是针对这次运行"):
+        replay_section(r, run([BOOK], intent())[2].records(), (), run_id="x", ties=tie_sensitivity(lambda p: run([BOOK], intent(count=300), policy=p)[0]))
 
 
 def test_one_sided_or_crossed_quotes_are_not_a_benchmark():
@@ -279,6 +375,17 @@ def test_unknown_order_alert_appears_once_with_its_recovery(w):
     w.oms.clear(max(w.oms.alerts()), "reviewer", "演练结束", "op:2")
     halted = next(a for a in managed(w)["alerts"] if a["kind"] == "manual_halt")
     assert halted["end_ns"] is not None and halted["recovery_evidence_id"] == "op:2" and "复核 reviewer：演练结束" in halted["effect"]
+
+
+def test_only_the_order_without_an_alert_gets_a_derived_one(w):
+    """同一市场两张未知订单，订单管理只告警了其中一张。"""
+    w.venue.lose_request = True
+    w.oms.submit(order())
+    s = managed(w)
+    s["orders"].append(s["orders"][0] | {"order_id": "i2"})
+    s["alerts"].append(s["alerts"][0] | {"order_id": "i3", "end_ns": s["alerts"][0]["start_ns"]})
+    shown = [a for a in declared(s) + from_account(s, attribute(s)) if a["kind"] == "unknown_order" and a["end_ns"] is None]
+    assert [a["ref"] for a in shown] == [("evidence", s["alerts"][0]["evidence_id"]), ("order", "i2")]
 
 
 def test_refused_order_keeps_its_size_and_reason(w):

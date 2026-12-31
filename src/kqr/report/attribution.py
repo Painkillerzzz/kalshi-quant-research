@@ -237,8 +237,8 @@ def attribute(account: dict) -> dict:
             grades[worst[m]] = grades.get(worst[m], 0) + r["net_half"]
 
     final, filled = {}, {}
-    for s in sorted(settlements.values(), key=lambda s: s["announced_at_ns"]):
-        final[s["market"]] = s
+    replaced = {s["supersedes"] for s in settlements.values()}
+    final |= {s["market"]: s for k, s in settlements.items() if k not in replaced}
     for f in fills.values():
         filled[f["order_id"]] = filled.get(f["order_id"], 0) + f["qty_e2"]
     end = max([0, *(e["at_ns"] for e in entries), *(r["at_ns"] for r in account["equity"])])
