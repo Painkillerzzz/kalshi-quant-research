@@ -69,7 +69,8 @@ class BookView(Protocol):
     def certified_as_of(self, market: str, at_ns: int) -> "Answer": ...
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
-        """窗口按 exchange_at_ns 取，为空时按 available_at_ns。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
+        """窗口按最早可能发生的时刻取：来源时间早于前一条的，与前一条同窗，不会提前；没有来源时间的快照与前后变化一致。
+        因此相邻窗口首尾相接、不重不漏，各条的时间字段保持原样。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
 
         失效起点是最后可证明连续的时刻：该帧若为本市场的增量，取其来源时间；否则取收到时刻，与来源时间相差一次网络延迟。
         """
@@ -85,9 +86,17 @@ class BookView(Protocol):
 
 
 def taker_volume_e2(trades: Iterable[PublicTrade]) -> dict[str, int]:
-    """主动成交量，按主动方得到的方向分列。大宗不计。"""
-    out = {"yes": 0, "no": 0}
+    """主动成交量，按主动方得到的方向分列。大宗不计。
+
+    trades_as_of 已保证编号唯一且无争议。这里仍按编号核对，以免调用方拼接多次查询时重复计量：
+    同编号同内容只计一次，同编号不同内容不计。
+    """
+    contents = {}
     for t in trades:
-        if not t.is_block_trade:
-            out[t.taker_outcome_side] += t.count_e2
+        contents.setdefault(t.trade_id, set()).add((t.market, t.yes_price_e4, t.count_e2, t.taker_outcome_side, t.is_block_trade, t.trade_time_ms))
+    out = {"yes": 0, "no": 0}
+    for seen in contents.values():
+        if len(seen) == 1:
+            _, _, count, side, block, _ = next(iter(seen))
+            out[side] += 0 if block else count
     return out
