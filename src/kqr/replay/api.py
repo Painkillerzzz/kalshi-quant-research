@@ -97,6 +97,9 @@ class Event:
     tier: Tier
     evidence_id: str
     payload: object = None
+    # 来源按全序列推出的真实时刻范围 [earliest, settled)，见 kqr.core.bounds。截取一段输入时，段外的先后只剩这一处记录
+    earliest_ns: int | None = None
+    settled_ns: int | None = None
 
     def __post_init__(self):
         _entity(self.entity)
@@ -104,7 +107,7 @@ class Event:
         object.__setattr__(self, "tier", Tier(self.tier))
         _int("source_seq", self.source_seq)
         _int("exchange_precision_ns", self.exchange_precision_ns, 1)
-        for name in ("exchange_at_ns", "available_at_ns"):
+        for name in ("exchange_at_ns", "available_at_ns", "earliest_ns", "settled_ns"):
             if getattr(self, name) is not None:
                 _int(name, getattr(self, name))
         if not self.stream or not self.evidence_id:
@@ -113,6 +116,8 @@ class Event:
             raise ValueError("可见档位与可用时刻不符")
         if self.exchange_at_ns is None and self.available_at_ns is None:
             raise ValueError("缺少可用于排序的时刻")
+        if (self.earliest_ns is None) != (self.settled_ns is None) or self.earliest_ns is not None and self.settled_ns <= self.earliest_ns:
+            raise ValueError("时刻范围须成对给出且不为空")
         object.__setattr__(self, "payload", frozen(self.payload))
 
 
