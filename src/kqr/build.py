@@ -19,6 +19,7 @@ from kqr.external.coverage import weather_coverage
 from kqr.ingest.catalog import verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.segments import StoreFailed
+from kqr.standard.continuity import judge_frames, ordered
 from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
@@ -28,7 +29,8 @@ def build(root: Path, plan: dict) -> dict:
     reader = evidence.reader
     bad_pages = []
     definitions, observations = merge_markets(reader.records(), bad_pages)
-    trades = merge_trades(reader.records)
+    verdicts = judge_frames(ordered(reader.records))
+    trades = merge_trades(reader.records, verdicts)
     external = [r for r in reader.records() if r["kind"] in ("batch_plan", "external_object")]
     judged = [(key, b) for key in sorted({plan_from_record(r).batch for r in external if r["kind"] == "batch_plan"}) for b in assess(external, key)]
     batches = [
@@ -53,7 +55,7 @@ def build(root: Path, plan: dict) -> dict:
         "rejected_records": bad_pages + trades.rejected,
         "external": weather_coverage(reader.records, judged, plan.get("weather"), plan["start_ns"], plan["end_ns"]),
         "catalog_runs": {k: {**v, "tickers": len(v["tickers"]), "observed": len(v["observed"])} for k, v in sorted(verify_runs(reader.records()).items())},
-        "quality": quality_report(reader.records, plan, reader.damaged_spans()),
+        "quality": quality_report(reader.records, plan, reader.damaged_spans(), verdicts),
     }
     return {**out, "build_sha256": digest(out)}
 

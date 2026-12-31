@@ -1,7 +1,7 @@
 """质量报告。每个市场的计划时段被切成互斥且完备的区间，纳秒数严格守恒。"""
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import ordered, rebuild
+from kqr.standard.continuity import Continuity, FrameVerdicts, judge_frames, ordered
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -12,6 +12,7 @@ KNOWN_CAUSES = {
     "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch", "empty_unexplained",
 }  # fmt: skip
 # 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
+HOUR_NS = 3600 * 10**9
 RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
 
 
@@ -67,66 +68,101 @@ def _same_subscription(a: dict, b: dict) -> bool:
     return not a["markets"].isdisjoint(b["markets"])
 
 
-def _connections(source, start: int, end: int) -> list[dict]:
-    """按打开顺序列出连接、其声明的逻辑订阅，以及被取代之后仍在报告时段内到达的帧数。"""
-    opened = {}
+def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dict], list[tuple]]:
+    """一次读完：按打开顺序列出连接、其声明的逻辑订阅、被取代之后仍在报告时段内到达的帧数，以及每个损坏段的影响范围。
+
+    损坏段之后、下一条已封记录之前的时段同样没有证据，一并算入。范围未知时取整个报告时段。
+    """
+    opened, live = {}, {}
+    after = [end if d["start_ns"] is not None else None for d in damages]
     for rec in source():
-        c = rec.get("connection_instance_id")
+        at, c = rec.get("received_at_ns") or 0, rec.get("connection_instance_id")
+        for i, d in enumerate(damages):
+            if after[i] is not None and d["end_ns"] < at < after[i]:
+                after[i] = at
         if rec["kind"] == "ws_open":
             new = {"connection": c, "id": rec.get("subscription_id"), "markets": frozenset(rec["subscription"]["market_tickers"]), "superseded_by": None, "late_frames": 0}
-            for old in opened.values():
-                if old["superseded_by"] is None and _same_subscription(old, new):
+            for name, old in list(live.items()):
+                if _same_subscription(old, new):
                     old["superseded_by"] = c
-            opened[c] = new
-        elif rec["kind"] == "ws_frame" and c in opened and opened[c]["superseded_by"] is not None:
-            opened[c]["late_frames"] += start <= rec["received_at_ns"] < end
-    return list(opened.values())
+                    del live[name]
+            opened[c] = live[c] = new
+        elif rec["kind"] == "ws_frame" and c in opened and c not in live:
+            opened[c]["late_frames"] += start <= at < end
+    windows = [(d["name"], start, end) if d["start_ns"] is None else (d["name"], d["start_ns"], after[i]) for i, d in enumerate(damages)]
+    return list(opened.values()), windows
 
 
-def _lane_records(source, lane: dict, by_connection: dict):
-    """一个逻辑订阅的记录。被别处的连接取代时，在该时刻插入取代标记，其后旧连接的帧即被隔离。"""
+class _Lane:
+    """一个逻辑订阅的重算。各路状态互不相通，因此可以在同一遍读取中一起推进。"""
+
+    def __init__(self, markets: frozenset, planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int):
+        self.wanted = [m for m in sorted(markets) if m in planned]
+        self.state = Continuity(sorted(markets), start, verdicts.conflicts, end)
+        self.probe = SpotProbe({m: spots[m] for m in self.wanted if m in spots})
+
+    def feed(self, rec: dict) -> None:
+        self.probe.before(rec, self.state)
+        self.state.feed(rec)
+        self.probe.after(self.state)
+
+
+def _replay(source, connections: list[dict], planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int) -> list[_Lane]:
+    """一遍读取，把每条记录交给它所属的一路。被别路的连接取代时，在该时刻插入取代标记，其后旧连接的帧即被隔离。"""
+    lanes, members, marks = {}, {}, {}
+    for c in connections:
+        key = c["id"], c["markets"]
+        if key not in lanes:
+            lanes[key] = _Lane(c["markets"], planned, spots, verdicts, start, end)
+        members[c["connection"]] = lanes[key]
+    for c in connections:
+        if (new := c["superseded_by"]) and members[new] is not members[c["connection"]]:
+            marks.setdefault(new, []).append(c["connection"])
     for rec in source():
+        if rec["raw_ref"] in verdicts.duplicates:
+            continue
         c = rec.get("connection_instance_id")
-        if c in lane:
-            yield rec
-        elif rec["kind"] == "ws_open":
-            for old in lane:
-                if by_connection[old]["superseded_by"] == c:
-                    yield {**rec, "kind": "ws_superseded", "connection_instance_id": old}
-                    break
+        if rec["kind"] == "ws_open":
+            for old in marks.get(c, []):
+                members[old].feed({**rec, "kind": "ws_superseded", "connection_instance_id": old})
+        if c in members and members[c].wanted:
+            members[c].feed(rec)
+    return [x for x in lanes.values() if x.wanted]
 
 
-def _damage_window(damage: dict, source, start: int, end: int) -> tuple[int, int]:
-    """损坏段之后、下一条已封记录之前的时段同样没有证据，一并算入。范围未知时取整个报告时段。"""
-    if damage["start_ns"] is None:
-        return start, end
-    after = (r["received_at_ns"] for r in source() if (r.get("received_at_ns") or 0) > damage["end_ns"])
-    return damage["start_ns"], min(after, default=end)
+def _by_hour(anomalies: list[tuple], start: int, end: int) -> dict:
+    """市场 → 按小时的重复与冲突帧数，只列非零的小时。键 None 为帧内没有市场名。"""
+    out = {}
+    for market, at, kind in anomalies:
+        if start <= at < end:
+            row = out.setdefault(market, {}).setdefault(at // HOUR_NS * HOUR_NS, {"duplicates": 0, "conflicts": 0})
+            row[kind] += 1
+    return {m: [{"hour_ns": h, **n} for h, n in sorted(hours.items())] for m, hours in out.items()}
 
 
-def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
+def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: FrameVerdicts | None = None) -> dict:
     """plan: {"start_ns", "end_ns", "markets": {名称: [[开始, 结束], …]}, "maintenance": [[开始, 结束], …]}。
 
     计划开盘时段来自目录与日历，不从收到的数据推断；从未订阅的计划市场全程记为缺口。
+    verdicts 为同一批记录已有的帧判定。读取次数固定，不随订阅数、损坏段数增长。
     """
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
         raise ValueError("报告时段为空")
     layers = {m: [] for m in plan["markets"]}
-    connections = _connections(source, start, end)
-    windows = [(d["name"], *_damage_window(d, source, start, end)) for d in damages]
+    verdicts = verdicts or judge_frames(source)
+    connections, windows = _survey(source, damages, start, end)
+    anomalies = _by_hour(verdicts.anomalies, start, end)
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
     spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks(source()).items()}
     outcomes, closes = {}, []
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
-    by_connection, lanes = {c["connection"]: c for c in connections}, {}
-    for c in connections:
-        lanes.setdefault((c["id"], c["markets"]), []).append(c["connection"])
-    for (_, markets), lane in lanes.items():
-        wanted = [m for m in sorted(markets) if m in layers]
-        if not wanted:
-            continue
-        spans, c = rebuild(lambda x=lane: _lane_records(source, x, by_connection), sorted(markets), start, end, probe := SpotProbe({m: spots[m] for m in wanted if m in spots}))
+    by_connection = {c["connection"]: c for c in connections}
+    for lane in _replay(source, connections, layers, spots, verdicts, start, end):
+        wanted, c, probe, spans = lane.wanted, lane.state, lane.probe, {}
+        for s in c.finish(end):
+            if s["start_ns"] < s["end_ns"]:
+                spans.setdefault(s["market"], []).append({k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")})
         differences += [d for d in c.differences if d["market"] in layers]
         closes += [x for x in c.closes if x["market"] in layers and start <= x["known_at_ns"] < end]
         for m in wanted:
@@ -137,7 +173,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
             for k in checks[m]:
                 checks[m][k] += c.checks[m][k]
         for m in wanted:
-            layers[m].append([{k: s[k] for k in ("start_ns", "end_ns", "state", "cause", "evidence_ref")} for s in spans if s["market"] == m and s["start_ns"] < s["end_ns"]])
+            layers[m].append(spans[m])
 
     result, totals = {}, dict.fromkeys(STATES, 0)
     for m, opened in sorted(plan["markets"].items()):
@@ -172,7 +208,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
             rest[verdict] += 1
             if verdict == "differed":
                 differences.append({"market": m, "source": "rest", "evidence_ref": s["ref"], "at_ns": s["at"], "levels": levels})
-        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "intervals": spans}
+        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "frame_anomalies": anomalies.get(m, []), "intervals": spans}
     lost = {}
     for r in result.values():
         for k, v in r["lost_ns"].items():
@@ -182,7 +218,7 @@ def quality_report(records, plan: dict, damages: list[dict] = ()) -> dict:
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "other_frame_anomalies": {m or "": v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

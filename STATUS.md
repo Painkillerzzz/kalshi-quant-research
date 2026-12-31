@@ -10,7 +10,7 @@
 
 - 基线：`8d617a17bcc6a851bb269f03b2ea6b1e8c02bf46`（`master`，仅 `README.md`、`AGENTS.md`、`.gitignore`）
 - 最近一次审核：`f2f6646e49597cdb786ed32821a148152a5e2be4`，PR-03 第二批退回修改，[评论](https://github.com/Painkillerzzz/kalshi-quant-research/pull/4#issuecomment-8253285266)
-- 下一个可交付成果：G1-14 全流程基准
+- 下一个可交付成果：G1-14 混合负载基准（离线部分已完成，待审核；真实日容量属 B6）
 
 ## 阻塞
 

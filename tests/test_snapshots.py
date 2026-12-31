@@ -508,3 +508,33 @@ def test_g1_21_bad_trade_identity_is_isolated_and_the_good_one_kept(tmp_path):
     out = build(tmp_path, plan(10))
     assert out["counts"]["trades"] == 1 and out["counts"]["trade_conflicts"] == 0
     assert [r["raw_ref"].split(":")[1] for r in out["rejected_records"]] == [str(i) for i in range(2, 9)]
+
+
+def test_g1_14_a_stopped_task_is_reported_while_the_others_keep_running(tmp_path, capsys):
+    async def server(ws):
+        async for text in ws:
+            m = json.loads(text)
+            if m["params"].get("market_tickers") == [M1]:
+                await ws.send(json.dumps({"id": m["id"], "type": "error", "msg": {"code": 9}}))
+
+    async def go(store, heard, **kw):
+        async with serve(server, "127.0.0.1", 0) as srv:
+            task = asyncio.ensure_future(record_all(store, [("bad", [M1]), ("good", [M2])], port=srv.sockets[0].getsockname()[1], **kw, **FAST))
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if heard():
+                    break
+            running = not task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return running
+
+    stops = []
+    with SegmentStore(tmp_path / "a", environment="synthetic") as s:
+        assert asyncio.run(go(s, lambda: stops, on_stop=lambda name, e: stops.append((name, type(e).__name__))))
+    assert stops == [("bad", "CaptureStopped")]  # 其余一路仍在运行；取消不算停采
+    lines = []
+    with SegmentStore(tmp_path / "b", environment="synthetic") as s:
+        assert asyncio.run(go(s, lambda: lines.append(capsys.readouterr().err) or any(lines)))
+    alert = json.loads("".join(lines))
+    assert alert["alert"] == "capture_stopped" and alert["subscription_id"] == "bad" and "rejected_9" in alert["reason"]

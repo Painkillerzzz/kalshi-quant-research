@@ -38,9 +38,14 @@ class _Market:
         """把 [start, stop) 改为缺口，stop 起恢复原有状态。"""
         if start >= stop:
             return
-        after = [s for s in self.spans if s[0] <= stop][-1]
-        later = [s for s in self.spans if s[0] > stop]
-        self.spans = [*(s for s in self.spans if s[0] < start), (start, "gap", cause, ref), (stop, *after[1:]), *later]
+        # 只动末尾：核对起点总在上一份快照处，整段重建会让大量不一致时的耗时按平方增长
+        later = []
+        while self.spans and self.spans[-1][0] > stop:
+            later.append(self.spans.pop())
+        after = self.spans[-1]
+        while self.spans and self.spans[-1][0] >= start:
+            self.spans.pop()
+        self.spans += [(start, "gap", cause, ref), (stop, *after[1:]), *reversed(later)]
 
 
 def book_difference(local: dict, other: dict) -> list:
@@ -379,6 +384,7 @@ class FrameVerdicts:
     duplicates: set  # 原样重复送达的帧（最早一次除外）
     conflicts: set  # 同键不同内容的全部帧，任何一条都不能单独作证
     affected: set  # 受影响的订阅 (connection_instance_id, sid)
+    anomalies: list  # 逐帧 (市场或 None, 收到时刻, duplicates 或 conflicts)，按采集顺序
 
 
 def ordered(records):
@@ -415,6 +421,12 @@ def _frame_key(rec: dict) -> tuple | None:
     return rec["source"], rec["environment"], rec["connection_instance_id"], sid, seq
 
 
+def _frame_market(rec: dict) -> str | None:
+    body = loads(rec["raw"]).get("msg")
+    name = body.get("market_ticker") if isinstance(body, dict) else None
+    return name if isinstance(name, str) else None
+
+
 def judge_frames(source) -> FrameVerdicts:
     """对全部帧判定重复与冲突，内存只随异常数量增长。
 
@@ -430,19 +442,21 @@ def judge_frames(source) -> FrameVerdicts:
             suspects.add(key)
         else:
             highest[stream] = seq
-    duplicates, conflicts, affected = set(), set(), set()
+    duplicates, conflicts, affected, anomalies = set(), set(), set(), []
     if suspects:
         groups = {}
         for rec in source():
             if (key := _frame_key(rec)) in suspects:
-                groups.setdefault(key, []).append((rec["raw_sha256"], rec["raw_ref"]))
+                groups.setdefault(key, []).append((rec["raw_sha256"], rec["raw_ref"], _frame_market(rec), rec["received_at_ns"], rec["ingest_seq"]))
         for key, rows in groups.items():
-            if len({sha for sha, _ in rows}) == 1:
-                duplicates |= {ref for _, ref in rows[1:]}
+            if same := len({r[0] for r in rows}) == 1:
+                rows = rows[1:]
+                duplicates |= {r[1] for r in rows}
             else:
-                conflicts |= {ref for _, ref in rows}
+                conflicts |= {r[1] for r in rows}
                 affected.add((key[2], key[3]))
-    return FrameVerdicts(duplicates, conflicts, affected)
+            anomalies += [(r[4], r[2], r[3], "duplicates" if same else "conflicts") for r in rows]
+    return FrameVerdicts(duplicates, conflicts, affected, [x[1:] for x in sorted(anomalies, key=lambda x: x[0])])
 
 
 def rebuild(records, markets: list[str], start_ns: int, end_ns: int, probe=None) -> tuple[list[dict], Continuity]:

@@ -895,3 +895,42 @@ def test_build_command_is_deterministic_and_read_only(filled, tmp_path, capsys):
     assert (tmp_path / "1").read_bytes() == (tmp_path / "2").read_bytes()
     assert sorted((p, p.stat().st_mtime_ns) for p in filled.rglob("*")) == before
     assert main(["--data-dir", str(tmp_path / "none"), "--plan", str(tmp_path / "plan.json"), "--out", str(tmp_path / "3")]) == 1
+
+
+# ---- G1-14 读取次数与异常帧归集 ----
+
+
+def test_g1_14_reads_do_not_grow_with_subscriptions_or_damage():
+    def reads(lanes, damaged):
+        tape, n = Tape(), [0]
+        for i in range(lanes):
+            opened(tape, i, f"c{i}", markets=(f"SYN-{i}",), sub=f"s{i}")
+
+        def source():
+            n[0] += 1
+            return iter(tape.rows)
+
+        damages = [{"name": str(i), "start_ns": i * S, "end_ns": i * S + 1} for i in range(damaged)]
+        quality_report(source, plan(lanes, markets=[f"SYN-{i}" for i in range(lanes)]), damages)
+        return n[0]
+
+    assert reads(1, 0) == reads(20, 20) <= 5
+
+
+def test_g1_14_anomalies_are_counted_per_market_and_hour():
+    hour = 3600
+    tape = opened(Tape(), 0)
+    for t, seq, m in ((10, 3, M1), (hour + 10, 4, M2)):
+        first = tape.delta(t, seq, m)
+        tape.frame(t + 1, first["raw"])
+        tape.frame(t + 2, first["raw"])
+    tape.delta(2 * hour + 10, 5, M1)
+    tape.delta(2 * hour + 11, 5, M1, d="7.00")
+    other = tape.frame(2 * hour + 20, {"type": "ticker", "sid": 9, "seq": 1, "msg": {"market_ticker": "SYN-X"}})
+    tape.frame(2 * hour + 21, other["raw"])
+    r = quality_report(tape.rows, plan(3 * hour))
+    row = lambda h, d, c: {"hour_ns": h * hour * S, "duplicates": d, "conflicts": c}  # noqa: E731
+    assert r["markets"][M1]["frame_anomalies"] == [row(0, 2, 0), row(2, 0, 2)] and r["markets"][M2]["frame_anomalies"] == [row(1, 2, 0)]
+    assert r["other_frame_anomalies"] == {"SYN-X": [row(2, 1, 0)]}
+    part = quality_report(tape.rows, plan(hour + 12, start=12))  # 第 11 秒的重复在时段之前，第 3612 秒恰在结束处
+    assert part["markets"][M1]["frame_anomalies"] == [row(0, 1, 0)] and part["markets"][M2]["frame_anomalies"] == [row(1, 1, 0)]

@@ -6,8 +6,10 @@
 import asyncio
 import json
 import random
+import sys
 import time
 import uuid
+from collections.abc import Callable
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
@@ -219,15 +221,27 @@ class Recorder:
         self._record("ws_event", connection, event="channel_degraded", channel=channel, reason=why)
 
 
-async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, port: int, max_connections: int | None = None, **options) -> None:
+def _announce(name: str, error: BaseException) -> None:
+    print(json.dumps({"alert": "capture_stopped", "subscription_id": name, "reason": f"{type(error).__name__}: {error}"}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, port: int, max_connections: int | None = None, on_stop: Callable[[str, BaseException], None] = _announce, **options) -> None:
     """多路录制入口。jobs 为 (逻辑订阅标识, 市场)；同一任务重启须沿用标识，冗余录制须另起标识。
 
-    任一路停采不影响其余各路，全部结束后再报错。
+    任一路停采不影响其余各路：停采当时即调用 on_stop(标识, 原因)，不等其余各路；全部结束后再报错。
     """
     names = [name for name, _ in jobs]
     if len(set(names)) != len(names):
         raise ValueError("逻辑订阅标识重复")
     recorders = [Recorder(store, markets, port=port, subscription_id=name, **options) for name, markets in jobs]
-    results = await asyncio.gather(*(r.run(max_connections=max_connections) for r in recorders), return_exceptions=True)
+
+    async def watched(name: str, recorder: Recorder) -> None:
+        try:
+            await recorder.run(max_connections=max_connections)
+        except Exception as e:  # 取消不是停采
+            on_stop(name, e)
+            raise
+
+    results = await asyncio.gather(*(watched(n, r) for n, r in zip(names, recorders)), return_exceptions=True)
     if failed := [r for r in results if isinstance(r, BaseException)]:
         raise failed[0]

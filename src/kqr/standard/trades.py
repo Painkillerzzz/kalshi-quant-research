@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from kqr.core.canonical import fixed, loads
-from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.continuity import FrameVerdicts, judge_frames, ordered
 
 
 def _fact(t: dict, ticker: str, ts_ms: int) -> dict:
@@ -57,17 +57,17 @@ class TradeMerge:
     rejected: list  # 结构不合法的记录，整条不用
 
 
-def merge_trades(records) -> TradeMerge:
+def merge_trades(records, verdicts: FrameVerdicts | None = None) -> TradeMerge:
     """从已封记录到成交事实的唯一路径：帧判定 → 逐笔解析 → 按 trade_id 归并。
 
     - 同帧键不同内容：两帧都进冲突，对任何成交既不能认证也不能否决。
     - 独立的 REST 证据，或其他正常帧，仍可单独认证同一成交。
     - 有效证据之间同 ID 而内容（含市场）不同：整笔隔离，不进事实表。
 
-    结果与读入顺序无关。
+    结果与读入顺序无关。verdicts 为同一批记录已有的帧判定，给出时不再重算。
     """
     source = ordered(records)
-    verdicts = judge_frames(source)
+    verdicts = verdicts or judge_frames(source)
     seen, evidence, conflicts, rejected = {}, [], [], []
     for rec in source():
         if rec["raw_ref"] in verdicts.duplicates:
