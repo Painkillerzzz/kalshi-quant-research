@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from websockets.asyncio.server import serve
 
-from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main
+from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
 from kqr.external.cfbench_report import report
 from kqr.external.cfbench_report import main as report_main
 from kqr.ingest.auth import load_signer
@@ -201,6 +201,36 @@ def test_useless_frames_do_not_count_as_healthy(tmp_path, keys, capsys, frame):
     assert ex.sent[0] in raw and ex.sent[1] in raw
 
 
+def not_a_quote(value):
+    return lambda i, now, channel: tick(now + i * 1000, value, seq=i + 1)
+
+
+@pytest.mark.parametrize("value", [True, False, None, [], {}, "", " 1", "1e3", "NaN", float("nan"), float("inf"), 0, "0.00", "-1.5"])
+def test_values_that_are_not_quotes_are_unreadable(tmp_path, value):
+    message = not_a_quote(value)(0, CLOSE, CHANNEL)
+    with pytest.raises(ValueError):
+        reading(message)
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, message)]))
+    assert r["ticks"] == 0 and r["unreadable"] == 1
+
+
+@pytest.mark.parametrize(("value", "text"), [("100.20", "100.20"), (100, "100"), (100.25, "100.25")])
+def test_quotes_keep_their_text(value, text):
+    assert reading(not_a_quote(value)(0, CLOSE, CHANNEL))[1] == text
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_values_never_look_healthy_and_a_real_one_recovers_once(tmp_path, keys, capsys, value):
+    ex = Exchange()
+    ex.frame = lambda i, now, channel: tick(now + i * 1000, value if ex.shakes < 8 else "100.25", seq=i + 1)
+    rows = record(ex, keys, tmp_path / "d", lambda: ex.shakes == 10, stall_s=0.03)
+    assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
+    raw = [r["raw"] for r in rows if r["kind"] == "ws_frame"]
+    assert ex.sent[0] in raw
+    r = report(tmp_path / "d")
+    assert r["unreadable"] >= 3 and set(r["decimals"]) == {"2"}
+
+
 def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, keys, capsys):
     ex = Exchange()
     ex.frame = lambda i, now, channel: tick(FROZEN + i * 1000 + (60_000 - 5_000 if ex.shakes >= 8 else 0), seq=i + 1)
@@ -208,7 +238,7 @@ def test_replayed_ticks_after_reconnect_are_not_a_recovery(tmp_path, keys, capsy
     assert [a for a, _ in alerts(capsys)] == ["capture_interrupted", "capture_resumed"]
 
 
-@pytest.mark.parametrize("frame", [broken, stale])
+@pytest.mark.parametrize("frame", [broken, stale, not_a_quote(True), not_a_quote(False)])
 def test_check_separates_access_from_usable_data(keys, capsys, monkeypatch, frame):
     monkeypatch.setattr("kqr.external.cfbench.CHECK_WAIT_S", 0.3)
     ex = Exchange()

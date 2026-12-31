@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
@@ -40,8 +41,9 @@ def reading(message: dict) -> tuple[int, str, dict]:
         body = message["msg"]
         data = loads(body["data"])
         at, value = data["time"], data["value"]
-        value = value if isinstance(value, str) else str(value) if whole(value) else format(value, "f")
-        if body["index_id"] != INDEX or data["id"] != INDEX or not whole(at) or not whole(body["received_at"]) or not FIXED.fullmatch(value):
+        if whole(value) or isinstance(value, Decimal):  # 文档给的是文本；其他类型（含布尔）都不是报价
+            value = format(value, "f") if isinstance(value, Decimal) else str(value)
+        if body["index_id"] != INDEX or data["id"] != INDEX or not whole(at) or not whole(body["received_at"]) or not isinstance(value, str) or not FIXED.fullmatch(value) or Decimal(value) <= 0:
             raise ValueError("推送内容不合格")
     except (KeyError, TypeError, RecursionError) as e:
         raise ValueError("推送内容不合格") from e
