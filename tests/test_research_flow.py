@@ -73,7 +73,7 @@ def ledger(e, mean, seed, days=400):
         eq += x
         points.append(EquityPoint(t + 9 * H, eq, eq, 0))
         positions.append(PositionOutcome(f"M{d}", f"G{d}", t + H, t + 9 * H, 10**7, x))
-    return TradingRun(f"synthetic-{seed}", start, start + days * D, tuple(points), tuple(positions), (), ())
+    return TradingRun(f"synthetic-{seed}", f"inputs-{seed}", start, start + days * D, tuple(points), tuple(positions), (), (), ())
 
 
 @pytest.mark.parametrize("edge, outcome", [(2.0, "meets_criteria"), (0.0, "not_met")])

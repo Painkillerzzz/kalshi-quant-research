@@ -8,6 +8,7 @@ from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 
 from kqr.book.types import Book, Level, PublicTrade
+from kqr.core.canonical import digest
 from kqr.ledger.types import CancelRequested, Fill, Intent, OrderClosed
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.sim.evidence import Grade
@@ -30,6 +31,11 @@ class MarketRules:
         if not (isinstance(self.grid, PriceGrid) and all(type(v) is int for v in (self.count_step_e2, self.open_ns, self.close_ns))
                 and self.count_step_e2 > 0 and self.open_ns < self.close_ns):
             raise ValueError(f"市场规则不合法: {self}")
+
+
+def book_digest(book: Book) -> str:
+    """两侧全部价位与数量的摘要。证据号只说明出处，不能证明内容未被改动。"""
+    return digest([[list(x) for x in side] for side in (book.bids, book.asks)])
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,8 @@ class OrderRecord:
     """挂单期间行情触及限价或盘口断档：真实交易所可能已成交，此处未计，据此得出的损益不可认证。"""
     closed_reason: str | None = None
     closed_at_ns: int | None = None
+    book_digest: str | None = None
+    """到达时完整盘口的 `book_digest`，供事后核对各档；没有可用盘口时为空。"""
 
     @property
     def filled_e2(self) -> int:
@@ -331,7 +339,7 @@ class SimVenue:
         self._request_of[intent.intent_id] = request
         self._records[intent.intent_id] = OrderRecord(
             intent, at_ns, outcome.grade, book.bids[0] if book and book.bids else None, book.asks[0] if book and book.asks else None,
-            market.evidence_id if book else None, result, outcome.cause)
+            market.evidence_id if book else None, result, outcome.cause, book_digest=book_digest(book) if book else None)
         if outcome.refused:
             reason = "expired" if outcome.cause == "expired" else "rejected"
             return [self._close(intent.intent_id, reason, at_ns, outcome.cause, "rejected")]
