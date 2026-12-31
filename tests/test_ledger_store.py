@@ -11,7 +11,7 @@ import pytest
 
 from kqr.ledger.book import BookFailed
 from kqr.ledger.store import LedgerStore, connect, transaction
-from kqr.ledger.types import CashMove
+from kqr.ledger.types import CashMove, encode
 from test_ledger_book import (
     BAD_ACCOUNTS, EARLY, ENV, LATE, USD, closed, deposit, fill, held_long, market, recount, reserve, settle,
 )
@@ -252,3 +252,25 @@ def test_close_corrections_survive_a_restart_after_every_fact(path):
     assert (again.order("A").final_e2, again.order("A").reserved_e6, again.order("B").reserved_e6) == (300, 30_100, 1_280_500)
     assert "close_corrected: A" in again.certification_issues() and again.blocked
     assert rows(conn) == rows(plain)
+
+
+def test_correction_after_released_cash_was_spent_stops_the_run_for_good(path):
+    """释放的钱已被另一订单占用，再上调终态：缺口留痕，停机在重启后仍有效，不能靠重送或入金绕过。"""
+    conn = connect(path)
+    s = fill_up(conn, [deposit(2_309_400), reserve("O1"), closed("O1", 0), reserve("O2", m=market("SYN-B"))])
+    left, fix, now = s.book.shard(2).available_e6, recount(200), s.book.last_at_ns + 1
+    need = fill_up(connect(":memory:"), [deposit(), reserve("O1"), closed("O1", 0), fix]).book.order("O1").reserved_e6
+    assert 0 <= left < need
+    with pytest.raises(BookFailed), transaction(conn):
+        s.apply(fix, now)
+    stored = conn.execute("SELECT * FROM ledger_facts ORDER BY seq").fetchall(), rows(conn)
+    assert json.loads(stored[0][-1][2]) == encode(fix) and stored[0][-1][3] == "failed"  # 修订本身已留存
+    for _ in range(2):
+        s = LedgerStore(conn, ENV, 100, True)
+        assert s.book.certification_issues() == [f"failed: 分户 2 可用现金为负: {left - need}"]
+        for fact in (fix, reserve("O3", m=market("SYN-C"), count=1), deposit(mid="D9"), fill("F1", "O1")):
+            with pytest.raises(BookFailed), transaction(conn):
+                s.apply(fact, now + 1)
+        with pytest.raises(BookFailed):
+            s.book.quote(reserve("O3").intent, reserve("O3").fees)
+    assert (conn.execute("SELECT * FROM ledger_facts ORDER BY seq").fetchall(), rows(conn)) == stored
