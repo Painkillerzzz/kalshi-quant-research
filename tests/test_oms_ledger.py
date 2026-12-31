@@ -20,7 +20,7 @@ from kqr.oms.ledger_account import LedgerAccount
 from kqr.oms.ports import AccountFailed, Scopes, VenueOrder
 from kqr.oms.replay_account import ReplayAccount
 from kqr.oms.risk import LIMITS, RiskConfig
-from kqr.oms.store import FORMAT, UnsupportedFormat
+from kqr.oms.store import FORMAT, Fenced, UnsupportedFormat
 from kqr.replay.api import Event, Kind, LatencyModel, Report, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
@@ -982,6 +982,23 @@ def test_books_broken_by_the_second_tail_stay_broken(w, monkeypatch):
         with pytest.raises(AccountFailed):  # 库能重开以便撤单和查账；测试辅助函数随后读现金时报作废
             w.start(sync=False)
         assert w.oms is not old
+
+
+def test_superseded_instance_cannot_rule(w):
+    """锁失效而另一实例已接管：旧实例的改判与补记一笔也写不进；新实例照常改判，只入账一次。"""
+    w.oms.on_fills(two_tails(w))
+    before, old = frozen(w), w.oms
+    (w.path / "oms.db.lock").unlink()
+    w.oms = None  # 不关闭旧实例
+    w.start(sync=False)
+    with pytest.raises(Fenced):
+        old.correct_close("i1", "reviewer", "tail fills", "t2", filled_e2=400)
+    with pytest.raises(Fenced):
+        old.on_fills([w.venue.fills()[0]])
+    old.close()
+    assert frozen(w) == before
+    assert w.oms.correct_close("i1", "reviewer", "tail fills", "t2", filled_e2=400).state == "CANCELED"
+    assert len(facts(w.oms, "CloseCorrected")) == 1 and w.accounts[-1].positions() == {"SYN-A": 400} and w.reserved() == 0
 
 
 def test_ruling_cannot_undercut_booked_fills(w):
