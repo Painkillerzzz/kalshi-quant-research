@@ -69,7 +69,8 @@ class BookView(Protocol):
     def certified_as_of(self, market: str, at_ns: int) -> "Answer": ...
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
-        """窗口按 exchange_at_ns 取，为空时按 available_at_ns。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
+        """窗口按最早可能发生的时刻取：来源时间早于前一条的，与前一条同窗，不会提前；没有来源时间的快照与前后变化一致。
+        因此相邻窗口首尾相接、不重不漏，各条的时间字段保持原样。每个市场只取事后有效时间最长的一路。仅供回放驱动，不得交给策略。
 
         失效起点是最后可证明连续的时刻：该帧若为本市场的增量，取其来源时间；否则取收到时刻，与来源时间相差一次网络延迟。
         """

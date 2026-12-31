@@ -6,7 +6,8 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from itertools import islice
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -115,6 +116,26 @@ def crossed(book: Book) -> bool:
     return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
 
 
+def earliest(line: Iterable[BookChange]) -> list[int]:
+    """每条变化最早可能发生的时刻，按次序不减。须由全序列推出：窗口内看不到前面的下限。
+
+    与回放 exchange_line 的 earliest_ns 同义：来源时间早于前一条的，随前一条；没有来源时间的快照紧随前一条，
+    此前无簿或已失效的，取自身收到时刻与其后来源时间的最小值。
+    """
+    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.book is None) for c in line]
+    out, known = [], None
+    for at, _, _ in reversed(rows):
+        known = at if known is None else min(known, at)
+        out.append(known)
+    out.reverse()
+    blind = True
+    for i, (at, untimed, broken) in enumerate(rows):
+        low = at if not untimed else out[i] if blind else out[i - 1]
+        out[i] = max(low, out[i - 1]) if i else low
+        blind = broken
+    return out
+
+
 def _window(start_ns: int, end_ns: int) -> None:
     _instant(start_ns, "窗口起点")
     _instant(end_ns, "窗口终点")
@@ -136,7 +157,7 @@ class BookStore:
         except (OSError, ValueError, KeyError) as e:
             raise StoreInvalid(f"标准层缺失或不可读：{type(e).__name__}: {e}") from None
         self.environment = self.manifest["environment"]
-        self._books, self._proofs, self._trades, self._disputes = {}, {}, {}, None
+        self._books, self._proofs, self._trades, self._floors, self._disputes = {}, {}, {}, {}, None
 
     # ---- 查询 ----
 
@@ -163,12 +184,17 @@ class BookStore:
         return self._exchange_changes(market, start_ns, end_ns)
 
     def _exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
-        lanes = self._lanes(market)
-        if lanes:
+        if market not in self._floors:
+            self._floors[market] = earliest(self._line(market))
+        floors = self._floors[market]
+        for c in islice(self._line(market), bisect_left(floors, end_ns)):
+            if floors[c.seq] >= start_ns:
+                yield c
+
+    def _line(self, market: str) -> Iterator[BookChange]:
+        if lanes := self._lanes(market):
             closed = min((s for b in lanes for s in b.certified if s["state"] == "not_open"), key=lambda s: s["start_ns"], default=None)
-            for c in min(lanes, key=lambda b: (-b.proven_ns(), b.lane)).changes(closed):
-                if start_ns <= (c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns) < end_ns:
-                    yield c
+            yield from min(lanes, key=lambda b: (-b.proven_ns(), b.lane)).changes(closed)
 
     def update_times(self, market: str, start_ns: int, end_ns: int) -> tuple[int, ...]:
         _window(start_ns, end_ns)

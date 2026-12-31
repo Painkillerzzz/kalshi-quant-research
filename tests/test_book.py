@@ -3,6 +3,7 @@
 import json
 import random
 from bisect import bisect_right
+from collections import Counter
 
 import pyarrow.parquet as pq
 import pytest
@@ -11,6 +12,7 @@ from helpers import Tape
 from kqr.book.build import main, write_books
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.ingest.segments import SegmentStore
+from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
 from kqr.standard.trades import merge_trades
 
@@ -506,6 +508,64 @@ def test_exchange_line_orders_by_source_time_and_dates_a_gap_from_the_last_proof
     every = list(s.exchange_changes(M1, -S, 1000 * S))
     assert [c.seq for c in every] == [0, 1, 2, 3, 4] and list(s.exchange_changes(M1, 4 * S, 5 * S)) == every[1:3]
     assert {c.exchange_precision_ns for c in every if c.book and c.exchange_at_ns} == {10**6}
+
+
+def test_source_time_stepping_back_never_brings_depth_forward_in_a_window(store):
+    """后一条增量的来源时间更早。单看它会落进前一个窗口，而它的簿已含前一条，等于提前用到深度。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2, ts_ms=4000)
+    t.delta(6, 3, ts_ms=3000)
+    t.delta(7, 4, ts_ms=4000)  # 与第一条同一毫秒
+    t.delta(9, 5, M2)
+    s = store(t)
+    assert path(s, 3, 4) == []
+    assert path(s, 4, 5) == path(s)[1:4] == [(((4000, 1100),), 4 * S, 5 * S), (((4000, 1200),), 3 * S, 6 * S), (((4000, 1300),), 4 * S, 7 * S)]  # 原时刻保留
+
+
+def test_snapshot_shares_the_window_of_the_delta_that_dates_it(store):
+    """快照没有来源时间，收到时已含来源时间更早的变化，与随后的增量同进同出。"""
+    t = Books().open(0)
+    t.snap(5, 1)
+    t.delta(6, 2, ts_ms=4900)
+    t.delta(9, 3, M2)
+    s = store(t)
+    assert len(path(s, 4, 5)) == 2 and path(s, 5, 6) == []
+
+
+def placed(changes):
+    return exchange_line(by_stream(book_events(("synthetic", M1), changes)), False, Counter())
+
+
+def times(p):
+    return p.event.source_seq, p.earliest_ns, p.settled_ns
+
+
+def depth_at(line, at):
+    return max((p.event.source_seq for p in line if p.settled_ns <= at), default=-1)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_windows_tile_the_whole_line_and_replay_to_the_same_depth(store, seed):
+    t, r = noisy(seed), random.Random(seed)
+    for rec in t.rows:
+        msg = json.loads(rec["raw"]) if rec["kind"] == "ws_frame" else {}
+        if msg.get("type") == "orderbook_delta":  # 来源时间随机回拨，同一内容回拨相同
+            msg["msg"]["ts_ms"] = max(0, msg["msg"]["ts_ms"] - random.Random(rec["raw"]).choice([0, 0, 20, 900, 4000]))
+            rec["raw"] = json.dumps(msg)
+    s, end = store(t), 10**6 * S
+    every = list(s.exchange_changes(M1, -S, end))
+    whole = placed(every)
+    assert sum(b.exchange_at_ns < a.exchange_at_ns for a, b in zip(every, every[1:]) if a.exchange_at_ns and b.exchange_at_ns) > 2
+    starts = sorted(p.earliest_ns for p in whole)
+    for cut in r.sample(starts, 8):
+        before, after = list(s.exchange_changes(M1, -S, cut)), list(s.exchange_changes(M1, cut, end))
+        assert before + after == every
+        assert len(before) == sum(x < cut for x in starts)  # 与回放按全段推出的最早可能时刻一致
+        assert [p for p in map(times, whole) if p[1] >= cut] == [*map(times, placed(after))]  # 自窗口起点回放，时刻与全段相同
+        early = placed(before)  # 看不到窗外的后续，至多更晚确定，绝不提前用到深度
+        for at in [p.settled_ns for p in whole] + [cut]:
+            assert depth_at(early, at) <= depth_at(whole, at)
 
 
 def test_exchange_line_omits_the_whole_stretch_a_snapshot_disproved(store):
