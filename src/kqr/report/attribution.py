@@ -6,7 +6,9 @@
 
 from collections import deque
 
-PRICE_ITEMS = ("settlement", "early_exit", "spread", "latency", "slippage", "no_benchmark")
+from kqr.report.inputs import GRADES
+
+PRICE_ITEMS = ("settlement", "early_exit", "spread", "latency", "slippage", "stress", "no_benchmark")
 ITEMS = (*PRICE_ITEMS, "fees", "adjustment")
 PNL_ACCOUNTS = ("realized_pnl", "adjustment", "fees")
 
@@ -24,9 +26,10 @@ def _benchmark(order: dict) -> tuple[int, int, int] | None:
     return a["yes_bid_e4"] + a["yes_ask_e4"], a[touch], b[touch]
 
 
-def _costs(d: int, qty: int, price: int, bench: tuple[int, int, int]) -> dict:
+def _costs(d: int, qty: int, price: int, level: int, bench: tuple[int, int, int]) -> dict:
+    """滑点量到公开价位为止；成交价比公开价位更差的部分来自压力情景，单列，不算真实滑点。"""
     mid2, t0, t1 = bench
-    return {"spread": -d * (2 * t0 - mid2) * qty, "latency": -2 * d * (t1 - t0) * qty, "slippage": -2 * d * (price - t1) * qty}
+    return {"spread": -d * (2 * t0 - mid2) * qty, "latency": -2 * d * (t1 - t0) * qty, "slippage": -2 * d * (level - t1) * qty, "stress": -2 * d * (price - level) * qty}
 
 
 def _balance(entries, account: str) -> int:
@@ -50,7 +53,7 @@ class _Lots:
             q = min(left, lot["qty"])
             if lot["bench"] and bench:
                 amounts = {"early_exit": lot["d"] * (bench[0] - lot["bench"][0]) * q}
-                for leg in (_costs(lot["d"], q, lot["price"], lot["bench"]), _costs(d, q, f["yes_price_e4"], bench)):
+                for leg in (_costs(lot["d"], q, lot["price"], lot["level"], lot["bench"]), _costs(d, q, f["yes_price_e4"], f["level_yes_price_e4"], bench)):
                     for k, v in leg.items():
                         amounts[k] = amounts.get(k, 0) + v
             else:
@@ -60,14 +63,14 @@ class _Lots:
             if not lot["qty"]:
                 lots.popleft()
         if left:
-            lots.append({"d": d, "qty": left, "price": f["yes_price_e4"], "bench": bench, "fill_id": f["fill_id"]})
+            lots.append({"d": d, "qty": left, "price": f["yes_price_e4"], "level": f["level_yes_price_e4"], "bench": bench, "fill_id": f["fill_id"]})
 
     def settle(self, s: dict) -> None:
         m, value = s["market"], s["yes_value_e4"]
         self.settled.add(m)
         for lot in self.open.pop(m, ()):
             if lot["bench"]:
-                amounts = {"settlement": lot["d"] * (2 * value - lot["bench"][0]) * lot["qty"], **_costs(lot["d"], lot["qty"], lot["price"], lot["bench"])}
+                amounts = {"settlement": lot["d"] * (2 * value - lot["bench"][0]) * lot["qty"], **_costs(lot["d"], lot["qty"], lot["price"], lot["level"], lot["bench"])}
             else:
                 amounts = {"no_benchmark": 2 * lot["d"] * (value - lot["price"]) * lot["qty"]}
             self._piece("settlement", m, lot["qty"], amounts, [lot["fill_id"]], s["settlement_id"])
@@ -112,7 +115,7 @@ def _opportunities(orders, filled: dict, final: dict) -> list[dict]:
         else:
             d = _direction(o["side"])
             half = 2 * d * (s["yes_value_e4"] - (q["yes_ask_e4"] if d > 0 else q["yes_bid_e4"])) * left
-        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "reason": o["unfilled_reason"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
+        out.append({"order_id": o["order_id"], "market": o["market"], "unfilled_e2": left, "model_e2": o["unfilled_model_e2"], "reason": o["unfilled_reason"], "half": half, "unknown": why, "settlement_id": s and s["settlement_id"]})
     return out
 
 
@@ -195,6 +198,15 @@ def attribute(account: dict) -> dict:
         row["residual_half"] = row["net_half"] - sum(row["items_half"].values())
     markets = {m: r for m, r in markets.items() if m is not None or r["net_half"] or r["residual_half"]}
 
+    worst = {}  # 市场取其成交所属订单的最低等级；没有成交的市场不归入任何等级
+    for f in fills.values():
+        g = orders[f["order_id"]]["grade"]
+        worst[f["market"]] = min(worst.get(f["market"], g), g, key=GRADES.index)
+    grades = {}
+    for m, r in markets.items():
+        if m in worst:
+            grades[worst[m]] = grades.get(worst[m], 0) + r["net_half"]
+
     final, filled = {}, {}
     for s in sorted(settlements.values(), key=lambda s: s["announced_at_ns"]):
         final[s["market"]] = s
@@ -207,7 +219,7 @@ def attribute(account: dict) -> dict:
     checks.append({"name": "归因残差为零", "status": "fail" if off else "pass", "detail": "归因与账本净损益不符" if off else "相符",
                    "refs": [("entry", e["entry_id"]) for e in entries if market_of.get(e["cause_id"]) in off]})  # fmt: skip
     return {
-        "total": total, "markets": markets, "pieces": lots.pieces, "opportunities": _opportunities(account["orders"], filled, final),
+        "total": total, "markets": markets, "grades": grades, "grade_of": worst, "maker_unmodeled": [o["order_id"] for o in orders.values() if o["maker_unmodeled"]], "pieces": lots.pieces, "opportunities": _opportunities(account["orders"], filled, final),
         "capital_e6_ns": usage, "capital_peak_e6": peak, "checks": checks,
         "ledger_cash_e6": _balance(entries, "cash_available") + _balance(entries, "cash_reserved"),
     }  # fmt: skip

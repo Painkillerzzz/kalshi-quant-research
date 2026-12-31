@@ -76,6 +76,8 @@ def from_account(account: dict, result: dict) -> list[dict]:
     for o in account["orders"]:
         if o["state"] == "unknown":
             out.append(alert("unknown_order", "critical", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "状态未核实，预留不释放，禁止换号重发", None, ("order", o["order_id"])))
+        if o["maker_unmodeled"]:
+            out.append(alert("maker_unmodeled", "serious", [o["market"]], o["arrived_at_ns"] or o["decided_at_ns"], None, "挂单期间可能已成交而未计，本次损益不可认证", None, ("order", o["order_id"])))
     at = {("entry", e["entry_id"]): (e["at_ns"], None) for e in account["entries"]}
     at |= {("fill", f["fill_id"]): (f["at_ns"], f["market"]) for f in account["fills"]}
     at |= {("settlement", s["settlement_id"]): (s["announced_at_ns"], s["market"]) for s in account["settlements"]}

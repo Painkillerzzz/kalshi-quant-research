@@ -133,6 +133,43 @@ def test_reordering_unrelated_input_lists_changes_nothing():
     assert (x["total"], x["markets"], x["pieces"]) == (y["total"], y["markets"], y["pieces"])
 
 
+def test_stress_price_is_not_reported_as_slippage():
+    d = desk()
+    d.order("O", M, "no", 100, 4000, 10, (4700, 4800), (4600, 4700))
+    d.fill("F", "O", 100, 4400, level=4500)
+    d.settle(M, 100, 0)
+    r = attribute(check_section("account", d.section()))
+    assert dollars(r, "spread", "latency", "slippage", "stress") == ["−0.005", "−0.01", "−0.01", "−0.01"]
+    assert r["total"]["residual_half"] == 0
+
+
+def test_grades_are_listed_apart_and_a_band_needs_every_scenario():
+    s = demo.account()
+    r = attribute(s)
+    assert set(r["grades"]) == {"B", "C"} and sum(r["grades"].values()) == r["total"]["net_half"]
+    page = render(sections={"account": s})["account.html"]
+    assert "不作单一收益结论" in page and "−0.662 至 −0.315" in page
+    s["scenario_results"].pop()
+    page = render(sections={"account": s})["account.html"]
+    assert "缺情景：联合压力" in page and "−0.662" not in page
+
+
+def test_one_weak_fill_lowers_the_whole_market():
+    d = desk()
+    for i, grade in enumerate(("C", "unusable")):
+        d.order(f"O{i}", M, "yes", 100, 5500, 10 + i, (5200, 5300), (5200, 5300), grade=grade)
+        d.fill(f"F{i}", f"O{i}", 100, 5300)
+    d.settle(M, 100, 10_000)
+    assert set(attribute(d.section())["grades"]) == {"unusable"}
+
+
+def test_unmodelled_resting_fill_blocks_certification():
+    s = demo.account()
+    s["orders"][0]["maker_unmodeled"] = True
+    page = render(sections={"account": s})["account.html"]
+    assert "不可认证" in page and "挂单成交未建模" in page
+
+
 # ---- 对账与告警 ----
 
 
@@ -145,7 +182,7 @@ def test_reordering_unrelated_input_lists_changes_nothing():
     (lambda s: s["positions"].clear(), "持仓数量与成交推算一致"),
     (lambda s: s["positions"][0].update(cost_e6=1), "持仓成本与账本一致"),
     (lambda s: s["entries"][0]["legs"][0].update(debit_e6=1), "可用现金不为负"),
-    (lambda s: s["fills"][0].update(yes_price_e4=5300), "归因残差为零"),
+    (lambda s: s["fills"][0].update(yes_price_e4=5500), "归因残差为零"),
     (lambda s: s["entries"][1].update(cause_id="NOWHERE"), "分录原因可查"),
 ])  # fmt: skip
 def test_each_reconciliation_fault_is_reported_as_an_alert(change, name):
@@ -218,6 +255,9 @@ def test_failed_replay_check_is_an_alert():
     ("account", lambda s: s["fills"].append(s["fills"][0])),
     ("account", lambda s: s["orders"][0]["decision_quote"].update(yes_bid_e4=5300)),
     ("account", lambda s: s["settlements"][-1].update(supersedes=None)),
+    ("account", lambda s: s["fills"][0].update(yes_price_e4=5300)),
+    ("account", lambda s: s["orders"][0].update(unfilled_model_e2=101)),
+    ("account", lambda s: s["scenario_results"].append(s["scenario_results"][0])),
     ("account", lambda s: s.update(environment="live")),
     ("account", lambda s: s.update(lot_method="average")),
     ("account", lambda s: s["positions"][0].update(value_low_e6=9 * 10**6)),
@@ -326,7 +366,7 @@ def test_text_from_inputs_is_escaped():
 
 def test_empty_ledger_and_empty_lists_render():
     s = demo.account()
-    s |= {k: [] for k in ("entries", "orders", "fills", "settlements", "positions", "equity", "evidence")}
+    s |= {k: [] for k in ("entries", "orders", "fills", "settlements", "positions", "equity", "evidence", "scenario_results")}
     assert "没有分录" in render(sections={"account": s})["account.html"]
     m = demo.model() | {"evaluations": []}
     r = demo.replay() | {"spans": [], "funnel": [], "checks": [], "excluded": []}

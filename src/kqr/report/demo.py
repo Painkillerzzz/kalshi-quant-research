@@ -114,7 +114,7 @@ class Desk:
 
     def __init__(self):
         self.entries, self.orders, self.fills, self.settlements, self.positions, self.equity, self.evidence = [], [], [], [], [], [], {}
-        self.lots = {}
+        self.lots, self.results = {}, []
 
     def seen(self, i, kind):
         self.evidence.setdefault(i, (i, kind))
@@ -128,12 +128,12 @@ class Desk:
     def deposit(self, t, amount):
         self.entry(t, "external_flow", "DEPOSIT", self.seen("FUND", "synthetic"), [("cash_available", amount), ("external_flow", -amount)])
 
-    def order(self, i, market, side, qty, limit, t, decision, arrival, state="filled", reason=None):
+    def order(self, i, market, side, qty, limit, t, decision, arrival, state="filled", reason=None, model=0, grade="C"):
         quote = lambda q, at, k: q and {"yes_bid_e4": q[0], "yes_ask_e4": q[1], "at_ns": at, "evidence_id": self.seen(f"{i}-{k}", "book_snapshot")}  # noqa: E731
         at = T0 + t * S
-        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
+        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
 
-    def fill(self, i, order, qty, price):
+    def fill(self, i, order, qty, price, level=None):
         o = next(o for o in self.orders if o["order_id"] == order)
         m, side, at = o["market"], o["side"], o["arrived_at_ns"]
         own = price if side == "yes" else 10_000 - price
@@ -151,7 +151,7 @@ class Desk:
         fee = raw + change % 100  # 直接会员：现金变动向下对齐到 0.0001 美元
         if left:
             lots.append([side, left, own])
-        self.fills.append({"fill_id": i, "order_id": order, "market": m, "side": side, "qty_e2": qty, "yes_price_e4": price, "fee_e6": fee, "at_ns": at, "evidence_id": self.seen(f"{order}-ARRIVAL", "book_snapshot")})
+        self.fills.append({"fill_id": i, "order_id": order, "market": m, "side": side, "qty_e2": qty, "yes_price_e4": price, "level_yes_price_e4": level or price, "fee_e6": fee, "at_ns": at, "evidence_id": self.seen(f"{order}-ARRIVAL", "book_snapshot")})
         self.entry((at - T0) // S, "fill", i, f"{order}-ARRIVAL", [("position_cost", own * left - basis), ("fees", fee), ("cash_available", change - change % 100), ("realized_pnl", -gain)])
 
     def settle(self, market, t, value, revision=1):
@@ -175,7 +175,7 @@ class Desk:
         self.equity.append({"at_ns": at, "cash_available_e6": cash["cash_available"], "cash_reserved_e6": cash["cash_reserved"], "equity_low_e6": total + low, "equity_high_e6": total + high, "evidence_id": self.seen(f"MARK-{t}", "valuation")})
 
     def section(self) -> dict:
-        return {**_common("account"), "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
+        return {**_common("account"), "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "scenario": "base", "scenario_results": self.results, "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
 
 
 def account() -> dict:
@@ -183,7 +183,7 @@ def account() -> dict:
     d.deposit(0, 100_000_000)
     d.mark(1)
     # 两档成交，部分未成交，持有到期
-    d.order("O1", BTC[0], "yes", 400, 5500, 60, (5200, 5300), (5300, 5400), "canceled", "ioc_remainder")
+    d.order("O1", BTC[0], "yes", 400, 5500, 60, (5200, 5300), (5300, 5400), "canceled", "ioc_remainder", model=100)
     d.fill("F1", "O1", 200, 5400)
     d.fill("F2", "O1", 100, 5500)
     d.mark(120, 1_500_000, 1_620_000)
@@ -196,7 +196,7 @@ def account() -> dict:
     d.fill("F4", "O3", 500, 5650)
     d.mark(1450)
     # 到达时盘口缺一侧，没有基准；其后结算又被更正
-    d.order("O4", RAIN[0], "yes", 200, 3000, 1500, (2700, 2900), None)
+    d.order("O4", RAIN[0], "yes", 200, 3000, 1500, (2700, 2900), None, grade="B")
     d.fill("F5", "O4", 200, 3000)
     d.settle(RAIN[0], 2400, 10_000)
     d.mark(2500)
@@ -209,4 +209,6 @@ def account() -> dict:
     d.positions.append({"market": RAIN[1], "side": "yes", "qty_e2": 300, "cost_e6": 1_200_000, "value_low_e6": 0, "value_high_e6": 3_000_000, "at_ns": T0 + 3600 * S, "evidence_id": d.seen("MARK-3600", "valuation")})
     d.mark(2801, 1_100_000, 1_170_000)
     d.mark(3600, 0, 3_000_000)
+    for name, net in (("base", -629_400), ("delay_x2", -641_000), ("depth_half", -315_000), ("adverse_tick", -649_600), ("joint", -662_000)):
+        d.results.append({"scenario": name, "grade": "B", "net_e6": net, "evidence_id": d.seen(f"RUN-{name}", "run_manifest")})
     return d.section()

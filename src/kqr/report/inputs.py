@@ -15,8 +15,10 @@ ENVIRONMENTS = ("synthetic", "replay", "paper", "demo", "prod")
 ALERT_KINDS = {
     "backlog": "本地积压", "gap": "断档", "clock_drift": "时钟漂移", "rule_change": "规则变更", "ledger_mismatch": "资金差异",
     "unknown_order": "未知订单", "damaged_segment": "损坏段", "snapshot_mismatch": "快照不一致", "rejected_record": "记录被隔离",
-    "late_connection": "旧连接迟到", "check_failed": "检查未通过", "external_missing": "外部数据缺失",
+    "late_connection": "旧连接迟到", "check_failed": "检查未通过", "external_missing": "外部数据缺失", "maker_unmodeled": "挂单成交未建模",
 }  # fmt: skip
+GRADES = ("unusable", "A", "B", "C")  # 从低到高
+SCENARIOS = ("base", "delay_x2", "depth_half", "adverse_tick", "joint")
 ORDER_STATES = ("pending", "open", "partially_filled", "filled", "canceled", "rejected", "unknown")
 ACCOUNTS = ("cash_available", "cash_reserved", "position_cost", "fees", "settlement", "realized_pnl", "external_flow", "adjustment")
 CAUSES = ("fill", "fee", "reserve", "release", "settlement", "correction", "external_flow", "adjustment")
@@ -107,7 +109,7 @@ REPLAY = table(
     **COMMON,
     section=one_of("replay"),
     manifest=table(manifest_sha256=text, code_version=text, seed=integer(), same_time_order=text, latency=text, depth_haircut=text, start_ns=NS, end_ns=NS, evidence_id=text),
-    spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of("A", "B", "C"), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
+    spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of(*GRADES), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
     funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), count=COUNT, evidence_id=text)),
     checks=many(table(name=text, status=one_of("pass", "fail", "not_run"), detail=text, evidence_id=text)),
     excluded=many(table(market=text, reason=text, evidence_id=text)),
@@ -131,12 +133,15 @@ ACCOUNT = table(
     **COMMON,
     section=one_of("account"),
     lot_method=one_of("fifo"),
+    scenario=one_of(*SCENARIOS),
+    scenario_results=many(table(scenario=one_of(*SCENARIOS), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
     entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
     orders=many(table(
         order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*ORDER_STATES), unfilled_reason=maybe(text),
+        unfilled_model_e2=COUNT, grade=one_of(*GRADES), maker_unmodeled=boolean,
         decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
     )),
-    fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, fee_e6=COUNT, at_ns=NS, evidence_id=text)),
+    fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, fee_e6=COUNT, at_ns=NS, evidence_id=text)),
     settlements=many(table(settlement_id=text, market=text, yes_value_e4=PRICE, announced_at_ns=NS, paid_at_ns=maybe(NS), supersedes=maybe(text), evidence_id=text)),
     positions=many(table(market=text, side=SIDE, qty_e2=integer(1), cost_e6=COUNT, value_low_e6=COUNT, value_high_e6=COUNT, at_ns=NS, evidence_id=text)),
     equity=many(table(at_ns=NS, cash_available_e6=integer(), cash_reserved_e6=integer(), equity_low_e6=integer(), equity_high_e6=integer(), evidence_id=text)),
@@ -196,10 +201,18 @@ def _check_account(data):
         o = orders.get(f["order_id"])
         if o is None or (o["market"], o["side"]) != (f["market"], f["side"]):
             _fail("account.fills", f"{f['fill_id']} 找不到市场与方向相同的订单")
+        if (f["yes_price_e4"] - f["level_yes_price_e4"]) * (1 if f["side"] == "yes" else -1) < 0:
+            _fail("account.fills", f"{f['fill_id']} 的成交价优于公开价位")
         filled[f["order_id"]] = filled.get(f["order_id"], 0) + f["qty_e2"]
     for k, q in filled.items():
         if q > orders[k]["qty_e2"]:
             _fail("account.fills", f"订单 {k} 的成交量超过委托量")
+    for k, o in orders.items():
+        if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
+            _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")
+    pairs = [(r["scenario"], r["grade"]) for r in data["scenario_results"]]
+    if len(pairs) != len(set(pairs)):
+        _fail("account.scenario_results", "同一情景与等级重复")
     heads, targets = {}, set()
     for s in data["settlements"]:
         if s["supersedes"] is None:
