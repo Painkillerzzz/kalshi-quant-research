@@ -39,7 +39,7 @@ class Fees:
     """每条为 (费率版本, 公布时刻)，后公布的优先。公布之前查不到。"""
 
     def __init__(self, *rows, tier="V1"):
-        self.rows, self.tier = [r if isinstance(r, tuple) else (r, -D) for r in rows], tier
+        self.rows, self.tier = [r if isinstance(r, tuple) else (r, 0) for r in rows], tier
 
     def fee_as_of(self, environment, series, event, trade_ns, decision_ns):
         for v, known in reversed(self.rows):
@@ -71,7 +71,7 @@ class Account:
                 self.apply(i, now)
                 ok.append(Submission(f"cancel:{i.intent_id}", (ENV, "A"), i))
                 continue
-            r = self.apply(Reserve(i, (self.w.terms,), True, f"i-{i.intent_id}"), now)
+            r = self.apply(Reserve(i, self.w.windows or (self.w.terms,), True, f"i-{i.intent_id}"), now)
             if r.status == "applied":
                 ok.append(Submission(i.intent_id, (ENV, i.market.ticker), replace(i, count_e2=r.approved_count_e2)))
             else:
@@ -90,6 +90,8 @@ class Account:
 
 class World:
     """写好行情、意图与结算，再整体回放一次。意图须在整点决定；默认没有延迟。"""
+
+    account, windows = Account, None  # windows 为预留所用的分段费率，默认只有一段
 
     def __init__(self, fee=FREE, fees=None, grade=lambda t, at: Grade.C, verified=True, cash=1000 * USD, latency=(0, 0, 0), policy=TiePolicy.ADVERSE_FIRST, **venue):
         self.terms, self.fees = terms_from_version(fee, 100), fees or Fees(fee)
@@ -121,7 +123,7 @@ class World:
         if self.done is None:
             config = ReplayConfig(ENV, 0, 3 * D, H, LatencyModel(*self.latency), self.policy, 1, {}, {}, "test")
             strategy = FixedIntents(self.plan, config.decision_times()) if self.plan else NeverTrade()
-            account = Account(self)
+            account = self.account(self)
             result = replay(config, self.events, {}, strategy, self.venue(), account)
             self.done = result, config, account.book, account.facts
         return self.done
@@ -447,7 +449,7 @@ def test_booked_facts_must_come_from_delivered_reports():
         ([*facts[:at], (cheaper, when), *facts[at + 1:]], "回报"),
         ([*facts[:at], (fill, when - 1), *facts[at + 1:]], "回报"),
         ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "事件"),
-        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "预留"),
+        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "批准"),
     ):  # fmt: skip
         with pytest.raises(ValueError, match=match):
             rebuilt(new)
@@ -515,7 +517,7 @@ def test_valuations_carry_their_evidence():
 
 def test_a_scenario_exit_fee_blocks_certification():
     """入场已核实，期末持仓只用情景费率估值：账本没有新事实，仍不得给出置信下界。"""
-    w = held(fees=Fees((replace(FREE, effective_to_ns=4 * H), -D), version("G", since=4 * H, status="scenario")))
+    w = held(fees=Fees((replace(FREE, effective_to_ns=4 * H), 0), version("G", since=4 * H, status="scenario")))
     w.terms = terms_from_version(replace(FREE, effective_to_ns=4 * H), 100)
     run = w.export()
     assert w.go()[2].certification_issues() == [] and run.issues == ("scenario_exit_fee: G",)
@@ -536,24 +538,93 @@ def test_an_exit_fee_counts_only_once_announced():
     w = held(fees=Fees(old, (version("N", since=4 * H), 6 * H)))
     w.terms = terms_from_version(old, 100)
     at = {v.at_ns: v for v in w.export(marks=(5 * H, 7 * H)).valuations}
-    assert (at[5 * H].basis, at[5 * H].low_e6, at[5 * H].high_e6) == ("exit_fee_not_yet_available", 0, 1_000_000)
+    assert (at[5 * H].basis, at[5 * H].low_e6, at[5 * H].high_e6) == ("exit_fee_unknown", 0, 1_000_000)
     assert (at[7 * H].low_e6, at[7 * H].fee_evidence_id, at[7 * H].fee_available_at_ns) == (400_000, "fee-N", 6 * H)
 
 
-@pytest.mark.parametrize("change", [{"available_at_ns": 10 * D}, {"available_at_ns": None}, {"evidence_id": None}, {"tier": "V3"}])
-def test_fee_answers_without_visible_evidence_are_refused(change):
+OTHER = {"scope_ticker": "OTHER"}
+
+
+@pytest.mark.parametrize("change, value", [
+    ({"available_at_ns": 10 * D}, {}), ({"available_at_ns": None}, {}), ({"available_at_ns": 1.0}, {}), ({"available_at_ns": True}, {}),
+    ({"evidence_id": None}, {}), ({"tier": "V3"}, {}), ({}, OTHER), ({}, OTHER | {"scope": "event"}), ({}, {"effective_from_ns": 9 * D}), ({}, {"status": "ok"}),
+])  # fmt: skip
+@pytest.mark.parametrize("since", [0, 3 * H])
+def test_fee_answers_that_break_the_contract_are_refused(change, value, since):
+    """证据、时刻、系列或赛事、生效区间、状态任一不符即拒绝；坏答案只在入场之后的估值中出现也一样。"""
+
     class Broken(Fees):
         def fee_as_of(self, *a):
-            return replace(super().fee_as_of(*a), **change)
+            good = super().fee_as_of(*a)
+            return replace(good, value=replace(good.value, **value), **change) if a[-1] >= since else good
 
-    with pytest.raises(ValueError, match="证据"):
-        held().export(fees=Broken(FREE))
+    w = held()
+    w.go()
+    with pytest.raises(ValueError, match="不合约定"):
+        w.export(fees=Broken(FREE), marks=(4 * H,))
 
 
 def test_an_entry_fee_nobody_announced_is_an_issue():
     """入账自称已核实，成交送达时却查不到这份公告。"""
     run = held().export(fees=Fees((FREE, 5 * H)))
-    assert run.issues == ("fee_unproven: F0",)
+    assert run.issues == ("fee_unproven: F0", "reserve_fee_unproven: a")
+
+
+@pytest.mark.parametrize("announced, issues", [(2 * H, ()), (2 * H + 1, ("reserve_fee_unproven: a",))])
+def test_reserve_fees_must_be_public_at_the_decision(announced, issues):
+    """成交 10 纳秒后才送达，那时公告已出，成交费率可证；预留在 2 时整，晚一纳秒公布就不算。"""
+    w = held(latency=(0, 0, 10), fees=Fees((FREE, announced)))
+    assert w.export().issues == issues
+
+
+def test_every_segment_of_the_reserve_window_is_checked():
+    """有效期 2 至 3 时，2 时半换费率。后一段决策时尚未公布，或公布的是另一费率、另一状态，都不可认证。"""
+    half = 2 * H + H // 2
+    first, second = replace(FREE, effective_to_ns=half), version("N", since=half)
+    w = held(fees=Fees(first, second))
+    w.windows = tuple(terms_from_version(v, 100) for v in (first, second))
+    assert w.export().issues == ()
+    for later in ((second, 2 * H + 1), version("M", "0.01", since=half), replace(second, status="scenario"), version("N", since=half + 1)):
+        assert "reserve_fee_unproven: a" in w.export(fees=Fees(first, later)).issues
+    # 同一段历史，决策之后才公布的另一种后续不影响结论
+    assert "reserve_fee_unproven: a" not in w.export(fees=Fees(first, second, (version("M", since=9 * H), 5 * H))).issues
+
+
+def test_only_approved_orders_of_the_approved_size_may_be_sent():
+    """账本只批准一部分，记录却称按原数量发出；或发出未获批准的，或获批却没有发出。限价低于行情，始终没有成交。"""
+    w = World(cash=USD // 2)
+    w.show(H)
+    w.order("a", 2 * H, limit=4900, count=200)
+    w.order("b", 2 * H, limit=4900, count=200)
+    assert [o.unfilled_reason for o in w.export().orders] == ["insufficient_depth", "ledger:insufficient_shard_cash"]
+
+    class Loose(Account):
+        """账本照记，但发送时不理会批准结果。"""
+
+        def on_intents(self, intents, now):
+            super().on_intents(intents, now)
+            return GateResult(tuple(Submission(i.intent_id, (ENV, "A"), i) for i in intents if i.intent_id in self.w.sends))
+
+    for sends in (("a",), ("a", "b"), ()):
+        bad = World(cash=USD // 2)
+        bad.account, bad.sends = Loose, sends
+        bad.show(H)
+        bad.order("a", 2 * H, limit=4900, count=200)
+        bad.order("b", 2 * H, limit=4900, count=200)
+        with pytest.raises(ValueError, match="批准"):
+            bad.export()
+    refused = World(cash=0)
+    refused.account, refused.sends = Loose, ("a",)
+    refused.show(H)
+    refused.order("a", 2 * H)
+    with pytest.raises(ValueError, match="获批"):
+        refused.export()
+
+
+@pytest.mark.parametrize("bad", [1.0, True])
+def test_times_must_be_integers(bad):
+    with pytest.raises(ValueError, match="整数"):
+        held().export(marks=(bad,))
 
 
 def test_fee_status_is_judged_at_each_use():
@@ -561,7 +632,7 @@ def test_fee_status_is_judged_at_each_use():
     ending, doubtful = replace(FREE, effective_to_ns=9 * D), replace(FREE, status="scenario")
     assert held().export(fees=Fees(FREE, (ending, 3 * H))).issues == ()
     assert held().export(fees=Fees(FREE, (doubtful, 3 * H))).issues == ("scenario_exit_fee: F0",)
-    assert set(held().export(fees=Fees(doubtful)).issues) == {"fee_unproven: F0", "scenario_exit_fee: F0"}
+    assert set(held().export(fees=Fees(doubtful)).issues) == {"fee_unproven: F0", "reserve_fee_unproven: a", "scenario_exit_fee: F0"}
 
 
 @pytest.mark.parametrize("low", [Grade.B, Grade.A, Grade.UNUSABLE])

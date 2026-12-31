@@ -7,7 +7,7 @@
 """
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate
@@ -16,8 +16,8 @@ from kqr.book.types import Book as Shown
 from kqr.catalog.types import FeeQuery
 from kqr.core.canonical import digest, sha256
 from kqr.ledger.book import Book, Result
-from kqr.ledger.fees import FeeUnknown, terms_from_version
-from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
+from kqr.ledger.fees import FeeSegment, fee_segments_as_of
+from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import ACCOUNT_ONLY, Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, lines, plain
 from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
@@ -56,8 +56,11 @@ def export_run(
 
     `marks` 为额外估值时刻；回撤只在估值时刻可见，不是连续路径的上界。
     """
-    facts, marks = list(facts), sorted(set(marks))
-    exchange = _rerun(source, facts)
+    facts, marks = list(facts), list(marks)
+    if any(type(t) is not int for t in (start_ns, end_ns, max_quote_age_ns, *marks, *(at for _, at in facts))):
+        raise ValueError("时刻与时长须为整数纳秒")
+    marks = sorted(set(marks))
+    _check_manifest(source)
     environment, markets = source.config.environment, _by_market(source.events)
     refs = {f.intent.market.ticker: f.intent.market for f, _ in facts if isinstance(f, Reserve)}
     ledger = Book(book.environment, book.precision, book.precision_verified)
@@ -68,22 +71,15 @@ def export_run(
     fills: dict[str, list[FillBooking]] = defaultdict(list)
     issues: set[str] = set()
 
-    def fee_at(ticker: str, trade_ns: int, known_ns: int) -> tuple[FeeTerms | None, dict]:
-        """某时刻已公布的、适用于成交时刻的费率。"""
-        ref = refs[ticker]
-        a = source.fees.fee_as_of(environment, ref.series_ticker, ref.event_ticker, trade_ns, known_ns)
-        if not a.ok:
-            return None, {"basis": f"exit_fee_{a.reason}"}
-        if a.available_at_ns is None or a.available_at_ns > known_ns or a.tier not in ("V1", "V2") or not a.evidence_id:
-            raise ValueError(f"{ticker} 的费率答案没有当时可见的证据: {a}")
-        try:
-            terms = terms_from_version(a.value, ledger.precision)
-        except FeeUnknown:
-            return None, {"basis": "exit_fee_unsupported"}
-        if not terms.covers(trade_ns):
-            return None, {"basis": "exit_fee_not_effective"}
-        _same_rate(fee_rates, terms)
-        return terms, {"fee_version_id": terms.fee_version_id, "fee_status": terms.status, "fee_evidence_id": a.evidence_id, "fee_available_at_ns": a.available_at_ns}
+    fee_evidence: list[dict] = []
+
+    def fees_known(purpose: str, ref: MarketRef, first_ns: int, last_ns: int, known_ns: int) -> tuple[FeeSegment, ...]:
+        """在 known_ns 时已公布的、覆盖 [first_ns, last_ns] 的费率及公告。查不到为空，答案不合约定则报错。"""
+        found = fee_segments_as_of(source.fees, environment, ref.series_ticker, ref.event_ticker, first_ns, last_ns, known_ns, ledger.precision)
+        fee_evidence.append({"purpose": purpose, "ticker": ref.ticker, "window": [first_ns, last_ns], "known_ns": known_ns, "segments": [plain(x) for x in found]})
+        for x in found:
+            _same_rate(fee_rates, x.terms)
+        return found
 
     def mark(at: int) -> None:
         quotes, basis = {}, {}
@@ -92,10 +88,14 @@ def export_run(
                 continue  # 已公布结果的由账本按结果计值
             levels, basis[ticker] = _quote(markets.get(ticker), position, at, max_quote_age_ns)
             if levels is not None:
-                terms, why = fee_at(ticker, at, at)
-                basis[ticker] = basis[ticker] | why if terms else why
-                if terms:
-                    quotes[ticker] = levels, terms
+                if fee := fees_known("exit", refs[ticker], at, at, at):
+                    quotes[ticker] = levels, fee[0].terms
+                    basis[ticker] |= {
+                        "fee_version_id": fee[0].terms.fee_version_id, "fee_status": fee[0].terms.status,
+                        "fee_evidence_id": fee[0].evidence_id, "fee_available_at_ns": fee[0].available_at_ns, "fee_tier": fee[0].tier,
+                    }  # fmt: skip
+                else:
+                    basis[ticker] = {"basis": "exit_fee_unknown"}
             if source.grade(ticker, at) < Grade.C or ticker in markets and markets[ticker].untimed:
                 issues.add(f"valuation_below_c: {ticker}")
         values = ledger.values(quotes)
@@ -109,7 +109,7 @@ def export_run(
     pending = sorted({*marks, *range(start_ns + DAY - 1, end_ns, DAY), end_ns})
     if pending[0] < start_ns or pending[-1] > end_ns:
         raise ValueError("估值时刻须在评估时段内")
-    begun, determined = False, set()
+    begun, determined, approved = False, set(), {}
     for n, (fact, at) in enumerate(facts):
         funding = isinstance(fact, CashMove)
         if at > end_ns:
@@ -128,13 +128,18 @@ def export_run(
             for terms in fact.fees:
                 _same_rate(fee_rates, terms)
             if result.status in ("applied", "rejected"):
-                reserves[fact.intent.intent_id] = fact, result
+                i = fact.intent
+                reserves[i.intent_id] = fact, result
+                approved |= {(at, i.intent_id): replace(i, count_e2=result.approved_count_e2)} if result.status == "applied" else {}
+                # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
+                if tuple(x.terms for x in fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
+                    issues.add(f"reserve_fee_unproven: {i.intent_id}")
         elif isinstance(fact, FillBooking) and result.status == "applied":
             fills[fact.fill.intent_id].append(fact)
             _same_rate(fee_rates, fact.fee)
-            known = fee_at(fact.fill.ticker, fact.fill.exec_at_ns, at)[0]
+            known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
             # 生效终点可能后来才公布，不参与比较
-            if known is None or replace(known, effective_to_ns=fact.fee.effective_to_ns) != fact.fee:
+            if not known or replace(known[0].terms, effective_to_ns=fact.fee.effective_to_ns) != fact.fee:
                 issues.add(f"fee_unproven: {fact.fee.fee_version_id}")
         elif isinstance(fact, Determination) and result.status == "applied":
             determined.add(fact.ticker)
@@ -147,6 +152,7 @@ def export_run(
             mark(at)
     if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
         raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
+    exchange = _rerun(source, facts, approved)
 
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
     final = {v.market: (v.low_e6, v.high_e6) for v in valuations if v.at_ns == end_ns}
@@ -157,7 +163,7 @@ def export_run(
         "ledger": ledger_digest, "manifest": source.result.manifest_sha256, "trace": source.result.trace_sha256,  # 清单已含全部事件的摘要
         "period": [start_ns, end_ns], "marks": marks, "max_quote_age_ns": max_quote_age_ns, "groups": groups,
         "records": [plain(r) for r in exchange.venue.records()], "valuations": [plain(v) for v in valuations],
-        "rates": {k: list(v) for k, v in fee_rates.items()}, "issues": sorted(issues),
+        "fees": fee_evidence, "issues": sorted(issues),
     }  # fmt: skip
     return TradingRun(
         ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
@@ -183,7 +189,7 @@ class _Exchange(_Run):
                 for s in t["submissions"]:
                     body = bodies.get((t["at_ns"], digest(s["body"])))
                     if body is None:
-                        raise ValueError(f"请求 {s['request_id']} 在账本中没有同一时刻的预留或撤单")
+                        raise ValueError(f"请求 {s['request_id']} 在账本中没有同一时刻获批的预留或撤单")
                     delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s["request_id"], index)
                     self.push(t["at_ns"] + delay, ARRIVAL, (Submission(s["request_id"], tuple(s["entity"]), body), None))
 
@@ -210,7 +216,7 @@ def _outcome(trace) -> list[dict]:
     return [{k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report")]
 
 
-def _rerun(source: Source, facts: list[tuple[object, int]]) -> _Exchange:
+def _check_manifest(source: Source) -> None:
     r, c = source.result, source.config
     if any(e.entity[0] != c.environment for e in source.events):
         raise ValueError("输入混有其他环境的事件")
@@ -225,13 +231,15 @@ def _rerun(source: Source, facts: list[tuple[object, int]]) -> _Exchange:
     if source.venue.records():
         raise ValueError("重跑须用尚未用过的模拟交易所")
 
-    reserved = {(at, f.intent.intent_id): f.intent for f, at in facts if isinstance(f, Reserve)}
-    bodies = {(at, digest(plain(f))): f for f, at in facts if isinstance(f, CancelRequested)}
-    for t in r.trace:
-        for s in t["submissions"] if t["type"] == "gate" else ():
-            if (i := reserved.get((t["at_ns"], s["body"]["intent_id"]))) and "count_e2" in s["body"]:
-                sent = replace(i, count_e2=s["body"]["count_e2"])  # 账本可能缩量，其余字段由摘要核对
-                bodies[t["at_ns"], digest(plain(sent))] = sent
+
+def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent]) -> _Exchange:
+    """`approved` 为账本重放得出的获批意图，数量已按批准的缩减。发出的请求须与之逐一对应，不多不少。"""
+    r = source.result
+    bodies = {(at, digest(plain(i))): i for (at, _), i in approved.items()}
+    sent = Counter((t["at_ns"], digest(s["body"])) for t in r.trace if t["type"] == "gate" for s in t["submissions"])
+    if wrong := [i.intent_id for key, i in bodies.items() if sent[key] != 1]:
+        raise ValueError(f"账本批准的意图没有恰好发出一次，或发出的内容、数量与批准的不同: {wrong}")
+    bodies |= {(at, digest(plain(f))): f for f, at in facts if isinstance(f, CancelRequested)}
     exchange = _Exchange(source, bodies)
     exchange.go()
     if _outcome(exchange.trace) != _outcome(r.trace):
@@ -346,8 +354,7 @@ def _orders(ledger, reserves, exchange: _Exchange, fills, grade) -> tuple[list[O
     out = list(arrived.values())
     for name, (fact, result) in reserves.items():
         if name not in arrived:
-            i, reason = fact.intent, "not_arrived" if result.status == "applied" else f"ledger:{result.reason}"
-            # 没有到达的意图没有可用深度，仍计入成交率分母
+            i, reason = fact.intent, f"ledger:{result.reason}"  # 获批的都已核对到达；被拒的没有可用深度，仍计入成交率分母
             out.append(OrderOutcome(name, i.market.ticker, i.outcome_side, None, i.count_e2, 0, (), (), reason))
     return out, issues
 

@@ -93,10 +93,11 @@ class Valuation:
     fee_status: str | None = None
     fee_evidence_id: str | None = None
     fee_available_at_ns: int | None = None
+    fee_tier: str | None = None
 
     def __post_init__(self):
         if self.basis == "quote":
-            fee = self.fee_version_id, self.fee_status, self.fee_evidence_id, self.fee_available_at_ns
+            fee = self.fee_version_id, self.fee_status, self.fee_evidence_id, self.fee_available_at_ns, self.fee_tier
             if None in (self.evidence_id, self.available_at_ns, self.tier, *fee):
                 raise ValueError("报价估值须写明报价与费率各自的证据、可用时刻与版本")
             if max(self.available_at_ns, self.fee_available_at_ns) > self.at_ns:

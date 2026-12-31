@@ -189,9 +189,9 @@ def test_participation_is_measured_per_level():
 
 def test_valuations_cannot_use_quotes_from_the_future():
     with pytest.raises(ValueError, match="不可见"):
-        Valuation(10, "M", 0, 1, "quote", "e", 11, "V1", "F", "verified", "f", 1)
+        Valuation(10, "M", 0, 1, "quote", "e", 11, "V1", "F", "verified", "f", 1, "V1")
     with pytest.raises(ValueError, match="不可见"):
-        Valuation(10, "M", 0, 1, "quote", "e", 1, "V1", "F", "verified", "f", 11)
+        Valuation(10, "M", 0, 1, "quote", "e", 1, "V1", "F", "verified", "f", 11, "V1")
     with pytest.raises(ValueError, match="证据"):
         Valuation(10, "M", 0, 1, "quote")
 
