@@ -18,7 +18,7 @@ from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 
 NS = 10**9
 CHANNEL, EVENT, MARKET = "market_lifecycle_v2", "event_lifecycle", "market_lifecycle_v2"
-KINDS = (EVENT, MARKET, "event_fee_update", "milestone_updated")  # 官方协议中该频道的全部帧，共用一个序号
+KINDS = (EVENT, MARKET, "event_fee_update", "event_finalized", "milestone_updated")  # 官方协议中该频道的全部帧，共用一个序号
 CONTROL = {"subscribed", "unsubscribed", "ok", "error"}  # 命令的回应，不占序号
 REQUIRED = {"event_ticker": str, "series_ticker": str, "exchange_index": int, "title": str, "subtitle": str, "collateral_return_type": str}
 OPTIONAL = {"strike_date": int, "strike_period": str}

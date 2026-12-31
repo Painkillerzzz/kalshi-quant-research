@@ -87,6 +87,11 @@ def test_an_unknown_frame_type_on_the_same_subscription_is_found(check):
     assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and out["frames"]["unknown"] == 1 and "secret_kind" not in text
 
 
+def test_every_documented_frame_of_the_channel_shares_the_sequence(check):
+    code, out, _ = check([*GOOD, *(event(n, "x", "x", k) for n, k in enumerate(("event_fee_update", "event_finalized", "milestone_updated"), 6))])
+    assert code == 0 and out["findings"] == {} and len(out["frames"]) == 5
+
+
 def test_an_optional_time_and_extra_fields_are_noted_without_failing_or_leaking(check):
     f = but(secret_name=1)
     del f["sending_ts_ms"]
