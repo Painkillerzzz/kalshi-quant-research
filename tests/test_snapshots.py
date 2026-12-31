@@ -2,9 +2,10 @@
 
 import asyncio
 import json
+import time
 
 import pytest
-from helpers import Tape, http_server, snapshot
+from helpers import Tape, delta, http_server, snapshot
 from test_quality import LIVE, M1, M2, PAST, T0, S, b_open, opened, plan, run_rows, seconds
 from test_rest import client
 from websockets.asyncio.server import serve
@@ -13,7 +14,7 @@ from kqr.build import build, main
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.spot import spot_check
-from kqr.ingest.ws import Recorder, record_all
+from kqr.ingest.ws import CaptureStopped, Recorder, record_all
 from kqr.standard.continuity import Continuity
 from kqr.standard.quality import quality_report
 
@@ -615,3 +616,39 @@ def test_g1_14_a_stopped_task_is_reported_while_the_others_keep_running(tmp_path
         assert asyncio.run(go(s, lambda: lines.append(capsys.readouterr().err) or any(lines)))
     alert = json.loads("".join(lines))
     assert alert["alert"] == "capture_stopped" and alert["subscription_id"] == "bad" and "rejected_9" in alert["reason"]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_g1_29_callback_can_neither_stall_recording_nor_hide_the_fault(tmp_path, capsys, broken):
+    async def server(ws):
+        async for text in ws:
+            m = json.loads(text)
+            if m["params"].get("market_tickers") == [M1]:
+                await ws.send(json.dumps({"id": m["id"], "type": "error", "msg": {"code": 9}}))
+            elif m["params"].get("channels") == ["orderbook_delta"]:
+                await ws.send(json.dumps({"id": m["id"], "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
+                await ws.send(json.dumps(snapshot(1, M2)))
+                for n in range(2, 60):
+                    await ws.send(json.dumps(delta(n, M2)))
+                    await asyncio.sleep(0.01)
+                await ws.close()
+
+    window = []
+
+    def slow(name, error):
+        window.append(time.time_ns())
+        time.sleep(0.3)
+        window.append(time.time_ns())
+        if broken:
+            raise OSError("告警渠道不可用")
+
+    async def go(store):
+        async with serve(server, "127.0.0.1", 0) as srv:
+            await record_all(store, [("bad", [M1]), ("good", [M2])], port=srv.sockets[0].getsockname()[1], max_connections=1, on_stop=slow, **FAST)
+
+    with SegmentStore(tmp_path, environment="synthetic") as s, pytest.raises(CaptureStopped, match="rejected_9"):
+        asyncio.run(go(s))
+    inside = [r for r in SegmentReader(tmp_path).records() if r["kind"] == "ws_frame" and M2 in r["raw"] and window[0] < r["received_at_ns"] < window[1]]
+    assert len(inside) > 5  # 回调阻塞期间健康的一路照常落盘
+    err = capsys.readouterr().err
+    assert ("on_stop_failed" in err and "capture_stopped" in err) if broken else err == ""

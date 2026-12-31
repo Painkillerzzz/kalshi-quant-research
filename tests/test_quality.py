@@ -14,10 +14,12 @@ from kqr.core.canonical import digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
 from kqr.external.capture import ObjectClient, capture_batch
 from kqr.ingest import backup as backup_module
+from kqr.ingest import evidence as evidence_module
 from kqr.ingest.backup import backup, restore
 from kqr.ingest.catalog import capture_series, verify_runs
+from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
-from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
+from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
 from kqr.standard.continuity import judge_frames, ordered
 from kqr.standard.quality import quality_report
 
@@ -584,7 +586,7 @@ def filled(tmp_path):
 def test_b3_b7_rebuild_twice_and_from_backup(filled, tmp_path):
     first = build(filled, plan(20))
     assert build(filled, plan(20)) == first
-    assert first["counts"] == {"definitions": 1, "trades": 0, "trade_conflicts": 0, "batches": 1}
+    assert first["counts"] == {"definitions": 1, "trades": 0, "trade_evidence": 0, "trade_conflicts": 0, "batches": 1}
     catalog = backup(filled, tmp_path / "bak")
     restore(catalog, tmp_path / "back")
     assert build(tmp_path / "back", plan(20)) == first
@@ -934,3 +936,89 @@ def test_g1_14_anomalies_are_counted_per_market_and_hour():
     assert r["other_frame_anomalies"] == {"SYN-X": [row(2, 1, 0)]}
     part = quality_report(tape.rows, plan(hour + 12, start=12))  # 第 11 秒的重复在时段之前，第 3612 秒恰在结束处
     assert part["markets"][M1]["frame_anomalies"] == [row(0, 1, 0)] and part["markets"][M2]["frame_anomalies"] == [row(1, 1, 0)]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("apart", [0, 3600])
+def test_g1_31_unnamed_and_blank_markets_share_one_bucket(swap, apart):
+    tape = opened(Tape(), 0)
+    bodies = [{}, {"market_ticker": ""}]
+    for i, body in enumerate(bodies[::-1] if swap else bodies):
+        for k in range(2 + i):
+            tape.frame(10 + i * apart + k, {"type": "ticker", "sid": 9, "seq": i + 1, "msg": body})
+    r = quality_report(tape.rows, plan(7200))
+    counts = [(x["hour_ns"] // (3600 * S), x["duplicates"]) for x in r["other_frame_anomalies"][""]]
+    assert counts == ([(0, 1), (1, 2)] if apart else [(0, 3)]) and set(r["other_frame_anomalies"]) == {""}
+
+
+def test_g1_14_damage_ends_at_the_next_record_in_any_order():
+    tape = opened(Tape(), 0, markets=(M1,))
+    for t, seq in ((10, 2), (30, 3), (50, 4)):
+        tape.delta(t, seq, M1)
+    spans = [(31, 40), (5, 8), (11, 12), (None, None)]
+    damages = [{"name": str(i), "start_ns": None if a is None else a * S, "end_ns": None if b is None else b * S} for i, (a, b) in enumerate(spans)]
+    r = quality_report(tape.rows, plan(50, markets=(M1,)), damages[:3])
+    assert [(a, b) for state, cause, a, b in seconds(r) if cause == "damaged_segment"] == [(5, 10), (11, 30), (31, 50)]
+    assert quality_report(tape.rows, plan(50, markets=(M1,)), damages)["markets"][M1]["time_ns"]["valid"] == 0
+
+
+def broken_segment(root, at):
+    """写一段后崩溃且中部损坏，再次打开时移入 damaged/。"""
+    s = SegmentStore(root, environment="synthetic")
+    for i in range(4):
+        s.append({"kind": "ws_event", "received_at_ns": at + i})
+    s.flush()
+    path = s._path
+    for x in (s._file, s.db, s._lock):
+        x.close()
+    lines = path.read_bytes().split(b"\n")
+    lines[2] = b"\0"
+    path.write_bytes(b"\n".join(lines))
+
+
+def one_segment(root, at):
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "ws_event", "received_at_ns": at})
+
+
+def test_g1_29_backup_boundary_excludes_damage_that_happens_later(tmp_path, monkeypatch):
+    """列出已封段之后、列出损坏段之前，录制器又封一段并留下一个损坏段。"""
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    broken_segment(root, 2)
+    one_segment(root, 10)
+    before = {p.name for p in (root / "damaged").iterdir()}
+    real, raced = evidence_module.SegmentReader, []
+
+    def racing(path):
+        reader = real(path)
+        reader.segments
+        if not raced:
+            raced.append(1)
+            one_segment(root, 20)
+            broken_segment(root, 21)
+            one_segment(root, 30)
+        return reader
+
+    monkeypatch.setattr(evidence_module, "SegmentReader", racing)
+    files = json.loads(backup(root, tmp_path / "b").read_text())["files"]
+    assert {k for k in files if k.startswith("damaged/")} == {f"damaged/{n}" for n in before} and sum(k.startswith("sealed/") for k in files) == 2
+    monkeypatch.undo()
+    restore(next((tmp_path / "b").glob("backup-*.json")), tmp_path / "r")
+    later = json.loads(backup(root, tmp_path / "b2").read_text())["files"]
+    assert sum(k.startswith("damaged/") for k in later) == 2 and sum(k.startswith("sealed/") for k in later) == 4
+
+
+def test_g1_29_damage_after_missing_segments_is_not_mistaken_for_a_race(tmp_path):
+    root = tmp_path / "d"
+    one_segment(root, 1)
+    one_segment(root, 2)
+    broken_segment(root, 3)
+    one_segment(root, 10)
+    for name in SegmentReader(root).segments[1:]:
+        (root / "sealed" / f"{name}.jsonl").unlink()
+    (root / "manifest.sqlite3").unlink()
+    with sqlite3.connect(root / "manifest.sqlite3") as db:
+        db.executescript(SCHEMA)
+    with pytest.raises(StoreFailed, match="其间的段缺失"):
+        verify_evidence(root)

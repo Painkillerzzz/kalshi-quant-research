@@ -61,6 +61,18 @@ class Evidence:
     unregistered: list[str]  # 已封但尚未登记的段：封段与登记之间中断，或列目录时刚封好。下次启动会接管
 
 
+def _beyond(root: Path, reader: SegmentReader, part: str, unregistered: set[str], following: int) -> set[str]:
+    """录制期间核对时，列出已封段之后才产生的接管与损坏文件，不属于本次快照。
+
+    文件名含其首个采集序号。序号越过最后一个已封段，说明中间还有段：目录里确有新段，是刚刚写入的；没有，则是段缺失。
+    """
+    limit = following + (part == "damaged")  # 损坏段的序号会被其后的段重新使用，恰在末尾时尚无后续，照常纳入
+    late = {n for n in unregistered if member_ok(f"{part}/{n}") and int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) >= limit}
+    if any(int(n.removesuffix(".jsonl").rsplit("-", 1)[1]) > following for n in late) and {p.stem for p in (root / "sealed").glob("*.jsonl")} == set(reader.segments):
+        raise StoreFailed(f"{part} 中的文件晚于最后一个已封段，其间的段缺失")
+    return late
+
+
 def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
     """返回本次快照应有的完整文件集合；缺一件即失败。
 
@@ -91,7 +103,7 @@ def verify_evidence(root: Path, manifest: Path | None = None) -> Evidence:
         present = {p.name for p in (root / part).iterdir()}
         if lost := sorted(set(known[part]) - present):
             raise StoreFailed(f"{part} 中登记的原文件缺失: {lost[0]}")
-        for name in sorted(present):
+        for name in sorted(present - _beyond(root, reader, part, present - set(known[part]), following)):
             if not member_ok(f"{part}/{name}"):
                 raise StoreFailed(f"{part} 中有不属于本系统的文件: {name[:40]}，请先移走")
             data = read_regular(root / part / name)

@@ -49,7 +49,7 @@ class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
     def __init__(self, store: SegmentStore, markets: list[str], *, port: int, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
-                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, clock=time.time_ns, subscription_id: str):
+                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, subscription_id: str):
         """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。"""
         if not isinstance(subscription_id, str) or not subscription_id.strip() or subscription_id != subscription_id.strip():
             raise ValueError("逻辑订阅标识须为非空白字符串，首尾不含空白")
@@ -59,7 +59,7 @@ class Recorder:
         self.store, self.markets, self.url, self.clock = store, markets, synthetic_url(port), clock
         self.flush_interval_s, self.ack_timeout_s, self.snapshot_timeout_s = flush_interval_s, ack_timeout_s, snapshot_timeout_s
         self.max_snapshot_requests, self.max_protocol_failures = max_snapshot_requests, max_protocol_failures
-        self.snapshot_interval_s = snapshot_interval_s
+        self.snapshot_interval_s, self.close_timeout_s = snapshot_interval_s, close_timeout_s
         self.records_per_segment, self.base_delay_s, self.max_delay_s = records_per_segment, base_delay_s, max_delay_s
         self.state = Continuity(markets, clock())
         self._since_seal = 0
@@ -90,7 +90,7 @@ class Recorder:
             self._recovered = False
             ended = None
             try:
-                async with _NoRedirect(self.url, proxy=None, max_size=32 * 2**20, open_timeout=10) as ws:
+                async with _NoRedirect(self.url, proxy=None, max_size=32 * 2**20, open_timeout=10, close_timeout=self.close_timeout_s) as ws:
                     ended = await self._session(ws)
             except (OSError, WebSocketException, TimeoutError):
                 pass  # 断线原因已记入 ws_close；建连失败时缺口本来就开着
@@ -228,7 +228,8 @@ def _announce(name: str, error: BaseException) -> None:
 async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, port: int, max_connections: int | None = None, on_stop: Callable[[str, BaseException], None] = _announce, **options) -> None:
     """多路录制入口。jobs 为 (逻辑订阅标识, 市场)；同一任务重启须沿用标识，冗余录制须另起标识。
 
-    任一路停采不影响其余各路：停采当时即调用 on_stop(标识, 原因)，不等其余各路；全部结束后再报错。
+    任一路停采不影响其余各路：停采后即在独立线程中调用 on_stop(标识, 原因)，不等其余各路；全部结束后再报错。
+    停采到回调之间有关闭握手（至多 close_timeout_s）与一次封段。回调阻塞不影响录制；回调抛错写入标准错误，原始故障照常保留。
     """
     names = [name for name, _ in jobs]
     if len(set(names)) != len(names):
@@ -239,7 +240,11 @@ async def record_all(store: SegmentStore, jobs: list[tuple[str, list[str]]], *, 
         try:
             await recorder.run(max_connections=max_connections)
         except Exception as e:  # 取消不是停采
-            on_stop(name, e)
+            try:
+                await asyncio.to_thread(on_stop, name, e)
+            except Exception as failed:
+                _announce(name, e)
+                print(json.dumps({"alert": "on_stop_failed", "subscription_id": name, "reason": f"{type(failed).__name__}: {failed}"}, ensure_ascii=False), file=sys.stderr, flush=True)
             raise
 
     results = await asyncio.gather(*(watched(n, r) for n, r in zip(names, recorders)), return_exceptions=True)
