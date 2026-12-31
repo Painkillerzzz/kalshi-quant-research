@@ -240,9 +240,9 @@ def test_失效后有来源时间的恢复早于失效起点时只认收到时�
 
 def test_来源给出的最早时刻优先于段内推断():
     """断档在段外：段内只剩快照与来源时间倒退的增量。"""
-    rows = [ev(3, None, book((5000, 100)), seen=1200, earliest_ns=1200 * MS), ev(4, 500, book((5000, 90)), seen=1210, earliest_ns=1200 * MS)]
+    rows = [ev(3, None, book((5000, 100)), seen=1200, earliest_ns=1200 * MS, settled_ns=1200 * MS + 1), ev(4, 500, book((5000, 90)), seen=1210, earliest_ns=1200 * MS, settled_ns=1200 * MS + 1)]
     assert filled(run(rows)[0]) == [0]
-    assert filled(run([replace(e, earliest_ns=None) for e in rows])[0]) == [90]
+    assert filled(run([replace(e, earliest_ns=None, settled_ns=None) for e in rows])[0]) == [90]
 
 
 def test_首份快照的生效不晚于其后第一条增量的来源时间():
@@ -398,7 +398,7 @@ def test_不同进程与散列种子得到相同结果():
 
 def test_盘口变化转为交易所线事件():
     """盘口模块的 BookChange：book 为空即断档，cause 为原因。"""
-    row = lambda **kw: SimpleNamespace(**{"exchange_precision_ns": MS, "cause": None, "earliest_ns": None, **kw})  # noqa: E731
+    row = lambda **kw: SimpleNamespace(**{"exchange_precision_ns": MS, "cause": None, "earliest_ns": None, "settled_ns": None, **kw})  # noqa: E731
     changes = [row(seq=1, book=book((5000, 3)), exchange_at_ns=None, available_at_ns=9 * MS, evidence_id="a"),
                row(seq=2, book=None, cause="connection_closed", exchange_at_ns=20 * MS, available_at_ns=30 * MS, evidence_id="b")]  # fmt: skip
     a, b = book_events(MARKET, changes)

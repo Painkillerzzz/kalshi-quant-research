@@ -562,7 +562,7 @@ def test_windows_tile_the_whole_line_and_replay_to_the_same_depth(store, seed):
     s, end = store(t), 10**6 * S
     every = list(s.exchange_changes(M1, -S, end))
     whole = placed(every)
-    assert [*map(times, whole)] == [*map(times, placed([replace(c, earliest_ns=None) for c in every]))]  # 与回放自己按全段推出的一致
+    assert [*map(times, whole)] == [*map(times, placed([replace(c, earliest_ns=None, settled_ns=None) for c in every]))]  # 与回放自己按全段推出的一致
     assert sum(b.exchange_at_ns < a.exchange_at_ns for a, b in zip(every, every[1:]) if a.exchange_at_ns and b.exchange_at_ns) > 2
     starts = sorted(p.earliest_ns for p in whole)
     for cut in r.sample(starts, 8) + [(a + b) // 2 for a, b in r.sample([*zip(starts, starts[1:])], 8)]:
@@ -570,9 +570,7 @@ def test_windows_tile_the_whole_line_and_replay_to_the_same_depth(store, seed):
         assert before + after == every
         assert len(before) == sum(x < cut for x in starts)
         assert [p for p in map(times, whole) if p[1] >= cut] == [*map(times, placed(after))]  # 只回放窗口，时刻与全段相同
-        early = placed(before)  # 看不到窗外的后续，至多更晚确定，绝不提前用到深度
-        for at in [p.settled_ns for p in whole] + [cut]:
-            assert depth_at(early, at) <= depth_at(whole, at)
+        assert [p for p in map(times, whole) if p[1] < cut] == [*map(times, placed(before))]
 
 
 @pytest.mark.parametrize("seed", range(3))

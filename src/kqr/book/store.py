@@ -6,7 +6,7 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
 from kqr.book.types import Book, BookChange, PublicTrade
+from kqr.core.bounds import Seen, bounds
 from kqr.core.canonical import digest
 from kqr.core.visibility import Answer, _instant
 
@@ -117,32 +118,6 @@ def crossed(book: Book) -> bool:
     return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
 
 
-def earliest(line: Iterable[BookChange]) -> list[int]:
-    """每条变化最早可能发生的时刻，按次序不减。须由全序列推出：窗口内看不到前面的下限。
-
-    与回放 exchange_line 的 earliest_ns 同义：来源时间早于前一条的，随前一条；没有来源时间的快照紧随前一条，
-    此前无簿或已失效的，取自身收到时刻与其后来源时间的最小值；
-    这个最小值若早于断档被发现的时刻，与次序矛盾，只认自身收到的时刻。失效后来源时间早于失效起点的恢复，同样只认收到时刻。
-    """
-    rows = [(c.available_at_ns if c.exchange_at_ns is None else c.exchange_at_ns, c.exchange_at_ns is None, c.available_at_ns if c.book is None else None, c.available_at_ns, c.exchange_precision_ns) for c in line]
-    out, known = [], None
-    for at, *_ in reversed(rows):
-        known = at if known is None else min(known, at)
-        out.append(known)
-    out.reverse()
-    blind, noticed = True, None
-    for i, (at, untimed, broken, seen, width) in enumerate(rows):
-        if not untimed:
-            low = seen if noticed is not None and at + width <= out[i - 1] else at
-        elif blind:
-            low = out[i] if noticed is None or out[i] >= noticed else seen
-        else:
-            low = out[i - 1]
-        out[i] = max(low, out[i - 1]) if i else low
-        blind, noticed = broken is not None, broken
-    return out
-
-
 def _window(start_ns: int, end_ns: int) -> None:
     _instant(start_ns, "窗口起点")
     _instant(end_ns, "窗口终点")
@@ -164,7 +139,7 @@ class BookStore:
         except (OSError, ValueError, KeyError) as e:
             raise StoreInvalid(f"标准层缺失或不可读：{type(e).__name__}: {e}") from None
         self.environment = self.manifest["environment"]
-        self._books, self._proofs, self._trades, self._floors, self._disputes = {}, {}, {}, {}, None
+        self._books, self._proofs, self._trades, self._spans, self._disputes = {}, {}, {}, {}, None
 
     # ---- 查询 ----
 
@@ -191,12 +166,13 @@ class BookStore:
         return self._exchange_changes(market, start_ns, end_ns)
 
     def _exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
-        if market not in self._floors:
-            self._floors[market] = earliest(self._line(market))
-        floors = self._floors[market]
-        for c in islice(self._line(market), bisect_left(floors, end_ns)):
-            if floors[c.seq] >= start_ns:
-                yield replace(c, earliest_ns=floors[c.seq])
+        if market not in self._spans:
+            self._spans[market] = bounds(Seen(c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, "book" if c.book else "invalid") for c in self._line(market))
+        spans = self._spans[market]
+        for c in islice(self._line(market), bisect_left(spans, end_ns, key=lambda x: x[0])):
+            first, settled = spans[c.seq]
+            if first >= start_ns:
+                yield replace(c, earliest_ns=first, settled_ns=settled)
 
     def _line(self, market: str) -> Iterator[BookChange]:
         if lanes := self._lanes(market):
