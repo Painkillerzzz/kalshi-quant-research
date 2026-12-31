@@ -31,6 +31,15 @@ class _Seen:
     against: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _Dispute:
+    """同一帧键出现不同内容。只有来源时刻晚于双方的目录页才能证明已覆盖争议，解除停用。"""
+
+    seen: _Seen
+    evidence_id: str
+    until_ns: int  # 争议双方发出时刻的较晚者
+
+
 @dataclass
 class _Market:
     """某个合约目前已知的来源字段。patches 为尚未被目录页追上的帧：(发出时刻, 字段)。"""
@@ -39,7 +48,6 @@ class _Market:
     updated_ns: int
     seen_ns: int
     patches: list[tuple[int, dict]]
-    conflict: _Seen | None = None  # 生命周期帧自相矛盾，只有新的目录页能解除
 
     @property
     def current(self) -> dict:
@@ -53,7 +61,11 @@ class ContractTable:
     """records 顺序不限。definitions、observations、templates 是标准层各表的内容；rejected 为整条隔离的原始记录。"""
 
     def __init__(self, records: Iterable[dict], approvals: Iterable[Approval] = APPROVALS, *, fees: FeeQuery | None = None):
-        self._fees, self._approved = fees, {(a.environment, a.series_ticker, a.template_fingerprint): a for a in approvals}
+        approvals = tuple(approvals)
+        self._fees, self._approved = fees, {(a.environment, a.series_ticker, a.template_fingerprint, a.terms_sha256): a for a in approvals}
+        if len(self._approved) != len(approvals):
+            raise ValueError("映射登记重复")
+        self._reviewed = {k[:3] for k, a in self._approved.items() if a.status == "mapped"}  # 至少有一份条款下获批的指纹
         self.definitions: dict[str, ContractDefinition] = {}
         self.observations: list[dict] = []
         self.rejected: list[dict] = []
@@ -61,7 +73,8 @@ class ContractTable:
         self._series: dict[tuple, dict] = {}  # (环境, 系列) → 结算源与条款地址
         self._terms: dict[tuple, str] = {}  # (环境, 地址) → 摘要
         self._markets: dict[tuple, _Market] = {}
-        self._frames: dict[tuple, tuple[str, str, str]] = {}  # 帧键 → (摘要, 引用, 合约)
+        self._frames: dict[tuple, tuple[str, str, str, int]] = {}  # 帧键 → (摘要, 引用, 合约, 发出时刻)
+        self._disputes: dict[tuple, _Dispute] = {}
         self._facts: list[Fact] = []
         kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
         for r in kept:
@@ -76,7 +89,7 @@ class ContractTable:
     # ---- 查询 ----
 
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
-        """龄期从最后一次看到该市场起算。规则模板未经批准时原因为 needs_mapping，detail 为其指纹。"""
+        """龄期从最后一次看到该市场起算。规则模板未经批准时原因为 needs_mapping，detail 为其指纹；指纹已批准而条款文件变了时，detail 为 terms: 加新摘要。"""
         a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
         if not a.ok:
             return a
@@ -145,6 +158,8 @@ class ContractTable:
         m = self._markets.get((env, ticker))
         patches = [p for p in m.patches if p[0] > updated] if m else []
         self._markets[env, ticker] = m = _Market(row, updated, now, patches)
+        if (d := self._disputes.get((env, ticker))) and updated > d.until_ns:
+            del self._disputes[env, ticker]
         self._emit(rec, env, ticker, m)
 
     def _frame(self, rec: dict) -> None:
@@ -158,35 +173,42 @@ class ContractTable:
         if not isinstance(body, dict) or not isinstance(ticker := body.get("market_ticker"), str) or not ticker:
             raise _Unreadable("unreadable_frame")
         env, key = rec["environment"], (rec["environment"], rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
+        sent = msg.get("sending_ts_ms")
+        sent = sent * 10**6 if type(sent) is int else rec["received_at_ns"]
         if key in self._frames:
-            sha, first_ref, first_ticker = self._frames[key]
+            sha, first_ref, first_ticker, first_sent = self._frames[key]
             if sha != rec["raw_sha256"]:
                 for t in {first_ticker, ticker}:
-                    self._distrust(rec, env, t, first_ref)
+                    self._distrust(rec, env, t, first_ref, max(sent, first_sent))
             return
         patch = _patch(body)
         m = self._markets.get((env, ticker))
         if patch is not None and m is None:
             self.rejected.append({"raw_ref": rec["raw_ref"], "reason": "no_definition_yet"})
-        sent = msg.get("sending_ts_ms")
         if patch is not None and m is not None:
-            sent = sent * 10**6 if type(sent) is int else rec["received_at_ns"]
             if sent > m.updated_ns:  # 迟到的旧帧不能覆盖更新的目录页
                 m.patches.append((sent, patch))
                 m.seen_ns = rec["received_at_ns"]
                 self._emit(rec, env, ticker, m)
-        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], ticker)
+        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], ticker, sent)
 
-    def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str) -> None:
-        """同一帧键出现不同内容：双方都不能作证。从看到矛盾起停用，直到下一次目录页给出定义。"""
-        if (m := self._markets.get((env, ticker))) is not None and m.conflict is None:
-            m.conflict = _Seen(None, "conflict", "lifecycle_frame", (first_ref,))
-            self._facts.append(Fact((env, "contract", ticker), _order(rec), m.conflict, rec["raw_ref"], rec["received_at_ns"], "V1", m.seen_ns))
+    def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str, until: int) -> None:
+        """双方都不能作证。从看到矛盾起停用；尚无目录页时先记下，免得随后到达的旧页被当真。"""
+        m = self._markets.get((env, ticker))
+        if m and m.updated_ns > until:
+            return  # 已有晚于双方的目录页
+        if d := self._disputes.get((env, ticker)):
+            self._disputes[env, ticker] = replace(d, until_ns=max(d.until_ns, until))
+            return
+        self._disputes[env, ticker] = _Dispute(_Seen(None, "conflict", "lifecycle_frame", (first_ref,)), rec["raw_ref"], until)
+        if m:
+            self._emit(rec, env, ticker, m)
 
     def _emit(self, rec: dict, env: str, ticker: str, m: _Market) -> None:
-        if m.conflict:
-            return
         now = rec["received_at_ns"]
+        if d := self._disputes.get((env, ticker)):
+            self._facts.append(Fact((env, "contract", ticker), _order(rec), d.seen, d.evidence_id, now, "V1", m.seen_ns))
+            return
         seen, definition = self._judge(env, m.current, now)
         if definition:
             self._observe(rec, definition, "V1")
@@ -204,7 +226,7 @@ class ContractTable:
             d = self._define(env, row, t, series["contract_terms_url"], terms, now)
         except DefinitionInvalid as e:
             return _Seen(None, "unsupported", str(e)), None
-        a = self._approved.get((env, d.series_ticker, t.fingerprint))
+        a = self._approved.get((env, d.series_ticker, t.fingerprint, terms))
         mapped = a is not None and a.status == "mapped"
         if mapped:
             _agree(a, t)
@@ -213,7 +235,7 @@ class ContractTable:
             "mapping_status": a.status if a and a.status != "proposed" else "needs_mapping",
         }  # fmt: skip
         if not mapped:
-            return _Seen(None, "needs_mapping", t.fingerprint), d
+            return _Seen(None, "needs_mapping", f"terms:{terms}" if (env, d.series_ticker, t.fingerprint) in self._reviewed else t.fingerprint), d
         return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day)), d
 
     def _define(self, env: str, row: dict, t: Template, url: str, terms: str, now: int) -> ContractDefinition:
