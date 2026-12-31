@@ -2,12 +2,15 @@
 
 import copy
 import dataclasses
+import random
+from collections import Counter
 
 import pytest
 
 from kqr.book.types import Book, PublicTrade
 from kqr.ledger.types import CancelRequested, Fill, Intent, MarketRef, OrderClosed
 from kqr.replay.api import Event, Kind, Submission, Tier
+from kqr.replay.timeline import by_stream, exchange_line
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import FillModel, PriceGrid
 from kqr.sim.venue import NO_FILL, MarketRules, SimVenue
@@ -279,6 +282,103 @@ def test_公开成交触及挂单价时标记_大宗不计(price, block, marked)
     v.on_submission(order(tif="gtc"), 5)
     v.on_event(event(Kind.TRADE, 6, PublicTrade("t", T, price, 10, "no", block, 0, 6, "x")), 6)
     assert v.record("o1").maker_unmodeled is marked
+
+
+# 行情的来源时间只到毫秒：可能发生在挂单终结之前，却在其后才处理
+
+def late(kind, exchange_ns, at_ns, price=5500, stream="s"):
+    payload = {Kind.TRADE: PublicTrade("t", T, price, 10, "no", False, 0, at_ns, "x"), Kind.BOOK: book(at_ns, asks=((price, 900),)).payload}.get(kind)
+    return Event(stream, at_ns, kind, E, exchange_ns, 10, at_ns, Tier.V1, f"ev-{at_ns}", payload)
+
+
+def ended(how):
+    """三种终结：撤单在 50 到达；有效期末刻为 50；收盘为 51。挂单最后有效的时刻都是 50。"""
+    v = ready(gtc="rest", rules=lambda t, at: dataclasses.replace(RULES, close_ns=51) if how == "close" else RULES)
+    v.on_submission(order(tif="gtc", until=50 if how == "expire" else 900), 5)
+    v.on_event(event(Kind.TRADE, 20, PublicTrade("q", T, 6000, 10, "no", False, 0, 20, "x")), 20)
+    v.on_submission(cancel() if how == "cancel" else cancel("none"), 50 if how == "cancel" else 51)
+    assert v.record("o1").open_e2 == 0 and not v.record("o1").maker_unmodeled
+    return v
+
+
+@pytest.mark.parametrize("how", ["cancel", "expire", "close"])
+@pytest.mark.parametrize("kind,exchange_ns,price,marked", [
+    (Kind.TRADE, 50, 5500, True), (Kind.TRADE, 51, 5500, False), (Kind.TRADE, 50, 5600, False),
+    (Kind.BOOK, 50, 5500, True), (Kind.BOOK, 51, 5500, False), (Kind.BOOK, 50, 5600, False),
+    (Kind.BOOK_INVALID, 50, None, True), (Kind.BOOK_INVALID, 51, None, False),
+    (Kind.BOOK, None, 5500, True),
+])
+def test_终结之后才处理的行情_可能早于终结且触及限价则标记(how, kind, exchange_ns, price, marked):
+    v = ended(how)
+    before = v.record("o1")
+    assert v.on_event(late(kind, exchange_ns, 60, price), 60) == ()
+    assert v.record("o1") == dataclasses.replace(before, maker_unmodeled=marked)
+
+
+# PM 审核 G4-SIM-12：没有来源时间的，只有同源前一条的来源时间能证明它不会更早；处理时刻与别的来源都不能
+
+@pytest.mark.parametrize("before,marked", [
+    ([(Kind.BOOK, 40, 55, "s"), (Kind.TRADE, 58, 60, "trades")], True),  # 同源前一条的区间跨过撤单，异源成交夹在中间
+    ([(Kind.BOOK, 40, 55, "s")], True),
+    ([(Kind.BOOK, 40, 55, "s"), (Kind.BOOK, None, 57, "s")], True),  # 接连没有来源时间，下界仍是 40
+    ([(Kind.TRADE, 58, 60, "trades")], True),  # 本来源在撤单后没有任何证据
+    ([(Kind.BOOK, 55, 60, "s")], False),
+    ([(Kind.BOOK_INVALID, 55, 60, "s")], False),  # 断档始于撤单之后，恢复用的快照只会更晚
+    ([(Kind.BOOK, 55, 60, "s"), (Kind.TRADE, 40, 62, "trades")], False),  # 异源较早的来源时间也不能拉低
+])
+def test_没有来源时间的行情_按同源前一条的来源时间判断(before, marked):
+    v = ended("cancel")
+    for kind, exchange_ns, at_ns, stream in before:
+        assert v.on_event(late(kind, exchange_ns, at_ns, 6000, stream), at_ns) == ()
+    was = v.record("o1")
+    assert not was.maker_unmodeled
+    assert v.on_event(late(Kind.BOOK, None, 80), 80) == ()
+    assert v.record("o1") == dataclasses.replace(was, maker_unmodeled=marked)
+
+
+def test_来源首条就没有来源时间_无从证明则标记():
+    v = ended("cancel")
+    v.on_event(late(Kind.BOOK, None, 80, stream="other"), 80)
+    assert v.record("o1").maker_unmodeled
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_凡调度器认为可能早于终结且触及限价的行情_都已标记_成交与预留不变(reverse):
+    """独立判据取自调度器的 Placed.earliest_ns，两种同刻次序、两路来源、随机缺来源时间与断档。"""
+    marks = Counter()
+    for seed in range(400):
+        rng, events = random.Random(seed), []
+        for stream in ("book", "trades"):
+            t = 0
+            for n in range(6):
+                t += rng.randrange(4, 25)
+                kind = Kind.TRADE if stream == "trades" else rng.choice([Kind.BOOK] * 7 + [Kind.BOOK_INVALID])
+                e = late(kind, None if rng.random() < .4 else t, t + rng.randrange(5, 30), rng.choice([5500] + [6000] * 7), stream)
+                events.append(dataclasses.replace(e, source_seq=n, exchange_precision_ns=rng.choice([1, 10, 30])))
+        line = exchange_line(by_stream(events), reverse, Counter())
+        stop = rng.randrange(20, 90)
+        v = SimVenue(data_environment="synthetic", rules=lambda t, at: RULES, grade=lambda t, at: Grade.C, gtc="rest")
+        v.on_event(event(Kind.BOOK, 0, book(0, asks=((6000, 900),)).payload), 0)
+        reports = list(v.on_submission(order(tif="gtc"), 1))
+        for p in line:
+            if p.settled_ns <= stop:
+                reports += v.on_event(p.event, p.settled_ns)
+        reports += v.on_submission(cancel(), stop)
+        assert kinds(reports) == ["accepted", "rested", "closed"] and closed(reports) == ("cancelled", 0)
+        was = v.record("o1")
+        for p in line:
+            if p.settled_ns > stop:
+                assert v.on_event(p.event, p.settled_ns) == ()
+        now = v.record("o1")
+        assert dataclasses.replace(now, maker_unmodeled=was.maker_unmodeled) == was
+        possible = any(p.earliest_ns <= stop and p.settled_ns > stop and (p.event.kind is Kind.BOOK_INVALID or touches(p.event)) for p in line)
+        assert now.maker_unmodeled or not possible, seed
+        marks[was.maker_unmodeled, now.maker_unmodeled] += 1
+    assert min(marks[False, True], marks[False, False]) > 10, marks
+
+
+def touches(e):
+    return (e.payload.yes_price_e4 if e.kind is Kind.TRADE else e.payload.asks[0][0]) <= 5500
 
 
 @pytest.mark.parametrize("steps,reason,cause", [

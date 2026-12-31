@@ -128,6 +128,15 @@ def test_bad_ranges_are_refused_before_any_request(tmp_path, keys, capsys, args)
     assert seen == [] and not (tmp_path / "h").exists() and "回补中止" in capsys.readouterr().err
 
 
+def test_the_largest_range_is_accepted_and_one_more_hour_is_refused_without_any_request(tmp_path, run):
+    """范围全在未来，恰好上限时也无须请求，只看是否接受。"""
+    d, source, most = tmp_path / "h", Source(), 4096 * 24
+    assert run(source, *span(30, 30 + most + 1), "--data-dir", d) == 1
+    assert source.asked == [] and not d.exists()
+    assert run(source, *span(30, 30 + most), "--data-dir", d) == 0
+    assert source.asked == [] and states(d)[0] == {"not_mature": most}
+
+
 @pytest.mark.parametrize(("first", "last"), [("2030-01-01T05:30:00+05:30", "2030-01-01T07:30:00+05:30"), ("2029-12-31T19:00:00-05:00", "2030-01-01T02:00:00.000Z")])
 def test_equivalent_whole_hours_in_other_zones_are_half_open(tmp_path, run, first, last):
     source = Source()
@@ -208,6 +217,21 @@ def test_report_accounts_for_every_planned_hour(tmp_path, run):
     source.answers.clear()
     assert run(source, *span(24, 29), "--data-dir", d) == 0
     assert states(d)[0] == {"ok": 5, "not_mature": 3}  # 重试成功只计一次
+
+
+def test_the_same_plan_completes_once_its_last_hours_have_matured(tmp_path, run, monkeypatch):
+    d, source, plan = tmp_path / "h", Source(), span(27, 31)
+    assert run(source, *plan, "--data-dir", d) == 0
+    assert states(d)[0] == {"ok": 2, "not_mature": 2}
+    monkeypatch.setattr("kqr.external.cfbench_history.now_s", lambda: NOW + HOUR)
+    source.answers[START + 29 * HOUR] = (404, {}, {})
+    assert run(source, *plan, "--data-dir", d) == 1
+    assert states(d)[0] == {"ok": 2, "failed": 1, "not_mature": 1}
+    monkeypatch.setattr("kqr.external.cfbench_history.now_s", lambda: NOW + 2 * HOUR)
+    source.answers.clear()
+    assert run(source, *plan, "--data-dir", d) == 0
+    assert states(d)[0] == {"ok": 4}
+    assert source.asked == [START + h * HOUR for h in (27, 28, 29, 29, 30)]
 
 
 def test_an_aborted_run_leaves_its_tail_on_record_until_completed(tmp_path, run):

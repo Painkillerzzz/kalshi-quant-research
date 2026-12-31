@@ -7,7 +7,7 @@
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from copy import copy
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from enum import Enum
 from math import isfinite
@@ -72,6 +72,7 @@ class Answer:
     tier: str | None = None
     detail: str | None = None  # 原因的补充说明，同样只能来自当时可见的信息
     related_evidence: tuple[str, ...] = ()  # 冲突时，evidence_id 是首个触发冲突的证据，此处是与之矛盾的先到证据
+    age_from_ns: int | None = field(default=None, compare=False)  # 龄期从这一刻起算，供使用方自行复核；来源未给出则为空
 
     def __post_init__(self):
         if self.reason is not None and (self.reason not in REASONS or self.value is not None):
@@ -169,7 +170,7 @@ def _answer(line: tuple[list[int], list[_Step]] | None, t: int, max_age_ns: int 
     if step.against:
         return Answer(None, "conflict", f.evidence_id, f.available_at_ns, f.tier, related_evidence=(step.against.evidence_id,))
     stale = max_age_ns is not None and t - f.age_from_ns > max_age_ns
-    return Answer(None if stale else f.value, "stale" if stale else None, f.evidence_id, f.available_at_ns, f.tier)
+    return Answer(None if stale else f.value, "stale" if stale else None, f.evidence_id, f.available_at_ns, f.tier, age_from_ns=f.age_from_ns)
 
 
 def _timeline(rows: list[Fact]) -> tuple[list[int], list[_Step]]:

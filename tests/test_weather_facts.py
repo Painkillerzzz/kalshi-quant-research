@@ -294,6 +294,26 @@ def test_climate_reports_need_both_listing_and_body():
     assert [x["reason"] for x in f.audit] == ["empty", "unlisted"]
 
 
+@pytest.mark.parametrize("where, issued", [("OTH", "2030-01-01T06:20:00+00:00"), ("TST", "2030-01-01T05:20:00+00:00")], ids=["另一地点", "另一签发时刻"])
+@pytest.mark.parametrize("before_body", [False, True], ids=["正文之后", "正文之前"])
+def test_a_product_listed_twice_with_different_details_is_a_traceable_conflict(where, issued, before_body):
+    tape, first = Tape(), "2030-01-01T06:20:00+00:00"
+    show = lambda f, t, loc="TST": [(i, a.reason or a.value.text) for i, a in f.climate_as_of("synthetic", loc, at(t))]  # noqa: E731
+    tape.text(weather.LISTING_PATH.format("TST"), {"@graph": [{"id": P1, "issuanceTime": first}]}, at("06:30"))
+    tape.text(weather.PRODUCT_PATH.format(P1), product(P1, first, "MAX 50"), at("06:40"))
+    past = show(tape.facts(), "06:59")
+    again = tape.text(weather.LISTING_PATH.format(where), {"@graph": [{"id": P1, "issuanceTime": issued}]}, at("06:35" if before_body else "07:00"))
+    tape.text(weather.LISTING_PATH.format("TST"), {"@graph": [{"id": P1, "issuanceTime": first}]}, at("07:30"))
+    tape.text(weather.PRODUCT_PATH.format(P1), product(P1, first, "MAX 51"), at("08:00"))
+    f = tape.facts()
+    assert past == [(at("06:20"), "MAX 50")] and (before_body or show(f, "06:59") == past)
+    assert show(f, "06:59" if before_body else "07:00") == show(f, "23:00") == [(at("06:20"), "conflict")]  # 之后的修订也不能解除
+    assert show(f, "23:00", "OTH") == []
+    (_, a), = f.climate_as_of("synthetic", "TST", at("23:00"))
+    assert again["raw_ref"] in (a.evidence_id, *a.related_evidence)
+    assert [(x["subject"], x["reason"], x["evidence"]) for x in f.audit] == [(P1, "listing_conflict", ("t:0", again["raw_ref"]))]
+
+
 # ---- 不变量 ----
 
 
