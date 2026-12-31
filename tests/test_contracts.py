@@ -1,0 +1,540 @@
+"""合约定义的版本与按时点查询。全部为合成数据。"""
+
+import json
+import random
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+from test_rules import btc, high
+
+from kqr.catalog.contracts import ContractTable, as_row
+from kqr.catalog.mappings import APPROVALS, Approval
+from kqr.catalog.rules import template
+from kqr.catalog.types import AverageRule, DailyHighRule, PriceRange
+from kqr.core.canonical import loads, utc_ns
+
+ENV = "synthetic"
+T0 = utc_ns("2030-01-01T14:00:00Z")
+S = 10**9
+TERMS = "https://assets.kalshi.com/contract_terms/SYN.pdf"
+GRID = [{"start": "0.0000", "end": "0.1000", "step": "0.0010"}, {"start": "0.1000", "end": "1.0000", "step": "0.0100"}]
+AVERAGE = AverageRule("syn-avg", "B1", "BRTI", 60, 2, "unverified", "unverified", "no", "Synthetic Index")
+HIGH = DailyHighRule("syn-high", "W3", "CLITST", "KTST", -5 * 3600, "degF", "assumed_local_standard", "inferred", "Synthetic Weather")
+BTC = btc()["ticker"]
+
+
+def common(row, **kw):
+    return {**row, "exchange_index": 2, "can_close_early": True, "latest_expiration_time": "2030-01-08T15:00:00Z", "settlement_timer_seconds": 1, "price_ranges": GRID,
+            "updated_time": "2030-01-01T13:00:00Z", "status": "active", "volume_fp": "1.00", "result": "", **kw}  # fmt: skip
+
+
+def series_body(name, source, **kw):
+    return {"series": {"ticker": name, "settlement_sources": [{"name": source}], "contract_terms_url": TERMS, **kw}}
+
+
+class Tape:
+    """at 为距 T0 的秒数。"""
+
+    def __init__(self, reference=True):
+        self.rows = []
+        if reference:
+            self.reference(-60)
+
+    def add(self, at, kind, **kw):
+        n = len(self.rows)
+        self.rows.append({"kind": kind, "environment": ENV, "received_at_ns": T0 + int(at * S), "ingest_seq": n, "raw_ref": f"t:{n:03}", **kw})
+        return f"t:{n:03}"
+
+    def page(self, at, path, body, **params):
+        return self.add(at, "rest_page", path=path, params=params, raw=json.dumps(body, default=float))
+
+    def reference(self, at, terms="a" * 64):
+        self.page(at, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+        self.page(at, "/series/SYNHIGH", series_body("SYNHIGH", "Synthetic Weather"))
+        self.terms(at, terms)
+
+    def terms(self, at, sha):
+        return self.add(at, "contract_terms", url=TERMS, blob_sha256=sha, size_bytes=1)
+
+    def markets(self, at, *rows, path="/markets", series="SYNBTC"):
+        return self.page(at, path, {"markets": list(rows), "cursor": ""}, series_ticker=series)
+
+    def frame(self, at, event, sent=None, seq=1, conn="c1", ticker=BTC, **msg):
+        sent = at if sent is None else sent
+        body = {"type": "market_lifecycle_v2", "sid": 3, "seq": seq, "sending_ts_ms": (T0 + int(sent * S)) // 10**6, "msg": {"market_ticker": ticker, "event_type": event, **msg}}
+        raw = json.dumps(body)
+        return self.add(at, "ws_frame", raw=raw, raw_sha256=str(hash(raw)), connection_instance_id=conn)
+
+
+def approve(fingerprint, rule, status="mapped", series="SYNBTC", env=ENV, terms="a" * 64):
+    return Approval(env, series, fingerprint, terms, rule, status, "test")
+
+
+def approvals(terms="a"):
+    syn = [(btc(), "SYNBTC", "Synthetic Index", AVERAGE)] + [(high(kind=k), "SYNHIGH", "Synthetic Weather", HIGH) for k in ("less", "greater", "between")]
+    return [approve(template(m, series_body(s, src)["series"]).fingerprint, rule, series=s, terms=x * 64) for m, s, src, rule in syn for x in terms]
+
+
+def table(rows, **kw):
+    return ContractTable(rows, kw.pop("approvals", approvals()), **kw)
+
+
+def ask(t, at, ticker=BTC, **kw):
+    return t.contract_as_of(ENV, ticker, T0 + int(at * S), max_age_ns=kw.pop("max_age_ns", None), **kw)
+
+
+def strike(a):
+    return a.value.definition.floor_strike if a.ok else a.reason
+
+
+def pending(**kw):
+    return common(btc(), **kw)
+
+
+def known(value="60000.0", **kw):
+    return common(btc(strike_type="greater_or_equal", floor_strike=Decimal(value)), **{"updated_time": "2030-01-01T14:45:00.6Z", **kw})
+
+
+# ---- 按时点 ----
+
+
+def test_target_price_is_unknown_until_it_was_actually_received():
+    t = Tape()
+    t.markets(0, pending())
+    t.markets(2701, known())
+    c = table(t.rows)
+    assert [strike(ask(c, at)) for at in (-1, 0, 2700.9, 2701)] == ["not_yet_available", None, None, "60000"]
+    before, after = ask(c, 0).value, ask(c, 2701).value
+    assert (before.definition.strike_status, before.definition.strike_type, before.comparison) == ("pending", None, "greater_or_equal")
+    assert (after.definition.strike_status, after.rule, after.market_day, after.definition.strike_unit) == ("known", AVERAGE, None, "USD")
+    assert after.definition.price_ranges[0] == PriceRange(0, 1000, 10) and after.definition.exchange_index == 2
+
+
+def test_labels_and_volatile_fields_never_reach_the_definition():
+    t = Tape()
+    t.markets(0, known())
+    t.markets(10, known(result="yes", expiration_value="60001.00", settlement_value_dollars="1.0000", status="finalized", volume_fp="999.00", open_interest_fp="5.00"))
+    c = table(t.rows)
+    assert len(c.definitions) == 1 and ask(c, 0).value == ask(c, 10).value
+
+
+def test_returning_to_an_earlier_definition_adds_an_observation_not_a_version():
+    t = Tape()
+    for at, close in ((0, "15:00"), (60, "14:55"), (120, "15:00")):
+        t.markets(at, known(close_time=f"2030-01-01T{close}:00Z", updated_time=f"2030-01-01T13:{at // 60:02}:00Z"))
+    c = table(t.rows)
+    assert [(ask(c, at).value.definition.close_time_ns - T0) // S for at in (0, 60, 120)] == [3600, 3300, 3600]
+    assert len(c.definitions) == 2 and len(c.observations) == 3
+
+
+def test_age_is_measured_from_the_last_market_observation():
+    t = Tape()
+    t.markets(0, known())
+    t.terms(50, "b" * 64)
+    c = table(t.rows, approvals=approvals("ab"))
+    assert ask(c, 100, max_age_ns=100 * S).ok and ask(c, 101, max_age_ns=100 * S).reason == "stale"  # 条款更新不算看到市场
+
+
+# ---- D1 ----
+
+
+def test_d1_market_closed_before_and_settled_after_the_cutoff_appears_once():
+    t, row = Tape(), known(status="finalized", result="yes")
+    t.markets(0, row, row)  # 分页边界重复
+    t.markets(1, row)
+    ref = t.markets(2, {**row, "open_interest_fp": "7.00"}, path="/historical/markets")
+    c = table(t.rows)
+    assert len(c.definitions) == 1
+    assert {o["visibility_tier"] for o in c.observations} == {"V1", "V3"} and [o["available_at_ns"] for o in c.observations if o["evidence_ref"] == ref] == [None]
+
+
+def test_historical_definition_never_answers_a_point_in_time_query():
+    t = Tape()
+    t.markets(0, known(), path="/historical/markets")
+    c = table(t.rows)
+    assert ask(c, 9999).reason == "not_yet_available" and len(c.unproven(ENV, BTC)) == 1
+
+
+# ---- 生命周期帧 ----
+
+
+def test_metadata_frame_reveals_the_target_before_the_next_page():
+    t = Tape()
+    t.markets(0, pending())
+    ref = t.frame(2700.8, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000.0, yes_sub_title="x")
+    t.frame(2701, "metadata_updated", conn="c2", strike_type="greater_or_equal", floor_strike=60000.0)  # 冗余连接
+    c = table(t.rows)
+    assert [strike(ask(c, at)) for at in (2700.7, 2700.8, 2701)] == [None, "60000", "60000"] and ask(c, 2700.8).evidence_id == ref
+    assert len(c.definitions) == 2
+
+
+def test_a_page_generated_before_the_frame_but_received_after_does_not_undo_it():
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700.8, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.markets(2701, pending())
+    t.markets(2730, known("60000", updated_time="2030-01-01T14:45:01Z"))
+    t.markets(2760, known("60010", updated_time="2030-01-01T14:45:30Z"))
+    c = table(t.rows)
+    assert [strike(ask(c, at)) for at in (2701, 2730, 2760)] == ["60000", "60000", "60010"]
+
+
+@pytest.mark.parametrize("stale", ["2030-01-01T14:45:10Z", None], ids=["更早", "没有更新时刻"])
+def test_a_late_older_page_never_replaces_a_newer_one(stale):
+    t = Tape()
+    t.markets(2720, known("60000", updated_time=FRESH))
+    old = t.markets(2730, known("59000", updated_time=stale))
+    c = table(t.rows)
+    assert strike(ask(c, 2720)) == strike(ask(c, 2730)) == "60000" and c.rejected == [{"raw_ref": old, "ticker": BTC, "reason": "superseded"}]
+    assert ask(c, 2731, max_age_ns=10 * S).reason == "stale"  # 旧页不算重新看到
+
+
+@pytest.mark.parametrize("stale", ["2030-01-01T14:44:59Z", None], ids=["早于争议", "没有更新时刻"])
+def test_after_recovery_neither_an_old_page_nor_an_old_frame_rolls_the_definition_back(stale):
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.frame(2712, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    t.markets(2725, known("60500", updated_time=FRESH))
+    before = [ask(table(t.rows), at) for at in range(2690, 2726)]
+    t.markets(2730, known("59000", updated_time=stale))
+    t.frame(2731, "metadata_updated", sent=2711, seq=2, strike_type="greater_or_equal", floor_strike=62000)
+    t.markets(2732, known("58000", result="yes", status="finalized"), path="/historical/markets")
+    c = table(t.rows)
+    assert [ask(c, at) for at in range(2690, 2726)] == before
+    assert ask(c, 2740) == ask(c, 2725) and strike(ask(c, 2740)) == "60500" and ask(c, 2740, max_age_ns=10 * S).reason == "stale"
+
+
+def test_two_pages_of_the_same_moment_with_different_definitions_are_isolated_until_a_newer_one():
+    t = Tape()
+    t.markets(2720, known("60000", updated_time=FRESH))
+    a = t.markets(2721, known("60000", updated_time=FRESH, volume_fp="9.00"))  # 只有易变字段不同
+    b = t.markets(2730, known("60001", updated_time=FRESH))
+    t.markets(2735, known("60000", updated_time=FRESH))
+    t.markets(2740, known("60002", updated_time="2030-01-01T14:45:21Z"))
+    c = table(t.rows)
+    assert [strike(ask(c, at)) for at in (2720, 2721, 2730, 2735, 2740)] == ["60000", "60000", "conflict", "conflict", "60002"]
+    x = ask(c, 2735)
+    assert (x.evidence_id, x.related_evidence, x.detail) == (b, (a,), "market_page")
+
+
+def test_close_date_and_grid_frames_update_the_definition_only():
+    t = Tape()
+    t.markets(0, known())
+    t.frame(2800, "close_date_updated", seq=1, close_ts=(T0 + 3300 * S) // S)
+    t.frame(2801, "price_level_structure_updated", seq=2, price_ranges=[{"start": "0.0000", "end": "1.0000", "step": "0.0100"}])
+    t.frame(2802, "determined", seq=3, result="yes", settlement_value="1.0000")
+    c = table(t.rows)
+    assert ask(c, 2800).value.definition.close_time_ns == T0 + 3300 * S and ask(c, 2800).value.rule == AVERAGE  # 提前收盘不改变规则含义
+    assert ask(c, 2801).value.definition.price_ranges == (PriceRange(0, 10000, 100),)
+    assert ask(c, 2802) == ask(c, 2801)
+
+
+def test_conflicting_frames_block_from_when_the_conflict_is_seen_until_a_new_page():
+    t = Tape()
+    t.markets(0, pending())
+    a = t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    b = t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)  # 同连接、同订阅、同序号
+    t.markets(2730, known(updated_time="2030-01-01T14:45:20Z"))
+    c = table(t.rows)
+    assert strike(ask(c, 2709)) == "60000"
+    x = ask(c, 2710)
+    assert (x.reason, x.evidence_id, x.related_evidence) == ("conflict", b, (a,))
+    assert strike(ask(c, 2730)) == "60000"
+
+
+def test_a_conflict_names_both_frames_whatever_their_references_and_survives_a_series_update():
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.rows[-1]["raw_ref"] = "z-first"
+    t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    t.rows[-1]["raw_ref"] = "a-second"
+    t.terms(2715, "b" * 64)
+    t.frame(2716, "metadata_updated", seq=2, strike_type="greater_or_equal", floor_strike=62000)
+    c = table(t.rows)
+    x = ask(c, 2710)
+    assert (x.reason, x.evidence_id, x.related_evidence) == ("conflict", "a-second", ("z-first",))
+    assert {ask(c, at).reason for at in (2715, 2716, 9999)} == {"conflict"}  # 只有新的目录页能解除
+
+
+FRESH, STALE = "2030-01-01T14:45:20Z", "2030-01-01T14:44:59Z"
+
+
+@pytest.mark.parametrize("stale", [STALE, "2030-01-01T14:45:10Z", None], ids=["早于两帧", "恰为后一帧", "没有更新时刻"])
+@pytest.mark.parametrize("target", [None, "60000", "61000", "62000"])
+def test_only_a_page_proven_newer_than_the_dispute_lifts_it(stale, target):
+    t = Tape()
+    t.markets(0, pending())
+    a = t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    b = t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    before = [ask(table(t.rows), at) for at in (0, 2699, 2700, 2709, 2710)]
+    t.markets(2715, pending(updated_time=stale) if target is None else known(target, updated_time=stale))
+    t.reference(2716, "b" * 64)
+    t.markets(2730, known("60500", updated_time=FRESH))
+    c = table(t.rows, approvals=approvals("ab"))
+    assert [ask(c, at) for at in (0, 2699, 2700, 2709, 2710)] == before
+    assert [(x.reason, x.evidence_id, x.related_evidence) for x in (ask(c, 2715), ask(c, 2729))] == [("conflict", b, (a,))] * 2
+    assert strike(ask(c, 2730)) == "60500"
+
+
+def test_a_dispute_seen_before_the_first_page_still_blocks_an_older_page():
+    t = Tape()
+    a = t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    b = t.frame(2710, "metadata_updated", strike_type="greater_or_equal", floor_strike=61000)
+    t.markets(2715, pending(updated_time=STALE))
+    t.markets(2730, known(updated_time=FRESH))
+    c = table(t.rows)
+    x = ask(c, 2715)
+    assert (x.reason, x.evidence_id, x.related_evidence, x.available_at_ns) == ("conflict", b, (a,), T0 + 2715 * S)
+    assert ask(c, 2710).reason == "not_yet_available" and strike(ask(c, 2730)) == "60000"
+
+
+def test_a_second_dispute_moves_the_point_a_page_must_pass():
+    t = Tape()
+    t.markets(0, pending())
+    for at, seq, value in ((2700, 1, 1), (2701, 1, 2), (2720, 2, 3), (2721, 2, 4)):
+        t.frame(at, "metadata_updated", seq=seq, strike_type="greater_or_equal", floor_strike=value)
+    t.markets(2725, known(updated_time="2030-01-01T14:45:10Z"))
+    t.markets(2730, known(updated_time="2030-01-01T14:45:22Z"))
+    c = table(t.rows)
+    assert ask(c, 2725).reason == "conflict" and strike(ask(c, 2730)) == "60000"
+
+
+def test_a_dispute_already_covered_by_a_newer_page_blocks_nothing():
+    t = Tape()
+    t.markets(0, pending())
+    t.frame(2700, "metadata_updated", strike_type="greater_or_equal", floor_strike=60000)
+    t.markets(2730, known(updated_time=FRESH))
+    t.frame(2740, "metadata_updated", sent=2710, strike_type="greater_or_equal", floor_strike=61000)
+    assert strike(ask(table(t.rows), 2740)) == "60000"
+
+
+def test_an_undisputed_update_after_the_dispute_applies_once_a_new_page_arrives():
+    t = Tape()
+    t.markets(0, pending())
+    for at, seq, value in ((2700, 1, 1), (2701, 1, 2), (2725, 2, 60007)):
+        t.frame(at, "metadata_updated", seq=seq, strike_type="greater_or_equal", floor_strike=value)
+    t.markets(2730, known(updated_time=FRESH))
+    c = table(t.rows)
+    assert ask(c, 2725).reason == "conflict" and strike(ask(c, 2730)) == "60007"
+
+
+def test_an_identical_redelivered_frame_is_ignored():
+    t = Tape()
+    t.markets(0, pending())
+    for at in (2700, 2710):
+        t.frame(at, "metadata_updated", sent=2700, strike_type="greater_or_equal", floor_strike=60000)
+    c = table(t.rows)
+    assert len(c.observations) == 2 and strike(ask(c, 2710)) == "60000"
+
+
+def test_frames_for_unknown_or_unreadable_markets_are_kept_for_audit():
+    t = Tape()
+    t.frame(0, "metadata_updated", floor_strike=1)
+    t.add(1, "ws_frame", raw="{", raw_sha256="x", connection_instance_id="c1")
+    t.frame(2, "metadata_updated", seq=2, ticker="")
+    t.add(3, "ws_frame", raw=json.dumps({"type": "orderbook_delta", "msg": {}}), raw_sha256="y", connection_instance_id="c1")
+    c = table(t.rows)
+    assert [r["reason"] for r in c.rejected] == ["no_definition_yet", "unreadable_frame"]
+
+
+# ---- 映射与缺失 ----
+
+
+def test_changed_rule_needs_mapping_and_other_markets_are_unaffected():
+    t = Tape()
+    changed = known(updated_time=FRESH, rules_primary=btc()["rules_primary"].replace("BRTI", "OTHER"))
+    t.markets(0, known())
+    t.markets(10, changed)
+    c = table(t.rows)
+    a = ask(c, 10)
+    assert ask(c, 9).ok and (a.reason, a.value) == ("needs_mapping", None) and len(a.detail) == 64
+    status = {r["template_fingerprint"]: r["mapping_status"] for r in c.templates}
+    assert sorted(status.values()) == ["mapped", "needs_mapping"] and status[a.detail] == "needs_mapping"
+
+
+def test_changed_settlement_source_needs_mapping_from_when_it_is_seen():
+    t = Tape()
+    t.markets(0, known())
+    ref = t.page(100, "/series/SYNBTC", series_body("SYNBTC", "Another Agency"))
+    c = table(t.rows)
+    assert ask(c, 99).ok and ask(c, 100).reason == "needs_mapping" and ask(c, 100).evidence_id == ref
+
+
+def test_new_terms_need_a_new_review_even_when_the_rule_text_is_unchanged():
+    t = Tape()
+    t.markets(0, known())
+    ref = t.terms(60, "b" * 64)
+    c = table(t.rows)
+    a = ask(c, 60)
+    assert ask(c, 59).ok and (a.reason, a.evidence_id, a.detail) == ("needs_mapping", ref, f"terms:{'b' * 64}")
+    assert ask(table(t.rows, approvals=approvals("ab")), 60).ok
+
+
+def test_proposed_and_blocked_mappings_do_not_unlock_a_contract():
+    t = Tape()
+    t.markets(0, known())
+    (good, *_rest) = approvals()
+    for status in ("proposed", "blocked"):
+        a = ask(table(t.rows, approvals=[approve(good.template_fingerprint, good.rule, status)]), 0)
+        assert a.reason == "needs_mapping"
+    for other in (approve(good.template_fingerprint, good.rule, env="prod"), approve(good.template_fingerprint, good.rule, series="SYNHIGH")):
+        assert ask(table(t.rows, approvals=[other]), 0).reason == "needs_mapping"  # 不跨环境、不跨系列
+
+
+def test_every_part_of_the_registration_key_must_match():
+    rows = [(known(), "SYNBTC")] + [(common(high(kind=k)), "SYNHIGH") for k in ("less", "greater", "between")]
+    for (row, series), good in zip(rows, approvals(), strict=True):
+        t = Tape()
+        t.markets(0, row, series=series)
+        assert ask(table(t.rows, approvals=[good]), 0, row["ticker"]).ok
+        wrong = [replace(good, **{n: v}) for n, v in (("environment", "prod"), ("series_ticker", "OTHER"), ("template_fingerprint", "0" * 64), ("terms_sha256", "b" * 64))]
+        assert {ask(table(t.rows, approvals=[w]), 0, row["ticker"]).reason for w in wrong} == {"needs_mapping"}
+
+
+def test_the_same_rule_cannot_be_registered_twice():
+    (good, *_rest) = approvals()
+    with pytest.raises(ValueError, match="重复"):
+        table([], approvals=[good, approve(good.template_fingerprint, good.rule, "blocked")])
+
+
+def test_a_mapping_that_disagrees_with_the_parsed_text_is_refused():
+    (good, *_rest) = approvals()
+    t = Tape()
+    t.markets(0, known())
+    with pytest.raises(ValueError):
+        table(t.rows, approvals=[approve(good.template_fingerprint, HIGH)])
+
+
+def test_unapproved_payout_never_becomes_a_contract():
+    row = known(settlement_bounds_type="floor")
+    f = template(row, series_body("SYNBTC", "Synthetic Index")["series"]).fingerprint
+    t = Tape()
+    t.markets(0, row)
+    with pytest.raises(ValueError):
+        table(t.rows, approvals=[approve(f, AVERAGE)])
+
+
+def test_definition_waits_for_series_and_terms_and_is_available_when_the_last_arrives():
+    t = Tape(reference=False)
+    t.markets(0, known())
+    t.page(10, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+    ref = t.terms(20, "a" * 64)
+    c = table(t.rows)
+    assert [(ask(c, at).reason, ask(c, at).detail) for at in (0, 10)] == [("not_yet_available", "series"), ("not_yet_available", "terms")]
+    a = ask(c, 20)
+    assert a.ok and (a.available_at_ns, a.evidence_id) == (T0 + 20 * S, ref)
+
+
+def test_new_terms_document_makes_a_new_version():
+    t = Tape()
+    t.markets(0, known())
+    t.terms(50, "a" * 64)  # 内容相同，不产生观测
+    t.terms(60, "b" * 64)
+    c = table(t.rows, approvals=approvals("ab"))
+    assert [ask(c, at).value.definition.terms_sha256[0] for at in (59, 60)] == ["a", "b"] and len(c.observations) == 2
+
+
+@pytest.mark.parametrize("bad", [{"exchange_index": None}, {"exchange_index": True}, {"can_close_early": None}, {"price_ranges": []}, {"latest_expiration_time": "x"}, {"settlement_timer_seconds": "1"},
+                                 {"price_ranges": [{"start": "0.00005", "end": "1.0000", "step": "0.0100"}]}, {"price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0000"}]},
+                                 {"price_ranges": [{"start": "0.0000", "end": "0.5000", "step": "0.0100"}]}, {"price_ranges": [GRID[1], GRID[0]]}, {"notional_value_dollars": "2.0000"}, {"event_ticker": None}, {"strike_type": "custom"}])  # fmt: skip
+def test_missing_or_unknown_required_field_stops_the_contract_from_when_it_is_seen(bad):
+    t = Tape()
+    t.markets(0, known())
+    ref = t.markets(10, known(**bad, updated_time=FRESH))
+    c = table(t.rows)
+    assert ask(c, 9).ok and (ask(c, 10).reason, ask(c, 10).evidence_id) == ("unsupported", ref)
+
+
+def test_strike_known_status_needs_exactly_the_strikes_the_comparison_uses():
+    t = Tape()
+    t.markets(0, common(high(kind="between")), common({**high(kind="less"), "ticker": "L"}), common({**high(kind="less"), "ticker": "BOTH", "floor_strike": 1}), series="SYNHIGH")
+    c = table(t.rows)
+    a = ask(c, 0, high()["ticker"]).value
+    assert (a.definition.floor_strike, a.definition.cap_strike, a.definition.strike_status, a.market_day, a.rule) == ("42", "43", "known", "2030-01-01", HIGH)
+    assert (ask(c, 0, "L").value.definition.floor_strike, ask(c, 0, "L").value.comparison) == (None, "less")
+    assert ask(c, 0, "BOTH").reason == "unsupported"
+
+
+def test_bad_pages_are_set_aside_whole():
+    t = Tape()
+    t.page(0, "/markets", {"markets": [known(), {"ticker": 5}]})
+    t.page(1, "/series/SYNBTC", {"series": {"ticker": "OTHER"}})
+    c = table(t.rows)
+    assert len(c.rejected) == 2 and ask(c, 5).reason == "not_yet_available"
+
+
+# ---- 合同与不变性 ----
+
+
+def test_rows_conform_to_the_published_schemas():
+    root = Path(__file__).parents[1] / "contracts"
+    check = lambda name, row: Draft202012Validator(json.loads((root / f"{name}.schema.json").read_text())).validate(row)  # noqa: E731
+    t = Tape()
+    t.markets(0, pending())
+    t.markets(1, known())
+    t.markets(2, known(), path="/historical/markets")
+    c = table(t.rows)
+    assert len(c.definitions) == 2
+    for d in c.definitions.values():
+        check("contract_version", as_row(d))
+    for o in c.observations:
+        check("contract_observation", o)
+    for r in c.templates:
+        check("rule_template", r)
+
+
+def test_fee_version_is_taken_as_known_at_the_observation():
+    class Fees:
+        def fee_as_of(self, env, series, event, traded, decided):
+            from kqr.core.visibility import Answer
+            assert traded == decided
+            return Answer(type("V", (), {"fee_version_id": f"fee@{(decided - T0) // S}"})()) if decided > T0 else Answer(reason="not_yet_available")
+
+    t = Tape()
+    t.markets(0, known())
+    t.markets(5, known())
+    c = table(t.rows, fees=Fees())
+    assert [ask(c, at).value.definition.fee_version_id for at in (0, 5)] == ["unresolved:not_yet_available", "fee@5"]
+
+
+def test_future_records_never_change_a_past_answer_and_order_of_input_is_irrelevant():
+    rng, t = random.Random(3), Tape(reference=False)
+    for n in range(90):
+        at = rng.randrange(0, 60)
+        rng.choice([
+            lambda: t.markets(at, known(str(rng.randrange(60000, 60003)), updated_time=f"2030-01-01T14:00:{rng.randrange(60):02}Z")),
+            lambda: t.markets(at, pending()),
+            lambda: t.markets(at, known(result="yes", status="finalized"), path="/historical/markets"),
+            lambda: t.frame(at, "metadata_updated", sent=at, seq=rng.randrange(9), strike_type="greater_or_equal", floor_strike=rng.randrange(60000, 60003)),
+            lambda: t.page(at, "/series/SYNBTC", series_body("SYNBTC", rng.choice(["Synthetic Index", "Other"]))),
+            lambda: t.terms(at, rng.choice("ab") * 64),
+        ])()  # fmt: skip
+    # 采集序号须随时间递增
+    for n, r in enumerate(sorted(t.rows, key=lambda r: r["received_at_ns"])):
+        r["ingest_seq"] = n
+    whole, shuffled = (table(rows, approvals=approvals("ab")) for rows in (t.rows, rng.sample(t.rows, len(t.rows))))
+    reasons = set()
+    for at in range(0, 62, 3):
+        past = table([r for r in t.rows if r["received_at_ns"] <= T0 + at * S], approvals=approvals("ab"))
+        a = ask(whole, at)
+        reasons.add(a.reason)
+        assert a == ask(past, at) == ask(shuffled, at)
+    assert {None, "conflict", "needs_mapping"} <= reasons
+
+
+def test_the_shipped_register_never_unlocks_anything_until_reviewed():
+    assert all(len(a.terms_sha256) == 64 for a in APPROVALS)
+    assert {a.status for a in APPROVALS} == {"proposed"} and len({(a.environment, a.series_ticker, a.template_fingerprint) for a in APPROVALS}) == len(APPROVALS)
+    assert loads("1.50") == Decimal("1.5")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, 1.0, "1", None], ids=repr)
+@pytest.mark.parametrize("kind", ["rest_page", "contract_terms", "ws_frame"])
+def test_received_time_must_be_integer_nanoseconds(bad, kind):
+    with pytest.raises(ValueError, match="整数纳秒"):
+        ContractTable([{"kind": kind, "received_at_ns": bad, "ingest_seq": 0, "raw_ref": "r0"}], [])
