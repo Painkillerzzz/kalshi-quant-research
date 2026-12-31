@@ -12,12 +12,13 @@ from datetime import UTC, datetime
 from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import PageError, market_rows, source_definition
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
-from kqr.catalog.types import AverageRule, Contract, ContractDefinition, FeeQuery, PriceRange
+from kqr.catalog.types import AverageRule, Contract, ContractChange, ContractDefinition, FeeQuery, PriceRange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable, _instant
 
 SERIES_PAGE = re.compile(r"/series/(?!fee_changes$)([A-Za-z0-9_.-]+)")
 STRIKES = {"greater": (True, False), "greater_or_equal": (True, False), "less": (False, True), "less_or_equal": (False, True), "between": (True, True)}
+TIMES = {"open_time", "close_time", "latest_expiration_time"}
 COUNT_STEP_E2 = 1  # 协议数量精度为 0.01 张，来源没有逐市场字段
 
 
@@ -38,6 +39,16 @@ class _Dispute:
     seen: _Seen
     evidence_id: str
     until_ns: int  # 争议双方发出时刻的较晚者
+
+
+@dataclass
+class _Content:
+    """市场字段目前的内容及其来源时刻。"""
+
+    sha256: str
+    source: tuple[int, int] | None  # (时刻, 精度)
+    after_ns: int | None
+    confirmed_ns: int | None  # 来源最近一次给出同样内容的时刻
 
 
 @dataclass
@@ -78,6 +89,9 @@ class ContractTable:
         self._markets: dict[tuple, _Market] = {}
         self._frames: dict[tuple, tuple[str, str, str, str | None, int]] = {}  # 帧键 → (摘要, 引用, 消息类型, 合约或事件, 发出时刻)
         self._disputes: dict[tuple, _Dispute] = {}
+        self._contents: dict[tuple, _Content] = {}
+        self._changes: dict[tuple, list[ContractChange]] = {}
+        self._listed: dict[tuple, tuple[_Seen, str | None]] = {}  # 最近一版的结论与市场字段摘要
         self._facts: list[Fact] = []
         kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
         for r in kept:
@@ -99,6 +113,10 @@ class ContractTable:
         if a.value.reason:
             return replace(a, value=None, reason=a.value.reason, detail=a.value.detail, related_evidence=a.value.against)
         return replace(a, value=a.value.contract)
+
+    def history(self, environment: str, ticker: str) -> tuple[ContractChange, ...]:
+        """按收到次序列出现行来源的各版，内容未变的合并，保留最早一次。迟到的旧帧若描述更早的变更，来源时刻会小于前一版；被丢弃的旧内容不列。含事后信息，不得用于决策。"""
+        return tuple(self._changes.get((environment, ticker), ()))
 
     def unproven(self, environment: str, ticker: str) -> tuple[Fact, ...]:
         """历史接口给出的最终定义，仅供审计与探索。"""
@@ -202,6 +220,7 @@ class ContractTable:
         self._markets[env, ticker] = m = _Market(row, updated, now, patches, page)
         if (d := self._disputes.get((env, ticker))) and updated > d.until_ns:
             del self._disputes[env, ticker]
+        self._content(env, ticker, m, (updated, _precision(row["updated_time"])) if updated else None)
         self._emit(rec, env, ticker, m)
 
     def _frame(self, rec: dict) -> None:
@@ -218,7 +237,8 @@ class ContractTable:
             raise _Unreadable("unsequenced_frame")  # 没有帧键就查不出矛盾，不能作证
         env, key = rec["environment"], (rec["environment"], rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
         sent = msg.get("sending_ts_ms")
-        sent = sent * 10**6 if type(sent) is int else rec["received_at_ns"]
+        source = (sent * 10**6, 10**6) if type(sent) is int else None
+        sent = source[0] if source else rec["received_at_ns"]
         if first := self._frames.get(key):
             sha, first_ref, first_kind, first_name, first_sent = first
             if sha != rec["raw_sha256"]:
@@ -240,6 +260,7 @@ class ContractTable:
         if patch is not None and m is not None and sent > m.updated_ns:  # 迟到的旧帧不能覆盖更新的目录页
             m.patches.append((sent, patch))
             m.seen_ns = rec["received_at_ns"]
+            self._content(env, name, m, source)
             self._emit(rec, env, name, m)
 
     def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str, until: int) -> None:
@@ -257,15 +278,41 @@ class ContractTable:
         if m := self._markets.get((env, ticker)):
             self._emit(rec, env, ticker, m)
 
+    def _content(self, env: str, ticker: str, m: _Market, source: tuple[int, int] | None) -> None:
+        """来源刚给出一次市场字段。内容变了则另起一段，否则只推后“仍为此内容”的时刻。"""
+        key, at = (env, ticker), source[0] if source else None
+        row = {k: _same_instant(v) if k in TIMES else v for k, v in source_definition(m.current).items()}
+        sha, old = digest(row), self._contents.get(key)
+        if old is None or old.sha256 != sha:
+            before = old.confirmed_ns if old else None
+            self._contents[key] = _Content(sha, source, before if None not in (before, at) and before < at else None, at)
+        elif at is not None:
+            old.confirmed_ns = max(at, old.confirmed_ns or at)
+
+    def _list(self, rec: dict, env: str, ticker: str, seen: _Seen, evidence_id: str) -> None:
+        key = (env, ticker)
+        c = self._contents.get(key)
+        last, sha = self._listed.get(key), c.sha256 if c else None
+        self._listed[key] = (seen, sha)
+        if last and last[0] == seen:
+            return
+        source, precision = c.source if c and c.source else (None, None)
+        self._changes.setdefault(key, []).append(ContractChange(
+            seen.contract, seen.reason, seen.detail, "market" if c and (last is None or last[1] != sha) else "evidence", source, precision, c.after_ns if c else None, rec["received_at_ns"], evidence_id,
+        ))  # fmt: skip
+
     def _emit(self, rec: dict, env: str, ticker: str, m: _Market) -> None:
         now = rec["received_at_ns"]
         if d := self._disputes.get((env, ticker)):
             self._facts.append(Fact((env, "contract", ticker), _order(rec), d.seen, d.evidence_id, now, "V1", m.seen_ns))
+            self._contents.pop((env, ticker), None)  # 争议各方都不能作证，既不给来源时刻，也不作下界
+            self._list(rec, env, ticker, d.seen, d.evidence_id)
             return
         seen, definition = self._judge(env, m.current, now)
         if definition:
             self._observe(rec, definition, "V1")
         self._facts.append(Fact((env, "contract", ticker), _order(rec), seen, rec["raw_ref"], now, "V1", m.seen_ns))
+        self._list(rec, env, ticker, seen, rec["raw_ref"])
 
     def _judge(self, env: str, row: dict, now: int) -> tuple[_Seen, ContractDefinition | None]:
         if not isinstance(row.get("event_ticker"), str) or not row["event_ticker"]:
@@ -354,6 +401,20 @@ def _loads(raw: str) -> dict:
     if not isinstance(body, dict):
         raise _Unreadable("not_an_object")
     return body
+
+
+def _same_instant(text):
+    """同一时刻的不同写法算同一内容；不是时间的原样保留。"""
+    try:
+        return utc_ns(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def _precision(text: str) -> int:
+    """时间原文的精度，纳秒。text 已能解析。"""
+    m = re.search(r"\.(\d+)", text)
+    return 10 ** (9 - len(m[1])) if m else 10**9
 
 
 def _order(rec: dict) -> tuple:

@@ -86,6 +86,25 @@ class Contract:
 
 
 @dataclass(frozen=True)
+class ContractChange:
+    """现行来源逐版给出的合约，或停用原因。供模拟交易所一侧使用；策略只能用 contract_as_of。
+
+    来源时刻是上界：市场字段的这次变更不晚于它，真实时刻可能更早。帧取发出时刻；目录页取 updated_time，
+    官方定义为最近一次非交易类元数据更新的时刻，之后若又有别的更新，它就晚于本次变更。
+    """
+
+    contract: Contract | None
+    reason: str | None  # contract 为空时的停用原因，取值与 contract_as_of 相同
+    detail: str | None
+    cause: Literal["market", "evidence"]  # market 为市场字段有变；evidence 为只有本方所据的系列、条款、事件归属、费率或争议有变
+    source_time_ns: int | None  # 现有市场字段的来源时刻。证明不了则为空，不以收到时刻代替。cause 为 evidence 时不说明判定何时改变
+    source_precision_ns: int | None  # 来源时刻原文的精度，真实时刻可能再晚不到一个单位
+    after_ns: int | None  # 下界：来源在此刻给出的仍是旧内容。证明不了则为空
+    known_at_ns: int  # 本方首次收到
+    evidence_id: str
+
+
+@dataclass(frozen=True)
 class FeeVersion:
     """一段生效区间内的费率。系数与乘数为十进制文本。"""
 
@@ -108,6 +127,10 @@ class FeeVersion:
 
 class ContractQuery(Protocol):
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def history(self, environment: str, ticker: str) -> tuple[ContractChange, ...]:
+        """按收到次序列出现行来源的各版，内容未变的合并。含事后信息，不得用于决策。"""
+        ...
 
 
 class FeeQuery(Protocol):

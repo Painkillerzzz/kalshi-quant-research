@@ -149,6 +149,16 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 
 `contract_as_of(ticker, t)` 取 `available_at ≤ t` 的最后一条观测所指的定义。历史回补只能得到最终定义，这种观测为 V3，不能回答开盘前的状态。
 
+### 变更历史
+
+`history(environment, ticker)` 逐版列出现行来源（V1）给出的合约或停用原因，内容未变的合并，保留最早一次。它含事后信息，只供模拟交易所一侧确定规则何时改变；策略只能用 `contract_as_of`。
+
+- 来源时刻是**上界**。帧取 `sending_ts_ms`。目录页取 `updated_time`，官方定义为最近一次非交易类元数据更新的时刻，所以变更不晚于它，却可能更早；它不能当作“不早于”。
+- `after_ns` 是下界：来源在此刻给出的仍是旧内容。两者夹住变更时刻，区间宽度即不确定性，提前收盘等结果应在两端各跑一遍再下结论。
+- 来源时刻证明不了的为空，不用收到时刻代替。来源自相矛盾期间没有来源时刻，争议各方也不作下界。
+- `cause` 为 `evidence` 时市场字段没有变，只是本方所据的系列、条款、事件归属、费率或争议变了，该判定在交易所一侧何时成立不可知，不应据此改变撮合规则。
+- 按收到次序排列。迟到的帧若描述更早的变更，来源时刻会小于前一版；因过期而丢弃的旧内容不列。
+
 ## 7. 费率版本
 
 `scope`（系列或事件）、`fee_type`、`multiplier`（十进制字符串）、`taker_coefficient`、`maker_coefficient`、`effective_from`、`effective_to`、`rounding_rule`、`account_precision_e6`、`evidence_url`、`status ∈ {verified, scenario}`。
