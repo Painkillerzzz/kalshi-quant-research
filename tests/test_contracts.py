@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator
 from test_rules import btc, high
 
 from kqr.catalog.contracts import ContractTable, as_row
+from kqr.catalog.fees import FeeTable
 from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.rules import template
 from kqr.catalog.types import AverageRule, DailyHighRule, PriceRange
@@ -56,6 +57,10 @@ class Tape:
         self.page(at, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
         self.page(at, "/series/SYNHIGH", series_body("SYNHIGH", "Synthetic Weather"))
         self.terms(at, terms)
+        self.events(at, (btc()["event_ticker"], "SYNBTC"), (high()["event_ticker"], "SYNHIGH"))
+
+    def events(self, at, *rows):
+        return self.page(at, "/events", {"events": [{"event_ticker": e, "series_ticker": s} for e, s in rows], "cursor": ""})
 
     def terms(self, at, sha):
         return self.add(at, "contract_terms", url=TERMS, blob_sha256=sha, size_bytes=1)
@@ -424,6 +429,7 @@ def test_definition_waits_for_series_and_terms_and_is_available_when_the_last_ar
     t = Tape(reference=False)
     t.markets(0, known())
     t.page(10, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+    t.events(15, (btc()["event_ticker"], "SYNBTC"))
     ref = t.terms(20, "a" * 64)
     c = table(t.rows)
     assert [(ask(c, at).reason, ask(c, at).detail) for at in (0, 10)] == [("not_yet_available", "series"), ("not_yet_available", "terms")]
@@ -514,6 +520,7 @@ def test_future_records_never_change_a_past_answer_and_order_of_input_is_irrelev
             lambda: t.frame(at, "metadata_updated", sent=at, seq=rng.randrange(9), strike_type="greater_or_equal", floor_strike=rng.randrange(60000, 60003)),
             lambda: t.page(at, "/series/SYNBTC", series_body("SYNBTC", rng.choice(["Synthetic Index", "Other"]))),
             lambda: t.terms(at, rng.choice("ab") * 64),
+            lambda: t.events(at, (btc()["event_ticker"], "SYNBTC")),
         ])()  # fmt: skip
     # 采集序号须随时间递增
     for n, r in enumerate(sorted(t.rows, key=lambda r: r["received_at_ns"])):
@@ -661,3 +668,98 @@ def test_a_page_with_text_that_cannot_be_encoded_is_set_aside_whole():
     c = table(t.rows)
     assert strike(ask(c, 100)) == "60000" and ask(c, 100, max_age_ns=50 * S).reason == "stale"
     assert ask(c, 100, "SYNBTC-Z").reason == "not_yet_available" and [r["raw_ref"] for r in c.rejected] == [ref]
+
+
+def test_a_mapping_unlocks_only_once_an_event_record_names_the_series():
+    """前缀只是命名惯例。事件记录里独立的 series_ticker 收到之后才放行，此前不追溯。"""
+    t = Tape(reference=False)
+    t.page(-60, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+    t.terms(-60, "a" * 64)
+    t.markets(0, known())
+    ref = t.events(10, (btc()["event_ticker"], "SYNBTC"))
+    t.events(20, (btc()["event_ticker"], "SYNBTC"))
+    c = table(t.rows)
+    assert (ask(c, 9).reason, ask(c, 9).detail) == ("not_yet_available", "event_series")
+    assert strike(ask(c, 10)) == "60000" and ask(c, 10).evidence_id == ref and ask(c, 25) == ask(c, 10)
+    assert ask(c, 100, max_age_ns=95 * S).reason == "stale"  # 事件页不算看到市场
+
+
+def test_an_event_record_naming_another_series_stops_the_market_for_good():
+    t = Tape()
+    t.markets(0, known())
+    ref = t.events(10, (btc()["event_ticker"], "SYNETH"))
+    t.events(20, (btc()["event_ticker"], "SYNBTC"))
+    t.markets(30, known(updated_time=FRESH))
+    c = table(t.rows)
+    assert ask(c, 9).ok and [(ask(c, at).reason, ask(c, at).detail) for at in (10, 20, 30)] == [("conflict", "event_series")] * 3
+    assert ask(c, 10).evidence_id == ref
+
+
+def test_an_event_code_without_a_separator_is_not_enough_on_its_name():
+    t = Tape()
+    row = known(event_ticker="SYNBTC")
+    fingerprint = template(row, series_body("SYNBTC", "Synthetic Index")["series"]).fingerprint
+    t.markets(0, row)
+    c = table(t.rows, approvals=[approve(fingerprint, AVERAGE)])
+    assert (ask(c, 0).reason, ask(c, 0).detail) == ("not_yet_available", "event_series")
+
+
+@pytest.mark.parametrize("bad", [{"events": [{"event_ticker": "SYNBTC-X"}]}, {"events": {}}, {"events": [1]}, {"events": [{"event_ticker": ["x"], "series_ticker": "SYNBTC"}]}])
+def test_a_bad_event_page_is_set_aside_whole(bad):
+    t = Tape()
+    t.markets(0, known())
+    bad = {**bad, "events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNETH"}, *bad["events"]] if isinstance(bad["events"], list) else bad["events"]}
+    ref = t.page(5, "/events", {**bad, "cursor": ""})
+    c = table(t.rows)
+    assert ask(c, 5).ok and [r["raw_ref"] for r in c.rejected] == [ref]
+
+
+@pytest.mark.parametrize("event", [None, "", ["SYNBTC-X"], 1])
+@pytest.mark.parametrize("how", ["新页", "过期页", "历史页"])
+def test_a_row_without_a_usable_event_code_stops_only_when_it_is_the_newest_live_page(event, how):
+    asked = []
+
+    class Fees:
+        def fee_as_of(self, env, series, event, *_):
+            asked.append((series, event))
+            return Answer(reason="not_yet_available")
+
+    t = Tape()
+    t.markets(0, known())
+    bad = known(event_ticker=event, updated_time=FRESH if how == "新页" else "2030-01-01T13:00:00Z")
+    t.markets(10, bad, path="/historical/markets" if how == "历史页" else "/markets", series="SYNETH")
+    c = table(t.rows, fees=Fees())
+    assert ask(c, 9).ok and ask(c, 10).reason == ("unsupported" if how == "新页" else None)
+    assert set(asked) == {("SYNBTC", btc()["event_ticker"])} and len(c.definitions) == 1
+
+
+def test_the_contract_carries_the_fee_version_known_when_it_was_observed():
+    """费率表与合约表接在一起：观测时刻所知的费率随定义留存，缺费率页时写明原因。"""
+    t = Tape()
+    t.markets(0, known())
+    t.page(5, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index", fee_type="quadratic", fee_multiplier=1))
+    t.markets(10, known())
+    t.page(15, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index", fee_type="quadratic", fee_multiplier=2))
+    t.markets(20, known())
+    # 这几页只有结算源与费率字段，费率表不需要的字段一并给出，不影响它
+    fee_rows = [r for r in t.rows if r["path" if "path" in r else "kind"].startswith("/series/SYNBTC") and "fee_type" in r["raw"]]
+    fees = FeeTable(fee_rows)
+    c = table(t.rows, fees=fees)
+    want = [fees.fee_as_of(ENV, "SYNBTC", btc()["event_ticker"], T0 + at * S, T0 + at * S).value for at in (10, 20)]
+    assert [w.multiplier for w in want] == ["1", "2"] and want[0].fee_version_id != want[1].fee_version_id
+    assert [ask(c, at).value.definition.fee_version_id for at in (0, 10, 20)] == ["unresolved:not_yet_available", *(w.fee_version_id for w in want)]
+
+
+def test_an_event_created_frame_proves_the_series_without_waiting_for_the_next_event_page():
+    def created(t, at, msg):
+        raw = json.dumps({"type": "event_lifecycle", "sid": 3, "seq": at, "msg": msg})
+        return t.add(at, "ws_frame", raw=raw, raw_sha256=str(hash(raw)), connection_instance_id="c1")
+
+    t = Tape(reference=False)
+    t.page(-60, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+    t.terms(-60, "a" * 64)
+    t.markets(0, known())
+    bad = created(t, 3, {"event_ticker": btc()["event_ticker"]})
+    ref = created(t, 5, {"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC", "title": "x"})
+    c = table(t.rows)
+    assert not ask(c, 4).ok and ask(c, 5).ok and ask(c, 5).evidence_id == ref and [r["raw_ref"] for r in c.rejected] == [bad]

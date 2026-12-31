@@ -502,3 +502,18 @@ def test_an_unreadable_sent_time_counts_as_none(sent):
     tape.page(25, updated=22, **OPEN)
     redeliver(tape, 0, 30, "c2", 5)
     assert known(tape, 30)[:2] == (1, "withdrawn")
+
+
+@pytest.mark.parametrize("conn, filled", [("c1", True), ("c2", False)], ids=["同一订阅更大序号", "另一连接"])
+def test_after_a_correction_a_settled_frame_without_a_sent_time_counts_only_in_order(conn, filled):
+    tape = Tape()
+    tape.determined(21, 1)
+    tape.determined(30, 2, **NO)
+    tape.frame(40, "settled", 3, settled_ts=T0 // S + 35)
+    untimed(tape)
+    tape.rows[-1]["connection_instance_id"] = conn
+    table = SettlementTable(tape.rows)
+    at = lambda t: table.known_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
+    assert (at(21).result, at(39).result, at(39).settled_at_ns) == ("yes", "no", None)
+    assert (at(40).result, at(40).revision, at(40).settled_at_ns) == ("no", 1, T0 + 35 * S if filled else None)
+    assert [x["reason"] for x in table.audit] == ([] if filled else ["superseded"])
