@@ -32,6 +32,12 @@ from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import ExchangeLine, Feed, account_line, by_stream
 
 MARKET, TIMER, ARRIVAL, DELIVERY, DECISION = range(5)
+SCHEMA = "replay-manifest/2"
+
+
+def stream_order(streams: Iterable[str], tie_policy: str) -> list[str]:
+    """不同来源同刻时的约定次序。两种规则相反，都没有真实依据。"""
+    return sorted(streams, reverse=tie_policy == TiePolicy.ADVERSE_LAST)
 
 
 def source_sha256() -> str:
@@ -52,12 +58,15 @@ class ReplayConfig:
     params: Mapping
     inputs: Mapping[str, str]  # 每个可见数据源的输入摘要，键与 sources 相同
     code_version: str
+    max_undecided: int = 10_000  # 每个来源同时留在内存里的事件上限；超过即终止运行，不截断
 
     def __post_init__(self):
         if self.environment not in ENVIRONMENTS:
             raise ValueError("环境缺失或未知")
-        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed") if type(getattr(self, n)) is not int]:
+        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed", "max_undecided") if type(getattr(self, n)) is not int]:
             raise TypeError(f"须为整数: {bad}")
+        if self.max_undecided <= 0:
+            raise ValueError("缓存限额须为正")
         if self.step_ns <= 0 or self.end_ns <= self.start_ns or not self.code_version:
             raise ValueError("决策时段或代码版本不合法")
         object.__setattr__(self, "tie_policy", TiePolicy(self.tie_policy))
@@ -126,7 +135,7 @@ class _Run:
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
         self.digests = {name: Tally(rows) for name, rows in streams.items()}
-        self.line = ExchangeLine(streams, feeds, self.digests, reverse, self.stats)
+        self.line = ExchangeLine(streams, feeds, self.digests, reverse, self.stats, config.max_undecided)
         self.wait()
         for at, e in account_line(streams, config.latency.feed_stress_ns, reverse, self.stats):
             self.push(at, DELIVERY, e)
@@ -151,6 +160,7 @@ class _Run:
         while self.heap:
             at, phase, _, item = heapq.heappop(self.heap)
             handlers[phase](at, item)
+        self.stats["peak_buffered"] = self.line.peak
 
     # 交易所线
 
@@ -252,6 +262,13 @@ class _Run:
 
 def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account, *, feeds: Sequence[Feed] = ()) -> ReplayResult:
     """量大的行情用 feeds 边读边放，其余（结算、开收盘等）放在 events。同样的内容用哪种方式给出，结果与清单都相同。"""
+    settings = {  # 先于一切组件调用与输入读取：组件可能在运行中改动自己的配置，清单须写初值
+        **{k: plain(getattr(config, k)) for k in config.__dataclass_fields__},
+        "strategy": {"id": strategy.strategy_id, "version": strategy.version, "config": plain(strategy.config)},
+        **{k: {"type": f"{type(v).__module__}.{type(v).__qualname__}", "config": plain(v.config)} for k, v in (("venue", venue), ("account", account))},
+        "source_sha256": source_sha256(),
+        "schema": SCHEMA,
+    }
     events = list(events)
     if any(x.entity[0] != config.environment for x in (*events, *feeds)):
         raise ValueError("输入混有其他环境的事件")
@@ -261,15 +278,11 @@ def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, 
     run.go()  # 先跑完：流式来源读尽之后才有摘要
     streams = {name: t.row() for name, t in sorted(run.digests.items()) if t.kinds}  # 空来源等于没有给出
     manifest = {
-        **{k: plain(getattr(config, k)) for k in config.__dataclass_fields__},
-        "strategy": {"id": strategy.strategy_id, "version": strategy.version, "config": plain(strategy.config)},
-        **{k: {"type": f"{type(v).__module__}.{type(v).__qualname__}", "config": plain(v.config)} for k, v in (("venue", venue), ("account", account))},
+        **settings,
         "streams": streams,
         "events_sha256": digest(streams),
         "event_count": sum(t["count"] for t in streams.values()),
-        "stream_order": sorted(streams, reverse=config.tie_policy is TiePolicy.ADVERSE_LAST),
-        "source_sha256": source_sha256(),
-        "schema": "replay-manifest/2",
+        "stream_order": stream_order(streams, config.tie_policy),
     }
     outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "report")]
     return ReplayResult(manifest, sha256(lines([manifest])), tuple(run.trace), sha256(lines(run.trace)), sha256(lines(outcome)), dict(sorted(run.stats.items())))
