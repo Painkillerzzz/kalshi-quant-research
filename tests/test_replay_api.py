@@ -1,6 +1,8 @@
 """回放接口类型：输入在构造时校验并冻结。"""
 
 from dataclasses import dataclass
+from decimal import Decimal
+from types import MappingProxyType
 
 import pytest
 
@@ -81,3 +83,50 @@ def test_请求与回报的正文同样冻结():
     for x in (s, r):
         with pytest.raises(TypeError):
             x.body["count_e2"] = 1
+
+
+@dataclass(frozen=True)
+class Shell:
+    inner: object
+
+
+@dataclass
+class Loose:
+    x: int
+
+
+ENTRIES = {
+    "event": lambda x: event(payload=x),
+    "decision": lambda x: Decision.submit(x),
+    "submission": lambda x: Submission("r1", ("synthetic", "A"), x),
+    "report": lambda x: Report("f1", "r1", ("synthetic", "A"), 1, "fill", x),
+}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("inner", [[1], {"a": 1}, MappingProxyType({"a": 1}), {1}, 0.5, Loose(1), (1, [2]), Shell({"a": 1}), (Shell(0.5),)], ids=repr)
+def test_冻结外壳包着可变内容或浮点时四个入口都拒绝(entry, inner):
+    """G4-RPL-01。只读视图也拒绝：它背后的字典仍可能被别处修改。"""
+    with pytest.raises(TypeError):
+        ENTRIES[entry](Shell(inner))
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_冻结外壳的内容全部不可变时原样接受(entry):
+    ENTRIES[entry](Shell((1, "a", None, Decimal("0.5"), Shell((2, 3)))))
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_事后修改原输入不影响已构造的对象(entry):
+    source = {"a": [1, {"b": 2}]}
+    made = ENTRIES[entry](source)
+    source["a"][1]["b"] = source["a"][0] = 9
+    held = made.intents[0] if entry == "decision" else made.payload if entry == "event" else made.body
+    assert held["a"][0] == 1 and held["a"][1]["b"] == 2
+
+
+@pytest.mark.parametrize("kind", ["bar", "external"])
+def test_只影响策略的内容不能作为事件投递(kind):
+    """G4-RPL-02。K 线只能经可见性查询取得，不存在按事件提前送达的途径。"""
+    with pytest.raises(ValueError):
+        event(kind=kind)
