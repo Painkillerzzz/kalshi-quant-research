@@ -113,6 +113,20 @@ def test_an_unknown_type_on_the_subscription_is_found_in_either_order(check, fir
     assert code == 3 and out["findings"] == {"unknown_frame_type": 1} and out["frames"]["unknown"] == 1 and "secret" not in text
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_two_connections_using_the_same_sid_do_not_mix(check, first):
+    """订阅标识只在一条连接内有意义：另一连接上同号的订阅是别的频道，那里的未知类型与序号都与本频道无关。"""
+    other = [{"type": "subscribed", "id": 1, "conn": "c2", "msg": {"channel": "orderbook_delta", "sid": 3}}, *({"type": "secret_kind", "sid": 3, "seq": n, "msg": {}, "conn": "c2"} for n in (1, 9))]
+    code, out, _ = check([*other, *GOOD] if first else [*GOOD, *other])
+    assert code == 0 and out["findings"] == {} and out["connections"] == 2 and out["subscriptions"] == 1
+
+
+@pytest.mark.parametrize(("conn", "findings"), [("c1", {"same_key_other_content:event_lifecycle": 1}), ("c2", {})])
+def test_the_same_key_with_other_content_is_only_a_conflict_within_one_connection(check, conn, findings):
+    code, out, _ = check([*GOOD, {**event(1, E2, "SYNBTC"), "conn": conn}])
+    assert (code, out["findings"]) == (3 if findings else 0, findings)
+
+
 def test_every_documented_frame_of_the_channel_shares_the_sequence(check):
     code, out, _ = check([*GOOD, *(event(n, "x", "x", k) for n, k in enumerate(("event_fee_update", "event_finalized", "milestone_updated"), 6))])
     assert code == 0 and out["findings"] == {} and len(out["frames"]) == 5
