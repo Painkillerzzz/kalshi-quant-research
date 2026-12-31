@@ -302,7 +302,7 @@ class SimVenue:
             reason = "expired" if outcome.cause == "expired" else "rejected"
             return [self._close(intent.intent_id, reason, at_ns, outcome.cause, "rejected")]
         out = [self._report(request, submission.entity, at_ns, "accepted", Note(intent.intent_id))]
-        market.consumed.record(intent.outcome_side, result)
+        market.consumed.record(intent.outcome_side, result, intent.intent_id)
         for t in result.takes:
             seq = self._exec_seq[intent.market.ticker] = self._exec_seq.get(intent.market.ticker, 0) + 1
             fill_id = self._next_id(request)
