@@ -161,3 +161,32 @@ def test_a_batch_captured_with_other_hours_is_not_mixed_in(world):
     old = WeatherFacts(w.rows, w.blobs.__getitem__, SPOT, horizon=gfs.horizon(coarse, FIELDS))
     got = [facts.features(q, "synthetic", NY, LAST, "W3", d, GFS) for q in (new, old)]
     assert got == [mdl.Absent("no_visible_run"), mdl.Absent("product_mismatch")]
+
+
+def test_g5_wx_08_another_product_beside_ours_neither_blocks_nor_fills_in():
+    """两种采集时效并存。查询只列声明的产品，其他产品只进审计；我方最新批次缺失时用我方上一批，不用对方的。"""
+    start, d = climate_day(NY, LAST)[0], climate_day(NY, LAST)[0] - H
+    coarse = list(range(0, 31, 3))
+    alone, both = World(), World()
+    for w in (alone, both):
+        w.forecast(start - 11 * H, start - 8 * H, 290, list(range(37)))
+    both.forecast(start - 11 * H, start - 8 * H, 400, coarse)
+    both.forecast(start - 5 * H, start - 2 * H, 400, coarse)  # 我方没有这一时次
+
+    def ours(w):
+        q = WeatherFacts(w.rows, w.blobs.__getitem__, SPOT, horizon=gfs.horizon(list(range(37)), FIELDS))
+        return facts.features(q, "synthetic", NY, LAST, "W3", d, GFS), q.audit
+
+    (a, _), (b, audit) = ours(alone), ours(both)
+    assert isinstance(a, mdl.Features) and (a.rest_f, a.run_id, a.lead_h, a.product) == (b.rest_f, b.run_id, b.lead_h, b.product)
+    assert [x["reason"] for x in audit] == ["other_product"] * 2
+
+
+def test_g5_wx_08_a_revision_of_our_batch_after_completion_is_ignored():
+    start, d = climate_day(NY, LAST)[0], climate_day(NY, LAST)[0] - H
+    w = World()
+    w.forecast(start - 5 * H, start - 3 * H, 290)
+    before = facts.features(queries(w.rows, w.blobs)[0], "synthetic", NY, LAST, "W3", d, GFS)
+    w.forecast(start - 5 * H, start - 2 * H, 400)
+    after = facts.features(queries(w.rows, w.blobs)[0], "synthetic", NY, LAST, "W3", d, GFS)
+    assert isinstance(before, mdl.Features) and before == after

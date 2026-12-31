@@ -86,6 +86,8 @@ def event(answers: Sequence[Answer]) -> Event:
         raise Unsupported(f"站点 {rule.station} 不在首批，或标准时差不符")
     if day is None or rule.unit != "degF" or rule.day_boundary != "assumed_local_standard":
         raise Unsupported("观测日、单位或日界口径不受支持")
+    if len({c.definition.ticker for c in contracts}) != len(contracts):
+        raise Unsupported("同一市场列出多次")
     if any(c.definition.strike_status != "known" or c.comparison != c.definition.strike_type for c in contracts):
         raise Unsupported("行权价待定，或比较方式与行权类型不一致")
     terms = tuple(
@@ -144,10 +146,13 @@ def label(e: Event, settlements: Sequence) -> Labels | core.Absent:
 
     任一市场未知或不可用即不给标签。只用于训练与评估，不得进入特征。历史回补以结算时刻为假定的可知时刻。
     """
-    rows = {s.ticker: s for s in settlements if s is not None}
-    if set(rows) - {m.ticker for m in e.markets} or any(s.environment != e.environment or s.event_ticker not in (None, e.event_ticker) for s in rows.values()):
+    given, names = [s for s in settlements if s is not None], {m.ticker for m in e.markets}
+    if any(s.ticker not in names or s.environment != e.environment or s.event_ticker not in (None, e.event_ticker) for s in given):
         raise ValueError("结算记录不属于该事件")
-    if bad := next((s.reason for s in rows.values() if s.reason), None):
+    rows = {s.ticker: s for s in given}
+    if any(s != rows[s.ticker] for s in given):
+        return core.Absent("label_conflict")  # 同一市场有两份不同的记录；不按先后取舍
+    if bad := next((rows[m.ticker].reason for m in e.markets if m.ticker in rows and rows[m.ticker].reason), None):
         return core.Absent(f"label_{bad}")
     if len(rows) != len(e.markets) or any(s.result is None for s in rows.values()):
         return core.Absent("label_incomplete")

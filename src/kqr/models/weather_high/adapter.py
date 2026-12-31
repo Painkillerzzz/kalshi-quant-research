@@ -188,7 +188,8 @@ def _settled(rows: list[_Lesson]) -> core.Label:
     """同一站日的结算情况，依赖全部市场结果与最终值。"""
     final = _agreed(rows, FINAL)
     kinds = {any(y.result == "scalar" for y in r.labels) for r in rows}
-    if len(kinds) > 1:
+    results = {(y.ticker, y.result) for r in rows for y in r.labels}
+    if len(kinds) > 1 or len(results) != len({t for t, _ in results}):
         raise ValueError(f"{rows[0].f.day} 各样本给出的结算情况不一致")
     basis = [*(y for r in rows for y in r.labels), *final]
     value = final[0].value_raw if final else None

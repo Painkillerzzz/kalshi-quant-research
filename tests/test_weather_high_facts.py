@@ -305,6 +305,42 @@ def test_foreign_settlements_are_a_programming_error():
             facts.label(e, [settled("A", "yes"), bad])
 
 
+@pytest.mark.parametrize("flip", [False, True])
+def test_g5_wx_07_repeated_labels_are_never_overwritten_by_order(flip):
+    e, good = event(*PAIR), [settled("A", "yes"), settled("B", "no")]
+
+    def ask(extra):
+        rows = [*good, extra]
+        return facts.label(e, rows[::-1] if flip else rows)
+
+    assert ask(settled("B", "no")) == facts.label(e, good)  # 完全相同的重复不影响结果
+    for other in (
+        settled("B", "yes"),
+        settled("B", "no", final="44"),
+        settled("B", "no", at=KNOWN + 1),
+        settled("B", "no", evidence_id="s2"),
+        settled("B", "no", revision=1),
+        settled("B", None, final=None, reason="withdrawn"),
+        settled("B", None, final=None, reason="conflict"),
+    ):
+        assert ask(other) == mdl.Absent("label_conflict")
+    for foreign in (settled("B", "no", environment="prod"), settled("B", "no", event_ticker="E-2"), settled("C", "no")):
+        with pytest.raises(ValueError):
+            ask(foreign)
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_g5_wx_07_the_reason_does_not_depend_on_order(flip):
+    rows = [settled("A", None, reason="withdrawn"), settled("B", None, reason="conflict")]
+    assert facts.label(event(*PAIR), rows[::-1] if flip else rows) == mdl.Absent("label_withdrawn")
+
+
+def test_g5_wx_07_a_market_listed_twice_blocks_the_event():
+    for twice in (PAIR[1], replace(PAIR[1], definition=replace(PAIR[1].definition, definition_sha256="f" * 64))):
+        with pytest.raises(facts.Unsupported):
+            event(*PAIR, twice)
+
+
 def test_scalar_payment_and_missing_final_value_are_kept():
     e = event(*PAIR)
     assert facts.label(e, [settled("A", "scalar", final=None), settled("B", "scalar", final=None)]).day.kind == "abnormal"

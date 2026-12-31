@@ -650,6 +650,16 @@ def test_g5_wx_01_worst_evidence_tier_reaches_the_model():
         assert adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit([x], fit_time_ns=START + 11 * H, params=FIT, seed=0).card.exploratory
 
 
+def test_g5_wx_07_opposite_results_for_one_market_are_refused():
+    a, b = lessons(-3, n=1)[0][0], lessons(12, n=1)[0][0]
+    c = replace(b, labels=(replace(b.labels[0], result="yes"), *b.labels[1:]))
+    fit = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit
+    fit([a, b], fit_time_ns=START + 11 * H, params=FIT, seed=0)
+    for rows in ([a, c], [c, a]):
+        with pytest.raises(ValueError):
+            fit(rows, fit_time_ns=START + 11 * H, params=FIT, seed=0)
+
+
 def test_conflicting_facts_of_one_day_are_refused():
     a, b = lessons(-3, n=1)[0][0], lessons(12, n=1)[0][0]
     for name in ("final_value", "day_floor_f"):
