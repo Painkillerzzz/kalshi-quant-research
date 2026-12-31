@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from kqr.catalog.fees import FeeTable
+from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
@@ -133,7 +134,15 @@ def test_each_segment_is_queried_exactly_once():
     ({"available_at_ns": None}, {}),
     ({"available_at_ns": START + 1}, {}),  # 晚一纳秒才可知
     ({"available_at_ns": True}, {}),
+    ({"available_at_ns": -1}, {}),
+    ({"available_at_ns": float(START)}, {}),
     ({"value": None}, {}),
+    ({"tier": "V3"}, {}),  # V3 没有可证的可见时间，所填时刻是伪造的（G3-FEE-08）
+    ({"tier": "V3", "available_at_ns": None}, {}),
+    ({"tier": None}, {}),
+    ({"tier": "V9"}, {}),
+    ({"tier": ["V1"]}, {}),
+    ({}, {"status": "certified"}),
     ({}, {"scope_ticker": "OTHER"}),
     ({}, {"scope": "event"}),  # 事件层却给出系列代码
     ({}, {"scope": "market"}),
@@ -157,3 +166,34 @@ def test_answer_that_breaks_the_query_contract_is_refused_loudly(read, patch, ve
 def test_answer_known_exactly_at_the_decision_is_accepted():
     p = Polls().quiet(H).quiet(2 * H, HALF)
     assert [s.available_at_ns for s in fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)][-1] == START
+
+
+@pytest.mark.parametrize("read", [fee_segments_as_of, terms_as_of])
+@pytest.mark.parametrize("patch", [{"tier": "V3"}, {"evidence_id": None}, {"available_at_ns": START + 1}])
+def test_one_bad_answer_in_a_later_segment_spoils_the_whole_window(read, patch):
+    class Query:
+        def fee_as_of(self, env, series, event, at, decided):
+            a = FeeTable(Polls().quiet(H).quiet(2 * H, HALF).rows, SCHEDULE).fee_as_of(env, series, event, at, decided)
+            return a if at < T0 + 3 * H else SimpleNamespace(**vars(a) | patch)
+
+    with pytest.raises(ValueError, match="费率答案"):
+        read(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+
+
+@pytest.mark.parametrize("tier", ["V1", "V2"])
+def test_trusted_tier_is_carried_with_the_segment(tier):
+    class Query:
+        def fee_as_of(self, *a):
+            return replace(FeeTable(Polls().quiet(2 * H).rows, SCHEDULE).fee_as_of(*a), tier=tier)
+
+    (s,) = fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.tier, s.available_at_ns) == (tier, START)  # 恰在决策时刻可知
+
+
+@pytest.mark.parametrize("reason", ["not_yet_available", "conflict", "unsupported"])
+def test_unavailable_answer_stays_unavailable_whatever_else_it_carries(reason):
+    class Query:
+        def fee_as_of(self, *_):
+            return Answer(None, reason, evidence_id="e", available_at_ns=START, tier="V1")
+
+    assert fee_segments_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == terms_as_of(Query(), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
