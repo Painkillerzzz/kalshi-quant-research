@@ -86,4 +86,8 @@ def terms_over(lookup, start_ns: int, end_ns: int) -> tuple[FeeTerms, ...]:
 
 
 def covers_window(terms: tuple[FeeTerms, ...], start_ns: int, end_ns: int) -> bool:
+    """各段须首尾相接覆盖整段时间。互相重叠时不知该用哪一段，同样视为未知。"""
+    ordered = sorted(terms, key=lambda t: t.effective_from_ns)
+    if any(a.effective_to_ns is None or a.effective_to_ns > b.effective_from_ns for a, b in zip(ordered, ordered[1:])):
+        return False
     return bool(terms) and terms_over(lambda t: next((x for x in terms if x.covers(t)), None), start_ns, end_ns) != ()

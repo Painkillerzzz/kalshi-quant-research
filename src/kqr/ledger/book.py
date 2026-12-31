@@ -462,9 +462,11 @@ class Book:
         return self._orders[intent_id]
 
     def _same_rates(self, terms) -> None:
+        """同一版本号只能有一种费率。历史记录与本批各段一并核对，不写入。"""
+        seen: dict[str, tuple] = {}
         for t in terms:
-            kept = self._rates.get(t.fee_version_id)
-            if kept and kept != _rates_of(t):
+            kept = self._rates.get(t.fee_version_id) or seen.setdefault(t.fee_version_id, _rates_of(t))
+            if kept != _rates_of(t):
                 raise _Isolate("fee_version_conflict", f"{t.fee_version_id}: {kept} / {_rates_of(t)}")
 
     def _remember(self, terms) -> None:
@@ -579,6 +581,10 @@ class Book:
         self._usable()
         if not covers_window(tuple(fees), intent.decided_at_ns, intent.valid_until_ns):
             raise FeeUnknown(intent.intent_id)
+        try:
+            self._same_rates(fees)
+        except _Isolate as e:
+            raise FeeUnknown(e.detail) from None
         market = self._markets.get(intent.market.ticker) or _Market(intent.market, _Outcome())
         return self._extra(market, _Order(Reserve(intent, tuple(fees), False, "-"), intent.count_e2))
 
