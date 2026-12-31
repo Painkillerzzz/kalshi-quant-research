@@ -317,8 +317,15 @@ def test_bad_frame_while_degraded_then_reconnect(tmp_path, keys, caplog, capsys)
             with SegmentStore(data, environment="synthetic") as s:
                 r = Recorder(s, ["SYN-A"], client=c, subscription_id="a", **FAST)
                 task = asyncio.ensure_future(r.run())
-                await until(lambda: len(ex.shakes) == 2 and r._recovered and not r._down)
-                await asyncio.sleep(0.1)
+                record, books = r._record, []
+
+                def noted(kind, connection, **x):
+                    record(kind, connection, **x)
+                    if "orderbook_snapshot" in x.get("raw", ""):
+                        books.append(connection)
+
+                r._record = noted
+                await until(lambda: len(set(books)) == 2 and len(books) >= 3, timeout=30)  # 三次建簿都已落盘
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 

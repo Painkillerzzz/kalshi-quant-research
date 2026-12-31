@@ -105,6 +105,12 @@ def test_one_key_with_many_contents_is_isolated_without_holding_them(monkeypatch
             assert summary(m) == summary(whole)
     whole.close()
     assert not list(tmp_path.iterdir())
+    with _Sorted(7) as rows:  # 冲突键剩余的内容跳过后，紧接的键仍各输出一次
+        for i in range(50):
+            rows.add(("b",), {"n": i})
+        for key in "ac":
+            rows.add((key,), {"n": 0})
+        assert [(key, len(contents)) for key, contents in rows.groups()] == [(("a",), 1), (("b",), 2), (("c",), 1)]
 
     def peak(n):
         """只量读取分组这一步。冲突明细本来就随异常数量增长，不在其内。"""
