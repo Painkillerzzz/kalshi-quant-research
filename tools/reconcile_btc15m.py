@@ -2,6 +2,8 @@
 
 读两个目录：指数历史回补（kqr.external.cfbench_history）与公开目录采集（kqr.ingest）。口径判定在 kqr.models.btc15m.reconcile。
 
+inputs 给出两个目录的输入版本，样本外复验之前须先记下口径与这两个版本。
+
 用法（范围按收盘时刻，含终点、不含起点）：
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
@@ -9,10 +11,11 @@
 异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重，分母是实际比较的份数；covers_every_quarter 为假时样本不完整，比例不可引用。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
-退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比且没有异常；3 其中任一不满足；1 输入不可用。
+退出码：0 口径确定（或冻结的口径逐份相符）、每个刻钟都有合约可比，没有异常也没有损坏段；3 其中任一不满足；1 输入不可用，或两个目录不属同一环境。
 """
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter
@@ -96,8 +99,23 @@ def fetched(pages, contracts: list[Settled]) -> tuple[list[tuple[int, str]], lis
     return points, kept, len(contracts) - len(kept)
 
 
+def one_environment(*readers: SegmentReader) -> str:
+    """两个目录的全部段须来自同一环境，否则不能互相核对。"""
+    seen = {next(iter(r.segment(n)))["environment"] if n else None for r in readers for n in r.segments or [None]}
+    if len(seen) != 1 or not seen <= {"prod", "demo", "synthetic"}:
+        raise ValueError("环境缺失或不一致")
+    return seen.pop()
+
+
+def version(reader: SegmentReader) -> dict:
+    """输入版本。段以内容摘要命名且不可变，全部段名的摘要即可确定这次读了什么。"""
+    return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest()}
+
+
 def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: Candidate | None = None) -> tuple[dict, bool]:
-    contracts, skipped = settled(SegmentReader(catalog_dir).records(), first, last)
+    catalog, history = SegmentReader(catalog_dir), SegmentReader(index_dir)
+    environment, damaged = one_environment(catalog, history), len(catalog.damaged_spans()) + len(history.damaged_spans())
+    contracts, skipped = settled(catalog.records(), first, last)
     points, kept, unfetched = fetched(read(index_dir), contracts)
     r = reconcile(points, kept)
     name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
@@ -105,20 +123,24 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     row = r.rows[chosen] if chosen else None
     complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
     verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
-    whole = len(kept) == (last - first) // QUARTER  # 范围内每个刻钟恰有一份，且指数都抓取过
+    # 逐个刻钟核对，不比总数：缺一份与多一份不能相抵
+    due, got = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept)
+    odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
+    missing, extra = (due - got).total(), (got - due).total()
+    whole = not (missing or extra or odd_span)
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
     out = {
-        "series": SERIES, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": len(kept),
+        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": len(kept),
         "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
-        "agrees_with_every_contract": agrees, "covers_every_quarter": whole, "result_mismatched": r.result_mismatched,
+        "agrees_with_every_contract": agrees, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
         "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept),
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    return out, agrees and whole and odd == 0
+    return out, agrees and whole and odd == 0 and not damaged  # 损坏段里可能有与现存内容矛盾的记录
 
 
 def convention(text: str) -> Candidate:

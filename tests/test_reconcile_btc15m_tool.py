@@ -51,20 +51,21 @@ ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
 
 @pytest.fixture
 def check(tmp_path, run, capsys):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, first=FIRST, last=FIRST + 3600):
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600):
         source = Source()
         for h in range(3):
             start = START + h * 3600
             source.answers[start] = {"data": {"payload": [{"time": ms, "value": v} for ms, v in (index or INDEX).items() if start * 1000 <= ms < (start + 3600) * 1000]}}
         assert run(source, *span(*hours), "--data-dir", tmp_path / "i") == 0
-        with SegmentStore(tmp_path / "c", environment="synthetic") as s:
+        with SegmentStore(tmp_path / "c", environment=env) as s:
             for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):
                 s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/historical/markets", "params": {}, "received_at_ns": n + 1, "raw": json.dumps({"markets": page, "cursor": ""})})
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
+        before()
         code = tool.main(["--index-dir", str(tmp_path / "i"), "--catalog-dir", str(tmp_path / "c"), "--from", t(first), "--to", t(last), *args])
         text = capsys.readouterr().out
-        return code, json.loads(text), text
+        return code, json.loads(text) if text else None, text
 
     return go
 
@@ -144,6 +145,41 @@ def test_anomalies_block_the_verdict_and_each_contract_counts_once(check, frozen
     rows[1] |= {"floor_strike": float(final + 1), "result": "yes"}
     code, out, _ = check(rows, *frozen)
     assert (code, out["convention"], out["agrees_with_every_contract"], out["anomaly_items"], out["anomalous_contracts"], out["anomaly_denominator"]) == (3, TRUTH, True, 2, 1, 4)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_a_missing_quarter_is_not_offset_by_a_second_contract_of_another(check, frozen):
+    """四份都逐份相符，但末刻钟缺、首刻钟有两个代码。"""
+    rows = [contract(e) for e in ENDS[:3]]
+    code, out, _ = check([*rows, {**rows[0], "ticker": "KXBTC15M-AGAIN"}], *frozen)
+    assert (code, out["compared"], out["agrees_with_every_contract"], out["convention"]) == (3, 4, True, TRUTH)
+    assert (out["covers_every_quarter"], out["quarters_missing"], out["contracts_repeated_or_off_quarter"]) == (False, 1, 1)
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize(("change", "counted"), [({"close_time": iso(ENDS[2] - 60)}, "contracts_repeated_or_off_quarter"), ({"open_time": iso(ENDS[1] - 60)}, "contracts_of_other_length")])
+def test_contracts_off_the_quarter_or_of_another_length_break_the_coverage(check, change, counted, frozen):
+    rows = [contract(e) for e in ENDS]
+    rows[2] |= change
+    code, out, _ = check(rows, *frozen)
+    assert code == 3 and not out["covers_every_quarter"] and out[counted] == 1
+
+
+def test_the_input_version_changes_with_the_content(check):
+    rows = [contract(e) for e in ENDS]
+    first = check(rows)[1]["inputs"]
+    again = check(rows)[1]["inputs"]
+    assert first["index"]["segments"] and len(first["index"]["sha256"]) == 64 and first["catalog"] != again["catalog"]  # 又采了一页，目录版本随之改变
+
+
+def test_directories_of_different_environments_are_refused(check):
+    assert check([contract(e) for e in ENDS], env="demo")[:2] == (1, None)
+
+
+@pytest.mark.parametrize("where", ["i", "c"])
+def test_a_damaged_segment_blocks_the_verdict(check, tmp_path, where):
+    code, out, _ = check([contract(e) for e in ENDS], before=lambda: (tmp_path / where / "damaged" / "lost-000000000999.jsonl").write_bytes(b"{broken"))
+    assert code == 3 and out["damaged_segments"] == 1 and out["agrees_with_every_contract"]
 
 
 @pytest.mark.parametrize("args", [["--from", "2030-01-01T00:00:01Z", "--to", "2030-01-01T01:00:00Z"], ["--from", "2030-01-01T01:00:00Z", "--to", "2030-01-01T01:00:00Z"],
