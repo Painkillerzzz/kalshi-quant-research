@@ -247,6 +247,24 @@ def quantiles(values: list[float]) -> dict:
     return {"n": len(v), "p50_ms": round(v[len(v) // 2] * 1000, 3), "p99_ms": round(v[len(v) * 99 // 100] * 1000, 3), "max_ms": round(v[-1] * 1000, 3)}
 
 
+class Metered(SegmentStore):
+    """照原样写入，另记每次真正发布的段（含清单登记、关闭时隐式的封段，不含空封）与每条真正写入的记录。"""
+
+    def __init__(self, *a, published: list, written: list, **kw):
+        self._published, self._written = published, written
+        super().__init__(*a, **kw)
+
+    def _publish(self, *a, **kw):
+        name = super()._publish(*a, **kw)
+        self._published.append((name, time.monotonic()))
+        return name
+
+    def append(self, *a, **kw):
+        out = super().append(*a, **kw)
+        self._written[0] += 1
+        return out
+
+
 def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = MIN, fault_every: int = 5000, live: LiveBackups | None = None) -> dict:
     """写出一整天，并返回计划、期望值与写入端的停顿。"""
     rate = deltas / DAY / 3
@@ -260,15 +278,15 @@ def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = M
         spots(truth()), catalog(), observations(), listings(), batches(blob_bytes), [(c - 0.001, "crash", []) for c in CRASHES],
     ]  # fmt: skip
     now, last = [0], float("-inf")
-    opened = lambda: SegmentStore(root, environment="synthetic", clock=lambda: now[0])  # noqa: E731
+    published, written = [], [0]
+    opened = lambda: Metered(root, environment="synthetic", clock=lambda: now[0], published=published, written=written)  # noqa: E731
     store, ledger = opened(), Ledger()
-    pauses, wall = {False: [], True: []}, {False: 0.0, True: 0.0}
-    seals, segment = [], 0
+    pauses, records, segment = {False: [], True: []}, {False: 0, True: 0}, 0
+    started = time.perf_counter()
 
     def seal():
         nonlocal segment
         store.seal()
-        seals.append(time.monotonic())
         ledger.sealed()
         segment = 0
 
@@ -279,7 +297,10 @@ def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = M
         busy = live is not None and t >= DAY / 2
         if busy and segment % 100 == 0:
             live.poll()
-        began = time.perf_counter()
+        if rec is None:
+            ledger.add(now[0], entries, stored=False)  # 这一帧没有收到，写入端没有动作
+            continue
+        began, before = time.perf_counter(), written[0]
         if rec == "crash":  # 进程被杀，未封段中部损坏
             store.flush()
             path = store._path
@@ -304,23 +325,23 @@ def generate(root: Path, deltas: int, blob_bytes: int, *, check_every: float = M
                               "object_version": None, "etag": f'"{plan.run_id}"', "received_at_ns": now[0], "backfilled_at_ns": None, "processed_at_ns": now[0]})  # fmt: skip
                 ledger.add(now[0], [("object", plan.run_id, len(objects))])
                 segment += 1
-        elif rec is None:
-            ledger.add(now[0], entries, stored=False)  # 这一帧没有收到
         else:
             store.append({**rec, "received_at_ns": now[0]})
             ledger.add(now[0], entries)
             segment += 1
             if rec["kind"] == "ws_close" or segment >= 50_000:
                 seal()
-        took = time.perf_counter() - began
-        pauses[busy].append(took)
-        wall[busy] += took
+        pauses[busy].append(time.perf_counter() - began)
+        records[busy] += written[0] - before
     store.close()
+    wall = time.perf_counter() - started
     ledger.sealed()
     markets = {m: [[ns(0), ns(DAY)]] for m in WEATHER} | {m: [[ns(a), ns(b)]] for a, b, ms in quarters for m in ms}
     plan = {"start_ns": ns(0), "end_ns": ns(DAY), "markets": markets, "weather": {"environment": "synthetic", "config": CONFIG}}
-    writer = {("with_backup" if k else "alone"): {**quantiles(v), "records_per_s": int(len(v) / wall[k])} for k, v in pauses.items() if v}
-    return {"plan": plan, "expected": ledger.expected(plan), "faults": ledger.faults(), "records": store._seq, "writer": writer, "seals": seals,
+    # n 是写入端动作数：一次动作可能写一条、写一整批对象，或只是崩溃重开。吞吐只按真正写入的记录计，分别除以动作耗时与端到端墙钟
+    writer = {("with_backup" if k else "alone"): {**quantiles(v), "records": records[k], "busy_s": round(sum(v), 2), "records_per_busy_s": int(records[k] / sum(v))} for k, v in pauses.items() if v}
+    writer |= {"records_written": written[0], "wall_s": round(wall, 2), "records_per_wall_s": int(written[0] / wall)}
+    return {"plan": plan, "expected": ledger.expected(plan), "faults": ledger.faults(), "records": store._seq, "writer": writer, "published": published,
             "bytes": sum(p.stat().st_size for d in ("sealed", "damaged", "blobs") for p in (root / d).iterdir())}  # fmt: skip
 
 
@@ -666,6 +687,44 @@ def members(path) -> dict:
     return json.loads(Path(path).read_text())["files"]
 
 
+# 每次运行都必须逐项给出结论。没有执行到的记为未完成，与失败同样返回非零
+REQUIRED = (
+    "登记的封段与目录逐段相符", "边录制边备份：均成功，复制期间有新段封存", "边录制边备份：成员与同一边界逐项相符", "边界核对能发现换掉的成员",
+    "边录制边备份：恢复后与同一边界重建一致", "重建结果与独立期望逐项相符", "注入的故障部分被隔离、部分可判定", "两次静态备份成员与摘要相同", "恢复后重建一致",
+    "差异：离线全部保留，在线保留最近一千条", "停采：全部停采均告警", "停采：停采后健康路继续落盘", "停采：健康路序号连续", "停采：健康路重建后全程有效", "停采：期间备份均成功",
+)  # fmt: skip
+
+
+def verdict(checks: dict) -> tuple[list[str], int]:
+    """验收项集合固定，多一项少一项都不算通过。"""
+    if extra := checks.keys() - set(REQUIRED):
+        raise AssertionError(f"未登记的验收项: {sorted(extra)}")
+    lines = [f"{'PASS' if checks[k] else 'FAIL'} {k}" if k in checks else f"MISSING {k}" for k in REQUIRED]
+    return lines, 0 if all(checks.get(k) for k in REQUIRED) else 1
+
+
+def live_copies(work: Path, published: list, copies: list[dict]) -> tuple[dict, list[str]]:
+    """边录制边备份的各项核对。没有一次成功时只给出失败项，依赖备份结果的项留待判为未完成。"""
+    checks, root = {}, work / "d"
+    good = [c for c in copies if c["code"] == 0]
+    during = [sum(c["copy_from"] <= t <= c["copy_to"] for _, t in published) for c in good]
+    print("backup_while_recording", json.dumps({"runs": len(copies), "failed": len(copies) - len(good), "segments_sealed_while_copying": during, "copy_s": [round(c["copy_to"] - c["copy_from"], 2) for c in good]}), flush=True)
+    checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and max(during) > 0
+    # 取除最后一段外的边界，总有一段在界外可供替换，不受最后一次备份是否已含全部段影响。数量不变、换掉一个成员，核对必须失败
+    order = [f"sealed/{n}.jsonl" for n in SegmentReader(root).segments]
+    inner = boundary(root, dict.fromkeys(order[:-1]))
+    swapped = {**{k: v for k, v in inner.items() if k != order[0]}, order[-1]: order[-1][7:-6]}
+    checks["边界核对能发现换掉的成员"] = len(swapped) == len(inner) and not mismatches({"files": boundary(root, inner)}, {"files": inner}) and bool(mismatches({"files": boundary(root, swapped)}, {"files": swapped}))
+    if not good:
+        return checks, []
+    exact = [mismatches({"files": boundary(root, members(c["path"]))}, {"files": members(c["path"])}) for c in good]
+    checks["边录制边备份：成员与同一边界逐项相符"] = not any(exact)
+    run(work, "restore_live")
+    assemble(root, work / "same_boundary", members(good[-1]["path"]))
+    checks["边录制边备份：恢复后与同一边界重建一致"] = run(work, "build:restored_live")["build_sha256"] == run(work, "build:same_boundary")["build_sha256"]
+    return checks, [x for rows in exact for x in rows]
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--deltas", type=int, default=300_000, help="全天增量帧总数的近似值")
@@ -687,24 +746,11 @@ def main() -> int:
         (work / "plan.json").write_text(json.dumps(made["plan"]))
         expected = json.loads(json.dumps(made["expected"]))
         shown = {k: made[k] for k in ("records", "faults", "writer")}
-        print("load", json.dumps({**shown, "segments": len(made["seals"]), "bytes_mib": made["bytes"] >> 20, "wall_s": round(time.perf_counter() - began, 1)}), flush=True)
-
-        good = [c for c in copies if c["code"] == 0]
-        during = [sum(c["copy_from"] <= t <= c["copy_to"] for t in made["seals"]) for c in good]
-        print("backup_while_recording", json.dumps({"runs": len(copies), "failed": len(copies) - len(good), "segments_sealed_while_copying": during, "copy_s": [round(c["copy_to"] - c["copy_from"], 2) for c in good]}), flush=True)
-        exact = [mismatches({"files": boundary(work / "d", members(c["path"]))}, {"files": members(c["path"])}) for c in good]
-        problems += [x for rows in exact for x in rows]
-        checks["边录制边备份：均成功，复制期间有新段封存"] = bool(good) and len(good) == len(copies) and max(during) > 0
-        checks["边录制边备份：成员与同一边界逐项相符"] = bool(good) and not any(exact)
-        latest = members(good[-1]["path"])
-        inside = set(latest)
-        spare = next((f"sealed/{x.name}" for x in (work / "d" / "sealed").iterdir() if f"sealed/{x.name}" not in inside), None)
-        if spare:  # 数量不变、换掉一个成员，核对必须失败
-            swapped = {**{k: v for k, v in latest.items() if k != min(latest)}, spare: spare[7:-6]}
-            checks["边界核对能发现换掉的成员"] = bool(mismatches({"files": boundary(work / "d", latest)}, {"files": swapped}))
-        run(work, "restore_live")
-        assemble(work / "d", work / "same_boundary", latest)
-        checks["边录制边备份：恢复后与同一边界重建一致"] = run(work, "build:restored_live")["build_sha256"] == run(work, "build:same_boundary")["build_sha256"]
+        print("load", json.dumps({**shown, "segments": len(made["published"]), "bytes_mib": made["bytes"] >> 20, "wall_s": round(time.perf_counter() - began, 1)}), flush=True)
+        checks["登记的封段与目录逐段相符"] = sorted(n for n, _ in made["published"]) == sorted(x.stem for x in (work / "d" / "sealed").iterdir())
+        found, differing = live_copies(work, made["published"], copies)
+        checks |= found
+        problems += differing
 
         first = run(work, "build:d")
         wrong = mismatches(expected, json.loads((work / "observed-d.json").read_text()))
@@ -724,9 +770,9 @@ def main() -> int:
         print("capacity", json.dumps({"build_records_per_s": int(made["records"] / first["seconds"])}))
     for x in problems[:20]:
         print("DIFF", x)
-    for k, ok in checks.items():
-        print("PASS" if ok else "FAIL", k)
-    return 0 if all(checks.values()) else 1
+    lines, code = verdict(checks)
+    print("\n".join(lines))
+    return code
 
 
 if __name__ == "__main__":

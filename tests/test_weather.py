@@ -257,9 +257,9 @@ def test_g1_20_temperature_becomes_available_only_when_received(tmp_path, sky):
     assert [v["temperature_c"] for v in late["observations"][0]["versions"]] == ["5.6"] and late["observations"][0]["temperature_available_at_ns"] == INIT + 10 * MIN
 
 
-@pytest.mark.parametrize("first,then", [("5", 5), (5, "5")])
+@pytest.mark.parametrize("first,then", [("5", 5), (5, "5"), ({"number": "5"}, 5), (5, {"number": "5"}), (["number", 5], 5), (True, "True")])
 def test_g1_25_type_correction_is_a_new_version(tmp_path, sky, first, then):
-    """文本与数值字面相同，只有数值是温度；更正之后再原样重复一次。"""
+    """文本与数值字面相同，或与内部的类型标记同形，只有数值是温度；更正之后再原样重复一次。"""
     kw, steps = {"stations": ["KNYC"]}, {0: first, 5: then, 10: then}
     polls(tmp_path, sky, steps, kw, lambda m: setattr(sky, "temperature", degrees(steps[m])))
     (o,) = view(tmp_path, kw, INIT, INIT + 15 * MIN)["observations"]
@@ -267,7 +267,7 @@ def test_g1_25_type_correction_is_a_new_version(tmp_path, sky, first, then):
     texts = [r["raw_ref"] for r in rows(tmp_path, "external_text")]
     (x,) = o["observations"]
     assert [(v["temperature_c"], v["raw_ref"]) for v in x["versions"]] == [("5" if v == 5 and not isinstance(v, str) else None, ref) for v, ref in zip((first, then), texts)]
-    assert x["temperature_available_at_ns"] == INIT + (5 * MIN if then == 5 else 0) and o["with_temperature"] == (2 if then == 5 else 1)
+    assert x["temperature_available_at_ns"] == (INIT + (5 * MIN if then == 5 else 0) if 5 in (first, then) else None) and o["with_temperature"] == sum(v == 5 and type(v) is int for v in (first, then, then))
     (early,) = view(tmp_path, kw, INIT, INIT + 5 * MIN)["observations"]
     (late,) = view(tmp_path, kw, INIT + 5 * MIN, INIT + 15 * MIN)["observations"]
     assert early["observations"][0]["versions"] + late["observations"][0]["versions"] == x["versions"]
