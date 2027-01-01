@@ -248,5 +248,5 @@ def manifest(rows: list[dict], catalog: NbaCatalog, listed: tuple[UniverseRow, .
     inputs = {"records": sorted(digest(r) for r in rows), "approvals": sorted(digest(asdict(a)) for a in catalog.approvals), "universe": sorted(digest(asdict(r)) for r in listed)}
     return Manifest(
         catalog.environment, commit, min(times), max(times) + 1, tuple(Source(k, licenses.get(k, License()), have[k], (SERIES,)) for k in KINDS), tuple((k, digest(v)) for k, v in inputs.items()), max(seen),
-        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME, universe_sources=_GAME,
+        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME, universe_sources=ROSTER,
     )  # fmt: skip

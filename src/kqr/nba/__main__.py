@@ -11,8 +11,8 @@
 
 import argparse
 import json
+import logging
 import os
-import shutil
 import sys
 import tempfile
 from collections.abc import Callable
@@ -34,6 +34,8 @@ from kqr.nba.rules import APPROVALS
 from kqr.nba.slate import build, candidates, external_rows, records, uses_table
 from kqr.nba.strategy import Execution
 from kqr.nba.synthetic import APPROVED
+
+log = logging.getLogger(__name__)
 
 FORECAST = "forecast"  # 许可登记里外部概率表的来源名称
 TOP_ONLY = Execution(step_e2=1, precision_e6=100)  # 快照只用其中的有效期与精度取费率
@@ -85,11 +87,11 @@ def _synthetic() -> dict:
 
 def _registered(path: Path | None) -> dict:
     """每次都重新读登记，看得到其间的撤回。"""
-    from kqr.data.manifest import License
+    from kqr.data.manifest import read_registry
 
     if path is None:
         raise PermissionError("没有给出许可登记")
-    return {k: License(**v) for k, v in json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique).items()}
+    return read_registry(path)
 
 
 def _permit(path: Path | None, kinds: tuple[str, ...]) -> dict:
@@ -103,7 +105,9 @@ def _permit(path: Path | None, kinds: tuple[str, ...]) -> dict:
 
 @contextmanager
 def _staged(out: Path, check: Callable[[], object]):
-    """先写到同一目录下的暂存路径，写完、落盘之后再核一次许可，随即改名到位。并发的撤回以这一次读取为准：此前撤回的不发布，也不留暂存。"""
+    """先写到同一目录下的暂存路径，写完、落盘之后再核一次许可，随即改名到位。并发的撤回以这一次读取为准：此前撤回的不发布。
+
+    不论因何失败都逐项删除暂存，一处删不掉不妨碍其余，残留写进日志与首因的附注，报出的仍是首因。"""
     tmp = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     try:
         yield tmp
@@ -114,8 +118,26 @@ def _staged(out: Path, check: Callable[[], object]):
             publish(tmp, out)
         else:
             os.link(tmp, out)  # 目标已存在即失败，不像改名那样覆盖
-    finally:
-        shutil.rmtree(tmp) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+    except BaseException as e:
+        if tmp.is_dir():
+            from kqr.data.store import discard  # 目录都由它的写入方写成，pyarrow 必已装好
+
+            discard(tmp, e)
+        elif note := _unlinked(tmp):
+            e.add_note(note)
+        raise
+    _unlinked(tmp)  # 已经到位，多出的一个名字删不掉只报告，不算失败
+
+
+def _unlinked(tmp: Path) -> str | None:
+    """删除单个暂存文件，删不掉时记入日志并返回说明，不报错，免得盖住首因。"""
+    try:
+        tmp.unlink(missing_ok=True)
+        return None
+    except OSError as e:
+        note = f"暂存没有删净，须人工删除 {tmp}: {e}"
+        log.error(note)
+        return note
 
 
 def _save(tmp: Path, body: dict) -> None:
@@ -155,14 +177,17 @@ def _labels(a) -> tuple[dict, bool]:
     from kqr.ingest.segments import SegmentReader
     from kqr.nba.labels import KINDS, labels, relevant, summary
 
-    allow = partial(_permit, a.licenses, () if a.synthetic else tuple(dict.fromkeys((*dataset.ROSTER, *KINDS))))
-    allow()  # 先于读全集与打开留存
-    d = Dataset(a.dataset, licenses=None if a.synthetic else partial(_registered, a.licenses))
+    now, sources = None if a.synthetic else partial(_registered, a.licenses), {*dataset.ROSTER, *KINDS}
+    _permit(a.licenses, () if a.synthetic else tuple(sources))  # 先于读全集与打开留存
+    d = Dataset(a.dataset, licenses=now)
+    sources |= {*d.manifest["manifest"]["universe_sources"]}  # 清单另有声明的一并核对
+    allow = partial(_permit, a.licenses, () if a.synthetic else tuple(sources))
+    allow()
     rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
     universe = tuple(d.universe())
     made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], universe)
     with _staged(a.out, allow) as tmp:
-        wrote = write_labels(tmp, made)
+        wrote = write_labels(tmp, made, sources=sources, licenses=now)
         report = summary(made, states, universe, Vault(tmp, universe).scorer(2**63 - 1))  # 由写出的文件数出，与评分一方读到的相同
     return {**wrote, **report}, report["samples"]["scorable"] > 0
 

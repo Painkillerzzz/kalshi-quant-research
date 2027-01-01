@@ -5,18 +5,19 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
 
 from kqr.catalog.settlements import SettlementTable
 from kqr.core.canonical import sha256
-from kqr.data import vault
+from kqr.data import store, vault
 from kqr.data.hindsight import known_by
 from kqr.data.store import Dataset
 from kqr.data.types import text_sha256
 from kqr.data.vault import Vault, write_labels
-from kqr.nba.__main__ import main
+from kqr.nba.__main__ import _staged, main
 from kqr.nba.labels import labels, pairs, relevant, summary
 from kqr.nba.synthetic import ENV, HOUR, T0, Pages, event, iso, pair_markets
 
@@ -375,7 +376,11 @@ def test_赛程许可撤回后不得再用全集写标签_读前与中途都拒�
     command = ["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f), "--out"]
     monkeypatch.setattr("kqr.ingest.segments.SegmentReader", reader)
     register()
-    assert main([*command, str(tmp_path / "before")]) == 0  # past、quote 没有登记也可以
+    with monkeypatch.context() as m:
+        wrote, real = [], vault.write_labels
+        m.setattr(vault, "write_labels", lambda *a, **kw: (wrote.append(kw), real(*a, **kw))[1])
+        assert main([*command, str(tmp_path / "before")]) == 0  # past、quote 没有登记也可以
+    assert set(wrote[0]["sources"]) == set(KINDS) and set(wrote[0]["licenses"]()) == set(KINDS)  # 共享写入另按现行登记核对
     kept = {p: p.read_bytes() for p in (tmp_path / "before").iterdir()}
     for no in ({"local_use": "denied"}, {"store": "denied"}):
         register(**no)
@@ -389,6 +394,60 @@ def test_赛程许可撤回后不得再用全集写标签_读前与中途都拒�
         assert main([*command, str(tmp_path / "out")]) == 1 and capsys.readouterr().out == ""
         monkeypatch.undo()
     assert {p.name for p in tmp_path.iterdir()} == {"data", f.name, "before"} and {p: p.read_bytes() for p in (tmp_path / "before").iterdir()} == kept
+
+
+def stuck(monkeypatch, name):
+    """暂存里名为 name 的文件删不掉。"""
+    plain = os.unlink
+
+    def unlink(path, *a, **kw):
+        if os.path.basename(path) == name or name == "*" and str(path).endswith(".tmp"):
+            raise OSError("删不掉")
+        return plain(path, *a, **kw)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+
+
+@pytest.mark.parametrize("command", ["dataset", "labels"])
+def test_内层写完后撤回而有文件删不掉_其余删净_首因与残留都报出_正式目标未动(tmp_path, monkeypatch, capsys, caplog, command):
+    """整份写完、只差外层最后一次核对时撤回。"""
+    data, f, out = tmp_path / "data", tmp_path / "licenses.json", tmp_path / "out"
+    register = lambda state: f.write_text(json.dumps({k: {"local_use": "allowed", "store": state, "basis": "合成数据"} for k in (*KINDS, "past", "quote")}), encoding="utf-8")  # noqa: E731
+    pages = results(listed(), NIGHT, "AAABBB", YES, NO)
+    monkeypatch.setattr("kqr.ingest.segments.SegmentReader", lambda root: type("R", (), {"records": lambda self: iter(pages.rows)})())
+    monkeypatch.setattr("kqr.nba.__main__.records", lambda root: iter(pages.rows))
+    register("allowed")
+    made = ["dataset", "--task", "game", "--data-dir", "light", "--environment", "synthetic", "--first", "2030-01-04", "--last", "2030-01-04", "--commit", "x", "--licenses", str(f)]
+    assert main([*made, "--out", str(data)]) in (0, 3)
+    capsys.readouterr()
+    module, name, first = (vault, "write_labels", "labels.parquet") if command == "labels" else (store, "write", "manifest.json")
+    real = getattr(module, name)
+
+    def then(*a, **kw):
+        done = real(*a, **kw)
+        register("denied")
+        stuck(monkeypatch, first)
+        return done
+
+    monkeypatch.setattr(module, name, then)
+    assert main([*(["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f)] if command == "labels" else made), "--out", str(out)]) == 1
+    (left,) = [p for p in tmp_path.iterdir() if p not in (data, f)]
+    assert left.name.startswith(".out.") and [p.name for p in left.rglob("*") if p.is_file()] == [first] and not out.exists()
+    assert str(left) in caplog.text and "删不掉" in caplog.text and "PermissionError" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_单个文件的暂存删不掉_首因不变_已到位的仍算成功(tmp_path, monkeypatch, caplog, refused):
+    def check():
+        stuck(monkeypatch, "*")
+        if refused:
+            raise PermissionError("已撤回")
+
+    out = tmp_path / "r.json"
+    with pytest.raises(PermissionError, match="已撤回") if refused else nullcontext() as e, _staged(out, check) as tmp:
+        tmp.write_text("{}")
+    (left,) = [p for p in tmp_path.iterdir() if p != out]
+    assert out.exists() == (not refused) and str(left) in caplog.text and (not refused or any("删不掉" in n for n in e.value.__notes__))
 
 
 @pytest.mark.parametrize("stage", ["write_rows", "publish"])
