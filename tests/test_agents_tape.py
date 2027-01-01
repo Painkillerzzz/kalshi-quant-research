@@ -2,7 +2,7 @@
 
 import pytest
 
-from agents_synthetic import S, Scripted, Tooled, member, task
+from agents_synthetic import T0, S, Scripted, Tooled, member, task
 from kqr.agents.council import CallBudget, Council, DebatePlan
 from kqr.agents.receipts import Receipts
 from kqr.agents.tape import Recorder, Sealed, Tape
@@ -54,8 +54,10 @@ def test_changed_sample_finds_no_record():
 
 def test_asking_again_cannot_overwrite_a_sealed_record():
     tape, _ = recorded()
+    again = {x: Recorder(Scripted(0.55), tape, Receipts(OPEN)) for x in "abc"}
     with pytest.raises(ValueError, match="已封存"):
-        play({x: Recorder(Scripted(0.55), tape, Receipts(OPEN)) for x in "abc"})
+        play(again)
+    assert all(r._agent.turns == [] for r in again.values())  # 拒绝发生在调用之前
 
 
 def test_altered_record_is_refused():
@@ -64,16 +66,20 @@ def test_altered_record_is_refused():
         Tape.loads(tape.dumps().replace('"yes":0.9', '"yes":0.1'))
 
 
-def test_tool_receipts_are_sealed_with_the_call_and_replayed():
+@pytest.mark.parametrize("late", [False, True])
+def test_tool_receipts_are_sealed_with_the_call_and_replayed(late):
     def session(wrap):
         receipts = Receipts(OPEN)
         roster = tuple(member(x, tools=("book",)) for x in "abc")
         return receipts, roster, {x: wrap(x, receipts) for x in "abc"}
 
     tape = Tape()
-    receipts, roster, agents = session(lambda x, r: Recorder(Tooled(r), tape, r))
+    receipts, roster, agents = session(lambda x, r: Recorder(Tooled(r, available_at=T0 + late), tape, r))
     live = play(agents, roster, receipts=receipts)
-    assert all(a.status == "ok" and a.statement.evidence_ids[0].startswith("tool:") for a in live[0].answers)
+    if late:  # 违规的成员在回放里同样没有票
+        assert {a.status for a in live[0].answers} == {"unknown_evidence"} and {a.status for a in live[1].final.answers} == {"exposed"}
+    else:
+        assert all(a.status == "ok" and a.statement.evidence_ids[0].startswith("tool:") for a in live[0].answers)
     loaded = Tape.loads(tape.dumps())
     receipts, roster, agents = session(lambda x, r: Sealed(loaded, r))
     assert flat(play(agents, roster, receipts=receipts)) == flat(live)

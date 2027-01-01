@@ -10,7 +10,7 @@ from agents_synthetic import BUCKETS, T0, S, Scripted, Tooled, member, task
 from kqr.agents.aggregate import Rule, pool, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan, Mailbox
 from kqr.agents.receipts import Receipts
-from kqr.agents.types import AllowList, Reply, Statement, Task
+from kqr.agents.types import AllowList, AlreadySealed, Reply, Statement, Task
 
 ABC = tuple(member(x) for x in "abc")
 OPEN = AllowList({"fixture": frozenset({"synthetic"})})
@@ -312,7 +312,7 @@ def test_registered_tool_evidence_is_accepted_and_stays_usable_in_later_rounds()
     assert status(d.final)["a"] == "ok"
 
 
-@pytest.mark.parametrize("where", ["task", "member", "replica"])
+@pytest.mark.parametrize("where", ["task", "member", "replica", "scope"])
 def test_receipt_of_another_call_is_refused(where):
     receipts = Receipts(OPEN)
     agent = Tooled(receipts)
@@ -321,9 +321,9 @@ def test_receipt_of_another_call_is_refused(where):
     if where == "task":
         _, again = tooled(borrowed, receipts, task("s2"))
     elif where == "member":
-        _, again = ask({"a": Scripted(0.6), "b": borrowed, "c": Scripted(0.6)}, None, TOOLED, receipts=receipts)
+        again = council({"a": Scripted(0.6), "b": borrowed, "c": Scripted(0.6)}, receipts=receipts).ask(task(), TOOLED, 30 * S, scope="other")
     else:
-        again = council({"a": borrowed, "b": Scripted(0.6), "c": Scripted(0.6)}, receipts=receipts).ask(task(), TOOLED, 30 * S, replica=1)
+        again = council({"a": borrowed, "b": Scripted(0.6), "c": Scripted(0.6)}, receipts=receipts).ask(task(), TOOLED, 30 * S, **({"replica": 1} if where == "replica" else {"scope": "other"}))
     assert status(again)["b" if where == "member" else "a"] == "unknown_evidence"
 
 
@@ -337,6 +337,97 @@ def test_late_receipt_voids_the_answer_even_if_not_cited(late, cite):
     for edge in ({"available_at": T0}, {"returned_after": 5 * S}, {"returned_after": 0}):
         fine = Receipts(OPEN)
         assert status(tooled(Tooled(fine, cite=cite, **edge), fine)[1])["a"] == "ok"
+
+
+class LateOnce(Tooled):
+    """只在指定阶段用一次工具，内容决策后 1 纳秒才可得；之后不再用工具，每轮都引用那份回执。"""
+
+    def __init__(self, receipts, when=("answer", 0), breaks=False, **kw):
+        super().__init__(receipts, **{"available_at": T0 + 1} | kw)
+        self.when, self.breaks = when, breaks
+
+    def act(self, turn):
+        if (turn.phase, turn.round) == self.when:
+            self.turns.append(turn)
+            self.issued.append(self.receipts.record(turn, "book", {}, {}, self.source, available_at_ns=self.available_at, returned_at_ns=turn.opens_at_ns + 1))
+            if self.breaks:
+                raise RuntimeError
+            reply = replace(Scripted.act(self, turn))
+            self.turns.pop()
+        else:
+            reply = Scripted.act(self, turn)
+        if not self.issued or turn.phase == "challenge":
+            return reply
+        return replace(reply, payload=reply.payload | {"evidence_ids": [self.issued[0].evidence_id]})
+
+
+def late_debate(receipts, a, roster=None, plan=PLAN, egress=OPEN):
+    roster = roster or tuple(member(x, tools=("book",)) for x in "abc")
+    agents = {"a": a, "b": Scripted(0.6), "c": Scripted(0.6)}
+    return agents, *debate(agents, roster=roster, plan=plan, receipts=receipts, egress=egress)
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_member_that_saw_late_information_is_isolated_in_every_later_round(breaks):
+    """G5-AGENTS-118-03：晚到的回执不能在后续没有工具调用的轮次转正，看过它的成员也不再作答或发言。"""
+    receipts = Receipts(OPEN)
+    agents, first, d = late_debate(receipts, LateOnce(receipts, breaks=breaks), plan=replace(PLAN, rounds=2))
+    late = agents["a"].issued[0].evidence_id
+    assert status(first)["a"] == ("agent_error:RuntimeError" if breaks else "unknown_evidence")
+    assert [status(p) for p in d.phases] == [{"a": "exposed", "b": "ok", "c": "ok"}] * 4
+    assert len(agents["a"].turns) == 1 and all(c.member_id != "a" for p in d.phases for c in p.calls)
+    assert all(m.sender != "a" for p in d.phases for m in p.messages)
+    assert all(late not in s.evidence for p in (first, *d.phases) for s in p.seen.values())
+    assert all(p.seen["a"].exposed and not p.seen["b"].exposed for p in (first, *d.phases))
+    assert tally(Rule("max_voting"), task(), ABC, d.final.answers).valid == 2
+
+
+def test_exposure_during_the_debate_silences_the_member_from_then_on():
+    receipts = Receipts(OPEN)
+    agents, first, d = late_debate(receipts, LateOnce(receipts, when=("challenge", 1)))
+    assert status(first)["a"] == "ok"
+    assert [status(p)["a"] for p in d.phases] == ["unknown_evidence", "exposed"]
+    assert all(m.sender != "a" for m in d.phases[1].messages)
+
+
+def test_late_evidence_cannot_be_relayed_by_another_member():
+    receipts = Receipts(OPEN)
+    a = LateOnce(receipts)
+
+    class Relays(Scripted):
+        def act(self, turn):
+            reply = super().act(turn)
+            return replace(reply, payload=reply.payload | {"evidence_ids": [a.issued[0].evidence_id]}) if turn.phase == "revise" else reply
+
+    roster = tuple(member(x, tools=("book",)) for x in "abc")
+    _, d = debate({"a": a, "b": Relays(0.6), "c": Scripted(0.6)}, roster=roster, receipts=receipts)
+    assert status(d.final) == {"a": "exposed", "b": "unknown_evidence", "c": "ok"}
+
+
+def test_sources_of_unfit_receipts_still_restrict_what_leaves():
+    egress = AllowList({"fixture": frozenset({"synthetic", "licensed"})})
+    receipts = Receipts(egress)
+    _, first, d = late_debate(receipts, LateOnce(receipts, source="licensed"), egress=egress)
+    assert all("licensed" in p.seen["a"].sources for p in (first, *d.phases))
+
+
+def test_receipt_available_exactly_at_the_decision_stays_usable_without_further_tools():
+    receipts = Receipts(OPEN)
+    agents, first, d = late_debate(receipts, LateOnce(receipts, available_at=T0))
+    assert status(first)["a"] == status(d.final)["a"] == "ok" and len(agents["a"].issued) == 1
+
+
+def test_repeating_a_call_is_refused_before_it_is_made():
+    """G5-AGENTS-118-04：换一个协调器也不能借用登记处里已有的回执；换执行归属则各自执行。"""
+    receipts = Receipts(OPEN)
+    agent = Tooled(receipts)
+    c, _ = tooled(agent, receipts)
+    fresh = {x: Scripted(0.6) for x in "abc"}
+    for again in (c, council(fresh, receipts=receipts)):
+        with pytest.raises(AlreadySealed):
+            again.ask(task(), TOOLED, 30 * S)
+    assert len(agent.turns) == 1 and all(x.turns == [] for x in fresh.values())
+    assert status(c.ask(task(), TOOLED, 30 * S, scope="other"))["a"] == "ok" and len(agent.turns) == 2
 
 
 @pytest.mark.parametrize("bad", [{"tool": "web"}, {"source": "licensed"}])
@@ -414,12 +505,10 @@ def test_contract_lists_states_and_peers():
 
 def test_turn_digest_isolates_permissions_models_prompts_and_replicas():
     agents = {x: Scripted(0.6) for x in "abc"}
-    c, _ = ask(agents, receipts=Receipts(OPEN))
-    c.ask(task(), ABC, 30 * S, replica=1)
-    c.ask(task(), (member("a", tools=("book",)), *ABC[1:]), 30 * S)
-    c.ask(task(), (member("a", prompt_version="p2"), *ABC[1:]), 30 * S)
-    c.ask(task("s2"), ABC, 30 * S)
-    assert len({t.digest() for t in agents["a"].turns}) == 5
+    book, p2 = member("a", tools=("book",)), member("a", prompt_version="p2")
+    for t, a, kw in [(task(), ABC[0], {}), (task(), ABC[0], {"replica": 1}), (task(), ABC[0], {"scope": "x"}), (task(), book, {}), (task(), p2, {}), (task("s2"), ABC[0], {})]:
+        council(agents, receipts=Receipts(OPEN)).ask(t, (a, *ABC[1:]), 30 * S, **kw)
+    assert len({t.digest() for t in agents["a"].turns}) == 6
 
 
 def test_everything_runs_without_a_network(monkeypatch):

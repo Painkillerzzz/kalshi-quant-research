@@ -12,6 +12,7 @@ from agents_synthetic import BUCKETS, T0, S, Scripted, member, task
 from kqr.agents.aggregate import Rule
 from kqr.agents.council import DebatePlan
 from kqr.agents.receipts import Receipts
+from kqr.agents.tape import Recorder, Tape
 from kqr.agents.types import AllowList, flat
 from kqr.models.interface import Abstention, Feature, Label, ModelCard, Prediction, State
 from kqr.research.council import Design, PanelPlan, Sample, evaluate, load_design, run
@@ -82,6 +83,56 @@ def test_votes_and_mean_share_one_first_round_and_repeat_matches_debate_budget()
     assert rep.arms["trio/max_voting"].calls == rep.arms["trio/mean_probability"].calls == 12
     assert rep.arms["trio/debate/mean_probability"].calls == rep.arms["trio/repeat/mean_probability"].calls == 36
     assert rep.arms["trio/single/a"].calls == 4
+
+
+def test_panels_with_the_same_members_run_separately_and_never_share_receipts():
+    """第二组的同名成员没有用工具，不能引用第一组的回执，也不因重复调用而失败。"""
+    receipts, issued = Receipts(OPEN), []
+
+    class FirstOnly(Scripted):
+        def act(self, turn):
+            reply = super().act(turn)
+            if turn.scope == "one" and turn.phase == "answer":
+                issued.append(receipts.record(turn, "book", {}, {}, "synthetic", available_at_ns=T0 - S, returned_at_ns=turn.opens_at_ns))
+            return replace(reply, payload=reply.payload | {"evidence_ids": [issued[0].evidence_id]}) if turn.phase == "answer" else reply
+
+    members = (member("a", tools=("book",)), *ABC[1:])
+    one, two = (PanelPlan(n, "base", members, RULES, 30 * S) for n in ("one", "two"))
+    who = agents() | {"a": FirstOnly(0.9)}
+    tape = Tape()
+    r = run(replace(DESIGN, panels=(one, two)), SAMPLES[:1], {"flat": Flat()}, {k: Recorder(v, tape, receipts) for k, v in who.items()}, OPEN, receipts=receipts)
+    got = {t.panel: t.initial.answers[0].status for t in r.transcripts}
+    assert got == {"one": "ok", "two": "unknown_evidence"}
+    assert [len(who[x].turns) for x in "abc"] == [2, 2, 2] and len(tape.dumps().splitlines()) == 6
+    assert {x.arm: x.calls for x in r.records if x.arm.endswith("voting")} == {"one/max_voting": 3, "two/max_voting": 3}
+
+
+@pytest.mark.parametrize("case, debate, repeat, ended", [
+    ("full", 9, 9, "completed"),
+    ("agreed", 3, 9, "agreed"),
+    ("deadline", 6, 9, "deadline"),
+    ("budget", 3, 6, "budget_exhausted"),
+])
+def test_actual_calls_of_debate_and_repeat_are_disclosed_per_sample(case, debate, repeat, ended):
+    """G5-AGENTS-118-05：独立重复只与辩论的上限相同，实际差额逐样本写明。"""
+    plan, limit, who = PANEL, 100, agents()
+    if case == "agreed":
+        plan = replace(PANEL, debate=replace(PANEL.debate, stop_spread=1.0))
+    if case == "deadline":
+        who = {k: Scripted(0.6, delay=61 * S) for k in "abc"}
+        plan = replace(PANEL, answer_timeout_ns=61 * S, debate=DebatePlan(1, 61 * S, 20 * S))
+    if case == "budget":
+        limit = 8  # 首轮 3 次后不够一轮辩论的 6 次，余下只够一次独立重复
+    r, rep = go(replace(DESIGN, panels=(plan,), calls_per_sample=limit), who=who)
+    for x in r.records:
+        if "/debate/" in x.arm:
+            assert (x.planned_calls, x.calls, x.calls_over_debate) == (9, debate, None)
+        if "/repeat/" in x.arm:
+            assert (x.planned_calls, x.calls, x.calls_over_debate) == (9, repeat, repeat - debate)
+    assert {t.debate.ended for t in r.transcripts} == {ended}
+    arm = rep.arms["trio/repeat/mean_probability"]
+    assert (arm.planned_calls, arm.calls, arm.calls_over_debate, arm.uneven_samples) == (36, 4 * repeat, 4 * (repeat - debate), 4 * (repeat != debate))
+    assert rep.arms["trio/debate/mean_probability"].calls_over_debate is None
 
 
 def test_llm_switch_off_touches_no_agent_and_leaves_the_baseline_unchanged():

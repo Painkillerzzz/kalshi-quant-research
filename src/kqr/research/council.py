@@ -1,6 +1,8 @@
 """大模型对照实验的公共框架，BTC、天气与 NBA 共用。
 
-同一批样本上比较传统基准、逐家独立预测、投票、平均概率、辩论前后，以及与辩论调用次数相同的独立重复。
+同一批样本上比较传统基准、逐家独立预测、投票、平均概率、辩论前后，以及与辩论调用上限相同的独立重复。
+辩论可能提前结束，实际调用常少于独立重复，逐样本写明差额；二者之差不能当作等成本下的优劣。
+每组成员各自执行，组内的投票、平均与辩论共用一份首轮，组与组之间不共用。
 投票、平均与辩论用的是同一份首轮结果。标签在全部作答结束后才进入，`run` 拿不到。
 评分沿用 kqr.research.forecast；投票只有分类统计，没有概率，不送去概率评分。
 
@@ -36,7 +38,7 @@ class PanelPlan:
     rules: tuple[Rule, ...]
     answer_timeout_ns: int
     debate: DebatePlan | None = None
-    repeat_control: bool = False  # 另跑与辩论调用次数相同的独立重复
+    repeat_control: bool = False  # 另跑与辩论调用上限相同的独立重复
 
     def __post_init__(self):
         if not self.name or not self.members or self.answer_timeout_ns <= 0 or len({m.member_id for m in self.members}) != len(self.members):
@@ -109,7 +111,7 @@ class Record:
     reason: str | None  # 没有结论的原因
     available_at_ns: int | None  # 结果可用的时刻；放弃则为空
     latency_ns: int | None
-    calls: int
+    calls: int  # 实际派发的次数
     known_cost_micro_usd: int
     unknown_cost_calls: int
     planned: int
@@ -119,6 +121,8 @@ class Record:
     disagreement: float | None
     spread: float | None
     reads_market_price: bool
+    planned_calls: int = 0  # 走完全部轮次时的次数
+    calls_over_debate: int | None = None  # 独立重复比同一样本的辩论实际多用的次数，其余方法为空
 
 
 @dataclass(frozen=True)
@@ -165,13 +169,15 @@ def _baseline(design: Design, name: str, task: Task, model: ProbabilityModel) ->
 
 
 def _panel(design: Design, plan: PanelPlan, task: Task, council: Council) -> tuple[list[Record], Transcript]:
-    first = council.ask(task, plan.members, plan.answer_timeout_ns)
+    first = council.ask(task, plan.members, plan.answer_timeout_ns, scope=plan.name)
     debate = council.debate(task, plan.members, first, plan.debate) if plan.debate else None
-    replicas = tuple(council.ask(task, plan.members, plan.answer_timeout_ns, replica=i) for i in range(1, 1 + 2 * plan.debate.rounds)) if plan.repeat_control else ()
-    out = []
+    replicas = tuple(council.ask(task, plan.members, plan.answer_timeout_ns, replica=i, scope=plan.name) for i in range(1, 1 + 2 * plan.debate.rounds)) if plan.repeat_control else ()
+    out, full = [], len(plan.members) * (1 + 2 * plan.debate.rounds) if plan.debate else 0
+    spent = len(first.calls) + sum(len(p.calls) for p in debate.phases) if debate else 0
 
-    def add(arm, rule, members, answers, phases, at, failed=None):
-        out.append(_record(design, f"{plan.name}/{arm}", rule, task, members, answers, phases, at, failed))
+    def add(arm, rule, members, answers, phases, at, failed=None, *, planned=None, over=None):
+        r = _record(design, f"{plan.name}/{arm}", rule, task, members, answers, phases, at, failed)
+        out.append(replace(r, planned_calls=len(members) if planned is None else planned, calls_over_debate=over))
 
     for m in sorted(plan.members, key=lambda m: m.member_id):
         mine = [a for a in first.answers if a.member_id == m.member_id]
@@ -180,10 +186,10 @@ def _panel(design: Design, plan: PanelPlan, task: Task, council: Council) -> tup
         add(_label(rule), rule, plan.members, first.answers, [first], first.closes_at_ns)
         if debate:
             final, phases = debate.final, [first, *debate.phases]
-            add(f"debate/{_label(rule)}", rule, plan.members, final.answers if final else (), phases, final.closes_at_ns if final else None, None if final else f"debate_{debate.ended}")
+            add(f"debate/{_label(rule)}", rule, plan.members, final.answers if final else (), phases, final.closes_at_ns if final else None, None if final else f"debate_{debate.ended}", planned=full)
         if replicas:
             every = [first, *replicas]
-            add(f"repeat/{_label(rule)}", rule, plan.members, [_averaged(task, m.member_id, every) for m in plan.members], every, max(p.closes_at_ns for p in every))
+            add(f"repeat/{_label(rule)}", rule, plan.members, [_averaged(task, m.member_id, every) for m in plan.members], every, max(p.closes_at_ns for p in every), planned=full, over=sum(len(p.calls) for p in every) - spent)
     return out, Transcript(task.sample_id, plan.name, first, debate, replicas)
 
 
@@ -277,6 +283,9 @@ class ArmReport:
     unknown_cost_calls: int  # 费用未知的调用次数，不当作免费
     latency_ns: Mapping[str, int]
     reads_market_price: bool
+    planned_calls: int
+    calls_over_debate: int | None  # 独立重复比辩论实际多用的总次数。不为零时，两者之差不是等成本比较
+    uneven_samples: int | None  # 其中两者次数不同的样本数
 
 
 @dataclass(frozen=True)
@@ -362,6 +371,7 @@ def _arm(rows: list[Record], by_id, view: str, truth, scores: ScoreSet | None, r
     decided = [r for r in rows if r.choice is not None and r.sample_id in truth]
     markets = sum(len(by_id[r.sample_id].tasks[view].request.markets) for r in rows)
     usable = [r for r in rows if r.available_at_ns is not None]
+    over = [r.calls_over_debate for r in rows if r.calls_over_debate is not None]
     failures = Counter()
     for r in rows:
         failures.update(r.failures)
@@ -371,6 +381,7 @@ def _arm(rows: list[Record], by_id, view: str, truth, scores: ScoreSet | None, r
         forecast=forecast, note=note, coverage=sum(r.choice is not None for r in rows) / len(rows) if all(r.answer is None for r in rows) else len(scores.rows) / markets if scores else 0.0,
         disagreement=_mean([r.disagreement for r in rows]), spread=_mean([r.spread for r in rows]), calls=sum(r.calls for r in rows), known_cost_micro_usd=sum(r.known_cost_micro_usd for r in rows),
         unknown_cost_calls=sum(r.unknown_cost_calls for r in rows), latency_ns=_quantiles([r.latency_ns for r in usable]), reads_market_price=any(r.reads_market_price for r in rows),
+        planned_calls=sum(r.planned_calls for r in rows), calls_over_debate=sum(over) if over else None, uneven_samples=sum(x != 0 for x in over) if over else None,
     )  # fmt: skip
 
 

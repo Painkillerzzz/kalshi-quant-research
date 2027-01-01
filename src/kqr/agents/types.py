@@ -209,9 +209,10 @@ class Turn:
     deadline_ns: int
     own: Statement | None = None
     peers: tuple[Peer, ...] = ()
+    scope: str = ""  # 执行归属，例如成员组的名称。内容相同而归属不同的是两次执行，各自计数，不共用回执与记录
 
     def digest(self) -> str:
-        """逻辑请求标识，也是缓存键：任务、快照、权限、模型、提示、轮次与同伴内容任一不同即不同。"""
+        """一次执行的标识，也是封存记录的键：任务、快照、权限、模型、提示、轮次、同伴内容与执行归属任一不同即不同。"""
         return self._digest
 
     @cached_property
@@ -283,7 +284,7 @@ class Halt(Exception):
 
 
 class AlreadySealed(Halt, ValueError):
-    """同一次调用已经封存。重新请求供应商算另一个实验，须另用一份记录。"""
+    """同一次调用已经执行或封存过。重新请求供应商算另一个实验，须另用一份记录。"""
 
 
 class MissingRecord(Halt, LookupError):

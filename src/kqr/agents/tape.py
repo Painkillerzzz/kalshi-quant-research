@@ -20,14 +20,17 @@ class Tape:
 
     def seal(self, turn: Turn, reply: Reply | None, error: str | None = None, receipts: tuple[Receipt, ...] = ()) -> None:
         row = {
-            "turn": turn.digest(), "task_id": turn.task.task_id, "sample_id": turn.task.sample_id, "member_id": turn.member.member_id, "phase": turn.phase, "round": turn.round, "replica": turn.replica,
+            "turn": turn.digest(), "task_id": turn.task.task_id, "sample_id": turn.task.sample_id, "member_id": turn.member.member_id, "phase": turn.phase, "round": turn.round, "replica": turn.replica, "scope": turn.scope,
             "error": error, "reply": None if reply is None else {k: _plain(getattr(reply, k)) for k in FIELDS},
             "receipts": [flat(r) for r in receipts],
         }  # fmt: skip
         with self._lock:
-            if row["turn"] in self._rows:
-                raise AlreadySealed(f"{turn.task.sample_id}/{turn.member.member_id} 这次调用已封存")
+            self.unused(turn)
             self._rows[row["turn"]] = row
+
+    def unused(self, turn: Turn) -> None:
+        if turn.digest() in self._rows:
+            raise AlreadySealed(f"{turn.task.sample_id}/{turn.member.member_id} 这次调用已封存")
 
     def get(self, turn: Turn) -> dict:
         try:
@@ -37,7 +40,7 @@ class Tape:
 
     def dumps(self) -> str:
         """逐行 JSON，附每行摘要。次序固定，与录制先后无关。"""
-        rows = sorted(self._rows.values(), key=lambda r: (r["sample_id"], r["member_id"], r["replica"], r["round"], r["phase"], r["turn"]))
+        rows = sorted(self._rows.values(), key=lambda r: (r["sample_id"], r["scope"], r["member_id"], r["replica"], r["round"], r["phase"], r["turn"]))
         return "".join(json.dumps(r | {"sha256": digest(r)}, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
 
     @classmethod
@@ -58,6 +61,7 @@ class Recorder:
         self._agent, self._tape, self._receipts = agent, tape, receipts
 
     def act(self, turn: Turn) -> Reply:
+        self._tape.unused(turn)  # 先判重再调用
         try:
             reply = self._agent.act(turn)
         except Halt:
