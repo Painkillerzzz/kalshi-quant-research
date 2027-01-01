@@ -151,6 +151,18 @@ def test_用到跨运行缓存的结果不写成记录(tmp_path, total, both):
     assert len(record.verify(tmp_path / "cold", demo.leaves())) == 1
 
 
+@pytest.mark.parametrize("mark", ("\x85", "\u2028", "\u2029", "\r", "\n"))
+def test_文字里有任何换行符_记录都能照原样重放(tmp_path, mark):
+    """记录一行一条，按写出时的换行分行；文字里的其他换行符原样保存，不能把一行拆断。"""
+    plan = demo.load(GRAPHS / "blend.json", demo.leaves())
+    run = demo.run_spec(0, True)
+    name, first = next(iter(run.inputs.items()))
+    run = replace(run, inputs={**run.inputs, name: replace(first, sources=(f"来源{mark}甲",))})
+    done = [Session(plan, "demo").execute(run)]
+    record.write(tmp_path / "r", plan, done)
+    assert [o.sha256 for o in record.verify(tmp_path / "r", demo.leaves())] == [o.sha256 for o in done]
+
+
 def counting():
     def factory(params):
         return Probe(params, count, [], state_version="1")
