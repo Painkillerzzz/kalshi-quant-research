@@ -10,15 +10,20 @@ pytest 会话被提前结束时，没跑的用例会缺结果。
 
 预计超过 PART_SECONDS 的文件分几份跑，每份一个进程：各自收集整个文件，再按次序轮流取用例，用例编号不变。各份收集到的
 必须相同，合起来仍按整个文件逐项核对，漏跑或重跑都算失败。
+
+整体超过 LIMIT_SECONDS 仍没跑完的文件判为失败，列出各线程停在哪一行，并停掉它的整个进程组。工作流的步骤限时 12 分钟，由它停掉时
+什么都不会留下，看不出是哪个文件卡住。
 """
 
 import compileall
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -28,6 +33,10 @@ from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 PART_SECONDS = 40
+LIMIT_SECONDS = 690  # 须小于工作流中测试步骤的 12 分钟
+DUMP_SECONDS = 5  # 等它打出停在哪一行，以及强杀后等它退出
+POLL_SECONDS = 0.5  # 隔多久看一次有没有中断
+CANCEL = threading.Event()  # 每份自成进程组，终端的 Ctrl-C 传不到：主线程只置位，由各份自己的线程停掉；入口被强杀时由各份自己停（follow）
 WHOLE = {"test_btc15m_desk.py", "test_btc15m_develop.py"}  # 耗时大半在模块级夹具，分份会各建一次，总耗时反而更长
 
 
@@ -47,8 +56,16 @@ class Recorder:
         self.reports.append([report.nodeid, report.when, report.outcome])
 
 
-def run_one(path: str, record: str, part: str, parts: str) -> int:
+def follow(parent: int) -> None:
+    """启动本进程的入口一旦不在，就停掉自己所在的整个进程组。组号就是本进程的编号，本进程还在，不会已归别人。"""
+    while os.getppid() == parent:
+        time.sleep(POLL_SECONDS)
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+
+def run_one(path: str, record: str, part: str, parts: str, parent: str) -> int:
     """子进程：跑一个文件的一份，会话正常返回后才写记录。"""
+    threading.Thread(target=follow, args=(int(parent),), daemon=True).start()
     import pytest
 
     sys.path[0] = str(ROOT)  # 与 python -m pytest 相同，不让 tools/ 进入导入路径
@@ -78,11 +95,44 @@ def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
     return counts, problems
 
 
-def run(path: Path, results: Path, part: int, parts: int) -> tuple[float, int, dict | None, str]:
+def stop(p: subprocess.Popen) -> None:
+    """停掉没跑完的一份。不是中断时先发 SIGABRT，pytest 会打出各线程停在哪一行；不管打没打出来，都强杀整个进程组。
+
+    每份只由启动它的线程等待、发信号和回收。强杀之前没有回收过，编号就不会已归别的进程。
+    """
+    try:
+        if not CANCEL.is_set():
+            os.kill(p.pid, signal.SIGABRT)
+            CANCEL.wait(DUMP_SECONDS)  # 此时中断就不再等
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # 整组都已退出、只差回收时，macOS 会这样报
+            pass
+    try:
+        p.wait(DUMP_SECONDS)
+    except subprocess.TimeoutExpired:  # 停在内核里杀不掉，不再等它
+        pass
+
+
+def run(path: Path, results: Path, part: int, parts: int, deadline: float) -> tuple[float, int, dict | None, str]:
     """返回（秒，退出码，记录，输出）。"""
     start, record = time.monotonic(), results / f"{path.stem}.{part}.json"
-    r = subprocess.run([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    return time.monotonic() - start, r.returncode, json.loads(record.read_text()) if record.exists() else None, r.stdout
+    if start >= deadline or CANCEL.is_set():
+        return 0.0, 124, None, "到总时限或中断时还没有开始\n"
+    with (results / f"{path.stem}.{part}.log").open("w+", encoding="utf-8", errors="replace") as log:  # 写文件而非管道：子孙进程占着管道时，读的一方会一直等
+        p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts), str(os.getpid())], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, process_group=0)
+        code, note = None, ""
+        while code is None:
+            try:
+                code = p.wait(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if CANCEL.is_set() or time.monotonic() >= deadline:
+                    stop(p)
+                    code, note = 124, f"到总时限或中断时仍没有跑完（第 {part + 1} 份，共 {parts} 份）\n"
+        log.seek(0)
+        output = note + log.read()
+    return time.monotonic() - start, code, json.loads(record.read_text()) if record.exists() and not note else None, output
 
 
 def merge(done: list[tuple[float, int, dict | None, str]]) -> tuple[float, str, Counter, bool]:
@@ -118,6 +168,7 @@ def estimator(sizes: dict[str, int], known: dict[str, float]) -> Callable[[str],
 
 
 def main() -> int:
+    deadline = time.monotonic() + LIMIT_SECONDS
     workers = int(sys.argv[1]) if len(sys.argv) > 1 else max(5, os.cpu_count() or 1)
     found = list((ROOT / "tests").glob("test_*.py"))
     nested = [p for p in (ROOT / "tests").rglob("*test*.py") if p.name.startswith("test_") and p.parent != ROOT / "tests" or p.name.endswith("_test.py")]
@@ -131,18 +182,22 @@ def main() -> int:
     todo = sorted(((p, n) for p in found for n in range(parts[p])), key=lambda x: (x[0].name in known, -cost(x[0].name) / parts[x[0]], x[0].name, x[1]))  # 没有历史的估不准，最先跑；其余长的先跑，少等尾巴；次序确定
     failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
-        jobs = {pool.submit(run, p, Path(results), n, parts[p]): (p, n) for p, n in todo}
-        for job in as_completed(jobs):
-            path, n = jobs[job]
-            done[path][n] = job.result()
-            if len(done[path]) < parts[path]:
-                continue
-            seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
-            took.append((seconds, path.name))
-            print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
-            total += counts
-            if not ok:
-                failed.append(path.name)
+        try:
+            jobs = {pool.submit(run, p, Path(results), n, parts[p], deadline): (p, n) for p, n in todo}
+            for job in as_completed(jobs):
+                path, n = jobs[job]
+                done[path][n] = job.result()
+                if len(done[path]) < parts[path]:
+                    continue
+                seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
+                took.append((seconds, path.name))
+                print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
+                total += counts
+                if not ok:
+                    failed.append(path.name)
+        except BaseException:  # 离开线程池时要等各份结束，先让它们都停下；没开始的会立即返回
+            CANCEL.set()
+            raise
     print(f"{len(found)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
     print(f"失败：{sorted(failed)}" if failed else "全部通过")
     return 1 if failed else 0
