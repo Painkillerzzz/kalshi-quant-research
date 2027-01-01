@@ -51,7 +51,7 @@ def test_提前收盘自区间的上界或下界起生效_不看收到时刻(edg
     assert grades(r, SEEN - 1, SEEN, T0, T0 + 1, high - 1, high) == [Grade.UNUSABLE, Grade.C, Grade.C, Grade.B, Grade.B, Grade.C]
     change = r.events()[-1]
     assert (change.kind, change.entity, change.stream, change.exchange_at_ns, change.available_at_ns, change.evidence_id) == (Kind.MARKET_RULES, (ENV, BTC), f"rules:{BTC}", at, T0 + 200 * S, ref)
-    assert change.payload == {"field": "close_time_ns", "value": NEW, "reason": None, "after_ns": T0, "by_ns": T0 + 100 * S, "precision_ns": MS, "edge": str(edge)}
+    assert change.payload == {"field": "close_time_ns", "value": NEW, "reason": None, "after_ns": T0, "by_ns": T0 + 100 * S, "precision_ns": MS, "edge": str(edge), "related_evidence": ()}
     assert [e.payload["field"] for e in r.events()[:-1]] == ["close_time_ns", "open_time_ns", "price_ranges"]
 
 
@@ -89,7 +89,8 @@ def test_来源矛盾时不沿用旧值_按不可交易处理直到下一段有�
     t.markets(301, closing("15:00:00", "14:05:00"))
     r = built(t, edge)
     bad = [c for c in table(t.rows).history(ENV, BTC) if c.reason == "conflict" and c.field == "close_time_ns"]
-    assert len(bad) == 1
+    assert len(bad) == 1 and bad[0].related_evidence
+    assert [e.payload["related_evidence"] for e in r.events() if e.payload["reason"] == "conflict"][0] == bad[0].related_evidence
     began, again = (bad[0].after_ns + 1 if bad[0].after_ns is not None else U13), at_utc("14:04:01")
     assert closes(r, T0 + 100 * S + MS, again - 1, again) == [None, None, OLD]
     assert grades(r, max(began, SEEN), T0 + 100 * S + MS, again - 1, again) == [Grade.UNUSABLE] * 3 + [Grade.C]

@@ -119,6 +119,6 @@ class ExchangeRules:
             for n, s in enumerate(spans):
                 c = s.change
                 value = [[r.start_e4, r.end_e4, r.step_e4] for r in s.value] if c.field == "price_ranges" and s.value else s.value
-                body = {"field": c.field, "value": value, "reason": c.reason, "after_ns": c.after_ns, "by_ns": c.by_ns, "precision_ns": c.precision_ns, "edge": str(self.edge)}
+                body = {"field": c.field, "value": value, "reason": c.reason, "after_ns": c.after_ns, "by_ns": c.by_ns, "precision_ns": c.precision_ns, "edge": str(self.edge), "related_evidence": list(c.related_evidence)}
                 out.append(Event(f"rules:{ticker}", n, Kind.MARKET_RULES, (self.environment, ticker), s.start_ns, 1, c.known_at_ns, Tier.V1, c.evidence_id, body))
         return out
