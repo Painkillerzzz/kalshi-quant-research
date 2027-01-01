@@ -21,34 +21,29 @@ UNPROVEN = ("outside_records", "unproven_tail", "received_untimed")
 class CertifiedBooks(Facts, Protocol):
     """kqr.book.store.BookStore 即满足。"""
 
-    def certified_as_of(self, market: str, at_ns: int) -> Answer: ...
+    def lane_doubt(self, market: str, lane: str, at_ns: int) -> str | None: ...
 
 
 class _Watched:
-    """原样转交查询，另记下问过的市场与时刻。"""
+    """原样转交查询，另记下问过的市场与时刻，以及得到的是哪一路的簿，或没有得到的原因。"""
 
     def __init__(self, books: CertifiedBooks):
         self._books, self.asked, self.trades = books, {}, False
 
     def as_of(self, entity, decision_time_ns, **kw):
-        self.asked[entity, decision_time_ns] = None
-        return self._books.as_of(entity, decision_time_ns, **kw)
+        a = self._books.as_of(entity, decision_time_ns, **kw)
+        why = None if a.ok or a.detail == "book_closed" else a.detail or a.reason  # 已证明收盘，不是漏收
+        self.asked[entity[2], decision_time_ns, a.value.lane if a.ok else None, why] = None
+        return a
 
     def trades_as_of(self, market, decision_time_ns, *, since_ns=None):
         self.trades = True
         return self._books.trades_as_of(market, decision_time_ns, since_ns=since_ns)
 
 
-def _judge(books: CertifiedBooks, entity: tuple[str, ...], at: int) -> str | None:
-    """不能认证的原因。须是当时所用的那一路有效，不以事后有效的另一路代替。"""
-    used, sure = books.as_of(entity, at, max_age_ns=None), books.certified_as_of(entity[2], at)
-    if used.detail == "book_closed":  # 已证明收盘，不是漏收
-        return None
-    if not used.ok:
-        return used.detail or used.reason
-    if not sure.ok:
-        return sure.detail or sure.reason
-    return None if sure.value.lane == used.value.lane else "used_lane_not_certified"
+def _judge(books: CertifiedBooks, market: str, at: int, lane: str | None, why: str | None) -> str | None:
+    """不能认证的原因。须是在当时的龄期上限下实际读到的那一路有效，不以事后有效的另一路代替。"""
+    return why if lane is None else (books.lane_doubt(market, lane, at) or "").removeprefix("invalid_book:") or None
 
 
 def audit(rows: Iterable[UniverseRow], open_inputs: Callable[[], Opened], snapshot_id: str, method: str, *, source: str = "book", exploratory: bool = False) -> Iterator[AuditRow]:
@@ -63,7 +58,7 @@ def audit(rows: Iterable[UniverseRow], open_inputs: Callable[[], Opened], snapsh
             continue
         seen = _Watched(books)
         build_slice(r, extractor, {**sources, source: seen}, snapshot_id, exploratory=exploratory)
-        causes = [c for entity, at in sorted(seen.asked, key=lambda q: q[1]) if (c := _judge(books, entity, at))]
+        causes = [c for q in sorted(seen.asked, key=lambda q: q[1]) if (c := _judge(books, *q))]
         if seen.asked:
             cause = next((c for c in causes if c not in UNPROVEN), causes[0] if causes else None)
             state = "valid" if cause is None else "unproven" if cause in UNPROVEN else "gap"

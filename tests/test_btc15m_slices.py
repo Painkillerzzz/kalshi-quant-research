@@ -145,11 +145,13 @@ def test_a_clock_off_by_more_than_allowed_voids_the_proof():
 def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
     """盘口库按（市场, 决策时刻）答复覆盖证明，见 #136。接上后与登记成事实的同一份证明给出同样的切片，证明作废时写缺失而不是零。"""
 
+    kept = FactTable(W.feeds)  # 不可变，逐次答复共用
+
     class Store:
         broken = False
 
         def trade_coverage_as_of(self, market, decision_time_ns):
-            a = FactTable(W.feeds).as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
+            a = kept.as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
             return replace(a, value=None, reason="not_yet_available", detail="trade_gap") if self.broken else a
 
     store, rows = Store(), [r for r in x.universe("synthetic", W.plan, W.contracts()) if r.selected]

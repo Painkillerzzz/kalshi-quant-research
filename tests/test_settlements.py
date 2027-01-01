@@ -633,3 +633,24 @@ def test_the_mark_and_revisions_do_not_depend_on_input_order():
     for seed in range(5):
         random.Random(seed).shuffle(tape.rows)
         assert coarse(tape) == want
+
+
+@pytest.mark.parametrize("sid, seq", [(None, 1), ("1", 1), (True, 1), (1, None), (1, "1"), (1, 1.5)])
+def test_a_frame_without_an_integer_subscription_and_sequence_is_audited_but_proves_nothing(sid, seq):
+    """没有完整的帧键就查不出同一帧给过两份内容。它既不提供结果，也不推翻已有的结果。"""
+
+    def stripped(tape):
+        raw = {**json.loads(tape.rows[-1]["raw"]), "sid": sid, "seq": seq}
+        tape.rows[-1]["raw"] = raw = json.dumps({k: v for k, v in raw.items() if v is not None})
+        tape.rows[-1]["raw_sha256"] = sha256(raw)
+
+    tape = Tape()
+    tape.determined(21)
+    stripped(tape)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    table = SettlementTable(tape.rows)
+    assert table.history("synthetic", "SYN-E-1") == () and [a["reason"] for a in table.audit] == ["unsequenced_frame", "no_result_yet"]
+    tape.determined(41, seq=3)
+    tape.determined(45, seq=4, result="no", value="0.0000")
+    stripped(tape)
+    assert known(tape, 50) == (0, "yes", 10_000, None)
