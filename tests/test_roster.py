@@ -4,6 +4,8 @@ import pytest
 import test_contracts as tc
 from test_contracts import BTC, ENV, T0, S, Tape, close_frame, closing, table, utc_ns
 
+from kqr.core.canonical import DEEPEST
+
 
 def row(n, event=None, **kw):
     event = event or f"SYNBTC-E{n}"
@@ -133,6 +135,18 @@ def test_a_listing_that_cannot_be_proven_whole_is_not_complete(break_it):
     break_it(t)
     r = roster(t, 10)
     assert not r.complete and r.reason == "not_yet_available" and r.listed_at_ns is None
+
+
+def test_a_page_nested_too_deep_breaks_the_listing_until_a_whole_one_arrives():
+    """坏页在中途：同页市场当次不用，名单不算走完，恢复后的完整翻页重新成立。"""
+    t = Tape()
+    page(t, 0, [row(1)], None, "a")
+    page(t, 1, [row(2, custom_strike="DEEP"), row(3)], "a", "")
+    t.rows[-1]["raw"] = t.rows[-1]["raw"].replace('"DEEP"', tc.nested(DEEPEST))
+    listing(t, 5, [row(1)], [row(2), row(3)])
+    early, late = roster(t, 4), roster(t, 5)
+    assert (early.complete, early.detail, set(names(early))) == (False, "listing_incomplete", {"E1"})
+    assert late.complete and set(names(late)) == {"E1", "E2", "E3"}
 
 
 def test_two_captures_at_once_are_followed_separately():
