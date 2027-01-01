@@ -1,5 +1,6 @@
 """tools/check_ml.sh 缺材料时必须失败。只测装依赖之前的判断，完整运行由 ml-checks 与 merge-check 执行。"""
 
+import re
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,8 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "tools" / "check_ml.sh"
-GROUPS = tuple(f"tests/test_learn_{g}.py" for g in ("demo", "predictions", "sequences", "tabular", "torch"))
+NAMES = re.search(r"^groups=\((.+?)\)", SCRIPT.read_text(), re.M)[1].split()  # 清单只在脚本里写一份
+GROUPS = tuple(f"tests/test_learn_{g}.py" for g in NAMES)
 PARTS = ("src/kqr/learn/__main__.py", "tests/learn_samples.py", *GROUPS, "requirements-ml.txt")
 
 
@@ -47,7 +49,7 @@ def test_a_complete_set_is_actually_checked(tmp_path):
     assert r.returncode == 7 and "reached" in r.stdout
 
 
-CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只剩跳过": 1, "有一项跳过": 1, "有一项失败": 1}
+CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只剩跳过": 1, "有一项跳过": 1, "有一项失败": 1, "多出未登记的组": 1}
 
 
 @pytest.mark.parametrize("state", CASES)
@@ -58,13 +60,15 @@ def test_every_group_must_actually_run(tmp_path, state):
         (tmp_path / g).write_text("def test_a(): pass\ndef test_b(): pass\n")
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     skip = "import pytest\n@pytest.mark.skip\ndef test_a(): pass\n"
+    extra = ["tests/test_learn_new.py"] if state == "多出未登记的组" else []
+    for g in extra:
+        (tmp_path / g).write_text("def test_a(): pass\n")
     (tmp_path / GROUPS[-1]).write_text({
-        "全部通过": "def test_a(): pass\n", "清空": "", "改成不可收集的名字": "def check_a(): pass\n", "只剩跳过": skip,
+        "清空": "", "改成不可收集的名字": "def check_a(): pass\n", "只剩跳过": skip,
         "有一项跳过": skip + "def test_b(): pass\n", "有一项失败": "def test_a(): assert 0\ndef test_b(): pass\n",
-    }[state])
+    }.get(state, "def test_a(): pass\n"))
     report = tmp_path / "r.xml"
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *GROUPS], cwd=tmp_path, capture_output=True, timeout=60)
-    names = [Path(g).stem.removeprefix("test_learn_") for g in GROUPS]
-    r = subprocess.run([sys.executable, str(SCRIPT.with_name("ml_report.py")), str(report), *names], capture_output=True, text=True, timeout=30)
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *GROUPS, *extra], cwd=tmp_path, capture_output=True, timeout=60)
+    r = subprocess.run([sys.executable, str(SCRIPT.with_name("ml_report.py")), str(report), *NAMES], capture_output=True, text=True, timeout=30)
     assert r.returncode == CASES[state], r.stderr
-    assert r.returncode == 0 or "torch" in r.stderr
+    assert r.returncode == 0 or ("new" if extra else "torch") in r.stderr
