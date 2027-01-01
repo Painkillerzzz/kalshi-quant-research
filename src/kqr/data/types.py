@@ -359,15 +359,17 @@ class FeatureSet:
     def sources(self) -> frozenset[str]:
         return frozenset(s for f in (*self.features, *(c for q in self.sequences for c in q.channels)) for s in f.source)
 
-    def check(self, piece: Slice) -> None:
-        """切片须恰好含清单的全部特征与序列，次序相同，类型、档位与形状相符。"""
+    def check(self, piece: Slice, *, partial: bool = False) -> None:
+        """切片须恰好含清单的全部特征与序列，次序相同，类型、档位、龄期与形状相符。partial 用于只读了一部分列的切片，其余要求不变。"""
         if piece.feature_version != self.feature_version:
             raise ValueError("切片的特征版本与清单不符")
-        if [v.name for v in piece.values] != [f.name for f in self.features] or [q.name for q in piece.sequences] != [q.name for q in self.sequences]:
+        names = {x.name for x in (*piece.values, *piece.sequences)}
+        features, sequences = ([x for x in group if not partial or x.name in names] for group in (self.features, self.sequences))
+        if [v.name for v in piece.values] != [f.name for f in features] or [q.name for q in piece.sequences] != [q.name for q in sequences]:
             raise ValueError("切片的特征或序列与清单不一致")
-        for f, v in zip(self.features, piece.values, strict=True):
+        for f, v in zip(features, piece.values, strict=True):
             f.check(v.value, v.stamp, piece.sample.decision_time_ns)
-        for spec, q in zip(self.sequences, piece.sequences, strict=True):
+        for spec, q in zip(sequences, piece.sequences, strict=True):
             spec.check(q, piece.sample.decision_time_ns)
 
 
@@ -415,9 +417,11 @@ class Slice:
     def request(self, row: UniverseRow, features: FeatureSet, names: Iterable[str] | None = None, *, event_ticker: str | None = None) -> PredictionRequest:
         """接到既有的概率模型接口。names 为空时含全部特征与序列，请求摘要由此绑定全部输入。
 
+        切片先按清单核对，不合登记的内容不会交给模型。只读了一部分列的切片也可用。
         系列、事件与市场名单取自样本全集，条款须恰好覆盖该事件的全部市场。含多个事件的样本须点名其一。
         定点值在此换算；类别写成“名称=取值”，值为 1；序列写成步数，以其内容摘要为证据标识，序列本身仍从切片读取。
         """
+        features.check(self, partial=True)
         if (row.sample, row.group_id) != (self.sample, self.group_id) or not row.selected:
             raise ValueError("样本全集的这一行不是这份切片的")
         if event_ticker is None and len(row.event_tickers) != 1:
@@ -477,7 +481,8 @@ class PredictionRow:
     feature_version: str
     group_id: str
     decision_time_ns: int
-    output: str  # 预测对象，例如 settlement、daily_high
+    event_ticker: str  # 预测的是哪个事件，与请求相同。一个样本含多个事件时各有一行
+    output: str  # 预测量，例如 settlement、daily_high
     model_id: str
     model_version: str
     request_digest: str
@@ -498,7 +503,7 @@ class PredictionRow:
     exploratory: bool = False
 
     def __post_init__(self):
-        if not _filled(self.sample_id, self.snapshot_id, self.feature_version, self.group_id, self.output, self.model_id, self.model_version, self.request_digest) or self.mode not in MODES:
+        if not _filled(self.sample_id, self.snapshot_id, self.feature_version, self.group_id, self.event_ticker, self.output, self.model_id, self.model_version, self.request_digest) or self.mode not in MODES:
             raise ValueError("预测标识不完整或方式未知")
         if (self.mode == "forward") != (self.available_at_ns is not None):
             raise ValueError("只有前向预测有可用时刻，且必须有")
@@ -526,7 +531,7 @@ class PredictionRow:
 
     @property
     def key(self) -> tuple:
-        return self.sample_id, self.snapshot_id, self.feature_version, self.output, self.model_id, self.model_version, self.mode, self.fold
+        return self.sample_id, self.snapshot_id, self.feature_version, self.event_ticker, self.output, self.model_id, self.model_version, self.mode, self.fold
 
     def _distribution(self, tickers: Iterable[str] = ()) -> Prediction:
         """借用概率模型接口的约束：恰有一个异常状态、概率之和为一、各市场概率在自己的区间内。没有给区间的按单点核对。"""
@@ -550,10 +555,10 @@ class PredictionRow:
             raise ValueError("预测不是由这份切片得出")
         features.check(piece)
         names = {re.split("[=#]", f.name)[0] for f in request.features}
-        if self.request_digest != request.digest() or request != piece.request(row, features, names, event_ticker=request.event_ticker):
+        if self.request_digest != request.digest() or request != piece.request(row, features, names, event_ticker=self.event_ticker):
             raise ValueError("预测不是由这个请求得出")
         if self.states:
-            replace(self._distribution(request.tickers), event_ticker=request.event_ticker).check(request)
+            replace(self._distribution(request.tickers), event_ticker=self.event_ticker).check(request)
 
     def usable_at(self, t_ns: int) -> bool:
         return self.available_at_ns is not None and self.available_at_ns <= t_ns
@@ -608,7 +613,7 @@ class DataAccess(Protocol):
 
     def slices(self, *, start_ns: int | None = None, end_ns: int | None = None, entities: Iterable[tuple[str, ...]] | None = None,
                sample_ids: Iterable[str] | None = None, columns: Iterable[str] | None = None, shard: tuple[int, int] = (0, 1)) -> Iterator[Slice]:  # fmt: skip
-        """流式读取。columns 为特征与序列名，给出时切片只含这些列，不能再用 FeatureSet.check 核对全套。
+        """流式读取。columns 为特征与序列名，给出时切片只含这些列，核对时用 FeatureSet.check(partial=True)。
 
         shard 为 (第几份, 总份数)，按 sample_id 分配，各份互不重叠，合起来恰为全部。
         """
