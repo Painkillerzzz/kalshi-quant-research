@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -63,7 +65,7 @@ class Local:
 
 
 class Bench:
-    def __init__(self, respond=answer, *, roster=ROSTER, mode="synthetic", sealed="", now=T0, took=S, calls=99, store=None, audit=None, split=False, mapper=map, **rules):
+    def __init__(self, respond=answer, *, roster=ROSTER, mode="synthetic", sealed="", now=T0, took=S, calls=99, live=4, store=None, audit=None, split=False, mapper=map, **rules):
         self.seen, self.now, self.lines, self.audit = [], now, [], []
 
         def reply(r):
@@ -71,7 +73,12 @@ class Bench:
             self.now += took
             return respond(r)
 
-        clock, caps = lambda: self.now, Caps(requests=99, tokens=10**7, cost_microusd=10**9, concurrency=4)
+        def log(line):
+            if audit:
+                audit(line)
+            self.audit.append(line)
+
+        clock, caps = lambda: self.now, Caps(requests=99, tokens=10**7, cost_microusd=10**9, concurrency=live)
         made = {
             "online": lambda: Local(reply, clock),
             "synthetic": lambda: Recorder(Scripted(reply, clock), store or self.lines.append, lambda sources: True),
@@ -80,7 +87,7 @@ class Bench:
         models = frozenset((m.provider, m.model_id) for m in roster)
         policy = Policy(**{"llm_enabled": True, "mode": mode, "agent_messages": True, "online_models": models} | rules)
         self.ledger = Budget(caps, caps)
-        self.gate = Gate(policy, made, self.ledger, audit or self.audit.append, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)))
+        self.gate = Gate(policy, made, self.ledger, log, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)))
         groups = [[m] for m in roster] if split else [roster]
         self.agents = {m.member_id: a for g in groups for a in [LlmAgents(self.gate, g, {m.member_id: prompt(m.member_id) for m in g})] for m in g}
         self.budget, self.roster = CallBudget(calls, calls), roster
@@ -291,14 +298,14 @@ def test_threads_do_not_change_the_result():
         assert experiment(again, mapper=pool.map) == expected
 
 
-def failing(kind, at=1):
-    """第 at 次写 kind 类审计（空为封存记录）时磁盘写满。"""
+def failing(kind, at=1, times=10**9):
+    """从第 at 次写 kind 类审计（空为封存记录）起磁盘写满，连续 times 次后恢复。"""
     count = [0]
 
     def write(line):
         if kind is None or json.loads(line)["kind"] == kind:
             count[0] += 1
-            if count[0] >= at:
+            if at <= count[0] < at + times:
                 raise OSError("磁盘已满")
 
     return write
@@ -325,6 +332,60 @@ def test_calls_already_made_stay_counted_when_a_later_record_fails():
     with pytest.raises(Halt):
         b.ask()
     assert len(b.seen) == 3 == b.budget.used
+
+
+class Queued(Budget):
+    """固定并发次序：头一个拿到唯一名额后，等其余各位都已通过首次检查、排在名额后面，才继续。
+
+    early: 名额一归还，排队者先跑完，头一个才往下走；late: 排队者等故障已经置位才被调度。
+    """
+
+    def __init__(self, caps, order, others):
+        super().__init__(caps, caps)
+        self.order, self.others, self.gate = order, others, None
+        self.queue, self.left, self.first = threading.Semaphore(0), threading.Semaphore(0), threading.Lock()
+
+    def reserve(self, *args):
+        if self.first.acquire(blocking=False):
+            held = super().reserve(*args)
+            self.head = held
+            assert all(self.queue.acquire(timeout=10) for _ in range(self.others))
+            return held
+        self.queue.release()
+        held = super().reserve(*args)
+        end = time.monotonic() + 10
+        while self.order == "late" and self.gate.fault is None and time.monotonic() < end:
+            time.sleep(0.001)
+        return held
+
+    def settle(self, held, **kw):
+        super().settle(held, **kw)
+        if held is not self.head:
+            self.left.release()
+        elif self.order == "early":
+            assert all(self.left.acquire(timeout=10) for _ in range(self.others))
+
+
+@pytest.mark.parametrize("order", ["serial", "early", "late"])
+@pytest.mark.parametrize("where, sent", [({"store": None}, 1), ({"audit": "call"}, 1), ({"audit": "send"}, 0)])
+def test_requests_waiting_for_a_slot_are_never_sent_after_a_record_fails(where, sent, order):
+    """写失败只发生一次、随后恢复，也不能让排队等名额的请求补发出去。"""
+    with ThreadPoolExecutor(3) as pool:
+        mapper = map if order == "serial" else pool.map
+        b = Bench(mapper=mapper, live=1, **{k: failing(v, times=1) for k, v in where.items()})
+        if order != "serial":
+            b.ledger = b.gate.budget = Queued(Caps(requests=99, tokens=10**7, cost_microusd=10**9, concurrency=1), order, 2)
+            b.ledger.gate = b.gate
+        with pytest.raises(Halt):
+            b.ask()
+        assert len(b.seen) == sent == sum(json.loads(x)["kind"] == "send" for x in b.audit)
+        assert b.budget.used == (1 if order == "serial" else 3)  # 申请数
+        assert (b.ledger.total.requests, b.ledger.total.concurrency) == (sent, 0)  # 实际发送数，没有残留预留
+        assert (b.ledger.total.tokens > 0) == bool(sent)
+        for again in (b.ask, lambda: experiment(b, mapper=mapper)):
+            with pytest.raises(Halt):
+                again()
+        assert len(b.seen) == sent == b.ledger.total.requests
 
 
 @pytest.mark.parametrize("text, sha", [("{}", None), ("{}\n", "0" * 64), ("不是 JSON\n", None)])

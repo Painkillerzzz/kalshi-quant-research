@@ -29,7 +29,7 @@ class Gate:
     def predict(self, request: GenerationRequest) -> GenerationResult:
         """同一逻辑标识只执行一次，原样重投得到同一个结果，不会多出一票。发出时刻不同的拒绝：旧结果对晚发的请求来说太早。
 
-        记录或审计出错时抛 RecordFault，此后不再发送任何请求：在途的收回，其余一律以同一错误拒绝。
+        记录或审计出错时抛 RecordFault，此后不再发送任何请求：已发出的收回并照常入账，还在排队等名额的与后来的一律拒绝。
         """
         with self.lock:
             old = self.seen.get(request.request_id)
@@ -43,8 +43,6 @@ class Gate:
         try:
             result = self._run(request)
         except BaseException as e:
-            if isinstance(e, RecordFault):
-                self.fault = self.fault or e
             future.set_exception(e)
             raise
         future.set_result(result)
@@ -62,7 +60,8 @@ class Gate:
                 try:
                     self.generator = self.generators[self.policy.mode]()
                 except Exception as e:
-                    raise RecordFault(f"{self.policy.mode} 的生成器构造不出来：{type(e).__name__}") from e
+                    self.fault = self.fault or RecordFault(f"{self.policy.mode} 的生成器构造不出来：{type(e).__name__}")
+                    raise self.fault from e
         view = self.views(request) if request.tools else None
         if view is not None and view.now_ns != request.decision_time_ns:
             raise ValueError("视图没有绑定在决策时刻")
@@ -115,8 +114,7 @@ class Gate:
         return turn
 
     def _once(self, turn: GenerationRequest, spent: Spent) -> GenerationResult:
-        if self.fault:
-            raise RecordFault("记录已经出错，不再发送") from self.fault
+        self._halted()
         if reason := self.policy.egress.denied(turn.sources, turn.model):
             return self._stop(turn, "denied", reason)
         price, online = self.prices.get((turn.model.provider, turn.model.model_id)), self.policy.mode == "online"
@@ -130,21 +128,25 @@ class Gate:
         held = over or self.budget.reserve(turn.sample_id, tokens, cost, limits.timeout_ns)
         if isinstance(held, str):
             return self._stop(turn, "budget_exhausted", held)
-        actual, used = 0, 0
+        actual, used, sent = 0, 0, False
         try:
-            self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 先记再发，中断后也查得到。记不下就不发，预留退回
-            actual, used = None, None
+            self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 放行点：先记再发，中断后也查得到。已停机或记不下就不发，预留全部退回
+            actual, used, sent = None, None, True
             result = self.generator.generate(turn)
             unsent = result.attempts == 0 or result.reason == NOT_CONNECTED
             u = result.usage
             actual = 0 if unsent or not online and turn.model.provider == "fixture" else price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
             used = 0 if unsent else u.total if u else None
+            result = replace(result, cost_microusd=actual)
+            self._log("call", turn, **_outcome(result), latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
+        except RecordFault as e:
+            with self.lock:  # 先置停机再归还名额，排队者醒来时必已看到
+                self.fault = self.fault or e
+            raise
         finally:
-            self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0)
+            self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0, sent=sent)
             # 未知的按预留全额计
-            spent.add(1, tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
-        result = replace(result, cost_microusd=actual)
-        self._log("call", turn, **_outcome(result), latency_ns=result.completed_at_ns - result.started_at_ns)
+            spent.add(int(sent), tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
         return result
 
     def _stop(self, turn: GenerationRequest, status: str, reason: str) -> GenerationResult:
@@ -212,8 +214,12 @@ class Gate:
         self._log("tool", turn, tool=call.name[:64], call_id=call.call_id, refused=refused, evidence=seen, as_of_ns=turn.decision_time_ns, source=tool.source if tool else None, at_ns=self.clock())
         return ToolResult(call.call_id, call.name, dumps(content), sources, evidence, refused is not None)
 
+    def _halted(self) -> None:
+        if self.fault:
+            raise RecordFault("记录已经出错，不再发送") from self.fault
+
     def _log(self, kind: str, request: GenerationRequest, **more) -> None:
-        """只记标识、时刻、来源、证据引用与结论，不记内容。"""
+        """只记标识、时刻、来源、证据引用与结论，不记内容。发送的放行与停机用同一把锁：停机之后再没有 send。"""
         row = {
             "kind": kind, "request_id": request.request_id, "request_digest": request.digest(), "task_id": request.task_id, "sample_id": request.sample_id, "agent_id": request.agent_id,
             "round": request.round, "environment": request.environment, "mode": self.policy.mode, "provider": request.model.provider, "model_id": request.model.model_id,
@@ -222,10 +228,12 @@ class Gate:
         }  # fmt: skip
         line = dumps(row | more) + "\n"
         with self.lock:
+            if kind == "send":
+                self._halted()
             try:
                 self.write(line)
             except Exception as e:
-                self.fault = RecordFault(f"审计写不下去：{type(e).__name__}")
+                self.fault = self.fault or RecordFault(f"审计写不下去：{type(e).__name__}")
                 raise self.fault from e
 
 
