@@ -111,7 +111,7 @@ class Live:
         self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
-        self._skipping: set[str] = set()  # 因待写内容过多而没有采用最近一次目录的系列
+        self._skipping: dict[str, dict] = {}  # 正在跳过的系列 → 其间失败的次数与最后原因
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
         self._resuming = resuming  # 刚从写满中恢复：存储已恢复，等首路收到快照后再报告行情恢复
@@ -206,8 +206,10 @@ class Live:
         """取目录并据此增减各路。任何一次坏目录（失败、截断、空页、骤减）都不影响仍应录制的各路。
 
         每个市场以最近一次目录给出的时间为准，录到收盘后的保留期结束；从目录中消失不算收盘。
-        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内。
+        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内；
+        其间查询失败同样算跳过。直到有一次完整取回、留存并采用，跳过才结束。
         """
+        asked = time.time_ns()
         try:
             pages = await asyncio.to_thread(self._list, series)
             rows = [r for p in pages for r in market_rows(p.response.text)[0]]
@@ -216,40 +218,56 @@ class Live:
         except Exception as e:  # 只含网络与解析；落盘在下面，其错误照常终止录制
             now = time.monotonic()
             reason = str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__
-            if not self.store.full:
-                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "raw_kept": False, "received_at_ns": time.time_ns()})
+            if self.store.full:  # 逐次写入会加重积压，只记开始，其后的次数在结束时给出
+                self._skip(series, asked, reason)
+            else:
+                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "raw_kept": False, "requested_at_ns": asked, "received_at_ns": time.time_ns()})
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
                 self._failing[series] = now
                 _notice("discovery_failed", series, reason)
         else:
             skipping = self.store.full
-            if skipping != (series in self._skipping):
-                (self._skipping.add if skipping else self._skipping.discard)(series)
-                self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started" if skipping else "ended", "series": series, "since_ns": pages[0].response.received_at_ns if skipping else None, "received_at_ns": time.time_ns()})
+            if skipping:
+                self._skip(series, asked, None)
             if self._failing.pop(series, None) is not None:
                 _notice("discovery_recovered", series, "目录查询已恢复")
             # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
             last_shape, last_terms, at, kept = self._shape.get(series, (None, None, 0.0, []))
-            if not skipping and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
-                kept = []
+            changed = shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S
+            if changed and not skipping:
+                kept, last_terms = [], terms
                 for r in (p.response for p in pages):
                     kept.append(self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text})["ingest_seq"])
                 self._shape[series] = shape, terms, time.monotonic(), kept
-            elif not skipping:  # 没有另存，也要留下查过的证据，事后才分得清“没有变化”与“没有查到”
+            if not skipping:
+                # 每次完整取回都在末尾留一条：没有另存时，分得清“没有变化”与“没有查到”；另存时，证明各页已写全，写到一半中断的没有这一条
+                facts = {}
+                for r in rows:  # 翻页期间目录变动，同一市场可能列出两次
+                    facts.setdefault(r["ticker"], set()).add(digest([r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"], source_definition(r)]))
                 self.store.append({
-                    "kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_checked", "series": series, "pages": len(pages), "markets": len(rows), "min_close_ts": pages[0].response.params["min_close_ts"],
+                    "kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_checked", "series": series, "saved": changed, "pages": len(pages), "rows": len(rows), "markets": len(facts), "conflicts": sorted(m for m, f in facts.items() if len(f) > 1), "min_close_ts": pages[0].response.params["min_close_ts"],
                     "requested_at_ns": pages[0].response.requested_at_ns, "received_at_ns": pages[-1].response.received_at_ns,
                     "markets_sha256": digest([list(x) for x in shape]), "terms_sha256": terms, "kept_terms_sha256": last_terms, "kept_ingest_seqs": kept,
                 })  # fmt: skip
-            if not skipping:
                 self._merge(series, rows)
+                if series in self._skipping:
+                    self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "ended", "series": series, **self._skipping.pop(series), "received_at_ns": time.time_ns()})
         now = self.public.clock()
         known = self._known.get(series, {})
         for m in [m for m, r in known.items() if now >= utc_ns(r["close_time"]) + self.config.linger_s * NS]:
             del known[m]
         await self._reconcile(series, due(list(known.values()), now, self.config))
+
+    def _skip(self, series: str, asked: int, failed: str | None) -> None:
+        """待写内容过多，这一次查询不留存也不采用。首次写入段内，failed 为查询本身失败的原因。"""
+        if series not in self._skipping:
+            self._skipping[series] = {"failures": 0, "last_reason": None}
+            self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started", "series": series, "since_ns": asked, "reason": failed, "raw_kept": False, "received_at_ns": time.time_ns()})
+        if failed:
+            self._skipping[series]["failures"] += 1
+            self._skipping[series]["last_reason"] = failed
 
     def _merge(self, series: str, rows: list[dict]) -> None:
         known = self._known.setdefault(series, {})

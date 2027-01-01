@@ -16,6 +16,7 @@ import time
 import traceback
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -544,7 +545,9 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
     rows = [r for r in SegmentReader(live_run(tmp_path, keys, ex, steps, copies=1)).records()]
     pages = {r["ingest_seq"]: r for r in rows if r["kind"] == "rest_page" and r["path"] == "/markets"}
     assert all(r["requested_at_ns"] <= r["received_at_ns"] for r in pages.values())
-    checks = [r for r in rows if r.get("event") == "discovery_checked" and r["series"] == "SYNB"]
+    every = [r for r in rows if r.get("event") == "discovery_checked" and r["series"] == "SYNB"]
+    first, checks = every[0], every[1:]
+    assert first["saved"] and not any(r["saved"] for r in checks) and first["ingest_seq"] > max(first["kept_ingest_seqs"])
     assert len(checks) >= 4 and all(r["requested_at_ns"] <= r["received_at_ns"] and (r["pages"], r["markets"]) == (1, 1) and isinstance(r["min_close_ts"], int) for r in checks)
     assert len({r["markets_sha256"] for r in checks}) == 1 and len({tuple(r["kept_ingest_seqs"]) for r in checks}) == 1
     kept = [pages[n] for n in checks[0]["kept_ingest_seqs"]]
@@ -553,6 +556,130 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
     assert same[0] and not same[-1] and same == sorted(same, reverse=True)  # 定义已变而未另存的，也看得出来
     failed = [r for r in rows if r.get("event") == "discovery_failed" and r["series"] == "SYNB"]
     assert failed and failed[0]["reason"] == "查询失败" and failed[0]["raw_kept"] is False
+
+
+def directory(*pages, first_cursor=None):
+    """逐页的目录响应，各页相隔 1 毫秒收到。pages 为 [{市场: 规则文本}, …]。"""
+    row = lambda m, rule: {"ticker": m, "event_ticker": "SYNB-1", "status": "active", "market_type": "binary", "open_time": stamp(-60), "close_time": stamp(600), "rules_primary": rule}  # noqa: E731
+    now, out = time.time_ns(), []
+    for i, markets in enumerate(pages):
+        text = json.dumps({"markets": [row(m, rule) for m, rule in markets.items()], "cursor": f"p{i + 1}" if i + 1 < len(pages) else ""})
+        params = {"series_ticker": "SYNB", "min_close_ts": 1, "limit": 1000, "cursor": f"p{i}" if i else None}
+        out.append(SimpleNamespace(response=SimpleNamespace(text=text, path="/markets", params=params, requested_at_ns=now + i * 10**6 - 1, received_at_ns=now + i * 10**6)))
+    return out
+
+
+def stamp(offset):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + offset))
+
+
+def offline(tmp_path, steps):
+    """不联网、不建连，只推进目录查询。listing 为各系列的结果：各页，或要抛出的异常。"""
+
+    async def go():
+        with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+            live = Live(s, SimpleNamespace(clock=time.time_ns, signer=None, endpoint=0), SimpleNamespace(endpoint=0, websocket=lambda: None), LiveConfig.from_dict(CONFIG))
+            live.store = store = SimpleNamespace(full=False, append=s.append)
+            listing = {}
+
+            def answer(series):
+                if isinstance(x := listing[series], Exception):
+                    raise x
+                return x
+
+            async def unchanged(*_):
+                pass
+
+            live._list, live._reconcile = answer, unchanged
+            await steps(live, store, listing)
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path / "d").records())
+    return lambda event, series="SYNB": [r for r in rows if r.get("event") == event and r["series"] == series], rows
+
+
+def test_g1_disc_01_a_failure_while_the_queue_is_full_is_recorded(tmp_path, capsys):
+    """待写内容过多时查询失败：逐系列写入开始，连续失败合计，直到完整取回并采用才结束。两个系列互不影响。"""
+    good = directory({"A": "甲"})
+
+    async def steps(live, store, listing):
+        listing |= {"SYNB": good, "SYNW": good}
+        for x in ("SYNB", "SYNW"):
+            await live._refresh(x)
+        store.full = True
+        listing["SYNB"] = RequestFailed("首次")
+        await live._refresh("SYNB")
+        await live._refresh("SYNW")
+        listing["SYNB"] = RequestFailed("再次")
+        await live._refresh("SYNB")
+        store.full = False
+        await live._refresh("SYNW")  # 另一系列先恢复，不能替它结束
+        await live._refresh("SYNB")  # 队列已降而查询仍失败，跳过没有结束
+        listing["SYNB"] = good
+        await live._refresh("SYNB")
+
+    events, rows = offline(tmp_path, steps)
+    started, ended = events("discovery_skipped")
+    assert (started["state"], started["reason"], started["raw_kept"]) == ("started", "首次", False) and started["since_ns"] <= started["received_at_ns"]
+    assert (ended["state"], ended["failures"], ended["last_reason"]) == ("ended", 2, "再次")
+    (failed,) = events("discovery_failed")
+    checks = events("discovery_checked")
+    assert len(checks) == 2 and checks[0]["ingest_seq"] < started["ingest_seq"] < failed["ingest_seq"] < checks[1]["ingest_seq"] < ended["ingest_seq"]
+    assert failed["requested_at_ns"] <= failed["received_at_ns"]
+    assert [(r["state"], r.get("failures"), r.get("reason")) for r in events("discovery_skipped", "SYNW")] == [("started", None, None), ("ended", 0, None)]
+
+
+def test_g1_disc_01_an_interruption_leaves_the_gap_open(tmp_path, capsys):
+    async def steps(live, store, listing):
+        store.full, listing["SYNB"] = True, RequestFailed("断网")
+        await live._refresh("SYNB")
+
+    events, _ = offline(tmp_path, steps)
+    assert [(r["state"], r["reason"]) for r in events("discovery_skipped")] == [("started", "断网")] and not events("discovery_checked")
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_g1_disc_02_only_a_complete_directory_confirms_recovery(tmp_path, capsys, cut):
+    """两页目录：确认写在全部页之后，时刻取末页；只写下首页就中断的没有确认。"""
+    pages = directory({"A": "甲"}, {"B": "甲"})
+
+    async def steps(live, store, listing):
+        listing["SYNB"] = RequestFailed("断网")
+        await live._refresh("SYNB")
+        listing["SYNB"] = pages
+        append, written = store.append, []
+
+        def once(r):
+            if cut and written:
+                raise StoreFailed("写到一半中断")
+            written.append(r)
+            return append(r)
+
+        store.append = once
+        with pytest.raises(StoreFailed) if cut else contextlib.nullcontext():
+            await live._refresh("SYNB")
+
+    events, rows = offline(tmp_path, steps)
+    kept = [r for r in rows if r["kind"] == "rest_page"]
+    assert len(kept) == (1 if cut else 2) and json.loads(kept[0]["raw"])["cursor"]
+    if cut:
+        assert not events("discovery_checked")
+    else:
+        (check,) = events("discovery_checked")
+        assert check["saved"] and check["kept_ingest_seqs"] == [r["ingest_seq"] for r in kept] and check["pages"] == 2
+        assert check["received_at_ns"] == kept[1]["received_at_ns"] > kept[0]["received_at_ns"]
+
+
+@pytest.mark.parametrize("second,conflicts", [("甲", []), ("乙", ["B"])])
+def test_g1_disc_03_repeated_markets_are_counted_once_and_conflicts_listed(tmp_path, capsys, second, conflicts):
+    async def steps(live, store, listing):
+        listing["SYNB"] = directory({"A": "甲", "B": "甲"}, {"B": second, "C": "甲"})
+        await live._refresh("SYNB")
+
+    events, rows = offline(tmp_path, steps)
+    (check,) = events("discovery_checked")
+    assert (check["rows"], check["markets"], check["conflicts"]) == (4, 3, conflicts)
+    assert len([r for r in rows if r["kind"] == "rest_page"]) == 2
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
