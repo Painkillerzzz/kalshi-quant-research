@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from test_trading_export import ENV, FEES, FREE, RULES, D, Fees, H, World
 
+from kqr.catalog.types import CatalogEvent, CatalogMember, CatalogRoster
 from kqr.ledger.fees import terms_from_version
 from kqr.models.interface import Abstention, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
 from kqr.replay.api import Kind, Tier
@@ -83,11 +84,36 @@ def registry(tmp_path):
         yield r
 
 
-def desk(registry, lab, e=None, fees=None, **kw):
+class Listing:
+    """时点目录。默认与全集所列相同；`edit` 改写某一时刻的名单。"""
+
+    def __init__(self, edit=lambda t, r: r):
+        self.edit, self.cases, self.ages = edit, (), set()
+
+    def recording(self, universe):
+        def wrapped(times, end):
+            self.cases = list(universe(times, end))
+            return self.cases
+        return wrapped
+
+    def roster_as_of(self, environment, series, t, *, max_listing_age_ns):
+        self.ages.add(max_listing_age_ns)
+        found = {m.ticker: member(m.ticker, c.event_ticker, m.close_time_ns) for c in self.cases if (c.series_ticker, c.decision_time_ns) == (series, t) for m in c.markets}
+        return self.edit(t, CatalogRoster(environment, series, t, tuple(found.values()), (), True, None, None, 0, None, 1, (), ("list-1",)))
+
+
+def member(ticker, event, close, reason=None):
+    return CatalogMember(ticker, event, close, 0, "seen", reason, None)
+
+
+def desk(registry, lab, e=None, fees=None, catalog=None, **kw):
     e = e or experiment()
     registry.register(e)
+    if kw.get("universe"):
+        catalog = catalog or Listing()
+        kw = {"max_listing_age_ns": D} | kw | {"universe": catalog.recording(kw["universe"]) if isinstance(catalog, Listing) else kw["universe"]}
     protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1"} | kw))
-    return OutOfSample(registry, e.experiment_id, lab, fees=fees or Fees(FREE), inputs={}, protocol=protocol)
+    return OutOfSample(registry, e.experiment_id, lab, fees=fees or Fees(FREE), inputs={}, protocol=protocol, catalog=catalog)
 
 
 def go(d, phase="test"):
@@ -702,6 +728,72 @@ def test_the_universe_is_fixed_before_the_run_and_shared_by_every_scenario(regis
         parts["forecasts"] = {k: [answer(c, 0.5) for c in asked] for k in ("model", "random_walk")}
     with pytest.raises(ValueError, match="全集不同"):
         judged(registry, change, drifting)
+
+
+def adding(*extra, at=lambda t: True):
+    """目录另有若干市场：(名称, 事件, 当日收盘的小时或空, 原因)。"""
+    def edit(t, r):
+        d = t // D
+        more = tuple(member(f"{k}{d}", event and f"{event}{d}", None if close is None else d * D + close * H, why) for k, event, close, why in extra)
+        return replace(r, members=r.members + more) if at(t) and 1 <= t % D // H < 12 else r
+    return edit
+
+
+@pytest.mark.parametrize("edit, match", [
+    (adding(("N", "EV-M", 12, None)), "没有列入"),  # 同一事件的另一市场，全程没有盘口
+    (adding(("Z", "EV-Z", 12, None)), "没有列入"),  # 整个事件被略去
+    (adding(("Z", "EV-Z", 12, None), at=lambda t: t == 8 * D + 5 * H), "没有列入"),  # 只有一个时刻
+    (lambda t, r: replace(r, members=()), "目录当时没有"),
+    (lambda t, r: replace(r, members=tuple(replace(m, close_time_ns=m.close_time_ns + 1) for m in r.members)), "收盘时刻"),
+    (lambda t, r: replace(r, members=tuple(replace(m, event_ticker="EV-OTHER") for m in r.members)), "事件"),
+    (lambda t, r: replace(r, complete=t != 8 * D + 3 * H, reason="stale"), "stale"),
+])  # fmt: skip
+def test_the_universe_is_recovered_from_the_catalog_of_the_moment(registry, tmp_path, edit, match):
+    """G5-EVAL-25：目录里有定义的市场，即使全程没有盘口，也不得从全集略去；目录证明不了完整时不评分。"""
+    d = desk(registry, Lab(change=both()), rated(), catalog=Listing(edit), universe=cases, universe_id="all/1")
+    with pytest.raises(ValueError, match=match):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+
+
+@pytest.mark.parametrize("extra, total, unusable, shared", [
+    (("Z", "EV-Z", 12, "needs_mapping"), 44, 22, 22),  # 别的事件：只进分母
+    (("N", "EV-M", None, "conflict"), 44, 44, 0),  # 同一事件：整项不可作答
+    (("N", None, None, "unsupported"), 44, 22, 22),  # 连事件也读不出
+    (("Z", "EV-Z", 1, "needs_mapping"), 22, 0, 22),  # 已收盘
+    (("Z", "EV-Z", 1, None), 22, 0, 22),
+])  # fmt: skip
+def test_markets_without_a_usable_definition_stay_in_the_denominator(registry, extra, total, unusable, shared):
+    e, catalog = rated(), Listing(adding(extra))
+    m = (out := judged(registry, both(keep=lambda c: shared), e=e, catalog=catalog)[0])[0].metrics
+    assert (m["coverage:total"], m["coverage:unusable"], m["coverage:closed"]) == (str(total), str(unusable), "0")
+    assert float(m["coverage"]) == pytest.approx(shared / total) and catalog.ages == {D}
+    assert ("coverage@base" in judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed) == (shared < total)
+
+
+def test_an_unusable_market_may_also_be_quoted_or_listed(registry):
+    """不可用的市场有盘口，或接入方已把它列入全集，都只计一次。"""
+    edit = lambda t, r: replace(r, members=tuple(replace(m, reason="conflict", close_time_ns=None) if m.ticker[0] == "N" else m for m in r.members))  # noqa: E731
+    both_listed = judged(registry, second, lambda ts, end: [pair(c)[2] for c in cases(ts, end)], catalog=Listing(edit))[0][0].metrics
+    only_quoted = judged(registry, second, catalog=Listing(adding(("N", "EV-M", None, "conflict"))))[0][0].metrics
+    for m in (both_listed, only_quoted):
+        assert (m["coverage:total"], m["coverage:unusable"], m["coverage"]) == ("44", "44", "0")
+
+
+@pytest.mark.parametrize("seen, total", [(0, "22"), (1, "44")])
+def test_an_event_whose_markets_are_still_unseen_counts_once(registry, seen, total):
+    """目录走完之后才提到的事件，市场数目未知，至少计一项；走完时已知而没有市场的，当时没有未收盘的市场。"""
+    edit = lambda t, r: replace(r, events_without_markets=(CatalogEvent("EV-Z", seen, "ev"),)) if 1 <= t % D // H < 12 else r  # noqa: E731
+    assert judged(registry, both(), catalog=Listing(edit))[0][0].metrics["coverage:total"] == total
+
+
+def test_the_catalog_and_its_age_limit_are_fixed_beforehand(registry):
+    kw = {"universe": cases, "universe_id": "all/1"}
+    with pytest.raises(ValueError, match="龄期"):
+        desk(registry, Lab(), rated(), **kw, max_listing_age_ns=None)
+    with pytest.raises(ValueError, match="目录"):
+        OutOfSample(registry, rated().experiment_id, Lab(), fees=Fees(FREE), inputs={}, protocol=Protocol(CASH, D, None, "x", **kw, max_listing_age_ns=D))
+    assert Protocol(CASH, D, None, "x", **kw, max_listing_age_ns=D).digest != Protocol(CASH, D, None, "x", **kw, max_listing_age_ns=2 * D).digest
 
 
 def test_only_rolling_phases_run_outside_the_seal(registry):
