@@ -1,0 +1,116 @@
+name: issue-145-bench
+# 临时工作流（issue #145），测完即删。单机各配置在同一台机器上依次跑；双机分片逐轮进行，含汇总。
+on:
+  push:
+    branches: [claude/project-thread-kzhgdj]
+permissions:
+  contents: read
+env:
+  BASE: c7398577efc8eba9c010b3a2639a4fdcd65ff6a1
+  OPT: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046
+jobs:
+  single:
+    name: "${{ matrix.name }}"
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {name: macos-1, os: macos-latest, run: "base3:base:3 opt4:opt:4 opt5:opt:5 opt6:opt:6"}
+          - {name: macos-2, os: macos-latest, run: "opt6:opt:6 opt5:opt:5 base3:base:3 opt4:opt:4"}
+          - {name: ubuntu-1, os: ubuntu-latest, run: "base4:base:4 opt4:opt:4"}
+          - {name: macos-3, os: macos-latest, run: "opt5:opt:5 base3:base:3 opt4:opt:4 opt6:opt:6"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {fetch-depth: 0, persist-credentials: false}
+      - run: |
+          for k in base:$BASE opt:$OPT; do git worktree add -q --detach ../w/${k%%:*} ${k#*:}; done
+          git diff --exit-code $BASE $OPT -- requirements*.txt pyproject.toml src
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: |
+          echo "[env] $ImageOS $ImageVersion $(uname -m) $(.venv/bin/python -V) 处理器 $(.venv/bin/python -c 'import os; print(os.cpu_count())')"
+          .venv/bin/python -B .github/probe/bench.py $(for s in ${{ matrix.run }}; do IFS=: read -r a b c <<< "$s"; echo "$a:$PWD/../w/$b:$c"; done)
+  shard1:
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: .venv/bin/python tools/run_tests.py 4 --shard ${{ matrix.k }} 2 --out part
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "r1-${{ matrix.k }}", path: part, retention-days: 7}
+  merge1:
+    needs: shard1
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: "r1-*", path: part}
+      - run: python3 tools/run_tests.py --merge 2 --out part
+  shard2:
+    needs: merge1
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: .venv/bin/python tools/run_tests.py 4 --shard ${{ matrix.k }} 2 --out part
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "r2-${{ matrix.k }}", path: part, retention-days: 7}
+  merge2:
+    needs: shard2
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: "r2-*", path: part}
+      - run: python3 tools/run_tests.py --merge 2 --out part
+  shard3:
+    needs: merge2
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: .venv/bin/python tools/run_tests.py 4 --shard ${{ matrix.k }} 2 --out part
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "r3-${{ matrix.k }}", path: part, retention-days: 7}
+  merge3:
+    needs: shard3
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {ref: 3f82aa9849dd3ef7bf2a817bf2db2ed91b9a2046, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: "r3-*", path: part}
+      - run: python3 tools/run_tests.py --merge 2 --out part
