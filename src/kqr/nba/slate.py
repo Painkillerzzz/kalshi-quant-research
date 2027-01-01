@@ -34,7 +34,7 @@ def build(rows: Iterable[dict], environment: str, at_ns: int, *, execution: Exec
     for event in catalog.events(at_ns):
         entry = catalog.entry(event, at_ns, policy)
         if entry.reason:
-            games.append({"event_ticker": event, "reason": entry.reason, "evidence_ids": list(entry.evidence_ids)})
+            games.append({"event_ticker": event, "reason": entry.reason, "evidence_ids": list(entry.evidence_ids), "fixture_versions": [asdict(v) for v in entry.fixture_versions]})
             continue
         g = entry.game
         quotes = {t: catalog.quote(g.ticker_of(t), at_ns, max_age_ns=policy.max_listing_age_ns) for t in g.teams}
@@ -48,6 +48,7 @@ def build(rows: Iterable[dict], environment: str, at_ns: int, *, execution: Exec
             "event_ticker": event, "reason": None, "game": asdict(g), "taker_rate": str(fee.value) if fee.ok else None,
             "forecasts": {k: _forecast(f) for k, f in sorted(made.items()) if f is not None},
             "legs": {t: [asdict(x) for x in row] for t, row in legs(g, tops).items()},
+            "fixture_versions": [asdict(v) for v in entry.fixture_versions],
         })  # fmt: skip
     body = {"schema": SCHEMA, "environment": environment, "at_ns": at_ns, "depth": "top_of_book", "games": games, "rejected_pages": len(catalog.rejected) + len(fees.rejected)}
     body = json.loads(json.dumps(body))  # 摘要按写出后的样子算，元组与列表写出后相同
