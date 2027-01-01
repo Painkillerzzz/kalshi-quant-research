@@ -64,3 +64,27 @@ def test_many_cases_in_any_order_are_counted_and_the_one_unfinished_is_named():
     check = load().check
     assert check(names, reports) == ({"收集": 50_000, "执行": 50_000}, [])
     assert check(names, reports[:-1]) == ({"收集": 50_000, "执行": 49_999}, ["没有跑完 n0"])
+
+
+def test_files_expected_to_take_longest_go_first_and_unknown_ones_are_estimated_by_size():
+    order = load().longest_first
+    known = {"test_a.py": 1, "test_b.py": 30, "test_gone.py": 99}  # 已删除的文件不会因此出现
+    sizes = {"test_a.py": 100, "test_b.py": 1000, "test_new.py": 1500, "test_small.py": 10}
+    assert order(sizes, known) == ["test_b.py", "test_new.py", "test_a.py", "test_small.py"]  # 每字节 0.02 秒：新文件约 30 秒，与 b 相同则按名
+    assert order(dict(reversed(sizes.items())), known) == order(sizes, known)
+    assert order(sizes, {}) == ["test_new.py", "test_b.py", "test_a.py", "test_small.py"]  # 没有历史时退回按大小
+    assert order({}, known) == []
+
+
+@pytest.mark.parametrize("text", [None, "", "[]", "null", '{"test_a.py": "x", "test_b.py": null, "test_c.py": -1, "test_d.py": NaN}'])
+def test_unusable_history_never_changes_what_runs(tmp_path, text):
+    """历史文件缺失或损坏时照常全跑。"""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    shutil.copy(TOOL, tmp_path / "tools")
+    if text is not None:
+        (tmp_path / "tools/test_seconds.json").write_text(text)
+    for n in "ab":
+        (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
+    assert r.returncode == 0 and "2 个文件，收集 2 项，执行 2 项" in r.stdout, r.stdout + r.stderr

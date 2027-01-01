@@ -4,6 +4,9 @@
 pytest 会话被提前结束时，没跑的用例会缺结果。
 
 用法：python tools/run_tests.py [并行数]，默认取处理器数。最后列出最慢的文件，便于跟踪耗时。
+
+预计耗时长的文件先跑，免得最后只剩一个长文件。预计值取自 tools/test_seconds.json（macOS 执行机实测，秒）；它只影响先后，
+跑哪些文件始终以 tests/ 下实际存在的为准，文件缺失、过时或有多余条目都不影响结果。
 """
 
 import json
@@ -15,6 +18,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,9 +77,25 @@ def run(path: Path, results: Path) -> tuple[Path, float, str, Counter, bool]:
     return path, time.monotonic() - start, f"{note}\n{r.stdout}", counts, not problems
 
 
+def expected_seconds() -> dict[str, float]:
+    """历史耗时。读不出或不合格的条目当作没有。"""
+    try:
+        known = json.loads((ROOT / "tools/test_seconds.json").read_text())
+        return {n: float(s) for n, s in known.items() if type(s) in (int, float) and 0 <= s < float("inf")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def longest_first(sizes: dict[str, int], known: dict[str, float]) -> list[str]:
+    """按预计耗时从长到短。没有历史的文件（新增或改名）按大小折算：乘以已知文件每字节耗时的中位数。相同时按文件名，次序确定。"""
+    rates = [known[n] / size for n, size in sizes.items() if n in known and size]
+    rate = median(rates) if rates else 1.0
+    return sorted(sizes, key=lambda n: (-known.get(n, sizes[n] * rate), n))
+
+
 def main() -> int:
     workers = int(sys.argv[1]) if len(sys.argv) > 1 else os.cpu_count() or 1
-    files = sorted((ROOT / "tests").glob("test_*.py"), key=lambda p: -p.stat().st_size)  # 大文件先跑，少等尾巴
+    files = [ROOT / "tests" / n for n in longest_first({p.name: p.stat().st_size for p in (ROOT / "tests").glob("test_*.py")}, expected_seconds())]
     nested = [p for p in (ROOT / "tests").rglob("*test*.py") if p.name.startswith("test_") and p.parent != ROOT / "tests" or p.name.endswith("_test.py")]
     if not files or nested:
         print(f"测试文件须直接放在 tests/ 下并以 test_ 开头：{[str(p) for p in nested]}")
