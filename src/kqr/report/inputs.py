@@ -1,4 +1,4 @@
-"""报告输入格式 report-input/3，兼容读取 /1 与 /2。看板只认这里定义的四份输入，格式不符即拒绝，不猜测、不补零。
+"""报告输入格式 report-input/4，兼容读取 /1 至 /3。看板只认这里定义的四份输入，格式不符即拒绝，不猜测、不补零。
 
 采集页直接读 kqr.build 的输出。其余三份由回放、研究评估、账本各自导出，字段说明见 docs/report-input.md。
 金额、价格、数量一律整数定点（_e6、_e4、_e2），概率与分数为十进制文本，时间为 UTC 纳秒整数。
@@ -11,8 +11,10 @@ from decimal import Decimal
 
 from kqr.core.canonical import digest
 
-VERSION, V2, V1 = "report-input/3", "report-input/2", "report-input/1"
+VERSION, V3, V2, V1 = "report-input/4", "report-input/3", "report-input/2", "report-input/1"
+OLD = (V1, V2, V3)  # 由旧到新
 ENVIRONMENTS = ("synthetic", "replay", "paper", "demo", "prod")
+MARKETS = {"synthetic": ("synthetic",), "replay": ("prod", "demo", "paper", "synthetic"), "paper": ("prod", "demo", "paper", "synthetic"), "demo": ("demo",), "prod": ("prod",)}  # 账户环境 → 可以搭配的行情环境
 V1_ALERT_KINDS = {
     "backlog": "本地积压", "gap": "断档", "clock_drift": "时钟漂移", "rule_change": "规则变更", "ledger_mismatch": "资金差异",
     "unknown_order": "未知订单", "damaged_segment": "损坏段", "snapshot_mismatch": "快照不一致", "rejected_record": "记录被隔离",
@@ -32,7 +34,8 @@ SCENARIOS = ("base", "latency_x2", "visible_size_half", "worse_one_tick", "joint
 V1_SCENARIOS = {"base": "base", "delay_x2": "latency_x2", "depth_half": "visible_size_half", "adverse_tick": "worse_one_tick", "joint": "joint"}  # 含义未变，只是改名
 LIVE_STATES = ("pending", "open", "partially_filled", "cancel_pending", "closing", "disputed", "unknown")  # 没有确定的终态，不算未成交机会
 ORDER_STATES = (*LIVE_STATES, "filled", "canceled", "rejected")
-REASON_SOURCES = {"venue_report": "回报已核对", "venue_record": "仅见于撮合记录，未核对", "order_management": "订单管理"}
+V3_REASON_SOURCES = {"venue_report": "回报已核对", "venue_record": "仅见于撮合记录，未核对", "order_management": "订单管理"}
+REASON_SOURCES = V3_REASON_SOURCES | {"replay_trace": "由回放记录推出"}
 ENDS = {"filled": ("filled",), "canceled": ("cancelled", "expired", "ioc_remainder", "fok_unfilled"), "rejected": ("rejected",)}  # 已了结的状态 → 账本终态原因
 V2_ORDER_STATES = tuple(s for s in ORDER_STATES if s != "disputed")
 V1_ORDER_STATES = tuple(s for s in V2_ORDER_STATES if s not in ("cancel_pending", "closing"))
@@ -49,6 +52,11 @@ class InputRejected(ValueError):
 
 def _fail(path, why):
     raise InputRejected(f"{path}: {why}")
+
+
+def sha256_hex(v, p):
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v):
+        _fail(p, "须为 64 位十六进制摘要")
 
 
 def text(v, p):
@@ -121,19 +129,22 @@ EVIDENCE = table(evidence_id=text, kind=text, ref=text, sha256=maybe(text))
 
 
 def _schemas(version: str) -> dict:
-    """/2 比 /1 多：告警的订单号与种类、原因来源、情景改名、两个订单状态、未到达交易所的订单可无等级。/3 再多：终态依据与 `disputed` 状态。"""
+    """/2 比 /1 多：告警的订单号与种类、原因来源、情景改名、两个订单状态、未到达交易所的订单可无等级。/3 再多：终态依据与 `disputed` 状态。/4 再多：转换所据的原件、账户页的行情环境。"""
     old = version == V1
     states = {V1: V1_ORDER_STATES, V2: V2_ORDER_STATES}.get(version, ORDER_STATES)
     CLOSURE = maybe(table(reason=text, filled_e2=COUNT, evidence_id=text, claims=many(table(filled_e2=COUNT, reason=maybe(text), evidence_id=text))))
     ALERT = table(kind=one_of(*(V1_ALERT_KINDS if old else ALERT_KINDS)), **({} if old else {"order_id": maybe(text)}), severity=one_of("warning", "serious", "critical"), markets=many(text), start_ns=NS, end_ns=maybe(NS), effect=text, recovery_evidence_id=maybe(text), evidence_id=text)
-    COMMON = {"schema_version": one_of(version), **({} if old else {"converted_from": maybe(one_of(V1) if version == V2 else one_of(V1, V2))}), "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
+    ORIGIN = {} if old else {"converted_from": maybe(one_of(*(v for v in OLD if v < version)))}
+    if version == VERSION:
+        ORIGIN["source"] = maybe(table(schema_version=one_of(*OLD), sha256=sha256_hex))
+    COMMON = {"schema_version": one_of(version), **ORIGIN, "environment": one_of(*ENVIRONMENTS), "run_id": text, "evidence": many(EVIDENCE), "alerts": many(ALERT)}
 
     REPLAY = table(
         **COMMON,
         section=one_of("replay"),
         manifest=table(manifest_sha256=text, code_version=text, seed=integer(), same_time_order=text, latency=text, depth_haircut=text, start_ns=NS, end_ns=NS, evidence_id=text),
         spans=many(table(market=text, start_ns=NS, end_ns=NS, grade=one_of(*GRADES), state=one_of("valid", "gap", "resync", "maintenance", "not_open"), evidence_id=text)),
-        funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), **({} if old else {"reason_source": maybe(one_of(*REASON_SOURCES))}), count=COUNT, evidence_id=text)),
+        funnel=many(table(stage=one_of("decision", "abstained", "intent", "approved", "reduced", "rejected", "filled", "partially_filled", "unfilled"), reason=maybe(text), **({} if old else {"reason_source": maybe(one_of(*(REASON_SOURCES if version == VERSION else V3_REASON_SOURCES)))}), count=COUNT, evidence_id=text)),
         checks=many(table(name=text, status=one_of("pass", "fail", "not_run"), detail=text, evidence_id=text)),
         excluded=many(table(market=text, reason=text, evidence_id=text)),
     )
@@ -157,14 +168,15 @@ def _schemas(version: str) -> dict:
     ACCOUNT = table(
         **COMMON,
         section=one_of("account"),
+        **({"market_environment": maybe(one_of(*MARKETS["replay"]))} if version == VERSION else {}),
         lot_method=one_of("fifo"),
         scenario=one_of(*(V1_SCENARIOS if old else SCENARIOS)),
         certification_issues=many(text),
         scenario_results=many(table(scenario=one_of(*(V1_SCENARIOS if old else SCENARIOS)), grade=one_of(*GRADES), net_e6=integer(), evidence_id=text)),
         entries=many(table(entry_id=text, cause_type=one_of(*CAUSES), cause_id=text, evidence_id=text, exchange_index=COUNT, at_ns=NS, legs=many(LEG, 2), reverses=maybe(text))),
         orders=many(table(
-            order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*states), unfilled_reason=maybe(text), **({} if old else {"unfilled_reason_source": maybe(one_of(*REASON_SOURCES))}),
-            **({"closure": CLOSURE} if version == VERSION else {}), unfilled_model_e2=COUNT, grade=one_of(*GRADES) if old else maybe(one_of(*GRADES)), maker_unmodeled=boolean,
+            order_id=text, market=text, side=SIDE, qty_e2=integer(1), limit_yes_price_e4=PRICE, state=one_of(*states), unfilled_reason=maybe(text), **({} if old else {"unfilled_reason_source": maybe(one_of(*V3_REASON_SOURCES))}),
+            **({"closure": CLOSURE} if version in (V3, VERSION) else {}), unfilled_model_e2=COUNT, grade=one_of(*GRADES) if old else maybe(one_of(*GRADES)), maker_unmodeled=boolean,
             decided_at_ns=NS, arrived_at_ns=maybe(NS), decision_quote=QUOTE, arrival_quote=QUOTE, evidence_id=text,
         )),
         fills=many(table(fill_id=text, order_id=text, market=text, side=SIDE, qty_e2=integer(1), yes_price_e4=PRICE, level_yes_price_e4=PRICE, trade_fee_e6=COUNT, rounding_e6=COUNT, rebate_e6=COUNT, at_ns=NS, evidence_id=text)),
@@ -175,7 +187,7 @@ def _schemas(version: str) -> dict:
     return {"replay": REPLAY, "model": MODEL, "account": ACCOUNT}
 
 
-SECTIONS = {v: _schemas(v) for v in (V1, V2, VERSION)}
+SECTIONS = {v: _schemas(v) for v in (*OLD, VERSION)}
 KEYS = {"entries": "entry_id", "orders": "order_id", "fills": "fill_id", "settlements": "settlement_id", "evidence": "evidence_id"}
 
 
@@ -208,20 +220,48 @@ def _from_v1(data: dict) -> dict:
 
 
 def _from_v2(data: dict) -> dict:
-    data = copy.deepcopy(data) | {"schema_version": VERSION, "converted_from": data["converted_from"] or V2}
+    data = copy.deepcopy(data) | {"schema_version": V3, "converted_from": data["converted_from"] or V2}
     for o in data.get("orders", []):
         o["closure"] = None
     return data
 
 
+def _from_v3(data: dict) -> dict:
+    data = copy.deepcopy(data) | {"schema_version": VERSION, "converted_from": data["converted_from"] or V3}
+    return data | ({"market_environment": None} if data["section"] == "account" else {})
+
+
+def _convert(data: dict) -> dict:
+    """逐版转换，并记下实际读到的是哪一份：版号与内容摘要。`converted_from` 更早的，只是那份文件自称。"""
+    source = {"schema_version": data["schema_version"], "sha256": digest(data)}
+    for version, step in ((V1, _from_v1), (V2, _from_v2), (V3, _from_v3)):
+        if data["schema_version"] == version:
+            data = step(data)
+    return data | {"source": source}
+
+
+def _check_origin(name: str, data: dict) -> None:
+    """抹去或只写一半转换标记的拒绝。没有标记即为原生文件，每个未成交原因都须注明来源，所以抹去标记不能使旧原因显得已核对。"""
+    claimed, source = data["converted_from"], data["source"]
+    if (claimed is None) != (source is None) or source and OLD.index(claimed) > OLD.index(source["schema_version"]):
+        _fail(name, "转换来源不完整或自相矛盾")
+    if claimed is None:
+        for o in data.get("orders", []):
+            if o["unfilled_reason"] and not o["unfilled_reason_source"]:
+                _fail(f"{name}.orders", f"订单 {o['order_id']} 的原因没有注明来源")
+        for f in data.get("funnel", []):
+            if f["stage"] in ("partially_filled", "unfilled") and f["reason"] and not f["reason_source"]:
+                _fail(f"{name}.funnel", f"{f['stage']} 的原因 {f['reason']} 没有注明来源")
+
+
 def check_section(name: str, data: dict) -> dict:
     """核对结构、主键唯一、证据可解析、区间不倒置与跨表引用。旧版先按旧格式核对，再转成新版副本返回，不改动传入对象。"""
     version = data.get("schema_version") if isinstance(data, dict) else None
-    if version not in (V1, V2, VERSION):
-        _fail(f"{name}.schema_version", f"不支持的格式版本 {version!r}，只读 {V1}、{V2} 与 {VERSION}")
+    if version not in (*OLD, VERSION):
+        _fail(f"{name}.schema_version", f"不支持的格式版本 {version!r}，只读 {'、'.join((*OLD, VERSION))}")
     SECTIONS[version][name](data, name)
     if version != VERSION:
-        data = _from_v2(_from_v1(data) if version == V1 else data)
+        data = _convert(data)
         SECTIONS[VERSION][name](data, name)
     for rows, key in KEYS.items():
         seen = set()
@@ -246,6 +286,7 @@ def check_section(name: str, data: dict) -> dict:
         for f in data["funnel"]:
             if f["reason_source"] and not f["reason"]:
                 _fail("replay.funnel", f"{f['stage']} 有原因来源而没有原因")
+    _check_origin(name, data)
     return data
 
 
@@ -296,6 +337,8 @@ def _overfilled(order, filled: int, current: bool) -> bool:
 
 
 def _check_account(data):
+    if data["market_environment"] is not None and data["market_environment"] not in MARKETS[data["environment"]]:
+        _fail("account.market_environment", f"{data['market_environment']} 行情不能配 {data['environment']} 账户")
     orders, settled = {o["order_id"]: o for o in data["orders"]}, {s["settlement_id"]: s for s in data["settlements"]}
     filled = {}
     for f in data["fills"]:
@@ -321,7 +364,7 @@ def _check_account(data):
             _fail("account.orders", f"订单 {k} 的状态、原因或成交量与账本终态矛盾")
         if o["unfilled_reason_source"] == "venue_report" and o["state"] in ENDS and o["unfilled_reason"] not in ENDS[o["state"]]:
             _fail("account.orders", f"订单 {k} 的状态与回报给出的原因矛盾")
-        if o["state"] in ENDS and _overfilled(o, filled.get(k, 0), data["converted_from"] is None):
+        if o["state"] in ENDS and _overfilled(o, filled.get(k, 0), data["converted_from"] in (None, V3)):
             _fail("account.orders", f"订单 {k} 的状态或原因与已入账的成交矛盾")
         if o["unfilled_model_e2"] > o["qty_e2"] - filled.get(k, 0):
             _fail("account.orders", f"订单 {k} 因假设未成交的量超过未成交总量")

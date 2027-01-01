@@ -891,7 +891,7 @@ def test_split_environments_with_a_plain_order_or_an_early_cancel(account, seed)
     assert ([t["request_id"] for t in r.trace if t["type"] == "arrival"][0] == "stop:1") == bool(seed)
     assert both_pages((r, ledger, venue), lambda *_: None) is None
     s = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
-    assert s["environment"] == account and "合成行情" in render(sections={"account": s})["account.html"]  # 账户环境不是合成，也须标明输入是合成的
+    assert (s["environment"], s["market_environment"]) == (account, ENV) and "合成数据：只用于验证" in render(sections={"account": s})["account.html"]  # 账户环境不是合成，也须标明输入是合成的
 
 
 @pytest.mark.parametrize("change", [
@@ -1077,28 +1077,20 @@ def test_an_order_closed_by_a_cancel_needs_that_cancel_to_arrive(two_orders, cha
     assert "没有在终结时到达的撤单" in (both_pages(two_orders, change) or "")
 
 
-def test_halt_on_the_real_account_reaches_the_dashboard(make):
-    """停机后由正式账户撤掉挂单：订单管理、正式账本、回放与看板一致，停机告警来自订单管理，不来自撤单记录。"""
-    account = make()
-    account.on_clock = lambda now_ns: GateResult()
-
-    def on_clock(now_ns):
-        if now_ns < 2000 * MS or account.oms.order("i1").cancel_requested:
-            return GateResult()
-        account._now = now_ns
-        account.oms.halt("演练", "op:1")
-        return account.on_intents((CancelRequested(ENV, "i1", "op:1"),), now_ns)
-
-    account.on_clock = on_clock
-    r, venue = oms_run(market()[:1], replace(chain_intent("gtc"), valid_until_ns=4900 * MS), gtc="rest", account=account)
-    guard = [t for t in r.trace if t["type"] == "guard"]
-    assert [len(g["submissions"]) for g in guard] == [1]
+@pytest.mark.parametrize("lost_ms", [1010, 2000], ids=["in-flight", "resting"])
+def test_halt_on_the_real_account_reaches_the_dashboard(make, lost_ms):
+    """亏损超限，正式账户自行撤掉挂单：订单管理、正式账本、回放与看板一致。亏损时委托还在途的，受理后才撤。"""
+    account = make(daily_loss_e6=1_000_000)
+    lost = Event("cash", 1, Kind.FUNDS_AVAILABLE, (ENV, T), lost_ms * MS, MS, lost_ms * MS, Tier.V1, "cash:1", CashMove(ENV, "a1", "adjustment", 0, -1_000_000, "x"))
+    r, _, venue = run([BOOK, lost], intent(tif="gtc", valid_until_ns=4900 * MS), gtc="rest", account=account)
+    sent = [s["request_id"] for t in r.trace if t["type"] == "guard" for s in t["submissions"]]
+    assert sent == ["i1:cancel:1"]
     s, a, page = shown(account, records=venue.records(), trace=r.trace)
     (o,) = s["orders"]
-    assert (o["state"], o["closure"]["reason"], o["closure"]["filled_e2"]) == ("canceled", "cancelled", 200) and s["equity"][-1]["cash_reserved_e6"] == 0
-    assert [(x["kind"], x["end_ns"]) for x in s["alerts"]] == [("manual_halt", None)] and "人工停机" in page
-    assert [x["unfilled_e2"] for x in a["opportunities"]] == [200]
-    assert replay_section(r, venue.records(), (), run_id="r")["alerts"] == []
+    assert (o["state"], o["closure"]["reason"], o["closure"]["filled_e2"], sum(f["qty_e2"] for f in s["fills"])) == ("canceled", "cancelled", 200, 200)
+    assert s["equity"][-1]["cash_reserved_e6"] == 0 and [x["unfilled_e2"] for x in a["opportunities"]] == [200]
+    assert [(x["kind"], x["end_ns"]) for x in s["alerts"]] == [("daily_loss", None)] and "单日亏损超限" in page
+    assert replay_section(r, venue.records(), (), run_id="r")["alerts"] == []  # 撤单记录本身不表示停机
 
 
 def test_reason_seen_only_in_the_venue_record_is_marked_unverified():
@@ -1122,7 +1114,7 @@ def test_only_an_order_without_an_arrival_is_not_arrived():
     assert len(cancel) == 1
     for trace in (before, [t for t in r.trace if t["type"] in ("decision", "gate")] + cancel):
         got = funnel(cut(r, tuple(trace)), ())
-        assert got["unfilled", "not_arrived"] == 1 and not {"filled", "partially_filled"} & {k for k, _ in got}
+        assert got["unfilled", "not_arrived"] == 1 and {f["reason_source"] for f in replay_section(cut(r, tuple(trace)), (), (), run_id="r")["funnel"] if f["stage"] == "unfilled"} == {"replay_trace"} and not {"filled", "partially_filled"} & {k for k, _ in got}
     with pytest.raises(ValueError, match="没有送出记录"):
         funnel(cut(r, tuple(t for t in r.trace if t["type"] != "gate")), ())
     with pytest.raises(ValueError, match="未到达的委托却有回报"):
