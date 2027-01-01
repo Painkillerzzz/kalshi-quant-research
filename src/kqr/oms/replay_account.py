@@ -48,7 +48,8 @@ class _Undelivered:
 class ReplayAccount:
     """`pnl_e6` 缺省为保守估值：总现金减累计外部净流量，持仓按零计。自定义估值同样须扣除 `external_flow_e6`。
 
-    `sources` 给出费率（fees）、分组（scopes）与自定义估值（valuation）的版本，写入运行清单。
+    `sources` 给出费率（fees）、分组（scopes）与自定义估值（valuation）的版本，写入运行清单。那只是调用方的声明；
+    费率表自带内容摘要时另记为 `fees_sha256`，没有则为空。
     """
 
     def __init__(self, path: Path, *, environment: str, account: str, cash_e6: dict[int, int], fees: FeeQuery, fee_environment: str,
@@ -60,8 +61,10 @@ class ReplayAccount:
         if set(sources) != needed or not all(isinstance(v, str) and v for v in sources.values()):
             raise ValueError(f"须给出 {sorted(needed)} 的版本")
         self._now, self._environment, self._allow_reduce, self._cancels = start_ns, environment, allow_reduce, 0
+        self._reported = 0  # 已写入运行记录的最后一条费率依据
         self.config = {
             "cash_e6": {str(k): v for k, v in sorted(cash_e6.items())}, "precision_e6": precision_e6, "precision_verified": precision_verified, "fee_environment": fee_environment,
+            "fees_sha256": getattr(fees, "sha256", None),
             "allow_reduce": allow_reduce, "sources": dict(sorted(sources.items())), "valuation": "cash_less_external_flow" if pnl_e6 is None else "custom",
             "risk": {"digest": risk.digest, "limits": dict(sorted(risk.limits.items())), "allow_resting": risk.allow_resting,
                      "timezone": str(risk.timezone), "environments": sorted(risk.environments)},
@@ -96,6 +99,11 @@ class ReplayAccount:
         """每次预留与每笔成交所用的费率公告，随运行结果一并留存。"""
         return self.oms.account.fee_evidence()
 
+    def _new_evidence(self) -> tuple[dict, ...]:
+        """上次以来新增的费率依据。先前搁置的成交可能在之后的调用中才入账，所以按新增取，不按本次的对象取。"""
+        self._reported, rows = self.oms.account.fee_evidence_after(self._reported)
+        return tuple(rows)
+
     def close(self) -> None:
         self.oms.close()
 
@@ -125,9 +133,9 @@ class ReplayAccount:
                 out.append(Submission(item.intent_id, (self._environment, item.market.ticker), replace(item, count_e2=order.count_e2)))
             if not send or order.reason:
                 refused.append((item.intent_id, order.reason or "duplicate_intent"))
-        return GateResult(tuple(out), tuple(refused))
+        return GateResult(tuple(out), tuple(refused), self._new_evidence())
 
-    def on_report(self, report: Report, now_ns: int) -> None:
+    def on_report(self, report: Report, now_ns: int) -> tuple[dict, ...]:
         self._now = now_ns
         body = report.body
         order = self.oms.order(body.intent_id)
@@ -146,7 +154,9 @@ class ReplayAccount:
                 body.fill_id, body.intent_id, market.exchange_index, body.ticker, body.outcome_side, body.yes_price_e4, body.count_e2, body.role,
                 body.exec_at_ns, body.exec_seq, body.evidence_id,
             )])
+        return self._new_evidence()
 
-    def on_account_event(self, event: Event, now_ns: int) -> None:
+    def on_account_event(self, event: Event, now_ns: int) -> tuple[dict, ...]:
         self._now = now_ns
         self.oms.record(event.payload)
+        return self._new_evidence()

@@ -5,6 +5,7 @@
 
 from collections import defaultdict
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import test_replay_chain as chain
@@ -129,7 +130,10 @@ BY_HAND = {("1", 100): 112_000, ("0.5", 100): 56_000, ("2", 100): 224_000, ("1",
 
 
 def booked(fees, decided, traded, precision):
-    """四腿各一笔，按成交时刻有效、决策时刻可见的费率入账。返回（所用版本, 逐笔净费, 现金变动），没有费率则为 None。"""
+    """四腿各一笔。没有费率则为 None。
+
+    两个时间口径: 预留只用决策时刻已公布的费率；实付按成交时刻有效、且到成交时刻为止已公布的费率，决策时未必知道。
+    """
     ledger = Ledger(KEPT, precision, True)
     ledger.apply(CashMove(KEPT, "D", "external_flow", 0, CASH, "ev"), T0)
     at, end, versions = T0 + decided * S, T0 + 400 * S, set()
@@ -139,13 +143,16 @@ def booked(fees, decided, traded, precision):
         if got.status != "applied":
             assert got.reason == "unknown_fee" and cash(ledger, 0) == (CASH, 0)
             return None
+    reserved = {t: ledger.order(t).reserved_e6 for t in KEPT_TICKERS}
     when = T0 + traded * S
     for i, t in enumerate(KEPT_TICKERS):
         (terms,) = terms_as_of(fees, KEPT, SERIES, EVENT, when, when, when, precision)
         versions.add(terms.fee_version_id)
         assert ledger.apply(FillBooking(Fill(KEPT, t, t, t, "yes", 2000, 1000, "taker", when, i, "ev"), terms), when).status == "applied"
     paid = [p.trade_fee_e6 + p.rounding_e6 - p.rebate_e6 for p in ledger.postings().values()]
-    return versions, paid, sum(p.cash_e6 for p in ledger.postings().values())
+    moved = sum(p.cash_e6 for p in ledger.postings().values())
+    assert cash(ledger, 0) == (CASH + moved, 0)
+    return SimpleNamespace(versions=versions, paid=paid, moved=moved, reserved=reserved, incidents=[i.code for i in ledger.incidents()])
 
 
 def two_announcements():
@@ -160,11 +167,11 @@ def test_each_side_of_a_change_uses_the_version_in_effect_and_visible_then(repla
     seen = set()
     for at, multiplier in ((100, "1"), (149, "1"), (150, "0.5"), (299, "0.5"), (300, "2")):
         b = yes_set(look(tables, at, precisions_e6=(precision,)))
-        versions, paid, moved = booked(tables[2], at, at, precision)
-        assert versions == {x["fee_version_id"] for x in b["legs"]}, at
-        assert paid == [BY_HAND[multiplier, precision]] * 4 and b["fee_e6"] == sum(paid), at
-        assert moved == -(8_000_000 + sum(paid)) == b["net_by_state_e6"]["grid"] - 10_000_000, at
-        seen |= versions
+        got = booked(tables[2], at, at, precision)
+        assert not got.incidents and got.versions == {x["fee_version_id"] for x in b["legs"]}, at
+        assert got.paid == [BY_HAND[multiplier, precision]] * 4 and b["fee_e6"] == sum(got.paid), at
+        assert got.moved == -(8_000_000 + sum(got.paid)) == b["net_by_state_e6"]["grid"] - 10_000_000, at
+        seen |= got.versions
     assert len(seen) == 3
 
 
@@ -189,8 +196,29 @@ def test_fill_after_an_announced_rise_can_exceed_the_declared_bound_so_it_blocks
     """决策时已知稍后加价。成交拖过生效时刻便按新价收，费用上界不再成立，因此不得认证。"""
     tables = replay(two_announcements())[1]
     b = yes_set(look(tables, 299, precisions_e6=(100,)))
-    late = booked(tables[2], 299, 301, 100)[1]
-    assert sum(late) == 4 * 224_000 > b["fee_upper_e6"]
+    late = booked(tables[2], 299, 301, 100)
+    assert sum(late.paid) == 4 * 224_000 > b["fee_upper_e6"]
     assert "fee_change_scheduled" in b["blocking"] and {x["fee_effective_to_ns"] for x in b["legs"]} == {T0 + 300 * S}
     after = yes_set(look(tables, 300, precisions_e6=(100,)))
     assert "fee_change_scheduled" not in after["blocking"] and {x["fee_effective_to_ns"] for x in after["legs"]} == {None}
+
+
+@pytest.mark.parametrize("precision", [100, 10_000])
+def test_rise_announced_after_the_decision_is_paid_and_reported_without_rewriting_it(replay, precision):  # noqa: F811
+    """100 秒决策，120 秒才公布 130 秒起加倍，140 秒成交。决策时无从知道，扫描与预留都不变；实付按新价，账本记为异常。"""
+    calm, risen = replay(morning(), "calm")[1], replay(morning().fees(120, ("rise", 2, 130)), "risen")[1]
+    before, after = (look(tables, 100, precisions_e6=(precision,)) for tables in (calm, risen))
+    assert anonymous(before) == anonymous(after)
+    b = yes_set(after)
+    assert "fee_change_scheduled" not in b["blocking"] and b["fee_e6"] == 4 * BY_HAND["1", precision]
+
+    planned, actual = (booked(tables[2], 100, 140, precision) for tables in (calm, risen))
+    assert planned.reserved == actual.reserved
+    assert planned.versions == {x["fee_version_id"] for x in b["legs"]} and planned.versions.isdisjoint(actual.versions)
+    assert planned.paid == [BY_HAND["1", precision]] * 4 and actual.paid == [BY_HAND["2", precision]] * 4
+    assert planned.moved - actual.moved == 4 * (BY_HAND["2", precision] - BY_HAND["1", precision])
+    assert planned.incidents == [] and actual.incidents == ["fee_above_reserved"] * 4
+
+
+def test_every_set_and_market_has_a_book():
+    assert set(SETS) == set(BOOKS) and all(set(b) == set(TICKERS) for b in BOOKS.values())

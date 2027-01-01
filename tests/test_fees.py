@@ -1,5 +1,6 @@
 """费率版本。答案只由决策时刻已收到的公告决定，与之后的公告、读入次序无关。"""
 
+import dataclasses
 import json
 import random
 from dataclasses import replace
@@ -298,3 +299,15 @@ def test_a_broken_page_never_withdraws_and_a_full_retry_does():
     assert ask(p, 9 * H, 2 * H + 2 * S).value.multiplier == "2"
     p.event_changes(2 * H + 3 * S, **{"cursor": ""})
     assert [ask(p, 9 * H, 2 * H + n * S).value.multiplier for n in (1, 2, 3)] == ["2", "2", "1"]
+
+
+def test_digest_follows_the_pages_and_settings_but_not_the_input_order():
+    rows = Polls().quiet(H).quiet(2 * H).rows
+    base = FeeTable(rows, SCHEDULE).sha256
+    assert FeeTable(rows[::-1], SCHEDULE).sha256 == base == FeeTable([*rows, {**rows[0], "path": "/markets"}], SCHEDULE).sha256  # 不读的页不计
+    changed = [
+        FeeTable(rows[:-1], SCHEDULE), FeeTable([{**rows[0], "raw_ref": "x"}, *rows[1:]], SCHEDULE), FeeTable([{**rows[0], "raw": rows[0]["raw"] + " "}, *rows[1:]], SCHEDULE),
+        FeeTable([{**rows[0], "received_at_ns": T0}, *rows[1:]], SCHEDULE), FeeTable([{**rows[0], "environment": "demo"}, *rows[1:]], SCHEDULE),
+        FeeTable(rows, SCHEDULE, max_poll_age_ns=1), FeeTable(rows, dataclasses.replace(SCHEDULE, confirmed_series=frozenset())),
+    ]  # fmt: skip
+    assert len({base, *(t.sha256 for t in changed)}) == len(changed) + 1
