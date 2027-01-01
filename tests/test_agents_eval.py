@@ -315,6 +315,98 @@ def test_one_decision_cannot_appear_under_two_sample_ids():
         run(DESIGN, [*SAMPLES, again], {"flat": Flat()}, agents(), OPEN)
 
 
+def views(i, **kw):
+    """同一样本的两个输入视图：exp 为历史补算的探索输入，base 不是。"""
+    s = sample(i, **kw)
+    t = s.tasks["base"]
+    return replace(s, tasks={"base": t, "exp": replace(t, request=replace(t.request, exploratory=True))})
+
+
+@pytest.mark.parametrize("llm", [True, False])
+@pytest.mark.parametrize("make", [
+    lambda d: replace(d, baselines={"x": "exp"}, panels=(replace(PANEL, name="baseline/x"),)),
+    lambda d: replace(d, baselines={"single/a": "base"}, panels=(replace(PANEL, name="baseline"),)),
+    lambda d: replace(d, baselines={"single/a": "base"}),
+    lambda d: replace(d, panels=(replace(PANEL, name="baseline"),)),
+    lambda d: replace(d, panels=(replace(PANEL, name="tr/io"),)),
+    lambda d: replace(d, panels=(replace(PANEL, members=(member("a/b"), *ABC)),)),
+    lambda d: replace(d, baselines={"a vs b": "base"}),
+    lambda d: replace(d, baselines={"": "base"}),
+])
+def test_names_that_could_collide_are_refused_before_a_run_exists(make, llm):
+    """G5-AGENTS-118-09：没有启用的组也检查。设计构造不出来，就不可能有任何调用。"""
+    with pytest.raises(ValueError, match="名"):
+        make(replace(DESIGN, llm_enabled=llm, reference=None))
+
+
+@pytest.mark.parametrize("llm", [True, False])
+@pytest.mark.parametrize("flip", [True, False])
+def test_every_method_has_one_row_per_sample_in_its_own_view(llm, flip):
+    """基准用探索视图，成员组用另一视图，标签由空补齐，样本与视图的次序互换。"""
+    samples = [views(i) for i in range(4)]
+    if flip:
+        samples = [replace(s, tasks=dict(reversed(s.tasks.items()))) for s in reversed(samples)]
+    r = run(replace(DESIGN, llm_enabled=llm, baselines={"flat": "exp"}), samples, {"flat": Flat()}, agents(), OPEN)
+    assert {x.arm: x.view for x in r.records} == {"baseline/flat": "exp"} | ({a: "base" for a in go()[1].arms if a != "baseline/flat"} if llm else {})
+    for labels in ({}, LABELS):
+        with pytest.raises(ValueError, match="探索"):
+            evaluate(r, samples, labels, RS, alpha=0.05)
+        rep = evaluate(r, samples, labels, RS, alpha=0.05, exploratory=True)
+        assert rep.exploratory and {a.samples for a in rep.arms.values()} == {4}
+
+
+def test_an_idle_panel_does_not_make_the_baseline_exploratory():
+    samples = [views(i) for i in range(4)]
+    r = run(replace(DESIGN, llm_enabled=False, panels=(replace(PANEL, view="exp"),)), samples, {"flat": Flat()}, None, None)
+    assert not evaluate(r, samples, {}, RS, alpha=0.05).exploratory
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: replace(r, records=(*r.records, r.records[0])),
+    lambda r: replace(r, records=r.records[1:]),
+    lambda r: replace(r, records=(replace(r.records[0], arm="baseline/other"), *r.records[1:])),
+    lambda r: replace(r, records=(replace(r.records[0], view="exp"), *r.records[1:])),
+    lambda r: replace(r, transcripts=(*r.transcripts, r.transcripts[0])),
+    lambda r: replace(r, transcripts=r.transcripts[1:]),
+])
+@pytest.mark.parametrize("labels", [{}, LABELS])
+def test_scoring_refuses_repeated_missing_or_misbound_rows(change, labels):
+    samples = [views(i) for i in range(4)]
+    r = run(DESIGN, samples, {"flat": Flat()}, agents(), OPEN)
+    evaluate(r, samples, labels, RS, alpha=0.05)
+    with pytest.raises(ValueError, match="与设计不符"):
+        evaluate(change(r), samples, labels, RS, alpha=0.05)
+
+
+def test_an_answer_bound_to_another_request_is_refused_even_without_labels():
+    r = go()[0]
+    a, b = (next(i for i, x in enumerate(r.records) if (x.sample_id, x.arm) == (s, "baseline/flat")) for s in ("s0", "s1"))
+    rows = list(r.records)
+    rows[a] = replace(rows[a], answer=rows[b].answer)
+    with pytest.raises(ValueError):
+        evaluate(replace(r, records=tuple(rows)), SAMPLES, {}, RS, alpha=0.05)
+
+
+@pytest.mark.parametrize("change, models, error", [
+    ({"baselines": {"flat": "nope"}}, {"flat"}, "输入视图"),
+    ({"panels": (replace(PANEL, view="nope"),)}, {"flat"}, "输入视图"),
+    ({}, set(), "基准模型"),
+])
+def test_missing_views_or_models_are_refused_before_anything_runs(change, models, error):
+    no = Forbidden()
+    with pytest.raises(ValueError, match=error):
+        run(replace(DESIGN, **change), SAMPLES, dict.fromkeys(models, no), dict.fromkeys("abc", no), no)
+
+
+def test_total_budget_goes_to_the_earlier_decision_whatever_the_ids():
+    """编号 s0 的决策最晚：额度只够一个样本时，归决策最早的 s9。"""
+    late, early = sample(5), sample(1)
+    named = lambda s, k: replace(s, sample_id=k, tasks={v: replace(t, sample_id=k) for v, t in s.tasks.items()})  # noqa: E731
+    plan = replace(PANEL, debate=None, repeat_control=False)
+    r = run(replace(DESIGN, panels=(plan,), calls_total=3), [named(late, "s0"), named(early, "s9")], {"flat": Flat()}, agents(), OPEN)
+    assert {x.sample_id: x.calls for x in r.records if x.arm == "trio/max_voting"} == {"s9": 3, "s0": 0}
+
+
 def test_all_comparisons_enter_the_correction():
     _, rep = go()
     assert set(rep.comparisons) >= {"trio/mean_probability vs baseline/flat", "trio/debate/mean_probability vs trio/mean_probability", "trio/debate/mean_probability vs trio/repeat/mean_probability"}

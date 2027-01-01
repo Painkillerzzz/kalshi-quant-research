@@ -10,6 +10,7 @@
 """
 
 import math
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
@@ -27,6 +28,15 @@ from kqr.research.forecast import Comparison, ForecastReport, ScoreSet, compare,
 from kqr.research.stats import TooFewBlocks
 
 
+BASELINE = "baseline"
+
+
+def _names(*names: str) -> None:
+    """结果名以斜杠分段，比较名以“ vs ”相连，所以各段不得含斜杠或空白，不同方法才不会拼成同一个名字。"""
+    if bad := [n for n in names if not re.fullmatch(r"[^\s/]+", n)]:
+        raise ValueError(f"名称不得为空，也不得含斜杠或空白: {bad}")
+
+
 @dataclass(frozen=True)
 @strict
 class PanelPlan:
@@ -41,8 +51,11 @@ class PanelPlan:
     repeat_control: bool = False  # 另跑与辩论调用上限相同的独立重复
 
     def __post_init__(self):
-        if not self.name or not self.members or self.answer_timeout_ns <= 0 or len({m.member_id for m in self.members}) != len(self.members):
-            raise ValueError("成员组缺名称、成员或时限，或成员重名")
+        _names(self.name, *(m.member_id for m in self.members))
+        if self.name == BASELINE:
+            raise ValueError(f"{BASELINE} 留给传统基准，不能作成员组名")
+        if not self.members or self.answer_timeout_ns <= 0 or len({m.member_id for m in self.members}) != len(self.members):
+            raise ValueError("成员组缺成员或时限，或成员重名")
         if any(r.name == SINGLE for r in self.rules) or len({_label(r) for r in self.rules}) != len(self.rules):
             raise ValueError("逐家结果自动给出，不列入聚合规则；规则不得重复")
         if (self.debate or self.repeat_control) and not self.rules or self.repeat_control and not self.debate:
@@ -68,16 +81,34 @@ class Design:
 
     def __post_init__(self):
         _freeze(self, "baselines")
+        _names(*self.baselines)
         if len({p.name for p in self.panels}) != len(self.panels):
             raise ValueError("成员组重名")
         if self.reference is not None and self.reference not in self.baselines:
             raise ValueError("参照须是所列基准之一")
         if min(self.calls_per_sample, self.calls_total, self.prior_attempts) < 0:
             raise ValueError("次数不得为负")
+        self.arms()
 
     @property
     def digest(self) -> str:
         return digest(self)
+
+    @property
+    def active(self) -> tuple[PanelPlan, ...]:
+        """实际执行的成员组。大模型关闭时一组也没有。"""
+        return self.panels if self.llm_enabled else ()
+
+    def arms(self) -> dict[str, str]:
+        """每种方法的结果名与它的输入视图，不含没有执行的成员组。"""
+        found = [(f"{BASELINE}/{name}", view) for name, view in self.baselines.items()]
+        for p in self.active:
+            kinds = ["", *(["debate/"] if p.debate else []), *(["repeat/"] if p.repeat_control else [])]
+            names = [f"single/{m.member_id}" for m in p.members] + [f"{k}{_label(r)}" for r in p.rules for k in kinds]
+            found += [(f"{p.name}/{x}", p.view) for x in names]
+        if len(dict(found)) != len(found):
+            raise ValueError("不同方法的结果名相同")
+        return dict(found)
 
 
 def load_design(row: dict) -> Design:
@@ -134,6 +165,7 @@ class Record:
     disagreement: float | None
     spread: float | None
     reads_market_price: bool
+    view: str = ""  # 实际使用的输入视图
     planned_calls: int = 0  # 走完全部轮次时的次数
     calls_over_debate: int | None = None  # 独立重复比同一样本的辩论实际多用的次数，其余方法为空
 
@@ -159,7 +191,7 @@ class Run:
 
 def run(design: Design, samples: Sequence[Sample], models: Mapping[str, ProbabilityModel], agents: Mapping[str, Agent] | None, egress: Egress | None, *, receipts: Receipts | None = None, mapper: Callable = map) -> Run:
     """逐样本作答。成员有工具时须给出执行器登记用的 receipts。大模型关闭时不触碰 agents 与 egress，只有传统基准。"""
-    samples = sorted(samples, key=lambda s: s.sample_id)
+    samples = sorted(samples, key=lambda s: (_request(s).decision_time_ns, s.sample_id))  # 总预算按决策先后使用，与编号无关
     if not samples or len({s.sample_id for s in samples}) != len(samples):
         raise ValueError("样本为空或重复")
     pins = {s.sample_id: Pin.of(s) for s in samples}
@@ -167,12 +199,16 @@ def run(design: Design, samples: Sequence[Sample], models: Mapping[str, Probabil
     decisions = [(m.ticker, _request(s).decision_time_ns) for s in samples for m in _request(s).markets]
     if len(set(decisions)) != len(decisions):
         raise ValueError("同一市场的同一次决策出现在多个样本中")
+    if missing := sorted({(s.sample_id, v) for s in samples for v in design.arms().values() if v not in s.tasks}):
+        raise ValueError(f"样本缺少输入视图: {missing[:5]}")
+    if missing := sorted(set(design.baselines) - set(models)):
+        raise ValueError(f"缺少基准模型: {missing}")
     council = Council(agents, egress, CallBudget(design.calls_per_sample, design.calls_total), receipts=receipts, require_evidence=design.require_evidence, mapper=mapper) if design.llm_enabled else None
     records, transcripts = [], []
     for s in samples:
         for name, view in design.baselines.items():
-            records.append(_baseline(design, name, s.tasks[view], models[name]))
-        for plan in design.panels if council else ():
+            records.append(replace(_baseline(design, name, s.tasks[view], models[name]), view=view))
+        for plan in design.active:
             found, transcript = _panel(design, plan, s.tasks[plan.view], council)
             records += found
             transcripts.append(transcript)
@@ -197,7 +233,7 @@ def _baseline(design: Design, name: str, task: Task, model: ProbabilityModel) ->
     answer.check(task.request)
     given = isinstance(answer, Prediction)
     at = task.request.decision_time_ns if given else None
-    return Record(task.sample_id, f"baseline/{name}", answer, _choice(task, answer), None if given else answer.reason, at, 0 if given else None, 0, 0, 0, 1, int(given), {}, None, None, None, _priced(design, task, ()))
+    return Record(task.sample_id, f"{BASELINE}/{name}", answer, _choice(task, answer), None if given else answer.reason, at, 0 if given else None, 0, 0, 0, 1, int(given), {}, None, None, None, _priced(design, task, ()))
 
 
 def _panel(design: Design, plan: PanelPlan, task: Task, council: Council) -> tuple[list[Record], Transcript]:
@@ -209,7 +245,7 @@ def _panel(design: Design, plan: PanelPlan, task: Task, council: Council) -> tup
 
     def add(arm, rule, members, answers, phases, at, failed=None, *, planned=None, over=None):
         r = _record(design, f"{plan.name}/{arm}", rule, task, members, answers, phases, at, failed)
-        out.append(replace(r, planned_calls=len(members) if planned is None else planned, calls_over_debate=over))
+        out.append(replace(r, view=plan.view, planned_calls=len(members) if planned is None else planned, calls_over_debate=over))
 
     for m in sorted(plan.members, key=lambda m: m.member_id):
         mine = [a for a in first.answers if a.member_id == m.member_id]
@@ -354,18 +390,23 @@ def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Lab
         raise ValueError("样本或标签与运行不符")
     if changed := sorted(k for k, s in by_id.items() if Pin.of(s) != run.samples[k]):
         raise ValueError(f"样本的分组、状态表、规则、快照或输入与运行时不同: {changed[:5]}")
+    environment, views = _environment(run.samples), run.design.arms()
+    if Counter((r.sample_id, r.arm, r.view) for r in run.records) != Counter((s, arm, v) for s in by_id for arm, v in views.items()):
+        raise ValueError("结果与设计不符：每种方法在每个样本上须恰有一行，且使用设计指定的输入视图")
+    if Counter((t.sample_id, t.panel) for t in run.transcripts) != Counter((s, p.name) for s in by_id for p in run.design.active):
+        raise ValueError("执行经过与设计不符：每个成员组在每个样本上须恰有一份")
     for r in run.records:
         arms.setdefault(r.arm, []).append(r)
-    views = {f"baseline/{n}": v for n, v in run.design.baselines.items()} | {p.name: p.view for p in run.design.panels}
-    view = lambda arm: views.get(arm) or views[arm.split("/")[0]]  # noqa: E731
-    used = [by_id[r.sample_id].tasks[view(r.arm)] for r in run.records]
+        if r.answer is not None:
+            r.answer.check(by_id[r.sample_id].tasks[r.view].request)  # 没有标签的也核对
+    used = [by_id[r.sample_id].tasks[r.view] for r in run.records]
     unproven = any(t.request.exploratory for t in used) or any(x.tier == "V3" for xs in labels.values() for x in xs)
     if unproven and not exploratory:
         raise ValueError("含历史补算或未证实的输入，须显式声明探索")
     truth = {k: _truth(by_id[k], v) for k, v in labels.items()}
     scores: dict[str, ScoreSet] = {}
     for arm, rows in arms.items():
-        pairs = [(TrainingExample(by_id[r.sample_id].tasks[view(arm)].request, labels[r.sample_id], by_id[r.sample_id].group_id), r.answer) for r in rows if r.answer is not None and r.sample_id in labels]
+        pairs = [(TrainingExample(by_id[r.sample_id].tasks[r.view].request, labels[r.sample_id], by_id[r.sample_id].group_id), r.answer) for r in rows if r.answer is not None and r.sample_id in labels]
         if pairs:
             scores[arm] = score(pairs)
     wanted = _comparisons(run.design, scores)
@@ -377,14 +418,14 @@ def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Lab
         except TooFewBlocks:
             compared[f"{a} vs {b}"] = None
     return Report(
-        run.design.digest, digest(run.samples), _environment(run.samples), unproven, run.design.prior_attempts + len(wanted),
-        {arm: _arm(rows, by_id, view(arm), truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, compared,
-        {p.name: _debate(run, p, by_id, truth) for p in run.design.panels if p.debate and run.design.llm_enabled}, {p.name: x for p in run.design.panels if (x := _repeated(p))},
+        run.design.digest, digest(run.samples), environment, unproven, run.design.prior_attempts + len(wanted),
+        {arm: _arm(rows, by_id, truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, compared,
+        {p.name: _debate(run, p, by_id, truth) for p in run.design.active if p.debate}, {p.name: x for p in run.design.panels if (x := _repeated(p))},
     )  # fmt: skip
 
 
 def _comparisons(design: Design, scores: Mapping[str, ScoreSet]) -> list[tuple[str, str]]:
-    ref = f"baseline/{design.reference}"
+    ref = f"{BASELINE}/{design.reference}"
     pairs = [(a, ref) for a in scores if a != ref] if design.reference else []
     for p in design.panels:
         for r in p.rules:
@@ -394,7 +435,7 @@ def _comparisons(design: Design, scores: Mapping[str, ScoreSet]) -> list[tuple[s
     return [(a, b) for a, b in pairs if a in scores and b in scores]
 
 
-def _arm(rows: list[Record], by_id, view: str, truth, scores: ScoreSet | None, resampling, alpha, attempts) -> ArmReport:
+def _arm(rows: list[Record], by_id, truth, scores: ScoreSet | None, resampling, alpha, attempts) -> ArmReport:
     forecast, note = None, None
     if all(r.answer is None for r in rows):
         note = "投票没有概率，只有分类统计"
@@ -406,7 +447,7 @@ def _arm(rows: list[Record], by_id, view: str, truth, scores: ScoreSet | None, r
         except TooFewBlocks:
             note = f"独立块太少，证据不足（已打分 {len(scores.rows)} 个市场）"
     decided = [r for r in rows if r.choice is not None and r.sample_id in truth]
-    markets = sum(len(by_id[r.sample_id].tasks[view].request.markets) for r in rows)
+    markets = sum(len(by_id[r.sample_id].tasks[r.view].request.markets) for r in rows)
     usable = [r for r in rows if r.available_at_ns is not None]
     over = [r.calls_over_debate for r in rows if r.calls_over_debate is not None]
     failures = Counter()
