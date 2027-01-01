@@ -4,6 +4,7 @@
 全部为合成数据。这里只说明扫描与评估口径一致，以及压力下不低于扫描的下界，不代表收益。
 """
 
+import json
 from collections import Counter
 from dataclasses import replace
 
@@ -14,11 +15,12 @@ from test_structure_replay import GAPS, GRID, scan_of
 from test_structure_replay import depth as quoted
 from test_trading_export import ENV, RULES, Account, D, Fees, H, World
 
+from kqr.core.canonical import sha256
 from kqr.ledger.fees import terms_as_of
 from kqr.ledger.types import Fill, Intent, MarketRef
 from kqr.replay.api import TiePolicy
 from kqr.replay.baselines import NeverTrade
-from kqr.replay.engine import ReplayConfig, replay
+from kqr.replay.engine import ReplayConfig, lines, replay
 from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.sim.evidence import Grade
@@ -59,8 +61,8 @@ class Announced(Account):
 class Desk:
     """按给定设定回放。`later` 为下单当天的盘口变化 (时刻, 合约, 新档位)；`values` 为各腿的结算值。"""
 
-    def __init__(self, values=tuple(10_000 * x for x in GRID[0].yes), later=()):
-        self.values, self.later, self.accounts = values, later, {}
+    def __init__(self, values=tuple(10_000 * x for x in GRID[0].yes), later=(), edit=None):
+        self.values, self.later, self.edit, self.accounts, self.traces = values, later, edit, {}, {}
 
     def __call__(self, setup):
         w = World(fees=setup.fees)
@@ -82,7 +84,11 @@ class Desk:
         account = Announced(w)
         venue = lambda: SimVenue(data_environment=ENV, rules=lambda *_: replace(RULES, close_ns=100 * D), grade=lambda *_: Grade.C, model=setup.fill)  # noqa: E731
         result = replay(config, w.events, {}, strategy, venue(), account)
-        self.accounts[setup.role, setup.scenario, setup.start_ns // D] = account
+        if self.edit and setup.role != NO_TRADE:
+            trace = tuple(t | {"seq": n} for n, t in enumerate(self.edit(json.loads(json.dumps(result.trace)))))
+            result = replace(result, trace=trace, trace_sha256=sha256(lines(trace)))
+        key = setup.role, setup.scenario, setup.start_ns // D
+        self.accounts[key], self.traces[key] = account, result.trace
         return Completed(account.book, account.facts, Source(result, config, tuple(w.events), venue(), lambda *_: Grade.C, setup.fees))
 
 
@@ -154,20 +160,29 @@ def test_legs_that_arrive_to_different_books_stay_above_the_path_floor(registry,
         assert b["floor_net_e6"] <= min(r.daily_net_e6), name
 
 
-def test_doubled_latency_loses_exactly_the_leg_that_is_pulled_in_between(registry):  # noqa: F811
-    """一腿在决策后 3 秒撤光：基准 2 秒到达，六腿全成；延迟加倍 4 秒到达，只缺这一腿。两轮的每一天都如此。"""
-    gone = next(t for t, yes in zip(TICKERS, GRID[0].yes) if not yes)
+@pytest.mark.parametrize("wins", [False, True])
+def test_doubled_latency_loses_exactly_the_leg_that_is_pulled_in_between(registry, wins):  # noqa: F811
+    """一腿在决策后 3 秒撤光：基准 2 秒到达，六腿全成；延迟加倍 4 秒到达，只缺这一腿。两轮的每一天都如此。
+
+    缺输的一腿省下成本；缺赢的一腿还少收兑付，净额变差（G5-STRUCT-15）。
+    """
+    gone = next(t for t, yes in zip(TICKERS, GRID[0].yes) if bool(yes) == wins)
     desk = Desk(later=[(2 * H + 3 * S, gone, ())])
     got = rolled(registry, desk)
     b = scanned(*REACHABLE["base"])
     grid, whole = b["net_by_state_e6"]["grid"], dict.fromkeys(TICKERS, COUNT)
     leg = (b["gross_e6"] + b["fee_e6"]) // len(TICKERS)  # 六腿盘口与费率相同
+    short = grid + leg - wins * COUNT * 10_000
+    assert (short < grid) == wins
     for fold, days in enumerate(((7, 8), (11, 12))):
+        for scenario, seconds in (("base", 2), ("latency_x2", 4)):
+            arrived = [t["at_ns"] for t in desk.traces["candidate", scenario, days[0]] if t["type"] == "arrival"]
+            assert arrived == [day * D + 2 * H + seconds * S for day in days for _ in TICKERS]
         for day in days:
             assert filled(desk, "base", day) == whole
             assert filled(desk, "latency_x2", day) == {t: n for t, n in whole.items() if t != gone}
         assert got[fold, "base"].daily_net_e6 == (grid, grid)
-        assert got[fold, "latency_x2"].daily_net_e6 == (grid + leg,) * 2  # 缺的恰是输的一腿，省下它的成本
+        assert got[fold, "latency_x2"].daily_net_e6 == (short, short)
 
 
 def test_a_rise_known_only_after_the_decision_is_paid_at_the_fill(registry):  # noqa: F811
@@ -182,3 +197,37 @@ def test_a_rise_known_only_after_the_decision_is_paid_at_the_fill(registry):  # 
     book = desk.accounts["candidate", "base", 7].book
     assert {i.code for i in book.incidents()} == {"fee_above_reserved"} and all("-7" in i.detail for i in book.incidents())
     assert not r.certifiable and r.unfilled == {"ledger:blocked": len(TICKERS)}
+
+
+def fee_rows(trace, used_for):
+    return [r for t in trace if t["type"] == "evidence" for r in t["rows"] if r["used_for"] == used_for]
+
+
+def test_every_reservation_and_every_split_fill_keeps_its_own_fee_evidence(registry):  # noqa: F811
+    """G5-STRUCT-13：每腿吃两档，分两笔成交。逐笔核对依据不漏、不重，费率版本是当时该用的那一版。"""
+    at = 7 * D + 2 * H + S
+    dear = replace(refee(multiplier="2"), effective_from_ns=at)
+    desk = Desk()
+    rolled(registry, desk, Fees((NOW_FEE, 0), (dear, at)), (FEE.fee_version_id, dear.fee_version_id))
+    for scenario in ("base", "visible_size_half", "joint"):
+        trace = desk.traces["candidate", scenario, 7]
+        fills = [t["report"]["body"] for t in trace if t["type"] == "report" and t["report"]["kind"] == "fill"]
+        assert len(fills) == len(TICKERS) * len(REACHABLE[scenario][0]) and sum(f["count_e2"] for f in fills) <= len(TICKERS) * COUNT
+        rows = fee_rows(trace, "fill")
+        assert Counter((r["ref"], r["intent_id"]) for r in rows) == Counter((f["fill_id"], f["intent_id"]) for f in fills)
+        assert {(r["fee_version_id"], r["available_at_ns"]) for r in rows} == {(dear.fee_version_id, at)}  # 决策后公布，成交时实付
+        intents = [i["intent_id"] for t in trace if t["type"] == "decision" for i in t["intents"]]
+        reserved = [r for r in fee_rows(trace, "reserve") if r["fee_version_id"] == FEE.fee_version_id]
+        assert {f["intent_id"] for f in fills} <= {r["intent_id"] for r in reserved} <= set(intents)
+        assert len(reserved) == len({r["ref"] for r in reserved}) and {r["available_at_ns"] for r in reserved} == {0}
+
+
+@pytest.mark.parametrize("used_for", ["reserve", "fill"])
+def test_dropping_one_row_of_fee_evidence_is_caught(registry, used_for):  # noqa: F811
+    def drop(trace):
+        last = next(t for t in reversed(trace) if t["type"] == "evidence" and t["rows"][0]["used_for"] == used_for)
+        last["rows"].pop()
+        return [t for t in trace if t["type"] != "evidence" or t["rows"]]
+
+    with pytest.raises(ValueError, match="费率依据"):
+        judged(registry, Desk(edit=drop))
