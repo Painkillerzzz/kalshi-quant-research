@@ -426,6 +426,29 @@ def test_a_read_in_progress_stops_after_permission_is_withdrawn(tmp_path, monkey
     assert got < 4 < d.manifest["slices"]
 
 
+def _registered(path):
+    return {k: License(**v) for k, v in json.loads(path.read_text()).items()}
+
+
+def _read_all(d):
+    try:
+        return contents(d.slices())
+    except PermissionError:
+        return "refused"
+
+
+def test_a_dataset_can_be_handed_to_another_process(tmp_path):
+    """训练侧多进程读取：内容相同；登记从文件读，撤回后子进程同样拒绝。"""
+    save(tmp_path / "d", "nba_game")
+    path, allowed = tmp_path / "licenses.json", {"local_use": "allowed", "basis": "合成数据"}
+    path.write_text(json.dumps(dict.fromkeys(("contract", "fixture", "quote", "result"), allowed)))
+    plain, listed = Dataset(tmp_path / "d"), Dataset(tmp_path / "d", licenses=partial(_registered, path))
+    with get_context("spawn").Pool(1) as pool:
+        assert pool.map(_read_all, [plain, listed]) == [contents(plain.slices())] * 2
+        path.write_text("{}")
+        assert pool.apply(_read_all, (listed,)) == "refused"
+
+
 def test_each_use_is_permitted_separately(tmp_path):
     save(tmp_path / "d", "weather_high")
     now, _ = register("weather_high", tmp_path)

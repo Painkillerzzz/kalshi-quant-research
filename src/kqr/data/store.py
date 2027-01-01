@@ -15,6 +15,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from uuid import uuid4
@@ -257,7 +258,7 @@ class Dataset:
         stated = {s["name"]: License(**s["license"]) for s in self.manifest["manifest"]["sources"]}
         if licenses is None and self.manifest["manifest"]["environment"] != "synthetic":
             raise ValueError("读取非合成数据须给出现行许可登记 licenses")
-        self._licenses = licenses or (lambda: stated)
+        self._licenses = licenses or partial(dict, stated)
         rows = pq.read_table(self.root / "universe/part-0.parquet").to_pylist()
         self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
 
