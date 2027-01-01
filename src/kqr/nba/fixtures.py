@@ -127,12 +127,13 @@ class FixtureRow:
 
 @dataclass(frozen=True)
 class FixturePage:
-    """一张含本场赛程的页。摘要取自原文，与收到的先后无关。"""
+    """按本场查询得到的一张赛程页，不含本场的也记。摘要取自原文，与收到的先后无关。"""
 
     ref: str
     sha256: str
     rows: int  # 整页的里程碑条数
-    more: bool  # 页尾还有游标，即本页不全
+    cursor: str  # end 空串，即已到末页；more 非空，还有下一页；missing 缺省或为空值；invalid 不是字符串。只有 end 能证明本页完整
+    unreadable: int  # 读不出的行数，不知属于哪场
     observed: tuple[FixtureRow, ...]  # 本场的每一行，重复的也各记一次，与页内次序无关
 
     @property
@@ -146,8 +147,12 @@ class FixturePage:
 
     @property
     def doubtful(self) -> bool:
-        """本页不全，或一个事件对应多场：不据此认定是哪一场。"""
-        return self.more or len(self.fixture_ids) > 1
+        """不能证明本页完整，有行读不出，或一个事件对应多场：不据此认定是哪一场。"""
+        return not self.whole or len(self.fixture_ids) > 1
+
+    @property
+    def whole(self) -> bool:
+        return self.cursor == "end" and not self.unreadable
 
 
 @dataclass(frozen=True)
@@ -159,7 +164,7 @@ class FixtureVersion:
     conflict: bool  # 同一版出现过不同内容，只看逐行观察
     ambiguous: bool  # 是某张存疑页的最新一版，因此判为 fixture_ambiguous
     late: bool  # 首次收到时已经见过更新的版本
-    paged: bool  # 有页面带着未取完的游标
+    incomplete: bool  # 有所属页不能证明完整，或有行读不出
     fixture_ids: tuple[str, ...]
     contents: tuple[str, ...]  # 各种内容的摘要，已排序
     content_refs: tuple[str, ...]  # 与 contents 逐项对应：首次给出该内容的页。全部所属页见 NbaCatalog.fixture_pages
@@ -198,7 +203,8 @@ class NbaCatalog:
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events, self._pages = [], {}, {}, {}
-        self._owners: dict[str, list[tuple[int, str]]] = {}  # 市场 → (首次收到时刻, 比赛)，每场一项，取自目录页的字段，不拆解市场代码
+        self._owners: dict[str, list[tuple[int, str, str]]] = {}  # 市场 → (收到时刻, 比赛, 球队)，每种归属一项，球队读不出为空串
+        self._unread: dict[str, list[tuple[int, bool, str]]] = {}  # 比赛 → 各赛程页 (收到时刻, 是否不能证明完整, 证据)
         said: dict[tuple, set[str]] = {}
         doubted: set[tuple] = set()
         sources, self._terms, terms_url, documents = None, [], None, {}
@@ -209,19 +215,23 @@ class NbaCatalog:
             if rec["kind"] == "contract_terms":
                 documents[rec["url"]] = rec["blob_sha256"]
                 self._terms.append((at, documents.get(terms_url)))
+            if rec["kind"] == "contract_terms_rejected":  # 取到的已不是可用的条款，此前那份不能再当作现行
+                documents.pop(rec["url"], None)
+                self._terms.append((at, documents.get(terms_url)))
             if rec["kind"] != "rest_page":
                 continue
             path, params = rec["path"], rec["params"]
+            event = params.get("related_event_ticker") if path == "/milestones" else None
             try:
                 body = loads(rec["raw"])
                 if path == f"/series/{SERIES}":
                     sources, terms_url = _series(body)
                     self._terms.append((at, documents.get(terms_url)))
-                elif path == "/milestones" and "related_event_ticker" in params:
-                    event = params["related_event_ticker"]
-                    page = FixturePage(ref, sha256(rec["raw"]), len(body["milestones"]), bool(body["cursor"]), _observed(body, event))
-                    if page.observed:
-                        self._pages.setdefault(event, []).append((at, page))
+                elif event is not None:
+                    page, problems = _fixture_page(rec["raw"], event, ref)
+                    self.rejected += [(ref, x) for x in problems]
+                    self._unread.setdefault(event, []).append((at, not page.whole, ref))
+                    self._pages.setdefault(event, []).append((at, page))
                     for updated in page.versions:
                         key, rows = (event, updated), [r for r in page.observed if r.updated_ns == updated]
                         # 来源同一版给出两种内容，谁对谁错无从判断。此后重送其中任何一种都不能了结，只有更新的版本才恢复。存疑页同此
@@ -235,28 +245,37 @@ class NbaCatalog:
                         # 来源更新时刻为主，晚到的旧版不覆盖新版；同一版再次收到只刷新龄期
                         facts.append(Fact((environment, "fixture", event), (updated, *order), fixture, ref, at, "V1", at))
                         self._starts.setdefault(event, []).append((at, updated, fixture.start_ns if not fixture.problem else None, ref))
-                    for team, began, game in _past(body, event):
-                        facts.append(Fact((environment, "past", team), (began, *order), game, ref, at, "V1", at))
+                    past = []
+                    try:
+                        past += _past(body, event) if not page.unreadable else ()
+                    except (ValueError, KeyError, TypeError, AttributeError) as e:  # 近况读不出不影响赛程
+                        self.rejected.append((ref, f"近况 {type(e).__name__}: {e}"))
+                    facts += [Fact((environment, "past", team), (began, *order), game, ref, at, "V1", at) for team, began, game in past]
                 elif path == "/markets" and params.get("series_ticker") == SERIES:
-                    for event, listing, quotes in _listings(body, sources):
+                    for event, listing, quotes, owners in _listings(body, sources):
                         facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
                         self._events.setdefault(event, at)
                         facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
-                        for t, _ in quotes:
-                            if all(e != event for _, e in self._owners.setdefault(t, [])):
-                                self._owners[t].append((at, event))
+                        for t, team in owners:
+                            if all(x[1:] != (event, team) for x in self._owners.setdefault(t, [])):
+                                self._owners[t].append((at, event, team))
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))
+                if event is not None and path == "/milestones":
+                    self._unread.setdefault(event, []).append((at, True, ref))
         self.facts = FactTable(facts)  # 供共享数据入口直接按时点查询
 
     def events(self, decision_time_ns: int) -> tuple[str, ...]:
         """当时已经见过的全部比赛，含此后不可入样的。覆盖率以此为分母。"""
         return tuple(sorted(e for e, at in self._events.items() if at <= decision_time_ns))
 
-    def event_at(self, ticker: str, decision_time_ns: int) -> Answer:
-        """当时所知该市场属于哪场。出现过两种归属即矛盾，从第二种可见起不可用，不影响此前的查询。"""
-        known = [e for at, e in self._owners.get(ticker, ()) if at <= decision_time_ns]
-        return Answer(known[0]) if len(known) == 1 else Answer(reason="conflict" if known else "not_yet_available")
+    def owner_at(self, ticker: str, decision_time_ns: int) -> Answer:
+        """当时所知该市场属于哪场、YES 为哪队：(比赛, 球队)。出现过两场或两队即矛盾，从第二种可见起不可用，不影响此前的查询。"""
+        known = [x[1:] for x in self._owners.get(ticker, ()) if x[0] <= decision_time_ns]
+        events, teams = {e for e, _ in known}, {team for _, team in known if team}
+        if len(events) > 1 or len(teams) > 1:
+            return Answer(reason="conflict")
+        return Answer((*events, *(teams or {""}))) if known else Answer(reason="not_yet_available")
 
     def quote(self, ticker: str, decision_time_ns: int, *, max_age_ns: int | None) -> Answer:
         return self.facts.as_of((self.environment, "quote", ticker), decision_time_ns, max_age_ns=max_age_ns)
@@ -297,7 +316,7 @@ class NbaCatalog:
                         refs.setdefault(x.content_sha256, page.ref)
                         ids.add(x.fixture.fixture_id)
             out.append(FixtureVersion(
-                u, u == max(groups), len(refs) > 1, any(p.doubtful and u == p.versions[-1] for _, p in rows), any(v > u and at < first[u] for v, at in first.items()), any(p.more for _, p in rows),
+                u, u == max(groups), len(refs) > 1, any(p.doubtful and u == p.versions[-1] for _, p in rows), any(v > u and at < first[u] for v, at in first.items()), any(not p.whole for _, p in rows),
                 tuple(sorted(ids)), tuple(sorted(refs)), tuple(refs[c] for c in sorted(refs)), first[u], rows[-1][0], len(rows), digest(sorted([p.ref, p.sha256] for _, p in rows)),
             ))  # fmt: skip
         return tuple(out)
@@ -319,9 +338,13 @@ class NbaCatalog:
         listing, fixture = listed.value, planned.value
         if problem := listing.problem or fixture.problem:
             return no(problem)
+        *_, (_, incomplete, ref) = (x for x in self._unread[event] if x[0] <= t)
+        if incomplete:
+            evidence.append(ref)
+            return no("fixture_page_incomplete")  # 最近收到的一页可能漏了新状态，不沿用更早的一版，直到再收到完整的一页
         sides = {s.team_id: s for s in listing.sides}
-        if any(self.event_at(s.ticker, t).value != event for s in listing.sides):
-            return no("market_event_conflict")
+        if len({s.ticker for s in listing.sides}) != 2 or any(self.owner_at(s.ticker, t).value != (event, s.team_id) for s in listing.sides):
+            return no("market_identity_conflict")
         if fixture.league != LEAGUE:
             return no("other_league")
         if set(sides) != {fixture.away_team_id, fixture.home_team_id}:
@@ -368,15 +391,29 @@ def _series(body: dict) -> tuple[tuple[str, ...], str]:
     return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
 
 
-def _observed(body: dict, event: str) -> tuple[FixtureRow, ...]:
-    """以该事件为主赛事的每一行，逐行按自己的版本归类，与页内次序无关。"""
-    out = []
+def _fixture_page(text: str, event: str, ref: str) -> tuple[FixturePage, list[str]]:
+    """以该事件为主赛事的每一行，逐行按自己的版本归类，与页内次序无关。一行读不出不影响其余各行，另记原因。"""
+    body, out, problems = loads(text), [], []
+    if not isinstance(body["milestones"], list):
+        raise ValueError("milestones 不是列表")
     for m in body["milestones"]:
-        if m["details"].get("main_game_event_ticker") == event:
-            f, d = _fixture(m), m["details"]
-            raw = [m.get("type"), m.get("start_date"), d.get("away_team_id"), d.get("home_team_id")]  # 读不出球队的行，原样内容也要分得开
-            out.append(FixtureRow(utc_ns(m["last_updated_ts"]), f, digest([asdict(f), raw if f.problem else None]), digest(m)))
-    return tuple(sorted(out, key=lambda r: (r.updated_ns, r.content_sha256, r.row_sha256)))
+        try:
+            if m["details"].get("main_game_event_ticker") == event:
+                f, d = _fixture(m), m["details"]
+                raw = [m.get("type"), m.get("start_date"), d.get("away_team_id"), d.get("home_team_id")]  # 读不出球队的行，原样内容也要分得开
+                out.append(FixtureRow(utc_ns(m["last_updated_ts"]), f, digest([asdict(f), raw if f.problem else None]), digest(m)))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            problems.append(f"{type(e).__name__}: {e}")
+    c = body.get("cursor")  # 官方响应结构只把 milestones 列为必需
+    cursor = "missing" if c is None else "invalid" if not isinstance(c, str) else "more" if c else "end"
+    return FixturePage(ref, sha256(text), len(body["milestones"]), cursor, len(problems), tuple(sorted(out, key=lambda r: (r.updated_ns, r.content_sha256, r.row_sha256)))), problems
+
+
+def check_fixture_page(text: str, event: str) -> None:
+    """供留存判断这次算不算取到：不能证明完整或有行读不出即报错，原文照样保留。"""
+    page, problems = _fixture_page(text, event, "")
+    if not page.whole:
+        raise ValueError(f"赛程页不能证明完整：游标 {page.cursor}，{page.unreadable} 行读不出 {'；'.join(problems)}".rstrip())
 
 
 def _fixture(m: dict) -> Fixture:
@@ -408,7 +445,8 @@ def _listings(body: dict, sources: tuple[str, ...] | None):
     out = []
     for event, rows in sorted(groups.items()):
         quotes = [(_text(r, "ticker"), Quote(_level(r, "bid"), _level(r, "ask"))) for r in rows]
-        out.append((event, _listing(event, sorted(rows, key=lambda r: r["ticker"]), sources), quotes))
+        owners = [(r["ticker"], x if isinstance(x := (r.get("custom_strike") or {}).get("basketball_team"), str) else "") for r in rows]
+        out.append((event, _listing(event, sorted(rows, key=lambda r: r["ticker"]), sources), quotes, owners))
     return out
 
 
@@ -424,6 +462,8 @@ def _listing(event: str, rows: list[dict], sources: tuple[str, ...] | None) -> L
     names = [r.get("yes_sub_title") for r in rows]
     if not all(isinstance(x, str) and x for x in (*teams, *names)) or len(set(teams)) != 2:
         return Listing(problem="teams_unknown")
+    if rows[0]["ticker"] == rows[1]["ticker"]:
+        return Listing(problem="market_identity_conflict")  # 两队须各有一个市场，否则同一本簿会被当作两边
     try:
         prints = [fingerprint(rows[i], (names[i], names[1 - i]), day, sources) for i in (0, 1)]
     except RuleInvalid:

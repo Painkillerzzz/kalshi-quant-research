@@ -7,11 +7,11 @@ from itertools import permutations
 from pathlib import Path
 
 import pytest
-from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, SOURCES, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 from kqr.core.canonical import digest, utc_ns
 from kqr.nba.fixtures import EntryPolicy, NbaCatalog, Quote, event_day
 from kqr.nba.rules import APPROVALS, RuleInvalid, fingerprint
+from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, SOURCES, T0, URL, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 spec = importlib.util.spec_from_file_location("nba_rules", Path(__file__).parents[1] / "tools/nba_rules.py")
 nba_rules = importlib.util.module_from_spec(spec)
@@ -173,11 +173,11 @@ def test_页面到达次序不改变证据集合_漏一页看得出():
             p.page(T0 + n, "/milestones", {"milestones": pages[i][0], "cursor": pages[i][1]}, related_event_ticker=E)
             p.rows[-1]["raw_ref"] = f"page:{i}"
         c = p.catalog()
-        return c.fixture_pages(E, T0 + 9), [(v.updated_ns, v.selected, v.conflict, v.paged, v.contents, v.pages, v.pages_sha256) for v in c.fixture_versions(E, T0 + 9)]
+        return c.fixture_pages(E, T0 + 9), [(v.updated_ns, v.selected, v.conflict, v.incomplete, v.contents, v.pages, v.pages_sha256) for v in c.fixture_versions(E, T0 + 9)]
 
     whole = seen(range(4))
     assert all(seen(order) == whole for order in permutations(range(4)))
-    assert [(x.rows, x.more) for x in whole[0]] == [(1, False), (1, False), (2, False), (1, True)] and [v[3] for v in whole[1]] == [False, False, True]
+    assert [(x.rows, x.cursor) for x in whole[0]] == [(1, "end"), (1, "end"), (2, "end"), (1, "more")] and [v[3] for v in whole[1]] == [False, False, True]
     for missing in range(4):
         assert seen([i for i in range(4) if i != missing]) != whole
 
@@ -200,7 +200,7 @@ def test_存疑页拒绝入样_审计仍逐行保留原始内容(rows, cursor, e
         c = p.catalog()
         e, (page,) = c.entry(E, T0, POLICY), c.fixture_pages(E, T0)
         assert e.game is None and e.reason == "fixture_ambiguous"
-        assert [(len(v.contents), v.conflict, v.ambiguous, v.paged, v.fixture_ids) for v in e.fixture_versions] == expected
+        assert [(len(v.contents), v.conflict, v.ambiguous, v.incomplete, v.fixture_ids) for v in e.fixture_versions] == expected
         assert all(v.content_refs == (page.ref,) * len(v.contents) for v in e.fixture_versions) and {x for v in e.fixture_versions for x in v.contents} == {r.content_sha256 for r in page.observed}
         assert {r.row_sha256 for r in page.observed} == {digest(m) for m in rows} and all(r.fixture.problem in (None, "teams_unknown") for r in page.observed)  # 双方原样都在，没有占位值
         assert sorted(r.fixture.start_ns for r in page.observed if not r.fixture.problem) == sorted(utc_ns(m["start_date"]) for m in rows if m["details"]["away_team_id"])
@@ -223,7 +223,8 @@ def test_存疑页里较旧的一版与完整页矛盾时两种内容都在():
     assert (len(first.contents), first.conflict, first.ambiguous, len(set(first.content_refs))) == (2, True, False, 2)
     assert (middle.ambiguous, middle.late, last.selected, last.conflict) == (True, True, True, False)
     assert [at for at, *_ in c.start_history(E, T0 + 2)] == [T0 + 1] and [at for at, *_ in c.start_history(E, T0 + 1)] == [T0]
-    assert c.entry(E, T0 + 2, POLICY).game.start_ns == START
+    assert c.entry(E, T0 + 2, POLICY).reason == "fixture_page_incomplete"  # 不全的一页可能漏了更新的状态
+    assert p.fixture(T0 + 3, "AAABBB", updated="2030-01-04T08:00:00Z").catalog().entry(E, T0 + 3, POLICY).game.start_ns == START
     assert not c.fixture_versions(E, T0 + 1)[0].conflict
 
 
@@ -290,7 +291,70 @@ def test_坏页整页不用并留下原因():
     p.markets(T0 + 1, [*pair_markets("AAABBB"), {"ticker": "x"}]).page(T0 + 1, "/milestones", {"milestones": [{}]}, related_event_ticker=E).add(T0 + 1, path="/markets", params={"series_ticker": "KXNBAGAME"}, raw="{")
     c = p.catalog()
     assert [ref for ref, _ in c.rejected] == [r["raw_ref"] for r in p.rows[-3:]]
-    assert c.entry(E, T0 + 1, POLICY).game
+    assert c.entry(E, T0, POLICY).game and c.entry(E, T0 + 1, POLICY).reason == "fixture_page_incomplete"  # 坏的那页可能带着新状态
+    assert reason(p.fixture(T0 + 2, "AAABBB"), T0 + 2) is None
+
+
+CURSORS = {"空串": ({"cursor": ""}, "end"), "缺省": ({}, "missing"), "空值": ({"cursor": None}, "missing"), "非空": ({"cursor": "x"}, "more"), "整数零": ({"cursor": 0}, "invalid"), "布尔": ({"cursor": False}, "invalid")}
+STATES = {
+    "新版已推迟": ([milestone("AAABBB", status="postponed", updated="2030-01-04T07:00:00Z")], "fixture_postponed"),
+    "只重送旧版": ([milestone("AAABBB")], None),
+    "没有本场": ([milestone("CCCDDD")], None),
+    "新版有一行读不出": ([milestone("AAABBB"), milestone("AAABBB", updated="昨天")], "fixture_ambiguous"),
+}
+
+
+@pytest.mark.parametrize("given, kind", CURSORS.values(), ids=CURSORS)
+@pytest.mark.parametrize("rows, whole", STATES.values(), ids=STATES)
+def test_游标的每种取值_收到的新状态不消失也不沿用旧版(given, kind, rows, whole):
+    """旧版仍在龄期内。只有空串能证明完整。"""
+    p = standard().page(T0 + 1, "/milestones", {"milestones": rows, **given}, related_event_ticker=E)
+    c = p.catalog()
+    assert c.entry(E, T0, POLICY) == standard().catalog().entry(E, T0, POLICY) and c.entry(E, T0, POLICY).game  # 到达之前不变
+    got = reason(p, T0 + 1)
+    assert got == whole if kind == "end" else got in ("fixture_ambiguous", "fixture_page_incomplete")
+    page = c.fixture_pages(E, T0 + 1)[-1]
+    assert page.cursor == kind and page.rows == len(rows) and len(page.observed) + page.unreadable == sum(m["details"]["main_game_event_ticker"] == E for m in rows)
+    if "postponed" in str(rows):
+        assert [x.fixture.status for x in page.observed] == ["postponed"] and c.entry(E, T0 + 1, POLICY).fixture_versions[-1].incomplete == (kind != "end")
+    assert reason(p.fixture(T0 + 2, "AAABBB", updated="2030-01-04T08:00:00Z"), T0 + 2) is None  # 再来一页完整的新版才恢复
+
+
+def swapped(**kw):
+    """主队那一行写成客队的市场代码，其余不变。"""
+    a, b = pair_markets("AAABBB")
+    return [a, {**b, "ticker": a["ticker"], **kw}]
+
+
+@pytest.mark.parametrize("kw", [{}, {"yes_bid_dollars": "0.3000", "yes_ask_dollars": "0.3200"}], ids=["同码同价", "同码异价"])
+@pytest.mark.parametrize("flip", [1, -1])
+def test_两队共用一个市场代码即拒绝_此前的判断不变(kw, flip):
+    alone = Pages().series(T0).markets(T0, swapped(**kw)[::flip]).fixture(T0, "AAABBB").catalog()
+    e = alone.entry(E, T0, POLICY)
+    assert e.game is None and e.reason == "market_identity_conflict" and e.evidence_ids
+    p = standard().markets(T0 + 1, swapped(**kw)[::flip])
+    c = p.catalog()
+    assert c.entry(E, T0, POLICY) == standard().catalog().entry(E, T0, POLICY) and c.owner_at(f"{E}-AAA", T0).value == (E, "team-AAA")
+    assert reason(p, T0 + 1) == "market_identity_conflict" and c.owner_at(f"{E}-AAA", T0 + 1).reason == "conflict"
+    assert reason(p.markets(T0 + 2, pair_markets("AAABBB")), T0 + 2) == "market_identity_conflict"  # 恢复正常的目录不能说明哪次是对的
+
+
+def test_市场先后归给不同球队或不同比赛即拒绝_缩写与标识对调的仍按标识匹配():
+    a, b = pair_markets("AAABBB")
+    cross = [{**a, "ticker": b["ticker"]}, {**b, "ticker": a["ticker"]}]  # 代码后缀与球队相反，但两队各有一个市场
+    g = Pages().series(T0).markets(T0, cross).fixture(T0, "AAABBB").catalog().entry(E, T0, POLICY).game
+    assert (g.away_team_id, g.away_ticker, g.home_team_id, g.home_ticker) == ("team-AAA", f"{E}-BBB", "team-BBB", f"{E}-AAA")
+    assert reason(standard().markets(T0 + 1, cross), T0 + 1) == "market_identity_conflict"
+    other = [{**m, "ticker": a["ticker"]} if m["ticker"].endswith("CCC") else m for m in pair_markets("CCCDDD")]
+    for pair in ("AAABBB", "CCCDDD"):
+        p = standard().markets(T0 + 1, pair_markets("AAABBB")).markets(T0 + 1, other)
+        assert reason(p, T0, pair) is None and reason(p, T0 + 1, pair) == "market_identity_conflict"
+
+
+def test_条款文件换成不可用的之后不再沿用旧的():
+    p = standard().add(T0 + 1, "contract_terms_rejected", url=URL, blob_sha256="1" * 64, reason="不是 PDF")
+    assert reason(p, T0) is None and reason(p, T0 + 1) == "needs_mapping"
+    assert reason(p.series(T0 + 2), T0 + 2) is None
 
 
 def test_收到先后与记录排列无关且环境不得混用():
