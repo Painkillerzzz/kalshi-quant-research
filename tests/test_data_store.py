@@ -20,10 +20,10 @@ from kqr.data.hindsight import LabelRow, TargetRow
 from kqr.data.manifest import License
 from kqr.data.store import BATCH, Dataset, DatasetInvalid, read_rows, write, write_predictions, write_rows
 from kqr.data.synthetic import DOMAINS, ENV, H, S, manifest, opener, world
-from kqr.data.types import PredictionRow, Sequence, Stamp
+from kqr.data.types import FeatureSet, FeatureSpec, PredictionRow, Sequence, SequenceSpec, Slice, Stamp, Step, Value
 from kqr.data.vault import Vault, write_labels
 from kqr.data.view import Assumed, bind, build, build_slice
-from kqr.models.interface import State
+from kqr.models.interface import MarketTerms, State
 
 WORLDS = {d: world(d) for d in DOMAINS}
 
@@ -96,8 +96,8 @@ def test_raw_columns_can_be_read_without_rebuilding_slices(stored):
     """模型侧直接读取值列：序列长度为步数乘各轴长度，次序与切片相同。"""
     d = stored["btc15m"]
     f = sorted((d.root / "sequences/book_levels").rglob("*.parquet"))[0]
-    t = pq.read_table(f, columns=["sample_id", "price", "price#"]).to_pylist()[0]
-    q = d.get(t["sample_id"]).sequences[0]
+    t = pq.read_table(f, columns=["#sample_id", "price", "price#"]).to_pylist()[0]
+    q = d.get(t["#sample_id"]).sequences[0]
     assert t["price"] == [v for s in q.steps for v in s.values[::2]] and len(t["price"]) == 20 * 2 * 3
 
 
@@ -447,6 +447,99 @@ def test_a_dataset_can_be_handed_to_another_process(tmp_path):
         assert pool.map(_read_all, [plain, listed]) == [contents(plain.slices())] * 2
         path.write_text("{}")
         assert pool.apply(_read_all, (listed,)) == "refused"
+
+
+def in_time(slices):
+    return sorted(slices, key=lambda s: (s.sample.decision_time_ns, s.sample.sample_id))
+
+
+class Register(dict):
+    """登记对象自己可调用，长度为登记的来源数。"""
+
+    def __call__(self):
+        return self
+
+
+@pytest.mark.parametrize("environment", [ENV, "prod"])
+def test_an_empty_register_permits_nothing(tmp_path, environment):
+    """写入时准许而现行登记为空：不得退回写入时的登记。补授权后可读，撤回后再拒绝。"""
+    w = WORLDS["nba_game"]
+    m = replace(manifest(w, "nba_game"), environment=environment)
+    move = lambda x: replace(x, sample=replace(x.sample, environment=environment))  # noqa: E731
+    write(tmp_path / "d", m, w.extractor.features, map(move, w.universe), in_time(move(s) for s in build(w.universe, w.open, m.snapshot_id)))
+    now = Register()
+    d = Dataset(tmp_path / "d", licenses=now)
+    for _ in range(2):
+        assert d.allowed() == frozenset()
+        with pytest.raises(PermissionError):
+            next(d.slices())
+        now |= {s.name: s.license for s in m.sources}
+        assert len(list(d.slices())) == d.manifest["slices"]
+        now.clear()
+
+
+def test_a_failing_register_is_never_replaced_by_the_stored_one(tmp_path):
+    save(tmp_path / "d", "nba_game")
+
+    def broken():
+        raise OSError("登记读不到")
+
+    d = Dataset(tmp_path / "d", licenses=broken)
+    for ask in (d.allowed, lambda: next(d.slices()), lambda: next(d.slices(columns=()))):
+        with pytest.raises(OSError, match="登记读不到"):
+            ask()
+
+
+class Named:
+    """用存储内部也在用的名称给特征、序列与通道命名。"""
+
+    NAMES = ("sample_id", "decision_time_ns", "sample", "group_id", "exploratory", "reason", "truncated", "stamp", "steps", "from")
+    cell = staticmethod(lambda n: FeatureSpec(n, "fixed", "", "演示", ("book",)))
+
+    def __init__(self):
+        channels = tuple(map(self.cell, self.NAMES))
+        named = ("terms", "features", "universe", "sequences", "manifest.json", "..", "../features", "/a b")
+        self.features = FeatureSet("named", "1", tuple(map(self.cell, self.NAMES)), tuple(SequenceSpec(n, "visible", S, 2, channels) for n in named))
+
+    def slice(self, row, snapshot):
+        t, n = row.sample.decision_time_ns, len(self.NAMES)
+        stamp = Stamp(("e",), "V1", t, received_at_ns=t)
+        terms = (MarketTerms(row.tickers[0], "d" * 64, "greater", "1", None, "USD", t + S, "terms:1", "V1", 0),)
+        values = tuple(Value(name, i, None, stamp) for i, name in enumerate(self.NAMES))
+        return Slice(row.sample, snapshot, self.features.feature_version, row.group_id, terms, values,
+                     tuple(Sequence(q.name, (Step(t, tuple(range(k, k + n)), (None,) * n, stamp),)) for k, q in enumerate(self.features.sequences)))  # fmt: skip
+
+
+@pytest.fixture
+def named(tmp_path):
+    """各列只来自 book 的数据集，与它的登记、原始切片。"""
+    w, x, now = WORLDS["btc15m"], Named(), Register()
+    m = replace(manifest(w, "btc15m"), feature_version=x.features.feature_version)
+    rows = [r for r in w.universe if r.selected]
+    made = in_time(x.slice(r, m.snapshot_id) for r in rows)
+    write(tmp_path / "d", m, x.features, rows, made)
+    now |= {s.name: s.license for s in m.sources}
+    return Dataset(tmp_path / "d", licenses=now), now, made
+
+
+def test_names_used_inside_the_store_are_free_for_features(named, tmp_path):
+    d, _, made = named
+    assert list(d.slices()) == made and [p.name for p in tmp_path.iterdir()] == ["d"]
+    assert [s.sequences for s in d.slices(columns=["terms"])] == [s.sequences[:1] for s in made]
+    assert [s.values for s in d.slices(columns=["sample_id"])] == [s.values[:1] for s in made]
+
+
+def test_no_choice_of_columns_gets_around_the_terms(named):
+    d, now, made = named
+    one, every = made[0].sample.sample_id, d.allowed()
+    assert every == {*Named.NAMES, *(q.name for q in d.features.sequences)}
+    del now["contract"]
+    assert d.allowed() == frozenset()
+    for names in (None, (), *([n] for n in every)):
+        with pytest.raises(PermissionError, match="contract"):
+            next(d.slices(columns=names))
+    with pytest.raises(PermissionError, match="contract"):
+        d.get(one)
 
 
 def test_each_use_is_permitted_separately(tmp_path):

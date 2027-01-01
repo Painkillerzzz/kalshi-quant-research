@@ -2,7 +2,8 @@
 
 目录里没有标签，标签由 vault 另存。写完才改名到位，已存在的目录不覆盖；打开时核对清单与每个文件的摘要。
 特征表的列：样本标识各列，每项特征一列取值（列名即特征名）与一列出处（列名加 #，为结构）。
-序列表每个样本一行：steps 为各步的时刻与出处，每个通道一列取值，长度为 步数 × 各轴长度之积，次序与 Step.values 相同；列名加 # 为缺失原因。
+存储自用的列以 # 开头，例如 #sample_id。特征与通道的名称不得含 #，所以不会与它们相冲。
+序列表每个样本一行：#steps 为各步的时刻与出处，每个通道一列取值，长度为 步数 × 各轴长度之积，次序与 Step.values 相同；列名加 # 为缺失原因。
 模型侧可以直接读 Parquet 取值列，不必还原成切片。
 """
 
@@ -18,6 +19,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import islice
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 import pyarrow as pa
@@ -66,29 +68,29 @@ class _Head:
 
 
 def _feature_schema(features: FeatureSet) -> pa.Schema:
-    out = [pa.field("sample_id", T), pa.field("decision_time_ns", I), *columns(_Head)]
+    out = [pa.field("#sample_id", T), pa.field("#decision_time_ns", I), *(f.with_name(f"#{f.name}") for f in columns(_Head))]
     for f in features.features:
         out += [pa.field(f.name, ARROW[f.dtype]), pa.field(f"{f.name}#", arrow_type(_Origin))]
     return pa.schema(out)
 
 
 def _sequence_schema(spec: SequenceSpec) -> pa.Schema:
-    out = [pa.field("sample_id", T), pa.field("decision_time_ns", I), pa.field("reason", T), pa.field("truncated", pa.bool_()), pa.field("stamp", arrow_type(Stamp)), pa.field("steps", pa.list_(arrow_type(_StepOrigin)))]
+    out = [pa.field("#sample_id", T), pa.field("#decision_time_ns", I), pa.field("#reason", T), pa.field("#truncated", pa.bool_()), pa.field("#stamp", arrow_type(Stamp)), pa.field("#steps", pa.list_(arrow_type(_StepOrigin)))]
     for c in spec.channels:
         out += [pa.field(f"{c.name}", pa.list_(ARROW[c.dtype])), pa.field(f"{c.name}#", pa.list_(T))]
     return pa.schema(out)
 
 
 def _feature_row(s: Slice) -> dict:
-    out = {"sample_id": s.sample.sample_id, "decision_time_ns": s.sample.decision_time_ns, **row(_Head(s.sample, s.group_id, s.exploratory, s.terms))}
+    out = {"#sample_id": s.sample.sample_id, "#decision_time_ns": s.sample.decision_time_ns, **{f"#{k}": v for k, v in row(_Head(s.sample, s.group_id, s.exploratory, s.terms)).items()}}
     for v in s.values:
         out |= {v.name: v.value, f"{v.name}#": row(_Origin(v.reason, v.stamp, v.valid_until_ns, v.quality_flags))}
     return out
 
 
 def _sequence_row(s: Slice, q: Sequence, spec: SequenceSpec) -> dict:
-    out = {"sample_id": s.sample.sample_id, "decision_time_ns": s.sample.decision_time_ns, "reason": q.reason, "truncated": q.truncated, "stamp": encode(q.stamp, Stamp),
-           "steps": encode(tuple(_StepOrigin(x.at_ns, x.stamp) for x in q.steps), tuple[_StepOrigin, ...])}  # fmt: skip
+    out = {"#sample_id": s.sample.sample_id, "#decision_time_ns": s.sample.decision_time_ns, "#reason": q.reason, "#truncated": q.truncated, "#stamp": encode(q.stamp, Stamp),
+           "#steps": encode(tuple(_StepOrigin(x.at_ns, x.stamp) for x in q.steps), tuple[_StepOrigin, ...])}  # fmt: skip
     n = len(spec.channels)
     for i, c in enumerate(spec.channels):
         out |= {c.name: [v for x in q.steps for v in x.values[i::n]], f"{c.name}#": [r for x in q.steps for r in x.reasons[i::n]]}
@@ -97,17 +99,22 @@ def _sequence_row(s: Slice, q: Sequence, spec: SequenceSpec) -> dict:
 
 def _sequence(spec: SequenceSpec, r: dict) -> Sequence:
     width, steps = math.prod(spec.shape[:-1]), []
-    for k, x in enumerate(r["steps"]):
+    for k, x in enumerate(r["#steps"]):
         part = slice(k * width, (k + 1) * width)
         o = decode(x, _StepOrigin)
         cells = [[row for ch in zip(*(r[f"{c.name}{mark}"][part] for c in spec.channels), strict=True) for row in ch] for mark in ("", "#")]
         steps.append(Step(o.at_ns, tuple(cells[0]), tuple(cells[1]), o.stamp))
-    return Sequence(spec.name, tuple(steps), r["reason"], r["truncated"], decode(r["stamp"], Stamp))
+    return Sequence(spec.name, tuple(steps), r["#reason"], r["#truncated"], decode(r["#stamp"], Stamp))
 
 
 def _value(f: FeatureSpec, r: dict) -> Value:
     o = decode(r[f"{f.name}#"], _Origin)
     return Value(f.name, r[f.name], o.reason, o.stamp, o.valid_until_ns, o.quality_flags)
+
+
+def _folder(spec: SequenceSpec) -> str:
+    """一个序列的目录。名称里的路径字符转义，不会落到别处。"""
+    return f"sequences/{quote(spec.name, safe='').replace('.', '%2E')}"
 
 
 # ---- 写入 ----
@@ -121,7 +128,7 @@ class _Parts:
         self._at, self._writer, self._rows = None, None, []
 
     def add(self, r: dict) -> None:
-        part = r["decision_time_ns"] // self.span
+        part = r["#decision_time_ns"] // self.span
         if part != self._at:
             self.close()
             path = self.root / self.name / f"from={part * self.span:020d}" / "part-0.parquet"
@@ -153,8 +160,8 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
     rows, snapshot, tmp = in_order(universe), manifest.snapshot_id, root.with_name(f".{root.name}.{uuid4().hex}.tmp")
     if any(r.sample.environment != manifest.environment for r in rows):
         raise ValueError("样本与清单的环境不符")
-    parts = {"features": _Parts(tmp, "features", _feature_schema(features), partition_ns)}
-    parts |= {q.name: _Parts(tmp, f"sequences/{q.name}", _sequence_schema(q), partition_ns) for q in features.sequences}
+    main = _Parts(tmp, "features", _feature_schema(features), partition_ns)
+    others = [_Parts(tmp, _folder(q), _sequence_schema(q), partition_ns) for q in features.sequences]
     content, wanted = ListDigest(), (r for r in rows if r.selected)
     try:
         (tmp / "universe").mkdir(parents=True)
@@ -164,13 +171,13 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
             if r is None or (s.sample, s.group_id, s.snapshot_id) != (r.sample, r.group_id, snapshot):
                 raise ValueError(f"切片 {s.sample.sample_id} 与全集的次序、分组或快照不符")
             features.check(s)
-            parts["features"].add(_feature_row(s))
-            for q, spec in zip(s.sequences, features.sequences, strict=True):
-                parts[q.name].add(_sequence_row(s, q, spec))
+            main.add(_feature_row(s))
+            for q, spec, p in zip(s.sequences, features.sequences, others, strict=True):
+                p.add(_sequence_row(s, q, spec))
             content.add([s.sample.sample_id, s.content_sha256()])
         if missed := next(wanted, None):
             raise ValueError(f"入选的样本没有切片: {missed.sample}")
-        for p in parts.values():
+        for p in (main, *others):
             p.close()
         body = {
             "schema": SCHEMA, "snapshot_id": snapshot, "manifest": manifest_row(manifest), "features": asdict(features), "partition_ns": partition_ns,
@@ -181,7 +188,7 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
         _save(tmp / "manifest.json", body | {"dataset_sha256": text_sha256(body)})
         publish(tmp, root)
     except BaseException:
-        for p in parts.values():
+        for p in (main, *others):
             p.close()
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -256,28 +263,33 @@ class Dataset:
             raise DatasetInvalid(f"数据集缺失或不可读：{type(e).__name__}: {e}") from None
         self.features, self.snapshot_id = _feature_set(self.manifest["features"]), self.manifest["snapshot_id"]
         stated = {s["name"]: License(**s["license"]) for s in self.manifest["manifest"]["sources"]}
-        if licenses is None and self.manifest["manifest"]["environment"] != "synthetic":
-            raise ValueError("读取非合成数据须给出现行许可登记 licenses")
-        self._licenses = licenses or partial(dict, stated)
+        if licenses is None:
+            if self.manifest["manifest"]["environment"] != "synthetic":
+                raise ValueError("读取非合成数据须给出现行许可登记 licenses")
+            licenses = partial(dict, stated)
+        self._licenses = licenses
         rows = pq.read_table(self.root / "universe/part-0.parquet").to_pylist()
         self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
 
-    def _refused(self, names: Iterable[str]) -> dict[str, list[str]]:
-        """按此刻的登记，合约条款与所列特征、序列中不准许本次用途的，及其来源。"""
+    def _refused(self, names: Iterable[str]) -> tuple[list[str], dict[str, list[str]]]:
+        """按此刻的登记，不准许本次用途的来源：合约条款的，以及所列特征与序列各自的。"""
         now = self._licenses()
-        needs = {f.name: f.source for f in self.features.features} | {q.name: [s for c in q.channels for s in c.source] for q in self.features.sequences}
-        needs = {"terms": self.manifest["manifest"]["terms_sources"]} | {n: needs[n] for n in sorted(names)}
-        return {n: bad for n, sources in needs.items() if (bad := sorted({s for s in sources if not now.get(s, License()).allows(self.use)}))}
+        bad = lambda sources: sorted({s for s in sources if not now.get(s, License()).allows(self.use)})  # noqa: E731
+        sources = {f.name: f.source for f in self.features.features} | {q.name: [s for c in q.channels for s in c.source] for q in self.features.sequences}
+        return bad(self.manifest["manifest"]["terms_sources"]), {n: b for n in sorted(names) if (b := bad(sources[n]))}
 
     def _permit(self, names: Iterable[str]) -> None:
-        if refused := self._refused(names):
+        terms, refused = self._refused(names)
+        if terms:
+            raise PermissionError(f"合约条款的来源不准许用于 {self.use}: {terms}")
+        if refused:
             raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
 
     def allowed(self) -> frozenset[str]:
         """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
         names = {x.name for x in (*self.features.features, *self.features.sequences)}
-        refused = self._refused(names)
-        return frozenset() if "terms" in refused else frozenset(names - refused.keys())
+        terms, refused = self._refused(names)
+        return frozenset() if terms else frozenset(names - refused.keys())
 
     def universe(self, *, start_ns=None, end_ns=None, entities=None) -> Iterator[UniverseRow]:
         wanted = None if entities is None else {tuple(e) for e in entities}
@@ -320,12 +332,12 @@ class Dataset:
         sequences = [q for q in self.features.sequences if q.name in names]
         where = f"from={part * self.manifest['partition_ns']:020d}"
         head = ["sample", "group_id", "exploratory", "terms"]
-        rows = _rows(self.root / "features" / where, ["sample_id", *head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
-        others = [_rows(self.root / "sequences" / q.name / where, None, wanted) for q in sequences]
+        rows = _rows(self.root / "features" / where, ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_rows(self.root / _folder(q) / where, None, wanted) for q in sequences]
         for r, *qs in zip(rows, *others, strict=True):
-            if any(q["sample_id"] != r["sample_id"] for q in qs):
+            if any(q["#sample_id"] != r["#sample_id"] for q in qs):
                 raise DatasetInvalid("特征与序列的样本次序不同")
-            h = _Head(**{k: decode(r[k], t) for k, t in zip(head, (Sample, str, bool, tuple[MarketTerms, ...]), strict=True)})
+            h = _Head(**{k: decode(r[f"#{k}"], t) for k, t in zip(head, (Sample, str, bool, tuple[MarketTerms, ...]), strict=True)})
             yield Slice(h.sample, self.snapshot_id, self.features.feature_version, h.group_id, h.terms, tuple(_value(f, r) for f in features),
                         tuple(_sequence(q, x) for q, x in zip(sequences, qs, strict=True)), h.exploratory)  # fmt: skip
 
@@ -334,7 +346,7 @@ def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[d
     keys = pa.array(sorted(wanted), T)
     with pq.ParquetFile(folder / "part-0.parquet") as f:
         for batch in f.iter_batches(BATCH, columns=names):
-            yield from batch.filter(pc.is_in(batch["sample_id"], value_set=keys)).to_pylist()
+            yield from batch.filter(pc.is_in(batch["#sample_id"], value_set=keys)).to_pylist()
 
 
 # ---- 逐行的表：预测、标签、质量认证 ----
