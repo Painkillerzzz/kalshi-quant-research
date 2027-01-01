@@ -2,12 +2,13 @@
 
 import json
 import re
+import shutil
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from functools import cache
 
 import pytest
-from test_weather_study import GROWN, H, built, grow, label, load, root, scores  # noqa: F401
+from test_weather_study import GROWN, SHORT, H, brief, grow, label, load, root, scores  # noqa: F401
 
 from kqr.catalog.rules import settles_yes
 from kqr.core.canonical import sha256
@@ -15,7 +16,9 @@ from kqr.models.weather_high.day import STATIONS, climate_day
 from kqr.weather import config, dataset, sources, synthetic
 
 SCALAR = {"result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}
-WEEK = {"last_day": "2030-03-09"}
+NYC = {**SHORT, "stations": [p for p in synthetic.config()["stations"] if p["station"] == "KNYC"]}  # 芝加哥不受影响另有用例核对
+ALONE = {**NYC, "first_day": "2030-03-01"}  # 只看这一站日的取舍，不比较预测
+WEEK = {**SHORT, "last_day": "2030-03-09"}
 
 
 def mixed(scalar_first):
@@ -28,9 +31,14 @@ def unsettled(root, tmp_path_factory):
     return {first: dataset.build(*grow(root, tmp_path_factory.mktemp("never") / "catalog", listed=(6, 6, 6), gap=2000 * H, **WEEK, **mixed(first))) for first in (False, True)}
 
 
+@pytest.fixture(scope="module")
+def week(root):
+    return rebuild_with(root / "weather", root / "catalog", **WEEK)
+
+
 @pytest.mark.parametrize("offset", [-1, 0, 1])
 @pytest.mark.parametrize("scalar_first", [False, True])
-def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, unsettled, tmp_path, scalar_first, offset):
+def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, week, unsettled, tmp_path, scalar_first, offset):
     """六个市场从一开始就列齐，没有哪次决策只见到正常结算的市场。两批一正常一异常，按哪种次序到达都不得当作异常站日来学。"""
     day = date(2030, 3, 5)  # 首个决策在 GROWN 起始后 66 小时，第一批结算在 33 小时
     edits = mixed(scalar_first)
@@ -46,8 +54,7 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, u
     assert {e["result"] == "scalar" for e in gap["evidence"]} == {True, False} and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
     assert (label(made, GROWN)["training_excluded"], label(made, GROWN)["missing"]) == ("abnormal_differs", "label_inconsistent")
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
-    until = date.fromisoformat(WEEK["last_day"])
-    others = {k: v for k, v in scores(built, "KMDW").items() if date.fromisoformat(k[0].split("/")[2]) <= until}  # 起止由配置定，不看待测结果有哪些行
+    others = scores(week, "KMDW")
     assert scores(made, "KMDW") == others and {k[0].split("/")[2] for k in others} == {str(d) for d in config.parse({**synthetic.config(), **WEEK}).days}
 
 
@@ -58,7 +65,7 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, u
 def test_a_payout_too_fine_to_store_is_neither_rounded_nor_taken_for_unpublished(root, tmp_path, listed, settled, value, offset):
     """后一批市场的异常支付细到万分之一美元存不下。它已公布，整个站日从收到后的下一次拟合起退出训练；等值的四位写法照常读取。"""
     day, fine = date(2030, 3, 5), value == "0.333333"
-    s, src = grow(root, tmp_path / "catalog", listed=listed, settled=settled, gap=33 * H + offset, change=lambda i, m: {**m, **SCALAR, "settlement_value_dollars": value}, **SHORT)
+    s, src = grow(root, tmp_path / "catalog", listed=listed, settled=settled, gap=33 * H + offset, change=lambda i, m: {**m, **SCALAR, "settlement_value_dollars": value}, **ALONE)
     late = [m["ticker"] for m in synthetic.markets("KNYC", GROWN, 0)][settled[0] : settled[1]]
     found = [src.settlements.known_at(s.environment, t, s.data_until_ns - 1) for t in late]
     assert found == [None] * len(late) if fine else {y.yes_value_e4 for y in found} == {5000}
@@ -73,7 +80,7 @@ def test_a_payout_too_fine_to_store_is_neither_rounded_nor_taken_for_unpublished
 
 
 @pytest.mark.parametrize("fine_first,offset", [(True, -1), (True, 0), (True, 1), (False, -1), (False, 0)])
-def test_a_blank_page_of_the_same_moment_does_not_bring_the_day_back(root, built, tmp_path, fine_first, offset):
+def test_a_blank_page_of_the_same_moment_does_not_bring_the_day_back(root, tmp_path, fine_first, offset):
     """第三个市场的同一来源时刻有两页：存不下的异常支付与空白。不论先后，两页都收到后早期样本不得教学；更晚 1 纳秒的空白页只影响收到之后的拟合。"""
     start, day, after = climate_day(STATIONS["KNYC"], GROWN)[0], date(2030, 3, 5), date(2030, 3, 6)
     (row,) = [m for m in synthetic.markets("KNYC", GROWN, start + 40 * H)][2:3]
@@ -85,7 +92,7 @@ def test_a_blank_page_of_the_same_moment_does_not_bring_the_day_back(root, built
     pages = [page(start + 41 * H, first), page(fit - 2 if fine_first else fit + offset, second)]
     if fine_first:
         pages.append(page(fit + offset, {**blank, "updated_time": synthetic._iso(start + 40 * H)[:-1] + ".000000001Z"}))
-    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(2, 6, 6), settled=(2, 2), gap=2000 * H, extra=pages, **SHORT))
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(2, 6, 6), settled=(2, 2), gap=2000 * H, extra=pages, **ALONE))
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_value_finer_than_stored"}]
     now, later = (one_fit(made, d)[0] for d in (day, after))
     refused = [left_out if fine_first == (offset >= 0) else [], [] if fine_first else left_out]
@@ -123,9 +130,6 @@ def outcome(made):
     return scores(made, "KNYC", "KMDW"), made["coverage"]["training"], made["coverage"]["markets"], gaps, labels
 
 
-SHORT = {"first_day": "2030-02-27", "last_day": "2030-03-06"}
-
-
 @pytest.mark.parametrize("offset", [-1, 0, 1])
 @pytest.mark.parametrize("frame_first", [False, True])
 def test_an_escaped_frame_counts_exactly_like_a_plain_one(root, tmp_path, frame_first, offset):
@@ -135,7 +139,7 @@ def test_an_escaped_frame_counts_exactly_like_a_plain_one(root, tmp_path, frame_
     made = []
     for escaped in (False, True):
         frame = determined(early if frame_first else late, 7, 2, "scalar", "0.5000", escaped)
-        made.append(dataset.build(*grow(root, tmp_path / f"catalog-{escaped}", wait=late - early if frame_first else 0, gap=2000 * H, extra=[frame], **SHORT)))
+        made.append(dataset.build(*grow(root, tmp_path / f"catalog-{escaped}", wait=late - early if frame_first else 0, gap=2000 * H, extra=[frame], **NYC)))
     assert outcome(made[0]) == outcome(made[1])
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "abnormal_differs"}]
     assert [one_fit(made[1], d)[0]["contradictory"] for d in (day, date(2030, 3, 6))] == [left_out if offset < 0 else [], left_out]
@@ -149,7 +153,7 @@ def test_an_unusable_correction_without_a_source_time_removes_the_day(root, tmp_
     fit, day = climate_day(STATIONS["KNYC"], GROWN)[0] + 66 * H, date(2030, 3, 5)
     at, frame = determined(fit + offset, 7, 2, "scalar", "0.333333", False)
     raw = json.dumps({k: v for k, v in json.loads(frame["raw"]).items() if k != "sending_ts_ms"})
-    made, never = (dataset.build(*grow(root, tmp_path / n, listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT)) for n, extra in (("made", [(at, {**frame, "raw": raw, "raw_sha256": sha256(raw)})]), ("never", [])))
+    made, never = (dataset.build(*grow(root, tmp_path / n, listed=(6, 6, 6), settled=(6, 6), extra=extra, **ALONE)) for n, extra in (("made", [(at, {**frame, "raw": raw, "raw_sha256": sha256(raw)})]), ("never", [])))
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_invalid"}]
     assert [one_fit(made, d)[0]["contradictory"] for d in (day, date(2030, 3, 6))] == [left_out if offset < 0 else [], left_out]
     assert (one_fit(made, day) == one_fit(never, day)) == (offset >= 0) and never["coverage"]["gaps"]["training"] == []
@@ -164,7 +168,7 @@ def test_a_gap_shows_what_moved_the_boundary_of_a_refusal(root, tmp_path):
     page = lambda h, source, **kw: (start + h * H, synthetic._page("/markets", {"markets": [{**row, "updated_time": synthetic._iso(start + source * H), **kw}], "cursor": ""}, series_ticker="SYNHIGHNY"))  # noqa: E731
     fine = {**SCALAR, "settlement_value_dollars": "0.333333", "status": "finalized"}
     pages = [page(41, 40, **fine), page(45, 44, **fine), page(50, 42, status="closed")]
-    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(2, 2), extra=pages, **SHORT))
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(2, 2), extra=pages, **ALONE))
     (gap,) = made["coverage"]["gaps"]["training"]
     (e,) = [e for e in gap["evidence"] if e["ticker"] == row["ticker"]]
     assert gap["reason"] == "label_value_finer_than_stored" and e["available_at_ns"] == start + 41 * H and [x["received_at_ns"] for x in e["disputed"]] == [start + 45 * H]
@@ -198,7 +202,7 @@ def test_a_result_received_during_a_dispute_keeps_the_day_out_until_a_later_page
     """两帧撞号后又收到没写时刻的异常支付：来源时刻不晚于它收到时刻的目录页不能让该站日重新参与拟合。"""
     start, day = climate_day(STATIONS["KNYC"], GROWN)[0], date(2030, 3, 5)
     extra = [determined(start + 40 * H, 7, 2, "no", "0.0000", False), determined(start + 41 * H, 7, 2, "yes", "1.0000", False), undated(start + 50 * H, 8), paged(start + 60 * H, start + source * H)]
-    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT))
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **ALONE))
     got = one_fit(made, day)[0]
     assert got["contradictory"] == ([] if back else [{"group_id": f"KNYC/{GROWN}", "reason": "label_conflict"}])
     gaps = made["coverage"]["gaps"]["training"]
@@ -214,7 +218,7 @@ def test_a_gap_after_a_withdrawal_lists_the_result_that_blocks_recovery(root, tm
     start = climate_day(STATIONS["KNYC"], GROWN)[0]
     first, second = undated(start + 50 * H, 8), undated(start + 55 * H, 9)
     extra = [paged(start + 45 * H, start + 44 * H, **OPEN), first, (start + 52 * H, first[1]), second, (start + 56 * H, second[1]), paged(start + 57 * H, start + 53 * H), paged(start + 70 * H, start + 69 * H)]
-    s, src = grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT)
+    s, src = grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **ALONE)
     ticker = synthetic.markets("KNYC", GROWN, 0)[2]["ticker"]
     row = lambda at: dataset._settlement(s, src, ticker, at)  # noqa: E731
     e = row(start + until * H)
@@ -231,7 +235,7 @@ def test_a_gap_after_a_withdrawal_lists_the_result_that_blocks_recovery(root, tm
 def test_the_training_gap_itself_carries_the_refusal_after_a_withdrawal(root, tmp_path):
     start = climate_day(STATIONS["KNYC"], GROWN)[0]
     extra = [paged(start + 45 * H, start + 44 * H, **OPEN), undated(start + 50 * H, 8), paged(start + 57 * H, start + 48 * H)]
-    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT))
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **ALONE))
     (gap,) = made["coverage"]["gaps"]["training"]
     (e,) = [e for e in gap["evidence"] if e["reason"]]
     assert (e["reason"], e["available_at_ns"], [x["received_at_ns"] for x in e["disputed"]]) == ("withdrawn", start + 45 * H, [start + 50 * H]) and all(x["evidence"] for x in e["disputed"])
@@ -250,19 +254,19 @@ def test_conflicting_frames_are_found_whichever_of_them_is_escaped(root, tmp_pat
 
 
 @pytest.mark.parametrize("escaped", [False, True])
-def test_a_series_proven_only_by_an_event_frame_is_read(root, built, tmp_path, escaped):
+def test_a_series_proven_only_by_an_event_frame_is_read(root, brief, tmp_path, escaped):
     """事件所属系列也可能只由推送帧给出，不能在读入时丢掉。"""
     event, rows = sources.event_ticker("SYNHIGHNY", GROWN), []
     for at, r in (x for s in synthetic.PLACES for x in synthetic._catalog(s)):
         alone = r.get("path") == "/events" and event in r["raw"]
         rows.append(pushed(at, 1, {"event_ticker": event, "series_ticker": "SYNHIGHNY"}, "event_lifecycle", escaped) if alone else (at, r))
     synthetic._write(tmp_path / "catalog", "catalog", rows)
-    made = rebuild_with(root / "weather", tmp_path / "catalog", last_day=SHORT["last_day"])
+    made = rebuild_with(root / "weather", tmp_path / "catalog", **SHORT)
     assert {r["contract_problem"] for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}"} == {None}
-    assert one_fit(made, date(2030, 3, 5)) == one_fit(built, date(2030, 3, 5))
+    assert one_fit(made, date(2030, 3, 5)) == one_fit(brief, date(2030, 3, 5))
 
 
-LATE = {"last_day": "2030-03-06", "data_until": "2030-03-07T18:00:00Z"}
+LATE = {**NYC, "data_until": "2030-03-07T18:00:00Z"}
 
 
 def collided(root, out, at, event_first, escaped=False, extra=(), **other):
@@ -288,7 +292,7 @@ def test_a_result_frame_colliding_with_an_event_frame_teaches_nothing(root, tmp_
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_conflict"}]
     now, later = one_fit(made, day)[0], one_fit(made, date(2030, 3, 6))[0]
     assert now["contradictory"] == (left_out if offset < 0 else []) and later["contradictory"] == left_out
-    assert now["labelled_days"] == (8 if offset >= 0 and not event_first else 7) and later["labelled_days"] == 8  # 其余站日照常
+    assert now["labelled_days"] == (5 if offset >= 0 and not event_first else 4) and later["labelled_days"] == 5  # 其余站日照常
     (gap,) = made["coverage"]["gaps"]["training"]
     (row,) = [e for e in gap["evidence"] if e["reason"]]
     assert (gap["reason"], gap["samples"], len(gap["evidence"])) == ("label_conflict", 5, 6)
@@ -298,7 +302,7 @@ def test_a_result_frame_colliding_with_an_event_frame_teaches_nothing(root, tmp_
 @pytest.mark.parametrize("other", [{"sid": 2}, {"conn": "synthetic-2"}])
 def test_the_same_number_on_another_subscription_is_not_a_collision(root, tmp_path, other):
     made = collided(root, tmp_path / "catalog", climate_day(STATIONS["KNYC"], GROWN)[0] + 50 * H, False, **other)
-    assert made["coverage"]["gaps"]["training"] == [] and one_fit(made, date(2030, 3, 5))[0]["labelled_days"] == 8
+    assert made["coverage"]["gaps"]["training"] == [] and one_fit(made, date(2030, 3, 5))[0]["labelled_days"] == 5
 
 
 def test_a_newer_page_restores_the_day_only_once_received(root, tmp_path):
@@ -316,10 +320,10 @@ def test_a_newer_page_restores_the_day_only_once_received(root, tmp_path):
 def test_a_fit_never_counts_a_decision_that_had_not_happened(root, tmp_path, third, listed, expected):
     """决策时刻可跨日重叠。前一日第三次决策不早于本日首次拟合时，不论数据截到何时都不进该次拟合的统计。"""
     start, tables = climate_day(STATIONS["KNYC"], GROWN)[0], {}
-    for hours in ([-6, 6, third], [third, 6, -6]):
-        for until in (19, 22, 60):
+    for until in (19, 22, 60):
+        for hours in ([-6, 6, third], [third, 6, -6]):
             text = datetime.fromtimestamp((start + until * H) // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            made = dataset.build(*grow(root, tmp_path / f"{hours[0]}-{until}", listed=(0, 6, 6), times=(listed, listed), decision_hours=hours, data_until=text, last_day="2030-03-04"))
+            made = dataset.build(*grow(root, tmp_path / f"{hours[0]}-{until}", listed=(0, 6, 6), times=(listed, listed), decision_hours=hours, data_until=text, first_day=SHORT["first_day"], last_day="2030-03-04"))
             tables[hours[0], until] = made
     early = lambda t, *stations: [r for r in t["coverage"]["training"] if r["station"] in stations and r["fit_ns"] < start + 19 * H]  # noqa: E731
     for t in tables.values():
@@ -341,7 +345,7 @@ def amended(root, out, at, **edit):
     final = next(json.loads(r["raw"])["markets"] for _, r in rows if r.get("path") == "/markets" and event in r["raw"] and '"finalized"' in r["raw"])
     page = [{**m, "updated_time": synthetic._iso(at), **edit} for i, m in enumerate(final) if only is None or i == only]
     synthetic._write(out, "catalog", [*rows, (at, synthetic._page("/markets", {"markets": page, "cursor": ""}, series_ticker="SYNHIGHNY"))])
-    return rebuild_with(root / "weather", out)
+    return rebuild_with(root / "weather", out, **SHORT)
 
 
 def rebuild_with(weather, catalog, **changes):
@@ -357,20 +361,20 @@ def one_fit(tables, day, station="KNYC"):
 
 @pytest.mark.parametrize("edit", [{"only": 0, "expiration_value": "-40"}, {}], ids=["conflicting", "consistent"])
 @pytest.mark.parametrize("offset", [-1, 0, 1])
-def test_an_amendment_counts_only_when_received_before_the_fit(root, built, tmp_path, edit, offset):
+def test_an_amendment_counts_only_when_received_before_the_fit(root, brief, tmp_path, edit, offset):
     """拟合前 1 纳秒收到的更正生效；恰在拟合时刻或之后收到的不改变本轮，下一轮才生效。"""
     day, event = date(2030, 3, 5), sources.event_ticker("SYNHIGHNY", GROWN)
     fit = climate_day(STATIONS["KNYC"], day)[0] - 6 * H
     if not edit:  # 换成同一分桶内的另一个度数，各桶结果不变
-        won = next(b for b in synthetic.markets("KNYC", GROWN, 0) if b["ticker"] == next(m["ticker"] for m in label(built, GROWN)["markets"] if m["result"] == "yes"))
+        won = next(b for b in synthetic.markets("KNYC", GROWN, 0) if b["ticker"] == next(m["ticker"] for m in label(brief, GROWN)["markets"] if m["result"] == "yes"))
         edit = {"expiration_value": str(next(v for v in (synthetic.final_f("KNYC", GROWN) + 1, synthetic.final_f("KNYC", GROWN) - 1) if won.get("floor_strike", -999) <= v <= won.get("cap_strike", 999)))}
     made, conflict = amended(root, tmp_path / "catalog", fit + offset, **edit), "only" in edit
-    assert (one_fit(made, day) == one_fit(built, day)) == (offset >= 0)
+    assert (one_fit(made, day) == one_fit(brief, day)) == (offset >= 0)
     after = one_fit(made, date(2030, 3, 6))
-    assert after != one_fit(built, date(2030, 3, 6))
+    assert after != one_fit(brief, date(2030, 3, 6))
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "final_value_differs"}] if conflict else []
     assert after[0]["contradictory"] == left_out and one_fit(made, day)[0]["contradictory"] == (left_out if offset < 0 else [])
-    assert event in json.dumps(made["labels"]) and one_fit(made, day, "KMDW") == one_fit(built, day, "KMDW")
+    assert event in json.dumps(made["labels"]) and one_fit(made, day, "KMDW") == one_fit(brief, day, "KMDW")
 
 
 @cache
@@ -379,42 +383,43 @@ def everything():
     return (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s))))
 
 
-def weather(root, out, keep=lambda at, r: True, extra=(), edit=lambda at, r: (at, r)):
+def weather(root, out, keep=lambda at, r: True, extra=(), edit=lambda at, r: (at, r), **changes):
+    shutil.copytree(root / "weather/blobs", out / "blobs")  # 报文对象按内容命名，已有的不必逐份再写盘同步
     synthetic._write(out, "weather", [edit(at, dict(r)) for at, r in everything() if keep(at, r)] + list(extra))
-    return rebuild_with(out, root / "catalog")
+    return rebuild_with(out, root / "catalog", **(changes or SHORT))
 
 
 @pytest.mark.parametrize("offset", [-1, 0])
-def test_a_revised_reading_counts_only_when_received_before_the_fit(root, built, tmp_path, offset):
+def test_a_revised_reading_counts_only_when_received_before_the_fit(root, brief, tmp_path, offset):
     day = date(2030, 3, 5)
     at, c = synthetic.readings("KNYC", GROWN)[15]
     made = weather(root, tmp_path / "weather", extra=[(climate_day(STATIONS["KNYC"], day)[0] - 6 * H + offset, synthetic._reading("KNYC", at, f"{float(c) + 4:.1f}"))])
-    assert [scores(x, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"] for x in (made, built)].count(scores(built, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"]) == (2 if offset == 0 else 1)
+    assert [scores(x, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"] for x in (made, brief)].count(scores(brief, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"]) == (2 if offset == 0 else 1)
 
 
-def test_candidates_labels_and_learned_days_are_counted_apart(root, built, tmp_path):
+def test_candidates_labels_and_learned_days_are_counted_apart(root, tmp_path):
     """有标签而全天缺特征的站日，以及候选窗口里超出模型窗口的站日，都不算学到。"""
     start, _ = climate_day(STATIONS["KNYC"], GROWN)
     gone = lambda at, r: not (r["kind"] in ("batch_plan", "external_object") and start - 44 * H <= at <= start + 19 * H)  # noqa: E731
-    made = weather(root, tmp_path / "weather", keep=gone)
+    day, span = date(2030, 3, 7), {"last_day": "2030-03-07"}  # 须有满十个已结算的站日，从头算起
+    made, whole = weather(root, tmp_path / "weather", keep=gone, **span), rebuild_with(root / "weather", root / "catalog", **span)
     blank = [d for d in (date(2030, 3, 1), GROWN) if all(r["missing"] for r in made["features"] if r["sample_id"].startswith(f"synthetic/KNYC/{d}/"))]
     assert blank == [date(2030, 3, 1), GROWN]  # 前一天也靠这些批次
-    day = date(2030, 3, 7)
-    now, before = one_fit(made, day)[0], one_fit(built, day)[0]
+    now, before = one_fit(made, day)[0], one_fit(whole, day)[0]
     assert now["labelled_days"] == before["labelled_days"] == 10 and before["learned_days"] == {"simple": 0, "empirical": 10, "rolling": 10, "nowcast": 10}
     assert now["learned_days"] == {"simple": 0, "empirical": 8, "rolling": 8, "nowcast": 8}
-    for r in one_fit(built, day)[1]:
+    for r in one_fit(whole, day)[1]:
         assert (r["used_days"] == 0 and r["used_errors"] == 0) if r["model"] == "simple" else (r["status"] != "predicted" or 0 < r["used_errors"] <= r["used_days"] <= 10)
-    short = rebuild_with(root / "weather", root / "catalog", params={**synthetic.config()["params"], "window_days": "6"})
+    short = rebuild_with(root / "weather", root / "catalog", **span, params={**synthetic.config()["params"], "window_days": "6"})
     fit = one_fit(short, day)[0]
     assert (fit["candidate_days"], fit["labelled_days"], fit["unlabelled_days"], fit["learned_days"]["empirical"]) == (9, 8, 1, 5)
 
 
-def test_an_unreadable_report_keeps_its_source_but_gives_no_number(root, built, tmp_path):
+def test_an_unreadable_report_keeps_its_source_but_gives_no_number(root, brief, tmp_path):
     def cut(at, r):
         day = f"SUMMARY FOR MARCH {GROWN.day} 2030"
         return at, {**r, "raw": re.sub(r"(MAXIMUM +-?\d+)", r"\1.5", r["raw"])} if day in r.get("raw", "") else r
 
-    row, before = (label(t, GROWN)["proxy"] for t in (weather(root, tmp_path / "weather", edit=cut), built))
+    row, before = (label(t, GROWN)["proxy"] for t in (weather(root, tmp_path / "weather", edit=cut), brief))
     assert [x["high_f"] for x in row["climate_reports"]] == [None, None] and [x["product_id"] for x in row["climate_reports"]] == [x["product_id"] for x in before["climate_reports"]]
     assert all(x["evidence"] for x in row["climate_reports"]) and row["final_minus_report"] is None and before["final_minus_report"] is not None

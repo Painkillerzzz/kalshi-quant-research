@@ -140,7 +140,7 @@ def _predict(s: Study, src: Sources, samples: list[Sample]) -> tuple[dict[str, l
         past = [x for (c, k, d), xs in days.items() if c == code and k in (FORWARD, layer) and d < day for x in xs if x.event and x.regime == regime and x.decision_ns < fit]  # 决策时刻可跨日重叠，站日更早不等于决策更早
         if layer == EXPLORATORY:  # 同一决策两层都有时，取本层那份
             past = list({(x.day, x.hour): x for x in sorted(past, key=lambda x: x.layer == layer)}.values())
-        examples, judged = _teach(s, src, past, fit)
+        examples, judged = teach(s, src, past, fit)
         product = s.product(rows[0].place).key
         models = {k: adapter.Trainer(STATIONS[code], regime, product).fit([] if k == core.SIMPLE else examples, fit_time_ns=fit, params={"kind": k, **s.params}, seed=0) for k in s.models}
         fits.append(_fit_row(s, rows[0], fit, {d for (c, k, d), xs in days.items() if c == code and k == FORWARD and d < day and any(_in_window(s, x, fit) for x in xs)}, examples, judged, models))
@@ -168,11 +168,7 @@ def _in_window(s: Study, x: Sample, fit: int) -> bool:
     return 0 < fit - x.decision_ns <= (int(s.params["window_days"]) + 2) * 24 * H
 
 
-def _examples(s: Study, src: Sources, past: list[Sample], fit: int) -> list[api.TrainingExample]:
-    return _teach(s, src, past, fit)[0]
-
-
-def _teach(s: Study, src: Sources, past: list[Sample], fit: int) -> tuple[list[api.TrainingExample], dict[date, str]]:
+def teach(s: Study, src: Sources, past: list[Sample], fit: int) -> tuple[list[api.TrainingExample], dict[date, str]]:
     """拟合时刻之前已公布结果的样本，连同那时可知的数值目标；以及各候选站日能否配上标签。
 
     选取结算与读数的版本之前就截止：恰在拟合时刻收到的更正不算已知，既不替换原有标签，也不参与矛盾判定。

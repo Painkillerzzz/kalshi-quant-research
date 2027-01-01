@@ -21,6 +21,7 @@ CODE = ("core", "external", "catalog", "ingest", "standard/relay.py", "models/in
 
 
 SHARED = (*CODE, "data")
+EVALUATION = (*(c for c in SHARED if c != "models/interface.py" and c != "models/weather_high"), "models", "research", "book")
 
 
 def sources(parts: tuple[str, ...] = CODE) -> list[Path]:
@@ -42,9 +43,13 @@ def target(out: Path, environment: str, guarded: list[Path]) -> Path:
     above = (parent, *parent.parents)
     if any(p.samefile(g) for p in above for g in guarded):
         raise InputRejected("输出不能写入采集目录")
-    if environment != "synthetic" and any((p / ".git").exists() for p in above):
-        raise InputRejected("非合成数据的输出不能写进 Git 工作区")
+    outside_git(parent, environment)
     return parent / out.name
+
+
+def outside_git(path: Path, environment: str) -> None:
+    if environment != "synthetic" and any((p / ".git").exists() for p in (path, *path.parents)):
+        raise InputRejected("非合成数据的输出不能写进 Git 工作区")
 
 
 def write(out: Path, s: Study, inputs: list[dict], tables: dict) -> dict:
@@ -75,6 +80,22 @@ def _tables(folder: Path, keys: dict, tables: dict) -> dict:
 
 def _pretty(d: dict) -> str:
     return json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+
+
+def write_evaluation(out: Path, report: dict, rows: list[dict], about: dict) -> dict:
+    """报告与逐样本结果。逐样本结果含标签，只供事后核对，不得作为预测输入。"""
+    tmp = out.with_name(f".{uuid.uuid4()}.tmp")
+    try:
+        files = {
+            "report": _put(tmp / "report.json", json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True, allow_nan=False) + "\n", 1),
+            "samples": _put(tmp / "samples.jsonl", "".join(_line(r) + "\n" for r in rows), len(rows)),
+        }
+        manifest = {**about, "code_sha256": code_sha256(EVALUATION), "files": files}
+        _put(tmp / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n", 1)
+        os.rename(tmp, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return manifest
 
 
 def _line(row) -> str:

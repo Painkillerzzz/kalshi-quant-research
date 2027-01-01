@@ -4,8 +4,9 @@
     PYTHONPATH=src python -m kqr.weather build --weather-dir <目录> --catalog-dir <目录> --config study.json --out <数据集>
     PYTHONPATH=src python -m kqr.weather trace --dataset <数据集或其中的 prediction 目录> --sample <样本编号>
     PYTHONPATH=src python -m kqr.weather slices --weather-dir <目录> --catalog-dir <目录> --config study.json --commit <完整提交> --out <目录>    写成共享数据入口的数据集与标签，需要 pyarrow
+    PYTHONPATH=src python -m kqr.weather evaluate --shared <slices 的输出> --weather-dir <目录> --catalog-dir <目录> --study study.json --books <盘口标准层> --config evaluation.json --registry <登记目录> --out <报告>    需要 pyarrow
 
-退出码: 0 完成；2 输入不合格，没有产出；3 已产出，但没有任何样本得到分桶概率，证据不足。
+退出码: 0 完成；2 输入不合格，没有产出；3 已产出，但证据不足：没有样本得到分桶概率，或没有足够的同样本结果可比较。
 """
 
 import argparse
@@ -26,6 +27,7 @@ def _synthetic(a) -> int:
         raise sources.InputRejected("输出目录已存在，不覆盖")
     study = synthetic.write(a.out)
     (a.out / "study.json").write_text(json.dumps(study, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    (a.out / "evaluation.json").write_text(json.dumps(synthetic.evaluation(), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(f"已写出合成数据: {a.out}")
     return 0
 
@@ -96,6 +98,7 @@ def _slices(a) -> int:
         tmp.mkdir()
         made = write(tmp / "dataset", m, extractor.features, universe, build(universe, lambda: (extractor, slices.tables(src)), m.snapshot_id), partition_ns=30 * 24 * sources.H, licenses=current)
         found = write_labels(tmp / "labels", *labels.rows(s, src, samples), sources=labels.SOURCES, licenses=current)
+        (tmp / "held.json").write_text(json.dumps(labels.held(s, src, samples), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         permit()  # 两侧写完期间任一来源都可能被撤回，到位之前全部重新核对
         publish(tmp, out)
     except BaseException as e:
@@ -103,6 +106,30 @@ def _slices(a) -> int:
         raise
     print(json.dumps({"out": str(out), "samples": made["samples"], "slices": made["slices"], "snapshot_id": m.snapshot_id, **found}, ensure_ascii=False))
     return 0 if made["slices"] else 3
+
+
+def _evaluate(a) -> int:
+    from kqr.research.registry import Registry
+    from kqr.weather import evaluate
+
+    s = config.parse(json.loads(a.study.read_text(encoding="utf-8")))
+    plan = evaluate.parse(json.loads(a.config.read_text(encoding="utf-8")), s)
+    out = output.target(a.out, s.environment, [a.weather_dir, *a.catalog_dir, a.shared, *([a.books] if a.books else [])])
+    output.outside_git(a.registry.absolute(), s.environment)
+    books = evaluate.open_books(a.books, s.environment)
+    src = sources.load(a.weather_dir, a.catalog_dir, s, _approvals(s))
+    snapshot, vault = evaluate.opened(a.shared, s, src, None if s.environment == "synthetic" else lambda: _licenses(a.licenses))
+    a.registry.mkdir(parents=True, exist_ok=True)
+    with Registry(a.registry / "registry.sqlite", sealed=a.registry / "sealed") as registry:
+        report, rows = evaluate.run(s, src, vault, plan, registry, books, seed=a.seed, code=output.code_sha256(output.EVALUATION))
+    about = {
+        "schema_version": evaluate.VERSION, "environment": s.environment, "experiment_id": plan.experiment.experiment_id, "params": plan.params, "seed": a.seed, "inputs": src.inputs,
+        "snapshot_id": snapshot, "books_sha256": books.manifest["books_sha256"] if books else None,
+    }  # fmt: skip
+    output.write_evaluation(out, report, rows, about)
+    enough, universe = evaluate.sufficient(report), report["probability"]["universe"]
+    print(json.dumps({"out": str(out), "samples": len(rows), "market_decisions": universe["market_decisions"], "common_scored": universe.get("common_scored", 0), "sufficient": enough}, ensure_ascii=False))
+    return 0 if enough else 3
 
 
 def main(argv=None) -> int:
@@ -129,6 +156,18 @@ def main(argv=None) -> int:
     q.add_argument("--dataset", required=True, type=Path)
     q.add_argument("--sample", required=True)
     q.set_defaults(run=_trace)
+    q = sub.add_parser("evaluate", help="与简单预报、市场中价在同一批样本上比较")
+    q.add_argument("--shared", required=True, type=Path, help="slices 的输出目录")
+    q.add_argument("--study", required=True, type=Path, help="生成它所用的配置")
+    q.add_argument("--licenses", type=Path, help="现行许可登记，真实数据必须给出。拟合属于训练，任一来源不准许即拒绝")
+    q.add_argument("--weather-dir", required=True, type=Path)
+    q.add_argument("--catalog-dir", required=True, type=Path, action="append")
+    q.add_argument("--books", type=Path, help="盘口标准层，由 kqr.book.build 生成。不给出时市场中价一律放弃")
+    q.add_argument("--config", required=True, type=Path)
+    q.add_argument("--registry", required=True, type=Path, help="实验登记目录，不存在则新建。反复运行须用同一个，否则尝试次数会少计")
+    q.add_argument("--out", required=True, type=Path, help="新目录")
+    q.add_argument("--seed", type=int, default=0)
+    q.set_defaults(run=_evaluate)
     a = p.parse_args(argv)
     try:
         return a.run(a)

@@ -64,6 +64,7 @@ class Model:
         self._samples, self._outcomes = known(s for s in samples if s.product == product), known(outcomes)
         if kind == core.SIMPLE:
             self._samples, self._outcomes = [], []
+        self._last: tuple | None = None
         rows = [*self._samples, *self._outcomes]
         self.card = api.ModelCard(
             model_id=f"weather_high/{kind}", model_version=str(core.VERSION), calibration_version="raw", feature_version=feature_version(station, regime, product),
@@ -110,8 +111,12 @@ class Model:
         return len({x.day for x in (*self._samples, *self._outcomes) if 0 < (day - x.day).days <= self._params.window_days})
 
     def _run(self, req: api.PredictionRequest, table: tuple) -> tuple[core.Prediction | core.Absent, core.Features]:
-        f = _features(self._station, self._regime, self._product, req)
-        return core.predict(self._kind, self._params, f, table, self._samples, self._outcomes, self.card.fit_time_ns), f
+        """predict、degrees、used 常对同一请求接连调用，只留最近一次。请求与结果都不可变，模型拟合后也不再改。"""
+        last = self._last
+        if last is None or last[0] is not req:
+            f = _features(self._station, self._regime, self._product, req)
+            last = self._last = req, (core.predict(self._kind, self._params, f, table, self._samples, self._outcomes, self.card.fit_time_ns), f)
+        return last[1]
 
 
 def _features(station: Station, regime: str, product: str, req: api.PredictionRequest) -> core.Features:
