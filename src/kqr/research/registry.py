@@ -42,6 +42,14 @@ class Scored:
     evidence: Mapping[str, str]
 
 
+@dataclass(frozen=True)
+class Opening:
+    """开发集在哪个登记库、哪条记录下开放，当时封着哪些时段。"""
+
+    record: str  # 开放记录的链上摘要
+    sealed: tuple[tuple[int, int], ...]
+
+
 class Registry:
     def __init__(self, path: Path, *, sealed: Path, clock: Callable[[], int] = time.time_ns):
         self._sealed, self._clock = Path(sealed), clock
@@ -113,24 +121,41 @@ class Registry:
 
     # ---- 开发集 ----
 
-    def open_dev(self, experiment_id: str) -> tuple[tuple[int, int], ...]:
-        """记下该实验的滚动时段将作开发集导出，返回其中不得读取的时段：同一环境同一系列上全部已登记实验的盲测段。
+    def open_dev(self, experiment_id: str) -> "Opening":
+        """记下该实验的滚动时段将作开发集导出，返回这条记录的身份，与其中不得读取的时段：同一环境同一系列上全部已登记实验的盲测段。
 
         此后登记的实验，盲测段不得落在已经导出过的时段内。
         """
         with self._write():
             e = self.experiment(experiment_id)
-            others = [x for x in map(Experiment.from_dict, self._bodies("experiment")) if x.scope.environment == e.scope.environment and set(x.scope.series) & set(e.scope.series)]
-            sealed = sorted({(x.split.blind_start_ns, x.split.blind_end_ns) for x in others})
+            sealed = self._blinds(e)
             if self._get("dev_open", experiment_id) is None:
                 self._append("dev_open", experiment_id, {"environment": e.scope.environment, "series": list(e.scope.series), "start_ns": e.split.start_ns, "end_ns": e.split.blind_start_ns, "sealed": [list(x) for x in sealed]})
-            return tuple(sealed)
+            return Opening(self._opened(experiment_id), sealed)
 
-    def begin_dev(self, experiment_id: str, protocol_digest: str) -> int:
-        """一批描述性运行开始。逐轮的运行另行登记，这里记整批是否得出了报告。"""
+    def begin_dev(self, experiment_id: str, protocol_digest: str, opening: "Opening") -> int:
+        """一批描述性运行开始。逐轮的运行另行登记，这里记整批是否得出了报告。
+
+        开发集须是在本库开放的，封存范围也没有在它之外增加。别的库不知道哪些时段已经看过，也可能另有盲测段，不能代为登记。
+        """
         with self._write():
-            self.experiment(experiment_id)
-            return self._append("dev_begin", str(len(self._bodies("dev_begin"))), {"experiment_id": experiment_id, "protocol_digest": protocol_digest})
+            e, body = self.experiment(experiment_id), self._get("dev_open", experiment_id)
+            if body is None or self._opened(experiment_id) != opening.record:
+                raise ValueError("开发集不是在这个登记库里开放的，不能在此运行；请用冻结时的登记库，或在本库重新冻结")
+            now = self._blinds(e)
+            if not set(opening.sealed) <= set(now) or any(_exposed(body | {"sealed": opening.sealed}, *w) for w in now):
+                raise ValueError("登记库现有的盲测段与冻结时的封存范围不符，不能运行")
+            return self._append("dev_begin", str(len(self._bodies("dev_begin"))), {"experiment_id": experiment_id, "protocol_digest": protocol_digest, "opening": opening.record})
+
+    def _blinds(self, e: Experiment) -> tuple[tuple[int, int], ...]:
+        """同一环境、同一系列上全部已登记实验的盲测段。"""
+        others = [x for x in map(Experiment.from_dict, self._bodies("experiment")) if x.scope.environment == e.scope.environment and set(x.scope.series) & set(e.scope.series)]
+        return tuple(sorted({(x.split.blind_start_ns, x.split.blind_end_ns) for x in others}))
+
+    def _opened(self, experiment_id: str) -> str | None:
+        """开放记录在日志中的链上摘要。它含此前全部记录与写入时刻，所以认得出是哪个库的哪一条。"""
+        row = self._db.execute("SELECT chain FROM log WHERE kind='dev_open' AND key=?", (experiment_id,)).fetchone()
+        return row[0] if row else None
 
     def finish_dev(self, batch: int, attempts: Sequence[int], *, report_sha256: str | None = None, failure: str | None = None) -> None:
         if (report_sha256 is None) == (not failure):
