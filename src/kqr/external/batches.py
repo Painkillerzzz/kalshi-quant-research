@@ -6,6 +6,7 @@
 
 import re
 from dataclasses import dataclass
+from functools import cached_property
 
 from kqr.core.canonical import digest
 
@@ -26,6 +27,8 @@ class Input:
             raise ValueError("对象路径不合法")
         if self.byte_range and not 0 <= self.byte_range[0] <= self.byte_range[1]:
             raise ValueError("字节范围不合法")
+        if self.byte_range:
+            object.__setattr__(self, "byte_range", tuple(self.byte_range))
 
     def as_dict(self) -> dict:
         return {"name": self.name, "path": self.path, "format": self.format, "byte_range": list(self.byte_range) if self.byte_range else None}
@@ -41,6 +44,7 @@ class BatchPlan:
     inputs: tuple[Input, ...]
 
     def __post_init__(self):
+        object.__setattr__(self, "inputs", tuple(self.inputs))  # 摘要只算一次，其后不得再变
         if not self.inputs or not all((self.environment, self.source, self.model, self.horizon, self.run_id)):
             raise ValueError("清单不完整")
         if len({i.name for i in self.inputs}) != len(self.inputs) or len({(i.path, i.byte_range) for i in self.inputs}) != len(self.inputs):
@@ -54,8 +58,9 @@ class BatchPlan:
     def batch(self) -> tuple:
         return (self.environment, self.source, self.model, self.horizon, self.run_id)
 
-    @property
+    @cached_property
     def plan_id(self) -> str:
+        """清单不可变，逐条核对对象时反复用到，只算一次。"""
         return digest(self.as_dict())
 
 

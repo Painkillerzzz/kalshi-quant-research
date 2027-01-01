@@ -21,6 +21,8 @@ from kqr.models.weather_high.inputs import NUMBER, Obs, Run, floor_f, to_f
 HOUR = 3600 * 10**9
 UNSPECIFIED = "unspecified"  # 未声明预报产品，只与同样未声明的样本合用
 EMPIRICAL, ROLLING, NOWCAST = "empirical", "rolling", "nowcast"
+SIMPLE = "simple"  # 无需历史的对照：剩余时段为预报值加固定宽度的正态误差，已观测部分为观测下限加固定的结算误差，两者取大
+SIMPLE_EXCESS = [0, 1]  # 对照所设的结算减观测下限：读数舍入使下限常低一度。另有与学习型模型相同的均匀平滑，因此下限不是硬约束
 VERSION = 1  # 计算方法变化时递增，进入模型编号
 EXCESS = range(-3, 7)  # 结算值减观测最低可能值；超出者计入端点
 RARE_COUNT, RARE_WEIGHT = 0.2, 100  # 异常结算与小数结算的先验：约千分之二，权重相当于一百个站日
@@ -185,6 +187,12 @@ def _run_at(run: Run, t: int) -> float:
 # ---- 训练样本 ----
 
 
+def whole(value: str | None) -> int | None:
+    """最终值原文为整数时的数值，小数与文本为空。"""
+    m = NUMBER.fullmatch(value or "")
+    return int(Decimal(value)) if m and not (m[1] or "").strip("0") else None
+
+
 @dataclass(frozen=True)
 @strict
 class Label:
@@ -207,7 +215,7 @@ class Label:
 
     @property
     def whole(self) -> int | None:
-        return int(Decimal(self.value)) if self.kind == "whole" else None
+        return None if self.scalar else whole(self.value)
 
 
 @dataclass(frozen=True)
@@ -334,12 +342,16 @@ def predict(kind: str, params: Params, f: Features, buckets: tuple[Bucket, ...],
         return Absent("regime_not_registered")
     if kind == NOWCAST and f.phase == "during" and f.error_f is None:
         return Absent("no_current_error")
+    if kind == SIMPLE:
+        samples, outcomes = (), ()
     past = _known(outcomes, params, f, fit_ns)
     seen = [o.excess for o in past if o.excess is not None]
     rows = [] if f.phase == "after" else _known((s for s in samples if (s.product, s.slot_h, s.lead_h) == (f.product, f.slot_h, f.lead_h)), params, f, fit_ns)
     if kind == NOWCAST and f.error_f is not None:
         rows = [s for s in rows if s.error is not None]
-    if len(past) < params.min_samples or (f.phase != "before" and len(seen) < params.min_samples) or (f.phase != "after" and len(rows) < params.min_samples):
+    if kind == SIMPLE:
+        seen = SIMPLE_EXCESS
+    elif len(past) < params.min_samples or (f.phase != "before" and len(seen) < params.min_samples) or (f.phase != "after" and len(rows) < params.min_samples):
         return Absent("insufficient_history")
 
     z = UNIT.inv_cdf((1 + params.confidence) / 2)
@@ -349,7 +361,7 @@ def predict(kind: str, params: Params, f: Features, buckets: tuple[Bucket, ...],
         rest = [None]
     elif kind in (ROLLING, NOWCAST):
         rest = _rolling(params, f, rows, z, _slope(rows, params.shrink) if kind == NOWCAST and f.error_f is not None else 0.0)
-    elif kind == EMPIRICAL:
+    elif kind in (EMPIRICAL, SIMPLE):
         rest = [_empirical(params, f, rows)]
         counts.append(len(rows))
     else:
@@ -360,7 +372,7 @@ def predict(kind: str, params: Params, f: Features, buckets: tuple[Bucket, ...],
     out = []
     for b in buckets:
         each = [_mass(c, b) for c in joint]
-        spread = each + [w for n in counts for w in _wilson(each[0], n, z)]
+        spread = [0.0, 1.0] if kind == SIMPLE else each + [w for n in counts for w in _wilson(each[0], n, z)]  # 没有样本可估误差，区间取全程
         out.append(BucketProbability(b.ticker, *((1 - p_gap - p_abnormal) * x for x in (each[0], min(spread), max(spread)))))
     model_id = digest({"model": f"weather_high/{kind}", "version": VERSION, "params": {k: repr(v) for k, v in asdict(params).items()}})
     history_id = sha256(repr((rows, past)))
