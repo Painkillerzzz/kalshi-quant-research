@@ -26,7 +26,7 @@ from kqr.models.interface import MarketTerms
 SERIES, TASK, DEFINITION = "KXBTC15M", "btc15m", "btc15m-7/1"
 REMAINING_S = (840, 600, 300, 120, 60, 30, 10)
 LENGTH_S = 900
-CLOCK_SLACK_S = 5  # 按可见时刻取逐笔时多取的秒数，容许本地时钟慢于交易所
+CLOCK_SLACK_S = 5  # 容许本地时钟慢于交易所的秒数。逐笔的收到时刻早于成交时刻超过它，覆盖证明作废
 SOURCES = ("book", "contract", "index", "trade")
 
 
@@ -377,7 +377,9 @@ class _Tape:
         fresh = a.ok and a.value is not None and self.t - a.value.proved_ns <= spec.trade_proof_age_s * SECOND
         self.feed: TradeFeed | None = a.value if fresh else None
         self.stamp = stamp_of(a) or contract  # 从未有过证明时，依据是合约已知而没有订阅记录
-        self.trades = view.trades(ticker, since_ns=self.t - width - (spec.trade_proof_age_s + CLOCK_SLACK_S) * SECOND + 1)
+        self.trades = view.trades(ticker)  # 不按收到时刻设下限，否则窗口内的成交可能查不到而被算成零
+        if self.feed and any(x.trade_time_ms * 10**6 >= max(self.feed.proved_ns - width, x.available_at_ns + CLOCK_SLACK_S * SECOND + 1) for x in self.trades):
+            self.feed = None
 
     def values(self) -> tuple[Value, ...]:
         names, width = ("taker_yes", "taker_no", "trade_count", "trade_window_age"), self.spec.trade_window_s * SECOND
@@ -446,10 +448,10 @@ def by_second(facts: Iterable[Fact]) -> dict[int, list[Fact]]:
     return out
 
 
-def label_rows(environment: str, plan: Iterable[Planned], results: Iterable, regime: str = "brti-60s-average") -> tuple[LabelRow, ...]:
+def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQuery, results: Iterable, regime: str = "brti-60s-average") -> tuple[LabelRow, ...]:
     """已公布的终态。尚未结算的不写行，读取方见到的是没有标签，而不是 NO。
 
-    结果须与计划的刻钟和合约都对得上。实际收盘可以早于计划，但须在本刻钟之内。
+    结果须与计划的刻钟和合约都对得上，事件须与公布时可见的合约定义一致。实际收盘可以早于计划，但须在本刻钟之内。
     """
     listed, seen, out = {p.ticker: p for p in checked(plan) if p.ticker}, set(), []
     for r in results:
@@ -465,5 +467,10 @@ def label_rows(environment: str, plan: Iterable[Planned], results: Iterable, reg
             raise ValueError(f"{r.ticker} 的实际收盘不在本刻钟之内")
         if not r.evidence_id or not r.closed_ns <= r.settled_ns <= r.known_at_ns:
             raise ValueError(f"{r.ticker} 的结果缺少证据或时刻倒置")
+        known = contracts.contract_as_of(environment, r.ticker, r.known_at_ns, max_age_ns=None)
+        if not known.ok:
+            raise ValueError(f"{r.ticker} 没有可核对的合约定义: {known.reason}")
+        if r.event_ticker != known.value.definition.event_ticker:
+            raise ValueError(f"{r.ticker} 的结果所属事件与合约定义不符")
         out.append(LabelRow(environment, r.event_ticker, r.ticker, 0, regime, r.result, {"yes": 10_000, "no": 0}[r.result], f"{r.value_e2 // 100}.{r.value_e2 % 100:02d}", r.settled_ns, (r.evidence_id,), r.tier, r.known_at_ns))
     return tuple(out)

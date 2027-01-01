@@ -119,6 +119,29 @@ def test_trade_window_ends_where_the_proof_ends_and_is_visible_no_earlier_than_t
     assert reason(quiet_book, "bid") == "stale" and value(quiet_book, "trade_count") == len(inside)
 
 
+def one_trade(traded, seen, proved, *, known=True):
+    """距收盘 60 秒处，只有一笔非大宗成交、只有一次覆盖证明。时刻都相对决策时刻，单位纳秒。"""
+    t, ticker = CLOSE["normal"] - 60 * SECOND, at("normal", 60).terms[0].ticker
+    k = replace(W.trades[0], trade_id="only", market=ticker, is_block_trade=False, count_e2=100, trade_time_ms=(t + traded) // 10**6, available_at_ns=t + seen)
+    proof = next(f for f in W.feeds if f.entity[2] == ticker)
+    proof = replace(proof, value=x.TradeFeed(t + proved - 90 * SECOND, t + proved), available_at_ns=t)
+    return one("normal", 60, replace(W, trades=(k,), feeds=(proof,) if known else ()))
+
+
+def test_a_trade_on_the_left_edge_is_counted_even_if_the_local_clock_is_slow():
+    """BTC-117-04：证明恰到决策前 30 秒，唯一一笔成交在窗口左端点，本地时钟慢 5 秒，所以收到时刻写成决策前 95 秒。"""
+    s = SECOND
+    assert value(one_trade(-90 * s, -95 * s, -30 * s), "trade_count") == 1
+    assert value(one_trade(-30 * s, -35 * s, -30 * s), "trade_count") == 0  # 右端点不计
+    assert reason(one_trade(-90 * s, -95 * s, -30 * s - 1), "trade_count") == "window_unproven"  # 证明再旧 1 纳秒即过期
+
+
+def test_a_clock_off_by_more_than_allowed_voids_the_proof():
+    """成交不可能在发生之前收到。早过 5 秒说明本地时钟不可信，整段不给统计，不当作没有成交。"""
+    s = one_trade(-90 * SECOND, -95 * SECOND - 1, -30 * SECOND)
+    assert {reason(s, n) for n in FLOW} == {"window_unproven"} and {k.reasons for k in grid(s, "trade_feed").steps} == {("window_unproven",)}
+
+
 def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
     """盘口库按（市场, 决策时刻）答复覆盖证明，见 #136。接上后与登记成事实的同一份证明给出同样的切片，证明作废时写缺失而不是零。"""
 
@@ -160,7 +183,7 @@ def test_shared_store_roundtrip_report_and_labels(tmp_path):
     c = coverage(d)
     assert (c["samples"], c["groups"]) == (84, 12) and c["excluded"] == {"closed_early": 2, "unobserved_listing": 7}
     assert c["features"]["strike"]["strike_pending"] == 1
-    write_labels(tmp_path / "labels", x.label_rows("synthetic", W.plan, W.results))
+    write_labels(tmp_path / "labels", x.label_rows("synthetic", W.plan, W.contracts(), W.results))
     vault = Vault(tmp_path / "labels", d.universe())
     tie, open_ = at("tie", 60).sample.sample_id, at("unsettled", 60).sample.sample_id
     found = vault.scorer(2**62)([tie, open_])
@@ -295,16 +318,39 @@ def test_results_must_match_the_planned_quarter_and_carry_evidence():
     for bad in (replace(r, ticker="OTHER"), replace(r, evidence_id=None), replace(r, known_at_ns=r.settled_ns - 1), replace(r, close_ns=r.close_ns + quarter),
                 replace(r, closed_ns=r.close_ns + 1), replace(r, closed_ns=r.close_ns - quarter), replace(r, closed_ns=r.settled_ns + 1)):  # fmt: skip
         with pytest.raises(ValueError):
-            x.label_rows("synthetic", W.plan, [bad])
+            x.label_rows("synthetic", W.plan, W.contracts(), [bad])
     with pytest.raises(ValueError, match="多份"):
-        x.label_rows("synthetic", W.plan, [r, r])
-    assert early.closed_ns == early.close_ns - 45 * SECOND and len(x.label_rows("synthetic", W.plan, [r, early])) == 2
+        x.label_rows("synthetic", W.plan, W.contracts(), [r, r])
+    assert early.closed_ns == early.close_ns - 45 * SECOND and len(x.label_rows("synthetic", W.plan, W.contracts(), [r, early])) == 2
+
+
+def test_a_result_must_name_the_event_of_its_contract():
+    """BTC-117-05：市场与全部时刻都对、只有事件不对的结果不得写成标签。事件名与市场名本可不同，不能拿两者相比。"""
+    r = next(r for r in W.results if W.scenarios[r.close_ns] == "normal")
+    with pytest.raises(ValueError, match="事件"):
+        x.label_rows("synthetic", W.plan, W.contracts(), [replace(r, event_ticker="OTHER")])
+    named = lambda f: replace(f, value=replace(f.value, definition=replace(f.value.definition, event_ticker="SYN-EVENT"))) if f.entity[2] == r.ticker else f  # noqa: E731
+    w = replace(W, definitions=tuple(named(f) for f in W.definitions))
+    assert x.label_rows("synthetic", w.plan, w.contracts(), [replace(r, event_ticker="SYN-EVENT")])[0].event_ticker == "SYN-EVENT"
+    with pytest.raises(ValueError, match="事件"):
+        x.label_rows("synthetic", w.plan, w.contracts(), [r])
+    with pytest.raises(ValueError, match="定义"):
+        x.label_rows("synthetic", W.plan, replace(W, definitions=()).contracts(), [r])
+
+
+def test_rounding_changes_the_manifest_but_not_the_features():
+    """BTC-117-06：舍入只影响标签，端点决定窗口取哪些秒。"""
+    of = lambda *c: x.Spec(convention=Convention(*c))  # noqa: E731
+    made = lambda s: synthetic.manifest(W, seed=1, commit="test", spec=s)  # noqa: E731
+    down, half = of("down", "close_exclusive"), of("half_up", "close_exclusive")
+    assert x.feature_set(down) == x.feature_set(half) and one("normal", 10, spec=down) == one("normal", 10, spec=half)
+    assert made(down).snapshot_id != made(half).snapshot_id
 
 
 def test_plan_must_name_each_quarter_and_contract_once():
     a, b = W.plan[:2]
     for plan, what in (([a, a], "刻钟"), ([a, replace(b, ticker=a.ticker)], "合约")):
-        for use in (lambda p: x.universe("synthetic", p, W.contracts()), lambda p: x.label_rows("synthetic", p, [])):
+        for use in (lambda p: x.universe("synthetic", p, W.contracts()), lambda p: x.label_rows("synthetic", p, W.contracts(), [])):
             with pytest.raises(ValueError, match=what):
                 use(plan)
     with pytest.raises(ValueError, match="不属于"):  # 定义的收盘在另一个刻钟

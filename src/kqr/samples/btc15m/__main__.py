@@ -53,7 +53,7 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
         raise FileExistsError(f"{out} 已存在，不覆盖")
     w = synthetic.world(**params)
     rows, m = universe(synthetic.ENVIRONMENT, w.plan, w.contracts()), synthetic.manifest(w, seed=params.get("seed", 1), commit=_commit())
-    labels = label_rows(synthetic.ENVIRONMENT, w.plan, w.results)
+    labels = label_rows(synthetic.ENVIRONMENT, w.plan, w.contracts(), w.results)
     tmp = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     tmp.mkdir(parents=True)
     try:
