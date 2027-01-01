@@ -1,6 +1,7 @@
 """混合模块的组合、配置入口与记录重放；真实统计模型经模块后数值不变。全部离线，数据为合成。"""
 
 import json
+import math
 import subprocess
 import sys
 from dataclasses import replace
@@ -243,6 +244,50 @@ def test_清单须与重跑内容一致(saved, field, value):
     (path / "manifest.json").write_text(record._line(manifest | {field: value}), encoding="utf-8")
     with pytest.raises(ValueError, match="清单"):
         record.verify(path, demo.leaves())
+
+
+def moved(path, **kw):
+    """把记录改成出自另一种运行环境。"""
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    (path / "manifest.json").write_text(record._line(manifest | {"environment": manifest["environment"] | kw}), encoding="utf-8")
+
+
+def test_清单写明运行环境(saved):
+    environment = json.loads((saved[0] / "manifest.json").read_text(encoding="utf-8"))["environment"]
+    assert environment == record.environment() and {"python", "system", "machine", "libc", "numpy", "torch"} <= set(environment)
+
+
+def test_环境不同而结果逐字节相同_算重放一致(saved):
+    path, done = saved
+    moved(path, numpy="0.0.1")
+    assert [o.sha256 for o in record.verify(path, demo.leaves())] == [o.sha256 for o in done]
+
+
+def test_环境不同而浮点结果不同_报不可比较(saved):
+    """末位差一也不放宽；环境相同时则说明记录或代码有问题。"""
+    path, _ = saved
+
+    class Nudged:
+        def __init__(self, inner):
+            self._inner, self.spec = inner, inner.spec
+
+        def run(self, inputs, ctx):
+            r = self._inner.run(inputs, ctx)
+            p = dict(r.payload.probabilities)
+            p["yes"], p["no"] = math.nextafter(p["yes"], 1), math.nextafter(p["no"], 0)
+            return replace(r, payload=replace(r.payload, probabilities=p))
+
+    def other():
+        found = Registry()
+        for (name, version), factory in demo.leaves()._items.items():
+            found.add(name, version, (lambda params, f=factory: Nudged(f(params))) if name == "mean_probability" else factory)
+        return found
+
+    with pytest.raises(ValueError, match="与记录不同$"):
+        record.verify(path, other())
+    moved(path, numpy="0.0.1")
+    with pytest.raises(ValueError, match="不可比较.*numpy"):
+        record.verify(path, other())
 
 
 def test_删去整次执行即报错(saved):
