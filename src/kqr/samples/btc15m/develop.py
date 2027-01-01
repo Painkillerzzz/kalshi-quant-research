@@ -132,13 +132,25 @@ def shared_scope(universe: Sequence[Sample], split) -> list[Sample]:
     return [replace(s, request=None, excluded="settlement_tail") if s.request and tail(s) else s for s in universe]
 
 
+def released(dev: DevSet, universe: Sequence[Sample], world: World) -> World:
+    """开发端能看的合成环境：只留测试段内已取用的合约、且在盲测段开始之前可知的结算，其余抹去结果、结算值、结算时刻与证据。
+
+    world 与标签库由可信的一方整份生成；对账与回放只经这里取用。取舍只看合约身份与可知时刻，不读被抹去的内容，那些内容因此也影响不了运行成败。
+    """
+    limit, tests = min(low for low, _ in dev.opening.sealed), [f.test for f in folds(dev.experiment.split)]
+    ours = {s.tickers[0] for s in universe if s.tickers and s.sample_id in dev.samples and any(t.start_ns <= s.decision_time_ns < t.end_ns for t in tests)}
+    shown = lambda r: r.ticker in ours and r.known_at_ns is not None and r.known_at_ns < limit  # noqa: E731
+    return replace(world, results=tuple(r if shown(r) else synthetic.OfficialResult(r.close_ns, r.event_ticker, r.ticker, None, None, None, r.known_at_ns, None, r.closed_ns, r.tier) for r in world.results))
+
+
 def settlements(dev: DevSet, vault: Vault, universe: Sequence[Sample], world: World) -> list[dict]:
     """逐份核对测试段内合约的结算：评分读到的标签，与回放将要送达的结果、赔付、时刻与证据须完全相同。
 
     各比两次：回放结束时，以及评分所用的截止时（盲测段开始之前）。回放结束后才可知的，账本里是未结持仓，评分则用得上，在此列明。
-    开发集没有取用的合约不读标签，只要求回放在本段内也得不到它的结果。
+    开发集没有取用的合约既不读标签也不读结果，只要求它在本段内不可知。
     """
-    limit = min(low for low, _ in dev.opening.sealed)
+    limit, world = min(low for low, _ in dev.opening.sealed), released(dev, universe, world)
+    known_at = {r.ticker: r.known_at_ns for r in world.results}
     given = {r.ticker: r for r in label_rows(synthetic.ENVIRONMENT, world.plan, world.contracts(), world.results)}
     closed, contracts, out = {r.ticker: r.closed_ns for r in world.results}, world.contracts(), []
     for f in folds(dev.experiment.split):
@@ -152,7 +164,7 @@ def settlements(dev: DevSet, vault: Vault, universe: Sequence[Sample], world: Wo
                 if scored != (r := replayed(by)):
                     a, b = (asdict(x) if x else {} for x in (scored, r))
                     raise ValueError(f"{ticker} 的评分标签与回放结算不一致: {sorted(k for k in a | b if a.get(k) != b.get(k))}")
-            if not opened and replayed(end):
+            if not opened and (at := known_at.get(ticker)) is not None and at < end:
                 raise ValueError(f"{ticker} 的结算不一致: 开发集没有取用，回放却在本段内得到结果")
             known = contracts.contract_as_of(synthetic.ENVIRONMENT, ticker, end - 1, max_age_ns=None)
             if not known.ok or known.value.definition.close_time_ns != closed.get(ticker):
@@ -268,7 +280,7 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
             basis = json.dumps(settled, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
             (own / "settlements.json").write_text(basis, encoding="utf-8")
             book, held = dict(manifest["inputs"])["books"], {"settlements_sha256": sha256(basis)}
-            execution = desk.run(registry, trading, world, tables(dev, universe, fitted, record), book_sha256=book, seed=seed, code_commit=commit, basis=held)
+            execution = desk.run(registry, trading, released(dev, universe, world), tables(dev, universe, fitted, record), book_sha256=book, seed=seed, code_commit=commit, basis=held)
             execution |= held | {"settlements": dict(sorted(Counter(r["status"] for r in settled).items())), "scope": scope(dev, universe, settled, record), "code_commit": commit, "dataset_commit": built}
             (own / "execution.json").write_text(json.dumps(execution | {"dataset_sha256": d.manifest["dataset_sha256"], "registry_head": registry.head()}, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     record.sort(key=lambda r: (r["fold"], r["model"], r["sample_id"]))

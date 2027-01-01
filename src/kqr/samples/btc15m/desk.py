@@ -131,7 +131,7 @@ def signals(rows: Sequence[Sample], answers: Mapping[str, object]) -> dict[int, 
 
 
 def events(w: World, start_ns: int, end_ns: int) -> list[Event]:
-    """合成盘口、收盘与结算写成回放事件。开始之前与结束之后的一概不取。"""
+    """合成盘口、收盘与结算写成回放事件。开始之前与结束之后的一概不取，也不读其中的结果。"""
     out, seq = [], Counter()
 
     def add(stream, kind, ticker, at, seen, evidence, payload=None):
@@ -146,7 +146,7 @@ def events(w: World, start_ns: int, end_ns: int) -> list[Event]:
         add(f"rules-{f.entity[2]}", Kind.MARKET_RULES, f.entity[2], f.available_at_ns, f.available_at_ns, f.evidence_id)
     for r in w.results:
         add(f"life-{r.ticker}", Kind.MARKET_CLOSE, r.ticker, r.closed_ns, r.closed_ns, f"close-{r.ticker}")
-        if r.result:
+        if r.known_at_ns is not None and start_ns <= r.known_at_ns < end_ns and r.result:
             add(f"life-{r.ticker}", Kind.RESULT, r.ticker, r.settled_ns, r.known_at_ns, r.evidence_id, Determination(ENVIRONMENT, r.ticker, 0, PAYS_E4[r.result], r.settled_ns, r.evidence_id))
             add(f"life-{r.ticker}", Kind.FUNDS_AVAILABLE, r.ticker, r.known_at_ns, r.known_at_ns, f"{r.evidence_id}-paid", SettlementPaid(ENVIRONMENT, r.ticker, 0, r.known_at_ns, f"{r.evidence_id}-paid"))
     return out

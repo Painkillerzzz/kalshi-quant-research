@@ -206,17 +206,93 @@ def test_a_settlement_learned_after_the_replay_ends_is_reconciled_not_refused(do
     w, test = synthetic.world(**WORLD), first_test(done[0])
     late = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
     w = replace(w, results=tuple(replace(r, known_at_ns=test.end_ns + SECOND) if r is late else r for r in w.results))
-    data = relabelled(done[0], tmp_path, w, lambda r: r)
-    d = Dataset(data / "dataset")
-    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as registry:
-        e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
-        registry.register(e)
-        universe = develop.samples(d)
-        vault = Vault(data / "labels", d.universe())
-        rows = develop.settlements(freeze(registry, e.experiment_id, universe, vault), vault, universe, w)
+    rows = reconciled(done[0], tmp_path, w)
     status = {r["ticker"]: r["status"] for r in rows}
     assert status[late.ticker] == "settled_after_replay" and Counter(status.values()) == {"settled_in_replay": 7, "settled_after_replay": 1, "unsettled": 4}
     assert {r["result"] for r in rows if r["status"] == "unsettled"} == {None}
+
+
+class Sealed(synthetic.OfficialResult):
+    """未开放的记录：身份与时刻可看，结果、结算值与证据一碰即失败。"""
+
+    def __getattribute__(self, name):
+        if name in ("result", "value_e2", "evidence_id", "settled_ns"):
+            raise AssertionError(f"开发端读取了未开放记录的 {name}")
+        return super().__getattribute__(name)
+
+
+def outside_tests(root, w):
+    """不在任何一轮测试段内的合约：训练、验证、隔离与盲测。"""
+    m = Dataset(root / "data/dataset").manifest["manifest"]
+    tests = [f.test for f in develop.folds(develop.synthetic_experiment(develop.split(m["start_ns"] + 900 * SECOND, 14), 1).split)]
+    return [r for r in w.results if not any(t.start_ns < r.close_ns <= t.end_ns for t in tests)]
+
+
+def test_results_outside_the_test_segments_are_never_opened(done, tmp_path, monkeypatch):
+    """BTC-153-04：把测试段以外（含整个盲测段）的结算换成一碰即失败的记录，开发端照常完成，全部输出与原来逐项相同。"""
+    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+    root, _, _ = done
+    w = synthetic.world(**WORLD)
+    shut = {r.ticker for r in outside_tests(root, w)}
+    assert len([r for r in w.results if r.ticker in shut and r.result and r.close_ns > w.plan[-8].close_ns - 1]) == 4  # 盲测两天各两份正常结算
+    sealed = replace(w, results=tuple(Sealed(*vars(r).values()) if r.ticker in shut else r for r in w.results))
+    develop.run(root / "data", tmp_path / "out", world=sealed)
+    for name in ("predictions.parquet", "settlements.json"):
+        assert (tmp_path / "out/scorer" / name).read_bytes() == (root / "out/scorer" / name).read_bytes()
+    a, b = ([json.loads((p / "scorer" / n).read_text()) for n in ("report.json", "execution.json")] for p in (tmp_path / "out", root / "out"))
+    for x in (*a, *b):
+        x.pop("registry_head", None)  # 登记时刻不同
+        x.pop("devset_report_sha256", None)  # 原文含登记库末行
+    assert a == b
+
+
+def reconciled(root, out, w, labels=None):
+    """对账的逐份结果。labels 为评分端所用的环境，缺省与回放相同。"""
+    data = relabelled(root, out, labels or w, lambda r: r)
+    d = Dataset(data / "dataset")
+    with Registry(out / "r.sqlite", sealed=out / "sealed") as registry:
+        e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
+        registry.register(e)
+        universe, vault = develop.samples(d), Vault(data / "labels", d.universe())
+        return develop.settlements(freeze(registry, e.experiment_id, universe, vault), vault, universe, w)
+
+
+def changed(w, one, **kw):
+    return replace(w, results=tuple(replace(r, **kw) if r is one else r for r in w.results))
+
+
+@pytest.mark.parametrize("bad", [{"evidence_id": None}, {"result": "maybe"}, {"value_e2": 1}, {"settled_ns": 0}])
+def test_a_broken_sealed_result_cannot_change_the_reconciliation(done, tmp_path, bad):
+    w = synthetic.world(**WORLD)
+    one = next(r for r in reversed(w.results) if r.result)  # 第 14 天
+    rows = reconciled(done[0], tmp_path, changed(w, one, **bad), labels=w)
+    assert rows == json.loads((done[0] / "out/scorer/settlements.json").read_text())
+
+
+@pytest.mark.parametrize(("edge", "offset", "status"), [
+    ("replay_end", -1, "settled_in_replay"), ("replay_end", 0, "settled_after_replay"), ("replay_end", 1, "settled_after_replay"),
+    ("blind_start", -1, "settled_after_replay"), ("blind_start", 0, "not_opened"), ("blind_start", 1, "not_opened"),
+])  # fmt: skip
+def test_what_may_be_opened_turns_exactly_at_the_cutoffs(done, tmp_path, edge, offset, status):
+    """可知时刻在截止前 1 纳秒的照常核对，恰在截止及以后的不打开。打开与否都由时刻决定，所以能打开的矛盾仍须拒绝，不能打开的改了也无影响。"""
+    w, test = synthetic.world(**WORLD), first_test(done[0])
+    at = {"replay_end": test.end_ns, "blind_start": develop.split(w.plan[0].close_ns, 14)["blind_start_ns"]}[edge] + offset
+    one = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
+    w = changed(w, one, known_at_ns=at)
+    (one,) = (r for r in w.results if r.ticker == one.ticker)
+    assert {r["ticker"]: r["status"] for r in reconciled(done[0], tmp_path / "same", w)}[one.ticker] == status
+    bad = changed(w, one, value_e2=one.value_e2 + 1)
+    if status == "not_opened":
+        assert reconciled(done[0], tmp_path / "bad", bad, labels=w) == reconciled(done[0], tmp_path / "again", w)
+    else:
+        with pytest.raises(ValueError, match=f"{one.ticker}.*结算不一致"):
+            reconciled(done[0], tmp_path / "bad", bad, labels=w)
+
+
+def test_replay_events_only_open_results_known_within_the_segment(done):
+    w, test = synthetic.world(**WORLD), first_test(done[0])
+    later = replace(w, results=tuple(r if r.known_at_ns is None or test.start_ns <= r.known_at_ns < test.end_ns else Sealed(*vars(r).values()) for r in w.results))
+    assert desk.events(later, test.start_ns, test.end_ns) == desk.events(w, test.start_ns, test.end_ns)
 
 
 def test_settlement_basis_is_kept_with_the_execution_report(done):
