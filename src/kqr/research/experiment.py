@@ -26,12 +26,13 @@ SINGLE_STRESS = ("latency_x2", "visible_size_half", "worse_one_tick")
 JOINT_STRESS = "joint"
 LOWER_BOUND = "net_daily_mean_lower_e6"  # 日净收益均值的分块置信下界，已按尝试次数校正
 STRESS_LOSS = "worst_loss_e6"
+COVERAGE = "coverage"  # 双方都打分的市场决策数除以预测全集
 # 指标的好坏方向：1 越大越好，-1 越小越好。晋级条件须朝好的方向，否决条件须朝坏的方向
 DIRECTIONS = {
     LOWER_BOUND: 1, STRESS_LOSS: -1,
     "net_total_e6": 1, "net_daily_mean_e6": 1, "worst_day_e6": 1, "max_drawdown_e6": -1,
     "fill_rate": 1, "return_on_occupied_capital": 1, "top_group_share": -1, "net_without_top_group_e6": 1,
-    "brier": -1, "log_loss": -1, "coverage": 1, "effective_blocks": 1,
+    "brier": -1, "log_loss": -1, COVERAGE: 1, "effective_blocks": 1,
 }  # fmt: skip
 RELATIVE = ("brier_minus_", "log_loss_minus_")  # 后接基准名，越小越好
 PHASES = ("train", "validation", "test", "blind")
@@ -263,6 +264,10 @@ class Experiment:
             raise ValueError("交易实验须事先给出样本量")
         if self.loss_budget_e6 is None or self.loss_budget_e6 <= 0:
             raise ValueError("交易实验须预设损失预算")
+        covered = {c.scenario: c for c in self.criteria if c.metric == COVERAGE}
+        for scenario in dict.fromkeys(c.scenario for c in self.criteria if c.metric.startswith(RELATIVE)):
+            if scenario not in covered or not 0 < number(covered[scenario].threshold) <= 1:
+                raise ValueError(f"{scenario} 情景设了相对预测标准，须同时预设大于 0 且不超过 1 的 {COVERAGE} 门槛，否则放弃难题没有代价")
         if self.scope.exploratory:
             return
         for scenario in (BASE, *SINGLE_STRESS):
@@ -298,9 +303,14 @@ def evidence_names(experiment: Experiment, scenario: str) -> tuple[str, ...]:
     if experiment.kind != "trading":
         return ()
     run = "ledger_digest", "input_digest", "manifest_sha256", "trace_sha256"
+    names = rivals(experiment, scenario)
+    return (*run, *(f"no_trade:{k}" for k in run), *(("forecast_universe", *(f"forecast:{n}" for n in ("model", *names))) if names else ()))
+
+
+def rivals(experiment: Experiment, scenario: str) -> tuple[str, ...]:
+    """该情景的相对预测标准所比较的基准。"""
     relative = [c.metric for c in experiment.criteria if c.scenario == scenario and c.metric.startswith(RELATIVE)]
-    rivals = dict.fromkeys(m.removeprefix(next(p for p in RELATIVE if m.startswith(p))) for m in relative)
-    return (*run, *(f"no_trade:{k}" for k in run), *(f"forecast:{n}" for n in (("model", *rivals) if rivals else ())))
+    return tuple(dict.fromkeys(m.removeprefix(next(p for p in RELATIVE if m.startswith(p))) for m in relative))
 
 
 def missing_evidence(experiment: Experiment, scenario: str, found: Mapping[str, str | None]) -> tuple[str, ...]:

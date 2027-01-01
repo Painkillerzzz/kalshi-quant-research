@@ -10,7 +10,7 @@
 同源核对接入之前只接受合成环境。
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 
 from kqr.catalog.types import FeeQuery
@@ -20,13 +20,15 @@ from kqr.ledger.types import FillBooking, MarketRef, Reserve
 from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.record import plain
-from kqr.research.experiment import BASE, RELATIVE, Trial, evidence_names, required_scenarios
+from kqr.research.experiment import BASE, COVERAGE, RELATIVE, Trial, required_scenarios, rivals
 from kqr.research.export import Source, export_run
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
 from kqr.research.splits import Window, folds
+from kqr.research.stats import TooFewBlocks
 from kqr.research.stress import Stress
 from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
+from kqr.research.universe import Case, check_answers, check_replay, fixed
 from kqr.research.verdict import Verdict
 from kqr.sim.taker import FillModel
 
@@ -79,17 +81,21 @@ class Protocol:
     extra_scenarios: tuple[str, ...] = ()  # 登记标准之外另跑的压力情景，只供诊断
     tie_policy: TiePolicy = TiePolicy.ADVERSE_FIRST
     settlement_tail_ns: int = 0  # 时段末尾只等结算、不再决策的时长
+    universe: Callable[[range, int], Iterable[Case]] | None = None  # 由决策时刻与评估终点给出预测全集；设了相对预测标准时必填
+    universe_id: str | None = None  # universe 的名称与版本，写入摘要
 
     def __post_init__(self):
         if type(self.opening_cash_e6) is not int or self.opening_cash_e6 <= 0 or not self.group_rule:
             raise ValueError("期初资金须为正整数，并写明分组规则")
         if type(self.settlement_tail_ns) is not int or self.settlement_tail_ns < 0:
             raise ValueError("只等结算的时长须为非负整数")
+        if (self.universe is None) != (not self.universe_id):
+            raise ValueError("预测全集须连同名称与版本一起给出")
 
     @property
     def digest(self) -> str:
         """口径的身份。加跑的情景只供诊断，不改变任何登记情景的结果，不计入；输入数据的版本另写在每次运行的摘要里。"""
-        return digest({"opening_cash_e6": self.opening_cash_e6, "max_quote_age_ns": self.max_quote_age_ns, "group_rule": self.group_rule, "tie_policy": str(self.tie_policy), "settlement_tail_ns": self.settlement_tail_ns})
+        return digest({"opening_cash_e6": self.opening_cash_e6, "max_quote_age_ns": self.max_quote_age_ns, "group_rule": self.group_rule, "tie_policy": str(self.tie_policy), "settlement_tail_ns": self.settlement_tail_ns, "universe_id": self.universe_id})
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,7 @@ class _Cell:
     metrics: dict[str, str]
     evidence: dict[str, str]
     manifest: dict
+    universe: str
 
 
 class OutOfSample:
@@ -118,6 +125,8 @@ class OutOfSample:
         c = e.costs
         if not c.decision_latency_ns + c.order_latency_ns + c.report_latency_ns:
             raise ValueError("登记的延迟全为零，延迟加倍没有意义")
+        if protocol.universe is None and any(rivals(e, s) for s in required_scenarios(e)):
+            raise ValueError("设了相对预测标准，评估口径须给出预测全集")
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol = fees, dict(inputs), protocol
         names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
@@ -150,7 +159,7 @@ class OutOfSample:
                         idle = self._no_trade(window, f.fit_time_ns, params, seed, code_commit)
                     cell = self._run(CANDIDATE, scenario, window, f.fit_time_ns, params, seed, code_commit, self._registry.multiplicity(self._e.family_id))
                     first = first or cell
-                    _same_inputs(first.manifest, cell.manifest, idle.manifest)
+                    _same_inputs(first, cell, idle)
                 except Exception as err:
                     self._registry.finish(attempt, replace(trial, status="failed", failure=f"{type(err).__name__}: {err}"))
                     raise
@@ -166,7 +175,7 @@ class OutOfSample:
             idle = self._no_trade(window, cutoff, params, seed, code_commit)
             cells = {s: self._run(CANDIDATE, s, window, cutoff, params, seed, code_commit, terms.attempts) for s in self._scenarios}
             for cell in cells.values():
-                _same_inputs(cells[BASE].manifest, cell.manifest, idle.manifest)
+                _same_inputs(cells[BASE], cell, idle)
             return {s: Scored(c.metrics, _evidence(c, idle)) for s, c in cells.items()}
 
         return self._registry.blind(self._trial("blind", None, BASE, params, seed, code_commit, window, cutoff), run)
@@ -209,6 +218,8 @@ class OutOfSample:
         # 交给 launch 的一份用后即弃，此后只用运行前另行生成的一份，前者被改写也不影响核对
         given, setup = (self._setup(role, scenario, window, cutoff, params, seed, code_commit) for _ in range(2))
         fees = given.fees
+        cases = self._universe(setup) if role == CANDIDATE else ()
+        universe = digest(_flat(cases))
         done = self._launch(given)
         run = export_run(
             done.book, done.facts, done.source, start_ns=window.start_ns, end_ns=window.end_ns, group_of=p.group_of, max_quote_age_ns=p.max_quote_age_ns,
@@ -222,10 +233,10 @@ class OutOfSample:
         result = done.source.result
         evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if role == CANDIDATE:
-            found |= self._forecasts(setup, done, attempts)
-            names = [n.removeprefix("forecast:") for n in evidence_names(e, scenario) if n.startswith("forecast:")]
-            evidence |= {f"forecast:{n}": digest(_flat(done.forecasts[n])) for n in names}
-        return _Cell(report, found, evidence, result.manifest)
+            found |= self._forecasts(setup, done, cases, attempts)
+            if names := rivals(e, scenario):
+                evidence |= {"forecast_universe": universe} | {f"forecast:{n}": digest(_flat(done.forecasts[n])) for n in ("model", *names)}
+        return _Cell(report, found, evidence, result.manifest, universe)
 
     def _check(self, setup: Setup, fees: FeeQuery, done: Completed) -> None:
         source, c = done.source, done.source.config
@@ -264,23 +275,42 @@ class OutOfSample:
         if other := used - {self._scenarios[setup.scenario].fee_version(x) for x in self._e.costs.fee_version_ids}:
             raise ValueError(f"使用了登记之外的费率版本: {sorted(other)}")
 
-    def _forecasts(self, setup: Setup, done: Completed, attempts: int) -> dict[str, str]:
-        """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。"""
-        needed = [c.metric for c in self._e.criteria if c.scenario == setup.scenario and c.metric.startswith(RELATIVE)]
-        out = {}
-        for metric in needed:
-            prefix = next(p for p in RELATIVE if metric.startswith(p))
-            name = metric.removeprefix(prefix)
-            if missing := [k for k in ("model", name) if not done.forecasts.get(k)]:
-                raise ValueError(f"标准 {metric} 需要预测，缺少 {missing}")
-            for example, _ in (*done.forecasts["model"], *done.forecasts[name]):
-                times = example.request.decision_time_ns, *(x.available_at_ns for x in example.labels if x.available_at_ns is not None)
-                if example.request.environment != setup.environment or times[0] < setup.start_ns or max(times) >= setup.end_ns:
-                    raise ValueError("预测或标签不在本时段内")
-            c = compare(score(done.forecasts["model"]), score(done.forecasts[name]), self._e.resampling, alpha=float(self._e.power.alpha), attempts=attempts, exploratory=self._e.scope.exploratory)
-            # 只在双方都打分的决策上比较，各自独有的数量一并记下，放弃难题因此可见
-            out |= {metric: text((c.brier_diff if prefix == RELATIVE[0] else c.log_loss_diff).mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
-        return out
+    def _universe(self, setup: Setup) -> tuple[Case, ...]:
+        """设了相对预测标准时，在回放之前取定须作答的全集。每个情景都取一次，以便核对彼此相同。"""
+        if not any(rivals(self._e, s) for s in required_scenarios(self._e)):
+            return ()
+        decisions = range(setup.start_ns, setup.decision_end_ns, setup.step_ns)
+        return fixed(self._protocol.universe(decisions, setup.end_ns), self._e.scope, decisions, setup.end_ns)
+
+    def _forecasts(self, setup: Setup, done: Completed, cases: tuple[Case, ...], attempts: int) -> dict[str, str]:
+        """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。分母为事先取定的全集。"""
+        e, names, out = self._e, rivals(self._e, setup.scenario), {}
+        if not names:
+            return out
+        check_replay(cases, done.source.events, range(setup.start_ns, setup.decision_end_ns, setup.step_ns))
+        for side in ("model", *names):
+            check_answers(cases, side, setup.environment, done.forecasts.get(side) or ())
+        total = sum(len(c.markets) for c in cases)
+        out |= {"coverage:total": str(total), "coverage:excluded": str(sum(len(c.markets) for c in cases if c.excluded is not None)),
+                "coverage:unsettled": str(sum(len(c.markets) for c in cases if c.excluded is None and not c.labels))}  # fmt: skip
+        if not any(c.answerable for c in cases):
+            return out | {COVERAGE: "0"}
+        scores = {side: score(done.forecasts[side]) for side in ("model", *names)}
+        out |= {f"coverage:{side}": text(len(s.rows) / total) for side, s in scores.items()}
+        shared = []
+        for name in names:
+            both = {(r.ticker, r.decision_time_ns) for r in scores["model"].rows} & {(r.ticker, r.decision_time_ns) for r in scores[name].rows}
+            shared.append(len(both))
+            if not both:
+                continue
+            try:
+                c = compare(scores["model"], scores[name], e.resampling, alpha=float(e.power.alpha), attempts=attempts, exploratory=e.scope.exploratory)
+            except TooFewBlocks:
+                continue  # 可比的决策太少：不给分差即证据不足，覆盖率门槛仍然有效
+            for metric, diff in zip((p + name for p in RELATIVE), (c.brier_diff, c.log_loss_diff), strict=True):
+                # 只在双方都打分的决策上比较，各自独有的数量一并记下
+                out |= {metric: text(diff.mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
+        return out | {COVERAGE: text(min(shared) / total)}
 
 
 def _evidence(cell: _Cell, idle: _Cell) -> dict[str, str]:
@@ -307,11 +337,13 @@ def _never() -> dict:
     return {"id": NeverTrade.strategy_id, "version": NeverTrade.version, "config": plain(NeverTrade.config)}
 
 
-def _same_inputs(first: dict, cell: dict, idle: dict) -> None:
+def _same_inputs(first: _Cell, cell: _Cell, idle: _Cell) -> None:
     """情景之间只许延迟与撮合不同（两者已各自与设定核对），与永不交易的对照只许策略不同。"""
+    if first.universe != cell.universe:
+        raise ValueError("情景之间的预测全集不同")
     model = set(FillModel.__dataclass_fields__)
     rest = lambda m, *skip: {k: v for k, v in m.items() if k not in skip} | {"venue": {**m["venue"], "config": {k: v for k, v in m["venue"]["config"].items() if k not in model}}}  # noqa: E731
     for a, b, skip in ((first, cell, ("latency",)), (first, idle, ("latency", "strategy"))):
-        x, y = rest(a, *skip), rest(b, *skip)
+        x, y = rest(a.manifest, *skip), rest(b.manifest, *skip)
         if wrong := sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k)):
             raise ValueError(f"情景或对照之间除规定的设定外还有不同: {wrong}")

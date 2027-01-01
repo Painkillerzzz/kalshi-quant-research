@@ -28,6 +28,10 @@ def holm(p_values: Sequence[float]) -> list[float]:
     return out
 
 
+class TooFewBlocks(ValueError):
+    """样本不足两块，算不出区间。"""
+
+
 @dataclass(frozen=True)
 class Interval:
     mean: float
@@ -49,7 +53,7 @@ def mean_interval(num: Sequence[float], den: Sequence[float] | None = None, *, b
     den = [1.0] * n if den is None else den
     blocks = math.ceil(n / block)
     if len(den) != n or n < 2 * block or blocks < 2:
-        raise ValueError("至少需要两块样本，且分子分母等长")
+        raise TooFewBlocks("至少需要两块样本，且分子分母等长")
     if min(den) < 0 or sum(den) <= 0 or not 0 < alpha < 1 or attempts < 1:
         raise ValueError("分母、显著性水平或尝试次数不合法")
     level = alpha / attempts

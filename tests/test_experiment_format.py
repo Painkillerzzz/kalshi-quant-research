@@ -97,6 +97,16 @@ def test_forecast_only_experiment_needs_no_costs_but_cannot_promote():
         Experiment.from_dict(row)
 
 
+@pytest.mark.parametrize("change", [lambda c: c.pop(), lambda c: c[-1].update(threshold="0"), lambda c: c[-1].update(threshold="1.1"), lambda c: c[-1].update(scenario="joint")])
+def test_a_relative_forecast_criterion_needs_a_coverage_threshold(change):
+    """G5-EVAL-21：没有覆盖率门槛，放弃难题就没有代价。"""
+    row = trading()
+    assert row["criteria"][-1]["metric"] == "coverage"
+    change(row["criteria"])
+    with pytest.raises(ValueError, match="coverage"):
+        Experiment.from_dict(row)
+
+
 def test_completed_trading_trial_must_cite_the_ledger():
     row = copy.deepcopy(rows()["trials"][0])
     assert row["status"] == "completed"

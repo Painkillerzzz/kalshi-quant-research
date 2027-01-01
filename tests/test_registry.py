@@ -21,7 +21,7 @@ from kqr.research.verdict import Terms, judge
 EXAMPLE = Path(__file__).resolve().parents[1] / "research/examples/experiments.synthetic.json"
 ROWS = json.loads(EXAMPLE.read_text(encoding="utf-8"))
 PASSING = {
-    "base": {"net_daily_mean_lower_e6": "10", "brier_minus_market_mid": "-0.01", "effective_blocks": "500"},
+    "base": {"net_daily_mean_lower_e6": "10", "brier_minus_market_mid": "-0.01", "coverage": "0.95", "effective_blocks": "500"},
     "latency_x2": {"net_daily_mean_lower_e6": "5"},
     "visible_size_half": {"net_daily_mean_lower_e6": "5"},
     "worse_one_tick": {"net_daily_mean_lower_e6": "1"},

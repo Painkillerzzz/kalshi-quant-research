@@ -81,7 +81,7 @@ def ledger(e, mean, seed, days=400):
 @pytest.mark.parametrize("edge, outcome", [(2.0, "meets_criteria"), (0.0, "not_met")])
 def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path, edge, outcome):
     row = copy.deepcopy(ROWS["experiments"][0])
-    row["criteria"] = [c for c in row["criteria"] if c["metric"] != "brier_minus_market_mid"] + [{"metric": "net_total_e6", "op": "lt", "threshold": "-1000000000", "effect": "reject", "scenario": "base"}]
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] not in ("brier_minus_market_mid", "coverage")] + [{"metric": "net_total_e6", "op": "lt", "threshold": "-1000000000", "effect": "reject", "scenario": "base"}]
     e = Experiment.from_dict(row)
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as reg:
         reg.register(e)

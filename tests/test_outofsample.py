@@ -9,7 +9,7 @@ import pytest
 from test_trading_export import ENV, FEES, FREE, RULES, D, Fees, H, World
 
 from kqr.ledger.fees import terms_from_version
-from kqr.models.interface import Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
+from kqr.models.interface import Abstention, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
 from kqr.replay.api import Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
@@ -18,6 +18,8 @@ from kqr.research.export import Source
 from kqr.research.outofsample import CANDIDATE, NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.stress import Stress
+from kqr.research.universe import Case
+from kqr.research.verdict import judge
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -372,32 +374,142 @@ def test_the_protocol_is_part_of_every_attempt(registry):
     assert len(seen) == 5
 
 
-def forecast(p, day, market="M"):
-    m = MarketTerms(f"{market}{day}", "sha", "greater", "1", None, "x", day * D + 12 * H, "def", "V1", 0)
-    req = PredictionRequest(ENV, "SYN", f"EV-{market}{day}", (m,), day * D + 2 * H, "f", ())
-    answer = Prediction.answer(req, card=ModelCard("m", "1", "raw", "f", 0), states=(State("yes", p, (m.ticker,)), State("no", 1 - p), State("x", 0.0, abnormal=True)), intervals={m.ticker: (p, p)}, interval_level=None, evidence_ids=())
-    return TrainingExample(req, (Label(m.ticker, "yes", "e", "V1", day * D + 12 * H),), f"EV-{market}{day}"), answer
+def case(day, hour=2, result="yes", series="SYN", excluded=None, close=12):
+    m = MarketTerms(f"M{day}", "sha", "greater", "1", None, "x", day * D + close * H, "def", "V1", 0)
+    labels = (Label(m.ticker, result, "e", "V1", day * D + 12 * H),) if result else ()
+    return Case(series, f"EV-M{day}", (m,), int(day * D + hour * H), f"EV-M{day}", labels, excluded)
+
+
+def cases(times, end):
+    """每天一个市场，1 时起有盘口，12 时出结果，其间每小时一次决策。"""
+    return [case(day, hour) for day in range(times.start // D, end // D) for hour in range(1, 12) if day * D + hour * H in times]
+
+
+def answer(c, p):
+    """p 为空即放弃。"""
+    req = PredictionRequest(ENV, c.series_ticker, c.event_ticker, c.markets, c.decision_time_ns, "f", ())
+    (m,), card = c.markets, ModelCard("m", "1", "raw", "f", 0)
+    given = Abstention.answer(req, "hard") if p is None else Prediction.answer(
+        req, card=card, states=(State("yes", p, (m.ticker,)), State("no", 1 - p), State("x", 0.0, abnormal=True)), intervals={m.ticker: (p, p)}, interval_level=None, evidence_ids=())  # fmt: skip
+    return TrainingExample(req, c.labels, c.group_id), given
+
+
+def both(model=lambda c: 0.8, mid=lambda c: 0.5, keep=lambda c: True, extra=()):
+    def change(setup, parts):
+        asked = [c for c in cases(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if keep(c)] + list(extra)
+        parts["forecasts"] = {"model": [answer(c, model(c)) for c in asked], "market_mid": [answer(c, mid(c)) for c in asked]}
+    return change
+
+
+def rated(**kw):
+    """保留示例中的相对预测标准与覆盖率门槛（低于 0.9 即否决）。"""
+    return experiment(criteria=ROW["criteria"], **kw)
+
+
+def judged(registry, change, universe=cases, e=None, **kw):
+    lab = Lab(change=change)
+    return go(desk(registry, lab, e or rated(), universe=universe, universe_id="all/1", **kw)), lab
 
 
 def test_forecast_criteria_are_scored_from_the_predictions(registry):
-    """0.8 对 0.5，结果为 YES：0.04 − 0.25 = −0.21。"""
-    e = experiment(criteria=ROW["criteria"])
-    days = lambda s: range(s.start_ns // D, s.end_ns // D)  # noqa: E731
-    lab = Lab(change=lambda s, p: p.update(forecasts={"model": [forecast(0.8, d) for d in days(s)] + [forecast(0.8, s.start_ns // D, "X")], "market_mid": [forecast(0.5, d) for d in days(s)]}))
-    out = go(desk(registry, lab, e))
-    assert float(out[0].metrics["brier_minus_market_mid"]) == pytest.approx(-0.21)
-    assert out[0].metrics["brier_minus_market_mid:only_model"] == "1"
+    """0.8 对 0.5，结果为 YES：0.04 − 0.25 = −0.21。两天各 11 次决策。"""
+    out, _ = judged(registry, both())
+    m = out[0].metrics
+    assert float(m["brier_minus_market_mid"]) == pytest.approx(-0.21) and (float(m["coverage"]), m["coverage:total"]) == (1, "22")
+    assert "coverage" not in out[1].metrics  # 只有设了标准的情景打分
     first = finished(registry)[0]["evidence"]
-    lab.change = lambda s, p: p.update(forecasts={"model": [forecast(0.8, d) for d in days(s)], "market_mid": [forecast(0.5, d) for d in days(s)]})
-    go(desk(registry, lab, e))
+    judged(registry, both(mid=lambda c: 0.4))
     again = finished(registry)[10]["evidence"]
-    assert first["forecast:model"] != again["forecast:model"] and first["forecast:market_mid"] == again["forecast:market_mid"]
-    lab.change = lambda s, p: p.update(forecasts={"model": [forecast(0.8, 9)], "market_mid": [forecast(0.5, 9)]})
-    with pytest.raises(ValueError, match="不在本时段"):
-        go(desk(registry, lab, e))
-    lab.change = lambda s, p: None
-    with pytest.raises(ValueError, match="缺少"):
-        go(desk(registry, lab, e))
+    assert first["forecast:model"] == again["forecast:model"] and first["forecast_universe"] == again["forecast_universe"] and first["forecast:market_mid"] != again["forecast:market_mid"]
+    with pytest.raises(ValueError, match="漏答"):
+        judged(registry, lambda s, p: None)
+
+
+@pytest.mark.parametrize("change, match", [
+    (both(extra=[case(8, 3, series="OTHER")]), "重复作答"),
+    (both(keep=lambda c: c.key != ("EV-M8", 8 * D + 3 * H), extra=[case(8, 3, series="OTHER")]), "不符"),
+    (both(extra=[case(8, 0.5)]), "全集之外"),
+    (both(extra=[case(8, 2.5)]), "全集之外"),
+    (both(keep=lambda c: c.decision_time_ns != 8 * D + 3 * H), "漏答"),
+    (both(keep=lambda c: c.event_ticker != "EV-M8"), "漏答"),
+    (both(keep=lambda c: c.decision_time_ns != 8 * D + 3 * H, extra=[case(8, 3, result="no")]), "不符"),
+])  # fmt: skip
+def test_both_sides_answer_exactly_the_universe(registry, change, match):
+    """G5-EVAL-21：双方共同漏掉难例、答别的系列或别的时刻，彼此完全一致也拒绝。"""
+    with pytest.raises(ValueError, match=match):
+        judged(registry, change)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+
+
+def test_answers_inside_the_settlement_tail_are_refused(registry):
+    def change(setup, parts):
+        shorten(D)(setup, parts)
+        both()(setup, parts)
+    out, _ = judged(registry, change, settlement_tail_ns=D)
+    assert out[0].metrics["coverage:total"] == "11"
+
+    def late(setup, parts):
+        shorten(D)(setup, parts)
+        both(extra=[case(setup.decision_end_ns // D)])(setup, parts)
+    with pytest.raises(ValueError, match="全集之外"):
+        judged(registry, late, settlement_tail_ns=D)
+
+
+@pytest.mark.parametrize("hard, coverage, outcome", [(1, 21 / 22, None), (11, 0.5, "rejected"), (22, 0.0, "rejected")])
+def test_honest_abstentions_stay_in_the_denominator(registry, hard, coverage, outcome):
+    """放弃写明原因即可，但计入分母；低于登记的门槛即否决。"""
+    e = rated()
+    skip = lambda c: None if (c.decision_time_ns // D % 2) * 11 + c.decision_time_ns % D // H - 1 < hard else 0.8  # noqa: E731
+    out, _ = judged(registry, both(model=skip, mid=skip), e=e)
+    assert float(out[0].metrics["coverage"]) == pytest.approx(coverage) and ("brier_minus_market_mid" in out[0].metrics) == (hard == 1)  # 只剩一天可比时不给分差
+    assert ("coverage" in str(judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed)) == bool(outcome)
+
+
+@pytest.mark.parametrize("universe, match", [
+    (lambda ts, end: [c for c in cases(ts, end) if c.decision_time_ns != 8 * D + 3 * H], "漏掉了 M8 的 1 个"),
+    (lambda ts, end: [c for c in cases(ts, end) if c.event_ticker != "EV-M8"], "漏掉了 M8 的 11 个"),
+    (lambda ts, end: [replace(c, markets=(replace(c.markets[0], close_time_ns=c.markets[0].close_time_ns - 9 * H),)) for c in cases(ts, end) if c.decision_time_ns % D < 3 * H], "漏掉了 M7"),
+    (lambda ts, end: [*cases(ts, end), case(7, 2.5)], "决策表"),
+    (lambda ts, end: [*cases(ts, end), case(end // D)], "决策表"),
+    (lambda ts, end: [*cases(ts, end), case(7, 2)], "重复列入"),
+    (lambda ts, end: [replace(c, series_ticker="OTHER") for c in cases(ts, end)], "登记之外的系列"),
+    (lambda ts, end: [replace(c, excluded="too hard") for c in cases(ts, end)], "没有登记"),
+    (lambda ts, end: [replace(c, labels=()) for c in cases(ts, end)], "结算不符"),
+    (lambda ts, end: [case(c.decision_time_ns // D, c.decision_time_ns % D // H, result="no") for c in cases(ts, end)], "结算不符"),
+    (lambda ts, end: [], "为空"),
+])  # fmt: skip
+def test_the_universe_itself_is_checked_against_the_registration_and_the_replay(registry, universe, match):
+    def change(setup, parts):
+        asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.answerable]
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+    with pytest.raises(ValueError, match=match):
+        judged(registry, change, universe)
+
+
+def test_registered_exclusions_count_against_coverage(registry):
+    reason = ROW["scope"]["exclusions"][0]
+    hard = lambda c: c.decision_time_ns % D == 3 * H  # noqa: E731
+    out, _ = judged(registry, both(keep=lambda c: not hard(c)), lambda ts, end: [replace(c, excluded=reason) if hard(c) else c for c in cases(ts, end)])
+    assert out[0].metrics["coverage:excluded"] == "2" and float(out[0].metrics["coverage"]) == pytest.approx(20 / 22)
+
+
+def test_the_universe_is_fixed_before_the_run_and_shared_by_every_scenario(registry):
+    with pytest.raises(ValueError, match="全集"):
+        desk(registry, Lab(), rated())
+    with pytest.raises(ValueError, match="版本"):
+        Protocol(CASH, D, None, "x", universe=cases)
+    assert Protocol(CASH, D, None, "x", universe=cases, universe_id="a").digest != Protocol(CASH, D, None, "x", universe=cases, universe_id="b").digest
+    calls = []
+
+    def drifting(times, end):
+        calls.append(end)
+        return [replace(c, group_id=f"{c.group_id}-{len(calls)}") for c in cases(times, end)]
+
+    def change(setup, parts):
+        asked = [replace(c, group_id=f"{c.group_id}-{len(calls)}") for c in cases(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns)]
+        parts["forecasts"] = {k: [answer(c, 0.5) for c in asked] for k in ("model", "market_mid")}
+    with pytest.raises(ValueError, match="全集不同"):
+        judged(registry, change, drifting)
 
 
 def test_only_rolling_phases_run_outside_the_seal(registry):

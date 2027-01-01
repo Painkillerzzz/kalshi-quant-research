@@ -110,6 +110,13 @@
           "threshold": "0",
           "effect": "reject",
           "scenario": "base"
+        },
+        {
+          "metric": "coverage",
+          "op": "lt",
+          "threshold": "0.9",
+          "effect": "reject",
+          "scenario": "base"
         }
       ],
       "resampling": {
@@ -215,7 +222,7 @@
   ],
   "trials": [
     {
-      "experiment_id": "064e50f3e6d49c31f3fb52e05e29a82083ac20a904129d328fb6a6b201edf302",
+      "experiment_id": "bf8462bba6751e31487acc7520c43289f16fff71520a510597edb49192d33a35",
       "params": {
         "lookback": "60",
         "min_edge_e4": "100"
@@ -237,6 +244,7 @@
         "no_trade:input_digest": "7777777777777777777777777777777777777777777777777777777777777777",
         "no_trade:manifest_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
         "no_trade:trace_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+        "forecast_universe": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "forecast:model": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "forecast:market_mid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
@@ -247,7 +255,7 @@
       "exploratory": false
     },
     {
-      "experiment_id": "064e50f3e6d49c31f3fb52e05e29a82083ac20a904129d328fb6a6b201edf302",
+      "experiment_id": "bf8462bba6751e31487acc7520c43289f16fff71520a510597edb49192d33a35",
       "params": {
         "lookback": "120",
         "min_edge_e4": "100"
