@@ -94,11 +94,11 @@ class UniverseRow:
     excluded_known_at_ns: int | None = None
 
     def __post_init__(self):
-        if not _filled(self.series_ticker, self.group_id) or not self.expected_sources:
-            raise ValueError("样本缺少系列、分组或预期来源")
+        if not _filled(self.series_ticker, self.group_id, *self.event_tickers, *self.tickers, *self.expected_sources) or not self.expected_sources:
+            raise ValueError("样本缺少系列、分组或预期来源，或标识为空白")
         if any(len(set(x)) != len(x) for x in (self.event_tickers, self.tickers, self.expected_sources)):
             raise ValueError("事件、市场或来源重复")
-        if (self.excluded is None) != (self.excluded_known_at_ns is None) or self.excluded == "":
+        if (self.excluded is None) != (self.excluded_known_at_ns is None) or self.excluded is not None and not _filled(self.excluded):
             raise ValueError("放弃原因与得知时刻须同时给出")
         if self.excluded_known_at_ns is not None and self.excluded_known_at_ns > self.sample.decision_time_ns:
             raise ValueError("不能用事后才知道的原因剔除样本")
@@ -450,12 +450,12 @@ class PredictionRow:
         ready, cutoff = self.model_ready_at_ns, self.train_cutoff_ns
         if self.mode == "forward" and (ready is None or ready > self.decision_time_ns or cutoff is not None and cutoff > ready):
             raise ValueError("前向预测的模型须在决策之前就绪，且不早于训练截止")
-        if (self.mode == "out_of_fold") != (self.fold is not None):
-            raise ValueError("折外预测须写明折号，其他方式不得写")
+        if (self.mode == "out_of_fold") != (self.fold is not None) or self.fold is not None and self.fold < 0:
+            raise ValueError("折外预测须写明非负折号，其他方式不得写")
         if self.train_cutoff_ns is not None and self.train_cutoff_ns > self.decision_time_ns:
             raise ValueError("训练截止晚于决策时刻")
         given = bool(self.states) or self.value is not None or bool(self.quantiles)
-        if given == (self.abstained is not None) or self.abstained == "" or self.abstained and self.intervals:
+        if given == (self.abstained is not None) or self.abstained is not None and (not _filled(self.abstained) or self.intervals):
             raise ValueError("须恰有输出与放弃原因之一")
         if self.states and (len({s.name for s in self.states}) != len(self.states) or abs(math.fsum(s.probability for s in self.states) - 1) > TOLERANCE):
             raise ValueError("状态重名，或概率之和不为一")
@@ -470,6 +470,17 @@ class PredictionRow:
     @property
     def key(self) -> tuple:
         return self.sample_id, self.snapshot_id, self.feature_version, self.output, self.model_id, self.model_version, self.mode, self.fold
+
+    def check(self, piece: Slice, request: PredictionRequest, features: FeatureSet) -> None:
+        """写入与读回时核对它确由这份切片与请求得出。单看本行无法发现换了样本或请求。"""
+        s = piece.sample
+        mine = self.sample_id, self.decision_time_ns, self.snapshot_id, self.feature_version, self.group_id, self.exploratory
+        if mine != (s.sample_id, s.decision_time_ns, piece.snapshot_id, piece.feature_version, piece.group_id, piece.exploratory):
+            raise ValueError("预测不是由这份切片得出")
+        features.check(piece)
+        names = {f.name.split("=", 1)[0] for f in request.features}
+        if self.request_digest != request.digest() or request != piece.request(request.series_ticker, request.event_ticker, features, names):
+            raise ValueError("预测不是由这个请求得出")
 
     def usable_at(self, t_ns: int) -> bool:
         return self.available_at_ns is not None and self.available_at_ns <= t_ns

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from kqr.data.hindsight import LabelRow
+from kqr.data.hindsight import AuditRow, LabelRow
 from kqr.data.manifest import Coverage, License, Manifest, Source
 from kqr.data.types import Axis, FeatureSet, FeatureSpec, PredictionRow, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value
 from kqr.models.interface import MarketTerms, State
@@ -312,6 +312,48 @@ def test_abstention_is_not_a_probability():
     for bad in (dict(states=()), dict(abstained="timeout"), dict(states=(State("up", 0.5), State("down", 0.4)))):
         with pytest.raises(ValueError):
             prediction(**bad)
+
+
+def test_blank_reasons_and_identifiers_do_not_count_as_given():
+    label = dict(environment="synthetic", event_ticker="E1", ticker="M1", revision=0, regime="r", result=None, yes_value_e4=None, final_value_raw=None, settled_at_ns=T, tier="V1", available_at_ns=T)
+    audit = dict(sample_id="s", snapshot_id="p", source="book", state="gap", cause="late", method="m")
+    assert LabelRow(**label, evidence_ids=("e",), reason="withdrawn") and AuditRow(**audit)
+    for blank in ("", " ", "\t"):
+        for make in (
+            lambda b: prediction(states=(), abstained=b),
+            lambda b: universe(excluded=b, excluded_known_at_ns=T),
+            lambda b: universe(tickers=("M1", b)),
+            lambda b: LabelRow(**label, evidence_ids=("e",), reason=b),
+            lambda b: LabelRow(**label, evidence_ids=("e", b), reason="withdrawn"),
+            lambda b: AuditRow(**(audit | {"cause": b})),
+            lambda b: AuditRow(**(audit | {"method": b})),
+        ):
+            with pytest.raises(ValueError):
+                make(blank)
+
+
+def test_a_restored_prediction_is_checked_against_its_slice_and_request():
+    """各字段单独合法也不够：换成别的样本、时刻、快照、特征、分组或请求都要拒绝。"""
+    terms = (MarketTerms("M1", "d", "greater", "1", None, "USD", T + 60 * S, "c:1", "V1", T - S),)
+    source = piece(terms=terms)
+    request = source.request("S", "E1", SET)
+    good = prediction(request_digest=request.digest())
+    good.check(source, request, SET)
+    for bad in (dict(sample_id="other"), dict(decision_time_ns=T - S, model_ready_at_ns=T - 2 * S), dict(snapshot_id="other"), dict(feature_version="other"), dict(group_id="other"), dict(request_digest="other"), dict(exploratory=True)):
+        with pytest.raises(ValueError, match="不是"):
+            replace(good, **bad).check(source, request, SET)
+    others = piece(terms=terms, sample=replace(SAMPLE, decision_time_ns=T + S)), piece(terms=terms, values=(Value("yes_bid_e4", 4300, stamp=stamp()), source.values[1])), piece(terms=(replace(terms[0], evidence_id="c:2"),))
+    for other in others:  # 摘要与请求自洽，但请求来自另一份切片
+        foreign = other.request("S", "E1", SET)
+        with pytest.raises(ValueError, match="请求"):
+            replace(good, request_digest=foreign.digest()).check(source, foreign, SET)
+    part = source.request("S", "E1", SET, ["yes_bid_e4"])
+    replace(good, request_digest=part.digest()).check(source, part, SET)  # 只用其中一部分特征的模型
+
+
+def test_a_fold_number_is_not_negative():
+    with pytest.raises(ValueError):
+        prediction(mode="out_of_fold", fold=-1, available_at_ns=None)
 
 
 def test_numeric_and_quantile_outputs():
