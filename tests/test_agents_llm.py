@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
@@ -17,6 +18,9 @@ from kqr.llm.policy import Egress, Policy
 from kqr.llm.replay import Recorder, Replay, Scripted
 from kqr.llm.types import Text, Usage
 from kqr.llm.wire import Reply
+from kqr.models.interface import Label
+from kqr.research.council import Design, PanelPlan, Sample, evaluate, run
+from kqr.research.experiment import Resampling
 
 SAYS = {"a": 0.7, "b": 0.6, "c": 0.2}
 PLAN = DebatePlan(1, 20 * S, 20 * S)
@@ -182,3 +186,33 @@ def test_limits_come_from_the_member():
     b = Bench(roster=[one("a", params={"max_output_tokens": "300", "max_attempts": "2"})])
     b.ask()
     assert (b.seen[0].limits.max_output_tokens, b.seen[0].limits.max_attempts, b.seen[0].limits.max_cost_microusd) == (300, 2, 0)
+
+
+def experiment(b, **kw):
+    design = Design((PanelPlan("trio", "base", tuple(ROSTER), (Rule("max_voting"), Rule("mean_probability")), 30 * S, PLAN, True),), {}, None, (), 99, 999, llm_enabled=True)
+    t0 = [T0, T0 + 86_400 * S]
+    tasks = [task(f"s{i}", event=f"E{i}", t0=t, deadline=t + 120 * S) for i, t in enumerate(t0)]
+    samples = [Sample(t.sample_id, t.request.event_ticker, {"base": t}) for t in tasks]
+    done = run(design, samples, {}, dict.fromkeys(SAYS, b.agents), b.gate.policy.egress, **kw)
+    labels = {s.sample_id: tuple(Label(m.ticker, "yes", "lab", "V1", T0 + 2 * 86_400 * S) for m in s.tasks["base"].request.markets) for s in samples}
+    return done, evaluate(done, samples, labels, Resampling(0, 1, 1000, 7), alpha=0.05)
+
+
+def test_whole_experiment_replays_from_sealed_records_without_any_call():
+    """逐家、投票、平均、辩论与等次数重复全部经同一个 Gate；只凭封存记录重跑，逐项相同。"""
+    b = Bench()
+    done, report = experiment(b)
+    assert all(arm.failures == {} for arm in report.arms.values())
+    assert report.arms["trio/max_voting"].correct == 2 and report.arms["trio/debate/mean_probability"].calls == 18
+    assert report.arms["trio/mean_probability"].forecast.brier.mean == pytest.approx(0.25)
+    assert len(b.seen) == len(b.lines) == 2 * (3 * 3 + 6)  # 每个样本：首轮与两次重复各三次，质疑与修订各三次
+    again = Bench(explode, mode="replay", sealed="".join(b.lines), now=T0 + 10**6 * S)
+    assert experiment(again) == (done, report) and again.seen == []
+
+
+def test_threads_do_not_change_the_result():
+    b = Bench()
+    expected = experiment(b)
+    again = Bench(explode, mode="replay", sealed="".join(b.lines), now=T0 + 10**6 * S)
+    with ThreadPoolExecutor(3) as pool:
+        assert experiment(again, mapper=pool.map) == expected
