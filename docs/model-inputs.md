@@ -40,7 +40,7 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 - 窗口由数据入口逐样本取定，这里只从末端截短（`Take`），不跨样本拼接。
 - 落盘数据集可按列读取：`SliceDataset(..., columnar=True)` 或 `kqr.learn.columns.stream`，批次与逐个切片逐位相同，快得多。拟合预处理器仍逐个读取。
 - 打乱的次序由读取方式决定，训练结果随之不同。逐个读取是在 `buffer` 个样本的缓冲内滚动抽取；按列读取是分段打乱，每段取不超过 `buffer` 的最大整批倍数（批大小 3、`buffer` 为 7 时每段 6 个），段内随机、段间不混，`buffer` 小于批大小即报错。`SliceDataset.config()` 给出这些设置，须写进 `Artifact.config`；读取进程数也影响次序，由调用方一并记录。
-- 训练（打乱或给出目标）只收以 `use="training"` 打开的数据集，仅准许本地研究的来源由数据入口拒绝。现行许可在读入每段（逐个读取时每 256 个样本）时核对，打乱与逐个读取还在每个小批交出前再核对，撤回后下一个小批就不再给出。已交出的批次，以及读取进程已预取的批次，无法收回。数据入口没有 `allowed`、不能现场核对许可的，只放行环境为 `synthetic` 的样本；按列成批看不到样本的环境，一律须有 `allowed`。包装数据集时须一并转发它，否则真实数据会被拒绝。预处理器的 `fit` 只收切片，不知道数据以何种用途打开，须由调用方取自同一个训练数据集。
+- 训练（打乱或给出目标）只收以 `use="training"` 打开的数据集，仅准许本地研究的来源由数据入口拒绝。现行许可在读入每段（逐个读取时每 256 个样本）时核对，打乱与逐个读取还在每个小批交出前再核对，撤回后下一个小批就不再给出。已交出的批次，以及读取进程已预取的批次，无法收回。真实样本只收 `kqr.data.store.Dataset` 本身，不收包装器或子类：外层可以自称训练用途，里面却按本地使用打开，用途与许可须出自同一个对象。其余读取对象只放行环境为 `synthetic` 的样本；按列成批看不到样本的环境，一律须是 `Dataset`。这条规则防的是误用，改标样本环境或改写 `Dataset` 的代码仍能绕过。预处理器的 `fit` 只收切片，不知道数据以何种用途打开，须由调用方取自同一个训练数据集。
 - 多进程按样本键分片，各份互不重叠，合起来恰为全部。PyTorch 自身多线程，Linux 上请给 DataLoader 传 `multiprocessing_context="spawn"`，不用默认的 fork。打乱只许在训练段内，次序由种子、轮次与分片决定；换进程数会改变批次次序，因此也会改变训练结果。
 
 ## 拟合隔离
@@ -108,3 +108,4 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 | pytorch-forecasting 1.8.0，MIT | `pytorch_forecasting/data/timeseries/_timeseries.py` 的索引构建与 `_collate_fn` | 变长窗口、尾部填充、附长度 | 由整张表在装载时切窗口，不核对每步何时可见；填充值与真实零相同，只能靠长度区分 | 窗口由数据入口按决策时刻取定，这里只截短；另给每步的可见龄期 |
 | PyTorch 2.16.0，BSD 类许可 | `torch/utils/data/dataset.py` 的 `IterableDataset`，`torch/utils/data/distributed.py` 的 `DistributedSampler` | 按进程分片 | 后者为凑齐各份会重复或丢弃样本。实测 10 个样本分 3 份，默认得 12 个（2 个重复），`drop_last=True` 只剩 9 个 | 按样本键分片，各份互不重叠，合起来恰为全部（`test_learn_torch.py`） |
 | datasets（Hugging Face）5.2.0，Apache-2.0 | `datasets/formatting/formatting.py` 的 `_arrow_array_to_numpy`，`datasets/iterable_dataset.py` 的 `BufferShuffledExamplesIterable` | 按列直接转数组，缓冲区内打乱 | 含空值的整数列由 Arrow 直接转成浮点，空值变 NaN，原因丢失，大整数先舍入一次 | 空值先填零另记原因，再按位数换算，超过 2^53 的整数逐个精确相除。按列与逐个切片逐位相同（`test_learn_columns.py`） |
+| 同上 | `datasets/info.py` 的 `DatasetInfo.license`、`_dump_license`，`datasets/arrow_dataset.py` 的 `license` | 随数据保存许可说明 | 许可是一段自由文本，包内只有保存、合并与展示，没有读取时按用途核对，也没有撤回 | 按来源、按用途登记，每批交出前读现行登记；只撤回合约条款时，下一批也不再交出（`test_learn_store.py` 的 `test_real_samples_stop_when_their_registry_changes`） |
