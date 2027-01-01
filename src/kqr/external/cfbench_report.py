@@ -44,7 +44,8 @@ class Tick:
     received_at_ns: int
     quarter: Average | None  # 整刻钟前最后一分钟的均值
     trailing: Average | None  # 每条都附带的前 60 秒均值
-    bad_averages: int  # 附带了但读不出的均值个数
+    unreadable: tuple[bool, bool]  # 上述两种均值是否附带了却读不出
+    averaged: bool  # 是否来自每条都附带均值的频道
     extra: tuple[str, ...]  # 上游附加的字段名，例如更正标记
 
 
@@ -63,7 +64,7 @@ def _tick(record: dict, msg: dict) -> Tick:
     given = [msg["msg"].get(k) for k in ("last_60s_windowed_average_15min", "avg_60s_data")]
     averages = [_average(x) for x in given]
     return Tick(record["connection_instance_id"], at, value, msg["msg"]["received_at"], record["received_at_ns"], *averages,
-                sum(x is not None and a is None for x, a in zip(given, averages, strict=True)), tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
+                tuple(x is not None and a is None for x, a in zip(given, averages, strict=True)), msg["type"] == CHANNEL, tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
 
 
 def read(root: Path) -> Iterator[tuple[str, object]]:
@@ -87,13 +88,33 @@ def read(root: Path) -> Iterator[tuple[str, object]]:
             yield "unreadable", r
 
 
+class _Backlogs:
+    """按归属（同一连接或同一次运行）配对积压的开始与结束记录。只剩一半的单列，不与别的一次相抵：另一半多半在损坏段里。"""
+
+    def __init__(self):
+        self.open, self.pairs, self.unpaired = {}, [], 0
+
+    def add(self, owner: str, record: dict) -> None:
+        if record["state"] == "started":
+            self.unpaired += owner in self.open
+            self.open[owner] = record
+        elif owner not in self.open:
+            self.unpaired += 1
+        elif record["state"] == "ended":  # 断线时记的 lost 不是读完，留作未完成
+            self.pairs.append((self.open.pop(owner), record))
+
+    @property
+    def total(self) -> int:
+        return len(self.pairs) + len(self.open) + self.unpaired
+
+
 class _Lane:
     """一路订阅跨连接的连续性。断口为上一个连接最后一个点到下一个连接第一个点的本机时间差。"""
 
     def __init__(self):
         self.connections, self.closed, self.seconds, self.breaks = 0, Counter(), set(), []
         self.received, self.kept, self.counted, self.longest = 0, 0, 0, None
-        self.backlogs, self.behind, self.last = [], {}, None  # behind 为连接 → 积压开始时刻；last 为 (连接, 收到时刻)
+        self.backlogs, self.last = _Backlogs(), None  # last 为 (连接, 收到时刻)
 
     def tick(self, x: Tick) -> None:
         self.seconds.add(x.source_ms // SECOND_MS)
@@ -107,22 +128,14 @@ class _Lane:
             self.received, self.kept, self.counted = self.received + record["frames"], self.kept + kept, self.counted + 1
             self.longest = max(self.longest or 0, record["longest_block_ms"])
 
-    def backlog(self, record: dict) -> None:
-        """只在同一连接内配对。连接断开或进程被杀时没有读完的，留在 behind 里算未完成，不计时长。"""
-        connection, at = record["connection_instance_id"], record["received_at_ns"]
-        if record["state"] == "started":
-            self.behind[connection] = at
-        elif record["state"] == "ended" and connection in self.behind:
-            self.backlogs.append((at - self.behind.pop(connection)) // 10**6)
-
     def summary(self) -> dict:
-        unfinished = len(self.behind)
-        breaks, backlogs = ([x for x in lasted if x >= 0] for lasted in (self.breaks, self.backlogs))  # 负值说明本机时钟回拨过，时长不可信
+        waits = [(b["received_at_ns"] - a["received_at_ns"]) // 10**6 for a, b in self.backlogs.pairs]  # 断线或进程中断时没有读完的算未完成，不计时长
+        breaks, backlogs = ([x for x in lasted if x >= 0] for lasted in (self.breaks, waits))  # 负值说明本机时钟回拨过，时长不可信
         return {
             "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(breaks),
             "frames_received": self.received, "frames_kept": self.kept, "connections_uncounted": self.connections - self.counted, "longest_block_ms": self.longest,
-            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": unfinished, "backlog_ms": _spread(backlogs),
-            "clock_set_back": len(self.breaks) - len(breaks) + len(self.backlogs) - len(backlogs),
+            "backlogs": self.backlogs.total, "backlogs_unfinished": len(self.backlogs.open), "backlogs_unpaired": self.backlogs.unpaired, "backlog_ms": _spread(backlogs),
+            "clock_set_back": len(self.breaks) - len(breaks) + len(waits) - len(backlogs),
         }  # fmt: skip
 
 
@@ -137,13 +150,16 @@ def _gaps(seconds: set[int]) -> list[dict]:
     return [{"from_s": a + 1, "seconds": b - a - 1} for a, b in zip(ordered, ordered[1:]) if b - a > 1]
 
 
-def _windows(values: dict[int, set[Fraction]], averages: dict[int, set[Average]], unit: str, protocol: str) -> dict:
+def _windows(values: dict[int, set[Fraction]], averages: dict[int, set[Average]], unreadable: set[int], due: range, unit: str, protocol: str) -> dict:
     """核对交易所给出的 60 秒均值，键为窗口终点。每个均值恰好一种结论，其和等于总数。
 
     先看它自报的窗口是否就是约定的那一个，再用该窗口所需的 60 个逐秒值复算；价格不变时错位的窗口也会算出同样的均值，不能只看数值。
+    due 为应当有均值的时点。应有数为读到的、读不出的与缺失的之和，各路按同一时点合并。checkable 为有了结论的个数，即相符、不符与两可之和。
     close_inclusive 与 close_exclusive 是收盘秒含或不含时各自相符的个数，不问自报的窗口，只作诊断。bounds 为自报起止相对终点的毫秒数。
     """
-    out = {unit: len(averages)} | dict.fromkeys(VERDICTS, 0) | {"close_inclusive": 0, "close_exclusive": 0}
+    bad = unreadable - averages.keys()
+    absent = len(set(due) - averages.keys() - bad)
+    out = {unit: len(averages), "expected": len(averages) + len(bad) + absent, "missing": absent, "unreadable": len(bad)} | dict.fromkeys(VERDICTS, 0) | {"close_inclusive": 0, "close_exclusive": 0}
     bounds = Counter()
     for close, given in averages.items():
         if len(given) > 1:
@@ -167,22 +183,27 @@ def _windows(values: dict[int, set[Fraction]], averages: dict[int, set[Average]]
             continue
         mine, other = same.pop(protocol), *same.values()
         out["incomplete" if mine is None else "different" if not mine else "indistinct" if other else "confirmed"] += 1
-    return out | {"bounds": {f"{a}..{b}": n for (a, b), n in sorted(bounds.items())}}
+    return out | {"checkable": out["confirmed"] + out["different"] + out["indistinct"], "bounds": {f"{a}..{b}": n for (a, b), n in sorted(bounds.items())}}
 
 
 def _storage(events: list[dict]) -> dict:
     """接收停顿与写盘积压。积压时长取自结束记录里最久的一条；没有结束的计入未完成。"""
     stalls = [e["lasted_ms"] for e in events if e["event"] == "receive_stalled"]
-    backlogs = [e for e in events if e["event"] == "write_backlog"]
-    started, ended = (sum(e["state"] == s for e in backlogs) for s in ("started", "ended"))
+    backlogs = _Backlogs()
+    for e in events:
+        if e["event"] == "write_backlog":
+            backlogs.add(e["recorder_instance_id"], e)
+    late = [e["late_ms"] for e in events if e["event"] == "write_backlog" and e["state"] == "ended"]
     return {
         "receive_stalls": len(stalls), "receive_stall_ms": _spread(stalls),
-        "write_backlogs": started, "write_backlogs_unfinished": started - ended, "write_late_ms": _spread([e["late_ms"] for e in backlogs if e["state"] == "ended"]),
+        "write_backlogs": backlogs.total, "write_backlogs_unfinished": len(backlogs.open), "write_backlogs_unpaired": backlogs.unpaired, "write_late_ms": _spread(late),
     }  # fmt: skip
 
 
 def report(root: Path, against: Path | None = None) -> dict:
-    opened, last_seq, values, averages, trailing = {}, {}, {}, {}, {}
+    opened, last_seq, values = {}, {}, {}
+    quarters, minutes = ({}, set()), ({}, set())  # 整刻钟与逐分钟的均值：(时点 → 读到的, 读不出的时点)
+    averaged = set()  # 附带均值的频道有推送的时点
     storage = []
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
@@ -198,7 +219,7 @@ def report(root: Path, against: Path | None = None) -> dict:
             if x["connection_instance_id"] in lane_of:
                 lane_of[x["connection_instance_id"]].close(x, frames[x["connection_instance_id"]])
         elif kind == "backlog":
-            lanes.setdefault(x["subscription_id"], _Lane()).backlog(x)
+            lanes.setdefault(x["subscription_id"], _Lane()).backlogs.add(x["connection_instance_id"], x)
         elif kind == "storage":
             storage.append(x)
         elif kind == "unreadable":
@@ -221,11 +242,16 @@ def report(root: Path, against: Path | None = None) -> dict:
             local.setdefault(x.source_ms // HOUR_MS, []).append(x.received_at_ns // 10**6 - x.source_ms)
             exchange.append(x.exchange_ms - x.source_ms)
             n["replayed_after_open"] += x.source_ms * 10**6 < opened.get(x.connection, 0) - 10**9
-            n["unreadable_averages"] += x.bad_averages
-            if x.trailing and x.source_ms % MINUTE_MS == 0:
-                trailing.setdefault(x.source_ms, set()).add(x.trailing)
-            if x.quarter and x.source_ms % QUARTER_MS == 0:
-                averages.setdefault(x.source_ms, set()).add(x.quarter)
+            n["unreadable_averages"] += sum(x.unreadable)
+            if x.averaged:
+                averaged.add(x.source_ms)
+            for step, (found, bad), average, broken in zip((QUARTER_MS, MINUTE_MS), (quarters, minutes), (x.quarter, x.trailing), x.unreadable, strict=True):
+                if x.source_ms % step == 0:
+                    if average:
+                        found.setdefault(x.source_ms, set()).add(average)
+                    if broken:
+                        bad.add(x.source_ms)
+    due = lambda step: range(-(-min(averaged) // step) * step, max(averaged) + 1, step) if averaged else range(0)  # noqa: E731  首末之间的每个时点，含其间没有推送的
     gaps = _gaps({t // SECOND_MS for t in values})
     out = {
         "connections": len(opened), **n, "distinct_times": len(values), "conflicts": sum(len(v) > 1 for v in values.values()),
@@ -233,8 +259,8 @@ def report(root: Path, against: Path | None = None) -> dict:
         "decimals": dict(sorted(decimals.items())), "extra_fields": dict(sorted(extra.items())),
         "source_to_exchange_ms": _spread(exchange), "source_to_local_ms": _spread([x for hour in local.values() for x in hour]),
         "source_to_local_ms_by_hour": {f"{datetime.fromtimestamp(h * 3600, UTC):%Y-%m-%dT%H:%M:%SZ}": _spread(x) for h, x in sorted(local.items())},
-        "quarter_average": _windows(values, averages, "quarters", "close_inclusive"), "trailing_average": _windows(values, trailing, "minutes", "close_exclusive"), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
-        "storage": _storage(storage),
+        "quarter_average": _windows(values, *quarters, due(QUARTER_MS), "quarters", "close_inclusive"), "trailing_average": _windows(values, *minutes, due(MINUTE_MS), "minutes", "close_exclusive"), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
+        "storage": _storage(storage), "damaged_segments": len(SegmentReader(root).damaged_spans()),
     }  # fmt: skip
     if against:
         fast = {}
