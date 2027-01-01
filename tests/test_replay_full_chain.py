@@ -20,6 +20,7 @@ from kqr.ledger.types import Determination, Intent, MarketRef, SettlementPaid
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events
+from kqr.sim.contracts import VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules, SimVenue
@@ -35,17 +36,6 @@ def catalog(seen_ms, close="1970-01-01T00:00:05Z", approvals=APPROVED):
     t = Tape()
     t.markets(0, common({**ROW, "close_time": close}, exchange_index=0), series="SYNHIGH")
     return table([{**r, "received_at_ns": seen_ms * MS if r.get("path") == "/markets" else 0} for r in t.rows], approvals=approvals)
-
-
-class Contracts:
-    """把合约查询接到策略的可见状态上。"""
-
-    def __init__(self, contracts):
-        self.contracts = contracts
-
-    def as_of(self, entity, now_ns, *, max_age_ns, min_tier="V2"):
-        environment, _, ticker = entity
-        return self.contracts.contract_as_of(environment, ticker, now_ns, max_age_ns=max_age_ns, min_tier=min_tier)
 
 
 class BuyWhenDiscovered:
@@ -109,7 +99,7 @@ def run(books, contracts, policy=TiePolicy.ADVERSE_FIRST, result="yes", account=
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64, "contract": "1" * 64}, "test")
     strategy, account = BuyWhenDiscovered(), account or LedgerAccount()
     venue = SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
-    r = replay(cfg, events, {"book": books, "contract": Contracts(contracts)}, strategy, venue, account)
+    r = replay(cfg, events, {"book": books, "contract": VisibleContracts(contracts)}, strategy, venue, account)
     account.ledger.audit()
     return r, account.ledger, venue, strategy
 
