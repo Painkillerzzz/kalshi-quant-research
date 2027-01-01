@@ -1,0 +1,31 @@
+name: ml-checks
+# 模型接入的用例需要可选依赖，g0-checks 里显示为跳过；这里装齐后断网、无密钥运行。只用 Ubuntu，macOS 未验证。
+on:
+  pull_request:
+    paths: &paths
+      - src/kqr/**
+      - tests/learn_samples.py
+      - tests/test_learn_*.py
+      - tests/conftest.py
+      - pyproject.toml
+      - requirements-*.txt
+      - tools/check_ml.sh
+      - tests/test_check_ml.py
+      - .github/workflows/ml-checks.yml
+  push:
+    branches: [master]
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ml-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: bash tools/check_ml.sh "$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1)"
