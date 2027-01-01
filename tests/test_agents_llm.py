@@ -382,7 +382,7 @@ def test_requests_waiting_for_a_slot_are_never_sent_after_a_record_fails(where, 
         assert b.budget.used == (1 if order == "serial" else 3)  # 申请数
         assert (b.ledger.total.requests, b.ledger.total.concurrency) == (sent, 0)  # 放行数，没有残留预留
         counts = b.gate.counts
-        assert (counts.asked, counts.admitted, counts.sent + counts.unknown) == (b.budget.used, sent, sent)
+        assert (counts.asked, counts.admitted, counts.sent + counts.pending) == (b.budget.used, sent, sent)
         assert (b.ledger.total.tokens > 0) == bool(sent)
         for again in (b.ask, lambda: experiment(b, mapper=mapper)):
             with pytest.raises(Halt):

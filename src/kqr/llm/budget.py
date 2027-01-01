@@ -50,16 +50,17 @@ class Spent:
         self.concurrency += live
 
 
-@dataclass
+@dataclass(frozen=True)
 class Counts:
-    """各次请求到了哪一步，含重试与工具循环的每一轮。admitted 恒等于后四项之和；预算的次数按 admitted 计，不是外发次数。"""
+    """各次请求到了哪一步，重试与工具循环逐轮计。admitted 恒等于 sent、unsent、replayed、pending 之和；预算的次数按 admitted 计，不是外发次数。"""
 
     asked: int = 0  # 申请
     admitted: int = 0  # 放行，即发送审计已写下
-    sent: int = 0  # 确知发到供应商（或合成替身）
-    unsent: int = 0  # 放行后确知没有发出：缺封存记录、模型未登记、没有连上
-    replayed: int = 0  # 由封存记录作答
-    unknown: int = 0  # 在途、中断，或不知是否送达
+    sent: int = 0  # 已发出，不保证送达；合成方式下为本地替身
+    unsent: int = 0  # 放行后确知没有发出：缺封存记录、模型未登记、本地确认没有连上
+    replayed: int = 0  # 命中封存记录，不论当时成败
+    pending: int = 0  # 在途，或中断后没有结果，可能已发出
+    unknown: int = 0  # sent 之中超时或断线、不知供应商是否已处理的
 
 
 @dataclass(frozen=True)

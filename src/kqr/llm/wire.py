@@ -10,7 +10,7 @@ from typing import Protocol
 
 from kqr.llm.types import Capabilities, GenerationRequest, GenerationResult, Native, ToolCall, Usage
 
-RETRYABLE = ("overloaded", "server_error", "connect_failed")
+RETRYABLE = ("overloaded", "server_error")
 
 
 @dataclass(frozen=True)
@@ -101,7 +101,7 @@ SERVER = frozenset({"server_error", "api_error"})
 
 def retryable(result: GenerationResult) -> bool:
     """只有确定没有处理成功、且过一会儿可能好转的才可重试。超时与结果未知不在内。"""
-    return result.status == "rate_limited" or (result.status == "provider_error" and result.reason in RETRYABLE)
+    return result.status in ("rate_limited", "not_sent") or (result.status == "provider_error" and result.reason in RETRYABLE)
 
 
 def tokens(row, *keys: str) -> int | None:
