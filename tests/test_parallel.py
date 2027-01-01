@@ -59,7 +59,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         m = rng.choice(c["markets"])
         if x < 0.55:
             c["seq"] += 1
-            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes"}})
+            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes", "ts_ms": at // 10**6 - rng.choice([0, 0, 40, 900, 6000, 20_000])}})
         elif x < 0.62:
             frame(c, {"type": "trade", "sid": 2, "seq": i + 1, "msg": {"trade_id": f"t{rng.randrange(40)}", "market_ticker": m, "yes_price_dollars": "0.5000", "count_fp": f"{rng.randrange(1, 3)}.00", "taker_outcome_side": "yes", "ts_ms": 1}})
         elif x < 0.70:
@@ -76,6 +76,10 @@ def tape(rng: random.Random, n: int) -> list[dict]:
             frame(rng.choice(old), {"type": "ok", "sid": 1, "seq": 900 + i, "msg": {}})
         elif x < 0.90:
             put("ws_event", c["conn"], event="snapshot_check", markets=c["markets"])
+        elif x < 0.905:
+            put("storage_event", event="receive_stalled", lasted_ms=rng.choice([2000, 7000]))
+        elif x < 0.915:
+            put("storage_event", event=rng.choice(["receive_paused", "write_backlog"]), state=rng.choice(["started", "ended"]), late_ms=5000)
         elif x < 0.92:
             put("ws_frame", raw='{"type":"ok"}')
         elif x < 0.95:
@@ -149,7 +153,7 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
 
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
-    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0}
+    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0}
     for seed in range(40):
         rows = [{**r, "ingest_seq": i, "raw_ref": str(i), "raw_sha256": r.get("raw"), "environment": "synthetic"} for i, r in enumerate(tape(random.Random(seed), 160))]
         v = judge_frames(ordered(rows))
@@ -157,6 +161,8 @@ def test_the_generated_tapes_reach_every_difficult_case():
         reached["跨段重复"] += bool(v.duplicates)
         reached["冲突"] += bool(v.conflicts)
         reached["迟到"] += any(c["late_frames"] for c in connections)
+        end = rows[-1]["received_at_ns"] + 1
+        reached["收到偏晚"] += "received_late" in quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
         reached["取代"] += any(c["superseded_by"] for c in connections)
     assert min(reached.values()) >= 30, reached
 

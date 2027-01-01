@@ -3,7 +3,7 @@
 from bisect import bisect_left
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import Continuity, FrameVerdicts, judge_frames, ordered
+from kqr.standard.continuity import HOUR_NS, LATE_NS, Continuity, FrameVerdicts, judge_frames, ordered
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -12,9 +12,9 @@ KNOWN_CAUSES = {
     "not_connected", "never_subscribed", "recorder_killed", "connection_closed", "sequence_gap", "sequence_conflict", "missing_seq",
     "unreadable_frame", "resubscribed", "server_error_10", "server_error_25", "unsubscribed", "ack_conflict", "inconsistent_book",
     "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch", "empty_unexplained",
+    "received_late", "receive_stalled", "receive_paused", "write_backlog_open",
 }  # fmt: skip
 # 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
-HOUR_NS = 3600 * 10**9
 RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
 
 
@@ -61,6 +61,61 @@ def _joined(spans: list[dict]) -> list[dict]:
         else:
             out.append(s)
     return out
+
+
+def _stale(spans: list[dict], late: list[list]) -> list[dict]:
+    """有效区间中，变化已经发生而迟迟没有收到的部分改记缺口。两者都按时间排列，一遍走完。"""
+    out, i = [], 0
+    for s in spans:
+        if s["state"] != "valid":
+            out.append(s)
+            continue
+        at, end = s["start_ns"], s["end_ns"]
+        while i < len(late) and late[i][1] <= at:
+            i += 1
+        k = i
+        while k < len(late) and late[k][0] < end:
+            a, b = max(at, late[k][0]), min(end, late[k][1])
+            if at < a:
+                out.append({**s, "start_ns": at, "end_ns": a})
+            out.append({**s, "start_ns": a, "end_ns": b, "state": "gap", "cause": "received_late", "evidence_ref": late[k][2]})
+            at, k = b, k + 1
+        if at < end:
+            out.append({**s, "start_ns": at})
+    return out
+
+
+def interruptions(others, end: int) -> list[tuple]:
+    """录制进程自己记下的接收停顿、暂停读取与没有结束的积压：(原因, 起, 止, 证据)。对同一进程的各路都成立。
+
+    停顿不超过迟到门槛的不算。暂停或积压没有等到结束的，说明进程中断，一直算到下一个录制进程开始写入；其后各路本来就要等新快照。
+    """
+    out, pending = [], {}  # (录制实例, 事件) → (起, 证据)
+    causes = {"receive_paused": "receive_paused", "write_backlog": "write_backlog_open"}
+
+    def unfinished(until, *still):
+        for key in [k for k in pending if k[0] not in still]:
+            out.append((causes[key[1]], pending[key][0], until, pending.pop(key)[1]))
+
+    for r in others:
+        at = r.get("received_at_ns")
+        if at is None:
+            continue
+        instance = r.get("recorder_instance_id")
+        unfinished(at, instance)
+        if r["kind"] != "storage_event" or r.get("event") not in (*causes, "receive_stalled"):
+            continue
+        event, ms = r["event"], r.get("lasted_ms") or r.get("late_ms") or 0
+        if event == "receive_stalled":
+            if ms * 10**6 >= LATE_NS:
+                out.append((event, at - ms * 10**6 - 250 * 10**6, at, r["raw_ref"]))  # 按节拍测得，至多少计 0.25 秒
+        elif r.get("state") == "started":
+            pending[instance, event] = at - (r.get("late_ms") or 0) * 10**6, r["raw_ref"]
+        elif found := pending.pop((instance, event), None):
+            if event == "receive_paused":  # 积压而最终追上的，收到时刻仍然准确
+                out.append((event, found[0], at, found[1]))
+    unfinished(end)
+    return [x for x in out if x[1] < x[2]]
 
 
 def _same_subscription(a: dict, b: dict) -> bool:
@@ -176,7 +231,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
         raise ValueError("报告时段为空")
-    layers = {m: [] for m in plan["markets"]}
+    layers, delays = {m: [] for m in plan["markets"]}, {m: {} for m in plan["markets"]}
     verdicts = verdicts or judge_frames(source)
     connections, windows = scan.survey(damages) if scan else _survey(source, damages, start, end)
     anomalies = _by_hour(verdicts.anomalies, start, end)
@@ -202,11 +257,18 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
             for k in checks[m]:
                 checks[m][k] += c.checks[m][k]
         for m in wanted:
-            layers[m].append(spans[m])
+            layers[m].append(_stale(spans[m], c.markets[m].late))
+            for hour, n in c.markets[m].delays.items():
+                total = delays[m].setdefault(hour, dict.fromkeys(n, 0))
+                for k, v in n.items():
+                    total[k] = max(total[k], v) if k == "max_ms" else total[k] + v
 
+    halts = interruptions((others or source)(), end)
     result, totals = {}, dict.fromkeys(STATES, 0)
     for m, opened in sorted(plan["markets"].items()):
         spans = _best(layers[m], start, end) if layers[m] else [_span(start, end, "gap", "never_subscribed", "plan")]
+        for cause, a, b, ref in halts:
+            spans = _overlay(spans, a, b, lambda s, c=cause, r=ref: {"state": "gap", "cause": c, "evidence_ref": r} if s["state"] == "valid" else {})
         for name, a, b in windows:
             spans = _overlay(spans, a, b, lambda s, n=name: {} if s["state"] == "not_open" else {"state": "gap", "cause": "damaged_segment", "evidence_ref": f"damaged:{n}"})
         for a, b in plan.get("maintenance", []):
@@ -237,7 +299,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
             rest[verdict] += 1
             if verdict == "differed":
                 differences.append({"market": m, "source": "rest", "evidence_ref": s["ref"], "at_ns": s["at"], "levels": levels})
-        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "frame_anomalies": anomalies.get(m, []), "intervals": spans}
+        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "frame_anomalies": anomalies.get(m, []), "receive_delay": [{"hour_ns": h, **n} for h, n in sorted(delays[m].items())], "intervals": spans}
     lost = {}
     for r in result.values():
         for k, v in r["lost_ns"].items():

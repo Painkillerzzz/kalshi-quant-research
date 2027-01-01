@@ -1180,3 +1180,129 @@ def test_g1_55_whole_bad_line_present_at_adoption_still_matches_its_segment(tmp_
     backup(root, tmp_path / "bak")
     SegmentStore(root, environment="synthetic").close()
     assert (root / "adopted" / name).read_bytes() == data and SegmentReader(root).damaged_spans() == []
+
+
+# ---- 收到时刻是否及时（G1-WRITE-03）----
+
+
+class Timed(Tape):
+    """带交易所时刻的增量，以及录制进程自己的记录。"""
+
+    def late(self, t, seq, sent, conn="c1", m="SYN-M1"):
+        body = delta(seq, m)
+        body["msg"]["ts_ms"] = round(sent * 1000)
+        return self.frame(t, body, conn)
+
+    def note(self, t, event, instance="r1", **x):
+        rec = self.add(t, "storage_event", None, event=event, recorder_instance_id=instance, **x)
+        rec["source"] = "recorder"
+        return rec
+
+
+def timely(tape, end, start=0):
+    """[(起, 止, 原因)]，只列一个市场。"""
+    r = quality_report(tape.rows, {"start_ns": int(start * 10**9), "end_ns": int(end * 10**9), "markets": {"SYN-M1": [[int(start * 10**9), int(end * 10**9)]]}})
+    assert r["total"]["unknown_gap_ns"] == 0
+    return [(s["start_ns"] / 1e9, s["end_ns"] / 1e9, s["cause"]) for s in r["markets"]["SYN-M1"]["intervals"]], r["markets"]["SYN-M1"]
+
+
+def begun(conn="c1", t=0, lane="x"):
+    tape = Timed()
+    tape.open(t, conn)
+    tape.rows[-2]["subscription"], tape.rows[-2]["subscription_id"] = {"market_tickers": ["SYN-M1"]}, lane
+    tape.snap(t, 1, "SYN-M1", conn)
+    return tape
+
+
+def test_g1_write_03_continuous_but_late_is_not_valid():
+    """序号全部连续，接收停顿 8 秒：变化发生到收到之间不算有效，两端照旧。"""
+    tape = begun()
+    tape.late(10, 2, 9.9)
+    for i, sent in enumerate((12, 13, 19.5)):  # 20 秒时一起读到
+        tape.late(20, 3 + i, sent)
+    tape.late(30, 6, 26)  # 晚 4 秒，在门槛之内
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "received_late"), (20, 30, None)]
+    assert m["receive_delay"] == [{"hour_ns": 0, "deltas": 4, "untimed": 0, "over_1s": 2, "over_5s": 2, "over_15s": 0, "max_ms": 8000}]  # 恰在报告结束时收到的不计入本报告
+
+
+def test_late_periods_join_and_never_start_before_the_connection():
+    tape = begun(t=5)
+    tape.late(12, 2, 1)  # 早于连接打开：快照已含此前的变化
+    tape.late(18, 3, 11)
+    tape.late(40, 4, 30)
+    tape.late(41, 5, 20)  # 较早的变化更晚才到，把前一段并进来
+    spans, _ = timely(tape, 41)
+    assert spans == [(0, 5, "not_connected"), (5, 18, "received_late"), (18, 20, None), (20, 41, "received_late")]
+
+
+def test_another_timely_copy_covers_a_late_one():
+    tape = begun()
+    other = begun("c2", lane="y")
+    tape.late(20, 2, 10)
+    other.late(10.1, 2, 10, "c2")
+    other.late(20, 3, 19.9, "c2")
+    tape.delta(21, 3, "SYN-M1")
+    rows = sorted(tape.rows + other.rows, key=lambda r: r["received_at_ns"])
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    spans, m = timely(tape, 20.5)
+    assert [c for *_, c in spans] == [None] * len(spans) and m["receive_delay"][0]["deltas"] == 3 and m["receive_delay"][0]["over_5s"] == 1
+
+
+def test_deltas_without_an_exchange_time_are_counted_not_judged():
+    tape = begun()
+    tape.delta(20, 2, "SYN-M1")
+    tape.delta(21, 3, "SYN-M1")
+    spans, m = timely(tape, 21)
+    assert spans == [(0, 21, None)] and m["receive_delay"][0]["untimed"] == 1
+
+
+@pytest.mark.parametrize("lasted,expected", [(7000, [(0, 22.75, None), (22.75, 30, "receive_stalled"), (30, 40, None)]), (2000, [(0, 40, None)])])
+def test_a_recorded_stall_counts_even_when_the_market_is_quiet(lasted, expected):
+    tape = begun()
+    tape.note(30, "receive_stalled", lasted_ms=lasted)
+    tape.snap(40, 2, "SYN-M1")
+    assert timely(tape, 40)[0] == expected
+
+
+def test_a_pause_counts_and_a_backlog_that_caught_up_does_not():
+    tape = begun()
+    tape.note(10, "write_backlog", state="started", late_ms=5000)
+    tape.note(12, "receive_paused", state="started")
+    tape.note(18, "receive_paused", state="ended", lasted_ms=6000)
+    tape.note(25, "write_backlog", state="ended", late_ms=20000)
+    tape.snap(40, 2, "SYN-M1")
+    assert timely(tape, 40)[0] == [(0, 12, None), (12, 18, "receive_paused"), (18, 40, None)]
+
+
+@pytest.mark.parametrize("event,start", [("write_backlog", 15), ("receive_paused", 20)])
+def test_a_killed_recorder_with_an_open_alarm_is_not_certified_until_a_new_snapshot(event, start):
+    tape = begun()
+    tape.note(20, event, state="started", **({"late_ms": 5000} if event == "write_backlog" else {}))
+    tape.late(25, 2, 24.9)  # 已落盘的一部分；其后的队列随进程丢失
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    for r in tape.rows:
+        r["recorder_instance_id"] = "r2" if r["received_at_ns"] >= 60 * 10**9 else "r1"
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.rows[-1]["recorder_instance_id"] = "r2"
+    tape.late(80, 2, 79.9, "c2")
+    cause = {"write_backlog": "write_backlog_open", "receive_paused": "receive_paused"}[event]
+    assert timely(tape, 80)[0] == [(0, start, None), (start, 25, cause), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot"), (70, 80, None)]
+
+
+def test_an_alarm_still_open_at_the_end_of_the_report_reaches_the_end():
+    tape = begun()
+    tape.note(20, "receive_paused", state="started")
+    tape.snap(40, 2, "SYN-M1")
+    assert timely(tape, 40)[0] == [(0, 20, None), (20, 40, "receive_paused")]
+
+
+def test_lost_tail_without_any_alarm_stays_a_gap():
+    """进程被杀时连告警也没有落盘：最后一条已落盘的连续帧之后，到新快照为止都不算有效。"""
+    tape = begun()
+    tape.late(25, 2, 24.9)
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    assert timely(tape, 70)[0][:3] == [(0, 25, None), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot")]

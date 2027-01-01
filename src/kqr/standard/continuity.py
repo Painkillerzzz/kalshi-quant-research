@@ -14,6 +14,9 @@ ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
 CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅上占用序号的控制消息：命令成功、命令出错、退订
 SEEN_LIMIT = 200_000
+HOUR_NS = 3600 * 10**9
+LATE_NS = 5 * 10**9  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见
+DELAYS_S = (1, 5, 15)
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
 
 
@@ -35,6 +38,8 @@ def whole(x) -> bool:
 @dataclass
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
+    late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
+    delays: dict = field(default_factory=dict)  # 小时 → 增量数、无时刻的增量数、各档超时数、最长毫秒数
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
@@ -113,6 +118,7 @@ class Continuity:
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
+        self.opened_ns = start_ns
         self.sid: int | None = None
         self.last_seq: int | None = None
         # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
@@ -180,7 +186,7 @@ class Continuity:
     def _opened(self, rec: dict) -> None:
         if self.current is not None:  # 上一连接没有关闭记录，说明录制进程被杀
             self._break("recorder_killed")
-        self.current = rec["connection_instance_id"]
+        self.current, self.opened_ns = rec["connection_instance_id"], rec["received_at_ns"]
         self.sid = self.last_seq = None
         self.acknowledged = False
         self.book_command = rec.get("book_command_id")
@@ -323,6 +329,7 @@ class Continuity:
                 m.uncertain = False  # 仍有深度，说明市场未关闭
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
+                self._delayed(m, rec, body.get("ts_ms"))
                 key, change = level(body["side"], body["price_dollars"], body["delta_fp"])
                 left = m.book.get(key, 0) + change
                 if left < 0:
@@ -344,6 +351,27 @@ class Continuity:
             m.enter(at, "gap", "inconsistent_book", ref)
             m.enter(self.good_ns, "resync", "awaiting_snapshot", rec["raw_ref"])
             self.need_snapshot = True
+
+    def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> None:
+        """增量的交易所时刻与收到时刻之差，含网络与两端时钟差。起点不早于本连接打开：更早的变化已含在快照里。"""
+        at = rec["received_at_ns"]
+        if self._counted(rec):
+            n = m.delays.setdefault(at // HOUR_NS * HOUR_NS, {"deltas": 0, "untimed": 0, **{f"over_{s}s": 0 for s in DELAYS_S}, "max_ms": 0})
+            n["deltas"] += 1
+            if not whole(ts_ms):
+                n["untimed"] += 1
+            else:
+                ms = at // 10**6 - ts_ms
+                n["max_ms"] = max(n["max_ms"], ms)
+                for s in DELAYS_S:
+                    n[f"over_{s}s"] += ms > s * 1000
+        if whole(ts_ms) and at - ts_ms * 10**6 > LATE_NS:
+            start, ref = max(ts_ms * 10**6, self.opened_ns), rec["raw_ref"]
+            while m.late and start <= m.late[-1][1]:  # 收到时刻递增，因此只会与末尾几段相接
+                a, _, ref = m.late.pop()
+                start = min(start, a)
+            if start < at:
+                m.late.append([start, at, ref])
 
     def _check(self, m: _Market, name: str, book: dict, rec: dict) -> None:
         """把按序处理到该快照之前的本地簿，与快照给出的新基准比较。
