@@ -657,14 +657,26 @@ def test_pages_of_two_recorders_are_never_joined():
     assert roster(t, 5).last_failure.reason == "cursor_unmatched"
 
 
-def test_the_pages_of_this_round_are_counted_apart_from_the_pages_it_rests_on():
+@pytest.mark.parametrize("saved", [True, False, None])
+@pytest.mark.parametrize("fault", [None, "fewer_pages", "more_pages", "part_of_the_chain", "repeated", "reordered", "another_recorder", "another_series"])
+def test_a_receipt_counts_only_when_it_names_the_whole_chain_page_by_page(fault, saved):
+    """不论是否另存，页数须与所指的原页份数相等，所指的须恰是同一进程、同一系列走完的那一条链。不符时不推进，也不闭合缺口。"""
     t = Tape()
-    refs = listing(t, 0, [row(1)], [row(2)])
-    receipt(t, 60, row(1), row(2), kept=refs, saved=False, pages=1)
+    refs, other = listing(t, 0, [row(1)], [row(2)]), listing(t, 2, [row(1)], [row(2)])
+    alien = [page(t, 3, [row(1)], None, "a", series_ticker="OTHER"), page(t, 3, [row(2)], "a", "", series_ticker="OTHER")]
+    by(t, "p", *refs, *alien)
+    by(t, "q", *other)
+    skip(t, 5, "started")
+    kept = {"part_of_the_chain": refs[:1], "repeated": [refs[0], *refs], "reordered": refs[::-1], "another_recorder": [refs[0], other[1]], "another_series": alien}.get(fault, refs)
+    pages = len(kept) + {"fewer_pages": -1, "more_pages": 1}.get(fault, 0)
+    seq = {r["raw_ref"]: r["ingest_seq"] for r in t.rows}
+    by(t, "p", receipt(t, 60, row(1), row(2), kept=kept, saved=saved, pages=pages, kept_ingest_seqs=[seq[k] for k in kept]))
+    skip(t, 61, "ended")
     r = roster(t, 65)
-    assert r.complete and (r.pages, len(r.evidence_ids)) == (1, 3)
-    receipt(t, 70, row(1), row(2), kept=refs, saved=True, pages=1)  # 自称另存，页数却对不上
-    assert roster(t, 75).last_failure.reason == "receipt_unmatched"
+    if fault:
+        assert (r.complete, r.detail, r.last_failure.reason, len(r.open_gaps)) == (False, "discovery_gap_open", "receipt_unmatched", 1) and r.listed_at_ns < T0 + 5 * S
+    else:
+        assert r.complete and (r.pages, len(r.evidence_ids), r.open_gaps, r.listed_at_ns) == (2, 3, (), T0 + 60 * S - S // 2)
 
 
 # ---- 事件归属 ----

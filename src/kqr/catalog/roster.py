@@ -158,7 +158,7 @@ class Sightings:
             if not all(type(x) is int for x in (at, floor, pages)) or not isinstance(seqs, list) or not all(type(x) is int for x in seqs) or not 0 < pages or not floor * NS <= at <= now:
                 return self._fail(rec, entity, "receipt_unreadable")
             refs, listed, shape = self._kept.get((*entity, instance, tuple(seqs)), ((), frozenset(), None))
-            if shape is None or rec.get("saved") is True and pages != len(seqs) or shape != rec.get("markets_sha256"):
+            if shape is None or pages != len(seqs) or shape != rec.get("markets_sha256"):
                 return self._fail(rec, entity, "receipt_unmatched")
             if mine:
                 mine["checked"] = at >= mine["at"]
