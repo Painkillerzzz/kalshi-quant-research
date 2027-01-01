@@ -110,7 +110,11 @@ class Exchange:
     @contextlib.asynccontextmanager
     async def serving(self):
         async with serve(self.talk, "127.0.0.1", 0, process_request=self.process) as s:
-            yield s.sockets[0].getsockname()[1]
+            try:
+                yield s.sockets[0].getsockname()[1]
+            finally:  # 被测端已结束。命令行在自己的事件循环里退出时不关套接字（真实进程退出时由系统关），不断开就要干等两次关闭时限，共 20 秒
+                for ws in self.sockets:
+                    ws.transport.abort()
 
 
 async def until(condition, timeout=5):
