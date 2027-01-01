@@ -145,7 +145,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.nba.capture --environment prod --data-dir
 
 ```bash
 export PYTHONPATH=src
-.venv/bin/python -m kqr.nba build --data-dir <留存目录> --environment prod --at <时刻> [--forecasts 概率.csv] --out slate.json
+.venv/bin/python -m kqr.nba build --data-dir <留存目录> --environment prod --at <时刻> --licenses <许可登记>.json [--forecasts 概率.csv] --out slate.json
 .venv/bin/python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --source external --out report.json
 .venv/bin/python -m kqr.nba evaluate --synthetic --out report.json   # 三场合成场景，含成交与结算
 ```
@@ -192,7 +192,9 @@ export PYTHONPATH=src
 - 某一时刻的全集是当时已见、且当时所知比赛日为该日的全部比赛。不能入样的留在单场全集里，原因即第 3 节的拒绝原因；赛日样本只含可入样的比赛，一场也没有时记 `no_eligible_game`，当天一场也没见过时记 `no_game_seen`。改期后归入新的比赛日，只从得知时起。
 - 实体用事件代码，不用里程碑标识：后者可能晚于上市才知道，补到之后样本键会变。一个事件恰对应一场由入样核对。
 - 两个市场合并取优后，缺一侧记 `no_level`，交叉记 `invalid_book`。
-- 来源按事实类别登记许可：`fixture`、`listing`、`past`、`quote`，合约条款取自 `listing`。没有登记的按未知写入，不可读。
+- 来源按事实类别登记许可：`fixture`、`listing`、`past`、`quote`。`listing` 含目录页、系列页与条款文件。场次由赛程与目录共同选出，主客队身份取自赛程，所以每一列都声明 `fixture` 与 `listing`，合约条款也由这两类派生，任一类不准许即一列也读不到；近况与报价各列另加 `past` 或 `quote`。
+- 用留存生成数据集或快照时，四类来源都须准许本地使用与留存，缺一项即退出，不打开留存，不写文件。写盘前与写完改名前会重新读登记，其间撤回的整份不落盘。训练等用途另在读取时核对，准许留存不等于准许训练。只有 `--synthetic` 的内置场景不核对。
+- 清单按来源各自统计可用条数、日数与起止时刻，只算可用的事实；矛盾、缺档、交叉、读不出，以及见过却没有本类事实的比赛、市场或球队，按原因列在 `gaps`。没有可用事实的来源不标为可预测，没有收到过的连是否采到也留空。应有多少没有独立来源可对，一律留空。
 
 限制：没有独立的赛程来源，来源里有而从未上市或留存没见到的比赛不在全集内，`no_game_seen` 也分不清当天无赛与漏采；休息时间取自赛程页附带的近五场，来源漏列时会偏大。
 
@@ -201,11 +203,12 @@ export PYTHONPATH=src
 标签与数据集分开写、分开授权，特征一侧不载入标签模块。
 
 ```bash
-.venv/bin/python -m kqr.nba labels --dataset <数据集目录> --data-dir <轻量留存目录> --data-dir <盘口录制目录> --out <标签目录>
+.venv/bin/python -m kqr.nba labels --dataset <数据集目录> --data-dir <轻量留存目录> --data-dir <盘口录制目录> --licenses <许可登记>.json --out <标签目录>
 ```
 
 - 范围是数据集样本全集里出现过的全部市场，含不能入样的比赛，取不到的写明现状。
 - 结果取自目录页与盘口录制的生命周期帧，归属、修订与可知时刻按[共享口径](data-access.md)。轻量留存的目录页只列收盘时刻未到的市场，结算后不再出现，所以每小时另取一次近 7 天结算的市场。停录超过 7 天而没有帧的，只能由历史接口回补，没有可见时刻，仅供探索。
+- 目录页按 `listing`、生命周期帧按 `lifecycle` 登记，两类都须准许本地使用与留存，否则不打开留存，不写文件。
 - 同一场的两个市场须一是一否，或都按比例结算。任一时刻两边都有结果而不合的，整场不写，记 `pair_conflict`；目录页给出的事件与全集不符的记 `event_conflict`。只知一侧时照写，不推断另一侧，评分一方在两侧齐全之前视该样本为未结算。
 - 两侧先后更正、中途相冲的也整场不写。这一判断用到了事后内容，只减少样本，不改变其余各场。
 

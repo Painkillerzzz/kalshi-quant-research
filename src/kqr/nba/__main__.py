@@ -1,10 +1,10 @@
 """NBA 跨场组合：先由留存生成某一时刻的全场快照，再评估组合。不下单，也没有下单能力。
 
-    python -m kqr.nba build --data-dir <留存目录> --environment prod --at 2030-01-04T22:00:00Z --out slate.json
+    python -m kqr.nba build --data-dir <留存目录> --environment prod --at 2030-01-04T22:00:00Z --licenses <许可登记>.json --out slate.json
     python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --source market_mid --out report.json
     python -m kqr.nba evaluate --synthetic --out report.json
     python -m kqr.nba dataset --task slate --data-dir <留存目录> --environment prod --first 2030-01-04 --last 2030-01-05 --commit <提交> --licenses <许可登记>.json --out <目录>
-    python -m kqr.nba labels --dataset <数据集目录> --data-dir <留存目录> [--data-dir <盘口录制目录>] --out <标签目录>
+    python -m kqr.nba labels --dataset <数据集目录> --data-dir <留存目录> [--data-dir <盘口录制目录>] --licenses <许可登记>.json --out <标签目录>
 
 返回码：0 完成；1 输入不合法；2 参数错误；3 已写出，但没有一场可入样，或没有一个可用结果。
 """
@@ -75,23 +75,39 @@ def _synthetic() -> dict:
     return {"synthetic": True, "comparison": comparison(reports), "allocators": {r["allocator"]: r for r in reports}}
 
 
+def _registered(path: Path) -> dict:
+    """每次都重新读登记，看得到其间的撤回。"""
+    from kqr.data.manifest import License
+
+    return {k: License(**v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+
+
+def _permit(path: Path, *uses: str, kinds: tuple[str, ...] = dataset.KINDS) -> dict:
+    licenses = _registered(path)
+    dataset.permit(licenses, *uses, kinds=kinds)
+    return licenses
+
+
 def _dataset(a) -> tuple[dict, bool]:
     from kqr.data.manifest import USES, License  # 读写数据集另需 pyarrow，其余命令不需要
     from kqr.data.store import write
     from kqr.data.view import build as slices
 
+    allow = partial(_permit, a.licenses)
     if a.synthetic:
+        allow = lambda *_: None  # noqa: E731  内置场景不是留存
         rows, env, approvals, first, last = scenario.pages().rows, "synthetic", APPROVED, date(2030, 1, 4), date(2030, 1, 4)
         licenses = {k: License(**dict.fromkeys(USES, "allowed"), basis="合成数据") for k in dataset.KINDS}
     else:
+        licenses = allow("local_use", "store")  # 先于打开留存
         rows, env, approvals, first, last = records(a.data_dir), a.environment, APPROVALS, date.fromisoformat(a.first), date.fromisoformat(a.last)
-        licenses = {k: License(**v) for k, v in json.loads(a.licenses.read_text(encoding="utf-8")).items()}
     rows = dataset.relevant(rows)
     catalog = NbaCatalog(rows, env, approvals)
     listed = dataset.universe(catalog, a.task, first, last)
     m = dataset.manifest(rows, catalog, listed, a.task, commit=a.commit or "synthetic", licenses=licenses)
     extractor = dataset.EXTRACTORS[a.task]()
-    made = write(a.out, m, extractor.features, listed, slices(listed, partial(_opened, extractor, catalog), m.snapshot_id), partition_ns=dataset.PARTITION_NS)
+    allow("store")
+    made = write(a.out, m, extractor.features, listed, dataset.guarded(slices(listed, partial(_opened, extractor, catalog), m.snapshot_id), lambda: allow("local_use", "store")), partition_ns=dataset.PARTITION_NS)
     return made, bool(made["slices"])
 
 
@@ -100,11 +116,17 @@ def _labels(a) -> tuple[dict, bool]:
     from kqr.data.store import Dataset
     from kqr.data.vault import write_labels
     from kqr.ingest.segments import SegmentReader
-    from kqr.nba.labels import labels, relevant, summary
+    from kqr.nba.labels import KINDS, labels, relevant, summary
 
-    d = Dataset(a.dataset)
-    rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
+    if a.synthetic:
+        d, rows = Dataset(a.dataset), scenario.settled_pages().rows
+    else:
+        _permit(a.licenses, "local_use", "store", kinds=KINDS)  # 先于打开留存
+        d = Dataset(a.dataset, licenses=partial(_registered, a.licenses))
+        rows = (r for root in a.data_dir for r in SegmentReader(root).records())
     made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], d.universe())
+    if not a.synthetic:
+        _permit(a.licenses, "store", kinds=KINDS)
     return {**write_labels(a.out, made), "markets": summary(states)}, any(s in ("usable", "scalar") for s in states.values())
 
 
@@ -120,6 +142,7 @@ def main(argv=None) -> int:
     b.add_argument("--synthetic", action="store_true", help="用内置合成场景代替留存")
     b.add_argument("--environment", choices=["prod", "synthetic"])
     b.add_argument("--at", help="决策时刻，RFC 3339")
+    b.add_argument("--licenses", type=Path, help="许可登记 JSON，同 dataset")
     b.add_argument("--forecasts", type=Path, help="外部概率表 CSV")
     b.add_argument("--exploratory-forecasts", action="store_true", help="没有首次可用证据的概率行按所写时刻假定可用，结果只供探索")
     b.add_argument("--out", type=Path, required=True)
@@ -142,12 +165,13 @@ def main(argv=None) -> int:
     t = sub.add_parser("labels", help="为一份数据集写出结算标签")
     t.add_argument("--dataset", type=Path, required=True)
     t.add_argument("--data-dir", type=Path, action="append", help="可给多个：轻量留存与盘口录制各有一部分")
+    t.add_argument("--licenses", type=Path, help="许可登记 JSON，另须含 lifecycle，即盘口录制的生命周期帧")
     t.add_argument("--synthetic", action="store_true", help="用内置合成场景代替留存")
     t.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     real = {
-        "build": lambda: (a.data_dir, a.environment, a.at), "evaluate": lambda: (a.slate, a.config),
-        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses), "labels": lambda: (a.data_dir,),
+        "build": lambda: (a.data_dir, a.environment, a.at, a.licenses), "evaluate": lambda: (a.slate, a.config),
+        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses), "labels": lambda: (a.data_dir, a.licenses),
     }[a.command]()  # fmt: skip
     if a.synthetic and any(real) or not a.synthetic and not all(real):
         p.error("须给出全部输入，或只用 --synthetic")
@@ -168,7 +192,9 @@ def main(argv=None) -> int:
             if a.synthetic:
                 out = build(scenario.pages().rows, "synthetic", scenario.START, execution=x, table=table or scenario.forecasts(), approvals=APPROVED, schedule=scenario.SCHEDULE)
             else:
+                _permit(a.licenses, "local_use", "store")  # 快照含报价，同样是派生内容
                 out = build(records(a.data_dir), a.environment, utc_ns(a.at), execution=x, table=table)
+                _permit(a.licenses, "store")
             usable = any(not g["reason"] for g in out["games"])
         elif a.synthetic:
             out, usable = _synthetic(), True

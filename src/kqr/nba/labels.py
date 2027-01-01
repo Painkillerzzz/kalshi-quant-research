@@ -13,6 +13,7 @@ from kqr.data.hindsight import LabelRow, known_by
 from kqr.data.settled import label_rows, standing
 from kqr.data.types import UniverseRow
 
+KINDS = ("listing", "lifecycle")  # 许可登记里的来源名称：目录页，生命周期帧
 REGIME = "nba-winner-pair/1"
 PAGES = ("/markets", "/historical/markets")
 ASSUMED_DELAY_NS = 3600 * 10**9  # 历史接口回补的结果假定在结算后一小时可知，仅供探索

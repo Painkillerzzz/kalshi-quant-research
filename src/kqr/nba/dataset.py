@@ -6,18 +6,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta
 from functools import partial
 
 from kqr.core.canonical import digest
-from kqr.core.visibility import Answer
+from kqr.core.visibility import Answer, Fact
 from kqr.data.manifest import Coverage, License, Manifest, Source
 from kqr.data.types import DecisionView, FeatureSet, FeatureSpec, Sample, Sequence, SequenceSpec, Step, UniverseRow, Value
 from kqr.data.view import merged, stamp_of
 from kqr.models.interface import MarketTerms
-from kqr.nba.fixtures import EASTERN, NS, RECORD_KINDS, SERIES, EntryPolicy, NbaCatalog, eastern_day, event_day
+from kqr.nba.fixtures import EASTERN, NS, RECORD_KINDS, SERIES, EntryPolicy, NbaCatalog, Quote, eastern_day, event_day
 from kqr.nba.forecasts import home_top
 
 KINDS = ("fixture", "listing", "past", "quote")  # 事实类别，也是许可登记里的来源名称
@@ -29,22 +30,25 @@ PARTITION_NS = 30 * DAY_NS  # 每天样本少，按日分区会碎
 
 _f = FeatureSpec
 _QUOTE_AGE = EntryPolicy().max_listing_age_ns
+# 场次由赛程与目录共同选出，主客队身份取自赛程：每一列都由这两类派生，任一类不准许即一列也不能给
+_GAME = ("fixture", "listing")
+_PAST, _QUOTE = (*_GAME, "past"), (*_GAME, "quote")
 PER_GAME = (
-    _f("home_mid", "fixed", "USD", "主队获胜的最优买卖价中点，两个市场合并取优", ("fixture", "listing", "quote"), places=5, max_age_ns=_QUOTE_AGE),
-    _f("home_spread", "fixed", "USD", "同上，最优卖价减最优买价，锁定时为零", ("fixture", "listing", "quote"), places=4, max_age_ns=_QUOTE_AGE),
-    _f("home_rest", "fixed", "ns", "主队已知最近一场到本场开赛的时间", ("fixture", "past")),
-    _f("away_rest", "fixed", "ns", "客队已知最近一场到本场开赛的时间", ("fixture", "past")),
-    _f("starts_in", "fixed", "ns", "按当时赛程距开赛的时间", ("fixture",)),
-    _f("moved", "fixed", "ns", "当时所知开赛时刻减最早一版，提前为负", ("fixture",)),
-    _f("reschedules", "fixed", "", "当时已知的开赛时刻变更次数", ("fixture",)),
+    _f("home_mid", "fixed", "USD", "主队获胜的最优买卖价中点，两个市场合并取优", _QUOTE, places=5, max_age_ns=_QUOTE_AGE),
+    _f("home_spread", "fixed", "USD", "同上，最优卖价减最优买价，锁定时为零", _QUOTE, places=4, max_age_ns=_QUOTE_AGE),
+    _f("home_rest", "fixed", "ns", "主队已知最近一场到本场开赛的时间", _PAST),
+    _f("away_rest", "fixed", "ns", "客队已知最近一场到本场开赛的时间", _PAST),
+    _f("starts_in", "fixed", "ns", "按当时赛程距开赛的时间", _GAME),
+    _f("moved", "fixed", "ns", "当时所知开赛时刻减最早一版，提前为负", _GAME),
+    _f("reschedules", "fixed", "", "当时已知的开赛时刻变更次数", _GAME),
 )  # fmt: skip
 GAME = FeatureSet("nba-game", "1", PER_GAME, tuple(
-    SequenceSpec(f"{side}_past", "source", LOOKBACK, PAST, (_f("margin", "fixed", "point", "净胜分", ("past",)), _f("points", "fixed", "point", "得分", ("past",)))) for side in ("home", "away")
+    SequenceSpec(f"{side}_past", "source", LOOKBACK, PAST, (_f("margin", "fixed", "point", "净胜分", _PAST), _f("points", "fixed", "point", "得分", _PAST))) for side in ("home", "away")
 ))  # fmt: skip
 SLATE = FeatureSet(
     "nba-slate", "1",
-    (_f("games", "fixed", "", "可入样的场数", ("fixture", "listing")), _f("first_start_in", "fixed", "ns", "距其中最早一场开赛的时间", ("fixture",))),
-    (SequenceSpec("slate", "source", DAY_NS, GAMES, (_f("event", "category", "", "比赛的事件代码，用来与样本全集对应，不作数值输入", ("listing",)), *PER_GAME)),),
+    (_f("games", "fixed", "", "可入样的场数", _GAME), _f("first_start_in", "fixed", "ns", "距其中最早一场开赛的时间", _GAME)),
+    (SequenceSpec("slate", "source", DAY_NS, GAMES, (_f("event", "category", "", "比赛的事件代码，用来与样本全集对应，不作数值输入", _GAME), *PER_GAME)),),
 )  # fmt: skip
 
 
@@ -188,14 +192,68 @@ def relevant(rows: Iterable[dict]) -> list[dict]:
     return [r for r in rows if r["kind"] in RECORD_KINDS]
 
 
+def permit(licenses: Mapping[str, License], *uses: str, kinds: tuple[str, ...] = KINDS) -> None:
+    """读取留存与写出派生内容之前各核一次。各用途分别登记，没有登记的按未知，即不准许。"""
+    if bad := {k: no for k in kinds if (no := [u for u in uses if not licenses.get(k, License()).allows(u)])}:
+        raise PermissionError(f"来源未获准许: {bad}")
+
+
+def guarded[T](items: Iterable[T], check: Callable[[], None]) -> Iterator[T]:
+    """写盘途中逐份再核对，写完改名之前再核一次：其间撤回的，整份不落盘。"""
+    for x in items:
+        check()
+        yield x
+    check()
+
+
+def _problem(fact: Fact) -> str | None:
+    v = fact.value
+    if isinstance(v, Quote):
+        return "no_level" if v.bid is None and v.ask is None else "invalid_book" if v.bid and v.ask and v.bid[0] > v.ask[0] else None
+    return getattr(v, "problem", None)
+
+
+def coverage(catalog: NbaCatalog) -> dict[str, Coverage]:
+    """逐类统计。只有可用的事实才算数，时刻只取自本类；应有多少没有独立来源可对，留空。gaps 为不可用的条数，以及见过却没有本类可用事实的比赛或球队数。"""
+    good: dict[str, list[Fact]] = {k: [] for k in KINDS}
+    gaps: dict[str, Counter] = {k: Counter() for k in KINDS}
+    groups: dict[tuple, list[Fact]] = {}
+    for f in catalog.evidence:
+        if f.entity[1] in good:
+            groups.setdefault((f.entity, f.order), []).append(f)
+    for (entity, _), rows in groups.items():
+        clash = any(f.value != rows[0].value for f in rows)
+        for f in rows:
+            if why := "conflict" if clash else _problem(f):
+                gaps[entity[1]][why] += 1
+            else:
+                good[entity[1]].append(f)
+    gaps["fixture"]["page_incomplete"] = catalog.incomplete_pages
+    gaps["past"]["unreadable"] = sum(why.startswith("近况") for _, why in catalog.rejected)
+    have = {k: {f.entity[2] for f in rows} for k, rows in good.items()}
+    seen = {f.entity[2] for f in catalog.evidence if f.entity[1] == "listing"}
+    teams = {t for f in good["fixture"] for t in (f.value.home_team_id, f.value.away_team_id)}
+    markets = {s.ticker for f in good["listing"] for s in f.value.sides}
+    for k, want in (("fixture", seen), ("listing", seen), ("past", teams), ("quote", markets)):
+        gaps[k]["entity_missing"] = len(want - have[k])
+    out = {}
+    for k, rows in good.items():
+        at, found = [f.available_at_ns for f in rows], tuple(sorted((w, n) for w, n in gaps[k].items() if n))
+        out[k] = Coverage(
+            collected=True if rows or any(w != "entity_missing" for w, _ in found) else None, predictable=True if rows else None, executable=False if k == "quote" else None,
+            earliest_ns=min(at, default=None), latest_ns=max(at, default=None), days=len({t // DAY_NS for t in at}), records=len(rows), gaps=found, note="只有最优一档" if k == "quote" else "",
+        )  # fmt: skip
+    return out
+
+
 def manifest(rows: list[dict], catalog: NbaCatalog, listed: tuple[UniverseRow, ...], task: str, *, commit: str, licenses: Mapping[str, License]) -> Manifest:
     """输入含每条记录的全部字段、规则审批与样本全集，与次序无关。没有登记许可的来源按未知写入。"""
     if not rows or not listed:
         raise ValueError("没有记录或没有样本")
     seen, times = [r["received_at_ns"] for r in rows], [r.sample.decision_time_ns for r in listed]
-    have = Coverage(collected=True, predictable=True, executable=False, earliest_ns=min(seen), latest_ns=max(seen), note="只有最优一档")
+    have = coverage(catalog)
     inputs = {"records": sorted(digest(r) for r in rows), "approvals": sorted(digest(asdict(a)) for a in catalog.approvals), "universe": sorted(digest(asdict(r)) for r in listed)}
     return Manifest(
-        catalog.environment, commit, min(times), max(times) + 1, tuple(Source(k, licenses.get(k, License()), have, (SERIES,)) for k in KINDS), tuple((k, digest(v)) for k, v in inputs.items()), max(seen),
-        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=("listing",),
+        catalog.environment, commit, min(times), max(times) + 1, tuple(Source(k, licenses.get(k, License()), have[k], (SERIES,)) for k in KINDS), tuple((k, digest(v)) for k, v in inputs.items()), max(seen),
+        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME,
     )  # fmt: skip

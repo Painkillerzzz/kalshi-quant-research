@@ -128,3 +128,28 @@ def test_命令写出标签并报告各市场现状(tmp_path, capsys):
     for bad in (["--synthetic", "--out", str(out)], ["--out", str(tmp_path / "new")], ["--synthetic", "--data-dir", "x", "--out", str(tmp_path / "new")]):
         with pytest.raises(SystemExit):
             main(["labels", "--dataset", data, *bad])
+
+
+@pytest.mark.parametrize("states, kinds, code", [
+    ({"local_use": "allowed", "store": "allowed"}, ("listing", "lifecycle"), 0), ({"local_use": "allowed", "store": "allowed", "training": "denied"}, ("listing", "lifecycle"), 0), ({"local_use": "allowed"}, ("listing", "lifecycle"), 1),
+    ({"store": "allowed"}, ("listing", "lifecycle"), 1), ({"local_use": "allowed", "store": "allowed"}, ("listing",), 1), ({"local_use": "allowed", "store": "allowed"}, ("lifecycle",), 1),
+])  # fmt: skip
+def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch, states, kinds, code):
+    """两个留存目录合用，帧与页各在一处。"""
+    data, f, opened = tmp_path / "data", tmp_path / "licenses.json", []
+    assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
+    f.write_text(json.dumps({k: {**states, "basis": "合成数据"} for k in kinds}), encoding="utf-8")
+    both = frame(frame(listed(), NIGHT, f"{A}-AAA", 1, "1.0000"), NIGHT, f"{A}-BBB", 2, "0.0000").rows
+
+    class Reader:
+        def __init__(self, root):
+            opened.append(root.name)
+            self.kind = {"light": "rest_page", "book": "ws_frame"}[root.name]
+
+        def records(self):
+            return (r for r in both if r["kind"] == self.kind)
+
+    monkeypatch.setattr("kqr.ingest.segments.SegmentReader", Reader)
+    out = tmp_path / "labels"
+    assert main(["labels", "--dataset", str(data), "--data-dir", "light", "--data-dir", "book", "--licenses", str(f), "--out", str(out)]) == code
+    assert out.exists() == (not code) and opened == ([] if code else ["light", "book"])
