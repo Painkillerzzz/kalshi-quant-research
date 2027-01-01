@@ -68,6 +68,15 @@ def estimator(name: str, sharp: float):
     return estimate
 
 
+def shared(c) -> list[str]:
+    """共同部分的说明：两份参加名单分别列全，没有共同市场的方法也写出名字。"""
+    out = ["以上各行来自各自的子集，不能横向排名。", f"共同分类：{len(c.decided_arms)} 种方法都有结论的样本 {c.decided}/{c.samples}"]
+    out += [f"  {name:34} 判对 {c.correct[name]}" for name in c.decided_arms]
+    out.append(f"共同概率：{len(c.scored_arms)} 种方法都有评分的市场 {c.scored}/{c.markets}")
+    out += [f"  {name:34} Brier {f'{c.brier[name]:.4f}' if name in c.brier else '-'}" for name in c.scored_arms]
+    return out + list(c.notes)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True)
@@ -96,11 +105,7 @@ def main() -> int:
     for name, a in report.arms.items():
         brier = f"{a.forecast.brier.mean:.4f}" if a.forecast else "-"
         print(f"{name:34} 样本 {a.samples} 判对 {a.correct}/{a.decided} Brier {brier}（自身 {a.scored_markets or 0} 个市场） 调用 {a.calls} 延迟中位 {a.latency_ns.get('p50', 0) / S:g}s")
-    c = report.common
-    print(f"以上各行来自各自的子集，不能横向排名。共同部分：{len(c.decided_arms)} 种方法都有分类的样本 {c.decided}/{c.samples}，{len(c.scored_arms)} 种方法都有概率评分的市场 {c.scored}/{c.markets}")
-    for name in sorted({*c.correct, *c.brier}):
-        print(f"{name:34} 共同判对 {c.correct.get(name, '-')} 共同 Brier {f'{c.brier[name]:.4f}' if name in c.brier else '-'}")
-    print("".join(f"{x}\n" for x in c.notes), end="")
+    print("\n".join(shared(report.common)))
     return 0
 
 

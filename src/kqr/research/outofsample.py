@@ -26,6 +26,7 @@ from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
 from kqr.research.sample import SampleRule, measure
+from kqr.research.settlements import Settlements, reconcile
 from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
 from kqr.research.stress import Stress
@@ -124,7 +125,7 @@ class _Cell:
 
 
 class OutOfSample:
-    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None, origin: Origin | None = None):
+    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None, origin: Origin | None = None, labels: Settlements | None = None):
         e = registry.experiment(experiment_id)
         if e.kind != "trading":
             raise ValueError("只有交易实验经此运行")
@@ -147,10 +148,13 @@ class OutOfSample:
             raise ValueError("收样须给出时点目录、目录的龄期上限，并在输入里登记标准层的摘要（book）")
         if (protocol.sample is None) != (origin is None):
             raise ValueError("收样口径与盘口库的来源（origin）须一并给出")
+        if protocol.sample and labels is None:
+            raise ValueError("收样须给出标签库（labels），以便逐份核对回放中的结算")
         rule = protocol.sample
         self._books = origin and origin.verified(books_sha256=inputs["book"], evidence_sha256=rule.evidence_sha256, quality_sha256=rule.quality_sha256)
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol, self._catalog = fees, dict(inputs), protocol, catalog
+        self._labels = labels
         names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
         self._rosters: dict[tuple[int, int], Roster] = {}
         self._scenarios = {name: Stress.parse(name) for name in names}
@@ -263,8 +267,13 @@ class OutOfSample:
             sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books, done.source.venue, run.venue_coverage)
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
             evidence |= proof
+        kinds = None
+        if self._labels is not None:
+            targets = {m.ticker for s, t in known.members for m in known.due(s, t)} if known else ()
+            basis = reconcile(done.source.events, self._labels, setup.environment, targets, setup.start_ns, setup.end_ns)
+            evidence["settlements"], kinds = basis.sha256, basis.results
         if role == CANDIDATE:
-            scored, cited = self._forecasts(setup, done, roll, attempts)
+            scored, cited = self._forecasts(setup, done, roll, attempts, kinds)
             found |= scored
             if cited:
                 evidence |= {"forecast_universe": universe} | {f"forecast:{n}": v for n, v in cited.items()}
@@ -319,14 +328,14 @@ class OutOfSample:
         decisions = _decisions(setup)
         return fixed(self._protocol.universe(decisions, setup.end_ns), self._e.scope, self._e.split.group_rule, decisions, setup.end_ns)
 
-    def _forecasts(self, setup: Setup, done: Completed, roll: Roll, attempts: int) -> tuple[dict[str, str], dict[str, str]]:
+    def _forecasts(self, setup: Setup, done: Completed, roll: Roll, attempts: int, kinds: Mapping[tuple[str, int], str] | None) -> tuple[dict[str, str], dict[str, str]]:
         """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。分母为事先取定的全集。返回指标，与各方依据的摘要。"""
         e, names, out = self._e, rivals(self._e, setup.scenario), {}
         if not names:
             return out, {}
         if MARKET_MID in done.forecasts:
             raise ValueError("市场中价由入口从回放的盘口复算，不接受外来的概率")
-        cases, live = roll.cases, check_replay(roll, done.source.events, _decisions(setup))
+        cases, live = roll.cases, check_replay(roll, done.source.events, _decisions(setup), kinds)
         blocked = set(roll.blocked)
         answerable = tuple(c for c in live if c.key not in blocked)
         given = [side for side in ("model", *names) if side != MARKET_MID]
@@ -396,6 +405,8 @@ def _same_inputs(first: _Cell, cell: _Cell, idle: _Cell) -> None:
     """情景之间只许延迟、撮合与费率不同（已各自与设定核对），与永不交易的对照只许策略不同。"""
     if first.universe != cell.universe:
         raise ValueError("情景之间的预测全集不同")
+    if len({c.evidence.get("settlements") for c in (first, cell, idle)}) > 1:  # 标签库逐次读取，途中可能变化；各自通过核对仍不可比
+        raise ValueError("情景或对照之间的结算依据不同")
     own = {"venue": set(FillModel.__dataclass_fields__), "account": {"fees_sha256"}}  # 费率表已由导出与设定逐次核对
     rest = lambda m, *skip: {k: v for k, v in m.items() if k not in skip} | {n: {**m[n], "config": {k: v for k, v in (m[n].get("config") or {}).items() if k not in drop}} for n, drop in own.items()}  # noqa: E731
     for a, b, skip in ((first, cell, ("latency",)), (first, idle, ("latency", "strategy"))):

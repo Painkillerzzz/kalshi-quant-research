@@ -63,7 +63,7 @@ class LabelRow(_Known):
     yes_value_e4: int | None  # YES 每张所得，万分之一美元
     final_value_raw: str | None
     settled_at_ns: int | None  # 市场结算时刻，不能证明账户已到账
-    evidence_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]  # 第一项为得出结果的那条，其后为归属等佐证；评分与回放核对都以第一项为准
     tier: str
     available_at_ns: int | None
     assumed_at_ns: int | None = None  # 仅 V3
