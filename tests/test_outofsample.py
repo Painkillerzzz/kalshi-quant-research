@@ -61,7 +61,7 @@ class Lab:
         w.moves = [(replace(w.moves[0][0], amount_e6=setup.opening_cash_e6), setup.start_ns)]
         for t in range(setup.start_ns, setup.end_ns, D):
             m = f"M{t // D}"
-            w.show(t + H, asks=((self.ask(t // D), 400), (6000, 400)), ticker=m)
+            w.show(t + H, asks=((self.ask(t // D), 400), (6000, 400)), bids=((4000, 400),), ticker=m)
             w.order(f"o{t // D}", t + 2 * H, count=int(setup.params["size"]), ticker=m)
             w.settle(t + 12 * H, 10_000 if self.win(t // D) else 0, m)
         fee = setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value
@@ -394,16 +394,16 @@ def answer(c, p, fit=0):
     return TrainingExample(req, c.labels, c.group_id), given
 
 
-def both(model=lambda c: 0.8, mid=lambda c: 0.5, keep=lambda c: True, extra=(), fit=lambda side, c, setup: 0):
+def both(model=lambda c: 0.8, keep=lambda c: True, extra=(), fit=lambda side, c, setup: 0):
     def change(setup, parts):
         asked = [c for c in cases(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if keep(c)] + list(extra)
-        parts["forecasts"] = {k: [answer(c, p(c), fit(k, c, setup)) for c in asked] for k, p in (("model", model), ("market_mid", mid))}
+        parts["forecasts"] = {k: [answer(c, p(c), fit(k, c, setup)) for c in asked] for k, p in (("model", model), ("random_walk", lambda c: 0.5))}
     return change
 
 
 def rated(**kw):
     """保留示例中的相对预测标准与覆盖率门槛（低于 0.9 即否决）。"""
-    return experiment(criteria=ROW["criteria"], **kw)
+    return experiment(criteria=[*ROW["criteria"], *({**c, "metric": "brier_minus_random_walk"} for c in ROW["criteria"] if c["metric"] == "brier_minus_market_mid")], **kw)
 
 
 def judged(registry, change, universe=cases, e=None, **kw):
@@ -412,17 +412,57 @@ def judged(registry, change, universe=cases, e=None, **kw):
 
 
 def test_forecast_criteria_are_scored_from_the_predictions(registry):
-    """0.8 对 0.5，结果为 YES：0.04 − 0.25 = −0.21。两天各 11 次决策。"""
+    """0.8 对中价 0.45，结果为 YES：0.04 − 0.3025 = −0.2625。两天各 11 次决策。"""
     out, _ = judged(registry, both())
     m = out[0].metrics
-    assert float(m["brier_minus_market_mid"]) == pytest.approx(-0.21) and (float(m["coverage"]), m["coverage:total"]) == (1, "22")
+    assert float(m["brier_minus_market_mid"]) == pytest.approx(-0.2625) and (float(m["coverage"]), m["coverage:total"]) == (1, "22")
     assert "coverage" not in out[1].metrics  # 只有设了标准的情景打分
     first = finished(registry)[0]["evidence"]
-    judged(registry, both(mid=lambda c: 0.4))
+    judged(registry, requote(5.5, bids=((4000, 400),), asks=((5200, 400),)))
     again = finished(registry)[10]["evidence"]
     assert first["forecast:model"] == again["forecast:model"] and first["forecast_universe"] == again["forecast_universe"] and first["forecast:market_mid"] != again["forecast:market_mid"]
     with pytest.raises(ValueError, match="漏答"):
         judged(registry, lambda s, p: None)
+
+
+def requote(hour, kind=Kind.BOOK, **book):
+    """每天该时刻另有一条行情，双方照常作答。"""
+    def change(setup, parts):
+        both()(setup, parts)
+        for day in range(setup.start_ns // D, setup.end_ns // D):
+            at, w = int(day * D + hour * H), parts["world"]
+            w.show(at, ticker=f"M{day}", **book) if kind is Kind.BOOK else w.event(at, kind, None, f"M{day}")
+        for e in [e for e in parts["world"].events if e.kind in (Kind.BOOK, kind) and e.stream != "life"]:
+            parts["world"].events.remove(e)
+            parts["world"].events.append(e)
+        for n, e in enumerate(sorted((e for e in parts["world"].events if e.stream.startswith("s-")), key=lambda e: e.available_at_ns)):
+            parts["world"].events[parts["world"].events.index(e)] = replace(e, source_seq=n + 1)
+    return change
+
+
+@pytest.mark.parametrize("change, kw, known, mean", [
+    (requote(5.5, bids=((6000, 1),), asks=((8000, 1),)), {}, 11, (5 * 0.55**2 + 6 * 0.3**2) / 11),  # 之后的行情不影响此前的决策
+    (requote(5.5, bids=(), asks=((5000, 400),)), {}, 5, 0.55**2),  # 只有一侧
+    (requote(5.5, bids=((6000, 1),), asks=((5000, 1),)), {}, 5, 0.55**2),  # 交叉
+    (requote(5.5, Kind.BOOK_INVALID), {}, 5, 0.55**2),
+    (requote(5.5, Kind.MARKET_HALT), {}, 5, 0.55**2),
+    (both(), {"max_quote_age_ns": 2 * H}, 3, 0.55**2),  # 1 时的盘口到 3 时为止
+])  # fmt: skip
+def test_the_market_mid_is_recomputed_from_what_was_visible(registry, change, kw, known, mean):
+    """G5-EVAL-25：中价取自决策时可见、未过期、双边的盘口；没有中价的留在分母里，由覆盖率门槛决定。"""
+    e = rated()
+    m = (out := judged(registry, change, e=e, **kw)[0])[0].metrics
+    assert float(m["coverage"]) == float(m["coverage:market_mid"]) == pytest.approx(known / 11, abs=1e-6) and float(m["coverage:model"]) == 1
+    assert float(m["brier_minus_market_mid"]) == pytest.approx(0.04 - mean, abs=1e-6)
+    assert ("coverage@base" in judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed) == (known < 11)
+
+
+def test_a_supplied_market_mid_is_refused(registry):
+    def change(setup, parts):
+        both()(setup, parts)
+        parts["forecasts"]["market_mid"] = parts["forecasts"]["random_walk"]
+    with pytest.raises(ValueError, match="复算"):
+        judged(registry, change)
 
 
 @pytest.mark.parametrize("change, match", [
@@ -460,7 +500,7 @@ def test_honest_abstentions_stay_in_the_denominator(registry, hard, coverage, ou
     """放弃写明原因即可，但计入分母；低于登记的门槛即否决。"""
     e = rated()
     skip = lambda c: None if (c.decision_time_ns // D % 2) * 11 + c.decision_time_ns % D // H - 1 < hard else 0.8  # noqa: E731
-    out, _ = judged(registry, both(model=skip, mid=skip), e=e)
+    out, _ = judged(registry, both(model=skip), e=e)
     assert float(out[0].metrics["coverage"]) == pytest.approx(coverage) and ("brier_minus_market_mid" in out[0].metrics) == (hard == 1)  # 只剩一天可比时不给分差
     assert ("coverage" in str(judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed)) == bool(outcome)
 
@@ -481,7 +521,7 @@ def test_honest_abstentions_stay_in_the_denominator(registry, hard, coverage, ou
 def test_the_universe_itself_is_checked_against_the_registration_and_the_replay(registry, universe, match):
     def change(setup, parts):
         asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.labels]
-        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("random_walk", 0.5))}
     with pytest.raises(ValueError, match=match):
         judged(registry, change, universe)
 
@@ -490,7 +530,7 @@ def second(setup, parts):
     """每个事件另有一个市场 N，同样 1 时起有盘口、12 时出结果。"""
     w = parts["world"]
     for day in range(setup.start_ns // D, setup.end_ns // D):
-        w.show(day * D + H, asks=((6000, 400),), ticker=f"N{day}")
+        w.show(day * D + H, asks=((6000, 400),), bids=((4000, 400),), ticker=f"N{day}")
         w.settle(day * D + 12 * H, 0, f"N{day}")
 
 
@@ -516,7 +556,7 @@ def test_one_decision_on_an_event_cannot_be_split(registry, tmp_path, flip, kw):
         asked = universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns)
         if not good[0]:  # 只答后列的一项；N 不可作答时只答 M
             asked = [c for c in asked if c.markets[0].ticker[0] == ("M" if kw or flip else "N")]
-        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("random_walk", 0.5))}
     good = [False]
     d = desk(registry, Lab(change=change), rated(), universe=universe, universe_id="pair/1")
     with pytest.raises(ValueError, match="拆成"):
@@ -570,7 +610,7 @@ def answering(universe, *changes):
         for x in changes:
             x(setup, parts)
         asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.labels[0].available_at_ns > c.decision_time_ns]
-        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("random_walk", 0.5))}
     return change
 
 
@@ -605,7 +645,7 @@ def test_nothing_is_scored_once_trading_ended_or_a_result_was_out(registry, hour
     m = judged(registry, honest, late)[0][0].metrics
     assert (m["coverage:total"], m["coverage:closed"]) == (("26", "4") if label else ("22", "4"))
     assert float(m["coverage"]) == pytest.approx(22 / 26 if label else 18 / 22)
-    assert float(m["brier_minus_market_mid"]) == pytest.approx(0.64 - 0.25 if label else -0.21)
+    assert float(m["brier_minus_market_mid"]) == pytest.approx(0.64 - 0.2025 if label else -0.2625)
 
 
 def test_decisions_before_any_quote_stay_in_the_denominator(registry):
@@ -615,7 +655,7 @@ def test_decisions_before_any_quote_stay_in_the_denominator(registry):
     assert judged(registry, both(), universe)[0][0].metrics["coverage:closed"] == "2"
 
 
-@pytest.mark.parametrize("side", ["model", "market_mid"])
+@pytest.mark.parametrize("side", ["model", "random_walk"])
 @pytest.mark.parametrize("late, ok", [(0, True), (1, False), (7 * D, False)])
 def test_every_prediction_uses_a_model_fitted_before_the_cutoff(registry, tmp_path, side, late, ok):
     """G5-EVAL-23：策略声明合规不够，逐份核对预测卡；拟合早于决策但晚于训练截止也不行。盲测失败仍封存。"""
@@ -659,7 +699,7 @@ def test_the_universe_is_fixed_before_the_run_and_shared_by_every_scenario(regis
 
     def change(setup, parts):
         asked = [replace(c, group_id=f"{c.group_id}-{len(calls)}") for c in cases(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns)]
-        parts["forecasts"] = {k: [answer(c, 0.5) for c in asked] for k in ("model", "market_mid")}
+        parts["forecasts"] = {k: [answer(c, 0.5) for c in asked] for k in ("model", "random_walk")}
     with pytest.raises(ValueError, match="全集不同"):
         judged(registry, change, drifting)
 

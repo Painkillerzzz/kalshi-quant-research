@@ -21,19 +21,20 @@ from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.record import plain
 from kqr.research.experiment import BASE, COVERAGE, RELATIVE, Trial, required_scenarios, rivals
-from kqr.research.export import Source, export_run
+from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
 from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
 from kqr.research.stress import Stress
 from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
-from kqr.research.universe import Case, check_answers, check_replay, fixed
+from kqr.research.universe import Case, check_answers, check_replay, fixed, mid_scores
 from kqr.research.verdict import Verdict
 from kqr.sim.taker import FillModel
 
 NO_TRADE = "no_trade"
 CANDIDATE = "candidate"
+MARKET_MID = "market_mid"  # 由入口从决策时可见的盘口复算，不接受外来的概率
 PHASES = ("validation", "test")
 
 
@@ -62,7 +63,7 @@ class Setup:
 
 @dataclass(frozen=True)
 class Completed:
-    """一次回放的产物。`forecasts` 为 {"model": 行, 基准名: 行}，行是 (TrainingExample, 应答)，只在登记了预测类标准时需要。"""
+    """一次回放的产物。`forecasts` 为 {"model": 行, 基准名: 行}，行是 (TrainingExample, 应答)，只在登记了预测类标准时需要。市场中价由入口复算，不在此列。"""
 
     book: Book
     facts: list[tuple[object, int]]
@@ -233,9 +234,10 @@ class OutOfSample:
         result = done.source.result
         evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if role == CANDIDATE:
-            found |= self._forecasts(setup, done, cases, attempts)
-            if names := rivals(e, scenario):
-                evidence |= {"forecast_universe": universe} | {f"forecast:{n}": digest(_flat(done.forecasts[n])) for n in ("model", *names)}
+            scored, cited = self._forecasts(setup, done, cases, attempts)
+            found |= scored
+            if cited:
+                evidence |= {"forecast_universe": universe} | {f"forecast:{n}": v for n, v in cited.items()}
         return _Cell(report, found, evidence, result.manifest, universe)
 
     def _check(self, setup: Setup, fees: FeeQuery, done: Completed) -> None:
@@ -282,22 +284,31 @@ class OutOfSample:
         decisions = range(setup.start_ns, setup.decision_end_ns, setup.step_ns)
         return fixed(self._protocol.universe(decisions, setup.end_ns), self._e.scope, self._e.split.group_rule, decisions, setup.end_ns)
 
-    def _forecasts(self, setup: Setup, done: Completed, cases: tuple[Case, ...], attempts: int) -> dict[str, str]:
-        """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。分母为事先取定的全集。"""
+    def _forecasts(self, setup: Setup, done: Completed, cases: tuple[Case, ...], attempts: int) -> tuple[dict[str, str], dict[str, str]]:
+        """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。分母为事先取定的全集。返回指标，与各方依据的摘要。"""
         e, names, out = self._e, rivals(self._e, setup.scenario), {}
         if not names:
-            return out
+            return out, {}
+        if MARKET_MID in done.forecasts:
+            raise ValueError("市场中价由入口从回放的盘口复算，不接受外来的概率")
         answerable = check_replay(cases, done.source.events, range(setup.start_ns, setup.decision_end_ns, setup.step_ns))
-        for side in ("model", *names):
+        given = [side for side in ("model", *names) if side != MARKET_MID]
+        for side in given:
             check_answers(answerable, side, setup.environment, setup.fit_cutoff_ns, done.forecasts.get(side) or ())
+        cited = {side: digest(_flat(done.forecasts.get(side) or ())) for side in given}
+        if MARKET_MID in names:
+            mids = visible_mids(done.source, [(m.ticker, c.decision_time_ns) for c in answerable for m in c.markets], self._protocol.max_quote_age_ns)
+            cited[MARKET_MID] = digest([[*key, *mid] for key, mid in mids.items()])
         count = lambda rows: sum(len(c.markets) for c in rows)  # noqa: E731
         total = count(cases)
         out |= {"coverage:total": str(total), "coverage:excluded": str(count(c for c in cases if c.excluded is not None)),
                 "coverage:unsettled": str(count(c for c in cases if c.excluded is None and not c.labels)),
                 "coverage:closed": str(count(c for c in cases if c.excluded is None and c.labels) - count(answerable))}  # fmt: skip
         if not answerable:
-            return out | {COVERAGE: "0"}
-        scores = {side: score(done.forecasts[side]) for side in ("model", *names)}
+            return out | {COVERAGE: "0"}, cited
+        scores = {side: score(done.forecasts[side]) for side in given}
+        if MARKET_MID in names:
+            scores[MARKET_MID] = mid_scores(answerable, setup.environment, mids)
         out |= {f"coverage:{side}": text(len(s.rows) / total) for side, s in scores.items()}
         shared = []
         for name in names:
@@ -312,7 +323,7 @@ class OutOfSample:
             for metric, diff in zip((p + name for p in RELATIVE), (c.brier_diff, c.log_loss_diff), strict=True):
                 # 只在双方都打分的决策上比较，各自独有的数量一并记下
                 out |= {metric: text(diff.mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
-        return out | {COVERAGE: text(min(shared) / total)}
+        return out | {COVERAGE: text(min(shared) / total)}, cited
 
 
 def _evidence(cell: _Cell, idle: _Cell) -> dict[str, str]:

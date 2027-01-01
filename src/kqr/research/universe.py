@@ -5,13 +5,15 @@
 全集本身再与回放的事件核对：有盘口可看的市场，在其有盘口之后、收盘或出结果之前的每个决策时刻都须列入；标签须就是回放中的结算；已收盘或已出结果的时刻不得作答。
 """
 
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from kqr.core.strict import strict
 from kqr.models.interface import Abstention, Label, MarketTerms, Prediction, TrainingExample
 from kqr.replay.api import Event, Kind
 from kqr.research.experiment import Scope
+from kqr.research.forecast import Row, ScoreSet
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,24 @@ def check_replay(cases: Sequence[Case], events: Iterable[Event], decisions: rang
     def live(m: MarketTerms, t: int) -> bool:
         return m.ticker in opened and opened[m.ticker] <= t < min(m.close_time_ns, ended.get(m.ticker, m.close_time_ns))
     return tuple(c for c in cases if c.excluded is None and c.labels and all(live(m, c.decision_time_ns) for m in c.markets))
+
+
+def mid_scores(cases: Sequence[Case], environment: str, mids: Mapping[tuple[str, int], tuple[int | None, dict]]) -> ScoreSet:
+    """市场中价基准的分数。概率就是决策时可见盘口的中价，各市场分别取，不归一；没有中价的按原因计为未打分。"""
+    rows, skipped, exploratory = [], Counter(), False
+    for c in cases:
+        results = {x.ticker: x for x in c.labels}
+        for m in c.markets:
+            double, basis = mids[m.ticker, c.decision_time_ns]
+            exploratory |= "V3" in (results[m.ticker].tier, m.tier, basis.get("tier"))
+            if double is None:
+                skipped[f"abstained:{basis['basis']}"] += 1
+            elif results[m.ticker].result == "scalar":
+                skipped["abnormal_settlement"] += 1
+            else:
+                rows.append(Row(m.ticker, c.group_id, c.decision_time_ns, m.close_time_ns - c.decision_time_ns, double / 20_000, int(results[m.ticker].result == "yes"), ()))
+    rows.sort(key=lambda r: (r.decision_time_ns, r.ticker))
+    return ScoreSet(environment, tuple(rows), len(rows) + skipped.total(), skipped, exploratory)
 
 
 def check_answers(answerable: Sequence[Case], side: str, environment: str, fit_cutoff_ns: int, pairs: Sequence[tuple[TrainingExample, Prediction | Abstention]]) -> None:
