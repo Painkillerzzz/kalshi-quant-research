@@ -710,6 +710,19 @@ def test_a_close_or_a_result_that_cannot_be_keyed_is_no_evidence_in_the_list(seq
     assert not r.complete and r.unresolved == ("SYNBTC-E1-T",)
 
 
+@pytest.mark.parametrize("event", ["created", "close_date_updated", "determined"])
+def test_a_market_known_only_from_a_frame_that_cannot_be_keyed_is_listed_as_undecided(event):
+    """坏帧仍说明有这个市场。它列入名单而没有可用的定义与收盘，计为未决，不算作该次目录的缺失，也不使名单显得完整。"""
+    t = Tape()
+    listing(t, 0, [row(1)])
+    ref = t.frame(5, event, ticker="SYNBTC-E9-T", seq=0, close_ts=tc.C1500 // S, result="yes", settlement_value="1.0000")
+    listing(t, 20, [row(1)])
+    r = roster(t, 21)
+    (m,) = [m for m in r.members if m.ticker == "SYNBTC-E9-T"]
+    assert (m.evidence_id, m.close_time_ns) == (ref, None) and m.reason
+    assert (r.complete, r.detail, r.missing, r.unresolved) == (False, "unresolved_known_markets", (), ("SYNBTC-E9-T",))
+
+
 # ---- 事件归属 ----
 
 M = "SYNBTC-E1-T"

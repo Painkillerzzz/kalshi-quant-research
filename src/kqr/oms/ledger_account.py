@@ -8,7 +8,7 @@ from kqr.catalog.types import FeeQuery
 from kqr.ledger.book import BookFailed
 from kqr.ledger.fees import FeeSegment, FeeUnknown, fee_segments_as_of
 from kqr.ledger.store import LedgerStore
-from kqr.ledger.types import CancelRequested, CloseCorrected, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve
+from kqr.ledger.types import CancelRequested, CloseCorrected, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, decode
 from kqr.oms.ports import AccountFailed, FeeInvalid
 
 
@@ -58,6 +58,10 @@ class LedgerAccount:
             body = s.evidence(used_for, ref, intent_id, self.fee_environment)
             row = *(body.pop(k) for k in ("used_for", "ref", "intent_id")), json.dumps(body, sort_keys=True)
             self._db.execute("INSERT INTO oms_fee_evidence(used_for, ref, intent_id, body) VALUES (?,?,?,?)", row)
+
+    def facts(self) -> list[tuple[object, int]]:
+        """按入账次序的 (事实, 时刻)，供研究导出重放账本。"""
+        return [(decode(json.loads(body)), at) for at, body in self._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
 
     def fee_evidence(self) -> list[dict]:
         """每次预留与每笔成交实际所用的费率及公告，按发生次序。"""

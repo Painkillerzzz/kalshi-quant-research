@@ -140,7 +140,9 @@ def test_ordinary_progress_and_repeated_pages_are_not_disagreements(check):
     ("yes", "100.01", "0.0000", "contradictions", 3), ("no", "99.99", "1.0000", "contradictions", 3), ("yes", "100.01", "0.5000", "contradictions", 3),
     ("yes", "100.01", None, "missing", 0), ("no", "99.99", None, "missing", 0), ("yes", "100.01", "", "unreadable", 3), ("no", "99.99", "", "unreadable", 3),
     ("yes", "100.01", "1e0", "unreadable", 3), ("yes", "100.01", "abc", "unreadable", 3),
-    ("yes", "100.01", 1, "unreadable", 3), ("yes", "100.01", 1.0, "unreadable", 3), ("yes", "100.01", "1.00000", "unreadable", 3), ("no", "99.99", 0, "unreadable", 3), ("no", "99.99", "0", "matches", 0),
+    ("yes", "100.01", 1, "unreadable", 3), ("yes", "100.01", 1.0, "unreadable", 3), ("yes", "100.01", "1.0000000", "unreadable", 3), ("no", "99.99", 0, "unreadable", 3), ("no", "99.99", "0", "matches", 0),
+    ("yes", "100.01", "1.000000", "matches", 0), ("yes", "100.01", "1.00000", "matches", 0), ("no", "99.99", "0.000000", "matches", 0),
+    ("yes", "100.01", "0.999999", "contradictions", 3), ("yes", "100.01", "1.000001", "unreadable", 3), ("no", "99.99", "0.000001", "contradictions", 3), ("no", "99.99", "-0", "unreadable", 3),
 ])  # fmt: skip
 def test_the_published_payout_is_checked_against_the_result(check, result, final, paid, kind, code):
     """公布值、方向与时刻都相符，支付仍可能相反。没有提供与明确矛盾分开计。"""
