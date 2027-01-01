@@ -204,13 +204,13 @@ class _Exchange(_Run):
         for t in source.result.trace:
             if t["type"] == "decision":
                 index = t["index"]
-            elif t["type"] == "gate":
+            elif t["type"] in ("gate", "guard"):
+                own = t["type"] == "guard"  # 账户自行撤单，不经策略
                 for s in t["submissions"]:
                     body = bodies.get((t["at_ns"], digest(s["body"])))
-                    if body is None:
+                    if body is None or own and not isinstance(body, CancelRequested):
                         raise ValueError(f"请求 {s['request_id']} 在账本中没有同一时刻获批的预留或撤单")
-                    delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s["request_id"], index)
-                    self.push(t["at_ns"] + delay, ARRIVAL, (Submission(s["request_id"], tuple(s["entity"]), body), None))
+                    self.push(self.arrival_ns(t["at_ns"], s["request_id"], t["at_ns"] if own else index), ARRIVAL, (Submission(s["request_id"], tuple(s["entity"]), body), None))
 
     def decision(self, at_ns, index) -> None:
         pass

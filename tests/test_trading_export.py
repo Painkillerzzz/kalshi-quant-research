@@ -749,6 +749,52 @@ def test_cancelled_resting_orders_are_replayed_too():
     assert (o.filled_e2, o.unfilled_reason) == (50, "user")
 
 
+class Guarded(Account):
+    """第一次核对到 `after` 之后即自行撤单 a，只撤一次。"""
+
+    after, done = 0, False
+
+    def on_clock(self, now):
+        if self.done or now < self.after or "a" not in self.markets:
+            return GateResult()
+        self.done, fact = True, CancelRequested(ENV, "a", "guard")
+        self.apply(fact, now)
+        return GateResult((Submission("guard:a", (ENV, "A"), fact),))
+
+
+@pytest.mark.parametrize("after, cause", [(2 * H + 1, "report"), (5 * H, "decision")])
+def test_cancels_sent_by_the_account_itself_are_replayed_too(after, cause):
+    """#99：停机撤单不在决策的风控结果里，另记为 guard；到达时刻含同样的附加延迟。"""
+    w = World(gtc="rest", latency=(1, 2, 3, 1000))
+    w.account = lambda world: type("G", (Guarded,), {"after": after})(world)
+    w.show(H, asks=((5000, 50),))
+    w.order("a", 2 * H, limit=5000, count=100, tif="gtc", until=D)
+    (o,) = w.export().orders
+    (g,) = [t for t in w.go()[0].trace if t["type"] == "guard"]
+    assert (g["cause"], o.filled_e2, o.unfilled_reason) == (cause, 50, "user")
+    with pytest.raises(ValueError, match="没有同一时刻"):
+        refiled(w, lambda trace: next(t for t in trace if t["type"] == "guard")["submissions"][0]["body"].update(evidence_id="other"))
+    with pytest.raises(ValueError, match="不符"):
+        refiled(w, lambda trace: [t for t in trace if t["type"] != "guard"])
+
+
+def test_the_account_itself_may_only_cancel():
+    """把策略的委托改记成账户自行发出的，拒绝。"""
+    w = held()
+
+    def edit(trace):
+        gate = next(t for t in trace if t["type"] == "gate" and t["submissions"])
+        gate.update(type="guard", cause="decision")
+    with pytest.raises(ValueError, match="恰好发出一次"):
+        refiled(w, edit)
+
+    def copy(trace):
+        gate = next(t for t in trace if t["type"] == "gate" and t["submissions"])
+        return [*trace, gate | {"type": "guard", "cause": "decision"}]
+    with pytest.raises(ValueError, match="获批的预留或撤单"):
+        refiled(w, copy)
+
+
 # 估值的证据
 
 
