@@ -418,7 +418,7 @@ def test_failed_build_publishes_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(synthetic, "world", moved)
     assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2"]) == 1
     monkeypatch.setattr(synthetic, "world", real)
-    monkeypatch.setattr("kqr.samples.btc15m.__main__.write_labels", lambda *_: (_ for _ in ()).throw(OSError("磁盘")))
+    monkeypatch.setattr("kqr.samples.btc15m.__main__.write_settled", lambda *_, **k: (_ for _ in ()).throw(OSError("磁盘")))
     assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2"]) == 1
     assert not list(tmp_path.iterdir())
 
