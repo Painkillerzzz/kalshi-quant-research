@@ -13,7 +13,7 @@ from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import PageError, market_rows, source_definition
 from kqr.catalog.roster import RECEIPTS, Claims, Sightings
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
-from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, FeeQuery, PriceRange, RuleChange
+from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, ExploratoryContract, FeeQuery, PriceRange, RuleChange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable, _instant
 
@@ -31,6 +31,7 @@ class _Seen:
     reason: str | None = None
     detail: str | None = None
     against: tuple[str, ...] = ()
+    trial: "_Seen | None" = None  # 映射尚为 proposed 时，假如获批会得到的结论。只供 explore_as_of
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,17 @@ class ContractTable:
         if a.value.reason:
             return replace(a, value=None, reason=a.value.reason, detail=a.value.detail, related_evidence=a.value.against)
         return replace(a, value=a.value.contract)
+
+    def explore_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+        """映射尚为 proposed 的也给出，其余条件与 contract_as_of 相同：登记的键、事件归属、争议照常核对，blocked 与没有登记的不给。"""
+        a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        if not a.ok:
+            return a
+        seen = a.value.trial or a.value
+        if seen.reason:
+            return replace(a, value=None, reason=seen.reason, detail=seen.detail, related_evidence=seen.against)
+        c = seen.contract
+        return replace(a, value=ExploratoryContract(c.definition, c.comparison, c.payout_model, c.rule, c.market_day, "proposed" if a.value.trial else "mapped"))
 
     def roster_as_of(self, environment: str, series: str, decision_time_ns: int, *, max_listing_age_ns: int | None) -> CatalogRoster:
         """只用当时已收到的现行目录页、帧与事件记录。历史目录只列已结算的市场，不在此列。"""
@@ -459,16 +471,27 @@ class ContractTable:
             "environment": env, "series_ticker": d.series_ticker, "template_fingerprint": t.fingerprint, **{k: list(v) if isinstance(v, tuple) else v for k, v in t.meaning.items()},
             "mapping_status": a.status if a and a.status != "proposed" else "needs_mapping",
         }  # fmt: skip
-        if not mapped:
-            return _Seen(None, "needs_mapping", f"terms:{terms}" if (env, d.series_ticker, t.fingerprint) in self._reviewed else t.fingerprint), d
+        if mapped:
+            return self._owned(env, a, t, d), d
+        trial = None
+        if a is not None and a.status == "proposed":
+            try:
+                _agree(a, t)
+                trial = self._owned(env, a, t, d)
+            except ValueError as e:
+                trial = _Seen(None, "unsupported", str(e))
+        return _Seen(None, "needs_mapping", f"terms:{terms}" if (env, d.series_ticker, t.fingerprint) in self._reviewed else t.fingerprint, trial=trial), d
+
+    def _owned(self, env: str, a: Approval, t: Template, d: ContractDefinition) -> _Seen:
+        """映射可用之后，还须有独立记录证明事件所属的系列。"""
         said = self._belongs.get((env, d.event_ticker), {})
         if others := [next(iter(sources.values())) for name, sources in said.items() if name != d.series_ticker]:
-            return _Seen(None, "conflict", "event_series", tuple(others)), d
+            return _Seen(None, "conflict", "event_series", tuple(others))
         if (forged := self._forged.get((env, d.event_ticker))) and None not in said.get(d.series_ticker, ()):
-            return _Seen(None, "conflict", "event_series", (forged,)), d
+            return _Seen(None, "conflict", "event_series", (forged,))
         if not said:
-            return _Seen(None, "not_yet_available", "event_series"), d
-        return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day)), d
+            return _Seen(None, "not_yet_available", "event_series")
+        return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day))
 
     def _define(self, env: str, row: dict, t: Template, url: str, terms: str, now: int) -> ContractDefinition:
         def typed(name, kind):
