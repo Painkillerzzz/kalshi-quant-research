@@ -889,13 +889,112 @@ def test_the_boundary_of_a_refusal_keeps_its_own_evidence(value):
     tape.page(40, updated=22, **OPEN)
     look = lambda t: SettlementTable(tape.rows).refused_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
     first, now = look(29), look(40)
-    assert (first.evidence_id, first.bound_evidence_id, first.bound_ns, first.sides) == ("r0", "r0", T0 + 18 * S, ())
+    assert (first.evidence_id, first.bound_evidence_id, first.bound_ns, first.sides) == ("r0", "r0", T0 + 18 * S, (("r0", T0 + 20 * S),))
     assert (now.evidence_id, now.available_at_ns, now.bound_evidence_id, now.bound_received_at_ns, now.bound_ns) == ("r0", T0 + 20 * S, "r1", T0 + 30 * S, T0 + 25 * S)
-    assert now.sides == (("r1", T0 + 30 * S),)
+    assert now.sides == (("r0", T0 + 20 * S), ("r1", T0 + 30 * S))
     tape.page(45, updated=25, **FINE | {"settlement_value_dollars": value})
     tape.page(46, updated=18, **FINE)
     assert look(50) == now and look(29) == first
     tape.page(47, updated=25, **FINE | {"settlement_value_dollars": "0.111111"})  # 同刻、同原因而支付不同，另列
-    assert look(50).sides == (("r1", T0 + 30 * S), ("r5", T0 + 47 * S)) and look(46) == now
+    assert look(50).sides == (("r0", T0 + 20 * S), ("r1", T0 + 30 * S), ("r5", T0 + 47 * S)) and look(46) == now
     tape.page(60, updated=26, **OPEN)
     assert look(59) and look(60) is None
+
+
+def contested():
+    """同一帧键给过两份内容，发出时刻同为 20，分别在 21、22 收到。"""
+    tape = Tape()
+    tape.determined(21, seq=7, sent=20)
+    tape.determined(22, seq=7, sent=20, result="no", value="0.0000")
+    return tape
+
+
+@pytest.mark.parametrize("known_before", [False, True])
+@pytest.mark.parametrize("value", ["0.333333", "0.4200"], ids=["存不下", "读得出"])
+@pytest.mark.parametrize("source", ["frame", "page"])
+def test_an_undated_result_received_during_a_dispute_postpones_its_end(source, value, known_before):
+    """矛盾期间收到的结果不能解除矛盾，但没写时刻就不能证明它早于收到时刻，此后的目录页须晚于收到时刻才恢复。"""
+    tape = contested()
+    if known_before:
+        tape.page(10, updated=9)
+    if source == "frame":
+        tape.determined(30, seq=8, result="scalar", value=value)
+        timeless(tape)
+    else:
+        tape.page(30, updated_time=None, **FINE | {"settlement_value_dollars": value})
+    why, ref = "conflict" if value == "0.4200" else "value_finer_than_stored", tape.rows[-1]["raw_ref"]
+    assert refused(tape, 29) is None and refused(tape, 30) == (why, ref, 30) and dispute(tape, 30) == dispute(tape, 29) == (("r0", "r1"), 22)
+    if source == "frame":
+        redeliver(tape, len(tape.rows) - 1, 35)
+    tape.page(40, updated=25)
+    tape.page(41, updated=30)
+    tape.page(42, updated=30, **OPEN)
+    tape.page(43, updated_time=None, **OPEN)
+    assert refused(tape, 45) == refused(tape, 30) and dispute(tape, 45) == dispute(tape, 29)
+    assert (known(tape, 45) or (0, "conflict"))[1] == "conflict"
+    tape.page(50, updated=31)
+    assert refused(tape, 49) and dispute(tape, 49) and refused(tape, 50) is dispute(tape, 50) is None and known(tape, 50)[1] == "yes"
+    whole = SettlementTable(tape.rows)
+    for t in range(9, 52):
+        cut, at = SettlementTable([r for r in tape.rows if r["received_at_ns"] <= T0 + t * S]), ("synthetic", "SYN-E-1", T0 + t * S)
+        assert (cut.known_at(*at), cut.disputed_at(*at), cut.refused_at(*at)) == (whole.known_at(*at), whole.disputed_at(*at), whole.refused_at(*at))
+
+
+def test_a_result_proven_older_than_the_dispute_does_not_postpone_its_end():
+    tape = contested()
+    tape.page(30, updated=19, **FINE)
+    tape.determined(31, seq=9, sent=18, result="scalar", value="0.333333")
+    assert refused(tape, 31) is None
+    tape.page(40, updated=21)
+    assert known(tape, 40)[1] == "yes" and dispute(tape, 40) is None
+
+
+def test_an_undated_usable_result_after_a_withdrawal_is_published_but_unusable():
+    """撤回之后又来一份没写时刻的结果：先后不明，不恢复；也不能让来源时刻更早的目录页恢复。"""
+    tape = Tape()
+    tape.page(20, updated=18)
+    tape.page(25, updated=24, **OPEN)
+    ref = tape.page(30, updated_time=None)
+    tape.page(40, updated=27)
+    assert known(tape, 40)[1] == "withdrawn" and refused(tape, 40) == ("conflict", ref, 30)
+    tape.page(50, updated=31)
+    assert known(tape, 50)[1] == "yes" and refused(tape, 50) is None
+
+
+def test_no_mix_of_stops_lets_earlier_content_bring_a_result_back():
+    """撤回、矛盾、异常支付任意叠加：收到没写时刻的异常支付之后，只有来源时刻更晚的目录页或帧才恢复；三种查询逐时刻等于截短重建。"""
+    rng, held, back = random.Random(11), 0, 0
+    for _ in range(400):
+        tape, sure, undated, t = Tape(), [], [], 20
+        for seq in range(1, 11):
+            t += rng.randrange(1, 4)
+            said, pay = max(1, t - rng.randrange(9)), rng.choice((("yes", "1.0000"), ("no", "0.0000"), ("scalar", "0.333333")))
+            kind = rng.choice(("page", "page", "blank", "blank?", "frame", "clash", "page?", "frame?"))
+            if kind in ("blank", "blank?"):
+                tape.page(t, **OPEN, **({"updated": said} if kind == "blank" else {"updated_time": None}))
+            elif kind == "page":
+                tape.page(t, updated=said, result=pay[0], settlement_value_dollars=pay[1], expiration_value="")
+            elif kind == "page?":
+                tape.page(t, updated_time=None, **FINE)
+            else:
+                tape.determined(t, max(1, seq - 1) if kind == "clash" else seq, *(("scalar", "0.333333") if kind == "frame?" else pay), sent=said)
+                if kind == "frame?":
+                    timeless(tape)
+            if kind in ("page", "blank", "frame", "clash"):  # 写明时刻的空白页也可使它回到尚未公布
+                sure.append((t, said))
+            if kind in ("page?", "frame?"):
+                undated.append(t)
+        tape.page(t + 5, updated=t + 4)
+        whole = SettlementTable(rng.sample(tape.rows, len(tape.rows)))
+        for now in range(20, t + 6):
+            at, cut = ("synthetic", "SYN-E-1", T0 + now * S), SettlementTable([r for r in tape.rows if r["received_at_ns"] <= T0 + now * S])
+            y = whole.known_at(*at)
+            assert (cut.known_at(*at), cut.disputed_at(*at), cut.refused_at(*at)) == (y, whole.disputed_at(*at), whole.refused_at(*at))
+            bound = max((u for u in undated if u <= now), default=0)
+            if bound and not any(bound < said and got <= now for got, said in sure) and now < t + 5:
+                held += 1
+                assert y is None or y.reason
+                assert whole.refused_at(*at) or whole.disputed_at(*at)
+        assert whole.known_at(*at).result == "yes" and whole.refused_at(*at) is whole.disputed_at(*at) is None
+        back += bool(undated)
+    assert held > 500 and back > 200

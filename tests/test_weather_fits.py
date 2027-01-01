@@ -170,6 +170,74 @@ def test_a_gap_shows_what_moved_the_boundary_of_a_refusal(root, tmp_path):
     assert gap["reason"] == "label_value_finer_than_stored" and e["available_at_ns"] == start + 41 * H and [x["received_at_ns"] for x in e["disputed"]] == [start + 45 * H]
 
 
+def undated(at, seq, value="0.333333"):
+    """第三桶的异常支付帧，没写发出时刻。"""
+    at, frame = determined(at, seq, 2, "scalar", value, False)
+    raw = json.dumps({k: v for k, v in json.loads(frame["raw"]).items() if k != "sending_ts_ms"})
+    return at, {**frame, "raw": raw, "raw_sha256": sha256(raw)}
+
+
+@cache
+def settled_row():
+    ticker = synthetic.markets("KNYC", GROWN, 0)[2]["ticker"]
+    pages = (json.loads(r["raw"]).get("markets", []) for _, r in synthetic._catalog("KNYC") if r.get("path") == "/markets")
+    return next(m for rows in pages for m in rows if m["ticker"] == ticker and m["status"] == "finalized")
+
+
+def paged(at, source, **kw):
+    """第三桶正常结算后的现行目录页，更新时刻改为 source，kw 改动其余字段。"""
+    row = settled_row()
+    return at, synthetic._page("/markets", {"markets": [{**row, "updated_time": synthetic._iso(source), **kw}], "cursor": ""}, series_ticker="SYNHIGHNY")
+
+
+OPEN = {"status": "active", "result": "", "settlement_value_dollars": None, "expiration_value": "", "settlement_ts": None}
+
+
+@pytest.mark.parametrize("source,back", [(45, False), (50, False), (51, True)])
+def test_a_result_received_during_a_dispute_keeps_the_day_out_until_a_later_page(root, tmp_path, source, back):
+    """两帧撞号后又收到没写时刻的异常支付：来源时刻不晚于它收到时刻的目录页不能让该站日重新参与拟合。"""
+    start, day = climate_day(STATIONS["KNYC"], GROWN)[0], date(2030, 3, 5)
+    extra = [determined(start + 40 * H, 7, 2, "no", "0.0000", False), determined(start + 41 * H, 7, 2, "yes", "1.0000", False), undated(start + 50 * H, 8), paged(start + 60 * H, start + source * H)]
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT))
+    got = one_fit(made, day)[0]
+    assert got["contradictory"] == ([] if back else [{"group_id": f"KNYC/{GROWN}", "reason": "label_conflict"}])
+    gaps = made["coverage"]["gaps"]["training"]
+    assert bool(gaps) != back
+    for gap in gaps:
+        (e,) = [e for e in gap["evidence"] if e["reason"]]
+        assert gap["samples"] == 5 and start + 50 * H in [x["received_at_ns"] for x in e["disputed"]]
+
+
+@pytest.mark.parametrize("until,times", [(49, []), (50, [50]), (54, [50]), (55, [50, 55]), (58, [50, 55]), (70, None)])
+def test_a_gap_after_a_withdrawal_lists_the_result_that_blocks_recovery(root, tmp_path, until, times):
+    """撤回后又收到没写时刻的异常支付，随后较早的页不能恢复：缺口以撤回为主项，另列首次拒绝与当前边界；重送不重复，恢复后缺口消失。"""
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    first, second = undated(start + 50 * H, 8), undated(start + 55 * H, 9)
+    extra = [paged(start + 45 * H, start + 44 * H, **OPEN), first, (start + 52 * H, first[1]), second, (start + 56 * H, second[1]), paged(start + 57 * H, start + 53 * H), paged(start + 70 * H, start + 69 * H)]
+    s, src = grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT)
+    ticker = synthetic.markets("KNYC", GROWN, 0)[2]["ticker"]
+    row = lambda at: dataset._settlement(s, src, ticker, at)  # noqa: E731
+    e = row(start + until * H)
+    if times is None:
+        assert e["reason"] is None and e["disputed"] == [] and dataset.build(s, src)["coverage"]["gaps"]["training"] == []
+        assert row(start + until * H - 1)["reason"] == "withdrawn"
+        return
+    assert (e["reason"], e["available_at_ns"]) == ("withdrawn", start + 45 * H) and [x["received_at_ns"] for x in e["disputed"]] == [start + t * H for t in times]
+    assert len({e["evidence"], *(x["evidence"] for x in e["disputed"])}) == 1 + len(times)
+    if until in (50, 55):
+        assert len(row(start + until * H - 1)["disputed"]) == len(times) - 1
+
+
+def test_the_training_gap_itself_carries_the_refusal_after_a_withdrawal(root, tmp_path):
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    extra = [paged(start + 45 * H, start + 44 * H, **OPEN), undated(start + 50 * H, 8), paged(start + 57 * H, start + 48 * H)]
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT))
+    (gap,) = made["coverage"]["gaps"]["training"]
+    (e,) = [e for e in gap["evidence"] if e["reason"]]
+    assert (e["reason"], e["available_at_ns"], [x["received_at_ns"] for x in e["disputed"]]) == ("withdrawn", start + 45 * H, [start + 50 * H]) and all(x["evidence"] for x in e["disputed"])
+    assert one_fit(made, date(2030, 3, 5))[0]["contradictory"] == [{"group_id": f"KNYC/{GROWN}", "reason": gap["reason"]}]
+
+
 def test_conflicting_frames_are_found_whichever_of_them_is_escaped(root, tmp_path):
     """同一连接、同一序号而内容不同的两帧都不能作证。漏读其中一帧，另一帧就会被当真。"""
     at, seen = climate_day(STATIONS["KNYC"], GROWN)[0] + 40 * H, []

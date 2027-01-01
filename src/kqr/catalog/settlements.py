@@ -67,9 +67,9 @@ class Refusal:
 
     @property
     def sides(self) -> tuple[tuple[str, int], ...]:
-        """除首次那份以外的各份证据与收到时刻，不重复。"""
-        found = dict(self.against) | {self.bound_evidence_id: self.bound_received_at_ns}
-        return tuple(sorted(((ref, at) for ref, at in found.items() if ref != self.evidence_id), key=lambda x: (x[1], x[0])))
+        """首次、边界与各份对方证据，连同收到时刻，按先后列出，不重复。"""
+        found = dict(self.against) | {self.evidence_id: self.available_at_ns, self.bound_evidence_id: self.bound_received_at_ns}
+        return tuple(sorted(found.items(), key=lambda x: (x[1], x[0])))
 
 
 class _Bad(ValueError):
@@ -171,7 +171,11 @@ class SettlementTable:
             live = rec["path"] == "/markets"
             if live:
                 self._paged[key] = max(self._paged.get(key, 0), said)
-                if said <= self._disputes.get(key, -1):
+                if key in self._disputes and (updated is None or said <= self._boundary(key)):
+                    if row.get("result") not in (None, ""):
+                        self._contest(key, source, rec, row["result"], row.get("settlement_value_dollars"))
+                    elif updated is not None:
+                        self._hear(key, source, None, rec)
                     continue
                 if self._disputes.pop(key, None) is not None and key in self._contested:
                     self._contested[key].append((rec["received_at_ns"], None))
@@ -226,11 +230,14 @@ class SettlementTable:
         if ticker is None:
             return
         key = (env, ticker)
-        if key in self._disputes:
+        source = _Source(said, type(sent) is int, ((frame[:3], seq),))
+        if key in self._disputes:  # 帧不能解除矛盾，但它说的结果仍推迟解除所需的时刻
+            if body.get("event_type") == "determined":
+                self._contest(key, source, rec, body.get("result"), body.get("settlement_value"))
             return
         last = self._last(key)
         content, heard = (said, repr(sorted(body.items()))), self._heard.setdefault(key, set())
-        source = _Source(said, type(sent) is int, ((frame[:3], seq),), type(sent) is int and content in heard)
+        source = replace(source, repeat=source.timed and content in heard)
         if body.get("event_type") == "determined":
             heard.add(content)
             try:
@@ -251,12 +258,26 @@ class SettlementTable:
         return self._known[key][-1] if key in self._known else None
 
     def _offer(self, key: tuple, source: _Source, rec: dict, new: Settlement, *, exact: bool = False) -> None:
-        """一份可读的结果。从未有过可用结果，而它既不能证明更晚、也不能证明更早时，同样算已公布而不可用。"""
+        """一份可读的结果。没有可用结果，而它既不能证明更晚、也不能证明更早时，同样算已公布而不可用。"""
         denied, stated = self._denied.get(key, 0), (new.result, new.yes_value_e4)
         self._hear(key, source, stated, rec)
         self._accept(key, new, source, exact=exact)
-        if self._last(key) is None and (not source.timed or source.said == denied):
+        if not self._usable(key) and key not in self._disputes and (not source.timed or source.said == denied):
             self._refuse(key, source, rec, "conflict", stated)
+
+    def _contest(self, key: tuple, source: _Source, rec: dict, result, value) -> None:
+        """矛盾尚未解除时又来一份结果，读得出与否都不采用。"""
+        try:
+            why, stated = "conflict", _result(result, value)
+        except _Bad as e:
+            why, stated = str(e), _stated(result, value)
+            self._note(rec, key[1], why)
+        self._refuse(key, source, rec, why, stated)
+
+    def _boundary(self, key: tuple) -> int:
+        """目录页须晚于此刻才能解除矛盾。"""
+        log = self._refused.get(key)
+        return max(self._disputes[key], log[-1][1].bound_ns if log and log[-1][1] else 0)
 
     def _refuse(self, key: tuple, source: _Source, rec: dict, why: str, stated) -> None:
         """一份不能采用的结果。可证明早于当前结果或已知边界的不算；来源没写时刻的，只知道它不晚于收到时刻。"""
@@ -291,8 +312,8 @@ class SettlementTable:
         return (last := self._last(key)) is not None and not last.reason
 
     def _older(self, key: tuple, source: _Source) -> bool:
-        """可证明早于当前可用的结果。分不清的不算。"""
-        return self._usable(key) and source.against(self._said[key]) < 0
+        """可证明早于最近一次采用的结果。它若已停用，停用它的内容只会更晚。分不清的不算。"""
+        return key in self._said and source.against(self._said[key]) < 0
 
     def _hear(self, key: tuple, source: _Source, stated, rec: dict) -> None:
         """记下最晚来源时刻的各种说法。与不可用的结果同刻而内容不同的，列为它的对方证据。"""
