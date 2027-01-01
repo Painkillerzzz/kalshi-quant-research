@@ -41,11 +41,11 @@ class _Evidence:
 # ---- 账户 ----
 
 
-def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenario: str = "base", scenario_results=(), quotes=None, oms=None) -> dict:
+def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenario: str = "base", scenario_results=(), quotes=None, oms=None, market_environment=None) -> dict:
     """ledger 为账本，records 为撮合的委托记录，trace 为回放记录。
 
     结算只取账本 `outcomes()` 中已接受的，不接收调用者另传的结果；被隔离的事实列为告警。quotes 的格式同 `ledger.equity()`；
-    end_ns 是估值时刻，不得早于账本、回放记录与告警中的最后一项，因为这里只有末态。scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
+    end_ns 是估值时刻，不得早于账本、回放记录与告警中的最后一项，因为这里只有末态。scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；market_environment 取运行清单的 environment，不给则只核对全程一致；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
     """
     seen, quotes = _Evidence(), quotes or {}
     ends = {"账本": ledger.last_at_ns, "回放记录": max((t["at_ns"] for t in trace), default=0)}
@@ -53,7 +53,7 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
         ends["订单管理告警"] = max((x for a in oms.alerts(only_open=False).values() for x in (a["opened_at_ns"], a["closed_at_ns"]) if x is not None), default=0)
     if late := {k: v for k, v in ends.items() if v > end_ns}:
         raise ValueError(f"估值时刻 {end_ns} 早于已发生的内容 {late}；只能给出末态，不能当作较早时刻的快照")
-    records, reserved = _records(records, trace), ledger.intents()
+    records, reserved = _records(records, trace, market_environment, ledger.environment), ledger.intents()
     for name, r in records.items():
         if name not in reserved or replace(reserved[name], count_e2=ledger.order(name).approved_e2) != r.intent:
             raise ValueError(f"{name} 的撮合记录与账本预留的不是同一份委托")
@@ -103,11 +103,14 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
     for e in entries:
         seen.cite(e["evidence_id"], "ledger_cause")
     mark = seen(f"{run_id}:valuation", "valuation", "账本 equity() 按传入深度给出的上下界")
+    issues = list(ledger.certification_issues())
+    if ledger.environment != "synthetic" and "synthetic" in {market_environment, *(s["entity"][0] for t in trace if t["type"] in ("gate", "guard") for s in t["submissions"])}:
+        issues.append("合成行情：只用于验证，不代表任何真实行情、成交或收益")  # 页面横幅按账户环境给出，看不出行情是合成的
     total, held = sum(ledger.cash_totals().values()), ledger.balance("cash_reserved")
     low, high = ledger.equity(quotes)
     return seen.section(
         "account", ledger.environment, run_id, [*_incidents(ledger, seen), *(_oms_alerts(oms.alerts(only_open=False), seen) if oms else ())],
-        lot_method="fifo", scenario=scenario, certification_issues=ledger.certification_issues(), entries=entries, orders=orders, fills=fills, settlements=settlements,
+        lot_method="fifo", scenario=scenario, certification_issues=issues, entries=entries, orders=orders, fills=fills, settlements=settlements,
         scenario_results=[{"scenario": s, "grade": _grade(g), "net_e6": net, "evidence_id": seen(f"manifest:{ref}", "run_manifest", f"情景 {s} 的运行清单", ref)} for s, g, net, ref in scenario_results],
         positions=_positions(ledger, quotes, latest, end_ns, mark),
         equity=[{"at_ns": end_ns, "cash_available_e6": total - held, "cash_reserved_e6": held, "equity_low_e6": low, "equity_high_e6": high, "evidence_id": mark}],
@@ -179,31 +182,113 @@ def _order_body(i) -> dict:
     return {"environment": i.environment, "intent_id": i.intent_id, "ticker": i.market.ticker, "side": i.outcome_side, "limit_yes_e4": i.limit_yes_e4, "count_e2": i.count_e2, "tif": i.tif, "decided_at_ns": i.decided_at_ns}
 
 
-def _records(records, trace) -> dict:
+class _Requests:
+    """逐条登记送出、到达与回报。
+
+    行情环境是实体的首项，账户环境写在请求内容里，两者可以不同，各自在全程只有一种，分别核对。
+    """
+
+    def __init__(self, market_environment: str | None, account_environment: str | None):
+        self.market, self.account = market_environment, account_environment
+        self.sent: dict[str, tuple] = {}  # 请求编号 → (实体, 内容)
+        self.orders: dict[str, str] = {}  # 委托 → 请求编号
+        self.arrived: dict[str, tuple] = {}  # 委托 → (内容, 首次到达时刻)
+        self.cancels: list[tuple] = []  # 撤单每次到达: (请求编号, 时刻, 委托此前是否已到达)
+        self.in_flight = Counter()  # 请求编号 → 已送出、尚未到达的份数
+        self.unanswered: list[tuple] = []  # 还没有答复的到达，同上；委托只列首次之后的，它们只会得到“重复”
+        self.last_arrival_ns = None
+        self.reports: dict[str, dict] = {}
+        self.closed: dict[str, tuple] = {}  # 委托 → (终态, 时刻)
+
+    def send(self, submission, source: str) -> None:
+        """编号绑定实体与完整内容：相同的是重发，不同的拒绝，不让后一份覆盖前一份。撤单的目标须是此前已送出的委托，是否已到达不论。"""
+        name, entity, body = submission["request_id"], submission["entity"], submission["body"]
+        keys = set(body) if isinstance(body, dict) else set()
+        order = {"environment", "intent_id", "market", "outcome_side"} <= keys
+        if not order and keys != {"environment", "intent_id", "evidence_id"}:
+            raise ValueError(f"请求 {name} 既不是委托也不是撤单")
+        if order and source == "guard":
+            raise ValueError("账户自行核对只能撤单，记录里却有新单")
+        if self.sent.setdefault(name, (entity, body)) != (entity, body):
+            raise ValueError(f"请求 {name} 有两份不同的内容")
+        target, (market, ticker) = body["intent_id"], entity
+        if order and self.orders.setdefault(target, name) != name:
+            raise ValueError(f"委托 {target} 用了两个请求编号")
+        if target not in self.orders:
+            raise ValueError(f"撤单 {name} 的委托 {target} 从未送出")
+        self.market, self.account = self.market or market, self.account or body["environment"]
+        if market != self.market:
+            raise ValueError(f"请求 {name} 的市场或环境不符：行情环境 {market}，本次运行为 {self.market}")
+        if body["environment"] != self.account:
+            raise ValueError(f"请求 {name} 的市场或环境不符：账户环境 {body['environment']}，本账户为 {self.account}")
+        if ticker != self.sent[self.orders[target]][1]["market"]["ticker"]:
+            raise ValueError(f"请求 {name} 的市场或环境不符：{ticker} 不是委托 {target} 的市场")
+        self.in_flight[name] += 1
+
+    def arrive(self, t) -> None:
+        name = t["request_id"]
+        if name not in self.sent:
+            raise ValueError(f"到达的请求 {name} 没有送出记录")
+        entity, body = self.sent[name]
+        if t["entity"] != entity:
+            raise ValueError(f"请求 {name} 到达与送出的市场或环境不同")
+        if not self.in_flight[name]:
+            raise ValueError(f"请求 {name} 的到达次数多于送出次数")
+        if self.last_arrival_ns is not None and t["at_ns"] < self.last_arrival_ns:
+            raise ValueError(f"到达记录的时刻倒退，分不清哪次在先: {t['at_ns']} < {self.last_arrival_ns}")
+        self.in_flight[name] -= 1
+        self.last_arrival_ns = t["at_ns"]
+        arrival, order = (name, t["at_ns"], body["intent_id"] in self.arrived), "outcome_side" in body
+        if order and not arrival[2]:
+            self.arrived[body["intent_id"]] = body, t["at_ns"]  # 交易所只受理首次到达的
+            return
+        self.unanswered.append(arrival)
+        if not order:
+            self.cancels.append(arrival)
+
+    def report(self, r) -> None:
+        """拒撤回报用撤单的编号，其余都用原委托的编号，撤成的终态也是。"""
+        ref, name, kind, body, at = (r[k] for k in ("report_id", "request_id", "kind", "body", "occurred_at_ns"))
+        if (known := self.reports.setdefault(ref, r)) is not r:
+            if known != r:
+                raise ValueError(f"回报 {ref} 有两份不同的内容")
+            return
+        entity, asked = self.sent.get(name, (None, {}))
+        if not asked or asked["intent_id"] != body["intent_id"] or ("outcome_side" in asked) == (kind == "cancel_rejected"):
+            raise ValueError(f"回报 {ref} 的委托与它答复的请求不同")
+        if r["entity"] != entity or body.get("environment", self.account) != self.account or body.get("ticker", entity[1]) != entity[1]:
+            raise ValueError(f"回报 {ref} 与请求 {name} 的市场或环境不同")
+        if kind in ("cancel_rejected", "duplicate"):
+            arrival = name, at, body["cause"] != "unknown_order"  # 委托此前没到才会答不认识，到过则是已了结或重复
+            if arrival not in self.unanswered or kind == "duplicate" and body["cause"]:  # 内容不同的重复在送出时已拒绝
+                raise ValueError(f"回报 {ref} 没有对应的到达")
+            self.unanswered.remove(arrival)
+        elif kind in ("accepted", "rested", "rejected", "fill") and at != self.arrived.get(body["intent_id"], (None, at))[1]:
+            raise ValueError(f"回报 {ref} 没有对应的到达：{kind} 只在委托首次到达时产生")
+        if kind in ("closed", "rejected") and self.closed.setdefault(body["intent_id"], (body, at)) != (body, at):
+            raise ValueError(f"{body['intent_id']} 有两份不同的终态")
+
+
+def _records(records, trace, market_environment=None, account_environment=None) -> dict:
     """撮合记录与回放记录双向核对：到达的委托、成交与终态须一一对应，多一项、少一项或内容不同都拒绝。
 
-    请求按 request_id 区分委托与撤单。没有到达记录的委托才是真正未到达。撮合记录的 `cause` 不在回报里，无从核对，输出时注明来源。
+    请求按 request_id 区分委托与撤单。没有到达记录的委托才是真正未到达。撮合记录的 `cause` 不在回报里，输出时注明来源；
+    写明由撤单终结的，须有那一刻到达的撤单。没有拒撤回报的撤单可能仍在途，不拒绝。没有给出环境的，只核对全程一致。
     """
     out = {}
     for r in records:
         if out.setdefault(r.intent.intent_id, r) != r:
             raise ValueError(f"{r.intent.intent_id} 有两份不同的撮合记录")
-    requests, arrived, closed = {}, {}, {}
+    seen = _Requests(market_environment, account_environment or next((r.intent.environment for r in out.values()), None))
     for t in trace:
-        if t["type"] == "gate":
-            requests |= {s["request_id"]: s["body"] for s in t["submissions"]}
+        if t["type"] in ("gate", "guard"):  # guard 是账户自行撤单，只含撤单请求；有它不等于停机
+            for s in t["submissions"]:
+                seen.send(s, t["type"])
         elif t["type"] == "arrival":
-            if (body := requests.get(t["request_id"])) is None:
-                raise ValueError(f"到达的请求 {t['request_id']} 没有送出记录")
-            if "outcome_side" in body:
-                arrived.setdefault(body["intent_id"], (body, t["at_ns"]))
-        elif t["type"] == "report" and t["report"]["kind"] in ("fill", "closed", "rejected"):
-            body, asked = t["report"]["body"], requests.get(t["report"]["request_id"], {})
-            if "outcome_side" not in asked or asked["intent_id"] != body["intent_id"]:
-                raise ValueError(f"回报 {t['report']['report_id']} 的委托与它答复的请求不同")
-            end = body, t["report"]["occurred_at_ns"]
-            if t["report"]["kind"] != "fill" and closed.setdefault(body["intent_id"], end) != end:
-                raise ValueError(f"{body['intent_id']} 有两份不同的终态")
+            seen.arrive(t)
+        elif t["type"] == "report":
+            seen.report(t["report"])
+    arrived, closed = seen.arrived, seen.closed
     if out.keys() != arrived.keys():
         raise ValueError(f"撮合记录与到达记录不对应: 只有到达 {sorted(arrived.keys() - out.keys())}，只有撮合记录 {sorted(out.keys() - arrived.keys())}")
     fills = _fill_reports(trace)
@@ -221,6 +306,8 @@ def _records(records, trace) -> dict:
         end, at = closed.get(name, (None, None))
         if (end and (end["reason"], end["filled_count_e2"], at)) != (r.closed_reason and (r.closed_reason, r.filled_e2, r.closed_at_ns)):
             raise ValueError(f"{name} 的终态回报与撮合记录不符")
+        if r.closed_reason == "cancelled" and r.cause == "user" and not any(at == r.closed_at_ns and seen.sent[c][1]["intent_id"] == name for c, at, _ in seen.cancels):
+            raise ValueError(f"{name} 由撤单终结，却没有在终结时到达的撤单")
     return out
 
 
@@ -283,7 +370,7 @@ def replay_section(result, records, intervals, *, run_id: str, ties=None, rerun=
     seen, m = _Evidence(), result.manifest
     if (_lines_sha256([m]), _lines_sha256(result.trace)) != (result.manifest_sha256, result.trace_sha256):
         raise ValueError("运行清单或回放记录与其摘要不符")
-    records = _records(records, result.trace)
+    records = _records(records, result.trace, m["environment"])
     if ties is not None and result.manifest_sha256 not in {r.manifest_sha256 for r in ties.results.values()}:
         raise ValueError("同刻次序比较不是针对这次运行的")
     trace = seen("trace", "replay_trace", "trace.jsonl", result.trace_sha256)
@@ -326,7 +413,7 @@ def _lines_sha256(rows) -> str:
 
 def _funnel(trace, records, ref) -> list[dict]:
     """从决策到成交的计数。撤单请求不算意图。"""
-    n = Counter()
+    n, counted = Counter(), set()
     for t in trace:
         if t["type"] == "decision":
             asked = {i["intent_id"]: i["count_e2"] for i in t["intents"] if "outcome_side" in i}
@@ -335,7 +422,8 @@ def _funnel(trace, records, ref) -> list[dict]:
             n["intent", None, None] += len(asked)
         elif t["type"] == "gate":
             for s in t["submissions"]:
-                if (name := s["body"]["intent_id"]) in asked and "outcome_side" in s["body"]:
+                if (name := s["body"]["intent_id"]) in asked and "outcome_side" in s["body"] and s["request_id"] not in counted:
+                    counted.add(s["request_id"])  # 重发只算一次
                     n["approved", None, None] += 1
                     n["reduced", None, None] += s["body"]["count_e2"] < asked[name]
                     n[_outcome(records.get(name))] += 1

@@ -1,0 +1,96 @@
+"""预算：发送前原子预留，完成后按实际结算。实际未知时，预留的部分视为已花掉，不退回。
+
+只在本进程内有效。在线调用放行之前，须先有跨进程、可恢复的账本。
+"""
+
+import threading
+from dataclasses import dataclass, fields
+
+MILLION = 10**6
+
+
+@dataclass(frozen=True)
+class Price:
+    """微美元每百万词元。分档计价的取最高档，缓存读取按全价算，所以只会高估。"""
+
+    input: int
+    output: int
+
+    def __post_init__(self):
+        if self.input <= 0 or self.output <= 0:
+            raise ValueError("价格须为正。未知价格不登记，不写零")
+
+    def cost(self, input_tokens: int, output_tokens: int) -> int:
+        return -(-(input_tokens * self.input + output_tokens * self.output) // MILLION)
+
+
+@dataclass(frozen=True)
+class Caps:
+    requests: int = 0
+    tokens: int = 0
+    cost_microusd: int = 0
+    concurrency: int = 1
+
+    def __post_init__(self):
+        if self.concurrency < 1 or min(self.requests, self.tokens, self.cost_microusd) < 0:
+            raise ValueError("上限不合理")
+
+
+@dataclass
+class Spent:
+    requests: int = 0
+    tokens: int = 0
+    cost_microusd: int = 0
+    concurrency: int = 0  # 正在进行的
+
+    def add(self, requests: int, tokens: int, cost: int, live: int) -> None:
+        self.requests += requests
+        self.tokens += tokens
+        self.cost_microusd += cost
+        self.concurrency += live
+
+
+@dataclass(frozen=True)
+class Held:
+    sample_id: str
+    tokens: int
+    cost_microusd: int
+
+
+class Budget:
+    """整个实验与每个样本各有上限，同时满足才放行。重试、工具循环、评审与辩论的每次请求都从这里扣。"""
+
+    def __init__(self, experiment: Caps, sample: Caps):
+        self.caps = (("experiment", experiment), ("sample", sample))
+        self.total, self.samples, self.lock = Spent(), {}, threading.Condition()
+
+    def spent(self, sample_id: str | None = None) -> Spent:
+        return self.total if sample_id is None else self.samples.setdefault(sample_id, Spent())
+
+    def _over(self, sample_id: str, tokens: int, cost: int) -> str | None:
+        want = {"requests": 1, "tokens": tokens, "cost_microusd": cost, "concurrency": 1}
+        over = [
+            f"{level}_{f.name.removesuffix('_microusd')}"
+            for (level, cap), now in zip(self.caps, (self.total, self.spent(sample_id)), strict=True)
+            for f in fields(Spent)
+            if getattr(now, f.name) + want[f.name] > getattr(cap, f.name)
+        ]
+        # 名额会空出来，所以真正用尽的排在前面
+        return min(over, key=lambda r: r.endswith("concurrency"), default=None)
+
+    def reserve(self, sample_id: str, tokens: int, cost_microusd: int, wait_ns: int = 0) -> Held | str:
+        """返回预留，或写明哪一项不足。只有并发已满时才等待。"""
+        with self.lock:
+            self.lock.wait_for(lambda: not (self._over(sample_id, tokens, cost_microusd) or "").endswith("concurrency"), min(wait_ns / 1e9, threading.TIMEOUT_MAX))
+            if over := self._over(sample_id, tokens, cost_microusd):
+                return over
+            for s in (self.total, self.spent(sample_id)):
+                s.add(1, tokens, cost_microusd, 1)
+            return Held(sample_id, tokens, cost_microusd)
+
+    def settle(self, held: Held, *, tokens: int | None, cost_microusd: int | None) -> None:
+        """实际超过预留时照实记入，之后的预留自然不再放行。"""
+        with self.lock:
+            for s in (self.total, self.spent(held.sample_id)):
+                s.add(0, 0 if tokens is None else tokens - held.tokens, 0 if cost_microusd is None else cost_microusd - held.cost_microusd, -1)
+            self.lock.notify_all()
