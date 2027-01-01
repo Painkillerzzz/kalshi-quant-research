@@ -868,6 +868,89 @@ def test_a_series_notice_gives_the_same_answer_whichever_arrived_first(asked, wa
     assert mults(p, 931 * S) == ["2"]
 
 
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("when", ["before", "same_first", "same_last", "after"])
+def test_a_notice_of_the_same_change_makes_a_push_a_possible_announcement_whenever_it_arrives(when, clear):
+    p, kw = Polls().quiet(50 * S), CLEAR if clear else {}
+    if clear:
+        p.event(60 * S, **SETTING)
+    row, got = ("c", "SYN-E", *((None, None) if clear else ("quadratic", 2)), 600 * S), {}
+    steps = [("push", lambda: fee_frame(p, 300 * S, **kw)), ("notice", lambda: p.event_changes({"before": 299, "after": 301}.get(when, 300) * S, row, asked=298 * S))]
+    for name, step in steps[::-1] if when in ("before", "same_first") else steps:
+        got[name] = step()
+    old, new = ("2", "1") if clear else ("1", "2")
+    a = ask(p, 301 * S)
+    assert a.reason == "conflict" and {a.evidence_id, *a.related_evidence} == set(got.values())
+    assert mults(p, 299 * S, 300 * S, 600 * S - 1, 600 * S) == [old, new if when == "after" else "conflict", "conflict", new]  # 到期即按排期；当时的决定不变
+    assert mults(p, 600 * S, decided=301 * S) == [new]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_possible_announcement_equal_to_the_present_value_does_not_hide_an_older_change(late):
+    """预告的取值与现值相同，随后较早的一份变更才到：不能当作已被取代。"""
+    for page, want in ((None, "conflict"), (306 * S, "1")):
+        p, row = Polls().quiet(50 * S), ("c", "SYN-E", None, None, 900 * S)
+        late or p.event_changes(290 * S, row)
+        fee_frame(p, 302 * S, seq=2, **CLEAR)
+        if page:
+            p.event(page, asked=305 * S)
+        fee_frame(p, 307 * S, conn="b", sent=300 * S)
+        late and p.event_changes(308 * S, row)
+        assert mults(p, 302 * S, 308 * S, 900 * S) == ["1", want, "1"]
+
+
+@pytest.mark.parametrize("how", ["confirmed", "confirmed_later", "other_value", "withdrawn", "moved", "moved_onto"])
+def test_a_push_followed_by_its_notice_waits_for_whatever_settles_it(how):
+    p, row = Polls().quiet(50 * S), ("c", "SYN-E", "quadratic", 2, 900 * S)
+    fee_frame(p, 200 * S)
+    if how == "confirmed":  # 事件页见过它已生效，就不是预告
+        p.event(330 * S, **SETTING)
+        p.event_changes(340 * S, row)
+        assert mults(p, 340 * S) == ["2"]
+    elif how == "other_value":
+        p.event_changes(340 * S, ("c", "SYN-E", "quadratic", 3, 900 * S))
+        assert mults(p, 340 * S, 900 * S) == ["2", "3"]
+    elif how == "moved_onto":  # 原来内容不同，改成同值
+        p.event_changes(330 * S, ("c", "SYN-E", "quadratic", 3, 900 * S))
+        p.event_changes(340 * S, row)
+        assert mults(p, 330 * S, 340 * S, 900 * S) == ["2", "conflict", "2"]
+    else:
+        p.event_changes(340 * S, row)
+        if how == "confirmed_later":
+            p.event(350 * S, **SETTING)
+            assert mults(p, 349 * S, 350 * S) == ["conflict", "2"]
+        else:
+            p.event_changes(350 * S) if how == "withdrawn" else p.event_changes(350 * S, (*row[:-1], 1900 * S))
+            assert mults(p, 340 * S, 900 * S, 1900 * S) == ["conflict"] * 3  # 改等事件页
+            p.event(2000 * S)
+            assert mults(p, 2000 * S) == ["1"]
+
+
+@pytest.mark.parametrize("scope", ["event", "series"])
+@pytest.mark.parametrize("asked, gone", [(100 * S, False), (102 * S - 1, False), (102 * S, True)])
+def test_a_list_overlapping_the_one_that_showed_a_change_does_not_withdraw_it(asked, gone, scope):
+    p = Polls().quiet(50 * S)
+    def poll(t, *rows, asked):  # noqa: E306
+        if scope == "event":
+            return p.event_changes(t, *rows, asked=asked)
+        body = [{"id": i, "series_ticker": "SYN", "fee_type": k, "fee_multiplier": m, "scheduled_ts": iso(at)} for i, _, k, m, at in rows]
+        return p.page(t, SER, {"series_fee_change_arr": body}, asked, show_historical="true")
+    poll(102 * S, ("c", "SYN-E", "quadratic", 2, 600 * S), asked=101 * S)
+    poll(103 * S, asked=asked)
+    assert mults(p, 600 * S, decided=103 * S) == ["1" if gone else "2"]
+    poll(400 * S, asked=399 * S)  # 没有重叠的完整空列表确认撤回
+    assert mults(p, 600 * S) == ["1"]
+
+
+def test_a_list_read_page_by_page_counts_from_its_first_request():
+    p = Polls().quiet(50 * S)
+    p.event_changes(100 * S, cursor="n", asked=99 * S)
+    q = p.event_changes(102 * S, ("c", "SYN-E", "quadratic", 2, 600 * S), asked=101 * S, filter="x")
+    p.event_changes(103 * S, cursor="n", asked=99 * S)
+    p.page(105 * S, EV, {"event_fee_changes": [], "cursor": ""}, 104 * S, limit=200, cursor="n")
+    assert ask(p, 600 * S, decided=105 * S).evidence_id == q
+
+
 def series_page(polls, t, mult, asked):
     return polls.page(t, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": mult}}, asked)
 

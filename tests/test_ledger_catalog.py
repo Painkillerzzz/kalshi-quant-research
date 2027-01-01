@@ -184,6 +184,15 @@ def test_a_late_series_notice_prices_the_window_as_if_it_had_come_in_time():
     assert got[0] == got[1] and got[0].effective_from_ns == T0 + H + 600 * S
 
 
+def test_a_push_that_may_only_announce_a_later_noticed_change_gives_no_rate_until_it_is_due():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    p.event_changes(2 * H + S, ("c", "SYN-E", "quadratic", 2, 3 * H), asked=2 * H - S)
+    now = T0 + 2 * H + S
+    assert terms(p, start=now, end=T0 + 3 * H - 1, decided=now) == terms(p, start=now, end=END, decided=now) == ()
+    assert len(terms(p, decided=T0 + 2 * H)) == 1 and len(terms(p, start=T0 + 3 * H, end=END, decided=now)) == 1
+
+
 def test_a_segment_after_a_clearing_carries_the_clearing():
     p = Polls().quiet(H)
     fee_frame(p, H + S)

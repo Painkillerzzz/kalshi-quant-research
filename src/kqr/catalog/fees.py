@@ -135,11 +135,14 @@ class FeeTable:
         self._history: dict[tuple, tuple[list[int], list[_State]]] = {}  # (环境, 层, 对象) → 各时刻所知
         self._changes: dict[tuple, dict[str, _Statement]] = {}  # (环境, 层, 对象) → 变更编号 → 陈述
         self._seen: dict[tuple, list[_Statement]] = {}  # (环境, 层, 对象) → 现状页给出的陈述
-        self._chain: dict[str, tuple[str, set]] = {}  # 环境 → 未走完的事件变更轮询：(下一游标, 已见编号)
+        self._chain: dict[str, tuple[str, set, int]] = {}  # 环境 → 未走完的事件变更轮询：(下一游标, 已见编号, 首页的请求时刻)
+        self._listed: dict[tuple, int] = {}  # (环境, 层, 对象, 变更编号) → 最近一次列出它的收到时刻
         self._frames: dict[tuple, dict[str, tuple[str | None, int, str]]] = {}  # 帧键 → 原文摘要 → (所改费率的事件，其他帧为空, 收到时刻, 证据)
         self._pushed: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最晚的一份推送
         self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
-        self._paged: dict[tuple, tuple[int, str]] = {}  # (环境, 层, 事件) → 最近一次事件页的（收到时刻, 证据）
+        self._paged: dict[tuple, tuple[int, str, tuple]] = {}  # (环境, 层, 事件) → 最近一次事件页的（收到时刻, 证据, 取值）
+        self._overtaken: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近一份因较早而没有采用的推送
+        self._applied: set[str] = set()  # 已采用的推送
         self._latest: dict[tuple, list[_Glimpse]] = {}  # (环境, 事件) → 不能证明已被取代的全部证据。彼此先后不明
         self._pages: dict[tuple, list[tuple[int | None, _Statement]]] = {}  # (环境, 层, 系列) → 各系列页的（请求时刻, 内容）
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
@@ -174,17 +177,18 @@ class FeeTable:
         body, asked = _body(rec["raw"]), rec.get("requested_at_ns")
         if asked is not None and asked > now:
             raise _BadPage("请求时刻晚于收到时刻")
+        begun = now - CLOCK_GRACE_NS if asked is None else asked  # 排期列表用
         if path == SERIES_CHANGES:
             items = [_change(r, "series_ticker", "fee_type", "fee_multiplier", now, ref, nullable=False) for r in _rows(body, "series_fee_change_arr")]
             whole = set(params) <= {"show_historical"}
-            self._announce(env, "series", items, {i for _, i, _ in items} if whole else None, now)
+            self._announce(env, "series", items, {i for _, i, _ in items} if whole else None, now, begun)
             if whole:
                 self._mark(env, "series_changes", None, now)
         elif path == EVENT_CHANGES:
             items = [_change(r, "event_ticker", "fee_type_override", "fee_multiplier_override", now, ref, nullable=True) for r in _rows(body, "event_fee_changes")]
             following = _cursor(body)
-            seen = self._join(env, params, following, {i for _, i, _ in items})
-            self._announce(env, "event", items, seen, now)
+            seen, begun = self._join(env, params, following, {i for _, i, _ in items}, begun)
+            self._announce(env, "event", items, seen, now, begun)
             if seen is not None:
                 self._mark(env, "event_changes", None, now)
         elif path == EVENTS:
@@ -194,7 +198,7 @@ class FeeTable:
                 self._state(env, ticker, fee, now, ref, asked)
                 self._agree(env, ticker, now, _Glimpse(fee, asked or 0, now, ref))  # 没有请求时刻，证明不了晚于任何证据
                 self._mark(env, "event_page", ticker, now)
-                self._paged[env, "event", ticker] = now, ref
+                self._paged[env, "event", ticker] = now, ref, fee
                 if asked is not None:
                     self._asked[env, ticker] = max(asked, self._asked.get((env, ticker), asked))
         else:
@@ -245,16 +249,23 @@ class FeeTable:
         last = self._pushed.get(key)
         later = True if last is None else new.after(last)
         if later is False or (later is None and new.sent_ns is not None and new.sent_ns == last.sent_ns and fee == last.statement.fee):
-            return  # 更早的，或另一条连接送来的同一份
+            return self._passed_over(key, new)  # 更早的，或另一条连接送来的同一份
         prior = self._arrived.get(key)
         if prior and new.after(prior) is False:
-            return  # 比收到过的另一份更早
+            return self._passed_over(key, new)  # 比收到过的另一份更早
         self._arrived[key] = new
         if later:
             self._pushed[key] = new
         self._adopt(env, event, new, last, prior, later)
         sent_ns = now - CLOCK_GRACE_NS if new.sent_ns is None else new.sent_ns
         self._agree(env, event, now, _Glimpse(fee, sent_ns, now if new.sent_ns is None else max(sent_ns, min(sent_ns + 999_999, now)), ref, new.subscription))
+
+    def _passed_over(self, key: tuple, old: _Pushed) -> None:
+        """较早的推送晚到，不采用。但若更晚的那份可能只是预告，它就证明不了这份已被取代。"""
+        self._overtaken[key] = old
+        full = (key[0], "event", key[1])
+        if not self._halted(full, now := old.statement.known_at_ns):
+            self._maybe_announced(full, now)
 
     def _adopt(self, env: str, event: str, new: _Pushed, last: _Pushed | None, prior: _Pushed | None, later: bool | None) -> None:
         now, fee, ref = new.statement.known_at_ns, new.statement.fee, new.statement.evidence_id
@@ -271,7 +282,7 @@ class FeeTable:
         # 与已见的事件页、已到期的排期比先后。页面内容取自请求与收到之间，其间发出的推送分不清；排期在到期那一刻生效
         bounds, page = [], self._paged.get((env, "event", event))
         if page:
-            bounds.append((self._asked.get(key), *page))
+            bounds.append((self._asked.get(key), *page[:2]))
         bounds += [(s.since_ns, s.since_ns, s.evidence_id) for s in _at(known, now)[1] if s in self._scheduled((env, "event", event))]
         unsure = []
         for begun, ended, source in bounds:
@@ -286,8 +297,9 @@ class FeeTable:
         if unsure:
             return self._distrust(env, event, now, [*unsure, ref])
         if due := next((s for s in known if s.fee == fee and s.since_ns > now), None):  # 也可能只是预告已排期的变更，协议没有说明
-            return self._distrust(env, event, now, [ref], (due.since_ns, fee))
+            return self._distrust(env, event, now, [due.evidence_id, ref], (due.since_ns, fee))
         self._seen.setdefault((env, "event", event), []).append(new.statement)
+        self._applied.add(ref)
         self._record(env, "event", event, now)
 
     def _agree(self, env: str, event: str, now: int, new: _Glimpse | None = None) -> None:
@@ -314,12 +326,32 @@ class FeeTable:
             return
         fee, sources = _at(self._current(key), now)
         if (sources and fee is None) or all(f == (fee or (None, None)) for f, _ in valid):
+            if new is None:
+                self._maybe_announced(key, now)
             return
         if freed:  # 刚凭这份证据恢复的，不算恢复
             halts[-1] = replace(halts[-1], to_ns=None, freed_by=None)
         if new and seen and seen[-1].evidence_id == new.evidence_id:
             seen.pop()
         self._distrust(env, event, now, [ref for _, ref in valid] + [s.evidence_id for s in sources] + ([new.evidence_id] if new else []))
+
+    def _maybe_announced(self, key: tuple, now: int) -> None:
+        """现值只凭推送，又知道有同值的排期尚未到期：那份推送可能只是预告，与先收到排期时一样停用到到期。其后有事件页见过该值的不算。"""
+        env, _, event = key
+        fee, sources = _at(known := self._current(key), now)
+        fee = fee or (None, None)
+        due = next((s for s in known if s.since_ns > now and s.fee == fee), None)
+        if due is None or len(sources) > 1:
+            return
+        seen_at, _, shown = self._paged.get(key, (-1, "", None))
+        last, old = self._arrived.get((env, event)), self._overtaken.get((env, event))
+        if sources and sources[0].evidence_id in self._applied and not (shown == fee and seen_at >= sources[0].since_ns):
+            return self._distrust(env, event, now, [sources[0].evidence_id, due.evidence_id], (due.since_ns, fee))
+        if old and old.statement.fee != fee and last.statement.fee == fee:  # 与现值相同的推送可能是预告，那么晚到的较早一份未必已被取代
+            sent = old.statement.known_at_ns if old.sent_ns is None else old.sent_ns
+            replaced = any(s.since_ns >= sent for s in self._scheduled(key) if s in sources) or (shown == fee and self._asked.get((env, event), -1) > sent)
+            if not replaced:
+                self._distrust(env, event, now, [old.statement.evidence_id, last.statement.evidence_id, due.evidence_id], (due.since_ns, fee))
 
     def _distrust(self, env: str, event: str, now: int, refs: list[str], pending: tuple | None = None) -> None:
         key, sources = (env, "event", event), tuple(_Statement(now, (None, None), now, r) for r in dict.fromkeys(refs))
@@ -335,23 +367,26 @@ class FeeTable:
         halts = self._halts.get(key)
         return halts[-1] if halts and halts[-1].covers(now) else None
 
-    def _join(self, env: str, params: dict, following: str, ids: set) -> set | None:
-        """事件变更分页。只有从首页接到末页的完整一轮，才返回其中全部编号。"""
+    def _join(self, env: str, params: dict, following: str, ids: set, begun: int) -> tuple[set | None, int]:
+        """事件变更分页。只有从首页接到末页的完整一轮，才返回其中全部编号；另返回首页的请求时刻。"""
         cursor = params.get("cursor")
         waiting = self._chain.pop(env, None)
         if set(params) - {"limit", "cursor"} or (cursor and (waiting is None or waiting[0] != cursor)):
-            return None
-        ids = ids | waiting[1] if cursor else ids
+            return None, begun
+        if cursor:
+            ids, begun = ids | waiting[1], waiting[2]
         if following:
-            self._chain[env] = (following, ids)
-            return None
-        return ids
+            self._chain[env] = (following, ids, begun)
+            return None, begun
+        return ids, begun
 
-    def _announce(self, env: str, scope: str, items: list, listed: set | None, now: int) -> None:
+    def _announce(self, env: str, scope: str, items: list, listed: set | None, now: int, begun: int) -> None:
+        """begun 为这份列表的请求时刻。与最近一次列出某项变更的列表请求重叠的，不能证明它已撤回，等下一轮。"""
         touched = set()
         for ticker, number, new in items:
             known = self._changes.setdefault((env, scope, ticker), {})
             old = known.get(number)
+            self._listed[env, scope, ticker, number] = now
             if old and (old.since_ns, old.fee) == (new.since_ns, new.fee):
                 continue
             if old and old.since_ns <= now:  # 已生效的不因同一编号再次出现而抹去
@@ -360,7 +395,7 @@ class FeeTable:
             touched.add(ticker)
         if listed is not None:
             for (e, s, ticker), known in self._changes.items():
-                if (e, s) == (env, scope) and (gone := [n for n, c in known.items() if n not in listed and c.since_ns > now + CLOCK_GRACE_NS]):
+                if (e, s) == (env, scope) and (gone := [n for n, c in known.items() if n not in listed and c.since_ns > now + CLOCK_GRACE_NS and self._listed[env, scope, ticker, n] <= begun]):
                     for n in gone:
                         del known[n]
                     touched.add(ticker)
