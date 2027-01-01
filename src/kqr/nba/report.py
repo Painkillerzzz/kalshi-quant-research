@@ -8,7 +8,10 @@ from fractions import Fraction
 from math import floor
 
 from kqr.core.canonical import digest
+from kqr.ledger.types import Fill
 from kqr.nba.combine import KINDS, PPM, UNIT_E6, Candidate, Config, Plan, Stake, original_day, stress
+from kqr.nba.strategy import risk_config
+from kqr.replay.record import plain
 
 LIMITS = (
     "相关性没有证据：不假设各场独立，最坏情形按全部输光，另给共同不利冲击",
@@ -79,11 +82,44 @@ def construction(candidates: list[Candidate], p: Plan, *, depth: str) -> dict:
     }  # fmt: skip
 
 
+def conditions(run) -> dict:
+    """各分配须相同的全部条件：输入内容、事件流、现金、起止与步长、延迟、执行与成交假设、代码。只去掉分配方式，以及由它按同一规则推出的账户限额。"""
+    out = plain(run.replay.manifest)
+    del out["strategy"]["config"]["combine"]["allocator"]
+    risk, derived = out["account"]["config"]["risk"], risk_config(run.config, "-", out["environment"])
+    del risk["digest"]  # 含限额，下面另记
+    if risk["limits"] == dict(derived.limits):
+        risk["limits"] = "risk_config"
+    return out
+
+
+def settlement(ledger, held: dict[str, dict[str, list[Fill]]], precision_e6: int) -> list[dict]:
+    """逐场结算，只取账本已入账的事实。held 为 比赛 → 市场 → 已入账成交，只买入、没有中途了结。
+
+    pending 尚无结果；determined 结果已知但款未到，或更正后的差额未到，应收另列，不算实收；paid 已按最新一版结果到账。
+    """
+    outcomes, out = ledger.outcomes(), []
+    for event, markets in sorted(held.items()):
+        rows = []
+        for ticker, fills in sorted(markets.items()):
+            known, _ = outcomes.get(ticker, ((), ()))
+            received = sum(v for e in ledger.entries if e.cause_id.startswith(f"{ticker}#") for a, v in e.legs if a == "cash_available")  # 含更正时的冲回
+            settled = ticker not in ledger.positions()
+            value = known[-1].yes_value_e4 if known else None
+            gross = None if value is None else sum(f.count_e2 * (value if f.outcome_side == "yes" else 10_000 - value) for f in fills)
+            due = None if gross is None else gross // precision_e6 * precision_e6 - received  # 到账按账户精度取整，与账本同式
+            status = "pending" if value is None else "paid" if settled and not due else "determined"
+            rows.append({"ticker": ticker, "status": status, "yes_value_e4": value, "received_e6": received, "due_e6": due})
+        states = {r["status"] for r in rows}
+        out.append({"event_ticker": event, "status": next(s for s in ("pending", "determined", "paid") if s in states), "received_e6": sum(r["received_e6"] for r in rows),
+                    "due_e6": sum(r["due_e6"] or 0 for r in rows), "markets": rows})  # fmt: skip
+    return out
+
+
 def replayed(run) -> dict:
     """一次回放的完整结果。run 为 kqr.nba.scenario.Run。"""
-    budget, ledger, strategy = run.config.budget_e6, run.account.ledger, run.strategy
-    orders, cost, count = [], defaultdict(int), defaultdict(int)
-    posted = ledger.accepted_fills()
+    budget, ledger, decided = run.config.budget_e6, run.account.ledger, run.strategy.decided
+    orders, cost, lots, held = [], defaultdict(int), defaultdict(lambda: [0, 0]), defaultdict(lambda: defaultdict(list))
     for r in run.venue.records():
         i = r.intent
         orders.append({
@@ -91,45 +127,57 @@ def replayed(run) -> dict:
             "filled_e2": r.filled_e2, "cancelled_e2": i.count_e2 - r.filled_e2, "unfilled_depth_e2": r.unfilled_depth_e2, "unfilled_model_e2": r.unfilled_model_e2, "cause": r.cause,
             "book_evidence_id": r.book_evidence_id,
         })  # fmt: skip
-    event_of = {o["intent_id"]: o["event_ticker"] for o in orders}
-    for fill, posting in posted.values():
-        cost[event_of[fill.intent_id]] -= posting.cash_e6
-        count[event_of[fill.intent_id]] += fill.count_e2
-    games, backed = {e: c.game for e, c in strategy.candidates.items()}, {}
-    for _, p in strategy.plans:
-        for o in p.orders:
-            if backed.setdefault(o.event_ticker, o.team_id) != o.team_id:
-                raise ValueError(f"{o.event_ticker} 买过两个方向")
-    stakes, settled = [], []
-    for e in sorted(cost):
-        g, f = games[e], strategy.candidates[e].forecast
-        stakes.append(Stake(e, backed[e], g.game_day, count[e], cost[e], f.teams[backed[e]].mid, f.p_void))
-        got = sum(x.count_e2 * (v if x.outcome_side == "yes" else 10_000 - v) for x, _ in posted.values() if event_of[x.intent_id] == e for v in [run.results[x.ticker]])
-        settled.append({"event_ticker": e, "game_day": g.game_day, "cost_e6": cost[e], "payout_e6": got, "net_e6": got - cost[e]})
+    for fill, posting in ledger.accepted_fills().values():  # 只有入账成交才算买过；每笔按其委托当时的方向与预测归因
+        event = decided[fill.intent_id][0].game.event_ticker
+        cost[event] -= posting.cash_e6
+        lots[fill.intent_id][0] += fill.count_e2
+        lots[fill.intent_id][1] -= posting.cash_e6
+        held[event][fill.ticker].append(fill)
+    bought = [(x, *decided[x], *lots[x]) for x in decided if x in lots]  # 按决策先后
+    games = {c.game.event_ticker: c.game for _, c, *_ in bought}  # 比赛日取最后一笔成交所依据的那次决策
+    days = {e: g.game_day for e, g in games.items()}
+    stakes = [Stake(c.game.event_ticker, team, days[c.game.event_ticker], n, paid, c.forecast.teams[team].mid, c.forecast.p_void) for _, c, team, n, paid in bought]
     asked, filled = sum(o["count_e2"] for o in orders), sum(o["filled_e2"] for o in orders)
-    spent, cash = sum(cost.values()), ledger.cash_totals()
-    by_day = defaultdict(int)
+    spent, cash, start, settled, by_day = sum(cost.values()), ledger.cash_totals(), run.account.external_flow_e6, settlement(ledger, held, run.account.config["precision_e6"]), defaultdict(int)
     for row in settled:
-        by_day[row["game_day"]] += row["net_e6"]
+        row |= {"game_day": days[row["event_ticker"]], "cost_e6": cost[row["event_ticker"]], "net_e6": row["received_e6"] - cost[row["event_ticker"]] if row["status"] == "paid" else None}
+        if row["net_e6"] is not None:
+            by_day[row["game_day"]] += row["net_e6"]
+    received, shared = sum(r["received_e6"] for r in settled), conditions(run)
+    if start - spent + received != sum(cash.values()):
+        raise ValueError("逐场支出与实收同账本现金对不上")
     return {
         "allocator": run.config.allocator, "synthetic": True, "inputs_sha256": digest(dict(run.replay.manifest["inputs"])), "trace_sha256": run.replay.trace_sha256,
-        "decisions": [{"at_ns": at, "opportunities": opportunities(p), "exposure": {k: dict(v) for k, v in p.exposure.items()}} for at, p in strategy.plans],
-        "chances": chances([p for _, p in strategy.plans], run.config), "orders": orders,
+        "conditions": shared, "conditions_sha256": digest(shared),
+        "decisions": [{"at_ns": at, "opportunities": opportunities(p), "exposure": {k: dict(v) for k, v in p.exposure.items()}} for at, p in run.strategy.plans],
+        "chances": chances([p for _, p in run.strategy.plans], run.config), "orders": orders,
         "summary": {
             "budget_e6": budget, "spent_e6": spent, "budget_used_ppm": share(spent, budget), "turnover_ppm": share(spent, budget), "orders": len(orders), "asked_e2": asked, "filled_e2": filled,
             "fill_rate_ppm": share(filled, asked), "cancelled_e2": asked - filled, "frozen_peak_e6": run.account.frozen_peak_e6, "locked_peak_e6": run.account.locked_peak_e6,
-            "cash_end_e6": sum(cash.values()), "open_positions": ledger.positions(),
+            "cash_start_e6": start, "received_e6": received, "due_e6": sum(r["due_e6"] for r in settled), "cash_end_e6": sum(cash.values()), "open_positions": ledger.positions(),
         },
-        "exposure": group_cost(dict(cost), {e: g.teams for e, g in games.items()}, {e: games[e].game_day for e in cost}),
-        "stress": stress(stakes), "settlement": {"games": settled, "by_game_day_e6": dict(sorted(by_day.items()))},
+        "exposure": group_cost(dict(cost), {e: g.teams for e, g in games.items()}, days),
+        "attribution": [{"intent_id": x, "event_ticker": c.game.event_ticker, "team_id": team, "count_e2": n, "cost_e6": paid, "p_win": str(c.forecast.teams[team].mid), "p_void": str(c.forecast.p_void),
+                         "forecast_generated_at_ns": c.forecast.generated_at_ns, "forecast_evidence_ids": list(c.forecast.evidence_ids)} for x, c, team, n, paid in bought],
+        "stress": {"valued": "at_decision", **stress(stakes)},  # 各笔成交按其委托决策时的预测，不随后来的预测重估
+        "settlement": {"games": settled, "by_game_day_e6": dict(sorted(by_day.items()))},
         "certification_issues": ledger.certification_issues(), "limits": list(LIMITS),
     }  # fmt: skip
 
 
+def _differing(a, b, at: str = "") -> list[str]:
+    if isinstance(a, dict) and isinstance(b, dict):
+        return [x for k in sorted(a.keys() | b.keys()) for x in _differing(a.get(k), b.get(k), f"{at}.{k}" if at else k)]
+    return [] if a == b else [at]
+
+
 def comparison(reports: list[dict]) -> dict:
-    """同一输入下三种分配并列。输入不同即拒绝，不能比较。"""
-    if len({r["inputs_sha256"] for r in reports}) != 1 or len({r["summary"]["budget_e6"] for r in reports}) != 1:
-        raise ValueError("输入或预算不同，不能并列比较")
+    """同样条件下三种分配并列。除分配方式外有任何不同即拒绝，并指出哪里不同。"""
+    names = [r["allocator"] for r in reports]
+    if len(set(names)) != len(names):
+        raise ValueError(f"分配方式重复，不能并列: {names}")
+    if differ := sorted({x for r in reports for x in _differing(reports[0]["conditions"], r["conditions"])}):
+        raise ValueError(f"条件不同，不能并列比较: {', '.join(differ)}")
     keys = ("spent_e6", "turnover_ppm", "fill_rate_ppm", "frozen_peak_e6", "locked_peak_e6")
     return {r["allocator"]: {"chances": r["chances"], **{k: r["summary"][k] for k in keys}, "largest_game_share_of_day_ppm": r["exposure"]["largest_game_share_of_day_ppm"], "all_lose_e6": r["stress"]["all_lose_e6"],
                              "expected_after_shock_e6": r["stress"]["expected_after_shock_e6"]} for r in reports}  # fmt: skip

@@ -22,6 +22,7 @@ from kqr.nba.rules import Approval, GameRule, RuleInvalid, approved, fingerprint
 SERIES = "KXNBAGAME"
 LEAGUE = "NBA"
 NS = 10**9
+RECORD_KINDS = ("rest_page", "contract_terms", "contract_terms_rejected")  # NbaCatalog 所读的全部记录种类。筛选输入须用它，漏掉条款失效会让旧条款继续生效
 EASTERN = ZoneInfo("America/New_York")  # 比赛日按联盟所用的东部日期
 MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 EVENT = re.compile(rf"[A-Z]+-(\d\d)({'|'.join(MONTHS)})(\d\d)[A-Z0-9]+")
@@ -198,7 +199,7 @@ def eastern_day(at_ns: int) -> date:
 
 
 class NbaCatalog:
-    """records 顺序不限；每条须带 received_at_ns、ingest_seq 与 raw_ref。只读 rest_page 与条款记录，其余忽略。"""
+    """records 顺序不限；每条须带 received_at_ns、ingest_seq 与 raw_ref。只读 RECORD_KINDS，其余忽略。sha256 由所读内容与规则登记算出，与给出次序无关。"""
 
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
@@ -208,7 +209,12 @@ class NbaCatalog:
         said: dict[tuple, set[str]] = {}
         doubted: set[tuple] = set()
         sources, self._terms, terms_url, documents = None, [], None, {}
-        for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
+        records = sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"]))
+        read = [r for r in records if r["kind"] in RECORD_KINDS]
+        self.sha256 = digest([environment, [asdict(a) for a in self.approvals], [
+            [r["kind"], r["received_at_ns"], r["ingest_seq"], r["raw_ref"], r.get("path"), r.get("params"), sha256(r["raw"]) if "raw" in r else None, r.get("url"), r.get("blob_sha256")] for r in read
+        ]])  # fmt: skip
+        for rec in records:
             if rec.get("environment") != environment:
                 raise ValueError("记录与查询的环境不一致")
             at, order, ref = rec["received_at_ns"], (rec["received_at_ns"], rec["ingest_seq"]), rec["raw_ref"]

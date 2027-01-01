@@ -144,7 +144,7 @@ class PortfolioStrategy:
         self.environment, self.c, self.x, self.policy = environment, config, execution, policy
         self.config = {"combine": asdict(config), "execution": asdict(execution), "entry": asdict(policy)}
         self.plans: list[tuple[int, Plan]] = []
-        self.candidates: dict[str, Candidate] = {}  # 比赛 → 最近一次委托所依据的候选
+        self.decided: dict[str, tuple[Candidate, str]] = {}  # 委托标识 → (所依据的候选, 看好的球队)，此后的决策不改写
         self._of: dict[str, tuple[Game, str]] = {}  # 市场 → (比赛, 该市场的球队)，只记下过单的
 
     def decide(self, clock: Clock, state: VisibleState, account: Snapshot, params: Mapping) -> Decision:
@@ -161,11 +161,12 @@ class PortfolioStrategy:
         by_event, intents = {c.game.event_ticker: c for c in found}, []
         for o in p.orders:
             c = by_event[o.event_ticker]
-            self.candidates[o.event_ticker] = c
             self._of[o.ticker] = c.game, next(t for t in c.game.teams if c.game.ticker_of(t) == o.ticker)
             until = min(clock.now_ns + self.x.validity_ns, c.game.start_ns - 1)
             ref = MarketRef(o.ticker, o.event_ticker, SERIES, c.game.exchange_index, self.x.step_e2, PAYOUT)
-            intents.append(Intent(self.environment, f"{self.strategy_id}:{clock.decision_index}:{o.ticker}", self.strategy_id, ref, o.outcome_side, o.limit_yes_e4, o.count_e2, "ioc",
+            intent_id = f"{self.strategy_id}:{clock.decision_index}:{o.ticker}"
+            self.decided[intent_id] = c, o.team_id
+            intents.append(Intent(self.environment, intent_id, self.strategy_id, ref, o.outcome_side, o.limit_yes_e4, o.count_e2, "ioc",
                                   clock.now_ns, until, tuple(dict.fromkeys((*c.forecast.evidence_ids, *c.game.evidence_ids))), None))  # fmt: skip
         return Decision.submit(*intents)
 

@@ -249,7 +249,7 @@ def _rooms(chosen, held, config: Config, base: int, cash_e6: Mapping[int, int]) 
 
 @dataclass(frozen=True)
 class Stake:
-    """一场的合并持仓，看好 team_id。"""
+    """一场的持仓，看好 team_id。同一场依据不同预测分次买入的，各为一项。"""
 
     event_ticker: str
     team_id: str
@@ -267,8 +267,8 @@ def stress(stakes: Iterable[Stake], shocks_ppm: tuple[int, ...] = (50_000, 100_0
     公允价事先未知，给出按零与按一半两种，期望一项按零计。
     """
     rows = sorted(stakes, key=lambda s: (s.event_ticker, s.team_id))
-    if len({s.event_ticker for s in rows}) != len(rows):
-        raise ValueError("同一场须先合并为一个方向")
+    if len({s.event_ticker for s in rows}) != len({(s.event_ticker, s.team_id) for s in rows}):
+        raise ValueError("同一场不得有两个方向")
     cost, by_day = sum(s.cost_e6 for s in rows), {}
     for s in rows:
         for day in (("day", s.game_day), ("original_day", original_day(s.event_ticker, s.game_day))):  # 两种归法取较坏的一天

@@ -14,7 +14,7 @@ from kqr.core.canonical import digest
 from kqr.core.visibility import Answer
 from kqr.ingest.segments import SegmentReader
 from kqr.nba.combine import Candidate, Leg
-from kqr.nba.fixtures import EntryPolicy, Game, NbaCatalog
+from kqr.nba.fixtures import RECORD_KINDS, EntryPolicy, Game, NbaCatalog
 from kqr.nba.forecasts import ForecastTable, GameForecast, WinProbability, market_mid, rating
 from kqr.nba.rules import APPROVALS, Approval, GameRule
 from kqr.nba.strategy import Execution, FeeSource, legs
@@ -29,7 +29,7 @@ def records(root: Path) -> list[dict]:
 
 def build(rows: Iterable[dict], environment: str, at_ns: int, *, execution: Execution, table: ForecastTable | None = None, approvals: tuple[Approval, ...] = APPROVALS,
           schedule: FeeSchedule = CURRENT, policy: EntryPolicy = EntryPolicy()) -> dict:
-    rows = [r for r in rows if r["kind"] in ("rest_page", "contract_terms")]
+    rows = [r for r in rows if r["kind"] in RECORD_KINDS]  # 费表自行再挑公开费率页
     catalog, fees, games = NbaCatalog(rows, environment, approvals), FeeTable(rows, schedule), []
     for event in catalog.events(at_ns):
         entry = catalog.entry(event, at_ns, policy)

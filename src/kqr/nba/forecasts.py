@@ -80,6 +80,7 @@ class ForecastTable:
         rows = list(reader)
         if len({(r["model_id"], r["model_version"]) for r in rows}) != 1:
             raise ValueError("一张表须恰为一个模型的一个版本")
+        self.exploratory = exploratory
         self.model, self.sha256, self.unproven = (rows[0]["model_id"], rows[0]["model_version"]), digest(sorted(digest(r) for r in rows)), 0
         groups: dict[tuple[str, int], list[tuple]] = {}
         for n, r in enumerate(rows, 1):
