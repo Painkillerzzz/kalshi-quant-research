@@ -6,11 +6,13 @@ from dataclasses import replace
 
 import pyarrow.parquet as pq
 import pytest
+from helpers import btc15m_samples_read_once
 
 from kqr.catalog.contracts import ContractTable
 from kqr.catalog.mappings import APPROVALS
 from kqr.catalog.rules import template
-from kqr.core.canonical import loads
+from kqr.core.canonical import loads, sha256
+from kqr.data.manifest import License
 from kqr.data.store import Dataset, write
 from kqr.data.types import EXPLORATION_ONLY
 from kqr.data.types import text_sha256
@@ -19,6 +21,7 @@ from kqr.data.view import build
 from kqr.research.devset import freeze
 from kqr.research.registry import Registry
 from kqr.samples.btc15m import develop, synthetic
+from kqr.samples.btc15m import labels as labels_module
 from kqr.samples.btc15m import slices as x
 from kqr.samples.btc15m.__main__ import main, make
 from kqr.samples.btc15m.labels import settled, write_rules, write_settled
@@ -26,6 +29,12 @@ from kqr.samples.btc15m.labels import settled, write_rules, write_settled
 ENV = synthetic.ENVIRONMENT
 KINDS = ("normal", "strike_late", "closed_early")
 FORMAL, PROPOSED = (synthetic.world(3, scenarios=KINDS, mapping=m) for m in ("mapped", "proposed"))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def read_once():
+    with btc15m_samples_read_once():
+        yield
 
 
 def pieces(w, rows, exploratory):
@@ -320,6 +329,51 @@ def test_a_second_observation_of_the_same_revision_is_read_back(formal, tmp_path
     assert [vault.labels((one,), t)[one][0].settled_at_ns for t in (late.available_at_ns - 1, late.available_at_ns)] == [None, full.settled_at_ns]
 
 
+@pytest.mark.parametrize(("change", "why"), [({"event_ticker": "KXBTC15M-OTHER"}, "事件"), ({"environment": "other"}, "环境")])
+def test_labels_of_another_event_or_environment_are_refused(formal, tmp_path, change, why):
+    """BTC-180-07：另一生产者写出自洽的标签目录，合约相同而事件或环境不同。写入与读回都拒绝，没有 world 时也在建输出之前拒绝。"""
+    w, d = synthetic.world(1, days=14, scenarios=("closed_early",)), Dataset(formal / "dataset")
+    good, *rest = x.label_rows(ENV, w.plan, w.contracts(), w.results)
+    bad = replace(good, **change)
+    with pytest.raises(ValueError, match="事件|定义"):
+        write_settled(tmp_path / "direct", d.snapshot_id, [bad, *rest], w.contracts())
+    assert not (tmp_path / "direct").exists()
+
+    shutil.copytree(formal, tmp_path / "data", ignore=shutil.ignore_patterns("labels"))
+    labels = tmp_path / "data/labels"
+    write_labels(labels, [bad, *rest], sources=("other",), licenses=lambda: {"other": License(local_use="allowed", store="allowed", basis="合成")})
+    source = json.loads((formal / "labels/source.json").read_text())
+    for r in source["rules"]:
+        if r["ticker"] == bad.ticker:
+            r.update({k: v for k, v in change.items() if k in r})
+    (labels / "source.json").write_text(json.dumps(source | {"labels_sha256": sha256((labels / "labels.parquet").read_bytes())}))
+    with pytest.raises(ValueError, match=why):
+        develop.run(tmp_path / "data", tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_an_interrupted_label_directory_leaves_nothing_and_can_be_retried(formal, tmp_path, monkeypatch):
+    """BTC-180-08：标签表写完、来源说明未写成时中断，不留半成品，原路径可以重试；已成功的目录不被覆盖。"""
+    w, d = synthetic.world(1, days=14, scenarios=("closed_early",)), Dataset(formal / "dataset")
+    rows, out = x.label_rows(ENV, w.plan, w.contracts(), w.results), tmp_path / "labels"
+    real, seen = labels_module._sha, []
+
+    def broken(path):
+        seen.append(path.exists())
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(labels_module, "_sha", broken)
+    with pytest.raises(OSError, match="磁盘已满"):
+        write_settled(out, d.snapshot_id, rows, w.contracts())
+    assert seen == [True] and not list(tmp_path.iterdir())
+    monkeypatch.setattr(labels_module, "_sha", real)
+    write_settled(out, d.snapshot_id, rows, w.contracts())
+    kept = {p.name: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(FileExistsError):
+        write_settled(out, "other", rows, w.contracts())
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == kept and [p.name for p in tmp_path.iterdir()] == ["labels"]
+
+
 def test_a_later_correction_never_changes_what_was_known_before(formal, tmp_path):
     w, d = synthetic.world(1, days=14, scenarios=("closed_early",)), Dataset(formal / "dataset")
     rows = x.label_rows(ENV, w.plan, w.contracts(), w.results)
@@ -339,7 +393,7 @@ def test_a_formal_experiment_refuses_proposed_samples(trial, tmp_path):
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as registry:
         registry.register(formal)
         with pytest.raises(ValueError, match="只能用于探索"):
-            freeze(registry, formal.experiment_id, develop.samples(d), Vault(trial / "labels", d.universe()))
+            freeze(registry, formal.experiment_id, develop.samples(d)[0], Vault(trial / "labels", d.universe()))
 
 
 CLOSE = 1_893_510_000  # 2030-01-01 15:00 UTC，美东 10:00

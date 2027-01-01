@@ -425,7 +425,7 @@ def test_failed_build_publishes_nothing(tmp_path, monkeypatch):
 
 def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path):
     """按决策时刻的 UTC 日分区。零点收盘的合约七行都在前一日，零点后开盘的都在当日，同一合约不跨分区。"""
-    midnight = 1_800_057_600
+    midnight = 1_768_521_600
     make(tmp_path / "a", quarters=2, scenarios=("normal",), start_s=midnight - 900)
     d, day = Dataset(tmp_path / "a/dataset"), 86_400 * SECOND
     assert len(list((tmp_path / "a/dataset/features").iterdir())) == 2

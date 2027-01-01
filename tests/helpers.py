@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
@@ -20,23 +21,46 @@ def encode_body(body) -> bytes:
 
 @contextlib.contextmanager
 def btc15m_samples_read_once():
-    """内容相同的样本集只解析一次：各用例多是复制同一份再换标签，逐个重读占去大半时间。样本不可变，列表每次另给一份。"""
-    from kqr.samples.btc15m import develop
+    """内容相同的样本集只解析一次，参数相同的合成环境只生成一次：各用例多是复制同一份再换标签，逐个重来占去大半时间。
+
+    样本不可变，列表与对照表每次另给一份。合成环境的内容不可变，scenarios 是字典，用例不得改写。
+    """
+    from kqr.samples.btc15m import develop, synthetic
 
     read, kept = develop.samples, {}
+    world = synthetic.world
 
     def samples(d):
         key = d.manifest["dataset_sha256"]
         if key not in kept:
-            kept[key] = tuple(read(d))
-        return list(kept[key])
+            kept[key] = read(d)
+        rows, restored = kept[key]
+        return list(rows), dict(restored)
 
     samples.uncached = read
-    develop.samples = samples
+    develop.samples, synthetic.world = samples, cache(world)
     try:
         yield
     finally:
-        develop.samples = read
+        develop.samples, synthetic.world = read, world
+
+
+@contextlib.contextmanager
+def btc15m_coarse_grid():
+    """回放改为每分钟一次决策，样本只留能落在格点上的五个剩余时刻。决策次数为六分之一，预测者、轮次与情景不减。
+
+    收盘前 30 秒与 10 秒、每 10 秒一次决策的完整路径由 test_btc15m_tail.py 覆盖。
+    """
+    import pytest
+
+    from kqr.samples.btc15m import desk, develop, slices
+
+    left = (840, 600, 300, 120, 60)
+    with pytest.MonkeyPatch.context() as m:
+        for module in (slices, desk, develop):
+            m.setattr(module, "REMAINING_S", left)
+        m.setattr(desk, "STEP_NS", 60 * 10**9)
+        yield len(left)
 
 
 class LocalServer(ThreadingHTTPServer):

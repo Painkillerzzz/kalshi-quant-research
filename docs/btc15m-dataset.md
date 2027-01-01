@@ -39,8 +39,8 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 - 经探索查询得来的样本，已核准的也带质量标记 `exploration_only`，只能写成探索切片；写成正式切片、登记进正式实验都会报错。探索样本的特征版本不同，按正式版本登记的模型不收。
 - `coverage.json`、`report.json` 与 `predictions.parquet` 都写明映射状态；`coverage.json` 另按合约计数，这些数不得计入正式可比样本。`mapping_status` 的分母是入选样本，共同评分的样本另列为 `report.json` 的 `mapping_status_scored`。
 - 标签行看不出当时的映射是否已核准，所以另有两份说明，用 `kqr.samples.btc15m.labels` 读写，在创建任何输出之前逐项核对。两者防误用与混用，不是签名。
-  - 样本旁的 `rules.json`：各合约条款版本与映射状态随时间的历史。摘要写进样本清单的输入 `rules`，因此也决定快照标识：只有映射何时变更不同的两份样本，快照不同；重复构建或换分区则不变。它含决策之后的版本，只供评分端核对，不作特征，不交给拟合方。
-  - 标签目录的 `source.json`：所属快照、合约查询方式、标签表摘要，以及每次观测可知时依据的条款版本、证据与映射状态。缺项、换成别的版本、单独换掉标签目录或标签表都不收；正式样本只收依据已核准映射的标签。同一修订的多次观测各有一条。
+  - 样本旁的 `rules.json`：各合约所属环境与事件、条款版本、映射状态随时间的历史。接真实数据时，变更时刻须从独立的目录记录重建：只核对标签可知的时刻，发现不了其间没有标签的短暂变化。摘要写进样本清单的输入 `rules`，因此也决定快照标识：只有映射何时变更不同的两份样本，快照不同；重复构建或换分区则不变。它含决策之后的版本，只供评分端核对，不作特征，不交给拟合方。
+  - 标签目录的 `source.json`：所属快照、合约查询方式、标签表摘要，以及每次观测可知时的环境、事件、条款版本、证据与映射状态。标签所属事件须与当时的合约定义相同，不能只凭合约代码认领结果。缺项、换成别的版本、单独换掉标签目录或标签表都不收；正式样本只收依据已核准映射的标签。同一修订的多次观测各有一条。
 - 探索样本的对照登记为探索实验，只比较概率，不回放成交。
 
 
@@ -55,10 +55,10 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 
 ```bash
 PYTHONPATH=src python -m kqr.samples.btc15m build --out /tmp/btc15m --days 14 [--clean]
-PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tmp/btc15m-compare
+PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tmp/btc15m-compare [--table]
 ```
 
-`PathSimulation` 为候选，对照 `MarketMid` 与 `RandomWalk`，参数固定，不在样本上挑选。切分、标签隔离、共同样本、按 UTC 日分块的区间与登记都由 `kqr.research.devset` 完成。训练段只用来定波动分界。`scorer/` 由评分端自留，含归档、登记库、逐样本的 `predictions.parquet` 与描述性的 `report.json`、执行后指标 `execution.json` 与结算核对 `settlements.json`；`fit/fold-N/` 是交给第 N 轮拟合方的样本，不含该轮答案。退出码 3 表示样本不足以给出区间。对照至少要 14 天；`build` 把合成参数写进 `synthetic.json`，`compare` 据此重建同一份盘口供回放。口径、试跑结果与上游对照见 [离线对照](../research/experiments/btc15m-offline.md)。
+`PathSimulation` 为候选，对照 `MarketMid` 与 `RandomWalk`，参数固定，不在样本上挑选。切分、标签隔离、共同样本、按 UTC 日分块的区间与登记都由 `kqr.research.devset` 完成。训练段只用来定波动分界。`scorer/` 由评分端自留，含归档、登记库、逐样本的 `predictions.parquet` 与描述性的 `report.json`、执行后指标 `execution.json` 与结算核对 `settlements.json`；`fit/fold-N/` 是交给第 N 轮拟合方的样本，不含该轮答案。`--table` 另加表格基线（`kqr.samples.btc15m.table`，须装表格模型的可选依赖），同样本、同切分、同一份冻结请求，只比较概率。退出码 3 表示样本不足以给出区间。对照至少要 14 天；`build` 把合成参数写进 `synthetic.json`，`compare` 据此重建同一份盘口供回放。口径、试跑结果与上游对照见 [离线对照](../research/experiments/btc15m-offline.md)。
 
 `--clean` 的合成路径没有任何异常，且本身就是随机游走，可核对校准。默认的合成样本含强制平局与提早收盘，价格会突然跳到门槛上，所以模型在那些合约上的损失偏高，这是夹具造成的。
 

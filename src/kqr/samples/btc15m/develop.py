@@ -8,7 +8,7 @@ import json
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -25,7 +25,7 @@ from kqr.models.btc15m.forward import Missing, realised_variance
 from kqr.models.btc15m.inputs import SECOND
 from kqr.models.btc15m.paths import PathSimulation
 from kqr.models.btc15m.settlement import Convention
-from kqr.models.interface import Feature, Prediction, PredictionRequest
+from kqr.models.interface import Abstention, Feature, ModelCard, Prediction, PredictionRequest
 from kqr.research.devset import MODEL, Answers, DevSet, Job, Sample, archive, describe, freeze, handout
 from kqr.research.experiment import Experiment
 from kqr.research.registry import Registry
@@ -39,6 +39,7 @@ DAY = 86_400 * SECOND
 PARAMS = {"vol_window_s": "300", "vol_step_s": "1", "history_s": "480", "block_s": "10", "paths": "400"}
 MID, WALK = "market_mid", "random_walk"
 MODELS = (MODEL, WALK, MID)
+TABLE, TABLE_PARAMS = "table_softmax", {"table_l2": "0.001"}  # 表格基线须另装可选依赖，所以显式声明才加入
 ANSWERS = {
     "sample_id": pa.string(), "fold": pa.int64(), "model": pa.string(), "model_id": pa.string(), "model_version": pa.string(), "mode": pa.string(), "train_cutoff_ns": pa.int64(),
     "request_sha256": pa.string(), "p_yes": pa.float64(), "low": pa.float64(), "high": pa.float64(), "abstained": pa.string(), "strata": pa.string(), "mapping_status": pa.string(),
@@ -55,14 +56,47 @@ def request(piece: Slice, row: UniverseRow) -> PredictionRequest:
     return PredictionRequest(piece.sample.environment, row.series_ticker, row.event_tickers[0], piece.terms, piece.sample.decision_time_ns, FEATURE_VERSION, features, piece.exploratory)
 
 
-def samples(d: Dataset) -> list[Sample]:
-    """样本全集。数据集里没有标签。"""
-    pieces = d.slices(columns=("bid", "ask", "index_path"))  # 次序与全集中入选的样本相同
-    return [Sample.from_universe(r, request(next(pieces), r) if r.selected else None) for r in d.universe()]
+Launch = Callable[[Job], tuple[Answers, ModelCard]]  # 一个另行接入的预测者：本轮任务 → 应答与模型卡
+Restored = Mapping[str, PredictionRequest]  # 冻结请求的摘要 → 既有模型读的请求
+
+
+def samples(d: Dataset) -> tuple[list[Sample], Restored]:
+    """样本全集，以及既有模型读的请求。数据集里没有标签。
+
+    冻结的请求列出切片的全部特征与序列，各模型答的是同一份请求；既有模型只用其中的指数与盘口，由同一份切片还原。
+    """
+    pieces, out, restored = d.slices(), [], {}  # 次序与全集中入选的样本相同
+    for r in d.universe():
+        asked = None
+        if r.selected:
+            piece = next(pieces)
+            asked = piece.request(r, d.features)
+            restored[asked.digest()] = request(piece, r)
+        out.append(Sample.from_universe(r, asked))
+    return out, restored
+
+
+@dataclass(frozen=True)
+class OnSlice:
+    """既有模型回答冻结的完整请求：计算用由同一份切片还原的请求，概率不变；证据改写为完整请求里的标识，逐秒指数以序列的内容摘要代表。"""
+
+    model: IndexProbability | MidProbability
+    restored: Restored
+    feature_version: str
+
+    @property
+    def card(self) -> ModelCard:
+        return replace(self.model.card, feature_version=self.feature_version)
+
+    def predict(self, asked: PredictionRequest) -> Prediction | Abstention:
+        a = self.model.predict(self.restored[asked.digest()])
+        path = asked.feature("index_path").evidence_ids
+        bound = {"request_digest": asked.digest(), "evidence_ids": tuple(sorted({e for i in a.evidence_ids for e in ((i,) if i in asked.evidence_ids else path)}))}
+        return replace(a, **bound, card=self.card) if isinstance(a, Prediction) else replace(a, **bound)
 
 
 def indexed(params: Mapping[str, str], seed: int, convention: Convention) -> tuple[RandomWalk, PathSimulation]:
-    p = {k: int(v) for k, v in params.items()}
+    p = {k: int(params[k]) for k in PARAMS}
     w, step = p["vol_window_s"], p["vol_step_s"]
     return RandomWalk(w, step, convention=convention), PathSimulation(w, p["history_s"], p["block_s"], p["paths"], step, seed=seed, convention=convention)
 
@@ -73,18 +107,20 @@ def check_lookback(models: Iterable[RandomWalk | PathSimulation], steps: int) ->
         raise ValueError(f"模型需要最近 {need} 秒的指数，样本切片只有 {steps} 步")
 
 
-def launcher(convention: Convention, record: list[dict], fitted: dict[int, dict]) -> Callable[[Job], Answers]:
+def launcher(convention: Convention, feature_version: str, restored: Restored, record: list[dict], fitted: dict[int, dict], table: Launch | None = None) -> Callable[[Job], Answers]:
     """record 收下逐样本的应答，供写成预测表；fitted 收下各轮的模型，执行后实验沿用，不另行拟合。"""
 
     def launch(job: Job) -> Answers:
         cut, (walk, paths) = job.fold.fit_time_ns, indexed(job.params, job.seed, convention)
-        strata = _cuts([x.request for x in job.training.values()], walk.vol_window_s, walk.vol_step_s)
+        strata = _cuts([restored[x.request.digest()] for x in job.training.values()], walk.vol_window_s, walk.vol_step_s)
         # 切片已按最后证明连续的时刻判过盘口龄期，不再按最后变动时刻重判：安静的盘口仍然有效
         models = {MODEL: IndexProbability(paths, cut, volatility_cuts=strata), WALK: IndexProbability(walk, cut, volatility_cuts=strata), MID: MidProbability(MarketMid(LENGTH_S * SECOND), cut)}
-        fitted[job.fold.index] = models
-        answers = {n: {i: m.predict(q) for i, q in job.questions.items()} for n, m in models.items()}
+        fitted[job.fold.index] = models = {n: OnSlice(m, restored, feature_version) for n, m in models.items()}
+        answers, cards = {n: {i: m.predict(q) for i, q in job.questions.items()} for n, m in models.items()}, {n: m.card for n, m in models.items()}
+        if table:
+            answers[TABLE], cards[TABLE] = table(job)
         for n, given in answers.items():
-            card = models[n].card
+            card = cards[n]
             for i, a in given.items():
                 row = dict.fromkeys(ANSWERS) | {"sample_id": i, "fold": job.fold.index, "model": n, "model_id": card.model_id, "model_version": card.model_version, "mode": "offline", "train_cutoff_ns": cut, "request_sha256": a.request_digest}
                 if isinstance(a, Prediction):
@@ -122,14 +158,15 @@ def split(first_close_ns: int, days: int) -> dict:
             "expanding": True, "group_rule": "event", "blind_start_ns": start + (days - 2) * DAY, "blind_end_ns": start + days * DAY}  # fmt: skip
 
 
-def synthetic_experiment(split: dict, seed: int, *, exploratory: bool = False) -> Experiment:
+def synthetic_experiment(split: dict, seed: int, params: Mapping[str, str] | None = None, *, exploratory: bool = False) -> Experiment:
+    params = PARAMS if params is None else params
     return Experiment.from_dict({
         "schema_version": "experiment/1", "kind": "forecast", "family_id": "SYN-BTC15M", "title": "合成：KXBTC15M 既有模型的概率对照",
         "hypothesis": {"edge_source": "合成：无，只核对实现", "counterparty": "合成：无", "valid_when": "合成路径为随机游走", "invalid_when": "不适用",
                        "predictions": [{"statement": "最后一分钟固定已实现样本后，概率在各时间层校准", "metric": "log_loss_by_remaining", "expected": "不高于随机游走"}]},
         "scope": {"environment": "synthetic", "series": [SERIES], "universe_rule": "计划内的全部刻钟", "exclusions": ["未观测到挂牌", "决策时已收盘", "合约规则不可用", "测试段末尾只等结算的一小时"],
-                  "decision_interval_ns": 10 * SECOND, "evidence_levels": ["A"], "exploratory": exploratory},
-        "split": split, "baselines": ["no_trade", MID, WALK], "grid": [{"name": k, "values": [v]} for k, v in PARAMS.items()],
+                  "decision_interval_ns": desk.STEP_NS, "evidence_levels": ["A"], "exploratory": exploratory},
+        "split": split, "baselines": ["no_trade", MID, WALK, *([TABLE] if TABLE_PARAMS.keys() <= params.keys() else [])], "grid": [{"name": k, "values": [v]} for k, v in params.items()],
         "criteria": [{"metric": "brier_minus_market_mid", "op": "ge", "threshold": "0", "effect": "reject", "scenario": "base"}],
         "resampling": {"day_offset_ns": 0, "block_days": 1, "resamples": 2000, "seed": seed},
         "costs": None, "power": None, "loss_budget_e6": None, "supersedes": None,
@@ -198,8 +235,8 @@ def scored_status(dev: DevSet, vault: Vault, record: Sequence[dict], status: Map
 
 
 def _frozen(dev: DevSet, record: Sequence[dict]) -> dict[tuple, dict]:
-    """逐样本应答，键为 (轮次, 模型, 样本)。每轮每个模型须对全部待答样本恰好各答一次。"""
-    wanted = {(a.fold.index, m, i) for a in dev.allocations for m in MODELS for i in dev.questions(a.fold.index, "test")}
+    """逐样本应答，键为 (轮次, 模型, 样本)。每轮每个模型须对全部待答样本恰好各答一次，另行接入的也一样。"""
+    wanted = {(a.fold.index, m, i) for a in dev.allocations for m in {*MODELS, *(r["model"] for r in record)} for i in dev.questions(a.fold.index, "test")}
     found = Counter((r["fold"], r["model"], r["sample_id"]) for r in record)
     for what, keys in (("缺少", wanted - found.keys()), ("多出", found.keys() - wanted), ("重复", {k for k, n in found.items() if n > 1})):
         if keys:
@@ -267,8 +304,8 @@ def code_version(path: Path = Path(__file__).parents[3]) -> str:
     return f"{commit}+dirty.{digest([sha256(changed), [[x, sha256((path / x).read_bytes())] for x in new]])[:12]}" if changed or new else commit
 
 
-def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> dict:
-    """scorer/ 写登记库、全量归档、逐样本预测与描述性报告，给出 world 时另写执行后报告 execution.json；fit/fold-N/ 写交给各轮拟合方的样本。目前只接受合成样本：真实样本须先登记真实实验与盲测段。"""
+def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None, table: bool = False) -> dict:
+    """scorer/ 写登记库、全量归档、逐样本预测与描述性报告，给出 world 时另写执行后报告 execution.json；fit/fold-N/ 写交给各轮拟合方的样本。table 为真时另加表格基线，只比较概率，须装可选依赖。目前只接受合成样本：真实样本须先登记真实实验与盲测段。"""
     d = Dataset(root / "dataset")
     manifest = d.manifest["manifest"]
     if manifest["environment"] != "synthetic":
@@ -280,11 +317,18 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
     explored, seen = mode(d)  # 经探索查询得来的样本只比较概率，登记为探索实验，不回放成交
     status, vault = {s.sample_id: m for s, m in seen.items()}, settled_labels(root, d)
     world = None if explored else world
-    experiment, trading = synthetic_experiment(plan, seed, exploratory=explored), desk.experiment(plan, seed)
+    params = PARAMS | (TABLE_PARAMS if table else {})
+    experiment, trading = synthetic_experiment(plan, seed, params, exploratory=explored), desk.experiment(plan, seed)
     commit, built = code_version(), manifest["commit"]  # 运行版本与样本的构建版本分开记录
     if world is not None and dict(synthetic.manifest(world, seed=manifest["seed"], commit=built).inputs) != dict(manifest["inputs"]):
         raise ValueError("给出的合成环境不是构建这份样本的那一个")
-    universe, record, fitted = shared_scope(samples(d), experiment.split), [], {}
+    everyone, restored = samples(d)
+    universe, record, fitted = shared_scope(everyone, experiment.split), [], {}
+    extra = None
+    if table:
+        from kqr.samples.btc15m.table import fitter
+
+        extra = fitter(root)
     own, fit = out / "scorer", out / "fit"  # own 由评分端自留；拟合方每轮只拿到 fit 下自己的那个目录
     out.mkdir(parents=True)
     own.mkdir()
@@ -298,7 +342,7 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
         archive(dev, own / "devset", code_commit=commit)
         for a in dev.allocations:
             handout(dev, a.fold.index, fit / f"fold-{a.fold.index}", code_commit=commit)
-        report = describe(registry, dev, launcher(convention, record, fitted), params=PARAMS, seed=seed, code_commit=commit,
+        report = describe(registry, dev, launcher(convention, d.features.feature_version, restored, record, fitted, extra), params=params, seed=seed, code_commit=commit,
                           remaining_edges_ns=tuple(sorted(d * SECOND for d in REMAINING_S)))  # fmt: skip
         original = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
         (own / "devset-report.json").write_text(original, encoding="utf-8")  # 登记库里的报告摘要指的是这一份，下面的 report.json 另有增补

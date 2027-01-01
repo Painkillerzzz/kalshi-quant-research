@@ -11,7 +11,7 @@ from functools import cache
 from types import SimpleNamespace
 
 import pytest
-from helpers import btc15m_samples_read_once
+from helpers import btc15m_coarse_grid, btc15m_samples_read_once
 
 from kqr.book.types import Book
 from kqr.core.visibility import Answer
@@ -33,9 +33,9 @@ REF = MarketRef("M", "E", "KXBTC15M", 0, 1, "binary_1usd")
 
 
 @pytest.fixture(scope="module", autouse=True)
-def samples_read_once():
-    with btc15m_samples_read_once():
-        yield
+def coarse_grid():
+    with btc15m_coarse_grid() as times, btc15m_samples_read_once():
+        yield times
 
 
 def decide(*signals, bid=4900, ask=5100, params=desk.RULE, reason=None):
@@ -108,11 +108,11 @@ def test_each_predictor_runs_every_fold_and_scenario_once(done):
         assert not registry._bodies("blind")
 
 
-def test_everything_planned_stays_in_the_denominator(done):
-    """每个预测者的分母都是两天 × 四个刻钟 × 七个时点，逐项去处之和等于它。尚未结算的合约照样作决定。"""
+def test_everything_planned_stays_in_the_denominator(done, coarse_grid):
+    """每个预测者的分母都是两天 × 四个刻钟 × 每个刻钟的时点数，逐项去处之和等于它。尚未结算的合约照样作决定。"""
     x = done[2]
     for r in x["runs"]:
-        assert sum(r["samples"].values()) == 2 * 4 * 7 and r["samples"]["excluded:unobserved_listing"] == 2 * 7
+        assert sum(r["samples"].values()) == 2 * 4 * coarse_grid and r["samples"]["excluded:unobserved_listing"] == 2 * coarse_grid
         assert "after_last_decision" not in r["samples"]
     base = [r for r in x["runs"] if r["scenario"] == "base" and r["predictor"] == "random_walk"]
     assert sum(r["samples"].get("filled", 0) for r in base) > 0 and any(r["open_positions"] for r in base)
@@ -192,7 +192,7 @@ def test_samples_kept_out_of_scoring_are_still_decided_and_counted_apart():
 def planned(root):
     """样本全集与其中的问题。下面各例只换结算，样本是同一份，读一次即可。"""
     d = Dataset(root / "data/dataset")
-    return develop.samples(d), tuple(d.universe())
+    return develop.samples(d)[0], tuple(d.universe())
 
 
 def first_test(root):
@@ -216,7 +216,7 @@ def test_scoring_and_replay_must_use_the_same_settlement(done, tmp_path, monkeyp
     changed = {"flip": lambda: replace(one, result={"yes": "no", "no": "yes"}[one.result]), "drop": lambda: None, "late": lambda: replace(one, known_at_ns=test.end_ns + SECOND), "value": lambda: replace(one, value_e2=one.value_e2 + 1)}[how]()
     data = relabelled(done[0], tmp_path, w, lambda r: changed if r is one else r)
     universe, _ = planned(done[0])
-    monkeypatch.setattr(develop, "samples", lambda d: universe)
+    monkeypatch.setattr(develop, "samples", lambda d: (universe, {}))
     with pytest.raises(ValueError, match=f"{one.ticker}.*结算不一致"):
         develop.run(data, tmp_path / "out", world=w)
     assert not list((tmp_path / "out").rglob("*.json*")) and not (tmp_path / "out/scorer/predictions.parquet").exists()

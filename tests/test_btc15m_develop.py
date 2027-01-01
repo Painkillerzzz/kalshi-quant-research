@@ -33,8 +33,16 @@ FAST = develop.PARAMS | {"paths": "20"}
 
 
 @cache
-def samples(path):
+def read(path):
     return develop.samples(Dataset(path / "dataset"))
+
+
+def samples(path):
+    return read(path)[0]
+
+
+def restored(path, sample):
+    return read(path)[1][sample.request.digest()]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -67,7 +75,7 @@ def test_request_rebuilt_from_files_gives_the_same_probability_as_raw_ticks(root
     path, w = root
     close = next(c for c, k in w.scenarios.items() if k == "normal")
     walk = RandomWalk(300)
-    asked = {s.decision_time_ns: s.request for s in samples(path) if s.group_id == f"KXBTC15M@{close // SECOND}"}
+    asked = {s.decision_time_ns: restored(path, s) for s in samples(path) if s.group_id == f"KXBTC15M@{close // SECOND}"}
     assert len(asked) == 7
     for t, q in asked.items():
         m = q.markets[0]
@@ -75,6 +83,30 @@ def test_request_rebuilt_from_files_gives_the_same_probability_as_raw_ticks(root
         window = Window15m(m.ticker, close - 900 * SECOND, close, Strike(int(whole + cents), m.available_at_ns, "metadata", "k"))
         raw = walk.predict(window, [x for x in w.ticks if abs(x.second - close // SECOND) < 2000], t)
         assert IndexProbability(walk, 0).predict(q).p_yes(m.ticker) == raw.probability
+
+
+def test_frozen_request_lists_every_input_and_answers_keep_the_probability(root):
+    """冻结的请求列出切片的全部特征与序列；既有模型照旧只用指数与盘口，概率、区间与分层不变，证据都能在冻结的请求里找到。"""
+    path, _ = root
+    d, (rows, inner) = Dataset(path / "dataset"), read(path)
+    names = {f.name for f in d.features.features} | {q.name for q in d.features.sequences}
+    told = Counter()
+    for model in (IndexProbability(RandomWalk(300), 0, volatility_cuts=(1e-5, 2e-5)), develop.MidProbability(develop.MarketMid(900 * SECOND), 0)):
+        bound = develop.OnSlice(model, inner, d.features.feature_version)
+        for s in rows:
+            if s.request is None:
+                continue
+            assert names <= {f.name for f in s.request.features}
+            was, now = model.predict(inner[s.request.digest()]), bound.predict(s.request)
+            now.check(s.request)
+            told[type(now).__name__, bool(now.evidence_ids)] += 1
+            if isinstance(was, Prediction):
+                assert (now.states, now.intervals, now.strata, now.interval_level) == (was.states, was.intervals, was.strata, was.interval_level) and now.evidence_ids
+            else:
+                assert now.reason == was.reason
+    assert told["Prediction", True] and told["Abstention", False]
+    with pytest.raises(KeyError):
+        bound.predict(replace(s.request, features=s.request.features[1:]))
 
 
 def test_every_planned_row_is_a_sample_and_unpublished_strike_is_abstained_not_dropped(root):
@@ -85,7 +117,7 @@ def test_every_planned_row_is_a_sample_and_unpublished_strike_is_abstained_not_d
     assert why == {None, "unobserved_listing", "closed_early"}
     late = next(c for c, k in w.scenarios.items() if k == "strike_late")
     early = next(s for s in rows if s.group_id == f"KXBTC15M@{late // SECOND}" and s.decision_time_ns == late - 840 * SECOND)
-    answer = IndexProbability(RandomWalk(300), 0).predict(early.request)
+    answer = IndexProbability(RandomWalk(300), 0).predict(restored(path, early))
     assert isinstance(answer, Abstention) and answer.reason == "strike_not_visible"
 
 
@@ -201,7 +233,7 @@ def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_pa
 
 
 def test_strata_come_from_training_samples_only(root):
-    requests = [s.request for s in samples(root[0]) if s.request]
+    requests = list(read(root[0])[1].values())
     cuts = develop._cuts(requests, 300, 1)
     assert len(cuts) == 2 and cuts[0] < cuts[1]
     assert develop._cuts(requests[:0], 300, 1) == ()
@@ -259,8 +291,9 @@ def launched(root, **params):
     first = dict(list(asked.items())[:14])
     job = SimpleNamespace(fold=SimpleNamespace(index=0, fit_time_ns=0), params=FAST | params, seed=1, training={i: SimpleNamespace(request=q) for i, q in asked.items()}, questions=first)
     fitted = {}
-    given = develop.launcher(develop.Convention("half_up", "close_exclusive"), [], fitted)(job)["random_walk"]
-    return fitted[0], [given[i].p_yes(q.markets[0].ticker) for i, q in first.items()]
+    version = next(iter(asked.values())).feature_version
+    given = develop.launcher(develop.Convention("half_up", "close_exclusive"), version, read(root[0])[1], [], fitted)(job)["random_walk"]
+    return {n: m.model for n, m in fitted[0].items()}, [given[i].p_yes(q.markets[0].ticker) for i, q in first.items()]
 
 
 def test_every_configuration_in_the_design_reaches_the_models_it_names(root):
@@ -269,7 +302,7 @@ def test_every_configuration_in_the_design_reaches_the_models_it_names(root):
     for (w, s), (models, p) in walks.items():
         walk, paths = models["random_walk"], models["model"]
         assert (walk.core.vol_window_s, walk.core.vol_step_s, paths.core.vol_window_s, paths.core.vol_step_s, paths.core.history_s) == (w, s, w, s, 570)
-        requests = [q.request for q in samples(root[0]) if q.request and scene(root, q.group_id) == "normal"]
+        requests = [restored(root[0], q) for q in samples(root[0]) if q.request and scene(root, q.group_id) == "normal"]
         assert walk.volatility_cuts == paths.volatility_cuts == develop._cuts(requests, w, s) != ()
         direct = [IndexProbability(RandomWalk(w, s, convention=walk.core.convention), 0).predict(q).p_yes(q.markets[0].ticker) for q in requests[:14]]
         assert p == direct
@@ -290,9 +323,10 @@ def test_the_kept_samples_equal_a_fresh_read_and_damaged_files_are_refused(tmp_p
     """PM G0-CI-176-02：本文件的用例共用已解析的样本，所以另以不走缓存的读法核对：内容相同；文件损坏则打不开，轮不到缓存。"""
     make(tmp_path / "a", days=1, quarters=2, scenarios=("normal", "unobserved"))
     d = Dataset(tmp_path / "a/dataset")
-    kept = develop.samples(d)
-    kept.append(None)  # 调用方改动自己那份列表，不影响下一次
-    assert develop.samples(d) == develop.samples.uncached(d) and {s.excluded for s in develop.samples(d)} == {None, "unobserved_listing"}
+    kept, asked = develop.samples(d)
+    kept.append(None)
+    asked.clear()  # 调用方改动自己那份，不影响下一次
+    assert develop.samples(d) == develop.samples.uncached(d) and {s.excluded for s in develop.samples(d)[0]} == {None, "unobserved_listing"}
     for p in sorted((tmp_path / "a/dataset").rglob("*.parquet")):
         whole = p.read_bytes()
         p.write_bytes(whole[: len(whole) // 2] + bytes([whole[len(whole) // 2] ^ 1]) + whole[len(whole) // 2 + 1 :])
