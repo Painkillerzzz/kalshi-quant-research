@@ -32,11 +32,16 @@ class Outcome:
     used: Amount  # 本次实际计入的外部消耗，未知的按预留全额
     output: Envelope
     order: int | None  # 这是会话从空状态开始的第几次执行；从检查点恢复的为空。不计入摘要，只用来判断能否单凭记录重放
-    previous: str | None  # 同一会话前一次执行的摘要，第一次为空。同样不计入摘要
+    previous: str | None  # 同一会话此前全部执行的累积摘要，见 chained，第一次为空。同样不计入摘要
 
     @cached_property
     def sha256(self) -> str:
         return digest([self.plan_sha256, self.run, self.envelopes, self.trace, self.used])
+
+
+def chained(previous: str | None, outcome: Outcome) -> str:
+    """从起点到这一次的累积摘要。状态可能来自任何一次更早的执行，而最近一次的可见结果未必反映出来，所以须覆盖全部历史。"""
+    return digest([previous, outcome.sha256])
 
 
 class _Watched:
@@ -144,7 +149,7 @@ class Session:
             step.visit(leaf)
         outcome = Outcome(self.plan.sha256, run, step.done, tuple(step.trace), step.meter.used[""], step.done[self.plan.output], order, self._previous)
         if self._stateful:
-            self._previous = outcome.sha256
+            self._previous = chained(self._previous, outcome)
         return outcome
 
 

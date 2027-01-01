@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import test_btc15m_adapter as btc
-from modules_synthetic import given, graph, registry, run_spec
+from modules_synthetic import dist, given, graph, registry, run_spec
 from test_modules_run import Probe, at, count, probe
 
 from kqr.models.btc15m.adapter import IndexProbability, MidProbability, index_features, quote_features
@@ -20,7 +20,7 @@ from kqr.modules.adapters import ModelModule
 from kqr.modules.entry import GraphModel
 from kqr.modules.graph import GraphInput, GraphSpec, Link, NodeSpec, Registry, compile_graph
 from kqr.modules.run import Session
-from kqr.modules.types import Amount, Frozen, Halt, StateDef, Subject
+from kqr.modules.types import Amount, Frozen, Halt, Result, StateDef, Subject
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -183,6 +183,30 @@ def test_不同会话的执行不能拼成一条状态链(tmp_path):
     assert not (tmp_path / "bad").exists()
     record.write(tmp_path / "ok", plan, first)
     assert len(record.verify(tmp_path / "ok", counting())) == 2
+
+
+def hiding(params):
+    """状态随种子不同，第三次执行才输出它。第二次的可见结果因此完全相同，看不出两个会话已经不同。"""
+
+    def work(inputs, ctx):
+        seen = [*json.loads(ctx.state or "[]"), ctx.seed]
+        return Result.ok(dist(ctx.subject, seen[0] % 997 / 1000 if len(seen) == 3 else 0.5), state=json.dumps(seen))
+
+    return Probe(params, work, [], state_version="1")
+
+
+def test_第二步看不出差别时_第三步也不能拼接(tmp_path):
+    """只对照前一次的可见结果不够，凭据须覆盖从起点开始的全部历史。"""
+    plan = compile_graph(graph(probe()), registry(probe=hiding))
+    a, b = ([s.execute(replace(at(0), seed=seed)), s.execute(at(1000)), s.execute(at(2000))] for s, seed in ((Session(plan, "run"), 1), (Session(plan, "run"), 2)))
+    assert a[1].sha256 == b[1].sha256 and a[2].sha256 != b[2].sha256
+    for i, bad in enumerate(([a[0], a[1], b[2]], [b[0], b[1], a[2]], [a[0], b[1], b[2]], [a[0], b[1], a[2]])):
+        with pytest.raises(ValueError, match="前一次"):
+            record.write(tmp_path / f"bad{i}", plan, bad)
+        assert not (tmp_path / f"bad{i}").exists()
+    for name, done in (("a", a), ("b", b)):
+        record.write(tmp_path / name, plan, done)
+        assert [o.sha256 for o in record.verify(tmp_path / name, registry(probe=hiding))] == [o.sha256 for o in done]
 
 
 def rewrite(path, name, change):

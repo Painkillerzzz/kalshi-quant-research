@@ -9,7 +9,7 @@ from pathlib import Path
 
 from kqr.core.canonical import sha256
 from kqr.modules.graph import Plan, Registry, RunSpec, compile_graph, graph_from, read
-from kqr.modules.run import CACHED, Outcome, Session, code_version
+from kqr.modules.run import CACHED, Outcome, Session, chained, code_version
 from kqr.modules.types import KINDS, Envelope, _need, _plain
 
 SCHEMA = "module-run/1"
@@ -28,8 +28,8 @@ def _replayable(plan: Plan, outcomes: Sequence[Outcome]) -> None:
         for o in outcomes:
             count, previous = seen.get(o.run.run_id, (0, None))
             _need(o.order == count, "有状态的图须从头依次写出每一次执行，不得缺少，也不得从检查点开始")
-            _need(o.previous == previous, "状态不是由记录里的前一次执行留下的，不同会话的执行不能拼在一起")
-            seen[o.run.run_id] = count + 1, o.sha256
+            _need(o.previous == previous, "状态不是由记录里的前一次及更早的执行留下的，不同会话的执行不能拼在一起")
+            seen[o.run.run_id] = count + 1, chained(previous, o)
 
 
 def _texts(plan: Plan, outcomes: Sequence[Outcome]) -> dict[str, str]:
