@@ -65,7 +65,7 @@ class Reader(Fitted):
     age, broken = AGE, False
 
     def decide(self, clock, state, account, params):
-        if self.broken and clock.index == 3:
+        if self.broken and clock.decision_index == 3:
             raise RuntimeError("synthetic")
         state.as_of((ENV, "book", f"M{clock.now_ns // D}"), max_age_ns=self.age)
         return super().decide(clock, state, account, params)
