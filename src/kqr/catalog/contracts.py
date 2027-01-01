@@ -49,7 +49,31 @@ class _Claim:
     fields: dict | None
     known_at_ns: int
     evidence_id: str
-    against: tuple[str, ...] = ()  # 争议的另一方
+    others: tuple[str, ...] = ()  # 同一内容的重送，与争议的其余各方
+
+
+class _Source:
+    """同一出处给出的各份不同内容：同一帧键的帧，或同一市场同一更新时刻的目录页。多于一份即自相矛盾，与收到次序及其间收到什么无关。"""
+
+    def __init__(self):
+        self.versions: list[list] = []  # [内容, 所称, 各次收到的引用]
+
+    def add(self, content, claim: _Claim) -> None:
+        for v in self.versions:
+            if v[0] == content:
+                v[2].append(claim.evidence_id)
+                if claim.span and v[1].span and claim.span[1] < v[1].span[1]:
+                    v[1] = claim  # 同一时刻写得更精确
+                return
+        self.versions.append([content, claim, [claim.evidence_id]])
+
+    def claims(self, timed: bool = True) -> list[_Claim]:
+        """各方都不作证，改记一段各字段都未知的争议。timed 为假表示这些内容没有共同的来源时刻，彼此不算矛盾。"""
+        if not timed or len(self.versions) < 2:
+            return [replace(c, others=tuple(refs)) for _, c, refs in self.versions]
+        sides = [c for _, c, _ in self.versions]
+        span = None if any(c.span is None for c in sides) else (min(c.span[0] for c in sides), max(c.span[1] for c in sides))
+        return [_Claim(span, None, sides[0].known_at_ns, sides[0].evidence_id, tuple(r for _, _, refs in self.versions for r in refs))]
 
 
 @dataclass
@@ -88,9 +112,9 @@ class ContractTable:
         self._belongs: dict[tuple, dict[str, dict]] = {}  # (环境, 事件) → 所称系列 → 出处（帧键，目录页为 None）→ 首个证据
         self._forged: dict[tuple, str] = {}  # (环境, 事件) → 帧键矛盾而作废的首个证据；此后只认目录页
         self._markets: dict[tuple, _Market] = {}
-        self._frames: dict[tuple, tuple[str, str, str, str | None, int, tuple[int, int] | None]] = {}  # 帧键 → (摘要, 引用, 消息类型, 合约或事件, 发出时刻, 可证的范围)
+        self._frames: dict[tuple, tuple[str, str, str, str | None, int, _Source]] = {}  # 帧键 → (摘要, 引用, 消息类型, 合约或事件, 发出时刻, 该键的全部内容)
         self._disputes: dict[tuple, _Dispute] = {}
-        self._claims: dict[tuple, dict[str, _Claim]] = {}  # (环境, 合约) → 引用 → 所称。争议各方的不留，另记一条争议
+        self._sources: dict[tuple, dict[object, _Source]] = {}  # (环境, 合约) → 帧键，或目录页的更新时刻（无从得知为 0）→ 所称。只供 history
         self._facts: list[Fact] = []
         kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
         for r in kept:
@@ -115,7 +139,7 @@ class ContractTable:
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""
-        claims = tuple(self._claims.get((environment, ticker), {}).values())
+        claims = tuple(c for at, source in self._sources.get((environment, ticker), {}).items() for c in source.claims(at != 0))
         return tuple(change for name in FIELDS for change in _timeline(name, claims))
 
     def unproven(self, environment: str, ticker: str) -> tuple[Fact, ...]:
@@ -208,16 +232,14 @@ class ContractTable:
         except (KeyError, TypeError, ValueError):
             updated = 0  # 不能证明这一页晚于某帧，帧的内容继续保留
         m = self._markets.get((env, ticker))
+        page = (rec["raw_ref"], source_definition({k: v for k, v in row.items() if k != "_series"}))
         span = (updated, updated + _precision(row["updated_time"])) if updated else None
-        if not (m and updated == m.updated_ns and m.page[1] == source_definition({k: v for k, v in row.items() if k != "_series"})):  # 同一页再次收到不是新证据
-            self._claim(env, ticker, _Claim(span, {k: row.get(k) for k in FIELDS}, now, rec["raw_ref"]))
+        self._sources.setdefault((env, ticker), {}).setdefault(updated, _Source()).add(page[1], _Claim(span, {k: row.get(k) for k in FIELDS}, now, rec["raw_ref"]))
         if m and updated < m.updated_ns:
             self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": ticker, "reason": "superseded"})
             return
-        page = (rec["raw_ref"], source_definition({k: v for k, v in row.items() if k != "_series"}))
         if m and updated == m.updated_ns and page[1] != m.page[1]:
             # 同一更新时刻内容不同，无从判断哪份在后
-            self._void(rec, env, ticker, m.page[0], span)
             self._dispute(rec, env, ticker, "market_page", m.page[0], updated)
             return
         patches = [p for p in m.patches if p[0] > updated] if m else []
@@ -242,39 +264,34 @@ class ContractTable:
         sent = msg.get("sending_ts_ms")
         span = (sent * 10**6, (sent + 1) * 10**6) if type(sent) is int else None
         sent = span[0] if span else rec["received_at_ns"]
+        patch = _patch(body) if kind == "market_lifecycle_v2" and name else None
+        claim = _Claim(span, patch or {}, rec["received_at_ns"], rec["raw_ref"])
         if first := self._frames.get(key):
-            sha, first_ref, first_kind, first_name, first_sent, first_span = first
+            sha, first_ref, first_kind, first_name, first_sent, source = first
+            source.add(rec["raw_sha256"], claim)
             if sha != rec["raw_sha256"]:
                 for k, n in sorted({(first_kind, first_name), (kind, name)} - {(first_kind, None), (kind, None)}):
                     if k == "event_lifecycle":
                         self._forge(rec, key, n, first_ref)
                     else:
-                        self._void(rec, env, n, first_ref, (min(span[0], first_span[0]), max(span[1], first_span[1])) if span and first_span else None)
+                        self._sources.setdefault((env, n), {})[key] = source
                         self._distrust(rec, env, n, first_ref, max(sent, first_sent))
             return
-        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], kind, name, sent, span)
+        self._frames[key] = (rec["raw_sha256"], rec["raw_ref"], kind, name, sent, source := _Source())
+        source.add(rec["raw_sha256"], claim)
         if name is None:
             raise _Unreadable("unreadable_frame")
         if kind == "event_lifecycle":
             return self._belong(rec, [body], key)
-        patch = _patch(body)
         m = self._markets.get((env, name))
         if patch is not None:
-            self._claim(env, name, _Claim(span, patch, rec["received_at_ns"], rec["raw_ref"]))
+            self._sources.setdefault((env, name), {})[key] = source
         if patch is not None and m is None:
             self.rejected.append({"raw_ref": rec["raw_ref"], "reason": "no_definition_yet"})
         if patch is not None and m is not None and sent > m.updated_ns:  # 迟到的旧帧不能覆盖更新的目录页
             m.patches.append((sent, patch))
             m.seen_ns = rec["received_at_ns"]
             self._emit(rec, env, name, m)
-
-    def _claim(self, env: str, ticker: str, claim: _Claim) -> None:
-        self._claims.setdefault((env, ticker), {})[claim.evidence_id] = claim
-
-    def _void(self, rec: dict, env: str, ticker: str, first_ref: str, span: tuple[int, int] | None) -> None:
-        """双方都不作证，改记一段各字段都未知的争议。"""
-        self._claims.get((env, ticker), {}).pop(first_ref, None)
-        self._claim(env, ticker, _Claim(span, None, rec["received_at_ns"], rec["raw_ref"], (first_ref,)))
 
     def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str, until: int) -> None:
         """双方都不能作证。从看到矛盾起停用；尚无目录页时先记下，免得随后到达的旧页被当真。"""
@@ -406,14 +423,14 @@ def _timeline(name: str, claims: tuple[_Claim, ...]) -> list[RuleChange]:
             continue
         if groups and c.span[0] < groups[-1][0]:
             g = groups[-1]
-            g[4] += [*c.against, c.evidence_id]
+            g[4] += [*c.others, c.evidence_id]
             g[:3] = max(g[0], c.span[1]), c.span[0], value if _same(value, g[2]) else (None, "conflict")
         else:
-            groups.append([c.span[1], c.span[0], value, c, [*c.against, c.evidence_id]])
+            groups.append([c.span[1], c.span[0], value, c, [*c.others, c.evidence_id]])
     out, last, label = [], None, f"{name}_ns" if name in TIMES else name  # 与 ContractDefinition 同名
     undated = [(c, v) for c, v in said if c.span is None]
     if odd := [c for c, v in undated if v[1] == "conflict" or not all(_same(v, g[2]) for g in groups) or not groups]:
-        out.append(RuleChange(label, None, "undated", None, None, None, odd[0].known_at_ns, odd[0].evidence_id, _others(odd[0], [r for c in odd for r in (*c.against, c.evidence_id)])))
+        out.append(RuleChange(label, None, "undated", None, None, None, odd[0].known_at_ns, odd[0].evidence_id, _others(odd[0], [r for c in odd for r in (*c.others, c.evidence_id)])))
     for g in groups:
         (value, reason), first = g[2], g[3]
         if last is None or not _same(g[2], last[2]):
@@ -421,7 +438,7 @@ def _timeline(name: str, claims: tuple[_Claim, ...]) -> list[RuleChange]:
             placed = reason != "conflict"
             out.append(RuleChange(label, value, reason, after, first.span[0] if placed else None, first.span[1] - first.span[0] if placed else None, first.known_at_ns, first.evidence_id, () if placed else _others(first, g[4])))
         elif reason == "conflict":
-            out[-1] = replace(out[-1], related_evidence=(*out[-1].related_evidence, *g[4]))
+            out[-1] = replace(out[-1], related_evidence=tuple(r for r in dict.fromkeys((*out[-1].related_evidence, *g[4])) if r != out[-1].evidence_id))
         last = g
     return out
 

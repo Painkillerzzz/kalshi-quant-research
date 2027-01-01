@@ -1,5 +1,6 @@
 """合约定义的版本与按时点查询。全部为合成数据。"""
 
+import itertools
 import json
 import random
 from dataclasses import replace
@@ -1124,10 +1125,73 @@ def test_a_conflict_names_every_piece_of_evidence():
     t.markets(25, closing("14:55:00", "14:00:25"))
     c, d = close_frame(t, 31, "14:50:00", sent=30, seq=3), close_frame(t, 32, "14:55:00", sent=30, seq=3)
     got = [(h.evidence_id, set(h.related_evidence)) for h in table(t.rows).history(ENV, BTC) if h.field == "close_time_ns" and h.reason == "conflict"]
-    assert got == [(a, {b}), (d, {c})]
+    assert got == [(a, {b}), (c, {d})]
     t.rows = [r for r in t.rows if r["received_at_ns"] != T0 + 25 * S]  # 两段争议之间没有可信的值，并成一段
     got = [(h.evidence_id, set(h.related_evidence)) for h in table(t.rows).history(ENV, BTC) if h.field == "close_time_ns" and h.reason == "conflict"]
     assert got == [(a, {b, c, d})]
+
+
+def reorder(rows, order, first):
+    """证据的内容与引用不变，只调换实际收到的次序。"""
+    return rows[:first] + [{**rows[first + k], "received_at_ns": T0 + (40 + n) * S, "ingest_seq": first + n} for n, k in enumerate(order)]
+
+
+def shape(rows):
+    """收到次序之外的全部内容：各段的取值、界与所涉证据。"""
+    return [(h.field, h.value, h.reason, h.after_ns, h.by_ns, h.precision_ns, {h.evidence_id, *h.related_evidence}) for h in table(rows).history(ENV, BTC)]
+
+
+def same_moment_pages():
+    """A、B 同在 10 秒而收盘不同，C 在 30 秒，价格网格等全都相同。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    first = len(t.rows)
+    return t, first, [t.markets(40, closing(c, u)) for c, u in (("14:50:00", "14:00:10"), ("14:55:00", "14:00:10"), ("14:55:00", "14:00:30"))]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_pages_of_one_moment_void_each_other_whatever_arrives_between_them(order):
+    t, first, (a, b, c) = same_moment_pages()
+    rows = reorder(t.rows, order, first)
+    got = shape(rows)
+    assert got == shape(t.rows) and {f for f, *_ in got} == {h.field for h in table(t.rows[:first]).history(ENV, BTC)}
+    for field in {f for f, *_ in got}:
+        _, gap, back = [x[2:] for x in got if x[0] == field]
+        assert gap == ("conflict", U13, None, None, {a, b}) and back == (None, None, T0 + 30 * S, S, {c})
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+def test_a_page_sent_again_is_neither_a_contradiction_nor_new_evidence(order):
+    """重送的 A 与 A 是同一份，引用一并留下。没有 B 时，重送多少次都不算矛盾。"""
+    t, first, (a, b, _) = same_moment_pages()
+    again = t.markets(41, closing("14:50:00", "14:00:10"))
+    got = shape(reorder(t.rows, order, first))
+    assert got == shape(t.rows) and all(x[6] == {a, again, b} for x in got if x[2] == "conflict")
+    alone = [r for r in reorder(t.rows, order, first) if r["raw_ref"] != b]
+    assert all(x[2] is None for x in shape(alone)) and [x[0] for x in line(alone)] == [C1500, C1450, C1455]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_rows_repeated_inside_one_page_are_each_kept_by_their_source_time(swap):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    rows = [closing("14:50:00", "14:00:10"), closing("14:55:00", "14:00:30")]
+    t.markets(40, *rows[:: -1 if swap else 1])
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, U13, T0 + 10 * S, S), (C1455, T0 + 10 * S, T0 + 30 * S, S)]
+    both = t.markets(50, *[closing(c, "14:00:40") for c in ("14:50:00", "14:55:00")][:: -1 if swap else 1])
+    assert [x for x in shape(t.rows) if x[0] == "price_ranges"][-1][2:] == ("conflict", T0 + 30 * S, None, None, {both})
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_three_versions_of_one_frame_void_every_market_they_name(order):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"), closing("15:00:00", "13:00:00", ticker="SYNBTC-OTHER"))
+    first = len(t.rows)
+    refs = {close_frame(t, 40, c, sent=n, ticker=k) for c, n, k in (("14:50:00", 10, BTC), ("14:55:00", 20, "SYNBTC-OTHER"), ("14:40:00", 30, BTC))}
+    c = table(reorder(t.rows, order, first))
+    for ticker in (BTC, "SYNBTC-OTHER"):
+        got = [(h.reason, h.after_ns, {h.evidence_id, *h.related_evidence}) for h in c.history(ENV, ticker) if h.field == "price_ranges"]
+        assert got[1:] == [("conflict", U13, refs)]
 
 
 def test_history_ignores_notation_labels_historical_rows_and_input_order():
