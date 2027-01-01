@@ -180,7 +180,9 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 - `complete` 为假时的 `reason`：`not_yet_available`（`never_listed` 从未查询，`listing_incomplete` 没有一次走完）；`stale`（起点早于龄期上限）；`conflict`（`missing` 为已知未收盘而不在列，`unresolved` 为不在列又不能证明已收盘）；`unsupported`（事件内嵌的市场读不出，直到下一次走完的目录）。
 - 没有 `run_id` 的录制数据，同一秒内参数相同的两次查询若首页都留存，只能靠游标区分；首页根本没有落盘的查询无从得知。
 - 剩余假设：官方说明目录响应有数秒缓存；翻页途中改了收盘时间的市场可能被跳过。`pages` 给出页数，只有一页时没有后一种风险。
-- 录制器在目录没有变化时不另存原页，写 `discovery_checked`。它所沿用的原页本身是一次走完的目录、且市场集合的摘要与之相符，才等于又走完一次，起点推进到该次请求；对不上的记入 `last_failure`，不推进。`terms_sha256` 与 `kept_terms_sha256` 不同时名单仍有效，只说明有定义字段已变而尚未留存。`discovery_failed` 与 `discovery_skipped` 列为失败。没有这些留痕的早期数据，起点较早时分不清没有变化与没有查到，一律按龄期上限判断。
+- 录制器在目录没有变化时不另存原页，写 `discovery_checked`。它所沿用的原页本身是一次走完的目录、且市场集合的摘要与之相符，才等于又走完一次，起点推进到该次请求；对不上的记入 `last_failure`，不推进。`terms_sha256` 与 `kept_terms_sha256` 不同时名单仍有效，只说明有定义字段已变而尚未留存。留痕只与同一录制进程、同一系列写下的原页核对；`pages` 是本轮页数，沿用的原页份数见 `evidence_ids`。`discovery_failed` 与 `discovery_skipped` 列为失败。没有这些留痕的早期数据，起点较早时分不清没有变化与没有查到，一律按龄期上限判断。
+- 因积压跳过目录的时段记在 `open_gaps`，须由同一进程先写下对得上原页的 `discovery_checked`、再写 `discovery_skipped` 的 `ended` 才算闭合；缺任何一条都仍然开着，`complete` 为假（`discovery_gap_open`）。进程重启后，新进程重新走完一次目录，名单即可恢复完整，但旧时段仍留在 `open_gaps`，其间上市又下市的市场可能从未见到，不得当作有覆盖。
+- 名单只说明当时查到了哪些市场。`ended` 也不表示行情已恢复：是否在录，只看该市场自己的连接与盘口记录。
 
 ## 7. 费率版本
 

@@ -6,7 +6,7 @@
 
 from bisect import bisect_right
 
-from kqr.catalog.types import CatalogEvent, ListingFailure
+from kqr.catalog.types import CatalogEvent, ListingFailure, ListingGap
 from kqr.core.canonical import digest
 from kqr.core.visibility import Fact, FactTable
 
@@ -57,7 +57,8 @@ class Sightings:
         self._failures: dict[tuple, list[ListingFailure]] = {}
         self._blurred: dict[tuple, list[int]] = {}  # 事件内嵌的市场读不出的时刻
         self._listings: list[Fact] = []
-        self._kept: dict[tuple, tuple[tuple, frozenset, str | None]] = {}  # (环境, 系列, 各页的采集序号) → (各页证据, 合约, 市场集合的摘要)
+        self._kept: dict[tuple, tuple[tuple, frozenset, str | None]] = {}  # (环境, 系列, 录制实例, 各页的采集序号) → (各页证据, 合约, 市场集合的摘要)。采集序号只在一个实例内唯一
+        self._gaps: dict[tuple, list[dict]] = {}  # 录制器跳过目录的时段，按开始的次序
 
     def market(self, rec: dict, series: str, ticker: str, doubt: str | None = None) -> None:
         now = rec["received_at_ns"]
@@ -96,7 +97,7 @@ class Sightings:
             return
         entity, run, asked = (rec["environment"], series), rec.get("run_id"), rec.get("requested_at_ns")
         self._tried.setdefault(entity, now)
-        key = (*entity, run, floor, params.get("limit"))
+        key = (*entity, run, floor, params.get("limit"), rec.get("recorder_instance_id") if run is None else None)  # 有采集标识的可以跨进程续传
         chain = [] if cursor is None else self._open.get(key, [])
         self._open.pop(key, None)
         if run is not None and (again := next((i for i, p in enumerate(chain) if p["cursor"] == cursor), None)):
@@ -126,7 +127,7 @@ class Sightings:
             self._fail(rec, entity, "floor_after_request")
         else:
             refs, listed = tuple(p["ref"] for p in chain), frozenset(seen.union(tickers))
-            self._kept[*entity, tuple(p["seq"] for p in chain)] = refs, listed, _shape([r for p in chain for r in p["rows"]])
+            self._kept[*entity, rec.get("recorder_instance_id"), tuple(p["seq"] for p in chain)] = refs, listed, _shape([r for p in chain for r in p["rows"]])
             self._whole(rec, entity, at, floor, len(chain), refs, listed)
 
     def event_record(self, rec: dict) -> None:
@@ -134,7 +135,13 @@ class Sightings:
         what, series = rec.get("event"), rec.get("series")
         if not isinstance(series, str) or not series:
             return
-        entity, now = (rec["environment"], series), rec["received_at_ns"]
+        entity, now, instance = (rec["environment"], series), rec["received_at_ns"], rec.get("recorder_instance_id")
+        mine = next((g for g in self._gaps.get(entity, []) if g["instance"] == instance and g["closed"] is None), None)
+        if what == "discovery_skipped" and rec.get("state") == "started" and mine is None:
+            since = rec.get("since_ns")
+            self._gaps.setdefault(entity, []).append({"since": since if type(since) is int and 0 <= since <= now else None, "at": now, "ref": rec["raw_ref"], "instance": instance, "checked": False, "closed": None, "replaced": None})
+        elif what == "discovery_skipped" and rec.get("state") == "ended" and mine and mine["checked"]:
+            mine["closed"] = now  # 须先有一次对得上原页的完整查询，再有结束记录，缺一不可
         if what == "discovery_failed" or what == "discovery_skipped" and rec.get("state") == "started":
             self._tried.setdefault(entity, now)
             self._fail(rec, entity, what)
@@ -143,13 +150,18 @@ class Sightings:
             at, floor, pages, seqs = (rec.get(k) for k in ("requested_at_ns", "min_close_ts", "pages", "kept_ingest_seqs"))
             if not all(type(x) is int for x in (at, floor, pages)) or not isinstance(seqs, list) or not all(type(x) is int for x in seqs) or not 0 < pages or not floor * NS <= at <= now:
                 return self._fail(rec, entity, "receipt_unreadable")
-            refs, listed, shape = self._kept.get((*entity, tuple(seqs)), ((), frozenset(), None))
-            if shape is None or shape != rec.get("markets_sha256"):
+            refs, listed, shape = self._kept.get((*entity, instance, tuple(seqs)), ((), frozenset(), None))
+            if shape is None or rec.get("saved") is True and pages != len(seqs) or shape != rec.get("markets_sha256"):
                 return self._fail(rec, entity, "receipt_unmatched")
+            if mine:
+                mine["checked"] = True
             self._whole(rec, entity, at, floor, pages, (*refs, rec["raw_ref"]), listed)
 
     def _whole(self, rec: dict, entity: tuple, at: int, floor: int | None, pages: int, refs: tuple, listed: frozenset) -> None:
         now, value = rec["received_at_ns"], (None if floor is None else floor * NS, pages, refs, listed)
+        for g in self._gaps.get(entity, []):
+            if g["replaced"] is None and g["closed"] is None and g["instance"] != rec.get("recorder_instance_id") and at >= g["at"]:
+                g["replaced"] = now  # 另一进程重新走完目录：此后的名单有了依据，原来的时段仍没有闭合
         self._listings.append(Fact((entity[0], "listing", entity[1]), (at, now, rec["ingest_seq"], rec["raw_ref"]), value, rec["raw_ref"], now, "V1", at))
 
     def _fail(self, rec: dict, entity: tuple, reason: str) -> None:
@@ -171,6 +183,11 @@ class Sightings:
     def over(self, environment: str, ticker: str, t: int) -> bool:
         """到 t 为止，有没有收到未作废的判定或结算帧。"""
         return any(at <= t < self._voided.get(frame, t + 1) for frame, at in self._ended.get((environment, ticker), {}).items())
+
+    def gaps(self, environment: str, series: str, t: int) -> tuple[tuple[ListingGap, ...], bool]:
+        """(到 t 为止没有闭合的跳过时段, 其中有没有还使名单不可证的)。"""
+        found = [g for g in self._gaps.get((environment, series), []) if g["at"] <= t and not (g["closed"] is not None and g["closed"] <= t)]
+        return tuple(ListingGap(g["since"], g["at"], g["ref"]) for g in found), any(g["replaced"] is None or g["replaced"] > t for g in found)
 
     def listing(self, environment: str, series: str, t: int, max_age_ns: int | None):
         """(答复, 内容, 是否查过, 其后最近一次失败, 其后有无读不出的内嵌市场)。答复是最近一次走完的目录；过期时内容照给。"""

@@ -165,7 +165,10 @@ class ContractTable:
             reason, detail = "conflict", "missing_known_markets" if missing else "unresolved_known_markets"
         elif reason is None and blurred:
             reason, detail = "unsupported", "unreadable_nested_markets"
-        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, pages, missing, unresolved, failure, refs)
+        gaps, gapped = self._sightings.gaps(environment, series, t)
+        if reason is None and gapped:
+            reason, detail = "unsupported", "discovery_gap_open"
+        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, pages, missing, unresolved, failure, refs, gaps)
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""

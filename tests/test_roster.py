@@ -4,7 +4,7 @@ import pytest
 import test_contracts as tc
 from test_contracts import BTC, ENV, T0, S, Tape, close_frame, closing, table, utc_ns
 
-from kqr.catalog.types import ListingFailure
+from kqr.catalog.types import ListingFailure, ListingGap
 from kqr.core.canonical import DEEPEST, digest
 
 
@@ -526,3 +526,84 @@ def test_a_market_listed_twice_with_different_closes_is_kept_as_unknown():
     assert r.complete and {m.ticker.split("-")[1]: m.close_time_ns for m in r.members}["E2"] is None
     listing(t, 400, [row(1), row(3)])
     assert roster(t, 401).unresolved == ("SYNBTC-E2-T",)
+
+
+def by(t, instance, *refs):
+    """这些记录由哪个录制进程写下。"""
+    for r in t.rows:
+        if r["raw_ref"] in refs:
+            r["recorder_instance_id"] = instance
+
+
+def skip(t, at, state, instance="p", **kw):
+    ref = receipt(t, at, kept=[], event="discovery_skipped", state=state, **({"since_ns": T0 + at * S - S} if state == "started" else {"failures": 0, "last_reason": None}) | kw)
+    by(t, instance, ref)
+    return ref
+
+
+def checked(t, at, instance="p", **kw):
+    refs = listing(t, at, [row(1)])
+    by(t, instance, *refs, receipt(t, at, row(1), kept=refs, saved=True, requested_at_ns=T0 + at * S, **kw))
+
+
+@pytest.mark.parametrize("order", [("started", "checked"), ("started", "ended"), ("started", "checked", "ended")])
+def test_a_gap_is_closed_only_by_a_matching_check_and_its_end(order):
+    """中断在 checked 与 ended 之间：那次查询走完了，跳过的时段仍然开着。只有 ended 也不算。"""
+    t = Tape()
+    checked(t, 0)
+    started = skip(t, 5, "started")
+    for at, what in zip((60, 61), order[1:]):
+        checked(t, at) if what == "checked" else skip(t, at, "ended")
+    r, closed = roster(t, 70), len(order) == 3
+    assert (r.complete, r.detail, r.open_gaps) == ((True, None, ()) if closed else (False, "discovery_gap_open", (ListingGap(T0 + 4 * S, T0 + 5 * S, started),)))
+    assert roster(t, 4).complete and roster(t, 4).open_gaps == () and not roster(t, 60).complete
+
+
+def test_a_check_that_matches_no_page_does_not_help_to_close_a_gap():
+    t = Tape()
+    checked(t, 0)
+    skip(t, 5, "started")
+    by(t, "p", receipt(t, 60, row(1), kept=[], markets_sha256="0" * 64))
+    skip(t, 61, "ended")
+    assert roster(t, 70).detail == "discovery_gap_open"
+
+
+@pytest.mark.parametrize("end", [False, True])
+def test_after_a_restart_the_list_recovers_but_the_gap_stays_open(end):
+    """重启后的进程没有旧进程的状态：它写的结束不闭合旧时段。它重新走完目录后，名单有了依据，旧时段仍无覆盖。"""
+    t = Tape()
+    checked(t, 0)
+    skip(t, 5, "started", since_ns="x")
+    if end:
+        skip(t, 50, "ended", "q")
+    assert roster(t, 55).detail == "discovery_gap_open"
+    checked(t, 60, "q")
+    r = roster(t, 70)
+    assert r.complete and [g.since_ns for g in r.open_gaps] == [None]
+
+
+def test_a_check_refers_only_to_the_pages_of_its_own_recorder():
+    """采集序号在每个录制进程内各自从头计。"""
+    t = Tape()
+    refs = listing(t, 0, [row(1)])
+    by(t, "p", *refs)
+    by(t, "q", receipt(t, 60, row(1), kept=refs))
+    r = roster(t, 65)
+    assert (r.listed_at_ns, r.last_failure.reason) == (T0, "receipt_unmatched")
+
+
+def test_pages_of_two_recorders_are_never_joined():
+    t = Tape()
+    by(t, "p", page(t, 0, [row(1)], None, "a"))
+    by(t, "q", page(t, 1, [row(2)], "a", ""))
+    assert roster(t, 5).last_failure.reason == "cursor_unmatched"
+
+
+def test_the_pages_of_this_round_are_counted_apart_from_the_pages_it_rests_on():
+    t = Tape()
+    refs = listing(t, 0, [row(1)], [row(2)])
+    receipt(t, 60, row(1), row(2), kept=refs, saved=False, pages=1)
+    r = roster(t, 65)
+    assert r.complete and (r.pages, len(r.evidence_ids)) == (1, 3)
+    receipt(t, 70, row(1), row(2), kept=refs, saved=True, pages=1)  # 自称另存，页数却对不上
+    assert roster(t, 75).last_failure.reason == "receipt_unmatched"
