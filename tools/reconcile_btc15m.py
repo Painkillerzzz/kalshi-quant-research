@@ -7,7 +7,7 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
 用法（范围按收盘时刻，含终点、不含起点）：
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
-复验之前先加 --check-inputs 跑一遍：完整性的判断与正式复算相同，但不报告任何相符、不符或异常的份数，退出码 0 只表示样本完整，3 表示不完整。齐全后再登记并正式复算，中间不再写入目录，以 inputs 相同为证。
+复验的窗口、口径、规则与代码版本须在样本开始之前登记。样本收齐后先加 --check-inputs 跑一遍，须同时给 --frozen：只看数据是否齐全，不求均值、不与公布值比较，退出码 0 只表示样本完整，3 表示不完整。不齐可以补采后再查；齐全后封存，不再写入目录，正式复算一次，以 inputs 相同为证。
 首份的开盘窗口与末份的收盘秒所在的小时都须已回补，即使冻结的口径不用收盘那一秒：终点恰为整点时，要多回补一小时。
 
 异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个应有的刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
@@ -37,12 +37,9 @@ from kqr.external.cfbench_history import HOUR, read  # noqa: E402
 from kqr.ingest.absence import MARGIN, event_name, paused, prove  # noqa: E402
 from kqr.ingest.catalog import SIDES, verify_runs  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
-from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
+from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, readiness, reconcile  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
-# --check-inputs 可以输出的项，逐项列明：新增的项默认不输出，免得带出相符与否
-READINESS = ("series", "environment", "damaged_segments", "inputs", "mode", "quarters", "quarters_in_maintenance", "quarters_unobserved", "quarters_confirmed_unlisted", "absence_problems", "contracts_in_maintenance", "contracts",
-             "index_not_fetched", "skipped", "unusable", "sample_complete", "covers_every_quarter", "quarters_missing", "contracts_repeated_or_off_quarter", "contracts_of_other_length")  # fmt: skip
 
 
 def instant(text) -> int | None:
@@ -185,12 +182,6 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     # read 自行列出段。段只增不改，读完再列一次，两次相同才说明结果出自所报的版本
     if any(version(SegmentReader(d)) != version(r) or len(SegmentReader(d).damaged_spans()) != len(r.damaged_spans()) for d, r in sources):
         raise ValueError("读取期间目录有变化")
-    r = reconcile(points, kept)
-    name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
-    chosen = frozen or r.determined
-    row = r.rows[chosen] if chosen else None
-    complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
-    verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
     # 逐个刻钟核对，不比总数：缺一份与多一份不能相抵
     grid, got = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept)
     odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
@@ -198,25 +189,35 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     whole = not (missing or extra or odd_span)
     # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
     unused = sum(skipped.values()) + unfetched
+    name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
+    sound = lambda compared, targets: bool(kept) and whole and not unused and not damaged and compared == targets == len(kept)  # noqa: E731
+    coverage = {
+        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog), "absence": version(absence) if absence_dir else None}, "quarters": (last - first) // QUARTER, "quarters_in_maintenance": len(quiet), "quarters_unobserved": len(unseen), "quarters_confirmed_unlisted": len(nothing), "absence_problems": problems, "contracts_in_maintenance": sum(got[q] for q in quiet), "contracts": len(contracts),
+        "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span,
+    }  # fmt: skip
+    if inputs_only:  # 到此为止都与相符无关；下面也不比对，口径由调用方给定，不由数据选出
+        ready = readiness(points, kept, frozen)
+        full = sound(ready.comparable, ready.target_comparable)
+        return coverage | {"mode": "inputs_only", "convention": name(frozen), "unusable": dict(ready.unusable), "comparable": ready.comparable, "target_comparable": ready.target_comparable, "sample_complete": full}, full
+    r = reconcile(points, kept)
+    chosen = frozen or r.determined
+    row = r.rows[chosen] if chosen else None
+    complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
+    verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
     # 取用了也未必比过：公布值不能用，或窗口缺点。按所用口径数，口径未定时取各口径中最少的
     judged = [row] if row else list(r.rows.values())
     compared = min(v.matched + v.mismatched for v in judged)
-    full = bool(kept) and whole and not unused and not damaged and compared == len(kept) and not any(v.target_unresolved for v in judged)
+    full = sound(compared, len(kept) - sum(r.unusable.values()) - max(v.target_unresolved for v in judged))
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
-    out = {
-        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog), "absence": version(absence) if absence_dir else None}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "quarters_in_maintenance": len(quiet), "quarters_unobserved": len(unseen), "quarters_confirmed_unlisted": len(nothing), "absence_problems": problems, "contracts_in_maintenance": sum(got[q] for q in quiet), "contracts": len(contracts), "compared": compared,
-        "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
-        "agrees_with_every_contract": agrees, "sample_complete": full, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
+    out = coverage | {
+        "mode": "holdout" if frozen else "selection", "compared": compared, "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None, "agrees_with_every_contract": agrees, "sample_complete": full, "result_mismatched": r.result_mismatched,
         "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept) if row and full else None,  # 样本不完整时不给分母，免得没比过的合约冲淡比例
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
-    if inputs_only:  # 与正式复算同一套判断，只是不说相符与否。公布值是否可用、点是否齐全都与相符无关
-        out = {k: out[k] for k in READINESS} | {"mode": "inputs_only", "comparable": compared, "target_comparable": min(len(kept) - sum(r.unusable.values()) - v.target_unresolved for v in judged)}
-        return out, full
     return out, agrees and full and odd == 0
 
 
@@ -235,11 +236,13 @@ def main(argv=None) -> int:
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
     p.add_argument("--frozen", type=convention, help="已冻结的口径，用于样本外复验")
-    p.add_argument("--check-inputs", action="store_true", help="只查数据是否齐全，不报告相符与否；样本外复验之前先跑")
+    p.add_argument("--check-inputs", action="store_true", help="只查数据是否齐全，不比对；须同时给 --frozen")
     a = p.parse_args(argv)
     first, last = second(a.first), second(a.last)
     if first is None or last is None or first % QUARTER or last % QUARTER or first >= last:
         p.error("--from 与 --to 须为整刻钟且先后有序")
+    if a.check_inputs and not a.frozen:
+        p.error("--check-inputs 须同时给 --frozen：口径若由数据选出，齐全与否也会透露是否相符")
     try:
         out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen, a.absence_dir, a.check_inputs)
     except (OSError, ValueError, KeyError, TypeError, StoreFailed) as e:

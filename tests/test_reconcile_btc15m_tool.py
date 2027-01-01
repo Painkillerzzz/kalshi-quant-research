@@ -136,32 +136,62 @@ def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(
 
 
 HIDDEN = {"verdict", "agrees_with_every_contract", "result_mismatched", "anomaly_items", "anomalous_contracts", "anomaly_denominator", "candidates", "compared"}
+EXCLUSIVE = "first,close_exclusive,half_up"
+without = lambda *ms: {k: v for k, v in INDEX.items() if k not in ms}  # noqa: E731
+EDGE = (FIRST - 60) * 1000  # 首份开盘窗口的左端：左闭右开的窗口要用，左开右闭的不用
 
 
-@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
-def test_the_readiness_check_says_nothing_about_agreement(check, frozen):
-    """数据齐全、复算值与结果或对或错，只查是否齐全的输出与退出码都一样。"""
+@pytest.mark.parametrize("frozen", [TRUTH, EXCLUSIVE])
+@pytest.mark.parametrize("index", [None, without(EDGE)])
+def test_the_readiness_check_says_nothing_about_agreement(check, frozen, index):
+    """公布值全部相符、结算值或目标价不符、与任何口径都不符，只查齐全的输出与退出码都一样，只有输入版本不同。"""
     a, *rest = (contract(e) for e in ENDS)
-    good = check([a, *rest], *frozen, "--check-inputs")
-    assert (good[0], good[1]["mode"], good[1]["comparable"], good[1]["target_comparable"], good[1]["sample_complete"]) == (0, "inputs_only", 4, 4, True) and not HIDDEN & set(good[1])
-    shutil.rmtree(tool.Path(check.at) / "c")
-    wrong = check([{**a, "expiration_value": "1.00", "floor_strike": 2}, *rest], *frozen, "--check-inputs")
-    plain = lambda o: {k: v for k, v in o.items() if k != "inputs"}  # noqa: E731  目录内容不同，版本自然不同
-    assert (wrong[0], plain(wrong[1])) == (0, plain(good[1]))
+    said = []
+    for change in ({}, {"expiration_value": "1.00"}, {"floor_strike": 2}, {"result": "no" if a["result"] == "yes" else "yes"}):
+        shutil.rmtree(check.at / "c", ignore_errors=True)
+        shutil.rmtree(check.at / "i", ignore_errors=True)
+        code, out, _ = check([{**a, **change}, *rest], "--frozen", frozen, "--check-inputs", index=index)
+        assert not HIDDEN & set(out) and (out["mode"], out["convention"]) == ("inputs_only", frozen)
+        said.append((code, {k: v for k, v in out.items() if k != "inputs"}))
+    assert said == [said[0]] * 4
+    whole = index is None or frozen == TRUTH  # 只看冻结的口径：别的候选缺点与它无关，它自己缺点则不完整
+    assert (said[0][0], said[0][1]["sample_complete"], said[0][1]["comparable"], said[0][1]["target_comparable"]) == ((0, True, 4, 4) if whole else (3, False, 4, 3))
 
 
-@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH), ("--frozen", "first,close_exclusive,half_up")])
-@pytest.mark.parametrize("how", ["closing_hour", "closing_points", "opening_points", "contract", "not_final", "unusable"])
+def test_the_readiness_check_never_compares(check, monkeypatch):
+    def refuse(*_):
+        raise AssertionError("只查齐全时不得比对")
+
+    monkeypatch.setattr(tool, "reconcile", refuse)
+    monkeypatch.setattr("kqr.models.btc15m.reconcile.round_e2", refuse)
+    monkeypatch.setattr("kqr.models.btc15m.reconcile.mean_of", refuse)
+    assert check([contract(e) for e in ENDS], "--frozen", TRUTH, "--check-inputs")[0] == 0
+
+
+def test_the_readiness_check_needs_a_frozen_convention(capsys):
+    with pytest.raises(SystemExit) as e:
+        tool.main(["--index-dir", "x", "--catalog-dir", "y", "--from", iso(FIRST), "--to", iso(FIRST + 3600), "--check-inputs"])
+    assert e.value.code == 2 and "--frozen" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("frozen", [TRUTH, EXCLUSIVE, "all,close_exclusive,down"])
+@pytest.mark.parametrize("how", ["closing_hour", "closing_points", "opening_points", "contract", "not_final", "result", "target", "extra_point"])
 def test_the_readiness_check_finds_what_would_make_the_sample_incomplete(check, frozen, how):
-    """末份收盘恰在回补终点时，收盘秒所在的小时没有抓取，即使冻结的口径不用那一秒。"""
+    """末份收盘恰在回补终点时，收盘秒所在的小时没有抓取，即使冻结的口径不用那一秒。完整与否须与正式复算一致。"""
     a, *rest = (contract(e) for e in ENDS)
-    a = {**a, **{"not_final": {"status": "determined"}, "unusable": {"expiration_value": "x"}}.get(how, {})}
-    at = {"closing_points": FIRST + QUARTER - 10, "opening_points": FIRST - 10}.get(how)
-    kw = {"hours": (0, 2)} if how == "closing_hour" else {"index": {ms: v for ms, v in INDEX.items() if ms != at * 1000}} if at else {}
-    code, out, _ = check(rest if how == "contract" else [a, *rest], *frozen, "--check-inputs", **kw)
-    assert (code, out["sample_complete"]) == (3, False)
-    assert (out["comparable"], out["target_comparable"]) == {"opening_points": (4, 3), "closing_points": (3, 3)}.get(how, (3, 3)) and not HIDDEN & set(out)
+    a = {**a, **{"not_final": {"status": "determined"}, "result": {"expiration_value": "x"}, "target": {"floor_strike": "1.005"}}.get(how, {})}
+    index = {"closing_points": without((FIRST + QUARTER - 10) * 1000), "opening_points": without((FIRST - 10) * 1000), "extra_point": INDEX | {(FIRST + QUARTER - 10) * 1000 + 1: "1.00"}}.get(how)
+    rows = rest if how == "contract" else [a, *rest]
+    kw = {"hours": (0, 2)} if how == "closing_hour" else {"index": index}
+    code, out, _ = check(rows, "--frozen", frozen, "--check-inputs", **kw)
+    assert (code, out["sample_complete"]) == (3, False) and not HIDDEN & set(out)
+    # 收盘窗口缺点的那份，次份的开盘窗口也随之缺
+    assert (out["comparable"], out["target_comparable"]) == {"opening_points": (4, 3)}.get(how, (3, 3))
     assert out["index_not_fetched"] == (how == "closing_hour")
+    shutil.rmtree(check.at / "c")
+    shutil.rmtree(check.at / "i")
+    final = check(rows, "--frozen", frozen, **kw)[1]
+    assert (final["compared"], final["sample_complete"]) == (out["comparable"], False) and all(final[k] == out[k] for k in out.keys() & final.keys() - {"mode", "inputs"})
 
 
 def test_missing_points_are_unresolved_not_a_mismatch(check):
