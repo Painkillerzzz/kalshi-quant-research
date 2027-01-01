@@ -281,6 +281,11 @@ class Registry:
             self.verify()
             return self.head()
 
+    def standing(self, family_id: str) -> tuple[int, str]:
+        """报告要引用的校正次数与末行摘要，取自同一时刻：分两次取时，别的连接可能在中间又登记了新的尝试。"""
+        with self._read():
+            return self.multiplicity(family_id), self.current_head()
+
     def verify(self) -> None:
         """只核对本地链条完整，不说明它是当前有效的那一份。"""
         prev = ""

@@ -8,6 +8,7 @@ import json
 import math
 import subprocess
 import sys
+import threading
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -691,3 +692,29 @@ def test_the_demo_runs_end_to_end(tmp_path):
     fold0 = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "demo/fit/fold-0").iterdir())
     assert "SYN-E42@1" in {r["sample_id"] for r in asked} and '"result-42"' not in fold0
     assert report["status"] == "descriptive_only" and report["differences"]["model_minus_train_rate"]["brier_diff"]["upper"] < 0
+
+
+def test_the_attempts_and_the_head_of_a_report_are_of_one_moment(reg, tmp_path, monkeypatch):
+    """G5-EVAL-177-03：算出次数之后、取末行之前，另一个连接又登记了同族的新配置。"""
+    dev, counted, threads = frozen(reg), Registry.multiplicity, []
+    grid = counted(reg, experiment().family_id)
+
+    def rival(row):
+        with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as other:
+            for seed in range(100, 102 + grid):
+                other.begin(Trial(**row | {"seed": seed}))
+
+    def slow(self, family):
+        n = counted(self, family)
+        if not threads:
+            threads.append(threading.Thread(target=rival, args=(self._bodies("begin")[-1],)))
+            threads[0].start()
+            threads[0].join(1)  # 与取末行在同一事务时，对方只能等，这里到时放行
+        return n
+
+    monkeypatch.setattr(Registry, "multiplicity", slow)
+    report = run(reg, dev)
+    threads[0].join()
+    rows = [json.loads(b) for (b,) in reg._db.execute("SELECT body FROM log WHERE kind='begin' AND seq<=(SELECT seq FROM log WHERE chain=?)", (report["registry_head"],))]
+    assert report["attempts"] == max(grid, len({(r["seed"], json.dumps(r["params"])) for r in rows}))
+    assert reg.attempts(experiment().family_id) > grid  # 对方随后登记成功，没有丢
