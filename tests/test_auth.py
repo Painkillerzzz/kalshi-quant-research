@@ -749,6 +749,64 @@ def test_g1_disc_04_a_new_market_with_a_conflict_is_recorded(tmp_path, capsys, o
     offline(tmp_path, steps, lane)
 
 
+@pytest.mark.parametrize("swap", [False, True], ids=["先处理旧组", "先处理新组"])
+@pytest.mark.parametrize("torn", [True, False], ids=["首次即冲突", "归组直接改变"])
+def test_g1_disc_127_01_a_regrouped_market_never_loses_its_recorder(tmp_path, capsys, monkeypatch, swap, torn):
+    """B 先归 SYNB-1，下一轮归 SYNB-2，同时 A 新归 SYNB-1：旧路仍在录 B，新路不得顶掉它。每份副本对 A、B 各一条；一路退出只清理自身；最终全部收齐。"""
+    import kqr.ingest.live as mod
+
+    made = []
+
+    class Fake:
+        def __init__(self, store, markets, *, client, subscription_id, **_):
+            self.name, self.markets, self.stop, self.ended = subscription_id, markets, asyncio.Event(), False
+            made.append(self)
+
+        async def run(self):
+            try:
+                await self.stop.wait()
+                raise CaptureStopped("停采")
+            finally:
+                await asyncio.sleep(0)  # 退出要几步才完成
+                self.ended = True
+
+    monkeypatch.setattr(mod, "Recorder", Fake)
+
+    def one_each(live, markets):
+        on = [x for x in made if not x.ended]
+        assert sorted((m, x.name[-1]) for x in on for m in x.markets) == [(m, c) for m in markets for c in "ab"]
+        assert {n: id(x) for n, x in live._recorders.items()} == {x.name: id(x) for x in on}  # 每一路都有人监管
+        assert len({t for *_, t in live.lanes.values()}) == len(live.lanes) == len(on) and not any(t.done() for *_, t in live.lanes.values())
+        return on
+
+    async def steps(live, store, listing):
+        del live._lane  # 用真实的一路，只换掉其中的连接
+        listing["SYNB"] = directory({"B": "甲"}, {"B": "甲"} if torn else {})
+        if torn:
+            relist(listing["SYNB"], 1, "B", event_ticker="SYNB-2")
+        await live._refresh("SYNB")
+        old = one_each(live, ["B"])
+        order = {"A": "甲", "B": "甲"}
+        listing["SYNB"] = directory(dict(reversed(order.items())) if swap else order)
+        relist(listing["SYNB"], 0, "B", event_ticker="SYNB-2")
+        for _ in range(3):  # 重复刷新不增长
+            live._wanted.clear()
+            await live._refresh("SYNB")
+            on = one_each(live, ["A", "B"])
+            assert len(made) == 4 and all(x in on for x in old)
+        first = next(x for x in old if x.name.endswith("#a"))
+        first.stop.set()
+        while not first.ended or first.name in live._recorders:
+            await asyncio.sleep(0)
+        assert len(live._recorders) == 3 and first.name not in live._recorders
+        await live._refresh("SYNB")
+        one_each(live, ["A", "B"])
+        steps.tasks = [t for *_, t in live.lanes.values()]
+
+    offline(tmp_path, steps, lane=True)
+    assert all(x.ended for x in made) and len(made) == 5 and all(t.done() for t in steps.tasks)
+
+
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
     """行权价、规则文本与未知字段变化也留存目录页；频繁变化时限频，但最终版本不漏。价格变化不留存。"""
     import kqr.ingest.live as mod

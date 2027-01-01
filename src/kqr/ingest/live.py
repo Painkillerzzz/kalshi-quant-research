@@ -313,8 +313,11 @@ class Live:
                 new = [m for m in markets if m not in held]
                 if not new:
                     continue
-                # 事件中途新增市场时另开一路，不为它打断已在录制的各路
-                name = f"{event}#{copy}" if len(new) == len(markets) else f"{event}+{new[0]}#{copy}"
+                # 事件中途新增市场时另开一路，不为它打断已在录制的各路。市场可能换组：原先那一路仍在录别的事件的市场时，也不能顶掉它。
+                # 后一种名字不会与在录的重复：每路都录着自己名字里的市场，而 new 里的都没有人在录
+                name = f"{event}#{copy}"
+                if len(new) < len(markets) or name in self.lanes:
+                    name = f"{event}+{new[0]}#{copy}"
                 if self._resting.get(name, 0) > now():
                     continue
                 self.lanes[name] = (series, new, asyncio.create_task(self._lane(name, new)))
@@ -330,7 +333,8 @@ class Live:
                 self._resting[name] = asyncio.get_running_loop().time() + self.config.retry_stopped_s
                 _announce(name, e)
             finally:
-                self._recorders.pop(name, None)
+                if self._recorders.get(name) is recorder:
+                    del self._recorders[name]
 
         await self._vital(record())
 
