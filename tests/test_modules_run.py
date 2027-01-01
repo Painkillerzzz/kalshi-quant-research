@@ -417,7 +417,7 @@ def test_只有声明过的能力才给句柄_读过的证据与来源由宿主�
     out, calls = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), account={"cash": 1}, capabilities=("visible_state", "account_view"))
     assert calls[0].account == {"cash": 1} and out.output.evidence_ids == ("book:1",)
     assert out.output.sources == ("account", "syn", "visible:book")
-    assert out.trace[0]["reads"] == [[["synthetic", "book", "A-1"], "book:1", None]]
+    assert out.trace[0]["reads"] == [[["synthetic", "book", "A-1"], "book:1", None, {"max_age_ns": None, "min_tier": "V2", "related_evidence": (), "available_at_ns": T - 1, "detail": None, "unknown": ()}]]
     other, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), account={"cash": 2}, capabilities=("visible_state", "account_view"))
     assert other.output.input_sha256 != out.output.input_sha256
 
@@ -435,7 +435,63 @@ def test_逐笔是否收全可以查询_答案原样交出_依据与来源由宿
     out, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), capabilities=("visible_state",))
     assert seen == [State().trade_coverage(market)]
     assert out.output.ok and out.output.evidence_ids == ids and out.output.sources == ("syn", "visible:trades")
-    assert out.trace[0]["reads"] == [[["trade_coverage", market], *row]]
+    a = State().trade_coverage(market)
+    assert out.trace[0]["reads"] == [[["trade_coverage", market], *row, {"value": a.value, "related_evidence": a.related_evidence, "available_at_ns": T - 1, "detail": a.detail, "unknown": ()}]]
+
+
+class Least:
+    """只给出公开协议所列四项的回答。"""
+
+    def __init__(self, value=None, reason=None, evidence_id=None, related_evidence=()):
+        self.value, self.reason, self.evidence_id, self.related_evidence = value, reason, evidence_id, related_evidence
+
+
+@pytest.mark.parametrize("value, reason", ((TradeCoverage(0, T - 2, "a"), None), (None, "missing"), (object(), None)), ids=("成功", "缺失", "取值不是约定的类型"))
+def test_只给协议所列四项的数据源照常可用_没有给出的记为未知(value, reason):
+    """G5-MOD-203-01：多记的审计字段不得让节点出错，也不编造时间、不丢依据与来源。"""
+    class Custom:
+        def as_of(self, entity, *, max_age_ns, min_tier="V2"):
+            return Least(value, reason, "book:1", ("book:0",))
+
+        def trade_coverage(self, market):
+            return Least(value, reason, "proof:1", ("trade:7",))
+
+    def look(inputs, ctx):
+        a, b = ctx.visible.as_of(("synthetic", "book", "A-1"), max_age_ns=5), ctx.visible.trade_coverage("A-1")
+        assert a.value is b.value is value and a.reason == b.reason == reason
+        return Result.ok(dist(ctx.subject, 0.25))
+
+    calls, r = outbound(look, caps=("visible_state",))
+    send = NodeSpec("e", "send", "1", {}, (Link("p", "s"),), min_valid={"p": 1}, limits=Amount(1))
+    out, _ = execute(graph(NodeSpec("s", "src", "1", {}, ()), send), run_spec(permissions=Permissions(("external", "visible_state"), {"acme": ("syn",)})), r=r, visible=Custom())
+    s = out.envelopes["s"]
+    assert s.ok and s.evidence_ids == ("book:0", "book:1", "proof:1", "trade:7") and s.sources == ("visible:book", "visible:trades")
+    first, second = (row[3] for row in next(t for t in out.trace if t["path"] == "s")["reads"])
+    assert set(first["unknown"]) == {"available_at_ns", "detail"} and "available_at_ns" not in first
+    known = value is None or isinstance(value, TradeCoverage)
+    assert set(second["unknown"]) == {"available_at_ns", "detail"} | (set() if known else {"value"}) and ("value" in second) == known
+    assert calls == [] and out.output.reason == "egress:acme:visible:book,visible:trades"
+
+
+@pytest.mark.parametrize("other", ({"max_age_ns": 9}, {"min_tier": "V1"}))
+def test_同样的回答_查询要求不同_读取记录能区分(other):
+    def run(**ask):
+        act = lambda i, c: c.visible.as_of(("synthetic", "book", "A-1"), **{"max_age_ns": 5} | ask) and half(i, c)  # noqa: E731
+        return execute(graph(probe()), run_spec(permissions=Permissions(("visible_state",))), act=act, visible=State(), capabilities=("visible_state",))[0].output
+
+    assert run().evidence_ids == run(**other).evidence_ids and run().input_sha256 == run().input_sha256 != run(**other).input_sha256
+
+
+def test_逐笔没有收全而弃权的_结果照样不能外发():
+    """弃权也带着读过的来源与依据，下游不能绕过许可。"""
+    def look(inputs, ctx):
+        return Result.abstain(ctx.visible.trade_coverage("B-1").detail)
+
+    calls, r = outbound(look, caps=("visible_state",))
+    send = NodeSpec("e", "send", "1", {}, (Link("p", "s"), Link("p", "x")), min_valid={"p": 1})
+    out, _ = execute(graph(NodeSpec("s", "src", "1", {}, ()), leaf("x", 0.4), send, mean("m", "x", "e")), run_spec(permissions=Permissions(("external", "visible_state"), {"acme": ("syn",)})), r=r, visible=State())
+    assert (out.envelopes["s"].status, out.envelopes["s"].evidence_ids) == ("abstained", ("proof:2", "trade:9"))
+    assert calls == [] and out.envelopes["e"].reason == "egress:acme:visible:trades"
 
 
 def test_认证运行不得读取没有时间证据的内容():
