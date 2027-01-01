@@ -5,9 +5,10 @@
 """
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from kqr.core.strict import strict
 from kqr.models.interface import TrainingExample
 from kqr.research.experiment import SplitPlan
 
@@ -40,6 +41,27 @@ class Assignment:
     validation: tuple[TrainingExample, ...]
     test: tuple[TrainingExample, ...]
     excluded: Mapping[str, int]  # 原因 → 样本数，与三个集合合计等于输入样本数
+
+
+@dataclass(frozen=True)
+@strict
+class Unit:
+    """切分所需的全部信息，不含标签内容，因此切分可以在连接标签之前完成。"""
+
+    sample_id: str
+    group_id: str
+    decision_time_ns: int
+    label_known_ns: int | None  # 最后一个标签可知的时刻；未结算或没有时间证据为空
+
+
+@dataclass(frozen=True)
+class Allocation:
+    fold: Fold
+    sets: Mapping[str, str]  # 样本 → train、validation 或 test
+    excluded: Mapping[str, str]  # 样本 → 原因；与 sets 合起来恰为全部样本
+
+    def ids(self, name: str) -> tuple[str, ...]:
+        return tuple(i for i, s in self.sets.items() if s == name)
 
 
 @dataclass(frozen=True)
@@ -90,6 +112,36 @@ def _place(plan: SplitPlan, fold: Fold, g: _Group) -> str:
         if g.first_ns in window:
             return name if g.known_ns <= window.end_ns else "label_unknown_at_cutoff"
     return "test" if g.first_ns in fold.test else "outside_fold"
+
+
+def allocate(plan: SplitPlan, units: Iterable[Unit]) -> tuple[Allocation, ...]:
+    """按样本键切分，口径与 assign 相同，只有一处不同：标签尚不可知的组仍可进测试段，供预测并留在覆盖率分母里。
+
+    是否已有结果是事后才知道的，不能用来筛掉测试样本；这些样本能否打分由评分器决定。
+    """
+    members: dict[str, list[Unit]] = {}
+    seen = set()
+    for u in units:
+        if u.sample_id in seen:
+            raise ValueError(f"样本键重复: {u.sample_id}")
+        seen.add(u.sample_id)
+        members.setdefault(u.group_id, []).append(u)
+    groups = {}
+    for g, rows in members.items():
+        known = [u.label_known_ns for u in rows]
+        groups[g] = _Group(min(u.decision_time_ns for u in rows), None if None in known else max(known)), max(k or 0 for k in known)
+    out = []
+    for fold in folds(plan):
+        sets, excluded = {}, {}
+        for g, (x, latest) in groups.items():
+            place = _place(plan, fold, x)
+            if place == "unproven_label":  # 按已知的部分另定位置
+                place = _place(plan, fold, _Group(x.first_ns, max(latest, x.first_ns)))
+                place = "unproven_label" if place in ("train", "validation", "label_unknown_at_cutoff") else place
+            into = sets if place in ("train", "validation", "test") else excluded
+            into.update((u.sample_id, place) for u in members[g])
+        out.append(Allocation(fold, sets, excluded))
+    return tuple(out)
 
 
 def assign(plan: SplitPlan, examples: Sequence[TrainingExample], *, exploratory: bool = False) -> tuple[Assignment, ...]:

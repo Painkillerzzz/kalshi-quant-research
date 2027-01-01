@@ -67,6 +67,9 @@ class Registry:
                 return key
             if experiment.supersedes is not None and self.experiment(experiment.supersedes).family_id != experiment.family_id:
                 raise ValueError("修订不能更换研究族，否则尝试次数会被清零")
+            for body in self._bodies("dev_open"):
+                if body["environment"] == experiment.scope.environment and set(body["series"]) & set(experiment.scope.series) and _exposed(body, experiment.split.blind_start_ns, experiment.split.blind_end_ns):
+                    raise ValueError("盲测段与已导出的开发集重叠，那段数据已经看过，不能再作盲测")
             self._append("experiment", key, experiment.as_dict())
         return key
 
@@ -107,6 +110,21 @@ class Registry:
     def multiplicity(self, family_id: str) -> int:
         """多重检验校正用的次数：实际尝试与登记网格总数取大。"""
         return max(self.attempts(family_id), sum(e.configurations for e in self._family(family_id)))
+
+    # ---- 开发集 ----
+
+    def open_dev(self, experiment_id: str) -> tuple[tuple[int, int], ...]:
+        """记下该实验的滚动时段将作开发集导出，返回其中不得读取的时段：同一环境同一系列上全部已登记实验的盲测段。
+
+        此后登记的实验，盲测段不得落在已经导出过的时段内。
+        """
+        with self._write():
+            e = self.experiment(experiment_id)
+            others = [x for x in map(Experiment.from_dict, self._bodies("experiment")) if x.scope.environment == e.scope.environment and set(x.scope.series) & set(e.scope.series)]
+            sealed = sorted({(x.split.blind_start_ns, x.split.blind_end_ns) for x in others})
+            if self._get("dev_open", experiment_id) is None:
+                self._append("dev_open", experiment_id, {"environment": e.scope.environment, "series": list(e.scope.series), "start_ns": e.split.start_ns, "end_ns": e.split.blind_start_ns, "sealed": [list(x) for x in sealed]})
+            return tuple(sealed)
 
     # ---- 盲测 ----
 
@@ -249,6 +267,15 @@ def _with_evidence(e: Experiment, verdict: Verdict, evidence: Mapping[str, Mappi
         return verdict
     rejected = verdict.outcome == "rejected"
     return replace(verdict, outcome="rejected" if rejected else "insufficient_evidence", missing=(*verdict.missing, *missing))
+
+
+def _exposed(body: dict, start_ns: int, end_ns: int) -> bool:
+    """[start_ns, end_ns) 是否有一部分已经导出过。导出时就封着的部分没有读取，不算。"""
+    at, end = max(start_ns, body["start_ns"]), min(end_ns, body["end_ns"])
+    for low, high in sorted(map(tuple, body["sealed"])):
+        if low <= at:
+            at = max(at, high)
+    return at < end
 
 
 def _chain(prev: str, seq: int, kind: str, key: str, body: str, at_ns: int) -> str:
