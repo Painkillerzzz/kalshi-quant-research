@@ -25,7 +25,7 @@ def _keys(s: Slice) -> dict:
 
 
 def rows(
-    slices: Sequence[Slice], model: Artifact, outcomes: Outcomes | None, request_digests: Sequence[str], values: np.ndarray | None, *, now_ns: int,
+    slices: Sequence[Slice], model: Artifact, outcomes: Outcomes | None, requests: Sequence[PredictionRequest], values: np.ndarray | None, *, now_ns: int,
     mode: str = "offline", quantiles: tuple[Sequence[str], np.ndarray] | None = None, abnormal: float = 0.0,
 ) -> list[PredictionRow]:  # fmt: skip
     """values 逐行对应 slices：分类为 [样本, 状态]，以正常结算为条件；数值为 [样本]。异常结算概率由调用方另给。"""
@@ -37,7 +37,7 @@ def rows(
         "available_at_ns": now_ns if mode == "forward" else None, "fold": model.fold if mode == "out_of_fold" else None, "unit": model.unit,
     }  # fmt: skip
     out = []
-    for i, (s, asked) in enumerate(zip(slices, request_digests, strict=True)):
+    for i, (s, asked) in enumerate(zip(slices, requests, strict=True)):
         if s.feature_version != model.feature_version:
             raise ValueError("样本的特征版本与模型不符")
         if model.exploratory and not s.exploratory:
@@ -51,7 +51,7 @@ def rows(
             answer = {"states": (*(State(name, float(p) * (1 - abnormal), yes) for (name, yes), p in zip(named, values[i], strict=True)), State(ABNORMAL, abnormal, abnormal=True))}
         if quantiles:
             answer["quantiles"] = tuple(zip(quantiles[0], map(float, quantiles[1][i]), strict=True))
-        out.append(PredictionRow(**_keys(s), **shared, **answer, request_digest=asked, exploratory=s.exploratory))
+        out.append(PredictionRow(**_keys(s), **shared, **answer, event_ticker=asked.event_ticker, request_digest=asked.digest(), exploratory=s.exploratory))
     return out
 
 
@@ -65,7 +65,7 @@ def check(
 ) -> list[PredictionRow]:  # fmt: skip
     """外部预测入库前的核对，按样本次序返回。没给出的样本记为放弃，留在覆盖分母里。
 
-    universe 与 requests 逐项对应 slices，取自样本全集与自己发出的请求，不用提交方给的。
+    一次只核对每个样本的一个事件；含多个事件的样本按事件分次调用。universe 与 requests 逐项对应 slices，取自样本全集与自己发出的请求，不用提交方给的。
     """
     if not given:
         raise ValueError("没有任何预测")
@@ -82,13 +82,15 @@ def check(
         r = by_id.get(keys["sample_id"])
         if r is None:
             like = replace(given[0], mode="offline", available_at_ns=None, fold=None, train_cutoff_ns=None, model_ready_at_ns=None, generated_at_ns=now_ns)
-            r = replace(abstain(like, "not_provided"), **keys, request_digest=asked, exploratory=s.exploratory)
+            r = replace(abstain(like, "not_provided"), **keys, event_ticker=request.event_ticker, request_digest=asked, exploratory=s.exploratory)
             r.check(s, row, request, features)
             out.append(r)
             continue
         who = f"{s.sample.entity} 在 {s.sample.decision_time_ns}"
         if any(getattr(r, k) != v for k, v in keys.items()) or r.exploratory != s.exploratory:
             raise ValueError(f"{who} 的时刻、分组、快照、特征版本或探索标记与样本不符")
+        if r.event_ticker != request.event_ticker:
+            raise ValueError(f"{who} 的预测事件是 {r.event_ticker}，不是 {request.event_ticker}")
         if r.request_digest != asked:
             raise ValueError(f"{who} 的预测不是由这个请求产生的")
         if r.output != output:
@@ -119,6 +121,9 @@ def stack(models: Sequence[Sequence[PredictionRow]], slices: Sequence[Slice], *,
         found = [[x.probability for x in r.states if not x.abnormal] or ([] if r.value is None else [r.value]) for r in (by_id[i] for i in ids)]
         width = max(1, *map(len, found))
         blocks.append(np.array([f or [np.nan] * width for f in found], np.float64))
+    events = [{r.sample_id: r.event_ticker for r in given} for given in models]
+    if any(e != events[0] for e in events):
+        raise ValueError("各模型预测的不是同一个事件")
     return np.concatenate(blocks, axis=1)
 
 
@@ -157,5 +162,5 @@ class Predictor:
             return []
         asked = [self.request(s) for s in slices]
         p = self.run(slices)
-        made = rows(slices, self.model, self.outcomes, [q.digest() for q in asked], p, now_ns=self.clock(), mode=mode)
+        made = rows(slices, self.model, self.outcomes, asked, p, now_ns=self.clock(), mode=mode)
         return [(r, prediction(r, q, self.model.card())) for r, q in zip(made, asked, strict=True)]

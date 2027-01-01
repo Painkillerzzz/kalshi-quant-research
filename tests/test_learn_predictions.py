@@ -49,7 +49,7 @@ def ask(s, features=TABLE):
 def made(n=2, p=0.7, model=None, **kw):
     samples = [sample(i) for i in range(n)]
     a = model or artifact()
-    return samples, rows(samples, a, outcomes, [ask(s).digest() for s in samples], np.tile([p, 1 - p], (n, 1)), now_ns=NOW, **kw)
+    return samples, rows(samples, a, outcomes, [ask(s) for s in samples], np.tile([p, 1 - p], (n, 1)), now_ns=NOW, **kw)
 
 
 def checked(given, samples, **kw):
@@ -98,35 +98,35 @@ def test_rows_carry_keys_states_and_model_identity():
     s = samples[0]
     assert (r.sample_id, r.group_id, r.decision_time_ns, r.snapshot_id) == (s.sample.sample_id, "g0", T0, "snap")
     assert [(x.name, x.probability, x.yes_markets) for x in r.states] == [("yes", 0.7, ("M0",)), ("no", pytest.approx(0.3), ()), ("abnormal", 0.0, ())]
-    assert r.model_version == artifact().version and r.train_cutoff_ns == T0 and r.mode == "offline" and not r.usable_at(NOW)
+    assert r.event_ticker == "E0" and r.model_version == artifact().version and r.train_cutoff_ns == T0 and r.mode == "offline" and not r.usable_at(NOW)
 
 
 def test_out_of_fold_and_forward_rows():
     assert made(mode="out_of_fold")[1][0].fold == 0
     samples = [sample(0)]
-    (r,) = rows(samples, artifact(), outcomes, ["q"], np.array([[0.5, 0.5]]), now_ns=T0 + S, mode="forward")
+    (r,) = rows(samples, artifact(), outcomes, [ask(sample(0))], np.array([[0.5, 0.5]]), now_ns=T0 + S, mode="forward")
     assert r.available_at_ns == T0 + S
     with pytest.raises(ValueError, match="就绪"):
-        rows(samples, artifact(ready_at_ns=T0 + 1), outcomes, ["q"], np.array([[0.5, 0.5]]), now_ns=T0 + S, mode="forward")
+        rows(samples, artifact(ready_at_ns=T0 + 1), outcomes, [ask(sample(0))], np.array([[0.5, 0.5]]), now_ns=T0 + S, mode="forward")
 
 
 def test_wrong_shape_direction_or_version_is_refused():
     samples = [sample(0)]
     with pytest.raises(ValueError, match="形状"):
-        rows(samples, artifact(), outcomes, ["q"], np.array([[0.5, 0.3, 0.2]]), now_ns=NOW)
+        rows(samples, artifact(), outcomes, [ask(sample(0))], np.array([[0.5, 0.3, 0.2]]), now_ns=NOW)
     with pytest.raises(ValueError, match="状态"):
-        rows(samples, artifact(states=("no", "yes")), outcomes, ["q"], np.array([[0.5, 0.5]]), now_ns=NOW)
+        rows(samples, artifact(states=("no", "yes")), outcomes, [ask(sample(0))], np.array([[0.5, 0.5]]), now_ns=NOW)
     with pytest.raises(ValueError, match="特征版本"):
-        rows(samples, artifact(feature_version="x"), outcomes, ["q"], np.array([[0.5, 0.5]]), now_ns=NOW)
+        rows(samples, artifact(feature_version="x"), outcomes, [ask(sample(0))], np.array([[0.5, 0.5]]), now_ns=NOW)
     with pytest.raises(ValueError):
-        rows(samples, artifact(), outcomes, ["q"], np.array([[np.nan, 0.5]]), now_ns=NOW)
+        rows(samples, artifact(), outcomes, [ask(sample(0))], np.array([[np.nan, 0.5]]), now_ns=NOW)
 
 
 def test_value_and_quantiles():
     a = artifact(output="daily_high", states=(), unit="degF")
-    (r,) = rows([sample(0)], a, None, ["q"], np.array([71.5]), now_ns=NOW, quantiles=(("0.1", "0.9"), np.array([[60.0, 80.0]])))
+    (r,) = rows([sample(0)], a, None, [ask(sample(0))], np.array([71.5]), now_ns=NOW, quantiles=(("0.1", "0.9"), np.array([[60.0, 80.0]])))
     assert (r.value, r.unit, r.quantiles) == (71.5, "degF", (("0.1", 60.0), ("0.9", 80.0)))
-    (q,) = rows([sample(0)], a, None, ["q"], None, now_ns=NOW, quantiles=(("0.5",), np.array([[60.0]])))
+    (q,) = rows([sample(0)], a, None, [ask(sample(0))], None, now_ns=NOW, quantiles=(("0.5",), np.array([[60.0]])))
     assert q.value is None
 
 
@@ -139,6 +139,7 @@ def test_value_and_quantiles():
         ({"sample_id": "zzz"}, "样本键"),
         ({"decision_time_ns": T0 + 5}, "不符"),
         ({"group_id": "other"}, "不符"),
+        ({"event_ticker": "E9"}, "事件"),
         ({"feature_version": "old"}, "不符"),
         ({"snapshot_id": "old"}, "不符"),
         ({"output": "daily_high"}, "目标"),
@@ -170,7 +171,7 @@ def test_import_rejects_duplicates_and_mixed_models_and_fills_gaps():
     with pytest.raises(ValueError, match="一个模型"):
         checked([r, replace(q, model_version="other")], samples)
     got = checked([q], samples)
-    assert [x.sample_id for x in got] == list(ids(samples)) and got[0].abstained == "not_provided" and not got[0].states and got[1] == q
+    assert [x.sample_id for x in got] == list(ids(samples)) and got[0].abstained == "not_provided" and got[0].event_ticker == "E0" and not got[0].states and got[1] == q
     for s, x in zip(samples, got, strict=True):
         x.check(s, listed(s), ask(s), TABLE)
 
@@ -186,12 +187,30 @@ def test_import_checks_intervals_and_the_listed_markets():
         checked([r, q], samples, universe=[short, listed(samples[1])])
 
 
+def test_each_event_of_a_sample_is_predicted_and_imported_separately():
+    other = MarketTerms("N0", "d", "greater", "1", None, "usd", T0 + 200 * H, "terms:1", "V1", T0 - S)
+    s = piece(0, terms=(*terms(0), other))
+    row = UniverseRow(s.sample, "KX", ("E0", "F0"), ("M0", "N0"), s.group_id, ("index",), ticker_events=("E0", "F0"))
+    got = {}
+    for event, market in (("E0", "M0"), ("F0", "N0")):
+        q, states = s.request(row, TABLE, event_ticker=event), lambda s, m=market: (("yes", (m,)), ("no", ()))
+        given = rows([s], artifact(), states, [q], np.array([[0.7, 0.3]]), now_ns=NOW, mode="out_of_fold")
+        assert checked(given, [s], outcomes=states, universe=[row], requests=[q]) == given and given[0].event_ticker == event
+        got[event] = given
+        if event == "F0":
+            with pytest.raises(ValueError, match="事件"):
+                checked(got["E0"], [s], outcomes=states, universe=[row], requests=[q])
+    assert got["E0"][0].key != got["F0"][0].key
+    with pytest.raises(ValueError, match="事件"):
+        stack([got["E0"], got["F0"]], [s])
+
+
 def test_exploratory_models_only_serve_exploratory_samples():
     model = artifact(exploratory=True)
     with pytest.raises(ValueError, match="探索"):
         made(model=model)
     samples = [sample(0, exploratory=True)]
-    (r,) = rows(samples, model, outcomes, [ask(samples[0]).digest()], np.array([[0.7, 0.3]]), now_ns=NOW)
+    (r,) = rows(samples, model, outcomes, [ask(samples[0])], np.array([[0.7, 0.3]]), now_ns=NOW)
     r.check(samples[0], listed(samples[0]), ask(samples[0]), TABLE)
 
 
@@ -223,7 +242,7 @@ def test_prediction_is_bound_to_every_input_including_sequences():
     s = sample(3, steps=[step(T0 + 2 * H)])
     a = artifact(feature_version=BOTH.feature_version)
     q = ask(s, BOTH)
-    (r,) = rows([s], a, outcomes, [q.digest()], np.array([[0.7, 0.3]]), now_ns=NOW)
+    (r,) = rows([s], a, outcomes, [q], np.array([[0.7, 0.3]]), now_ns=NOW)
     r.check(s, listed(s), q, BOTH)
     p = prediction(r, q, a.card())
     p.check(q)
@@ -243,7 +262,7 @@ def test_request_keeps_reasons_categories_and_visibility():
 def test_abstention_reaches_the_shared_interface():
     s = sample(0)
     q = ask(s)
-    (r,) = rows([s], artifact(), outcomes, [q.digest()], np.array([[0.7, 0.3]]), now_ns=NOW)
+    (r,) = rows([s], artifact(), outcomes, [q], np.array([[0.7, 0.3]]), now_ns=NOW)
     got = prediction(abstain(r, "timeout"), q, artifact().card())
     assert isinstance(got, Abstention) and got.reason == "timeout"
     with pytest.raises(ValueError, match="模型"):
@@ -253,7 +272,7 @@ def test_abstention_reaches_the_shared_interface():
 def test_value_rows_are_not_probabilities():
     s = sample(0)
     a = artifact(output="daily_high", states=(), unit="degF")
-    (r,) = rows([s], a, None, [ask(s).digest()], np.array([71.5]), now_ns=NOW)
+    (r,) = rows([s], a, None, [ask(s)], np.array([71.5]), now_ns=NOW)
     with pytest.raises(ValueError, match="概率"):
         prediction(r, ask(s), a.card())
 
