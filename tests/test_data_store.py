@@ -466,7 +466,7 @@ def test_an_empty_register_permits_nothing(tmp_path, environment):
     w = WORLDS["nba_game"]
     m = replace(manifest(w, "nba_game"), environment=environment)
     move = lambda x: replace(x, sample=replace(x.sample, environment=environment))  # noqa: E731
-    write(tmp_path / "d", m, w.extractor.features, map(move, w.universe), in_time(move(s) for s in build(w.universe, w.open, m.snapshot_id)))
+    write(tmp_path / "d", m, w.extractor.features, map(move, w.universe), in_time(move(s) for s in build(w.universe, w.open, m.snapshot_id)), licenses=lambda: {s.name: s.license for s in m.sources})
     now = Register()
     d = Dataset(tmp_path / "d", licenses=now)
     for _ in range(2):
@@ -560,7 +560,7 @@ def test_each_use_is_permitted_separately(tmp_path):
 def test_only_synthetic_data_may_rely_on_the_permissions_written_with_it(tmp_path):
     w = WORLDS["nba_game"]
     m = replace(manifest(w, "nba_game"), environment="prod")
-    write(tmp_path / "d", m, w.extractor.features, (), ())
+    write(tmp_path / "d", m, w.extractor.features, (), (), licenses=lambda: {s.name: s.license for s in m.sources})
     with pytest.raises(ValueError, match="许可"):
         Dataset(tmp_path / "d")
     assert Dataset(tmp_path / "d", licenses=dict).allowed() == frozenset()

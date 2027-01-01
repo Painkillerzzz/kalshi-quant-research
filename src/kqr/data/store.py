@@ -14,7 +14,7 @@ import json
 import math
 import os
 import shutil
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import islice
@@ -30,7 +30,7 @@ from kqr.core.canonical import ListDigest
 from kqr.core.durable import sync
 from kqr.data.codec import arrow_type, columns, decode, encode, row, table
 from kqr.data.columnar import Batch, batch_of, rebatched
-from kqr.data.manifest import USES, License, Manifest
+from kqr.data.manifest import USES, License, Manifest, Registry, keeping, registry
 from kqr.data.types import Axis, FeatureSet, FeatureSpec, PredictionRow, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value, shard_of, text_sha256
 from kqr.data.view import in_order
 from kqr.models.interface import MarketTerms, PredictionRequest
@@ -151,9 +151,15 @@ class _Parts:
             self._writer = None
 
 
-def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterable[UniverseRow], slices: Iterable[Slice], *, partition_ns: int = DAY_NS) -> dict:
-    """写出一份数据集。切片须恰为全集中入选的样本，次序相同。返回清单。"""
+def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterable[UniverseRow], slices: Iterable[Slice], *, partition_ns: int = DAY_NS, licenses: Registry | None = None) -> dict:
+    """写出一份数据集。切片须恰为全集中入选的样本，次序相同。返回清单。
+
+    licenses 为取得现行许可登记的函数，非合成数据必给。清单所列以及条款与各列所用的来源，须全部准许本地使用与留存；
+    取切片之前、写的途中与改名到位之前各核对一次，任何一次不符都不留下内容。
+    """
     root = Path(root)
+    permit = keeping([manifest.environment], [*(s.name for s in manifest.sources), *manifest.terms_sources, *features.sources], licenses)
+    permit()
     if root.exists():
         raise FileExistsError(f"{root} 已存在，不覆盖")
     if manifest.feature_version != features.feature_version:
@@ -176,6 +182,8 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
             for q, spec, p in zip(s.sequences, features.sequences, others, strict=True):
                 p.add(_sequence_row(s, q, spec))
             content.add([s.sample.sample_id, s.content_sha256()])
+            if content.count % BATCH == 0:
+                permit()
         if missed := next(wanted, None):
             raise ValueError(f"入选的样本没有切片: {missed.sample}")
         for p in (main, *others):
@@ -187,6 +195,7 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
         }  # fmt: skip
         body = json.loads(json.dumps(body))
         _save(tmp / "manifest.json", body | {"dataset_sha256": text_sha256(body)})
+        permit()
         publish(tmp, root)
     except BaseException:
         for p in (main, *others):
@@ -246,11 +255,10 @@ class Dataset:
     不给时用写入当时的登记，看不到其后的撤回，所以只限合成数据。
     """
 
-    def __init__(self, root: Path, *, use: str = "local_use", licenses: Callable[[], Mapping[str, License]] | None = None):
+    def __init__(self, root: Path, *, use: str = "local_use", licenses: Registry | None = None):
         if use not in USES:
             raise ValueError(f"没有这种用途: {use}")
-        if licenses is not None and not callable(licenses):
-            raise TypeError("licenses 须为返回现行登记的函数，直接给一份登记看不到其后的撤回")
+        registry(licenses)
         self.root, self.use = Path(root), use
         try:
             self.manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
@@ -285,6 +293,11 @@ class Dataset:
             raise PermissionError(f"合约条款的来源不准许用于 {self.use}: {terms}")
         if refused:
             raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
+
+    def keeping(self) -> Callable[[], None]:
+        """写出派生内容时的许可核对，范围是这份数据集的全部来源。"""
+        m = self.manifest["manifest"]
+        return keeping([m["environment"]], [*(s["name"] for s in m["sources"]), *m["terms_sources"], *self.features.sources], self._licenses)
 
     def allowed(self) -> frozenset[str]:
         """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
@@ -388,8 +401,8 @@ def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[d
 # ---- 逐行的表：预测、标签、质量认证 ----
 
 
-def write_rows(path: Path, cls, rows: Iterable, key) -> int:
-    """写出一张表。主键相同且内容相同的只留一份，内容不同即报错。不覆盖已有文件。"""
+def write_rows(path: Path, cls, rows: Iterable, key, permit: Callable[[], None] = lambda: None) -> int:
+    """写出一张表。主键相同且内容相同的只留一份，内容不同即报错。不覆盖已有文件。permit 在到位之前调用，报错即不留文件。"""
     seen: dict = {}
     for r in rows:
         if seen.setdefault(key(r), r) != r:
@@ -403,6 +416,7 @@ def write_rows(path: Path, cls, rows: Iterable, key) -> int:
             while part := list(islice(ordered, 4096)):
                 w.write_table(table(cls, part))
         _sha(tmp)
+        permit()
         os.link(tmp, path)  # 已存在即失败，不覆盖
     finally:
         tmp.unlink(missing_ok=True)
@@ -410,7 +424,12 @@ def write_rows(path: Path, cls, rows: Iterable, key) -> int:
 
 
 def write_predictions(path: Path, dataset: Dataset, made: Iterable[tuple[PredictionRow, PredictionRequest]]) -> int:
-    """写出预测表。每行先对照数据集里的完整切片与样本全集核对归属，模型只读过一部分列也一样。一行不符则整份不写。"""
+    """写出预测表。每行先对照数据集里的完整切片与样本全集核对归属，模型只读过一部分列也一样。一行不符则整份不写。
+
+    预测由数据集派生，数据集的任一来源不准许本地使用与留存时同样不写。
+    """
+    permit = dataset.keeping()
+    permit()
     made, asked = list(made), {}
     for p, q in made:
         asked.setdefault(p.sample_id, []).append((p, q))
@@ -420,7 +439,7 @@ def write_predictions(path: Path, dataset: Dataset, made: Iterable[tuple[Predict
             p.check(s, rows[s.sample.sample_id], q, dataset.features)
     if asked:
         raise ValueError(f"样本已放弃，不应有预测: {sorted(asked)[:3]}")
-    return write_rows(path, PredictionRow, (p for p, _ in made), lambda r: r.key)
+    return write_rows(path, PredictionRow, (p for p, _ in made), lambda r: r.key, permit)
 
 
 def read_rows(path: Path, cls) -> Iterator:

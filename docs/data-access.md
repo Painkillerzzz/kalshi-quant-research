@@ -111,16 +111,31 @@
 - 多进程读取时数据集会传给子进程，`licenses` 须为模块级函数或其 `functools.partial`，并从文件等共享处读取登记；随函数带过去的字典只是副本，子进程看不到其后的撤回。
 - 不给 `licenses` 时用写入当时的登记，看不到其后的撤回，只限合成数据；其他环境的数据集不给即无法打开。
 
+写盘同样核对，`write`、`write_labels` 与 `write_predictions` 用同一规则：所涉来源须全部准许本地使用（`local_use`）与留存（`store`），任一不准许、未知或没有登记就报错，不留下文件。
+
+| 写出 | 核对的来源 | 登记 |
+|---|---|---|
+| `write` | 清单所列全部来源，加上条款与各列声明的来源；没有一列用到的也算，因为样本全集同样出自它们 | `licenses=` |
+| `write_labels` | 标签没有清单，由调用方用 `sources=` 写明，非合成的行不得省略 | `licenses=` |
+| `write_predictions` | 数据集的全部来源，预测是它的派生内容 | 打开数据集时所给 |
+
+- 取切片或写文件之前、改名到位之前各核对一次，数据集另在写的途中每 256 个切片核对一次；其间撤回的整份删除。
+- 环境不是 `synthetic` 的必须给登记函数，清单里写的许可不能代替它。合成数据可以不给，此时不核对；给了就照样核对。
+- 只有部分来源准许留存时，须另定一份不含其余来源的特征清单，不能把那几列留空后写出。
+- 准许留存不等于准许训练，训练在读取时按 `training` 另行核对。
+- 在此之前由原始记录读取与派生，由各域的命令自行核对 `local_use`；已经写出的目录不会因撤回而删除，只是不再可读。
+
 ## 8. 接入一个数据域
 
 研究线只写两样东西：样本全集的列法，和一个 `Extractor`（特征清单加 `extract(row, view)`）。取数只经 `DecisionView`，它已绑定决策时刻，问不到更晚的内容。批量构建、逐时点查询与回放用同一段代码，因此同样的可见输入给出同样的切片。
 
 ```python
 slices = build(universe, open_inputs, manifest.snapshot_id, jobs=4)
-write(root, manifest, extractor.features, universe, slices)
-Dataset(root).get(sample_id)
+write(root, manifest, extractor.features, universe, slices, licenses=current)
+Dataset(root, licenses=current).get(sample_id)
 ```
 
+- `current` 返回现行许可登记，合成数据可以省略。
 - `open_inputs` 返回特征构建与各类数据源，每个进程各打开一次。数据源按实体第二项分派，满足 `FactTable` 的两个查询即可。
 - 没有可见时间证据的历史回补用 `Assumed` 包装，假定延迟写进清单的 `config`，特征清单相应各列登记为 V3，切片标为 `exploratory`。
 - `stamp_of` 由查询答案得到证据标记，`merged` 合并多项证据。
@@ -169,5 +184,5 @@ python -m kqr.data compare <甲>/dataset <乙>/dataset   内容不同时退出�
 
 - `audits` 目前只认证盘口。指数、天气与合约等来源没有认证行，同一台机器的时钟回拨也影响它们的可见时刻，汇总时按未认证处理。
 - 逐笔没有独立的完整性证明，一律记为 `unproven`。
-- 许可核对在 `Dataset` 里，直接读 Parquet 文件会绕过它。
+- 许可核对在 `Dataset` 与三个写入函数里，直接读写 Parquet 文件会绕过它；`Vault` 读标签时不核对许可，标签目录另行授权。
 - 全集整份读入内存。
