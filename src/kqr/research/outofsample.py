@@ -13,6 +13,7 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 
+from kqr.book.origin import Origin
 from kqr.catalog.types import ContractQuery, FeeQuery
 from kqr.core.canonical import digest, is_sha256
 from kqr.ledger.book import Book
@@ -23,7 +24,6 @@ from kqr.replay.record import plain
 from kqr.research.experiment import BASE, BOOK_COVERAGE, COVERAGE, RELATIVE, Trial, number, required_scenarios, rivals
 from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
-from kqr.research.origin import Origin
 from kqr.research.registry import Registry, Scored
 from kqr.research.sample import SampleRule, measure
 from kqr.research.splits import Window, folds

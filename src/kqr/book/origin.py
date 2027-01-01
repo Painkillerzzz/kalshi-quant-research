@@ -13,10 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.book.build import write_books
-from kqr.book.store import BookStore
+from kqr.book.store import BookStore, StoreInvalid
 from kqr.core.canonical import digest
 from kqr.ingest.evidence import verify_evidence
-from kqr.replay.provenance import Unverified
 
 CONTENT = ("schema_version", "environment", "records_through_ns", "segments", "evidence_sha256", "damaged", "builder_sha256", "rows", "files", "markets", "lanes")
 
@@ -31,22 +30,22 @@ class Origin:
     scratch: Path | None = None  # 重建所用的临时目录，须容得下一份盘口库。不给则用系统默认
 
     def verified(self, *, books_sha256: str, evidence_sha256: str, quality_sha256: str) -> BookStore:
-        """三个摘要取自登记。核实后返回打开的库，不符即抛出 Unverified。耗时与重建一次相当。"""
+        """三个摘要取自登记。核实后返回打开的库，不符即抛出 StoreInvalid。耗时与重建一次相当。"""
         report = json.loads(Path(self.report).read_text(encoding="utf-8"))
         stated = {k: v for k, v in report.items() if k != "build_sha256"}
         if not digest(stated) == report.get("build_sha256") == quality_sha256:
-            raise Unverified("质量报告与其摘要或登记的不符")
+            raise StoreInvalid("质量报告与其摘要或登记的不符")
         evidence = verify_evidence(Path(self.data_dir))
         if not digest(evidence.files) == report.get("evidence_sha256") == evidence_sha256:
-            raise Unverified("原始段、质量报告与登记的输入证据不是同一份")
+            raise StoreInvalid("原始段、质量报告与登记的输入证据不是同一份")
         store = BookStore(self.books)
         if store.manifest["books_sha256"] != books_sha256:
-            raise Unverified("盘口库不是登记的那一份")
+            raise StoreInvalid("盘口库不是登记的那一份")
         damaged = [d for d in evidence.reader.damaged_spans() if f"damaged/{d['name']}" in evidence.files]
         with tempfile.TemporaryDirectory(prefix="kqr-origin-", dir=self.scratch) as tmp:
             again = write_books(evidence.reader.records, Path(tmp) / "books", damaged, {"segments": evidence.reader.segments, "evidence_sha256": evidence_sha256})
         if again["pyarrow"] != store.manifest["pyarrow"]:
-            raise Unverified("盘口库由另一版本的 pyarrow 写出，无法逐文件比较，须用当前环境重建")
+            raise StoreInvalid("盘口库由另一版本的 pyarrow 写出，无法逐文件比较，须用当前环境重建")
         if wrong := [k for k in CONTENT if again[k] != store.manifest.get(k)]:
-            raise Unverified(f"盘口库与由原始段重建的结果不同: {', '.join(wrong)}")
+            raise StoreInvalid(f"盘口库与由原始段重建的结果不同: {', '.join(wrong)}")
         return store

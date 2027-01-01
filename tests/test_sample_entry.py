@@ -14,7 +14,8 @@ from test_trading_export import RULES
 
 from kqr.book.build import main as build_books
 from kqr.book.build import write_books
-from kqr.book.store import BookStore
+from kqr.book.origin import Origin
+from kqr.book.store import BookStore, StoreInvalid
 from kqr.build import build
 from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
@@ -26,7 +27,6 @@ from kqr.replay.provenance import Unverified, replay_from_books
 from kqr.replay.timeline import book_events
 from kqr.research.experiment import Experiment, evidence_names
 from kqr.research.export import Source
-from kqr.research.origin import Origin
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.sample import SampleRule
@@ -242,7 +242,7 @@ def test_a_catalog_without_open_markets_gives_no_sample(registry, store):
 def test_registered_digests_must_all_match_the_stored_evidence(registry, store):
     books = store(tape())
     for kw, match in (({"evidence_sha256": "0" * 64}, "输入证据"), ({"quality_sha256": "0" * 64}, "质量报告")):
-        with pytest.raises(Unverified, match=match):
+        with pytest.raises(StoreInvalid, match=match):
             desk(registry, Lab(books), sample=books.rule(**kw))
         with pytest.raises(ValueError, match="摘要"):
             books.rule(**dict.fromkeys(kw, "e"))
@@ -257,7 +257,7 @@ def test_books_from_other_records_claiming_the_same_evidence_are_refused(registr
         write_books(rows, tmp_path / f"f{n}", inputs=claimed)
         fake = Stored(replace(honest.origin, books=tmp_path / f"f{n}"))
         assert fake.manifest["evidence_sha256"] == honest.manifest["evidence_sha256"]
-        with pytest.raises(Unverified, match="重建的结果不同"):
+        with pytest.raises(StoreInvalid, match="重建的结果不同"):
             desk(registry, Lab(fake))
     assert registry._bodies("begin") == []
 
@@ -265,11 +265,11 @@ def test_books_from_other_records_claiming_the_same_evidence_are_refused(registr
 def test_a_report_or_segments_of_another_recording_are_refused(registry, store):
     a, b = store(tape()), store(tape(at=lambda n, d: 3))
     for origin in (replace(a.origin, report=b.origin.report), replace(a.origin, data_dir=b.origin.data_dir), replace(a.origin, books=b.origin.books)):
-        with pytest.raises(Unverified):
+        with pytest.raises(StoreInvalid):
             desk(registry, Lab(a), origin=origin)
     changed = json.loads(a.origin.report.read_text(encoding="utf-8")) | {"damaged": ["x"]}
     a.origin.report.write_text(json.dumps(changed), encoding="utf-8")
-    with pytest.raises(Unverified, match="质量报告"):
+    with pytest.raises(StoreInvalid, match="质量报告"):
         desk(registry, Lab(a))
 
 
