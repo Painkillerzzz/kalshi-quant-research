@@ -10,12 +10,12 @@ from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, ReadClient
 from kqr.ingest.segments import SegmentStore
 from kqr.nba.capture import GAP_S, Capture, main
-from kqr.nba.fixtures import SERIES, NbaCatalog
+from kqr.nba.fixtures import SERIES, EntryPolicy, NbaCatalog
 
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
 
 
-def site(pairs, broken=(), pdf=PDF, cursor=None):
+def site(pairs, broken=(), pdf=PDF, cursor=None, series=None):
     def respond(path, q, n):
         if "limit" in broken and path == "/milestones":
             return 429, {}, {}
@@ -27,13 +27,15 @@ def site(pairs, broken=(), pdf=PDF, cursor=None):
             return 200, {}, {"markets": [m for p in pairs for m in pair_markets(p)], "cursor": ""}
         if path == "/milestones":
             return 200, {}, {"milestones": [milestone(p) for p in pairs if event(p) == q["related_event_ticker"]], **(cursor if cursor is not None else {"cursor": ""})}
+        if series is not None:
+            return 200, {}, series
         return 200, {}, {"series": {"ticker": SERIES, "settlement_sources": [{"name": s} for s in SOURCES], "contract_terms_url": URL}}
 
     return respond
 
 
-def rounds(tmp_path, pairs, n=1, broken=(), grow=None, naps=None, pdf=PDF, cursor=None, **kw):
-    with http_server(site(pairs, broken, pdf, cursor)) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+def rounds(tmp_path, pairs, n=1, broken=(), grow=None, naps=None, pdf=PDF, cursor=None, series=None, **kw):
+    with http_server(site(pairs, broken, pdf, cursor, series)) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
         c = Capture(store, ReadClient(Endpoint("synthetic", port), sleep=lambda s: None), TermsClient(port), sleep=(naps if naps is not None else []).append, **kw)
         failed = []
         for i in range(n):
@@ -81,6 +83,14 @@ def test_条款文件校验失败不算刷新成功_下一轮重取(tmp_path):
     assert failed == [["series"]] * 2 and seen.count(("SYN.pdf", "")) == 2 and seen.count(("milestones", "AAABBB")) == 1  # 其余项目照常
     assert [r["kind"] for r in rows if r["kind"].startswith("contract_terms")] == ["contract_terms_rejected"] * 2
     assert len([r for r in rows if r["kind"] == "schedule_event" and r["job"] == "nba:series"]) == 2
+
+
+def test_系列页读不出时留下原文并算失败_其余项目照常(tmp_path):
+    for n, page in enumerate(({}, {"series": None}, {"series": {"ticker": SERIES, "contract_terms_url": URL}})):
+        failed, seen, rows = rounds(tmp_path / str(n), ["AAABBB"], n=2, series=page)
+        assert failed == [["series"]] * 2 and ("SYN.pdf", "") not in seen and seen.count(("markets", "")) == 2
+        assert NbaCatalog(rows, "synthetic", APPROVED).entry(event("AAABBB"), 2**62, EntryPolicy(max_listing_age_ns=2**62, max_fixture_age_ns=2**62, max_series_age_ns=2**62)).game is None
+        assert len([r for r in rows if r.get("path") == f"/series/{SERIES}"]) == 2
 
 
 def test_不能证明完整的赛程页留下原文_下一轮重取且不挤占其他场次(tmp_path):

@@ -64,8 +64,8 @@ class Pages:
     def page(self, at, path, body, **params):
         return self.add(at, path=path, params=params, raw=json.dumps(body))
 
-    def series(self, at, sha=TERMS):
-        self.page(at, f"/series/{SERIES}", {"series": {"ticker": SERIES, "settlement_sources": [{"name": s} for s in SOURCES], "contract_terms_url": URL}})
+    def series(self, at, sha=TERMS, sources=SOURCES):
+        self.page(at, f"/series/{SERIES}", {"series": {"ticker": SERIES, "settlement_sources": [{"name": s} for s in sources], "contract_terms_url": URL}})
         return self.add(at, "contract_terms", url=URL, blob_sha256=sha)
 
     def markets(self, at, rows):

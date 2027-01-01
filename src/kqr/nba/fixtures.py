@@ -11,7 +11,7 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
@@ -54,7 +54,19 @@ class Side:
 
 @dataclass(frozen=True)
 class Listing:
+    """tickers 为该页写在本场之下的全部市场，坏页也照记；sources 为算规则指纹时所用的结算来源。"""
+
     sides: tuple[Side, ...] = ()
+    problem: str | None = None
+    tickers: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Series:
+    """系列页的一版。problem 不为空时不知道现行的结算来源。"""
+
+    sources: tuple[str, ...] = ()
     problem: str | None = None
 
 
@@ -82,6 +94,7 @@ class EntryPolicy:
     margin_ns: int = 10 * 60 * NS
     max_fixture_age_ns: int = 30 * 60 * NS
     max_listing_age_ns: int = 10 * 60 * NS
+    max_series_age_ns: int = 60 * 60 * NS  # 结算来源写在系列页，留存默认每 10 分钟取一次
 
     def __post_init__(self):
         if any(type(v) is not int or v <= 0 for v in vars(self).values()):
@@ -203,7 +216,7 @@ class NbaCatalog:
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events, self._pages = [], {}, {}, {}
-        self._owners: dict[str, list[tuple[int, str, str]]] = {}  # 市场 → (收到时刻, 比赛, 球队)，每种归属一项，球队读不出为空串
+        self._owners: dict[str, list[tuple[int, str, str, str]]] = {}  # 市场 → (收到时刻, 比赛, 球队, 首次给出的页)，每种归属一项，读不出的为空串
         self._unread: dict[str, list[tuple[int, bool, str]]] = {}  # 比赛 → 各赛程页 (收到时刻, 是否不能证明完整, 证据)
         said: dict[tuple, set[str]] = {}
         doubted: set[tuple] = set()
@@ -223,10 +236,19 @@ class NbaCatalog:
             path, params = rec["path"], rec["params"]
             event = params.get("related_event_ticker") if path == "/milestones" else None
             try:
-                body = loads(rec["raw"])
+                try:
+                    body = loads(rec["raw"])
+                except ValueError:
+                    if path not in (f"/series/{SERIES}", "/markets"):
+                        raise
+                    body = None  # 目录页与系列页读不出也是一次观察，由各自的分支记下
                 if path == f"/series/{SERIES}":
-                    sources, terms_url = _series(body)
-                    self._terms.append((at, documents.get(terms_url)))
+                    sources, terms_url, problem = None, None, "series_unreadable"  # 读不出即不知道现行来源，不沿用上一版
+                    try:
+                        (sources, terms_url), problem = series_page(body), None
+                    finally:
+                        facts.append(Fact((environment, "series", SERIES), order, Series(sources or (), problem), ref, at, "V1", at))
+                        self._terms.append((at, documents.get(terms_url)))
                 elif event is not None:
                     page, problems = _fixture_page(rec["raw"], event, ref)
                     self.rejected += [(ref, x) for x in problems]
@@ -252,13 +274,24 @@ class NbaCatalog:
                         self.rejected.append((ref, f"近况 {type(e).__name__}: {e}"))
                     facts += [Fact((environment, "past", team), (began, *order), game, ref, at, "V1", at) for team, began, game in past]
                 elif path == "/markets" and params.get("series_ticker") == SERIES:
-                    for event, listing, quotes, owners in _listings(body, sources):
+                    owners, whole = _owners(body)  # 归属先于报价记下，与本页能否使用无关
+                    for t, e, team in owners:
+                        if all(x[1:3] != (e, team) for x in self._owners.setdefault(t, [])):
+                            self._owners[t].append((at, e, team, ref))
+                    named: dict[str, set[str]] = {}
+                    for t, e, _ in owners:
+                        if e:
+                            named.setdefault(e, set()).add(t)
+                    try:
+                        listings = _listings(body, sources)
+                    except (ValueError, KeyError, TypeError, AttributeError) as e:
+                        self.rejected.append((ref, f"{type(e).__name__}: {e}"))
+                        # 整页不用，也不沿用更早的目录：这页可能带着新状态。认不全是哪些比赛时，已见过的全部在内
+                        listings = [(x, Listing(problem="listing_page_unreadable", tickers=tuple(sorted(named.get(x, ())))), []) for x in sorted(named.keys() | (set() if whole else self._events.keys()))]
+                    for event, listing, quotes in listings:
                         facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
                         self._events.setdefault(event, at)
                         facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
-                        for t, team in owners:
-                            if all(x[1:] != (event, team) for x in self._owners.setdefault(t, [])):
-                                self._owners[t].append((at, event, team))
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))
                 if event is not None and path == "/milestones":
@@ -271,11 +304,15 @@ class NbaCatalog:
 
     def owner_at(self, ticker: str, decision_time_ns: int) -> Answer:
         """当时所知该市场属于哪场、YES 为哪队：(比赛, 球队)。出现过两场或两队即矛盾，从第二种可见起不可用，不影响此前的查询。"""
-        known = [x[1:] for x in self._owners.get(ticker, ()) if x[0] <= decision_time_ns]
-        events, teams = {e for e, _ in known}, {team for _, team in known if team}
+        known = self.owners(ticker, decision_time_ns)
+        events, teams = {e for _, e, _, _ in known if e}, {team for _, _, team, _ in known if team}
         if len(events) > 1 or len(teams) > 1:
             return Answer(reason="conflict")
-        return Answer((*events, *(teams or {""}))) if known else Answer(reason="not_yet_available")
+        return Answer((*events, *(teams or {""}))) if events else Answer(reason="not_yet_available")
+
+    def owners(self, ticker: str, decision_time_ns: int) -> tuple[tuple[int, str, str, str], ...]:
+        """当时已见过的每种归属：(首次可见时刻, 比赛, 球队, 首次给出它的页)，读不出的为空串。因报价等原因整页不用的目录页也在内。"""
+        return tuple(sorted(x for x in self._owners.get(ticker, ()) if x[0] <= decision_time_ns))
 
     def quote(self, ticker: str, decision_time_ns: int, *, max_age_ns: int | None) -> Answer:
         return self.facts.as_of((self.environment, "quote", ticker), decision_time_ns, max_age_ns=max_age_ns)
@@ -320,17 +357,21 @@ class NbaCatalog:
         t, evidence, versions = decision_time_ns, [], self.fixture_versions(event, decision_time_ns)
 
         def no(reason: str) -> Entry:
-            return Entry(event, None, reason, tuple(evidence), versions)
+            return Entry(event, None, reason, tuple(dict.fromkeys(evidence)), versions)
 
         listed = self.facts.as_of((self.environment, "listing", event), t, max_age_ns=policy.max_listing_age_ns)
         evidence += [listed.evidence_id] if listed.evidence_id else []
         if not listed.ok:
             return no(f"listing_{listed.reason}")
+        listing = listed.value
+        if disputed := [x for x in listing.tickers if self.owner_at(x, t).reason == "conflict"]:
+            evidence += [ref for x in disputed for *_, ref in self.owners(x, t)]
+            return no("market_identity_conflict")
         planned = self.fixture(event, t, max_age_ns=policy.max_fixture_age_ns)
         evidence += [planned.evidence_id] if planned.evidence_id else []
         if not planned.ok:
             return no(f"fixture_{planned.reason}")
-        listing, fixture = listed.value, planned.value
+        fixture = planned.value
         if problem := listing.problem or fixture.problem:
             return no(problem)
         *_, (_, incomplete, ref) = (x for x in self._unread[event] if x[0] <= t)
@@ -350,6 +391,14 @@ class NbaCatalog:
             return no("cannot_prove_pregame")
         if any(s.status != "active" or not s.open_ns <= t < s.close_ns for s in listing.sides):
             return no("market_not_open")
+        series = self.facts.as_of((self.environment, "series", SERIES), t, max_age_ns=policy.max_series_age_ns)
+        evidence += [series.evidence_id] if series.evidence_id else []
+        if not series.ok:
+            return no(f"series_{series.reason}")
+        if series.value.problem:
+            return no(series.value.problem)
+        if series.value.sources != listing.sources:
+            return no("settlement_source_changed")  # 指纹按旧来源算出，等目录按现行来源重算
         terms = next((sha for at, sha in reversed(self._terms) if at <= t), None)
         rules = {approved(self.approvals, self.environment, s.fingerprint, terms) for s in listing.sides}
         rule = rules.pop() if len(rules) == 1 else None
@@ -379,11 +428,15 @@ def _text(row: dict, name: str) -> str:
     return row[name]
 
 
-def _series(body: dict) -> tuple[tuple[str, ...], str]:
-    row = body["series"]
-    if row["ticker"] != SERIES or not row["settlement_sources"]:
-        raise ValueError("系列页不符")
-    return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
+def series_page(body: dict) -> tuple[tuple[str, ...], str]:
+    """系列页的 (结算来源名称, 条款地址)，读不出即报 ValueError。"""
+    try:
+        row = body["series"]
+        if row["ticker"] != SERIES or not isinstance(row["settlement_sources"], list) or not row["settlement_sources"]:
+            raise ValueError("系列页不符")
+        return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"系列页读不出：{type(e).__name__}: {e}") from None
 
 
 def _fixture_page(text: str, event: str, ref: str) -> tuple[FixturePage, list[str]]:
@@ -432,16 +485,32 @@ def _past(body: dict, event: str):
                 yield _text(g, "structured_id"), utc_ns(g["date"]), PastGame(_text(g, "opponent_structured_id"), *scores)
 
 
-def _listings(body: dict, sources: tuple[str, ...] | None):
+def _owners(body) -> tuple[list[tuple[str, str, str]], bool]:
+    """逐行读出 (市场, 比赛, 球队)，读不出的比赛或球队为空串，不看报价等其他字段。另给出是否认得全本页涉及哪些比赛。"""
+    rows = body.get("markets") if isinstance(body, dict) else None
+    out, whole = [], isinstance(rows, list)
+    for m in rows if whole else ():
+        m = m if isinstance(m, dict) else {}
+        strike = m.get("custom_strike")
+        ticker, event, team = (x if isinstance(x, str) else "" for x in (m.get("ticker"), m.get("event_ticker"), strike.get("basketball_team") if isinstance(strike, dict) else None))
+        whole &= bool(ticker and event)
+        if ticker:
+            out.append((ticker, event, team))
+    return out, whole
+
+
+def _listings(body: dict, sources: tuple[str, ...] | None) -> list[tuple[str, Listing, list[tuple[str, Quote]]]]:
     """整页先读完再产出：有一行读不出就整页不用，不从中挑出看似完好的行。"""
+    if not isinstance(body["markets"], list):
+        raise ValueError("markets 不是列表")
     groups: dict[str, list[dict]] = {}
     for row in body["markets"]:
         groups.setdefault(_text(row, "event_ticker"), []).append(row)
     out = []
     for event, rows in sorted(groups.items()):
         quotes = [(_text(r, "ticker"), Quote(_level(r, "bid"), _level(r, "ask"))) for r in rows]
-        owners = [(r["ticker"], x if isinstance(x := (r.get("custom_strike") or {}).get("basketball_team"), str) else "") for r in rows]
-        out.append((event, _listing(event, sorted(rows, key=lambda r: r["ticker"]), sources), quotes, owners))
+        listing = _listing(event, sorted(rows, key=lambda r: r["ticker"]), sources)
+        out.append((event, replace(listing, tickers=tuple(sorted({r["ticker"] for r in rows})), sources=sources or ()), quotes))
     return out
 
 
