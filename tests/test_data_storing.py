@@ -3,6 +3,7 @@
 import os
 import shutil
 from dataclasses import replace
+from itertools import product
 
 import pyarrow.parquet as pq
 import pytest
@@ -538,3 +539,25 @@ def test_label_files_that_were_changed_are_refused(tmp_path, name):
             labelled(tmp_path, now)
         f.write_bytes(whole)
     assert labelled(tmp_path, now)
+
+
+def test_the_universe_is_not_read_before_its_sources_are_permitted(tmp_path, monkeypatch):
+    """全集的四个来源逐一不准许：各种读法都在解析全集文件之前拒绝。只用于特征的来源不阻断读全集。"""
+    m, features, rows, made = real()
+    names = ("contract", "fixture", "listing", "extra")
+    m = replace(m, sources=(*m.sources, *(Source(s, KEEP, Coverage()) for s in names[1:])), universe_sources=names)
+    full = registry() | dict.fromkeys(names, KEEP)
+    write(tmp_path / "d", m, features, rows, made, licenses=lambda: full)
+    parsed = []
+    monkeypatch.setattr("kqr.data.store.pq.read_table", lambda *a, real=pq.read_table, **kw: parsed.append(1) or real(*a, **kw))
+    for name, to in product(names, (License(local_use="denied"), License(), None)):
+        d = Dataset(tmp_path / "d", licenses=lambda name=name, to=to: changed(full, name, to))
+        for ask in (lambda d=d: next(d.universe()), lambda d=d: next(d.slices()), lambda d=d: next(d.batches(2)), lambda d=d: d.get(made[0].sample.sample_id)):
+            with pytest.raises(PermissionError, match=name):
+                ask()
+    assert not parsed
+    only_features = sorted(set(features.sources) - set(names))
+    assert only_features
+    for name in only_features:
+        d = Dataset(tmp_path / "d", licenses=lambda name=name: changed(full, name, None))
+        assert len(list(d.universe())) == len(rows) and d.allowed() < Dataset(tmp_path / "d", licenses=lambda: full).allowed()

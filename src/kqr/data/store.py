@@ -18,7 +18,7 @@ import shutil
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from contextlib import suppress
-from functools import partial
+from functools import cached_property, partial
 from itertools import islice
 from pathlib import Path
 from urllib.parse import quote
@@ -309,8 +309,13 @@ class Dataset:
                 raise ValueError("读取非合成数据须给出现行许可登记 licenses")
             licenses = partial(dict, stated)
         self._licenses = licenses
+
+    @cached_property
+    def _universe(self) -> dict[str, UniverseRow]:
+        """样本全集，第一次用到时才解析，此前先核对许可。"""
+        self._permit(())
         rows = pq.read_table(self._verified("universe")).to_pylist()
-        self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
+        return {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
 
     def _verified(self, folder: str) -> pa.BufferReader:
         """一个文件的内容，摘要与清单不符即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
