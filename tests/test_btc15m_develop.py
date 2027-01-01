@@ -15,7 +15,7 @@ from kqr.models.btc15m.adapter import IndexProbability
 from kqr.models.btc15m.baselines import RandomWalk
 from kqr.models.btc15m.inputs import SECOND, Strike, Window15m
 from kqr.models.interface import Abstention, Prediction
-from kqr.data.store import Dataset
+from kqr.data.store import Dataset, DatasetInvalid
 from kqr.data.vault import Vault, write_labels
 from kqr.research.devset import freeze, handout
 from kqr.research.registry import Registry
@@ -228,3 +228,18 @@ def test_clean_world_has_no_gaps_and_days_are_independent():
     assert synthetic.world(quarters=2, days=1, scenarios=("normal",)).ticks == w.ticks[: len(w.ticks) // 2]
     with pytest.raises(ValueError):
         synthetic.world(quarters=91)
+
+
+def test_the_kept_samples_equal_a_fresh_read_and_damaged_files_are_refused(tmp_path):
+    """PM G0-CI-176-02：本文件的用例共用已解析的样本，所以另以不走缓存的读法核对：内容相同；文件损坏则打不开，轮不到缓存。"""
+    make(tmp_path / "a", days=1, quarters=2, scenarios=("normal", "unobserved"))
+    d = Dataset(tmp_path / "a/dataset")
+    kept = develop.samples(d)
+    kept.append(None)  # 调用方改动自己那份列表，不影响下一次
+    assert develop.samples(d) == develop.samples.uncached(d) and {s.excluded for s in develop.samples(d)} == {None, "unobserved_listing"}
+    for p in sorted((tmp_path / "a/dataset").rglob("*.parquet")):
+        whole = p.read_bytes()
+        p.write_bytes(whole[: len(whole) // 2] + bytes([whole[len(whole) // 2] ^ 1]) + whole[len(whole) // 2 + 1 :])
+        with pytest.raises(DatasetInvalid):  # 每次打开都逐文件核对摘要，先于缓存，所以缓存遮不住损坏
+            Dataset(tmp_path / "a/dataset")
+        p.write_bytes(whole)

@@ -14,6 +14,7 @@ def _decimal(text: str) -> Decimal:
     return value
 
 
+_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))  # json.dumps 带参数时每次都新建编码器
 DEEPEST = 100  # 对象与数组的嵌套层数上限。此后逐层递归的规范化、比较与摘要在此范围内不会耗尽调用栈
 _DECODER = json.JSONDecoder(parse_float=_decimal)  # json.loads 带参数时每次都新建解码器，占解析的三分之一
 
@@ -50,6 +51,10 @@ def _too_deep(value) -> bool:
 
 def _plain(value):
     """数字统一成十进制文本，使 60000 与 60000.0 相同；空值与缺失视为同一件事。"""
+    if type(value) is str:
+        return value
+    if type(value) is int and -(10**18) < value < 10**18:
+        return str(value)
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items() if v is not None and v != ""}
     if isinstance(value, list):
@@ -63,7 +68,7 @@ def _plain(value):
 
 
 def _text(value) -> str:
-    return json.dumps(_plain(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _ENCODER.encode(_plain(value))
 
 
 def digest(value) -> str:
