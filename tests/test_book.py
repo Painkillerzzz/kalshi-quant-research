@@ -1620,3 +1620,78 @@ def test_trade_coverage_keeps_its_promise_on_random_records(store):
         past = store(None, rows=[r for r in t.rows if r["received_at_ns"] + TIES <= cut])
         assert all(past.trade_coverages_as_of(m, cut) == s.trade_coverages_as_of(m, cut) for m in (M1, M2))
     assert proven > 200
+
+
+@pytest.mark.parametrize("damage", ["改成别的内容", "截断", "删除"])
+def test_a_file_changed_after_opening_is_refused_when_read(store, damage):
+    """打开时核对过，不等于之后读到的还是那一份。损坏的与仍可解析但内容已变的都要拒绝，不得返回数据。"""
+    def reads(s):
+        entity = ("synthetic", "book", M1)
+        return {"book_deltas": lambda: s.as_of(entity, 15 * S, max_age_ns=None), "book_proofs": lambda: s.as_of(entity, 15 * S, max_age_ns=None), "certified_intervals": lambda: s.certified_as_of(M1, 15 * S),
+                "trade_evidence": lambda: s.trades_as_of(M1, 15 * S), "trade_proofs": lambda: s.trade_coverage_as_of(M1, 15 * S), "quarantine": lambda: list(s.table("quarantine"))}  # fmt: skip
+
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    t.trade(6, "a", 1)
+    t.frame(7, {"type": "orderbook_delta", "sid": 9, "seq": 1, "msg": {"market_ticker": M1}})
+    for name in reads(None):
+        s = store(t)
+        before = reads(s)[name]()
+        assert before
+        s = BookStore(s.root)
+        parts = [f for f in s.manifest["files"] if f.startswith(f"{name}/")]
+        assert parts
+        for f in parts:
+            path = s.root / f
+            path.chmod(0o600)
+            if damage == "删除":
+                path.parent.chmod(0o700)
+                path.unlink()
+            elif damage == "截断":
+                path.write_bytes(path.read_bytes()[:-9])
+            else:
+                rows = pq.ParquetFile(path).read()
+                pq.write_table(rows.slice(0, 0), path)
+        with pytest.raises(StoreInvalid, match="打开之后"):
+            reads(s)[name]()
+
+
+def test_an_audit_cut_short_by_a_later_bad_file_is_not_a_result(store):
+    """拒绝以文件为单位：坏文件的行一条也不交出，遍历报错，收集整张表的调用方得不到结论。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    t.delta(4000, 3)  # 下一个小时，另一份文件
+    s = store(t)
+    last = sorted(f for f in s.manifest["files"] if f.startswith("book_deltas/"))
+    assert len(last) > 1
+    whole = list(s.table("book_deltas"))
+    path = s.root / last[-1]
+    good = sum(pq.ParquetFile(s.root / f).metadata.num_rows for f in last[:-1])
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes()[:-9])
+    given, published = [], None
+    with pytest.raises(StoreInvalid, match="打开之后"):
+        for r in s.table("book_deltas"):
+            given.append(r)
+    assert given == whole[:good]
+    with pytest.raises(StoreInvalid, match="打开之后"):
+        published = list(s.table("book_deltas"))
+    assert published is None
+
+
+def test_answers_already_in_memory_outlive_a_changed_file_but_reopening_refuses(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    s, entity = store(t), ("synthetic", "book", M1)
+    before = s.as_of(entity, 15 * S, max_age_ns=None)
+    assert before.ok
+    for f in s.manifest["files"]:
+        if f.startswith("book_states/"):
+            (s.root / f).chmod(0o600)
+            pq.write_table(pq.ParquetFile(s.root / f).read().slice(0, 0), s.root / f)
+    assert s.as_of(entity, 15 * S, max_age_ns=None) == before
+    with pytest.raises(StoreInvalid):
+        BookStore(s.root)

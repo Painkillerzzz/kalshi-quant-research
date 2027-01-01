@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
 
 from kqr.data.hindsight import LabelRow, TargetRow, history, known_by
-from kqr.data.store import publish, read_rows, write_rows
+from kqr.data.manifest import Registry, keeping
+from kqr.data.store import discard, publish, read_rows, write_rows
 from kqr.data.types import UniverseRow
 from kqr.models.interface import Label
 
@@ -29,18 +29,27 @@ def _by_target(rows: Iterable[TargetRow]) -> dict[tuple, tuple[TargetRow, ...]]:
     return _grouped(rows, lambda r: (r.environment, r.entity, r.name))
 
 
-def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[TargetRow] = ()) -> dict[str, int]:
-    """两张表作为一批写出：先核对两表的修订历史，都写好后一次改名到位。任何一步失败都不留下内容，已存在的目录不覆盖。"""
-    root, labels, targets = Path(root), list(labels), list(targets)
+def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[TargetRow] = (), *, sources: Iterable[str] = (), licenses: Registry | None = None) -> dict[str, int]:
+    """两张表作为一批写出：先核对两表的修订历史，都写好后一次改名到位。任何一步失败都不留下内容，已存在的目录不覆盖。
+
+    标签没有清单，所以由调用方写明出自哪些来源。有非合成的行时必须给出来源与现行许可登记，各来源须都准许本地使用与留存。
+    """
+    root, labels, targets, sources = Path(root), list(labels), list(targets), list(sources)
+    environments = {r.environment for r in (*labels, *targets)}
+    permit = keeping(environments, sources, licenses)
+    if environments - {"synthetic"} and not sources:
+        raise ValueError("非合成的标签须写明出自哪些来源")
+    permit()
     if root.exists():
         raise FileExistsError(f"{root} 已存在，不覆盖")
     _by_market(labels), _by_target(targets)
     tmp = root.with_name(f".{root.name}.{uuid4().hex}.tmp")
     try:
         out = {"labels": write_rows(tmp / "labels.parquet", LabelRow, labels, lambda r: r.key), "targets": write_rows(tmp / "targets.parquet", TargetRow, targets, lambda r: r.key)}
+        permit()
         publish(tmp, root)
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException as e:
+        discard(tmp, e)
         raise
     return out
 
@@ -60,6 +69,11 @@ class Vault:
 
     def labels(self, sample_ids: Iterable[str], known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, tuple[LabelRow, ...]]:
         return {i: tuple(r for rows in self._of(i).values() if (r := known_by(rows, known_by_ns, exploratory=exploratory))) for i in sample_ids}
+
+    def settlements(self, environment: str, tickers: Iterable[str], known_by_ns: int) -> Mapping[str, tuple[LabelRow, ...]]:
+        """各市场截至 known_by_ns（含）有据可知的全部行，按先后排列，供样本外入口核对回放中的结算。没有时间证据的（V3）不列出。"""
+        found = {t: tuple(r for r in self._labels.get((environment, t), ()) if r.available_at_ns is not None and r.available_at_ns <= known_by_ns) for t in tickers}
+        return {t: rows for t, rows in found.items() if rows}
 
     def targets(self, sample_ids: Iterable[str], name: str, known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, TargetRow]:
         out = {}

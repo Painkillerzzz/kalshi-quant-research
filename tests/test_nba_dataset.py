@@ -263,6 +263,19 @@ def test_准许留存而禁止训练_可写可用而不能训练(tmp_path, monke
     assert main(["build", *AT, *args, "--out", str(tmp_path / "s.json")]) == 3 and (tmp_path / "s.json").exists()  # 生产登记里没有合成指纹，写出而无场可入样
 
 
+def test_真实环境名下写数据集_登记随写出一并核对(tmp_path, monkeypatch):
+    """共享写入对非合成环境必须收到现行登记；内容仍为合成记录，只改环境名。"""
+    args, f, _ = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed")
+    monkeypatch.setattr("kqr.nba.__main__.records", lambda root: [r | {"environment": "prod"} for r in WORLD.rows])
+    args[args.index("synthetic")] = "prod"
+    command = ["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]
+    assert main(command) in (0, 3)  # 3 即写出而没有场次可入样
+    d = Dataset(tmp_path / "out", licenses=lambda: ALLOWED)
+    assert d.manifest["manifest"]["environment"] == "prod" and d.manifest["samples"] > 0
+    register(f, local_use="allowed", store="denied")
+    assert main([*command[:-1], str(tmp_path / "again")]) == 1 and not (tmp_path / "again").exists()
+
+
 def _revoke_after(monkeypatch, target, f):
     """target 每次做完即撤回留存许可。"""
     owner, name = target

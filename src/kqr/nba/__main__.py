@@ -143,7 +143,7 @@ def _dataset(a) -> tuple[dict, bool]:
     extractor = dataset.EXTRACTORS[a.task]()
     allow()
     with _staged(a.out, allow) as tmp:
-        made = write(tmp, m, extractor.features, listed, dataset.guarded(slices(listed, partial(_opened, extractor, catalog), m.snapshot_id), allow), partition_ns=dataset.PARTITION_NS)
+        made = write(tmp, m, extractor.features, listed, slices(listed, partial(_opened, extractor, catalog), m.snapshot_id), partition_ns=dataset.PARTITION_NS, licenses=None if a.synthetic else partial(_registered, a.licenses))
     return made, bool(made["slices"])
 
 

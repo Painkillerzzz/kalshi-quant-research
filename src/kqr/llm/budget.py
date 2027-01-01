@@ -4,7 +4,10 @@
 """
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
+
+from kqr.llm.types import GenerationResult, Usage
 
 MILLION = 10**6
 
@@ -22,6 +25,22 @@ class Price:
 
     def cost(self, input_tokens: int, output_tokens: int) -> int:
         return -(-(input_tokens * self.input + output_tokens * self.output) // MILLION)
+
+
+def cost_of(result: GenerationResult, price: Price | None) -> int | None:
+    """这次结果按给定价格的费用。没有发出与合成替身为零；价格或用量未知即未知，不写零。"""
+    if result.attempts == 0 or result.model.provider == "fixture":
+        return 0
+    u = result.usage
+    return price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
+
+
+def combined(turns: Sequence[GenerationResult]) -> dict:
+    """几次调用合计的用量、费用与次数。没有发出的不计用量；任一次未知则合计未知。"""
+    sent, costs = [t for t in turns if t.attempts], [t.cost_microusd for t in turns]
+    known = all(t.usage is not None and t.usage.total is not None for t in sent)
+    usage = Usage(sum(t.usage.input_tokens for t in sent), sum(t.usage.output_tokens for t in sent)) if known else None
+    return {"usage": usage, "cost_microusd": None if None in costs else sum(costs), "attempts": sum(t.attempts for t in sent)}
 
 
 @dataclass(frozen=True)

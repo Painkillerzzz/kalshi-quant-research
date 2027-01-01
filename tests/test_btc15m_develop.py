@@ -1,7 +1,9 @@
 """KXBTC15M 三个模型的同样本对照。全部为合成数据，只核对接入是否正确。"""
 
+import contextlib
 import json
 import shutil
+import sqlite3
 from collections import Counter
 from dataclasses import replace
 from functools import cache
@@ -112,15 +114,25 @@ def test_models_are_compared_on_the_same_samples_and_everything_stays_in_the_den
     assert all((r["p_yes"] is None) == (r["abstained"] is not None) for r in rows) and {r["mode"] for r in rows} == {"offline"}
 
 
+def registered(path):
+    """登记库中与结算无关的部分：登记的实验、开发集范围，以及每次评估所依据的各模型作答摘要。"""
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        rows = [(kind, json.loads(body)) for kind, body in db.execute("SELECT kind, body FROM log ORDER BY seq")]
+    return [(kind, body["evidence"] if kind == "finish" else body) for kind, body in rows if kind in ("experiment", "dev_open", "finish")]
+
+
 def test_predictions_do_not_change_when_outcomes_change(root, done, tmp_path, monkeypatch):
     monkeypatch.setattr(develop, "PARAMS", FAST)
     _, w = root
     flipped = replace(w, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) for r in w.results))
     shutil.copytree(root[0] / "dataset", tmp_path / "data/dataset")
     write_labels(tmp_path / "data/labels", label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results))
+    monkeypatch.setattr(develop, "samples", develop.samples.uncached)  # 这一遍不走用例共用的样本，与走缓存的 done 比，作答、放弃与请求摘要逐条相同
     report = develop.run(tmp_path / "data", tmp_path / "out")
     assert report["predictions_sha256"] == done[1]["predictions_sha256"]
     assert report["models"]["random_walk"]["log_loss"] != done[1]["models"]["random_walk"]["log_loss"]
+    old, new = (registered(x / "scorer/registry.sqlite") for x in (done[0], tmp_path / "out"))
+    assert old == new and [k for k, _ in old].count("finish") == 2
 
 
 def scene(root, group):

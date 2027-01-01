@@ -51,7 +51,7 @@ class Tape:
     @classmethod
     def loads(cls, text: str) -> "Tape":
         tape = cls()
-        for line in text.splitlines():
+        for line in text.removesuffix("\n").split("\n") if text else ():  # 不用 splitlines：答案中未转义的 U+2028 等也会被它当作换行
             row = json.loads(line)
             if row.pop("sha256", None) != digest(row) or row["turn"] in tape._rows:
                 raise ValueError("封存记录被改动或重复")
