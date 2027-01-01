@@ -28,11 +28,7 @@ except OSError as e:
 else:
     raise SystemExit("仍能联网，检查无效")
 P
-offline -m pytest -q --junitxml="$work/tests.xml" tests/test_learn_*.py
-"$py" - "$work/tests.xml" <<'P'
-import sys, xml.etree.ElementTree as E
-n = {k: sum(int(s.get(k, 0)) for s in E.parse(sys.argv[1]).iter("testsuite")) for k in ("tests", "skipped", "failures", "errors")}
-print("模型接入用例:", n)
-sys.exit(n["tests"] == 0 or n["skipped"] + n["failures"] + n["errors"] > 0)
-P
+# 退出码 5 是一项都没收集到，仍由下一行逐组报告；其余非零直接失败
+offline -m pytest -q --junitxml="$work/tests.xml" tests/test_learn_*.py || [ $? = 5 ]
+"$py" tools/ml_report.py "$work/tests.xml" "${groups[@]}"
 for path in table deep; do offline -m kqr.learn --domain weather_high --path "$path" --out "$work/$path"; done

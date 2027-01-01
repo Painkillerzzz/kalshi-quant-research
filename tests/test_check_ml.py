@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,3 +45,26 @@ def test_one_part_alone_fails(tmp_path, only):
 def test_a_complete_set_is_actually_checked(tmp_path):
     r = run(tmp_path, PARTS)
     assert r.returncode == 7 and "reached" in r.stdout
+
+
+CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只剩跳过": 1, "有一项跳过": 1, "有一项失败": 1}
+
+
+@pytest.mark.parametrize("state", CASES)
+def test_every_group_must_actually_run(tmp_path, state):
+    """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的收集并运行五组。"""
+    (tmp_path / "tests").mkdir()
+    for g in GROUPS:
+        (tmp_path / g).write_text("def test_a(): pass\ndef test_b(): pass\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    skip = "import pytest\n@pytest.mark.skip\ndef test_a(): pass\n"
+    (tmp_path / GROUPS[-1]).write_text({
+        "全部通过": "def test_a(): pass\n", "清空": "", "改成不可收集的名字": "def check_a(): pass\n", "只剩跳过": skip,
+        "有一项跳过": skip + "def test_b(): pass\n", "有一项失败": "def test_a(): assert 0\ndef test_b(): pass\n",
+    }[state])
+    report = tmp_path / "r.xml"
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *GROUPS], cwd=tmp_path, capture_output=True, timeout=60)
+    names = [Path(g).stem.removeprefix("test_learn_") for g in GROUPS]
+    r = subprocess.run([sys.executable, str(SCRIPT.with_name("ml_report.py")), str(report), *names], capture_output=True, text=True, timeout=30)
+    assert r.returncode == CASES[state], r.stderr
+    assert r.returncode == 0 or "torch" in r.stderr
