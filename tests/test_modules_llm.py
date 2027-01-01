@@ -143,3 +143,21 @@ def test_parameters_that_matter_are_declared():
     assert spec.sha256 != Bench(PROB, enabled=False).module.spec.sha256
     with pytest.raises(ValueError, match="参数"):
         LlmModule(Bench(PROB).gate, PARAMS | {"output": "choice", "temprature": "0"})
+
+
+def test_a_record_that_cannot_be_written_halts_the_run():
+    b = Bench(PROB)
+
+    def full(line):
+        raise OSError("磁盘已满")
+
+    b.gate.write = full
+    with pytest.raises(Halt, match="写不下去"):
+        b.run()
+    assert b.seen == []
+
+
+@pytest.mark.parametrize("bad", [{"max_attempts": "0"}, {"timeout_ns": "1e9"}, {"max_output_tokens": "-1"}])
+def test_bad_limits_are_refused_up_front(bad):
+    with pytest.raises(ValueError, match="正整数"):
+        Bench(PROB, **bad)

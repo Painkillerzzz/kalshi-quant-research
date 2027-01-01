@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 
 from kqr.llm.client import finish
-from kqr.llm.types import GenerationRequest, GenerationResult, Generator
+from kqr.llm.types import GenerationRequest, GenerationResult, Generator, RecordFault
 from kqr.llm.wire import Reply, dumps, retryable
 
 
@@ -30,7 +30,11 @@ class Recorder:
     def generate(self, request: GenerationRequest) -> GenerationResult:
         result = self.inner.generate(request)
         kept = {"result": result.record()} if self.may_store(result.sources) else {"withheld": result.sources}
-        self.write(dumps({"request": result.request_digest, **kept}) + "\n")
+        line = dumps({"request": result.request_digest, **kept}) + "\n"
+        try:
+            self.write(line)
+        except Exception as e:
+            raise RecordFault(f"封存记录写不下去：{type(e).__name__}") from e
         return result
 
 
@@ -55,7 +59,10 @@ class Replay:
         if not isinstance(old, GenerationResult):
             reason = "not_recorded" if old is None else "content_withheld"
             return GenerationResult.of(request, "replay_missing", started_at_ns=request.issued_at_ns, completed_at_ns=request.issued_at_ns, reason=reason, attempts=0)
-        return old.reuse(request)
+        try:
+            return old.reuse(request)
+        except ValueError as e:
+            raise RecordFault(f"封存记录与请求不符：{e}") from e
 
 
 def _row(row: dict) -> tuple[str, GenerationResult | tuple[str, ...]]:
