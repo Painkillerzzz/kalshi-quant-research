@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 from replay_stubs import StubRules
 from test_book import Books
-from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, experiment, go, member
+from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, answer, cases, experiment, go, judged, member
 from test_quality import plan
 from test_trading_export import RULES
 
@@ -633,7 +633,7 @@ def test_markets_settled_before_the_window_need_not_be_replayed(registry, store)
 def test_one_revision_replayed_with_two_payouts_is_refused():
     at = 7 * D + 12 * H
     told = [Event("life", n, Kind.RESULT, (ENV, "M7"), at, 1, at, Tier.V1, "ev-r", Determination(ENV, "M7", 0, value, at, "ev-r")) for n, value in enumerate((10_000, 0))]
-    assert is_sha256(reconcile(told[:1] * 2, Settled(), ENV, ["M7"], 7 * D, 8 * D))
+    assert is_sha256(reconcile(told[:1] * 2, Settled(), ENV, ["M7"], 7 * D, 8 * D).sha256)
     with pytest.raises(SettlementMismatch, match="M7"):
         reconcile(told, Settled(), ENV, ["M7"], 7 * D, 8 * D)
 
@@ -650,7 +650,7 @@ def result(at=7 * D + 12 * H, outer="ev-r", inner="ev-r", value=10_000):
 ])  # fmt: skip
 def test_the_replayed_settlement_must_cite_what_gave_the_result(told):
     labels = Settled(only(7, replace(label(7), evidence_ids=("ev-r", "ev-owner"))))
-    assert is_sha256(reconcile([result(), result(7 * D + 13 * H, "later", "later")], labels, ENV, ["M7"], 7 * D, 8 * D))  # 其后的重复观测不改变首次
+    assert is_sha256(reconcile([result(), result(7 * D + 13 * H, "later", "later")], labels, ENV, ["M7"], 7 * D, 8 * D).sha256)  # 其后的重复观测不改变首次
     with pytest.raises(SettlementMismatch, match="M7"):
         reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
 
@@ -798,7 +798,7 @@ def test_a_payment_needs_the_settlement_to_be_known(rows, paid, ok):
     at = 7 * D + paid
     told = [result(), payment(at, at, 1, at)]
     if ok:
-        assert is_sha256(reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D))
+        assert is_sha256(reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D).sha256)
         return
     with pytest.raises(SettlementMismatch, match="M7.*到账"):
         reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
@@ -830,7 +830,7 @@ def test_the_precision_of_the_source_never_releases_cash_early(rows, paid, at, p
     """G5-EVAL-177-05：精度说的是来源时间，不能用来放宽到账的下界。"""
     told, labels = [result(), payment(paid, at, precision, seen)], Settled(only(7, *rows))
     if ok:
-        assert is_sha256(reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D))
+        assert is_sha256(reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D).sha256)
         return
     with pytest.raises(SettlementMismatch, match="M7.*到账"):
         reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
@@ -860,7 +860,7 @@ def test_the_digest_names_the_observation_a_payment_relied_on():
     bare = replace(label(7), settled_at_ns=None)
     def proof(*later, paid=15 * H):
         told = [result(), payment(7 * D + paid, 7 * D + paid, 1, 7 * D + paid)]
-        return reconcile(told, Settled(only(7, bare, *later)), ENV, ["M7"], 7 * D, 8 * D)
+        return reconcile(told, Settled(only(7, bare, *later)), ENV, ["M7"], 7 * D, 8 * D).sha256
     filled = replace(label(7), observation=1, available_at_ns=7 * D + 13 * H)
     others = [
         replace(filled, available_at_ns=7 * D + 14 * H), replace(filled, settled_at_ns=NOON + S), replace(filled, settled_at_coarse=True), replace(filled, evidence_ids=("ev-other",)),
@@ -871,6 +871,97 @@ def test_the_digest_names_the_observation_a_payment_relied_on():
     assert proof(filled) != proof(filled, paid=16 * H)
     with pytest.raises(SettlementMismatch, match="M7.*到账"):
         proof(replace(filled, available_at_ns=7 * D + 15 * H + 1))
+
+
+def kind(day, result, value):
+    """结果类型与支付分别给出：比例结算的支付可以恰为 0 或 1 美元。"""
+    return replace(label(day, value), result=result)
+
+
+@pytest.mark.parametrize("result, value", [("yes", 10_000), ("no", 0), ("scalar", 10_000), ("scalar", 0), ("scalar", 5_000)])
+@pytest.mark.parametrize("told", ["yes", "no", "scalar"])
+def test_a_label_is_scored_by_the_kind_of_result_in_the_vault(registry, result, value, told):
+    """G5-EVAL-177-07：回放只有支付，支付相同不等于类型相同。类型取自标签库，比例结算留在分母里、不进二元评分。"""
+    def universe(times, end):
+        return [replace(c, labels=tuple(replace(x, result=told) for x in c.labels)) if c.event_ticker == "EV-M7" else c for c in cases(times, end)]
+    def change(setup, parts):
+        w = parts["world"]
+        w.events = [replace(x, payload=replace(x.payload, yes_value_e4=value)) if (x.entity[1], x.kind) == ("M7", Kind.RESULT) else x for x in w.events]
+        asked = universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns)
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("random_walk", 0.5))}
+    def run():
+        return judged(registry, change, universe=universe, labels=Settled(only(7, kind(7, result, value))))[0]
+    if told != result:
+        with pytest.raises(ValueError, match="M7 的标签与回放中的结算不符"):
+            run()
+        assert registry._bodies("finish")[-1]["status"] == "failed"
+        return
+    m = run()[0].metrics
+    assert (m["coverage:total"], m["coverage:shared"]) == ("22", "22" if result != "scalar" else "11")  # 两天各 11 次决策
+    if result != "scalar":
+        assert float(m["brier_minus_random_walk"]) == pytest.approx({"yes": 0.04 - 0.25, "no": (0.04 + 0.64) / 2 - 0.25}[result])
+
+
+def test_the_digest_names_the_kind_of_result():
+    proof = lambda r: reconcile([result()], Settled(only(7, r)), ENV, ["M7"], 7 * D, 8 * D)  # noqa: E731
+    yes, scalar = proof(kind(7, "yes", 10_000)), proof(kind(7, "scalar", 10_000))
+    assert yes.sha256 != scalar.sha256 and (yes.results, scalar.results) == ({("M7", 0): "yes"}, {("M7", 0): "scalar"})
+
+
+def old_payment(w, at=7 * D + 2 * H):
+    w.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, "M1", 0, at, "ev-p"), "M1", stream="life", evidence="ev-p")
+
+
+def old_rows(evidence="ev-r", at=7 * D + H):
+    """本段之前已出结果，段内才补齐结算时刻。"""
+    first = replace(label(1), settled_at_ns=None)
+    return only(1, first, replace(label(1), observation=1, available_at_ns=at, evidence_ids=(evidence,)))
+
+
+def test_a_payment_for_an_older_market_is_in_the_digest_too():
+    """G5-EVAL-177-06：旧市场不重述结果、只有到账的，据以放行的观测同样记入摘要。"""
+    w = World()
+    old_payment(w)
+    proof = lambda rows, more=(): reconcile([result(), *more], Settled(rows), ENV, ["M7"], 7 * D, 8 * D).sha256  # noqa: E731
+    assert proof(old_rows(), w.events) != proof(old_rows("other"), w.events)
+    assert proof(old_rows()) == proof(old_rows("other"))  # 没有到账的与本段无关
+    with pytest.raises(SettlementMismatch, match="M1.*到账"):
+        proof(old_rows(at=7 * D + 2 * H + 1), w.events)
+
+
+def test_an_older_market_may_still_be_paid_within_the_window(registry, store):
+    def change(setup, parts):
+        if setup.start_ns <= 7 * D < setup.end_ns:
+            old_payment(parts["world"])
+    go(desk(registry, Lab(store(tape()), change=change), labels=Settled(old_rows())))
+
+
+class Swapping(Settled):
+    """第 `turn` 次索取起，补齐结算时刻的那次观测换了证据。"""
+
+    def __init__(self, turn):
+        super().__init__()
+        self.turn = turn
+
+    def settlements(self, environment, tickers, known_by_ns):
+        evidence = "other" if len(self.asked) >= self.turn else "ev-r"
+        self.edit = only(7, replace(label(7), settled_at_ns=None), replace(label(7), observation=1, available_at_ns=NOON + H, evidence_ids=(evidence,)))
+        return super().settlements(environment, tickers, known_by_ns)
+
+
+@pytest.mark.parametrize("turn, ok", [(0, True), (1, False), (2, False), (5, False), (99, True)])
+def test_one_fold_relies_on_one_set_of_settlements(registry, store, turn, ok):
+    """G5-EVAL-177-08：对照先跑，随后是候选的各情景。各自都能通过核对，依据却不同的，不能放在一起比较。"""
+    def change(setup, parts):
+        w = parts["world"]
+        w.events = [replace(x, exchange_at_ns=NOON + 2 * H, available_at_ns=NOON + 2 * H, payload=replace(x.payload, paid_at_ns=NOON + 2 * H)) if (x.entity[1], x.kind) == ("M7", Kind.FUNDS_AVAILABLE) else x for x in w.events]
+    d = desk(registry, Lab(store(tape()), change=change), labels=Swapping(turn))
+    if ok:
+        go(d)
+        return
+    with pytest.raises(ValueError, match="结算依据不同"):
+        go(d)
+    assert registry._bodies("finish")[-1]["status"] == "failed"
 
 
 def test_late_payment_and_repeated_observation_are_still_accepted(registry, store):

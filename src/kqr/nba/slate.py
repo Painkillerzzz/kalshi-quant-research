@@ -50,7 +50,7 @@ def build(rows: Iterable[dict], environment: str, at_ns: int, *, execution: Exec
             "forecasts": {k: _forecast(f) for k, f in sorted(made.items()) if f is not None},
             "legs": {t: [asdict(x) for x in row] for t, row in legs(g, tops).items()},
             "fixture_versions": [asdict(v) for v in entry.fixture_versions],
-        })  # fmt: skip
+        } | ({} if table is None else {"external_rows": table.trace(g, at_ns, max_age_ns=execution.max_forecast_age_ns)}))  # fmt: skip
     body = {"schema": SCHEMA, "environment": environment, "at_ns": at_ns, "depth": "top_of_book", "games": games, "rejected_pages": len(catalog.rejected) + len(fees.rejected)}
     body = json.loads(json.dumps(body))  # 摘要按写出后的样子算，元组与列表写出后相同
     return body | {"sha256": digest(body)}
@@ -67,6 +67,28 @@ def _forecast(f: GameForecast) -> dict:
     return {**vars(f), "teams": {t: [str(p.low), str(p.mid), str(p.high)] for t, p in f.teams.items()}, "p_void": str(f.p_void), "evidence_ids": list(f.evidence_ids), "available_refs": list(f.available_refs), "exploratory": f.exploratory}
 
 
+def _missing(row: Mapping, source: str) -> str:
+    reason = row.get("external_rows", {}).get("reason") if source == "external" else None
+    return f"forecast_{reason or 'missing'}"
+
+
+def external_rows(slate: Mapping) -> dict | None:
+    """可入样各场的外部概率：原始行、没有证明而排除的行、实际选用的行与冲突场数。没有用概率表时为空。"""
+    found = [r["external_rows"] for r in slate["games"] if "external_rows" in r]
+    if not found:
+        return None
+    good = [x for x in found if x["reason"] is None]
+    return {
+        "games": len(found), "rows": sum(x["rows"] for x in found), "rows_without_proof": sum(x["rows_without_proof"] for x in found), "rows_left_out": sum(len(x["left_out"]) for x in found),
+        "games_both_teams_used": sum(len({u[0] for u in x["used"]}) == 2 for x in good), "games_one_team_used": sum(len({u[0] for u in x["used"]}) == 1 for x in good), "games_in_conflict": sum(x["reason"] == "conflict" for x in found),
+    }  # fmt: skip
+
+
+def uses_table(slate: Mapping) -> bool:
+    """快照里有没有出自外部概率表的内容，只留下引用或拒绝原因的也算。"""
+    return any("external_rows" in r or "external" in r.get("forecasts", {}) for r in slate["games"])
+
+
 def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, str]]:
     """还原某一概率来源的候选。内容与摘要不符即拒绝。没有该来源概率的场次列入不可用，不以别的来源代替。"""
     if slate.get("schema") != SCHEMA or digest({k: v for k, v in slate.items() if k != "sha256"}) != slate.get("sha256"):
@@ -75,7 +97,7 @@ def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, 
     for row in slate["games"]:
         event = row["event_ticker"]
         f = row.get("forecasts", {}).get(source)
-        if reason := row["reason"] or (None if row["taker_rate"] else "fee_unknown") or (None if f else "forecast_missing"):
+        if reason := row["reason"] or (None if row["taker_rate"] else "fee_unknown") or (None if f else _missing(row, source)):
             excluded[event] = reason
             continue
         g = row["game"]

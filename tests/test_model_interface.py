@@ -4,9 +4,12 @@ import ast
 import dataclasses
 from pathlib import Path
 
+from dataclasses import asdict
+
 import pytest
 
 from kqr.models import interface
+from kqr.core.canonical import digest
 from kqr.models.interface import Abstention, Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, Target, TrainingExample
 
 T = 1_000
@@ -264,6 +267,16 @@ def test_probability_given_normal_settlement_excludes_the_abnormal_state():
     assert p.strata["vol"] == "high"
     with pytest.raises(TypeError):
         p.strata["vol"] = "low"
+
+
+def test_request_digest_is_that_of_the_fully_expanded_request():
+    """逐字定义：各层展开成字典，特征取值写成浮点的最短表示。"""
+    fs = [Feature("a", 1.0, None, ("e1", "e2"), 5, "V1"), Feature("b", None, "missing"), Feature("c", 0.1, None, ("e",), None, "V3", 7)]
+    for r in (request("A", "B", features=fs, exploratory=True), request("A")):
+        row = asdict(r)
+        row["markets"] = list(row["markets"])
+        row["features"] = [f | {"value": None if f["value"] is None else repr(float(f["value"])), "evidence_ids": list(f["evidence_ids"])} for f in row["features"]]
+        assert r.digest() == digest(row)
 
 
 def test_request_digest_changes_with_any_input():
