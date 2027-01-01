@@ -61,6 +61,7 @@ class ReplayAccount:
         if set(sources) != needed or not all(isinstance(v, str) and v for v in sources.values()):
             raise ValueError(f"须给出 {sorted(needed)} 的版本")
         self._now, self._environment, self._allow_reduce, self._cancels = start_ns, environment, allow_reduce, 0
+        self._canceling: set[str] = set()  # 撤单已发出，且未被答复“没有此单”
         self._reported = 0  # 已写入运行记录的最后一条费率依据
         self.config = {
             "cash_e6": {str(k): v for k, v in sorted(cash_e6.items())}, "precision_e6": precision_e6, "precision_verified": precision_verified, "fee_environment": fee_environment,
@@ -125,8 +126,7 @@ class ReplayAccount:
                     refused.append((item.intent_id, "order_not_live"))
                     continue
                 self.oms.mark_cancel(item.intent_id, item.evidence_id)
-                self._cancels += 1
-                out.append(Submission(f"{item.intent_id}:cancel:{self._cancels}", (self._environment, known.intent.market.ticker), item))
+                out.append(self._cancel(item))
                 continue
             order, send = self.oms.prepare(item, self._allow_reduce)
             if send:
@@ -134,6 +134,17 @@ class ReplayAccount:
             if not send or order.reason:
                 refused.append((item.intent_id, order.reason or "duplicate_intent"))
         return GateResult(tuple(out), tuple(refused), self._new_evidence())
+
+    def _cancel(self, request: CancelRequested) -> Submission:
+        self._cancels += 1
+        self._canceling.add(request.intent_id)
+        return Submission(f"{request.intent_id}:cancel:{self._cancels}", (self._environment, self.oms.order(request.intent_id).intent.market.ticker), request)
+
+    def on_clock(self, now_ns: int) -> GateResult:
+        """调度器在每次送达之后、每个决策之前调用。检查亏损限额与告警，只返回停机撤单及须补发的撤单。"""
+        self._now = now_ns
+        due = [i for i in self.oms.watch() if i not in self._canceling]
+        return GateResult(tuple(self._cancel(CancelRequested(self._environment, i, "oms:halt")) for i in due))
 
     def on_report(self, report: Report, now_ns: int) -> tuple[dict, ...]:
         self._now = now_ns
@@ -145,6 +156,8 @@ class ReplayAccount:
             where = body.intent_id, body.intent_id, market.ticker, market.exchange_index
             self.oms.on_order(VenueOrder(*where, status, filled, remaining, report.report_id, reason))
 
+        if report.kind == "cancel_rejected" and body.cause == "unknown_order":
+            self._canceling.discard(body.intent_id)  # 撤单先于委托到达，委托受理后补发；“已了结”则等其终态送达
         if isinstance(body, OrderClosed):
             seen({"filled": "executed", "rejected": "rejected"}.get(body.reason, "canceled"), body.filled_count_e2, 0, body.reason)
         elif report.kind in ("accepted", "rested", "fill") and order.order_id is None:
