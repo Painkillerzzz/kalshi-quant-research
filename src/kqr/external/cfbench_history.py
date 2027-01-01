@@ -224,6 +224,7 @@ def probe(client: IndexClient, *, pause_s: float) -> dict:
     }  # fmt: skip
 
 
+OFFSETS_MS = range(-2000, 2001, 200)  # 核对实时与历史的源时间是否错开
 STATES = ("ok", "empty", "unusable", "failed", "not_attempted", "not_mature")
 
 
@@ -234,7 +235,7 @@ def report(root: Path, live: Path | None = None) -> dict:
         for kind, x in read_live(live):
             if kind == "tick":
                 forward.setdefault(x.source_ms, set()).add(Fraction(x.value))
-    ordered = sorted(forward)
+    ordered, offsets = sorted(forward), {}
     source = SegmentReader(root)
     plans, attempts = _index(source)
     mature = {}  # 计划内的小时 → 是否曾在某次运行中已经成熟
@@ -265,11 +266,24 @@ def report(root: Path, live: Path | None = None) -> dict:
         for at in ordered[bisect_left(ordered, hour * 1000) : bisect_left(ordered, (hour + HOUR) * 1000)]:
             compared["compared"] += 1
             compared["absent_from_history" if at not in values else "equal" if values[at] == forward[at] else "different"] += 1
+            seen = offsets.setdefault(iso(hour), {"compared": 0, "unchanged": 0, "incomplete_grid": 0, "matched_nowhere": 0, "ambiguous": 0, "unique": Counter()})
+            if any(at + o not in values for o in OFFSETS_MS):  # 各错位用同一批点，份数才可比
+                seen["incomplete_grid"] += 1
+                continue
+            if len({frozenset(values[at + o]) for o in (-1000, 0, 1000)}) < 3:  # 前后一秒有相同的值，分不清错开与否
+                seen["unchanged"] += 1
+                continue
+            same = [o for o in OFFSETS_MS if values[at + o] == forward[at]]
+            seen["compared"] += 1
+            if len(same) == 1:
+                seen["unique"][same[0]] += 1
+            else:  # 一秒之内几档同价时各档都相符，说不清是哪一档
+                seen["ambiguous" if same else "matched_nowhere"] += 1
     out = {
         "planned_ranges": _ranges(sorted(mature)), "planned_hours": len(mature), "states": {k: len(v) for k, v in by_state.items()}, "hours_by_state": {k: v for k, v in by_state.items() if k != "ok"}, **n,
         "spacing_ms": dict(spacing.most_common(10)), "decimals": dict(sorted(decimals.items())), "extra_fields": dict(sorted(extra.items())),
     }  # fmt: skip
-    return out | ({"live": dict(compared)} if live else {})
+    return out | ({"live": dict(compared) | {"offsets_by_hour": {h: x | {"unique": {str(o): x["unique"][o] for o in OFFSETS_MS if x["unique"][o]}} for h, x in offsets.items()}}} if live else {})
 
 
 def _ranges(hours: list[int]) -> list[list[str]]:
