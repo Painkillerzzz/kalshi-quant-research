@@ -27,6 +27,10 @@ class VenueRecord(Protocol):
     result: Any  # `takes` 为逐笔成交，各有 `yes_price_e4` 与 `count_e2`
 
 
+def _ints(row: object, size: int) -> bool:
+    return type(row) is tuple and len(row) == size and all(type(v) is int for v in row)
+
+
 @dataclass(frozen=True)
 class Receipts:
     """对方出具的资金凭据，须独立于本方账本取得（账单或离线夹具）。金额单位为百万分之一美元。"""
@@ -36,8 +40,15 @@ class Receipts:
     moves: Mapping[str, tuple[str | None, int, int]]  # 标识 → (种类, 分户, 金额)；对方没有给出种类时为 None，按无法核验报差异
 
     def __post_init__(self):
+        # bool 与 float 会和整数判为相等，所以按类型严格核对；费用可为负（返还），金额可为负（出金）
+        for key, row in self.fees.items():
+            if not _ints(row, 2) or row[0] < 0:
+                raise ValueError(f"费用凭据 {key} 须为（分户, 净费用）")
+        for key, row in self.settlements.items():
+            if not _ints(row, 2) or row[0] < 0 or not 0 <= row[1] <= ONE_E4:
+                raise ValueError(f"结算凭据 {key} 须为（修订号, 0 至 {ONE_E4} 的 YES 结算价）")
         for key, row in self.moves.items():
-            if len(row) != 3 or row[0] not in (*MOVE_TYPES, None) or not all(type(v) is int for v in row[1:]):
+            if type(row) is not tuple or not _ints(row[1:], 2) or row[0] not in (*MOVE_TYPES, None) or row[1] < 0:
                 raise ValueError(f"资金凭据 {key} 须为（种类, 分户, 金额）")
 
 
