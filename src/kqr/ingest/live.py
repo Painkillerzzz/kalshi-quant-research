@@ -331,15 +331,17 @@ class Live:
         """全市场的生命周期消息每份副本只收一次，判定转给各路盘口。停采只提示，过一段时间重试，不影响盘口。"""
         while True:
             try:
-                await LifecycleFeed(self.store, tell=self._tell, client=self.client, subscription_id=name, **self.options).run()
+                await LifecycleFeed(self.store, tell=self._tell, keep=self._cares, client=self.client, subscription_id=name, **self.options).run()
             except CaptureStopped as e:
                 _announce(name, e)
             await asyncio.sleep(self.config.retry_stopped_s)
 
+    def _cares(self, market: str) -> bool:
+        return any(market in known for known in self._known.values())
+
     def _tell(self, note: dict) -> None:
-        market = note["market_ticker"]
-        if any(market in known for known in self._known.values()):
-            self._notes.setdefault(market, []).append(note)
+        if self._cares(note["market_ticker"]):
+            self._notes.setdefault(note["market_ticker"], []).append(note)
         for r in self._recorders.values():
             r.relay(note)
 

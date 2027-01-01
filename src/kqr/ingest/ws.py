@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -25,7 +25,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.standard.continuity import DETERMINATIONS, SEEN_LIMIT, Continuity, loads, whole
+from kqr.standard.continuity import Continuity, loads, whole
+from kqr.standard.relay import LIFECYCLE, RELAYED, Determinations
 
 
 class _NoRedirect(connect):
@@ -46,7 +47,6 @@ NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断
 # 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
 TRANSIENT = {1, 10, 18, 25, 27}
 ALREADY_SUBSCRIBED = 6  # 现行文档已不再使用：重复订阅改为回 ok。仍可能遇到，按无法判明处理
-LIFECYCLE = "market_lifecycle_v2"
 MAX_DEGRADED_RETRY_S = 600.0  # 部分市场或辅助频道降级后，重试间隔逐次加倍的上限
 
 
@@ -133,7 +133,7 @@ class Recorder:
         """记下别的连接收到的判定，只取本路的市场。没有连接时留到下次连上再记：断开期间的记录不属于任何连接。"""
         self._relays.extend(n for n in notes if n["market_ticker"] in self.state.markets)
         while self._relays and self._connection:
-            self._record("ws_event", self._connection, event="lifecycle_relayed", **self._relays.popleft())
+            self._record("ws_event", self._connection, event=RELAYED, **self._relays.popleft())
 
     def _backoff(self, failures: int) -> float:
         return min(self.max_delay_s, self.base_delay_s * 2 ** min(failures, 16)) * random.uniform(0.5, 1)
@@ -425,9 +425,10 @@ class LifecycleFeed(Recorder):
     打开、关闭与事件记为 feed_open、feed_close、feed_event，不算一路盘口；帧仍是 ws_frame。
     """
 
-    def __init__(self, store: SegmentStore, *, tell: Callable[[dict], None], **options):
+    def __init__(self, store: SegmentStore, *, tell: Callable[[dict], None], keep: Callable[[str], bool] = lambda market: True, **options):
+        """keep 给出此刻有人关心的市场，其余市场的判定只留原帧。"""
         super().__init__(store, [], **options)
-        self._tell = tell
+        self._tell, self._facts = tell, Determinations(keep)
 
     def _record(self, kind: str, connection: str, **extra) -> dict:
         kind = kind if kind == "ws_frame" else kind.replace("ws_", "feed_")
@@ -441,7 +442,6 @@ class LifecycleFeed(Recorder):
     async def _pump(self, ws, connection: str, params: dict) -> None:
         now = asyncio.get_running_loop().time
         command, deadline = await self._send(ws, "subscribe", params), now() + self.ack_timeout_s
-        self._seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场)
         flushed = now()
         while True:
             if self.store.full:
@@ -458,7 +458,8 @@ class LifecycleFeed(Recorder):
                         except ValueError:
                             msg = None
                         if isinstance(msg, dict):
-                            self._read(msg, rec, command, connection)
+                            self._heard(msg, rec)  # 先判重，再看是什么消息：同键的另一帧可以是任何类型
+                            self._read(msg, command)
                             self._caught_up(connection, msg)
                         if self.store.full or self.store.unsealed >= self.records_per_segment or now() >= until:
                             break
@@ -472,7 +473,7 @@ class LifecycleFeed(Recorder):
             if self.store.unsealed >= self.records_per_segment:
                 self.store.seal()
 
-    def _read(self, msg: dict, rec: dict, command: int, connection: str) -> None:
+    def _read(self, msg: dict, command: int) -> None:
         kind, body = msg.get("type"), msg.get("msg")
         body = body if isinstance(body, dict) else {}
         if kind == "subscribed" and msg.get("id", command) == command and body.get("channel") == LIFECYCLE and whole(body.get("sid")):
@@ -482,27 +483,10 @@ class LifecycleFeed(Recorder):
         elif kind == "error" and not _listed(msg, self._marker):  # 本连接只有这一个订阅，其余错误都与它有关
             code = body.get("code")
             raise _EndSession(f"subscribe_rejected_{code if whole(code) else 'unreadable'}", stop=not self._recovered and whole(code) and code not in TRANSIENT)
-        elif kind == LIFECYCLE:
-            self._heard(msg, body, rec, connection)
 
-    def _heard(self, msg: dict, body: dict, rec: dict, connection: str) -> None:
-        """与盘口连接自己收到时同一规则：原样重复的不算，同键不同内容的双方都不能作证。"""
-        sid, seq, name = msg.get("sid"), msg.get("seq"), body.get("market_ticker")
-        if not all(x is None or whole(x) for x in (sid, seq)):
-            return
-        name = name if isinstance(name, str) and name.strip() and body.get("event_type") in DETERMINATIONS else None
-        origin = {"connection_instance_id": connection, "sid": sid, "seq": seq, "ingest_seq": rec["ingest_seq"]}
-        names, state = {name}, "said"
-        if sid is not None and seq is not None:
-            if first := self._seen.get((sid, seq)):
-                if first[0] == rec["raw_sha256"]:
-                    return
-                names, state = {name, first[1]}, "withdrawn"
-            else:
-                self._seen[sid, seq] = rec["raw_sha256"], name
-                if len(self._seen) > SEEN_LIMIT:
-                    self._seen.popitem(last=False)
-        for market in sorted(names - {None}):
+    def _heard(self, msg: dict, rec: dict) -> None:
+        for state, market in self._facts.read(rec, msg):
+            origin = {"connection_instance_id": rec["connection_instance_id"], "sid": msg.get("sid"), "seq": msg.get("seq"), "ingest_seq": rec["ingest_seq"]}
             self._tell({"market_ticker": market, "state": state, "origin": origin})
 
 

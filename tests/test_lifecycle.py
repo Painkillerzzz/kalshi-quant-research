@@ -9,9 +9,11 @@ from websockets.asyncio.server import serve
 
 from kqr.book.rebuild import book_rows, timeline
 from kqr.build import build
+from kqr.core.canonical import sha256
 from kqr.ingest.segments import SegmentReader, SegmentStore
-from kqr.ingest.ws import LIFECYCLE, LifecycleFeed
+from kqr.ingest.ws import LifecycleFeed
 from kqr.standard.quality import quality_report
+from kqr.standard.relay import LIFECYCLE, Determinations
 
 FAST = {"flush_interval_s": 0.02, "base_delay_s": 0.01}
 M, N = "SYNB-1-T", "SYNB-2-T"
@@ -96,28 +98,183 @@ def test_notes_wait_for_a_connection_and_reach_lanes_opened_later(tmp_path, keys
     assert [r["connection_instance_id"] for r in told] == [r["connection_instance_id"] for r in opens[1:]] and len(opens) == 3
 
 
-@pytest.mark.parametrize("second", ["原样重复", "内容不同"])
-def test_contradicted_determinations_are_withdrawn(tmp_path, keys, second):  # noqa: F811
+CREATED = json.dumps({"type": "event_lifecycle", "sid": 2, "seq": 1, "msg": {"event_ticker": "SYNB-1"}})
+
+
+@pytest.mark.parametrize(
+    ("frames", "states", "ends"),
+    [
+        ([life(M, 1), life(M, 1)], ["said"], True),
+        ([life(M, 1), life("OTHER", 1)], ["said", "withdrawn"], False),
+        ([life(M, 1), CREATED], ["said", "withdrawn"], False),
+        ([CREATED, life(M, 1)], ["withdrawn"], False),
+    ],
+    ids=["原样重送", "另一市场的判定", "另一类消息在后", "另一类消息在前"],
+)
+def test_contradicted_determinations_are_withdrawn(tmp_path, keys, frames, states, ends):  # noqa: F811
     ex = Exchange()
     ex.list(("SYNB-1", [M], -60, 600))
 
     async def steps(live):
         await until(lambda: len(ex.feeds) == 1 and [r.covers(M) for r in live._recorders.values()] == [True])
         (lane,) = live._recorders.values()
-        await ex.feeds[0].send(life(M, 1))
+        await ex.feeds[0].send(frames[0])
         await ex.books[0].send(empty(M, 10**6))
-        await until(lambda: closed(live, M) == [True])
-        await ex.feeds[0].send(life(M, 1) if second == "原样重复" else life("OTHER", 1))
-        await ex.feeds[0].send(life(M, 2, "close_date_updated"))
-        await until(lambda: sum(LIFECYCLE in r.get("raw", "") and '"seq": 2' in r["raw"] for r in seen))
-        await asyncio.sleep(0.05)
-        assert lane.state.markets[M].closed == (second == "原样重复")
+        if states[0] == "said":
+            await until(lambda: closed(live, M) == [True])
+        await ex.feeds[0].send(frames[1])
+        await ex.feeds[0].send(life("LAST", 2))
+        await until(lambda: any("LAST" in r.get("raw", "") for r in seen) and lane.state.markets[M].empty_since is not None)
+        assert lane.state.markets[M].closed == ends
 
     seen, append = [], SegmentStore.append
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(SegmentStore, "append", lambda s, r: (seen.append(r), append(s, r))[1])
         root = live_run(tmp_path, keys, ex, steps, copies=1)
-    assert [r["state"] for r in of(root, "ws_event", "lifecycle_relayed")] == ["said"] + ["withdrawn"] * (second == "内容不同")
+    assert [r["state"] for r in of(root, "ws_event", "lifecycle_relayed")] == states
+
+
+def test_an_old_key_never_regains_the_right_to_testify():
+    """判定之后再过多少帧都认得出矛盾；记不得前一帧的旧键不能作证。"""
+    facts = Determinations(keep=lambda m: m != "OTHER")
+
+    def read(raw, n):
+        return facts.read({"connection_instance_id": "f", "raw_sha256": sha256(raw), "ingest_seq": n}, json.loads(raw))
+
+    assert read(life(M, 1), 1) == [("said", M)] and read(life("OTHER", 2), 2) == []
+    for n in range(3, 250_000):
+        facts.read({"connection_instance_id": "f", "raw_sha256": "", "ingest_seq": n}, {"type": "event_lifecycle", "sid": 2, "seq": n, "msg": {}})
+    about = {"market_ticker": M, "origin": {"connection_instance_id": "f", "sid": 2, "seq": 1, "ingest_seq": 1}}
+    assert read(life(M, 1), 250_001) == [] and facts.proves(about)
+    assert read(life(N, 2), 250_002) == [("withdrawn", N)]  # 前一帧没有人关心，没有记住
+    assert read(life(N, 1), 250_003) == [("withdrawn", M), ("withdrawn", N)] and not facts.proves(about)
+    assert read(life(M, 1), 250_004) == [] and not facts.proves(about)
+    assert len(facts._kept) == 1
+
+
+# ---- 重建不以转记为证 ----
+
+
+class Tape:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, t, kind, conn, **x):
+        self.rows.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": conn, "received_at_ns": t * 10**9, **x})
+        return len(self.rows) - 1  # 采集序号
+
+    def frame(self, t, conn, raw):
+        return self.add(t, "ws_frame", conn, raw=raw)
+
+    def relay(self, t, at, state="said", conn="c1", market=M, **origin):
+        self.add(t, "ws_event", conn, event="lifecycle_relayed", market_ticker=market, state=state, origin={"connection_instance_id": "f1", "sid": 2, "seq": 7, "ingest_seq": at, **origin})
+
+
+def book(t, seq, levels):
+    return json.dumps({"type": "orderbook_snapshot", "sid": 1, "seq": seq, "msg": {"market_ticker": M, "yes_dollars_fp": levels}})
+
+
+def started():
+    tape = Tape()
+    for f in ("f1", "f2"):
+        tape.add(0, "feed_open", f, subscription={"channels": [LIFECYCLE]}, subscription_id=f"lifecycle#{f}")
+    for c in ("c1", "c2"):
+        tape.add(0, "ws_open", c, subscription={"market_tickers": [M], "use_yes_price": True}, subscription_id=c)
+        tape.frame(0, c, json.dumps({"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
+        tape.frame(1, c, book(1, 1, [["0.4000", "1.00"]]))
+    return tape
+
+
+def rebuilt(root, tape, *, damage=None, every=3):
+    """写成多段，重建出报告与“当时的盘口状态”。1 与 3 进程须一致。"""
+    with SegmentStore(root, environment="synthetic") as s:
+        for i, r in enumerate(tape.rows):
+            assert s.append(r)["ingest_seq"] == i
+            if i % every == every - 1:
+                s.seal()
+    reader = SegmentReader(root)
+    rows = list(reader.records())
+    plan = {"start_ns": 10**9, "end_ns": 20 * 10**9, "markets": {M: [[10**9, 20 * 10**9]]}}
+    if damage is not None:
+        rows = [r for r in rows if not r["raw_ref"].startswith(reader.segments[damage // every])]
+    else:
+        assert build(root, plan, jobs=1) == build(root, plan, jobs=3)
+    report = quality_report(rows, plan)
+    return report, list(book_rows(timeline(rows, []))), rows
+
+
+def last_states(tables):
+    return {r["lane"][:2]: (r["state"], r["cause"]) for t, r in tables if t == "book_states"}
+
+
+OPEN, SHUT = {("gap", "close_unproven")}, {("not_open", "book_closed")}
+
+
+def faulty(how):
+    """c1、c2 都依第 5 秒的转记与第 6 秒的空簿记为收盘；原帧或转记各有一处毛病。"""
+    tape, other = started(), json.dumps({"type": "event_lifecycle", "sid": 2, "seq": 7, "msg": {"event_ticker": "SYNB-1"}})
+    if how == "矛盾在前":
+        tape.frame(3, "f1", other)
+    later = how == "晚于转记"
+    raw = {"不是判定": life(M, 7, "created"), "另一市场": life(N, 7)}.get(how, life(M, 7))
+    at = len(tape.rows) + 2 if later else tape.frame(4, "f1", raw)
+    for c in ("c1", "c2"):
+        tape.relay(5, 10**6 if how == "不存在" else at, conn=c, **({"seq": 8} if how == "序号不符" else {}))
+    if later:
+        assert tape.frame(5, "f1", raw) == at
+    for c in ("c1", "c2"):
+        tape.frame(6, c, book(6, 2, []))
+    if how == "矛盾在后":  # 写下撤回之前中断
+        tape.frame(8, "f1", other)
+    return tape, at
+
+
+@pytest.mark.parametrize(
+    ("how", "reason"),
+    [("矛盾在后", "origin_conflict"), ("矛盾在前", "origin_conflict"), ("不存在", "origin_missing"), ("晚于转记", "origin_missing"), ("不是判定", "origin_missing"), ("另一市场", "origin_mismatch"), ("序号不符", "origin_mismatch"), ("所在段损坏", "origin_missing")],
+)
+@pytest.mark.parametrize("backup", [False, True], ids=["没有另一份", "另一份有效"])
+def test_a_relay_alone_does_not_prove_a_close(tmp_path, how, reason, backup):
+    tape, at = faulty(how)
+    if backup:
+        proof = tape.frame(9, "f2", life(M, 3))
+        for c in ("c1", "c2"):
+            tape.relay(9, proof, conn=c, connection_instance_id="f2", seq=3)
+            tape.frame(10, c, book(10, 3, []))
+    report, tables, rows = rebuilt(tmp_path, tape, damage=at if how == "所在段损坏" else None, every=1)
+    spans = report["markets"][M]["intervals"]
+    shut = [(s["start_ns"] // 10**9, s["cause"]) for s in spans if s["state"] == "not_open"]
+    assert shut == ([(9, "book_closed")] if backup else [])
+    assert set(last_states(tables).values()) == (SHUT if backup else OPEN)
+    bad = report["unproven_relays"]
+    assert set(bad.values()) == {reason} and len(bad) == 2
+    why = {r["reason"] for t, r in tables if t == "quarantine"}
+    assert why == {"矛盾在后": {"sequence_conflict"}, "矛盾在前": {"sequence_conflict", "relay_unproven"}}.get(how, {"relay_unproven"})
+
+
+def test_the_view_at_the_time_is_not_rewritten_by_a_later_contradiction(tmp_path):
+    """第 8 秒才出现矛盾：此前“当时的盘口”仍是收盘，从第 8 秒起撤销；事后认证则自始不认。"""
+    tape, _ = faulty("矛盾在后")
+    _, tables, rows = rebuilt(tmp_path / "d", tape)
+    early = list(book_rows(timeline(rows[:-1], [])))
+    assert tables[: len(early)] == early and set(last_states(early).values()) == SHUT
+    assert {(r["state"], r["cause"], r["available_at_ns"] // 10**9) for t, r in tables[len(early) :] if t == "book_states"} == {("gap", "close_unproven", 8)}
+
+
+def test_a_sound_relay_and_recordings_without_relays_report_nothing(tmp_path):
+    tape = started()
+    at = tape.frame(4, "f1", life(M, 7))
+    for c in ("c1", "c2"):
+        tape.relay(5, at, conn=c)
+        tape.frame(6, c, book(6, 2, []))
+    report, tables, _ = rebuilt(tmp_path / "a", tape)
+    assert "unproven_relays" not in report and set(last_states(tables).values()) == SHUT and not [r for t, r in tables if t == "quarantine"]
+    old = started()
+    for c in ("c1", "c2"):  # 各路自己收到判定，没有转记
+        old.frame(4, c, life(M, 7))
+        old.frame(6, c, book(6, 2, []))
+    report, tables, _ = rebuilt(tmp_path / "b", old)
+    assert "unproven_relays" not in report and set(last_states(tables).values()) == SHUT
 
 
 @pytest.mark.parametrize("answer", ["拒绝", "不答", "断开"])

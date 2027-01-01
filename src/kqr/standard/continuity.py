@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from kqr.core.canonical import fixed, loads
+from kqr.standard.relay import DETERMINATIONS, LIFECYCLE, RELAYED, Audit, pointed
 
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
@@ -129,9 +130,6 @@ def book_difference(local: dict, other: dict) -> list:
     return [[*k, local.get(k, 0), other.get(k, 0)] for k in sorted(local.keys() | other.keys()) if local.get(k, 0) != other.get(k, 0)]
 
 
-DETERMINATIONS = ("determined", "settled")  # 说明市场已有结论的生命周期消息
-
-
 class Continuity:
     """一个逻辑订阅。current 是当前连接，其他连接的帧一律隔离。"""
 
@@ -191,7 +189,7 @@ class Continuity:
                 for name in rec["markets"]:
                     if name in self.checks:
                         self.checks[name]["requested"] += 1
-            elif rec.get("event") == "lifecycle_relayed":
+            elif rec.get("event") == RELAYED:
                 self._relayed(rec)
         elif kind == "ws_frame":
             self._frame(rec)
@@ -291,7 +289,7 @@ class Continuity:
 
     def _elsewhere(self, rec: dict, msg: dict, kind: object, body: dict) -> None:
         """不属于盘口订阅，或订阅标识本身不可读的帧。一律不推进盘口序号，因此它若真的占用了序号，下一帧必然断号。"""
-        if kind == "market_lifecycle_v2":
+        if kind == LIFECYCLE:
             return self._lifecycle(rec, msg, body)
         sid = msg.get("sid")
         if kind in BOOK_FRAMES:
@@ -486,7 +484,7 @@ class Continuity:
         sid, seq = msg.get("sid"), msg.get("seq")
         if not whole(sid) or not whole(seq):
             return True
-        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == "market_lifecycle_v2" and body.get("event_type") in DETERMINATIONS else None
+        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == LIFECYCLE and body.get("event_type") in DETERMINATIONS else None
         first = self.seen.get((sid, seq))
         if self.conflicted is not None:
             if rec["raw_ref"] not in self.conflicted:
@@ -538,12 +536,18 @@ class Continuity:
             self._close(m, rec)
 
     def _relayed(self, rec: dict) -> None:
-        """另一条连接上收到的判定，由录制端转记到本连接。来源帧事后被证实矛盾的，录制端另记一条撤回。获知时刻是转记的时刻，不早于来源帧。"""
-        m, origin = self.markets.get(rec["market_ticker"]), rec["origin"]
-        key = origin["connection_instance_id"], origin["sid"], origin["seq"]
-        if rec["state"] == "withdrawn":
-            self._doubt(rec["market_ticker"], key, rec)
-        elif m:
+        """另一条连接上收到的判定，由录制端转记到本连接。获知时刻是转记的时刻，不早于原帧。
+
+        重建不以转记为证：原帧找不到、不相符或有矛盾的，由核验者列入 conflicted 或把 state 改为 unproven，与矛盾的判定同样处理。
+        """
+        name = rec["market_ticker"]
+        key = pointed(rec["origin"], name)[:3]
+        unproven = rec["state"] == "unproven" or rec["state"] == "said" and self.conflicted is not None and rec["raw_ref"] in self.conflicted
+        if unproven:
+            self._isolate(rec, "relay_unproven")
+        if unproven or rec["state"] == "withdrawn":
+            self._doubt(name, key, rec)
+        elif m := self.markets.get(name):
             self._determined(m, key, rec)
 
     def _close(self, m: _Market, rec: dict) -> None:
@@ -558,7 +562,13 @@ class FrameVerdicts:
     duplicates: set  # 原样重复送达的帧（最早一次除外）
     conflicts: set  # 同键不同内容的全部帧，任何一条都不能单独作证
     affected: set  # 受影响的订阅 (connection_instance_id, sid)
+    unproven: dict  # 不能作证的判定转记 → 原因，见 relay.Audit
     anomalies: list  # 逐帧 (市场或 None, 收到时刻, duplicates 或 conflicts)，按采集顺序
+
+    @property
+    def rejected(self) -> set:
+        """重算各路时不得采信的记录。"""
+        return self.conflicts | self.unproven.keys()
 
 
 def ordered(records):
@@ -607,8 +617,9 @@ def judge_frames(source) -> FrameVerdicts:
     按采集顺序，序号超过该订阅已见最大值的帧不可能与更早的帧同键。所以第一遍只记下序号未增长的键，
     第二遍才收集这些键的全部帧。
     """
-    highest, suspects = {}, set()
+    highest, suspects, audit = {}, set(), Audit()
     for rec in source():
+        audit.saw(rec)
         if (key := _frame_key(rec)) is None:
             continue
         stream, seq = key[:4], key[4]
@@ -621,10 +632,10 @@ def judge_frames(source) -> FrameVerdicts:
         for rec in source():
             if (key := _frame_key(rec)) in suspects:
                 groups.setdefault(key, []).append((rec["raw_sha256"], rec["raw_ref"], _frame_market(rec), rec["received_at_ns"], rec["ingest_seq"]))
-    return group_verdicts(groups)
+    return group_verdicts(groups, audit)
 
 
-def group_verdicts(groups: dict) -> FrameVerdicts:
+def group_verdicts(groups: dict, audit: Audit) -> FrameVerdicts:
     """groups：帧键 → 该键的全部帧 (内容摘要, 引用, 市场, 收到时刻, 采集序号)，按采集顺序。只有一份的键不产生任何结论。"""
     duplicates, conflicts, affected, anomalies = set(), set(), set(), []
     for key, rows in groups.items():
@@ -635,14 +646,14 @@ def group_verdicts(groups: dict) -> FrameVerdicts:
             conflicts |= {r[1] for r in rows}
             affected.add((key[2], key[3]))
         anomalies += [(r[4], r[2], r[3], "duplicates" if same else "conflicts") for r in rows]
-    return FrameVerdicts(duplicates, conflicts, affected, [x[1:] for x in sorted(anomalies, key=lambda x: x[0])])
+    return FrameVerdicts(duplicates, conflicts, affected, audit.unproven(conflicts), [x[1:] for x in sorted(anomalies, key=lambda x: x[0])])
 
 
 def rebuild(records, markets: list[str], start_ns: int, end_ns: int, probe=None) -> tuple[list[dict], Continuity]:
     """由已封记录重算质量区间，这是权威结果。先判定帧冲突，再推进状态。"""
     source = ordered(records)
     verdicts = judge_frames(source)
-    c = Continuity(markets, start_ns, verdicts.conflicts, end_ns)
+    c = Continuity(markets, start_ns, verdicts.rejected, end_ns)
     for rec in source():
         if rec["raw_ref"] not in verdicts.duplicates:
             if probe:
