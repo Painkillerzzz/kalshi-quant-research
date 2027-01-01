@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from kqr.catalog.settlements import SettlementTable
 from kqr.core.canonical import sha256
 from kqr.data import vault
 from kqr.data.store import Dataset
@@ -41,13 +42,13 @@ def results(pages, at, pair, *values, path="/markets", event_ticker=None, settle
 
 
 def frame(pages, at, ticker, seq, value):
-    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 1, "seq": seq, "sending_ts_ms": at // 10**6, "msg": {"market_ticker": ticker, "event_type": "determined", "result": "yes" if value == "1.0000" else "no", "settlement_value": value, "determination_ts": at // 10**9}})
+    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 1, "seq": seq, "sending_ts_ms": at // 10**6, "msg": {"market_ticker": ticker, "event_type": "determined", "result": {"1.0000": "yes", "0.0000": "no"}.get(value, "scalar"), "settlement_value": value, "determination_ts": at // 10**9}})
     return pages.add(at, "ws_frame", raw=raw, raw_sha256=sha256(raw), connection_instance_id="c")
 
 
 def convert(pages, universe):
     rows, states = labels(relevant(pages.rows), ENV, universe)
-    return rows, {k.split("-", 1)[1][7:]: v for k, v in states.items()}
+    return rows, {k.split("-", 1)[1][7:]: v for k, (v, _) in states.items()}
 
 
 def test_单场与赛日取得同一批标签并按截止时刻读取(tmp_path, universe):
@@ -71,11 +72,68 @@ def test_未入样的比赛同样取标签(universe):
     assert any(r.excluded for r in universe["game"]) and set(pairs(universe["game"])) == {A, C, E} and all(len(t) == 2 for t in pairs(universe["game"]).values())
 
 
-@pytest.mark.parametrize("values", [("1.0000", "1.0000"), ("0.0000", "0.0000"), ("0.4600", "1.0000")])
-def test_两个市场的结果不合即整场不写(universe, values):
-    p = results(results(listed(), NIGHT, "AAABBB", *values), NIGHT, "CCCDDD", "0.0000", "1.0000")
+def flip(pages, steps):
+    """steps 为（小时, 队, 支付），依次以帧给出。"""
+    for n, (h, team, value) in enumerate(steps, 1):
+        frame(pages, NIGHT + h * HOUR, f"{A}-{team}", n, value)
+    return pages
+
+
+YES, NO, FAIR = "1.0000", "0.0000", "0.4600"
+REVERSED = [(0, "AAA", YES), (0, "BBB", NO), (1, "AAA", NO), (2, "BBB", YES)]  # 一是一否，都为否，再更正为一否一是
+
+
+@pytest.mark.parametrize("values", [(YES, YES), (NO, NO), (FAIR, YES)])
+def test_首次给出就相冲的自始停用_不影响其余各场(universe, values):
+    p = results(results(listed(), NIGHT, "AAABBB", *values), NIGHT, "CCCDDD", NO, YES)
     rows, states = convert(p, universe["game"])
-    assert {r.event_ticker for r in rows} == {C} and [states[f"AAABBB-{t}"] for t in ("AAA", "BBB")] == ["pair_conflict"] * 2
+    assert [(r.ticker, r.revision, r.result, r.reason) for r in rows if r.event_ticker == A] == [(f"{A}-{t}", 0, None, "pair_conflict") for t in ("AAA", "BBB")]
+    assert sum(r.event_ticker == C and r.result is not None for r in rows) == 2 and [states[f"AAABBB-{t}"] for t in ("AAA", "BBB")] == ["pair_conflict"] * 2
+
+
+def scored(tmp_path, universe, rows, at):
+    """(切分用的可知时刻不晚于 at 的样本, 该截止可评分的标签)，即训练与评分两处的分母。"""
+    root = tmp_path / f"v{len(list(tmp_path.iterdir()))}"
+    write_labels(root, rows)
+    v, ids = Vault(root, universe), [r.sample.sample_id for r in universe if r.selected]
+    return {i for i, t in v.known_at(ids).items() if t is not None and t <= at}, v.scorer(at)(ids)
+
+
+@pytest.mark.parametrize("task", ["game", "slate"])
+@pytest.mark.parametrize("steps", [REVERSED, [(0, "AAA", YES), (0, "BBB", YES), (2, "BBB", NO)], [(0, "AAA", FAIR), (1, "BBB", YES), (2, "BBB", FAIR)]], ids=["更正途中相冲", "首次就相冲", "比例与胜负相冲"])
+def test_冲突期间停用_更正后恢复_截短留存不改变此前的标签与分母(tmp_path, universe, task, steps):
+    rest = lambda p: results(results(p, NIGHT, "CCCDDD", NO, YES), NIGHT, "EEEFFF", YES, NO)  # noqa: E731
+    full, _ = convert(rest(flip(listed(), steps)), universe[task])
+    seen = []
+    for h in range(4):
+        at = NIGHT + h * HOUR
+        cut, _ = convert(type("P", (), {"rows": [r for r in rest(flip(listed(), steps)).rows if r["received_at_ns"] <= at]}), universe[task])
+        assert cut == tuple(r for r in full if r.available_at_ns <= at)
+        got = scored(tmp_path, universe[task], full, at)
+        assert got == scored(tmp_path, universe[task], cut, at)
+        seen.append({x.ticker[-3:]: x.result for labels_ in got[1].values() for x in labels_ if x.ticker.startswith(A)})
+    last = {"AAA": "no", "BBB": "yes"} if steps is REVERSED else {"AAA": "yes", "BBB": "no"} if steps[0][2] == YES else {"AAA": "scalar", "BBB": "scalar"}
+    assert seen == [{"AAA": "yes", "BBB": "no"} if steps is REVERSED else {}, {}, last, last]
+
+
+def test_冲突链上每行的修订号_原因与证据(universe):
+    rows, states = convert(flip(listed(), REVERSED), universe["game"])
+    assert [(r.ticker[-3:], (r.available_at_ns - NIGHT) // HOUR, r.revision, r.result, r.reason) for r in rows] == [
+        (t, h, h, v, None if v else "pair_conflict") for t, chain in (("AAA", ("yes", None, "no")), ("BBB", ("no", None, "yes"))) for h, v in enumerate(chain)
+    ]
+    stop, resumed = rows[1], rows[2]
+    assert stop.evidence_ids == rows[4].evidence_ids and len(set(resumed.evidence_ids) - set(stop.evidence_ids)) == 1 and states["AAABBB-AAA"] == "not_final"
+
+
+def test_停用期间撤回一侧不算消除矛盾_恢复后补齐结算时刻仍是同一修订(universe):
+    p = flip(listed(), [(0, "AAA", YES), (0, "BBB", YES)])
+    results(p, NIGHT + HOUR, "AAABBB", YES, None)
+    assert {r.reason for r in convert(p, universe["game"])[0]} == {"pair_conflict"}
+    flip_back = frame(p, NIGHT + 2 * HOUR, f"{A}-BBB", 3, NO)
+    results(flip_back, NIGHT + 3 * HOUR, "AAABBB", YES, NO)
+    rows, states = convert(flip_back, universe["game"])
+    assert [(r.revision, r.observation, r.result, r.settled_at_ns is not None) for r in rows if r.ticker.endswith("BBB")] == [(0, 0, None, False), (1, 0, "no", False), (1, 1, "no", True)]
+    assert states["AAABBB-AAA"] == states["AAABBB-BBB"] == "usable"
 
 
 def test_只知一侧时不算矛盾也不推断另一侧(universe):
@@ -83,13 +141,48 @@ def test_只知一侧时不算矛盾也不推断另一侧(universe):
     assert [(r.ticker, r.result) for r in rows] == [(f"{A}-AAA", "yes")] and states["AAABBB-BBB"] == "not_settled"
 
 
-def test_更正另立修订_两侧同时更正的照常_先后更正而中途相冲的不写(universe):
-    base = results(listed(), NIGHT, "AAABBB", "1.0000", "0.0000")
-    rows, _ = convert(results(base, NIGHT + HOUR, "AAABBB", "0.0000", "1.0000"), universe["game"])
+def test_两侧同时更正的照常另立修订(universe):
+    rows, _ = convert(results(results(listed(), NIGHT, "AAABBB", YES, NO), NIGHT + HOUR, "AAABBB", NO, YES), universe["game"])
     assert [(r.ticker[-3:], r.revision, r.result) for r in rows] == [("AAA", 0, "yes"), ("AAA", 1, "no"), ("BBB", 0, "no"), ("BBB", 1, "yes")]
-    p = frame(frame(frame(frame(listed(), NIGHT, f"{A}-AAA", 1, "1.0000"), NIGHT, f"{A}-BBB", 2, "0.0000"), NIGHT + HOUR, f"{A}-AAA", 3, "0.0000"), NIGHT + 2 * HOUR, f"{A}-BBB", 4, "1.0000")
+
+
+def test_帧按解析后的类型取_转义写法的更正同样生效(universe):
+    made = []
+    for escape in (False, True):
+        p = flip(listed(), [(0, "AAA", YES), (0, "BBB", NO), (1, "AAA", NO), (1, "BBB", YES)])
+        for r in p.rows[-2:] if escape else ():
+            r["raw"] = r["raw"].replace("market_lifecycle_v2", "market\\u005flifecycle\\u005fv2")
+            r["raw_sha256"] = sha256(r["raw"])
+        made.append(convert(p, universe["game"])[0])
+    assert made[0] == made[1] and [r.result for r in made[1]] == ["yes", "no", "no", "yes"]
+
+
+def other(pages, at, seq, kind, **msg):
+    raw = json.dumps({"type": kind, "sid": 1, "seq": seq, "sending_ts_ms": at // 10**6, "msg": msg})
+    return pages.add(at, "ws_frame", raw=raw, raw_sha256=sha256(raw), connection_instance_id="c")
+
+
+def test_不相干的帧不留_提到类型名称也不算_事件帧留给结算表查撞号(universe):
+    p = flip(listed(), REVERSED[:2])
+    was, n = convert(p, universe["game"]), len(list(relevant(p.rows)))
+    other(p, NIGHT + HOUR, 1, "orderbook_delta", note="market_lifecycle_v2 \u00e9")
+    p.add(NIGHT + HOUR, "ws_frame", raw='"market_lifecycle_v2"', raw_sha256="x", connection_instance_id="c")
+    p.add(NIGHT + HOUR, "ws_frame", raw='{"type": "market_lifecycle_v2"', raw_sha256="y", connection_instance_id="c")
+    assert len(list(relevant(p.rows))) == n and convert(p, universe["game"]) == was
+    other(p, NIGHT + HOUR, 99, "event_lifecycle", event_ticker="SYN-F", series_ticker="SYN")
+    assert len(list(relevant(p.rows))) == n + 1 and convert(p, universe["game"]) == was
+
+
+@pytest.mark.skipif(not hasattr(SettlementTable, "disputed_at"), reason="结算表尚不核对事件帧的帧键，见 #121")
+@pytest.mark.parametrize("event_first", [True, False])
+def test_事件帧与结果帧撞号即停用_与到达先后无关(tmp_path, universe, event_first):
+    p = listed()
+    steps = [lambda at: other(p, at, 1, "event_lifecycle", event_ticker="SYN-F", series_ticker="SYN"), lambda at: frame(p, at, f"{A}-AAA", 1, YES)]
+    for h, step in enumerate(steps if event_first else steps[::-1]):
+        step(NIGHT + h * HOUR)
+    frame(p, NIGHT, f"{A}-BBB", 2, NO)
     rows, states = convert(p, universe["game"])
-    assert rows == () and states["AAABBB-AAA"] == "pair_conflict"
+    assert states["AAABBB-AAA"] in ("not_settled", "conflict") and scored(tmp_path, universe["game"], rows, NIGHT + 9 * HOUR)[1] == {}
 
 
 def test_盘口录制的帧与轻量留存的页合用_重复给出的结果只算一次(universe):
@@ -109,10 +202,37 @@ def test_回补的结果没有可见时刻_只在探索时可用(tmp_path, unive
     assert v.known_at([i]) == {i: None} and v.known_at([i], exploratory=True) == {i: NIGHT + HOUR}
 
 
-def test_事件归属与样本全集不符的整场不写(universe):
-    p = results(Pages(), NIGHT, "AAABBB", "1.0000", "0.0000", event_ticker=C)
+def test_回补不改变正式结果_与前向记录相冲的不写(tmp_path, universe):
+    base, _ = convert(results(listed(), NIGHT, "AAABBB", YES, NO), universe["game"])
+    for values in ((NO, YES), (YES, YES), (YES, NO)):
+        rows, _ = convert(results(results(listed(), NIGHT, "AAABBB", YES, NO), NIGHT + HOUR, "AAABBB", *values, path="/historical/markets"), universe["game"])
+        assert tuple(r for r in rows if r.tier != "V3") == base and scored(tmp_path, universe["game"], rows, 2**62) == scored(tmp_path, universe["game"], base, 2**62)
+    for value, state in ((YES, "backfill_disagrees"), (NO, "usable")):  # 只有一侧有前向记录
+        p = results(frame(listed(), NIGHT, f"{A}-AAA", 1, YES), NIGHT + HOUR, "AAABBB", YES, value, path="/historical/markets")
+        rows, states = convert(p, universe["game"])
+        assert [r.result for r in rows if r.tier != "V3"] == ["yes"] and states["AAABBB-BBB"] == state and scored(tmp_path, universe["game"], rows, 2**62)[1] == {}
+
+
+def test_停用期间回补不得恢复(universe):
+    p = results(flip(listed(), REVERSED[:3]), NIGHT + 2 * HOUR, "AAABBB", NO, YES, path="/historical/markets")
+    rows, _ = convert(p, universe["game"])
+    assert {r.ticker: r.reason for r in rows} == {f"{A}-AAA": "pair_conflict", f"{A}-BBB": "pair_conflict"} and {r.tier for r in rows} == {"V1"}
+
+
+def test_事件归属一开始就与样本全集不符的不写(universe):
+    p = results(Pages(), NIGHT, "AAABBB", YES, NO, event_ticker=C)
     rows, states = convert(p, universe["game"])
     assert rows == () and states["AAABBB-AAA"] == "event_conflict"
+
+
+@pytest.mark.parametrize("task", ["game", "slate"])
+def test_归属后来矛盾的自那时起停用_此前的标签与分母不变(tmp_path, universe, task):
+    p = results(results(results(listed(), NIGHT, "AAABBB", YES, NO), NIGHT, "CCCDDD", NO, YES), NIGHT, "EEEFFF", YES, NO)
+    was, _ = convert(p, universe[task])
+    rows, states = convert(results(p, NIGHT + HOUR, "AAABBB", YES, NO, event_ticker=C), universe[task])
+    assert tuple(r for r in rows if r.available_at_ns <= NIGHT) == was and states["AAABBB-AAA"] == "event_conflict"
+    before, after = (scored(tmp_path, universe[task], rows, NIGHT + h * HOUR) for h in (0, 1))
+    assert before == scored(tmp_path, universe[task], was, NIGHT) and before[0] == after[0] and len(after[1]) == len(before[1]) - 1
 
 
 def test_特征一侧不载入标签模块():
@@ -125,7 +245,7 @@ def test_命令写出标签并报告各市场现状(tmp_path, capsys):
     assert main(["dataset", "--task", "slate", "--synthetic", "--out", data]) == 0
     capsys.readouterr()
     assert main(["labels", "--dataset", data, "--synthetic", "--out", str(out)]) == 0
-    assert json.loads(capsys.readouterr().out) == {"labels": 6, "targets": 0, "markets": {"scalar": 2, "usable": 4}}
+    assert json.loads(capsys.readouterr().out) == {"labels": 6, "targets": 0, "markets": {"scalar": 2, "usable": 4}, "tiers": {"V1": 6}, "games": {"all": 3, "paired": 3, "paired_formal": 3}, "samples": {"selected": 1, "scorable": 1}}
     for bad in (["--synthetic", "--out", str(out)], ["--out", str(tmp_path / "new")], ["--synthetic", "--data-dir", "x", "--out", str(tmp_path / "new")]):
         with pytest.raises(SystemExit):
             main(["labels", "--dataset", data, *bad])
@@ -154,6 +274,23 @@ def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch,
     out = tmp_path / "labels"
     assert main(["labels", "--dataset", str(data), "--data-dir", "light", "--data-dir", "book", "--licenses", str(f), "--out", str(out)]) == code
     assert out.exists() == (not code) and opened == ([] if code else ["light", "book"])
+
+
+@pytest.mark.parametrize("make, games, tiers", [
+    (lambda: results(listed(), NIGHT, "AAABBB", YES, NO), {"all": 3, "paired": 1, "paired_formal": 1}, {"V1": 2}),
+    (lambda: results(listed(), NIGHT, "AAABBB", YES, NO, path="/historical/markets"), {"all": 3, "paired": 1, "paired_formal": 0}, {"V3": 2}),
+    (lambda: results(listed(), NIGHT, "AAABBB", YES, None), {"all": 3, "paired": 0, "paired_formal": 0}, {"V1": 1}),
+    (lambda: flip(listed(), REVERSED[:3]), {"all": 3, "paired": 0, "paired_formal": 0}, {"V1": 2}),
+], ids=["两侧前向", "纯回补", "仅一侧", "冲突未解"])  # fmt: skip
+def test_等级_齐全场数与正式可评分数分列_后者为零即返回三(tmp_path, monkeypatch, capsys, make, games, tiers):
+    data, f, pages = tmp_path / "data", tmp_path / "licenses.json", make()
+    assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
+    f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} for k in ("listing", "lifecycle")}), encoding="utf-8")
+    monkeypatch.setattr("kqr.ingest.segments.SegmentReader", lambda root: type("R", (), {"records": lambda self: iter(pages.rows)})())
+    capsys.readouterr()
+    code = main(["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f), "--out", str(tmp_path / "out")])
+    got = json.loads(capsys.readouterr().out)
+    assert (got["games"], got["tiers"], got["samples"]["scorable"]) == (games, tiers, games["paired_formal"]) and code == (0 if games["paired_formal"] else 3)
 
 
 @pytest.mark.parametrize("stage", ["write_rows", "publish"])

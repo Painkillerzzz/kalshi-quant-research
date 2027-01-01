@@ -149,9 +149,9 @@ def _dataset(a) -> tuple[dict, bool]:
 
 
 def _labels(a) -> tuple[dict, bool]:
-    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征。"""
+    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征。成功即至少一个入样样本可正式评分；只有单侧或只有回补的照写，返回 3。"""
     from kqr.data.store import Dataset
-    from kqr.data.vault import write_labels
+    from kqr.data.vault import Vault, write_labels
     from kqr.ingest.segments import SegmentReader
     from kqr.nba.labels import KINDS, labels, relevant, summary
 
@@ -159,10 +159,12 @@ def _labels(a) -> tuple[dict, bool]:
     allow()  # 先于打开留存
     d = Dataset(a.dataset, licenses=None if a.synthetic else partial(_registered, a.licenses))
     rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
-    made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], d.universe())
+    universe = tuple(d.universe())
+    made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], universe)
     with _staged(a.out, allow) as tmp:
         wrote = write_labels(tmp, made)
-    return {**wrote, "markets": summary(states)}, any(s in ("usable", "scalar") for s in states.values())
+        report = summary(made, states, universe, Vault(tmp, universe).scorer(2**63 - 1))  # 由写出的文件数出，与评分一方读到的相同
+    return {**wrote, **report}, report["samples"]["scorable"] > 0
 
 
 def _build(a) -> tuple[dict, tuple[str, ...]]:
