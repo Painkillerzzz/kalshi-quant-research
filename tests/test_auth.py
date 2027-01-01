@@ -506,7 +506,7 @@ def test_a_directory_that_was_not_kept_is_not_acted_upon(tmp_path, keys, monkeyp
         live.store.full = live.store.draining = False
         await until(lambda: "SYNB" not in live._skipping)
         ex.list(usual, ("SYNB-3", ["SYNB-3-T"], -60, 900))  # 恢复后的变化照常留存并采用
-        await until(lambda: "SYNB-3#a" in live.lanes)
+        await until(lambda: "SYNB-3#a" in live._recorders and live._recorders["SYNB-3#a"]._recovered)
 
     rows = list(SegmentReader(live_run(tmp_path, keys, ex, steps, copies=1)).records())
     skipped = [r for r in rows if r.get("event") == "discovery_skipped" and r["series"] == "SYNB"]
