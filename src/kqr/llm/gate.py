@@ -27,15 +27,15 @@ class Gate:
         self.backoff_ns, self.lock, self.seen, self.generator = backoff_ns, threading.Lock(), {}, None
 
     def predict(self, request: GenerationRequest) -> GenerationResult:
-        """同一逻辑标识只执行一次，重复提交得到同一个结果，不会多出一票。"""
+        """同一逻辑标识只执行一次，原样重投得到同一个结果，不会多出一票。发出时刻不同的拒绝：旧结果对晚发的请求来说太早。"""
         with self.lock:
             old = self.seen.get(request.request_id)
             if old is None:
                 future = Future()
-                self.seen[request.request_id] = (request.digest(), future)
+                self.seen[request.request_id] = (request, future)
         if old is not None:
-            if old[0] != request.digest():
-                raise ValueError("同一逻辑标识用于不同的请求")
+            if old[0] != request:
+                raise ValueError("同一逻辑标识只能重投完全相同的请求，内容或发出时刻不同的须另用标识")
             return old[1].result()
         try:
             result = self._run(request)

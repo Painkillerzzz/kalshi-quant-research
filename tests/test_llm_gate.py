@@ -407,6 +407,50 @@ def test_price_rounds_up_and_must_be_positive():
         Price(0, 1)
 
 
+@pytest.mark.parametrize("issued", [99, 101, 190])
+def test_resubmission_at_another_time_is_refused_not_answered_early(issued):
+    """晚发的请求若拿到早先的结果，答案会早于它自己的发出时刻。"""
+    b = Bench(answer(), answer())
+    first = b.request(deadline_ns=200)
+    assert b.gate.predict(first).status == "ok"
+    with pytest.raises(ValueError, match="同一逻辑标识"):
+        b.gate.predict(replace(first, issued_at_ns=issued, decision_time_ns=min(issued, 100)))
+    assert b.gate.predict(replace(first)).available_at_ns < 190 and len(b.seen) == 1 == b.budget.total.requests
+
+
+def test_resubmission_while_the_first_is_still_running():
+    started, release = threading.Event(), threading.Event()
+
+    def respond(request):
+        started.set()
+        assert release.wait(5)
+        return answer()
+
+    b = Bench(generators={"synthetic": lambda: Scripted(respond, Clock())})
+    asked = b.request()
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(b.gate.predict, asked)
+        assert started.wait(5)
+        again = pool.submit(b.gate.predict, asked)
+        try:
+            with pytest.raises(ValueError, match="同一逻辑标识"):
+                b.gate.predict(replace(asked, issued_at_ns=150))
+        finally:
+            release.set()
+        assert first.result(5) is again.result(5)
+    assert b.budget.total.requests == 1 and len(b.audit("send")) == 1
+
+
+def test_resubmitted_tool_loop_runs_and_charges_once():
+    b = Bench(call(), answer("F1"))
+    asked = b.request(tools=(FORECAST.spec,))
+    first = b.gate.predict(asked)
+    assert b.gate.predict(replace(asked)) is first and first.attempts == 2
+    with pytest.raises(ValueError, match="同一逻辑标识"):
+        b.gate.predict(replace(asked, issued_at_ns=190))
+    assert (len(b.seen), b.budget.total.requests, len(b.audit("tool")), len(b.audit("result"))) == (2, 2, 1, 1)
+
+
 # ---- 审计与回放
 
 
@@ -441,6 +485,7 @@ def test_replaying_a_paid_answer_does_not_charge_again():
     b.gate.generators = {"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())}
     r = b.ask(model=paid)
     assert (r.status, r.usage.total, r.attempts) == ("ok", 10, 1)
+    assert r.cost_microusd == 10  # 仍是原调用的费用，不因回放变成免费
     assert b.budget.reserve("s", 1, 1, 1) == "experiment_cost" and b.budget.total.cost_microusd == 0
 
 
