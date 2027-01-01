@@ -22,7 +22,7 @@ if all(HAVE.values()):
     from kqr.learn.sequences import Collator, SeriesPrep, Take
     from kqr.learn.tabular import TabularPrep
     from kqr.learn.torchdata import SliceDataset
-    from kqr.learn.training import Scope
+    from kqr.learn.training import Scope, Targets
 
 H = 3600 * 10**9
 
@@ -113,6 +113,21 @@ def test_buffer_is_a_real_upper_bound(built):
     assert ds.config() == {"batch_size": 3, "columnar": True, "shuffle_seed": 1, "buffer": 7, "segment": 6, "shard": [0, 1]}
     with pytest.raises(ValueError, match="buffer"):
         next(stream(d, join, batch_size=8, sample_ids=scope.ids, shuffle=(1, scope), buffer=7))
+
+
+@pytest.mark.parametrize("which", ["static", "series", "both"])
+def test_column_training_refuses_preprocessors_of_another_fold(built, which):
+    d, rows, half, scope = built
+    join, later = next(joins(d, half, scope)), Scope(1, rows[-1].sample.decision_time_ns + 1, frozenset(s.sample.sample_id for s in rows))
+    other = next(joins(d, rows, later))
+    mixed = Collator(join.static if which == "series" else other.static, join.series if which == "static" else other.series)
+    targets = Targets.of(scope, dict.fromkeys(scope.ids, 1), half)
+    for how in ({"targets": targets}, {"targets": targets, "shuffle": (1, scope)}, {"sample_ids": scope.ids, "shuffle": (1, scope)}):
+        with pytest.raises(ValueError, match="训练范围"):
+            next(iter(SliceDataset(d, mixed, batch_size=3, columnar=True, **how)))
+    with pytest.raises(ValueError, match="训练范围"):
+        next(stream(d, mixed, batch_size=3, sample_ids=scope.ids, shuffle=(1, scope)))
+    assert next(iter(SliceDataset(d, join, batch_size=3, columnar=True, targets=targets)))["y"].tolist() == [1, 1, 1]
 
 
 def test_shuffled_shards_cover_every_sample_once(built):

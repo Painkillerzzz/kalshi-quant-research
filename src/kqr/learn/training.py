@@ -35,6 +35,12 @@ def for_training(access) -> None:
         raise PermissionError(f"训练须以训练用途打开数据集（use=\"training\"），现为 {use}")
 
 
+def same_scope(scope_sha256: str, parts: Mapping[str, str | None]) -> None:
+    """预处理器、目标与模型须出自同一训练范围。只读本轮样本还不够，别的轮次的均值、填充值与词表同样会带入未来信息。"""
+    if other := sorted(name for name, sha in parts.items() if sha != scope_sha256):
+        raise ValueError(f"{other} 的训练范围与本轮不符，或没有记录")
+
+
 def still_allowed(access) -> None:
     """缓冲里的样本交出之前再核对一次现行许可。没有许可登记的内存数据不核对。"""
     if ask := getattr(access, "allowed", None):
@@ -79,6 +85,7 @@ class Targets:
     weight: np.ndarray
     without_target: tuple[str, ...]
     digest: str
+    scope_sha256: str
 
     @classmethod
     def of(cls, scope: Scope, values: Mapping[str, int | float], slices: Iterable[Slice]) -> "Targets":
@@ -90,7 +97,7 @@ class Targets:
             raise ValueError(f"{len(unknown)} 个目标没有对应的样本")
         ids = tuple(sorted(values))
         y = np.array([values[i] for i in ids])
-        return cls(ids, y, group_weights([groups[i] for i in ids]), tuple(sorted(groups.keys() - values.keys())), digest(plain([[i, values[i]] for i in ids])))
+        return cls(ids, y, group_weights([groups[i] for i in ids]), tuple(sorted(groups.keys() - values.keys())), digest(plain([[i, values[i]] for i in ids])), scope.digest())
 
     def lookup(self) -> dict[str, tuple[int | float, float]]:
         return {i: (y, w) for i, y, w in zip(self.ids, self.y.tolist(), self.weight.tolist(), strict=True)}

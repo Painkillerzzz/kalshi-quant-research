@@ -14,6 +14,8 @@ if HAVE["numpy"] and HAVE["torch"]:
 
     ROWS = [piece(i, gap=i, venue="ab"[i % 2], steps=[step(T0 + i * H - k * H, (i, 5, None, None, i + k, 5, None, None)) for k in range(i % 5, 0, -1)]) for i in range(60)]
     SCOPE = Scope(0, T0 + 40 * H, frozenset(ids(ROWS[:40])))
+    LATER = [*ROWS[:40], *(piece(i, gap=10**12, venue="zz", steps=[step(T0 + i * H, (10**9, 5, None, None, 10**9, 5, None, None))]) for i in range(40, 60))]
+    NEXT = Scope(1, T0 + 60 * H, frozenset(ids(LATER)))
     ACCESS = Memory(BOTH, tuple(ROWS))
     JOIN = Collator(TabularPrep.fit(BOTH, ROWS[:40], SCOPE), SeriesPrep.fit(BOTH, ROWS[:40], SCOPE))
     TARGETS = Targets.of(SCOPE, {i: k % 2 for k, i in enumerate(ids(ROWS[:39]))}, ROWS)
@@ -64,6 +66,19 @@ def test_epochs_reshuffle_repeatably():
 def test_shuffle_outside_training_is_refused():
     with pytest.raises(ValueError, match="训练段"):
         read(shuffle=(1, SCOPE))
+
+
+@pytest.mark.parametrize("which", ["static", "series", "both"])
+def test_training_refuses_preprocessors_fitted_on_a_later_fold(which):
+    """样本与目标都取自本轮，均值、填充值与词表却来自含极值的后一轮。"""
+    static, series = TabularPrep.fit(BOTH, LATER, NEXT), SeriesPrep.fit(BOTH, LATER, NEXT)
+    join = Collator(JOIN.static if which == "series" else static, JOIN.series if which == "static" else series)
+    for how in ({"targets": TARGETS}, {"targets": TARGETS, "shuffle": (1, SCOPE)}, {"sample_ids": SCOPE.ids, "shuffle": (1, SCOPE)}):
+        with pytest.raises(ValueError, match="训练范围"):
+            next(iter(SliceDataset(ACCESS, join, batch_size=8, **how)))
+    with pytest.raises(ValueError, match="训练范围"):  # 目标与打乱各取一轮
+        next(iter(SliceDataset(ACCESS, JOIN, batch_size=8, targets=TARGETS, shuffle=(1, NEXT))))
+    assert len(list(SliceDataset(ACCESS, JOIN, batch_size=8))) == 8  # 推理仍可用本轮预处理器处理留出样本
 
 
 def test_weights_survive_as_plain_arrays():

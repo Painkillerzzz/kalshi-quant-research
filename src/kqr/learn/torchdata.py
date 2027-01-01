@@ -38,6 +38,7 @@ class SliceDataset(IterableDataset):
         self.access, self.collate, self.batch_size, self.shuffle, self.shard, self.buffer = access, collate, batch_size, shuffle, shard, buffer
         self.columnar = columnar  # 为真时按列读取，access 须有 batches；批次内容相同，打乱的次序不同
         self.sample_ids = sample_ids if targets is None else frozenset(targets.ids if sample_ids is None else set(targets.ids) & set(sample_ids))
+        self.scopes = {s for s in (targets and targets.scope_sha256, shuffle and shuffle[1].digest()) if s}
         self.targets, self.epoch = targets and targets.lookup(), 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -56,6 +57,8 @@ class SliceDataset(IterableDataset):
     def __iter__(self) -> Iterator[dict]:
         if self.targets is not None:
             for_training(self.access)
+        for scope in self.scopes:  # 训练时，目标、打乱范围与两个预处理器须出自同一轮
+            self.collate.fitted_on(scope)
         info = get_worker_info()
         k, n = (info.id, info.num_workers) if info else (0, 1)
         shuffle = self.shuffle and (self.shuffle[0] * 1_000_003 + self.epoch, self.shuffle[1])

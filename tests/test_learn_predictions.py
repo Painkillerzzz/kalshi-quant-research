@@ -20,10 +20,11 @@ NOW = T0 + 99 * H
 def artifact(**kw):
     base = dict(
         model_id="unit-linear", output="settlement", states=("yes", "no"), unit="", feature_version=TABLE.feature_version, fold=0, cutoff_ns=T0, scope_sha256="f" * 64, training_digest="t" * 64,
-        training_samples=3, snapshot_id="snap", seed=7, config={"l2": 0.001}, preps={"static": {"style": "linear"}}, arrays={"w": np.arange(4.0).reshape(2, 2)}, code="abc", environment={"numpy": "x"},
+        training_samples=3, snapshot_id="snap", seed=7, config={"l2": 0.001}, arrays={"w": np.arange(4.0).reshape(2, 2)}, code="abc", environment={"numpy": "x"},
         ready_at_ns=T0, exploratory=False,
     )  # fmt: skip
-    return Artifact(**base | kw)
+    row = base | kw
+    return Artifact(**{"preps": {"static": {"style": "linear", "scope_sha256": row["scope_sha256"]}}} | row)
 
 
 def terms(i):
@@ -93,6 +94,12 @@ def test_artifact_refuses_objects_and_impossible_times():
         artifact(arrays={"w": np.array([{}], dtype=object)})
     with pytest.raises(ValueError, match="截止"):
         artifact(ready_at_ns=T0 - 1)
+
+
+def test_artifact_refuses_preprocessors_fitted_on_another_scope():
+    for preps in ({"static": {"scope_sha256": "b" * 64}}, {"static": {"scope_sha256": "f" * 64}, "series": {"scope_sha256": "b" * 64}}, {"static": {"style": "linear"}}):
+        with pytest.raises(ValueError, match="训练范围"):
+            artifact(preps=preps)
 
 
 # ---- 写回 ----
@@ -333,7 +340,7 @@ def test_stacking_checks_folds_against_the_frozen_split():
 def test_stacking_checks_what_the_model_was_trained_on():
     samples, splits, base = oof()
     for change, message in (({"scope_sha256": "0" * 64}, "训练名单"), ({"snapshot_id": "revised"}, "快照")):
-        models = {k: replace(a, **change) for k, a in base.artifacts.items()}
+        models = {k: replace(a, **change, preps={"static": {"scope_sha256": change.get("scope_sha256", a.scope_sha256)}}) for k, a in base.artifacts.items()}
         given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
         with pytest.raises(ValueError, match=message):
             stacked(samples, splits, replace(base, rows=given, artifacts=models))
@@ -400,6 +407,25 @@ def test_exploratory_or_unknown_training_cannot_serve_formal_samples():
         assert checked(given[:2], loose[:2], model=models[0]) == given[:2]
 
 
+def test_import_checks_the_fold_against_the_registered_model():
+    samples, splits, base = oof()
+    first, second = base.rows[:2]
+    for model in (base.artifacts[0], registered(base.artifacts[0], exploratory=False, basis="按发出的训练数据登记")):
+        assert checked([first, second], samples[:2], model=model) == [first, second]
+        with pytest.raises(ValueError, match="折"):
+            checked([replace(first, fold=1), second], samples[:2], model=model)
+        assert checked([second], samples[:2], model=model)[0].fold is None  # 系统补的缺答行没有折号
+        late = [replace(r, mode="offline", fold=None) for r in (first, second)]
+        assert checked(late, samples[:2], model=model) == late
+
+
+def test_generation_cannot_precede_the_training_cutoff():
+    """自报更早的就绪时刻不能代替截止检查。"""
+    samples, (r, q) = made()
+    with pytest.raises(ValueError, match="生成时间"):
+        checked([replace(r, model_ready_at_ns=T0 - 9, generated_at_ns=T0 - 5), q], samples)
+
+
 def test_import_checks_the_registered_model():
     samples, given = made()
     for change in ({"model_id": "other"}, {"seed": 8}, {"cutoff_ns": T0 - 1}):
@@ -460,7 +486,7 @@ def test_numeric_rows_must_use_the_registered_unit():
         with pytest.raises(ValueError, match="单位"):
             checked(wrong, [s], output="daily_high", outcomes=None, model=model)
     split = Split(Scope(0, T0, frozenset(["old"])), frozenset([s.sample.sample_id]), {s.sample.sample_id: s.group_id, "old": "g"})
-    c = replace(celsius, scope_sha256=split.scope.digest())
+    c = artifact(output="daily_high", states=(), unit="degC", scope_sha256=split.scope.digest())
     r = replace(given[0], model_version=c.version, mode="out_of_fold", fold=0)
     with pytest.raises(ValueError, match="单位"):
         stack([Base([r], [ask(s)], "daily_high", ("value",), None, {0: c}, unit="degF")], [s], universe=[listed(s)], features=TABLE, splits=[split])

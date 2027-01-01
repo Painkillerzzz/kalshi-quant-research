@@ -108,6 +108,7 @@ def stream(
     if sample_ids is None or set(sample_ids) - shuffle[1].ids:
         raise ValueError("只有训练段内部可以打乱")
     for_training(access)
+    join.fitted_on(shuffle[1].digest())
     rng = np.random.default_rng([shuffle[0], *shard])
     for b in access.batches(segment(batch_size, buffer), sample_ids=sample_ids, shard=shard):
         whole = collate(join, b, version)

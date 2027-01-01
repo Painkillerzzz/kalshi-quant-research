@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import MISSING, DataAccess, FeatureSet, Sequence, Slice
 from kqr.learn.tabular import TabularBatch, TabularPrep
-from kqr.learn.training import Scope, for_training, still_allowed, plain
+from kqr.learn.training import Scope, for_training, plain, same_scope, still_allowed
 
 CODES = ("padding", "observed", *MISSING)  # code 数组的取值
 
@@ -187,6 +187,10 @@ class Collator:
 
     static: TabularPrep
     series: SeriesPrep
+
+    def fitted_on(self, scope_sha256: str) -> None:
+        """训练前核对。推理不必，留出样本本来就用本轮的预处理器处理。"""
+        same_scope(scope_sha256, {"表格预处理器": self.static.scope_sha256, "序列预处理器": self.series.scope_sha256})
 
     def __call__(self, slices: Rows[Slice]) -> ModelBatch:
         x = self.static.transform(slices)

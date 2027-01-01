@@ -127,7 +127,9 @@ def check(
             _contract(model, output, tuple(name for name, _ in outcomes(s)) if outcomes else (), model.unit if r.abstained is not None else r.unit)
         if r.mode == "forward" and (model is None or model.ready_at_ns is None or r.model_ready_at_ns != model.ready_at_ns):
             raise ValueError(f"{who} 自报的就绪时刻没有登记可核对，或与登记的不同，不能标为前向预测")
-        if not (r.model_ready_at_ns or r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
+        if model and r.fold is not None and r.fold != model.fold:
+            raise ValueError(f"{who} 标为第 {r.fold} 折，登记的模型是第 {model.fold} 折")
+        if not max(r.model_ready_at_ns or r.train_cutoff_ns, r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
             raise ValueError(f"{who} 的生成时间自相矛盾")
         out.append(r)
     return out
