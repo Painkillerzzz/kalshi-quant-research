@@ -7,15 +7,17 @@ from pathlib import Path
 
 import pytest
 
+from kqr.core.canonical import sha256
 from kqr.models.interface import Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
-from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Experiment, Trial
+from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Experiment, Trial, evidence_names
 from kqr.research.forecast import compare, score
-from kqr.research.registry import Registry
+from kqr.research.registry import Registry, Scored
 from kqr.research.splits import assign, folds
 from kqr.research.trading import EquityPoint, PositionOutcome, TradingRun, evaluate, metrics, text
 from kqr.research.verdict import judge
 
 ROWS = json.loads((Path(__file__).resolve().parents[1] / "research/examples/experiments.synthetic.json").read_text(encoding="utf-8"))
+PROOF = {n: sha256(n) for n in evidence_names(Experiment.from_dict(ROWS["experiments"][0]), BASE)}
 H = 3_600 * 10**9
 D = 24 * H
 
@@ -79,7 +81,7 @@ def ledger(e, mean, seed, days=400):
 @pytest.mark.parametrize("edge, outcome", [(2.0, "meets_criteria"), (0.0, "not_met")])
 def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path, edge, outcome):
     row = copy.deepcopy(ROWS["experiments"][0])
-    row["criteria"] = [c for c in row["criteria"] if c["metric"] != "brier_minus_market_mid"] + [{"metric": "net_total_e6", "op": "lt", "threshold": "-1000000000", "effect": "reject", "scenario": "base"}]
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] not in ("brier_minus_market_mid", "coverage")] + [{"metric": "net_total_e6", "op": "lt", "threshold": "-1000000000", "effect": "reject", "scenario": "base"}]
     e = Experiment.from_dict(row)
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as reg:
         reg.register(e)
@@ -88,11 +90,11 @@ def test_trading_line_reaches_the_known_verdict_through_the_blind_seal(tmp_path,
             effect = {BASE: 1.0, **dict.fromkeys(SINGLE_STRESS, 0.8), JOINT_STRESS: 0.6}
             return {s: metrics(evaluate(ledger(e, edge * k, seed), e.resampling, alpha=float(e.power.alpha), attempts=attempts, max_participation=e.costs.max_participation)) for s, k in effect.items()}
 
-        common = {k: ROWS["trials"][0][k] for k in ("params", "seed", "code_commit", "run_manifest_digest")} | {"experiment_id": e.experiment_id, "scenario": BASE}
+        common = {k: ROWS["trials"][0][k] for k in ("params", "seed", "code_commit", "run_manifest_digest", "protocol_digest")} | {"experiment_id": e.experiment_id}
         found = results(1, reg.multiplicity(e.family_id))
-        for f in folds(e.split):
-            n = reg.begin(Trial(**common, phase="test", fold=f.index, status="started"))
-            reg.finish(n, Trial(**common, phase="test", fold=f.index, status="completed", ledger_digest="synthetic-1", metrics=found[BASE]))
-        verdict = reg.blind(Trial(**common, phase="blind", fold=None, status="started"), lambda terms: results(2, terms.attempts))
+        for f, s in [(f, s) for f in folds(e.split) for s in found]:
+            n = reg.begin(Trial(**common, scenario=s, phase="test", fold=f.index, status="started"))
+            reg.finish(n, Trial(**common, scenario=s, phase="test", fold=f.index, status="completed", ledger_digest=PROOF["ledger_digest"], evidence=PROOF, metrics=found[s]))
+        verdict = reg.blind(Trial(**common, scenario=BASE, phase="blind", fold=None, status="started"), lambda terms: {s: Scored(m, PROOF) for s, m in results(2, terms.attempts).items()})
         assert verdict.outcome == outcome
         reg.verify()

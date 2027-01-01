@@ -12,11 +12,11 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.research.experiment import BASE, Experiment, Trial
+from kqr.research.experiment import BASE, Experiment, Trial, missing_evidence, required_scenarios
 from kqr.research.splits import folds
 from kqr.research.verdict import Terms, Verdict, judge, terms
 
@@ -27,11 +27,19 @@ CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAI
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 """
 DAY = 86_400 * 10**9
-OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "metrics": None, "failure": None}
+OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "evidence": None, "metrics": None, "failure": None}
 
 
 class BlindRefused(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class Scored:
+    """盲测一个情景的结果。`evidence` 为 evidence_names 所列的摘要，与指标一同封存，不对外返回。"""
+
+    metrics: Mapping[str, str]
+    evidence: Mapping[str, str]
 
 
 class Registry:
@@ -92,9 +100,9 @@ class Registry:
             self._append("finish", str(attempt), trial.as_dict())
 
     def attempts(self, family_id: str) -> int:
-        """族内实际试过多少种配置。换种子、换代码都算新的一次，轮次与压力情景不另算。"""
+        """族内实际试过多少种配置。换种子、换代码、换评估口径都算新的一次，轮次与压力情景不另算。"""
         ids = {e.experiment_id for e in self._family(family_id)}
-        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
+        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"], t["protocol_digest"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
 
     def multiplicity(self, family_id: str) -> int:
         """多重检验校正用的次数：实际尝试与登记网格总数取大。"""
@@ -102,8 +110,9 @@ class Registry:
 
     # ---- 盲测 ----
 
-    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, Mapping[str, str]]]) -> Verdict:
-        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → 指标 → 十进制文本。
+    def blind(self, trial: Trial, evaluate: Callable[[Terms], Mapping[str, "Scored"]]) -> Verdict:
+        """evaluate 在此函数记下“已使用”之后才被调用，应由它读取盲测数据，按给定次数校正，返回 情景 → Scored。
+        证据与指标一同封存；缺证据的情景视为没有证据，不能晋级，否决标准仍然有效。
 
         校正次数与所需块数在开封的同一事务中按研究族全部尝试算定并写入日志，之后不再变化。
         """
@@ -111,10 +120,7 @@ class Registry:
             raise BlindRefused("阶段须为盲测")
         with self._write():
             e = self._checked(trial)
-            done = {t["fold"] for t in self._bodies("finish") if t["status"] == "completed" and t["phase"] == "test" and t["scenario"] == BASE
-                    and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit"))}  # fmt: skip
-            if done != {f.index for f in folds(e.split)}:
-                raise BlindRefused("同一参数、种子与代码须先完成全部轮次的测试")
+            tests = self._test_batch(e, trial)
             prior = 0
             for used in map(self.experiment, (b["trial"]["experiment_id"] for b in self._bodies("blind_open"))):
                 if used.split.blind_start_ns < e.split.blind_end_ns and e.split.blind_start_ns < used.split.blind_end_ns:
@@ -125,13 +131,15 @@ class Registry:
             days = (e.split.blind_end_ns - e.split.blind_start_ns) // DAY
             if fixed.required_blocks is not None and days < fixed.required_blocks:
                 raise BlindRefused(f"盲测段只有 {days} 天，少于所需的 {fixed.required_blocks} 块，开封必然证据不足；本次机会未使用")
-            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed)})
+            attempt = self._append("blind_open", trial.experiment_id, {"trial": trial.as_dict(), "terms": asdict(fixed), "tests": tests})
         # 异常信息可能带有数字，因此只写入封存文件，也不挂在抛出的异常上
         verdict, record = None, {}
         try:
-            metrics = {s: dict(m) for s, m in evaluate(fixed).items()}
-            record = {"metrics": metrics}
-            verdict = replace(judge(e, metrics, attempts=fixed.attempts), prior_blind_uses=prior)
+            scored = dict(evaluate(fixed))
+            metrics = {s: dict(x.metrics) for s, x in scored.items()}
+            evidence = {s: dict(x.evidence) for s, x in scored.items()}
+            record = {"metrics": metrics, "evidence": evidence}
+            verdict = replace(_with_evidence(e, judge(e, metrics, attempts=fixed.attempts), evidence), prior_blind_uses=prior)
         except Exception as err:  # noqa: BLE001
             record["error"] = f"{type(err).__name__}: {err}"
         seal = self._seal(attempt, record)
@@ -178,6 +186,30 @@ class Registry:
         trial.check(e)
         return e
 
+    def _test_batch(self, e: Experiment, trial: Trial) -> list[int]:
+        """最近一批测试的运行编号。一批从第一轮的基准情景开始，每个必跑单元恰好一次且都已完成。
+
+        只看最近一批：重跑后失败、未结束或只重跑一部分，都不能由更早的完成补齐，须整批重来。
+        """
+        same = [(seq, t) for seq, t in self._numbered("begin") if t["phase"] == "test" and all(t[k] == getattr(trial, k) for k in ("experiment_id", "params", "seed", "code_commit", "protocol_digest"))]
+        units = [(f.index, s) for f in folds(e.split) for s in required_scenarios(e)]
+        batch: list[tuple[int, tuple[int, str]]] = []
+        for seq, t in same:
+            unit = t["fold"], t["scenario"]
+            if unit == units[0]:
+                batch = []
+            if unit in units:
+                batch.append((seq, unit))
+        completed = {seq for seq, _ in batch if (r := self._get("finish", str(seq))) and r["status"] == "completed"}
+        for unit in units:
+            runs = [seq for seq, u in batch if u == unit]
+            if len(runs) != 1 or runs[0] not in completed:
+                raise BlindRefused(f"同一参数、种子、代码与评估口径的最近一批测试须含全部轮次与必跑情景，各恰好一次且已完成；第 {unit[0]} 轮 {unit[1]} 不符。须从头完整重跑，本次机会未使用")
+        return [seq for seq, _ in batch]
+
+    def _numbered(self, kind: str) -> list[tuple[int, dict]]:
+        return [(r[0], json.loads(r[1])) for r in self._db.execute("SELECT seq, body FROM log WHERE kind=? ORDER BY seq", (kind,))]
+
     def _family(self, family_id: str) -> list[Experiment]:
         return [Experiment.from_dict(b) for b in self._bodies("experiment") if b["family_id"] == family_id]
 
@@ -209,6 +241,14 @@ class _Transaction:
 
     def __exit__(self, kind, *_):
         self._db.execute("ROLLBACK" if kind else "COMMIT")
+
+
+def _with_evidence(e: Experiment, verdict: Verdict, evidence: Mapping[str, Mapping[str, str]]) -> Verdict:
+    missing = tuple(f"{n}@{s}" for s in required_scenarios(e) for n in missing_evidence(e, s, evidence.get(s, {})))
+    if not missing:
+        return verdict
+    rejected = verdict.outcome == "rejected"
+    return replace(verdict, outcome="rejected" if rejected else "insufficient_evidence", missing=(*verdict.missing, *missing))
 
 
 def _chain(prev: str, seq: int, kind: str, key: str, body: str, at_ns: int) -> str:

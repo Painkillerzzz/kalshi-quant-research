@@ -22,7 +22,7 @@ from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
-from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
+from kqr.research.trading import DAY, EquityPoint, FillPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import InvalidBook, check_book
 from kqr.sim.venue import OrderRecord, SimVenue
@@ -71,6 +71,7 @@ def export_run(
     valuations: list[Valuation] = []
     reserves: dict[str, tuple[Reserve, Result]] = {}
     fills: dict[str, list[FillBooking]] = defaultdict(list)
+    booked_fills: list[FillPoint] = []
     issues: set[str] = set()
 
     fee_evidence: list[dict] = []
@@ -141,6 +142,7 @@ def export_run(
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
         elif isinstance(fact, FillBooking) and result.status == "applied":
             fills[fact.fill.intent_id].append(fact)
+            booked_fills.append(FillPoint(at, fact.fill.ticker, fact.fill.count_e2))
             _same_rate(fee_rates, fact.fee)
             known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
             # 生效终点可能后来才公布，不参与比较
@@ -174,7 +176,7 @@ def export_run(
     }  # fmt: skip
     return TradingRun(
         ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
-        (*ledger.certification_issues(), *sorted(issues)),
+        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills),
     )  # fmt: skip
 
 
@@ -300,7 +302,8 @@ class _Market:
     def at(self, at_ns: int) -> tuple[Event | None, Kind]:
         """当时已送达的最新盘口与市场状态。不同流的状态只在时间上确有先后时才取代，先后不清的按停市或收盘计，与流名无关。"""
         latest = [e for rows in self._status if (e := _latest(rows, at_ns))]
-        standing = {e.kind for e in latest if not any(x.exchange_at_ns is not None and x.exchange_at_ns >= _happened_before(e) for x in latest if x is not e)}
+        newest = max((e.exchange_at_ns for e in latest if e.exchange_at_ns is not None), default=None)
+        standing = {e.kind for e in latest if newest is None or newest < _happened_before(e)}  # 有来源时间的事件自身总早于自己的上界
         return _latest(self._book, at_ns), next((k for k in (Kind.MARKET_CLOSE, Kind.MARKET_HALT) if k in standing), Kind.MARKET_OPEN)
 
 
