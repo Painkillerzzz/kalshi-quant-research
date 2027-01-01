@@ -21,6 +21,7 @@ from kqr.build import build
 from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
 from kqr.ledger.fees import terms_from_version
+from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Decision
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig
@@ -287,6 +288,86 @@ def test_an_order_in_a_market_that_never_had_a_book_voids_the_run(registry, stor
         go(desk(registry, Lab(store(tape(skip=lambda n, d: d == 8)))))
 
 
+def planned(edit):
+    """改写下单计划：edit 收到 (世界, 原有意图)，写入新的计划。"""
+    def change(setup, parts):
+        w = parts["world"]
+        before, w.plan = [x for xs in w.plan.values() for x in xs], {}
+        edit(w, before)
+        if setup.role != NO_TRADE:
+            parts["strategy"] = Reader(w.plan, range(setup.start_ns, setup.decision_end_ns, setup.step_ns), setup.fit_cutoff_ns)
+    return change
+
+
+@planned
+def no_orders(w, before):
+    pass
+
+
+def usable(hours):
+    """偶数日的市场 M 只在 `hours` 里有可用的定义。每轮两天，恰有一天如此。"""
+    def edit(t, r):
+        d, h = t // D, t % D // H
+        return replace(r, members=(member(f"M{d}", f"EV-M{d}", d * D + 12 * H, "needs_mapping" if d % 2 == PARITY and h not in hours else None),))
+    return Listing(edit)
+
+
+PARITY = 1  # 首轮测试段自奇数日开始
+
+
+@pytest.mark.parametrize("book, hours", [
+    (1, [0]),  # 定义只在零时可用，盘口自 1 时才有：从无一次同时合格
+    (13, range(24)),  # 收盘之后才有盘口
+    (1, [0, 1]),  # 1 时同时合格，2 时下单时定义已不可用
+], ids=["错开", "收盘后", "下单时不可用"])  # fmt: skip
+def test_an_order_needs_a_usable_definition_and_a_book_at_the_same_decisions(registry, store, book, hours):
+    """G5-EVAL-150-03：整次拒收并留下失败；没有下单的，照常留在分母。"""
+    books, e = store(tape(at=lambda n, d: book if d % 2 == PARITY else 1)), gated("0.4")
+    with pytest.raises(Unverified, match="目标市场之内|可用的定义"):
+        go(desk(registry, Lab(books), e=e, listing=usable(hours)))
+    assert [r["status"] for r in registry._bodies("finish")] == ["failed"]
+    m = go(desk(registry, Lab(books, change=no_orders), e=e, listing=usable(hours)))[0].metrics
+    never = len(hours) != 2
+    assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "11" if never else "12", str(int(never)))
+
+
+def test_a_window_without_one_valid_decision_is_a_sample_of_nothing(registry, store):
+    """全程没有盘口也没有下单：覆盖率为零，由门槛否决，不是运行失败。"""
+    books, e = store(tape(("M", "Z"), skip=lambda n, d: n == "M")), gated()
+    out = go(desk(registry, Lab(books, change=no_orders), e=e))
+    assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:missing_markets"]) == ("24", "2") and rejected(e, out)
+
+
+def test_a_window_without_one_usable_definition_is_a_sample_of_nothing(registry, store):
+    listing, e = catalog(("M",), lambda n, d: "needs_mapping"), gated()
+    out = go(desk(registry, Lab(store(tape()), change=no_orders), e=e, listing=listing))
+    assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:unusable"]) == ("24", "24") and rejected(e, out)
+    with pytest.raises(Unverified, match="目标市场之内"):
+        go(desk(registry, Lab(store(tape())), e=e, listing=listing))
+
+
+def test_an_order_at_the_last_valid_decision_may_finish_afterwards(registry, store):
+    """11 时是收盘前最后一次决策，也只有这一次同时合格；回报在其后到达。"""
+    @planned
+    def late(w, before):
+        for x in before:
+            w.order(x.intent_id, x.decided_at_ns + 9 * H, ticker=x.market.ticker)
+    books = store(tape(at=lambda n, d: 11))
+    m = go(desk(registry, Lab(books, change=late), listing=usable([11])))[0]
+    assert (m.metrics["book_coverage:valid"], m.metrics["book_coverage:missing_markets"]) == ("2", "0") and len([x for x in m.report.daily_net_e6 if x]) == 2
+
+
+def test_an_open_order_may_be_cancelled_after_its_definition_turns_unusable(registry, store):
+    """2 时挂单，3 时起定义不可用，4 时撤单：撤单与终结不算新的开仓。"""
+    @planned
+    def rest(w, before):
+        for x in before:
+            w.order(x.intent_id, x.decided_at_ns, limit=4500, ticker=x.market.ticker, tif="gtc", until=x.decided_at_ns + 8 * H)
+            w.plan[x.decided_at_ns + 2 * H] = [CancelRequested(ENV, x.intent_id, "s")]
+    m = go(desk(registry, Lab(store(tape()), change=rest), e=gated("0.4"), listing=usable([0, 1, 2])))[0]
+    assert m.metrics["book_coverage:valid"] == "13" and m.report.daily_net_e6 == (0, 0)
+
+
 def test_a_catalog_without_open_markets_gives_no_sample(registry, store):
     with pytest.raises(Unverified, match="没有未收盘的市场"):
         go(desk(registry, Lab(store(tape())), listing=Listing()))
@@ -358,6 +439,25 @@ def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path)
 def test_the_rule_threshold_catalog_and_books_are_registered_together(registry, store, kw):
     with pytest.raises(ValueError, match="收样"):
         desk(registry, Lab(store(tape())), **kw)
+
+
+def test_the_coverage_gate_must_be_a_rejection(registry, store):
+    """G5-EVAL-150-04：其余晋级与否决条款齐全，只把收样门槛写成晋级条件，低覆盖就只会是“未达到”而不是否决。"""
+    row = gated().as_dict()
+    row["criteria"][-1] |= {"op": "ge", "effect": "promote"}
+    soft = Experiment.from_dict(row)
+    with pytest.raises(ValueError, match="否决"):
+        desk(registry, Lab(store(tape())), e=soft)
+    assert registry._bodies("begin") == []
+
+
+@pytest.mark.parametrize("threshold, outcome", [("0.5", False), ("0.500000001", True)])
+def test_coverage_equal_to_the_threshold_is_not_rejected(registry, store, threshold, outcome):
+    """两天分别自 5 时与 7 时起有盘口，12 时收盘：7 + 5 次，恰为 12/24。"""
+    e = gated(threshold)
+    books = store(tape(at=lambda n, d: 5 + 2 * (d % 2)))
+    out = go(desk(registry, Lab(books, change=no_orders), e=e))
+    assert rejected(e, out) is outcome
 
 
 def test_the_rule_and_the_origin_come_together(registry, store):
