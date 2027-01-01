@@ -1,0 +1,75 @@
+import pytest
+from learn_samples import BOTH, H, HAVE, T0, Memory, ids, needs, piece, step
+
+pytestmark = needs("numpy", "torch")
+if HAVE["numpy"] and HAVE["torch"]:
+    import numpy as np
+    import torch
+    from torch.utils.data import DataLoader
+
+    from kqr.learn.sequences import Collator, SeriesPrep
+    from kqr.learn.tabular import TabularPrep
+    from kqr.learn.torchdata import SliceDataset, arrays_of, load_arrays
+    from kqr.learn.training import Scope, Targets
+
+    ROWS = [piece(i, gap=i, venue="ab"[i % 2], steps=[step(T0 + i * H - k * H, (i, 5, None, None, i + k, 5, None, None)) for k in range(i % 5, 0, -1)]) for i in range(60)]
+    SCOPE = Scope(0, T0 + 40 * H, frozenset(ids(ROWS[:40])))
+    ACCESS = Memory(BOTH, tuple(ROWS))
+    JOIN = Collator(TabularPrep.fit(BOTH, ROWS[:40], SCOPE), SeriesPrep.fit(BOTH, ROWS[:40], SCOPE))
+    TARGETS = Targets.of(SCOPE, {i: k % 2 for k, i in enumerate(ids(ROWS[:39]))}, ROWS)
+
+
+def read(workers=0, **kw):
+    data = SliceDataset(ACCESS, JOIN, batch_size=8, **kw)
+    return list(DataLoader(data, batch_size=None, num_workers=workers, multiprocessing_context="spawn" if workers else None))
+
+
+def by_id(batches):
+    return {i: (b["static"][k], b["series"]["book"]["x"][k], b["series"]["book"]["length"][k]) for b in batches for k, i in enumerate(b["sample_id"])}
+
+
+def test_inference_batches_hold_no_target():
+    b = read()[0]
+    assert set(b) == {"sample_id", "group_id", "static", "series"} and set(b["series"]["book"]) == {"x", "observed", "code", "length", "offset_ns", "age_ns"}
+    assert b["static"].dtype == torch.float32 and b["series"]["book"]["x"].shape == (8, 4, 2, 2, 2) and b["series"]["book"]["observed"].dtype == torch.bool
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_workers_deliver_the_same_samples_exactly_once(workers):
+    a, b = by_id(read()), read(workers)
+    assert sum(len(x["sample_id"]) for x in b) == 60
+    b = by_id(b)
+    assert a.keys() == b.keys() and all(all(torch.equal(x, y) for x, y in zip(a[i], b[i])) for i in a)
+
+
+def test_distributed_shards_compose_with_workers():
+    parts = [set(by_id(read(2, shard=(k, 2)))) for k in range(2)]
+    assert not parts[0] & parts[1] and parts[0] | parts[1] == set(ids(ROWS))
+
+
+def test_training_batches_carry_target_and_weight_and_skip_samples_without_target():
+    got = read(targets=TARGETS, shuffle=(1, SCOPE))
+    found = {i: y for b in got for i, y in zip(b["sample_id"], b["y"].tolist())}
+    assert found == {i: y for i, (y, _) in TARGETS.lookup().items()} and got[0]["y"].dtype == torch.int64
+    assert got[0]["weight"].tolist() == [1.0] * 8
+    assert [b["sample_id"] for b in got] != [b["sample_id"] for b in read(targets=TARGETS, shuffle=(2, SCOPE))]
+
+
+def test_epochs_reshuffle_repeatably():
+    d = SliceDataset(ACCESS, JOIN, batch_size=8, targets=TARGETS, shuffle=(1, SCOPE))
+    order = lambda e: (d.set_epoch(e), [i for b in d for i in b["sample_id"]])[1]  # noqa: E731
+    assert order(0) == order(0) != order(1)
+
+
+def test_shuffle_outside_training_is_refused():
+    with pytest.raises(ValueError, match="训练段"):
+        read(shuffle=(1, SCOPE))
+
+
+def test_weights_survive_as_plain_arrays():
+    a, b = torch.nn.GRU(3, 2), torch.nn.GRU(3, 2)
+    load_arrays(b, arrays_of(a))
+    x = torch.ones(4, 1, 3)
+    assert torch.equal(a(x)[0], b(x)[0]) and all(isinstance(v, np.ndarray) for v in arrays_of(a).values())
+    with pytest.raises(RuntimeError):
+        load_arrays(torch.nn.Linear(1, 1), arrays_of(a))
