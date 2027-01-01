@@ -283,6 +283,8 @@ class SimVenue:
         known = self._records.get(body.intent_id)
         if isinstance(body, Intent) and body.market.ticker != ticker or known and known.intent.market.ticker != ticker:
             raise ValueError("请求的市场与委托不一致")
+        if known and known.intent.environment != body.environment:
+            raise ValueError(f"请求的账户环境 {body.environment} 与原委托的环境 {known.intent.environment} 不一致")
         if isinstance(body, Intent) and at_ns < body.decided_at_ns:
             raise ValueError(f"委托在决策之前到达: {at_ns} < {body.decided_at_ns}")
 

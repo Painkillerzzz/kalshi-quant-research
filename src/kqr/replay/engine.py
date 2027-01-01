@@ -173,7 +173,7 @@ class _Run:
         self.heap: list[tuple] = []
         self.order = self.sent = 0
         self.last_book: dict = {}
-        self.ordered: dict[str, tuple] = {}  # 已送出的委托 → 市场
+        self.ordered: dict[str, tuple] = {}  # 已送出的委托 → （市场，账户环境）
         self.guarded: Counter = Counter()  # 账户对各委托自行撤单的次数
         self.timers: list[int] = []  # 已排定的唤醒时刻，由晚到早；只有早于全部已排定的才新增
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
@@ -295,8 +295,8 @@ class _Run:
             raise ValueError("账户核对只能撤单，不得发出新单或拒绝意图")
         for s in gate.submissions:  # 委托有限、每张的次数有限，所以自动撤单引出的回报链必然终止
             name = s.body.intent_id
-            if self.ordered.get(name) != s.entity:
-                raise ValueError(f"账户自行撤单 {s.request_id} 的委托 {name} 从未送往该市场")
+            if name not in self.ordered:
+                raise ValueError(f"账户自行撤单 {s.request_id} 的委托 {name} 从未送出")
             self.guarded[name] += 1
             if self.guarded[name] > self.c.max_guard_cancels:
                 raise TooManyGuardCancels(f"委托 {name} 在 {at_ns} 第 {self.guarded[name]} 次自行撤单，超过限额 {self.c.max_guard_cancels}")
@@ -329,18 +329,26 @@ class _Run:
         self.log(at_ns, "gate", submissions=plain(gate.submissions), rejections=plain(gate.rejections))
         self.evidence(at_ns, "gate", gate.evidence)
         self.send(gate.submissions, at_ns, index)
-        for s in gate.submissions:
-            if not isinstance(s.body, CancelRequested):
-                name = s.body.get("intent_id") if isinstance(s.body, Mapping) else getattr(s.body, "intent_id", None)
-                self.ordered.setdefault(name, s.entity)
 
     def send(self, submissions, at_ns, key: int) -> None:
         """key 与请求标识一起决定抖动：策略的请求用决策序号，账户核对用当时的时刻。"""
+        self.match(submissions)
         state = self.visible(at_ns)
         for s in submissions:
             if s.entity[0] != self.c.environment:
                 raise ValueError("请求的环境与运行不符")
             self.push(self.arrival_ns(at_ns, s.request_id, key), ARRIVAL, (s, self.decision_quote(state, s, at_ns)))
+
+    def match(self, submissions) -> None:
+        """同一委托的全部请求须同一市场、同一账户环境。在入队之前核对：委托可能还在途，撮合那时认不出错配。账户环境可以与行情环境不同。"""
+        read = lambda body, name: body.get(name) if isinstance(body, Mapping) else getattr(body, name, None)  # noqa: E731
+        rows = [(read(s.body, "intent_id"), (s.entity, read(s.body, "environment")), isinstance(s.body, CancelRequested)) for s in submissions]
+        for name, where, is_cancel in rows:
+            if name is not None and not is_cancel:
+                self.ordered.setdefault(name, where)
+        for name, where, _ in rows:
+            if self.ordered.get(name, where) != where:
+                raise ValueError(f"委托 {name} 的请求与原委托的市场或账户环境不符: {where} / {self.ordered[name]}")
 
     def arrival_ns(self, at_ns: int, request_id: str, key: int) -> int:
         return at_ns + self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", request_id, key)

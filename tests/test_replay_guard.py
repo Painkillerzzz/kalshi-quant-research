@@ -1,6 +1,6 @@
 """账户按时核对：停机撤单与亏损停机由账户发出，不经过策略。全部为合成数据。"""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, buy, ev
@@ -9,7 +9,8 @@ from test_replay_engine import run as full_run
 from test_replay_rules import CASH, F1, RULES, Accounts, cash, gtc, ticker
 from test_replay_rules import ev as market_event
 
-from kqr.ledger.types import CancelRequested
+from kqr.ledger.book import Book as Ledger
+from kqr.ledger.types import CancelRequested, CashMove
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Report, Submission, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import TooManyGuardCancels
@@ -144,9 +145,12 @@ def test_撤单限额须为正整数(bad):
 class Stopping(Accounts):
     """收到停机信号后撤 a；被拒而又没有终态时补撤。"""
 
-    def __init__(self, patient=True):
+    def __init__(self, patient=True, orders=ENV, cancels=ENV):
+        """orders 为账本与委托的账户环境，cancels 为撤单正文所写的；行情一律取自 synthetic。"""
         super().__init__()
-        self.patient, self.sent, self.want = patient, 0, False
+        self.patient, self.sent, self.want, self.orders, self.cancels = patient, 0, False, orders, cancels
+        self.ledger = Ledger(orders, 100, False)
+        self.ledger.apply(CashMove(orders, "deposit", "external_flow", 0, CASH, "synthetic"), 0)
 
     def on_account_event(self, event, now_ns):
         self.want = True
@@ -159,33 +163,67 @@ class Stopping(Accounts):
         if not self.want:
             return GateResult()
         self.want, self.sent = not self.patient, self.sent + 1
-        body = CancelRequested(ENV, "a", "stop")
-        self.ledger.apply(body, now_ns)
+        body = CancelRequested(self.cancels, "a", "stop")
+        if self.cancels == self.orders:
+            self.ledger.apply(body, now_ns)
         return GateResult((Submission(f"a:cancel:{self.sent}", (ENV, ticker(0)), body),))
 
 
-def stopped(seed, patient=True):
-    """两个市场各挂一张；决策后 1 毫秒收到停机信号，撤单可能先于委托到达。乙市场 3 秒到期。"""
-    stop = Event("stop", 1, Kind.RESULT, (ENV, ticker(0)), 1000 * MS, MS, 1001 * MS, Tier.V1, "stop")
+def stopped(seed, patient=True, account=None, stop_ms=1001):
+    """两个市场各挂一张；收到停机信号即撤 a，默认在决策后 1 毫秒，撤单可能先于委托到达。乙市场 3 秒到期。"""
+    stop = Event("stop", 1, Kind.RESULT, (ENV, ticker(0)), 1000 * MS, MS, stop_ms * MS, Tier.V1, "stop")
     events = [market_event(0, 1, 100, Kind.BOOK, F1), market_event(1, 1, 100, Kind.BOOK, F1), stop]
     cfg = config(end_ns=5000 * MS, latency=LatencyModel(10 * MS, 40 * MS, 30 * MS, 200 * MS), seed=seed)
-    account, venue = Stopping(patient), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
-    plan = FixedIntents({1000 * MS: (gtc(0, "a"), gtc(1, "b", until_ms=3000))}, cfg.decision_times())
+    account = account or Stopping(patient)
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+    plan = FixedIntents({1000 * MS: tuple(replace(i, environment=account.orders) for i in (gtc(0, "a"), gtc(1, "b", until_ms=3000)))}, cfg.decision_times())
     return run(events, plan, cfg, venue, account), account, venue
 
 
-def test_撤单先到被拒后补撤成功_预留只释放一次_其他市场照常到期():
+@pytest.mark.parametrize("orders", [ENV, "replay"])
+def test_撤单先到被拒后补撤成功_预留只释放一次_其他市场照常到期(orders):
+    """账户环境可以与行情环境不同，只要撤单与原委托相同。"""
     early = [s for s in range(20) if [a["request_id"] for a in rows(stopped(s)[0], "arrival")].index("a:cancel:1") < [a["request_id"] for a in rows(stopped(s)[0], "arrival")].index("a")]
     assert early  # 抖动确实能让撤单先到
-    r, account, venue = stopped(early[0])
+    r, account, venue = stopped(early[0], account=Stopping(orders=orders, cancels=orders))
     account.ledger.audit()
     assert 2 <= account.sent <= 10 and len(rows(r, "guard")) == account.sent
     a, b = venue.record("a"), venue.record("b")
     assert (a.cause, b.cause, b.closed_at_ns) == ("user", "expired", 3000 * MS + 1)
     assert account.results == ["applied", "applied"] and cash(account.ledger) == (CASH, 0)
-    assert r.trace_sha256 == stopped(early[0])[0].trace_sha256
+    assert r.trace_sha256 == stopped(early[0], account=Stopping(orders=orders, cancels=orders))[0].trace_sha256
 
 
 def test_正式撮合下不等回报的撤单同样报错而不是返回结果():
     with pytest.raises(TooManyGuardCancels):
         stopped(1, patient=False)
+
+
+# 撤单须与原委托同一账户环境（G4-CHAIN-06）
+
+
+@pytest.mark.parametrize("stop_ms, resting", [(2000, True), (1001, False)])
+def test_撤单正文的账户环境与原委托不符即终止_已挂或在途都不送达(stop_ms, resting, monkeypatch):
+    reached = []
+    plain = SimVenue.on_submission
+    monkeypatch.setattr(SimVenue, "on_submission", lambda self, s, at: reached.append(s.request_id) or plain(self, s, at))
+    account = Stopping(cancels="paper")
+    with pytest.raises(ValueError, match="环境"):
+        stopped(1, account=account, stop_ms=stop_ms)
+    assert sorted(reached) == (["a", "b"] if resting else [])
+    assert account.results == [] and cash(account.ledger)[1] > 0
+
+
+def test_策略撤在途委托时同样核对账户环境():
+    class Mixed(Accounts):
+        def on_intents(self, intents, now_ns):
+            out = super().on_intents([i for i in intents if not isinstance(i, CancelRequested)], now_ns)
+            wrong = tuple(Submission("c", (ENV, ticker(0)), i) for i in intents if isinstance(i, CancelRequested))
+            return GateResult(wrong + out.submissions, out.rejections)
+
+    events = [market_event(0, 1, 100, Kind.BOOK, F1)]
+    cfg = config()
+    plan = FixedIntents({1000 * MS: (CancelRequested("paper", "a", "x"), gtc(0, "a"))}, cfg.decision_times())
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+    with pytest.raises(ValueError, match="环境"):
+        run(events, plan, cfg, venue, Mixed())

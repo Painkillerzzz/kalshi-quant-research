@@ -743,3 +743,14 @@ def test_反复挂撤不使到时索引随历史增长_较早到期的其他市�
         v.on_submission(dataclasses.replace(cancel(f"b{n}", f"c{n}"), entity=other), 2)
     assert len(v._deadlines) <= 32
     assert v.next_deadline_ns() == 701 and closed(v.on_time(701)) == ("expired", 0) and v.next_deadline_ns() is None
+
+
+@pytest.mark.parametrize("body", [CancelRequested("paper", "o1", "x"), dataclasses.replace(order(limit=100, tif="gtc").body, environment="paper")])
+def test_已有委托的撤单与重发须同一账户环境_否则报错且不改变状态(body):
+    v = ready(gtc="rest")
+    v.on_submission(order(limit=100, tif="gtc"), 1)
+    before = snapshot_state(v)
+    for call in (lambda: v.on_submission(Submission("c1", E, body), 2), lambda: v.preview(Submission("c1", E, body), (), 2)):
+        with pytest.raises(ValueError, match="环境"):
+            call()
+    assert snapshot_state(v) == before
