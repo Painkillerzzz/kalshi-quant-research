@@ -600,6 +600,23 @@ def test_one_revision_replayed_with_two_payouts_is_refused():
         reconcile(told, Settled(), ENV, ["M7"], 7 * D, 8 * D)
 
 
+def result(at=7 * D + 12 * H, outer="ev-r", inner="ev-r", value=10_000):
+    return Event("life", 1, Kind.RESULT, (ENV, "M7"), at, 1, at, Tier.V1, outer, Determination(ENV, "M7", 0, value, at, inner))
+
+
+@pytest.mark.parametrize("told", [
+    [result(outer="other")], [result(inner="other")],  # 两处标识只对了一处
+    [result(outer="ev-owner", inner="ev-owner")],  # 归属目录页每一版都引用，说明不了是哪一版
+    [result(), result(outer="other")],  # 同刻另有一条依据不同
+    [result(), result(7 * D + 12 * H - 1)],  # 更早的一条排在后面
+])  # fmt: skip
+def test_the_replayed_settlement_must_cite_what_gave_the_result(told):
+    labels = Settled(only(7, replace(label(7), evidence_ids=("ev-r", "ev-owner"))))
+    assert is_sha256(reconcile([result(), result(7 * D + 13 * H, "later", "later")], labels, ENV, ["M7"], 7 * D, 8 * D))  # 其后的重复观测不改变首次
+    with pytest.raises(SettlementMismatch, match="M7"):
+        reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
+
+
 def test_a_correction_known_to_both_is_accepted_and_later_ones_are_not_opened(registry, store):
     def correct(setup, parts):
         if setup.start_ns <= 7 * D < setup.end_ns:

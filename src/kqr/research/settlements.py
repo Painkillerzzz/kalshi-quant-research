@@ -22,7 +22,7 @@ class Row(Protocol):
     ticker: str
     revision: int
     yes_value_e4: int | None  # 被撤回或无法辨认时为空
-    evidence_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]  # 第一项为得出结果的那条，其余如归属目录页每一版都可能引用
     available_at_ns: int | None
 
 
@@ -44,9 +44,7 @@ def reconcile(events: Iterable[Event], labels: Settlements, environment: str, ex
         tickers.add(e.entity[1])
         if e.kind in (Kind.RESULT, Kind.RESULT_CORRECTION):
             b: Determination = e.payload
-            told = replayed.setdefault(e.entity[1], {}).setdefault(b.revision, (b.yes_value_e4, e.available_at_ns, {e.evidence_id, b.evidence_id}))
-            if told[0] != b.yes_value_e4:
-                raise SettlementMismatch(f"{e.entity[1]} 的同一版结算在回放中有两种支付")
+            replayed.setdefault(e.entity[1], {}).setdefault(b.revision, []).append((e.available_at_ns, b.yes_value_e4, {e.evidence_id, b.evidence_id}))
     known = labels.settlements(environment, sorted(tickers), end_ns - 1)
     basis = []
     for ticker in sorted(tickers):
@@ -58,7 +56,15 @@ def reconcile(events: Iterable[Event], labels: Settlements, environment: str, ex
         if ticker not in expected and ticker not in replayed and all(r.available_at_ns < start_ns for r in first.values()):
             continue
         ours, theirs = [v for _, v in sorted(replayed.get(ticker, {}).items())], [r for _, r in sorted(first.items())]
-        if len(ours) != len(theirs) or any((value, at) != (r.yes_value_e4, r.available_at_ns) or not ids & set(r.evidence_ids) for (value, at, ids), r in zip(ours, theirs, strict=True)):
+        if any(len({value for _, value, _ in told}) > 1 for told in ours):
+            raise SettlementMismatch(f"{ticker} 的同一版结算在回放中有两种支付")
+        if len(ours) != len(theirs) or not all(_same(told, r) for told, r in zip(ours, theirs, strict=True)):
             raise SettlementMismatch(f"{ticker} 在回放中的结算与标签库不符：回放 {len(ours)} 版，标签库 {len(theirs)} 版，支付、可知时刻与证据须逐版相同")
         basis += [[ticker, r.revision, r.yes_value_e4, r.available_at_ns, list(r.evidence_ids)] for r in theirs]
     return digest([sorted(tickers), basis])
+
+
+def _same(told: list[tuple[int, int, set[str]]], row: Row) -> bool:
+    """回放中最早得知这一版的各条，须与标签库首次观测同刻、同支付，且两处标识都指向得出结果的那条证据。其后的重复观测不改变首次。"""
+    at = min(t for t, _, _ in told)
+    return (at, told[0][1]) == (row.available_at_ns, row.yes_value_e4) and set().union(*(ids for t, _, ids in told if t == at)) == {row.evidence_ids[0]}
