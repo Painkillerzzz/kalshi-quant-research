@@ -4,7 +4,7 @@
 委托在途时不再决策，所以同一笔现金不会分配两次；真正的冻结与限额仍由账户一侧独立执行。
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 
@@ -12,7 +12,7 @@ from kqr.core.visibility import Answer
 from kqr.ledger.fees import terms_as_of
 from kqr.ledger.types import Intent, MarketRef
 from kqr.nba.combine import Candidate, Config, Holding, Leg, Plan, plan
-from kqr.nba.fixtures import EASTERN, SERIES, EntryPolicy, Game, NbaCatalog, eastern_day, event_day
+from kqr.nba.fixtures import EASTERN, SERIES, EntryPolicy, Game, NbaCatalog, event_day
 from kqr.nba.forecasts import ForecastTable
 from kqr.oms.ports import Scopes
 from kqr.oms.replay_account import ReplayAccount, View
@@ -46,8 +46,7 @@ class NbaSource:
             return Answer(self.catalog.events(decision_time_ns))
         if what == "entry":
             return Answer(self.catalog.entry(rest[0], decision_time_ns, self.policy))
-        found = self.catalog.fixture(rest[0], decision_time_ns)  # 已有持仓的场次按当时所知最近一版归日，不因过旧而丢掉敞口
-        return Answer(eastern_day(found.value.start_ns).isoformat()) if found.ok and not found.value.problem else Answer(reason="not_yet_available")
+        return Answer(str(self.catalog.known_day(rest[0], decision_time_ns)))
 
 
 class ForecastSource:
@@ -80,9 +79,21 @@ class Snapshot(View):
 
 
 class PortfolioAccount(ReplayAccount):
-    """另给出持仓成本，并记录冻结与占用的峰值。"""
+    """另给出持仓成本，并记录冻结与占用的峰值。分组随账户时钟取当时所知，与同一时刻的计划用同一份赛程。"""
 
     frozen_peak_e6 = locked_peak_e6 = 0
+
+    def __init__(self, path, *, catalog: NbaCatalog, **kw):
+        super().__init__(path, scopes=lambda ticker: scopes(catalog, ticker, self._now), **kw)
+        self.oms.account.position_costs_e6 = self.paid_e6  # 风控默认的持仓成本不含已付费用，比计划松；改用同一口径
+
+    def paid_e6(self) -> dict[str, int]:
+        """各市场现有持仓已付出的现金，含费用。本策略只买入并持有到结算，没有中途了结。"""
+        paid = dict.fromkeys(self.ledger.positions(), 0)
+        for x in self.ledger.postings().values():
+            if x.ticker in paid:
+                paid[x.ticker] -= x.cash_e6
+        return paid
 
     def _peak(self) -> None:
         frozen = sum(self.ledger.shard(s).reserved_e6 for s in self.ledger.cash_totals())
@@ -91,11 +102,7 @@ class PortfolioAccount(ReplayAccount):
 
     def view(self, now_ns: int) -> Snapshot:
         base = super().view(now_ns)
-        paid = dict.fromkeys(base.positions, 0)
-        for x in self.ledger.postings().values():
-            if x.ticker in paid:
-                paid[x.ticker] -= x.cash_e6  # 本策略只买入并持有到结算，没有中途了结
-        return Snapshot(base.available_e6, base.positions, base.live_orders, paid)
+        return Snapshot(base.available_e6, base.positions, base.live_orders, self.paid_e6())
 
     def on_intents(self, intents, now_ns):
         out = super().on_intents(intents, now_ns)
@@ -108,14 +115,10 @@ class PortfolioAccount(ReplayAccount):
         return out
 
 
-def scopes(catalog: NbaCatalog) -> Callable[[str], Scopes | None]:
-    """同一原定比赛日归为一组。认不出的市场没有分组，风控即拒绝。"""
-
-    def of(ticker: str) -> Scopes | None:
-        event = catalog.event_of.get(ticker)
-        return Scopes(event, None, f"NBA:{event_day(event)}") if event and event_day(event) else None
-
-    return of
+def scopes(catalog: NbaCatalog, ticker: str, now_ns: int) -> Scopes | None:
+    """风控的两个分组都用于赛日：station_day 为当时所知赛日，underlying 为原定赛日，两者同时受限。认不出的市场没有分组，即拒绝。"""
+    event = catalog.event_of.get(ticker)
+    return Scopes(event, f"NBA:{catalog.known_day(event, now_ns)}", f"NBA:{event_day(event)}") if event and event_day(event) else None
 
 
 def risk_config(config: Config, account: str, environment: str) -> RiskConfig:
@@ -125,7 +128,7 @@ def risk_config(config: Config, account: str, environment: str) -> RiskConfig:
     limited = config.allocator == "risk_limited"
     game, day = (cap(config.game_cap_ppm), cap(config.day_cap_ppm)) if limited else (b, b)
     return RiskConfig([account], [environment], False, EASTERN, {
-        "order_e6": game, "market_e6": game, "event_e6": game, "station_day_e6": 0, "underlying_e6": day, "account_e6": cap(config.total_cap_ppm),
+        "order_e6": game, "market_e6": game, "event_e6": game, "station_day_e6": day, "underlying_e6": day, "account_e6": cap(config.total_cap_ppm),
         "inflight_e6": cap(config.total_cap_ppm), "inflight_orders": 1000, "daily_loss_e6": b + 1, "drawdown_e6": b + 1,
     })  # fmt: skip
 
@@ -172,7 +175,7 @@ class PortfolioStrategy:
             game, team = self._of[ticker]
             backed = team if count > 0 else next(t for t in game.teams if t != team)
             day = state.as_of((self.environment, "nba", "day", game.event_ticker), max_age_ns=None)
-            out.append(Holding(game.event_ticker, backed, game.teams, day.value if day.ok else game.game_day, game.exchange_index, account.cost_e6[ticker]))
+            out.append(Holding(game.event_ticker, backed, game.teams, day.value, game.exchange_index, account.cost_e6[ticker]))
         return out
 
     def _slate(self, state) -> tuple[list[Candidate], dict[str, str]]:

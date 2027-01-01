@@ -21,9 +21,9 @@ CFG = Config("risk_limited", 1_000_000_000, 100, 250_000, 50_000, 60_000, 100_00
 KW = {"cash_e6": {3: 10**12}, "step_e2": 100, "precision_e6": 100}
 
 
-def game(pair, day="2030-01-04", shard=3, away=None):
+def game(pair, day="2030-01-04", shard=3, away=None, code="30JAN04"):
     a, h = pair[:3], pair[3:]
-    return Game(event(pair), f"game-{pair}", f"team-{away or a}", f"team-{h}", f"{pair}-{a}", f"{pair}-{h}", shard, T0 + 12 * HOUR, T0 + 12 * HOUR, day, "REG", 0, RULE, ("p",))
+    return Game(event(pair, code), f"game-{pair}", f"team-{away or a}", f"team-{h}", f"{pair}-{a}", f"{pair}-{h}", shard, T0 + 12 * HOUR, T0 + 12 * HOUR, day, "REG", 0, RULE, ("p",))
 
 
 def cand(pair, p="0.60", *, band="0.02", ask=5000, size=10**7, away_legs=None, home_legs=None, **kw):

@@ -234,6 +234,11 @@ class NbaCatalog:
                 out.append((at, start, ref))
         return tuple(out)
 
+    def known_day(self, event: str, decision_time_ns: int) -> date | None:
+        """当时最近一版无矛盾赛程的东部日期，一版也没有则为原定比赛日。不看龄期：已有持仓不因赛程过旧而丢掉归组。"""
+        known = self.start_history(event, decision_time_ns)
+        return eastern_day(known[-1][1]) if known else event_day(event)
+
     def fixture_pages(self, event: str, decision_time_ns: int) -> tuple[FixturePage, ...]:
         """当时已收到的全部赛程页，按标识排列。"""
         return tuple(sorted((p for at, p, _ in self._pages.get(event, ()) if at <= decision_time_ns), key=lambda p: (p.ref, p.sha256)))

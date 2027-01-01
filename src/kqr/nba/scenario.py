@@ -14,7 +14,7 @@ from kqr.ledger.types import Determination, SettlementPaid
 from kqr.nba.combine import Config
 from kqr.nba.fixtures import SERIES, EntryPolicy, NbaCatalog
 from kqr.nba.forecasts import COLUMNS, ForecastTable
-from kqr.nba.strategy import Execution, FeeSource, ForecastSource, NbaSource, PortfolioAccount, PortfolioStrategy, risk_config, scopes
+from kqr.nba.strategy import Execution, FeeSource, ForecastSource, NbaSource, PortfolioAccount, PortfolioStrategy, risk_config
 from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, STARTS, T0, event, iso, pair_markets, standard
 from kqr.replay.api import Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.engine import ReplayConfig, ReplayResult, replay
@@ -130,7 +130,7 @@ def run(data: Inputs, config: Config, path: Path, *, cash_e6: int = CASH, hours:
     cfg = ReplayConfig(ENV, START, START + hours * HOUR, HOUR, latency, TiePolicy.ADVERSE_FIRST, 1, {}, data.digests, "synthetic")
     venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C)
     account = PortfolioAccount(path, environment=ENV, account="SYN", cash_e6={3: cash_e6}, fees=data.fees, fee_environment=ENV, precision_e6=execution.precision_e6, precision_verified=False,
-                               sources={"fees": "synthetic", "scopes": "nba-day/1"}, scopes=scopes(data.catalog), risk=risk_config(config, "SYN", ENV), start_ns=T0)  # fmt: skip
+                               sources={"fees": "synthetic", "scopes": "nba-day/2"}, catalog=data.catalog, risk=risk_config(config, "SYN", ENV), start_ns=T0)  # fmt: skip
     strategy = PortfolioStrategy(ENV, config, execution, policy)
     result = replay(cfg, data.events, sources, strategy, venue, account)
     account.ledger.audit()
