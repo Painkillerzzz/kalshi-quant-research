@@ -22,6 +22,27 @@ W = world()
 CLOSE = {k: c for c, k in W.scenarios.items()}
 
 
+@pytest.fixture(autouse=True, scope="module")
+def tables_built_once():
+    """原始合成数据 W 的时点表在本文件内只建一次。事实与表都不可变；改过的任何一组照常另建。"""
+    real, kept = x.index_facts, {}
+    index = real(W.ticks, synthetic.ENVIRONMENT)
+    shared = {id(rows) for rows in (W.definitions, W.books, W.feeds, index)}  # W 与 index 一直留着，标识不会被别的对象占用
+
+    def table(rows):
+        if id(rows) not in shared:
+            return FactTable(rows)
+        if id(rows) not in kept:
+            kept[id(rows)] = FactTable(rows)
+        return kept[id(rows)]
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(x, "index_facts", lambda ticks, environment: index if ticks is W.ticks and environment == synthetic.ENVIRONMENT else real(ticks, environment))
+        m.setattr(x, "FactTable", table)
+        m.setattr(synthetic, "FactTable", table)
+        yield
+
+
 def built(w=W, kinds=SCENARIOS, spec=x.Spec()):
     rows = x.universe("synthetic", [p for p in w.plan if w.scenarios[p.close_ns] in kinds], w.contracts())
     return rows, {(s.sample.entity[2], s.sample.decision_time_ns): s for s in build(rows, lambda: w.open(spec), "snap")}
@@ -156,8 +177,8 @@ def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
 
     store, rows = Store(), [r for r in x.universe("synthetic", W.plan, W.contracts()) if r.selected]
     extractor, inputs = W.open()
-    made = lambda: list(build(rows, lambda: (extractor, {**inputs, "trade_feed": x.TradeProofs(store)}), "s"))  # noqa: E731
-    assert made() == list(build(rows, W.open, "s"))
+    made = lambda: list(build(rows, lambda: (extractor, {**inputs, "trade_feed": x.TradeProofs(store)}), "snap"))  # noqa: E731
+    assert made() == list(ALL.values())  # ALL 即以登记成事实的证明建成
     store.broken = True
     for s in made():
         v = {v.name: v for v in s.values}["trade_count"]
@@ -178,7 +199,7 @@ def test_missing_trade_proof_shows_in_the_coverage_report(tmp_path):
 def test_shared_store_roundtrip_report_and_labels(tmp_path):
     e, _ = W.open()
     m = synthetic.manifest(W, seed=1, commit="test")
-    write(tmp_path / "data", m, e.features, ROWS, build(ROWS, W.open, m.snapshot_id))
+    write(tmp_path / "data", m, e.features, ROWS, (replace(s, snapshot_id=m.snapshot_id) for s in ALL.values()))
     d = Dataset(tmp_path / "data")
     key = at("index_conflict", 30).sample.sample_id
     assert d.get(key).content_sha256() == at("index_conflict", 30).content_sha256()

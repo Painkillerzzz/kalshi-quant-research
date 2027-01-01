@@ -18,7 +18,7 @@ CUT_SHORT = "import pytest\ndef test_first():\n    pass\ndef test_stop():\n    p
 @pytest.mark.parametrize(("files", "code", "why"), [
     ({"test_a.py": GOOD, "test_b.py": GOOD}, 0, "2 个文件，收集 2 项，执行 2 项，跳过 0 项"),
     ({"test_a.py": GOOD, "test_b.py": SKIPS}, 0, "收集 3 项，执行 1 项，跳过 2 项"),
-    ({"test_a.py": GOOD, "test_b.py": CUT_SHORT}, 1, "没有跑完 tests/test_b.py::test_never_run"),
+    ({"test_a.py": GOOD, "test_b.py": CUT_SHORT}, 1, "没有跑完 tests/test_b.py::test_stop"),
     ({"test_a.py": GOOD, "test_b.py": "def test_bad():\n    assert False\n"}, 1, "失败：['test_b.py']"),
     ({"test_a.py": GOOD, "test_b.py": "x = 1\n"}, 1, "失败：['test_b.py']"),
     ({"test_a.py": GOOD, "test_b.py": "import os\nos._exit(3)\n"}, 1, "失败：['test_b.py']"),
@@ -27,13 +27,17 @@ CUT_SHORT = "import pytest\ndef test_first():\n    pass\ndef test_stop():\n    p
     ({"test_a.py": GOOD, "b_test.py": GOOD}, 1, "须直接放在 tests/ 下"),
     ({}, 1, "须直接放在 tests/ 下"),
 ], ids=["all_pass", "skips", "cut_short", "one_fails", "no_cases", "crash", "early_zero_exit", "nested", "wrong_name", "empty"])  # fmt: skip
-def test_only_a_complete_pass_counts(tmp_path, files, code, why):
+@pytest.mark.parametrize("history", [None, '{"test_a.py": 1, "test_b.py": 1000}'], ids=["whole", "split"])
+def test_only_a_complete_pass_counts(tmp_path, files, code, why, history):
+    """test_b.py 整个跑，或分两份跑，结论相同。"""
     (tmp_path / "tools").mkdir()
     (tmp_path / "tests").mkdir()
     shutil.copy(TOOL, tmp_path / "tools")
     for name, text in files.items():
         (tmp_path / "tests" / name).parent.mkdir(exist_ok=True)
         (tmp_path / "tests" / name).write_text(text)
+    if history:
+        (tmp_path / "tools/test_seconds.json").write_text(history)
     r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
     assert r.returncode == code and why in r.stdout, r.stdout + r.stderr
     if code and "test_b.py" in files:
@@ -86,3 +90,33 @@ def test_unusable_history_never_changes_what_runs(tmp_path, text):
         (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
     r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
     assert r.returncode == 0 and "2 个文件，收集 2 项，执行 2 项" in r.stdout, r.stdout + r.stderr
+
+
+def test_parts_of_a_slow_file_together_run_every_case_once(tmp_path):
+    """七项分三份：编号不变，每项恰好跑一次，每份是独立进程。"""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    shutil.copy(TOOL, tmp_path / "tools")
+    (tmp_path / "tools/test_seconds.json").write_text('{"test_a.py": 1000}')
+    log = tmp_path / "log"
+    (tmp_path / "tests/test_a.py").write_text(f"import os\nimport pytest\n@pytest.mark.parametrize('n', range(7))\ndef test_n(n):\n    with open({str(log)!r}, 'a') as f:\n        f.write(f'{{n}} {{os.getpid()}}\\n')\n")
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "3"], capture_output=True, text=True)
+    assert r.returncode == 0 and "1 个文件，收集 7 项，执行 7 项" in r.stdout and "分 3 份" in r.stdout, r.stdout + r.stderr
+    ran = dict(line.split() for line in log.read_text().splitlines())
+    assert len(log.read_text().splitlines()) == 7 and sorted(ran) == list("0123456") and len(set(ran.values())) == 3
+
+
+FULL = [["a", w, "passed"] for w in ("setup", "call", "teardown")], [["b", w, "passed"] for w in ("setup", "call", "teardown")]
+
+
+@pytest.mark.parametrize(("second", "problem"), [
+    ((1.0, 0, {"collected": ["a", "b"], "reports": FULL[1]}, ""), None),
+    ((1.0, 0, {"collected": ["a", "b"], "reports": []}, ""), "没有跑完 b"),
+    ((1.0, 0, {"collected": ["a", "b"], "reports": FULL[0] + FULL[1]}, ""), "没有跑完 a"),
+    ((1.0, 0, {"collected": ["b", "a"], "reports": FULL[1]}, ""), "各份收集到的用例不同"),
+    ((1.0, 0, None, ""), "没有结束记录"),
+    ((1.0, 3, {"collected": ["a", "b"], "reports": FULL[1]}, ""), "退出码 3"),
+], ids=["complete", "left_out", "ran_twice", "collected_differently", "no_record", "bad_exit"])  # fmt: skip
+def test_parts_pass_only_if_they_add_up_to_the_whole_file(second, problem):
+    _, note, _, ok = load().merge([(1.0, 0, {"collected": ["a", "b"], "reports": FULL[0]}, ""), second])
+    assert ok is (problem is None) and (problem or "执行 2") in note

@@ -7,10 +7,14 @@ pytest 会话被提前结束时，没跑的用例会缺结果。
 
 预计耗时长的文件先跑，免得最后只剩一个长文件。预计值取自 tools/test_seconds.json（macOS 执行机实测，秒）；它只影响先后，
 跑哪些文件始终以 tests/ 下实际存在的为准，文件缺失、过时或有多余条目都不影响结果。
+
+预计超过 PART_SECONDS 的文件分几份跑，每份一个进程：各自收集整个文件，再按次序轮流取用例，用例编号不变。各份收集到的
+必须相同，合起来仍按整个文件逐项核对，漏跑或重跑都算失败。
 """
 
 import compileall
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,30 +27,34 @@ from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
+PART_SECONDS = 40
 
 
 class Recorder:
-    """pytest 插件：记下选中的用例，以及每项用例各阶段的结果。"""
+    """pytest 插件：记下整个文件收集到的用例，只跑第 part 份，并记下每项用例各阶段的结果。"""
 
-    def __init__(self):
-        self.collected, self.reports = [], []
+    def __init__(self, part: int, parts: int):
+        self.part, self.parts, self.collected, self.reports, self.idle = part, parts, [], [], False
 
     def pytest_collection_finish(self, session):
+        """此时选择与排序都已结束。"""
         self.collected = [i.nodeid for i in session.items]
+        session.items[:] = session.items[self.part :: self.parts]
+        self.idle = bool(self.collected) and not session.items
 
     def pytest_runtest_logreport(self, report):
         self.reports.append([report.nodeid, report.when, report.outcome])
 
 
-def run_one(path: str, record: str) -> int:
-    """子进程：跑一个文件，会话正常返回后才写记录。"""
+def run_one(path: str, record: str, part: str, parts: str) -> int:
+    """子进程：跑一个文件的一份，会话正常返回后才写记录。"""
     import pytest
 
     sys.path[0] = str(ROOT)  # 与 python -m pytest 相同，不让 tools/ 进入导入路径
-    seen = Recorder()
+    seen = Recorder(int(part), int(parts))
     code = int(pytest.main([path], plugins=[seen]))
     Path(record).write_text(json.dumps({"collected": seen.collected, "reports": seen.reports}))
-    return code
+    return 0 if seen.idle and code in (0, 5) else code  # 用例比份数少，这一份没有可跑的
 
 
 def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
@@ -69,14 +77,26 @@ def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
     return counts, problems
 
 
-def run(path: Path, results: Path) -> tuple[Path, float, str, Counter, bool]:
-    start, record = time.monotonic(), results / f"{path.stem}.json"
-    r = subprocess.run([sys.executable, "-B", __file__, "--one", str(path), str(record)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    counts, problems = check(**json.loads(record.read_text())) if record.exists() else (Counter(), ["没有结束记录"])
-    if r.returncode:
-        problems.append(f"退出码 {r.returncode}")
+def run(path: Path, results: Path, part: int, parts: int) -> tuple[float, int, dict | None, str]:
+    """返回（秒，退出码，记录，输出）。"""
+    start, record = time.monotonic(), results / f"{path.stem}.{part}.json"
+    r = subprocess.run([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return time.monotonic() - start, r.returncode, json.loads(record.read_text()) if record.exists() else None, r.stdout
+
+
+def merge(done: list[tuple[float, int, dict | None, str]]) -> tuple[float, str, Counter, bool]:
+    """把一个文件的各份合起来核对，返回（各份秒数之和，说明与输出，计数，是否通过）。"""
+    records = [d[2] for d in done]
+    if None in records:
+        counts, problems = Counter(), ["没有结束记录"]
+    else:
+        counts, problems = check(records[0]["collected"], [r for x in records for r in x["reports"]])
+        if any(x["collected"] != records[0]["collected"] for x in records):
+            problems.append("各份收集到的用例不同")
+    problems += [f"退出码 {code}" for _, code, *_ in done if code]
+    split = f"，分 {len(done)} 份，最长 {max(d[0] for d in done):.1f} 秒" if len(done) > 1 else ""
     note = f"收集 {counts['收集']}，执行 {counts['执行']}，跳过 {counts['跳过']}" + "".join(f"\n  {p}" for p in problems)
-    return path, time.monotonic() - start, f"{note}\n{r.stdout}", counts, not problems
+    return sum(d[0] for d in done), f"{note}{split}\n" + "".join(d[3] for d in done), counts, not problems
 
 
 def expected_seconds() -> dict[str, float]:
@@ -103,18 +123,24 @@ def main() -> int:
         print(f"测试文件须直接放在 tests/ 下并以 test_ 开头：{[str(p) for p in nested]}")
         return 1
     compileall.compile_dir(ROOT / "src", quiet=2)  # 各进程都以 -B 运行，不先编译就要各自重复编译一遍
-    cost = estimator({p.name: p.stat().st_size for p in found}, expected_seconds())
-    files = sorted(found, key=lambda p: (-cost(p.name), p.name))  # 长的先跑，少等尾巴；预计相同时按文件名，次序确定
-    failed, took, total = [], [], Counter()
+    cost = estimator({p.name: p.stat().st_size for p in found}, known := expected_seconds())
+    parts = {p: min(workers, max(1, math.ceil(cost(p.name) / PART_SECONDS))) if known.keys() & {p.name for p in found} else 1 for p in found}  # 全无历史时预计值不是秒，不拆
+    todo = sorted(((p, n) for p in found for n in range(parts[p])), key=lambda x: (x[0].name in known, -cost(x[0].name) / parts[x[0]], x[0].name, x[1]))  # 没有历史的估不准，最先跑；其余长的先跑，少等尾巴；次序确定
+    failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
-        for done in as_completed([pool.submit(run, p, Path(results)) for p in files]):
-            path, seconds, output, counts, ok = done.result()
+        jobs = {pool.submit(run, p, Path(results), n, parts[p]): (p, n) for p, n in todo}
+        for job in as_completed(jobs):
+            path, n = jobs[job]
+            done[path][n] = job.result()
+            if len(done[path]) < parts[path]:
+                continue
+            seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
             took.append((seconds, path.name))
             print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
             total += counts
             if not ok:
                 failed.append(path.name)
-    print(f"{len(files)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
+    print(f"{len(found)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
     print(f"失败：{sorted(failed)}" if failed else "全部通过")
     return 1 if failed else 0
 
