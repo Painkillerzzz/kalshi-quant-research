@@ -772,3 +772,17 @@ def test_what_is_read_is_what_was_checked(tmp_path, monkeypatch):
     for f in (tmp_path / "d").rglob("*.parquet"):
         f.write_bytes(b"\0" * f.stat().st_size)
     assert got | contents(reading) == want and len(want) > 3
+
+
+def test_a_process_that_read_a_dataset_ends(tmp_path):
+    """读完即退的短进程都能结束：交给 Arrow 的内存若归 Python 所有，工作线程在解释器关闭后释放它时会卡住。偶发，所以多次。"""
+    save(tmp_path / "d", DOMAINS[0])
+    code = "import sys; from kqr.data.store import Dataset; assert list(Dataset(sys.argv[1]).universe())"
+    for _ in range(4):
+        running = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "d")], env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}) for _ in range(5)]
+        try:
+            assert [p.wait(timeout=30) for p in running] == [0] * 5
+        finally:
+            for p in running:
+                p.kill()
+                p.wait()

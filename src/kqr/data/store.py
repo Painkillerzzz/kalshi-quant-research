@@ -498,7 +498,8 @@ def write_predictions(path: Path, dataset: Dataset, made: Iterable[tuple[Predict
 def verified(path: Path, sha: str | None) -> pa.BufferReader:
     """文件内容，摘要不是 sha 即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
     try:
-        raw = path.read_bytes()
+        with pa.OSFile(str(path)) as f:  # 内存归 Arrow 所有。交给它 Python 的 bytes，工作线程在解释器关闭后释放时会卡住进程
+            raw = f.read_buffer()
     except OSError as e:
         raise DatasetInvalid(f"文件与清单不符: {path.name}: {type(e).__name__}") from None
     if hashlib.sha256(raw).hexdigest() != sha:
