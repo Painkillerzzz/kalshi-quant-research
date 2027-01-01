@@ -1,17 +1,21 @@
 """同一样本取规则变更的早晚两端各跑一遍后的逐单比较。全部为合成数据。"""
 
+import json
+import sqlite3
 from dataclasses import replace
 
 import pytest
+import test_replay_account_chain as official
 import test_replay_full_chain as chain
 from test_book import store  # noqa: F401 夹具
 from test_contracts import Tape, common
+from test_replay_account_chain import desk  # noqa: F401 夹具
 from test_replay_book_chain import quiet_until, recorded_for
-from test_replay_chain import ENV, MS, LedgerAccount, RepeatAll, conserved, intent
+from test_replay_chain import CASH, ENV, MS, LedgerAccount, RepeatAll, conserved, intent
 from test_replay_full_chain import TICKER
 from test_sim_contracts import RestWhenDiscovered, shortened
 
-from kqr.ledger.types import Fill
+from kqr.ledger.types import CashMove, Determination, Fill, SettlementPaid, decode
 from kqr.replay.api import LatencyModel, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.edges import _orders, compare_edges
@@ -28,6 +32,8 @@ class Watched(LedgerAccount):
     def __init__(self):
         super().__init__()
         self.ledger.held = {}
+        self.facts, apply = [(CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic"), 0)], self.ledger.apply
+        self.ledger.apply = lambda fact, at: self.facts.append((fact, at)) or apply(fact, at)
 
     def note(self, at):
         for name in self.ledger.intents():
@@ -47,20 +53,20 @@ class Watched(LedgerAccount):
 def both(store):  # noqa: F811
     books = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER)))
 
-    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True, strategy=lambda edge: RestWhenDiscovered(), venue_type=SimVenue, jitter_ns=0):
+    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True, strategy=lambda edge: RestWhenDiscovered(), venue_type=SimVenue, jitter_ns=0, end_s=4):
         """收盘原为 5 秒，3 秒时发出改动，改为 close_s 秒。委托 2.05 秒到达，先成交一半，余量挂单。"""
         t = Tape()
         t.markets(0, common({**chain.ROW, "close_time": "1970-01-01T00:00:05Z"}, exchange_index=0), series="SYNHIGH")
         rows = [{**r, "received_at_ns": 1500 * MS if r.get("path") == "/markets" else 0} for r in t.rows]
         contracts = chain.table(shortened(rows, 3000, 7500, close_s), approvals=chain.APPROVED)
-        config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter_ns), TiePolicy.ADVERSE_FIRST, seed, {}, {"contract": "1" * 64}, "test")
+        config = ReplayConfig(ENV, 1000 * MS, end_s * 1000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter_ns), TiePolicy.ADVERSE_FIRST, seed, {}, {"contract": "1" * 64}, "test")
         out = []
         for edge in edges:
             rules = ExchangeRules(contracts, ENV, [TICKER], edge)
             venue = venue_type.from_contracts(rules, lambda *_: Grade.C, gtc="rest") if bound else SimVenue(data_environment=ENV, rules=rules.rules, grade=lambda *_: Grade.C, gtc="rest")
             account = Watched()
             pair = replay_from_books(config, books.root, books.manifest["books_sha256"], [TICKER], 8000 * MS, [], {"contract": VisibleContracts(contracts)}, strategy(edge), venue, account)
-            out.append((*pair, account.ledger))
+            out.append((*pair, account.ledger, account.facts))
         return out
 
     return go
@@ -119,7 +125,7 @@ def test_空仓时仍列出两端各自的有效决策(both):
 def test_不是同一样本的两端或记录不可核对时拒绝(both):
     late, early = both(2)
     for args, reason in (((early, late), "早晚两端"), ((late, late), "早晚两端"), ((late, both(2, seed=2)[1]), "不是同一样本"), ((late, both(3)[1]), "不是同一份"),
-                         ((late, (early[0], late[1], early[2])), "不属于这次运行"), (both(2, bound=False), "早晚两端"), ((late, (early[0], {}, early[2])), "同源记录")):  # fmt: skip
+                         ((late, (early[0], late[1], *early[2:])), "不属于这次运行"), (both(2, bound=False), "早晚两端"), ((late, (early[0], {}, *early[2:])), "同源记录")):  # fmt: skip
         with pytest.raises(Unverified, match=reason):
             compare_edges(*args)
 
@@ -130,7 +136,7 @@ def test_回报重复送达不重复计量_时刻取首次(both, seed):
     late, early = both(2, seed=seed, venue_type=RepeatAll, jitter_ns=20 * MS)
     (row,) = compare_edges(late, early)["differing"]
     assert [(row[e]["filled_e2"], row[e]["yes_notional_e6"], len(row[e]["fills"])) for e in ("late", "early")] == [(200, 1_080_000, 1), (0, 0, 0)]
-    for e, (r, _, ledger) in (("late", late), ("early", early)):
+    for e, (r, _, ledger, _) in (("late", late), ("early", early)):
         ends = [t["at_ns"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] in ("closed", "rejected")]
         assert row[e]["end_received_at_ns"] == ends[0]
         conserved(ledger)
@@ -170,7 +176,7 @@ def test_末笔成交迟到时收到终态不算释放预留(both):
     seen = set()
     for seed in range(12):
         runs = both(3, seed=seed, jitter_ns=20 * MS, strategy=lambda edge: at_two(intent(count=400)))
-        for (r, _, ledger), row in zip(runs, rows(runs), strict=True):
+        for (r, _, ledger, _), row in zip(runs, rows(runs), strict=True):
             aligned(row, ledger)
             order = [t["report"]["kind"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] in ("fill", "closed")]
             seen.add(tuple(order))
@@ -188,7 +194,7 @@ def test_成交先耗尽预留时释放早于收到终态(both):
     early_release = 0
     for seed in range(8):
         runs = both(3, seed=seed, jitter_ns=20 * MS, strategy=lambda edge: at_two(intent(count=200)))
-        for (_, _, ledger), row in zip(runs, rows(runs), strict=True):
+        for (_, _, ledger, _), row in zip(runs, rows(runs), strict=True):
             aligned(row, ledger)
             assert row["filled_e2"] == 200
             early_release += row["released_at_ns"] < row["end_received_at_ns"]
@@ -218,6 +224,90 @@ def test_同号而内容不同的委托逐字段列出(both, field, change):
 
 def test_账本与运行不配对时拒绝(both):
     late, early = both(2)
-    for book in (early[2], LedgerAccount().ledger):
+    for other in (early[2:], (LedgerAccount().ledger, []), (late[2], early[3]), (late[2], late[3][:-1])):
         with pytest.raises(Unverified, match="账本"):
-            compare_edges((*late[:2], book), early)
+            compare_edges((*late[:2], *other), early)
+
+
+def test_内容与余额都相同而只有释放时刻不同的账本互换时拒绝(both):
+    """G4-EDGE-170-05：同一挂单零成交、最终撤销，只有终态送达的时刻不同。"""
+    order = replace(intent(count=200, tif="gtc"), limit_yes_e4=5300)
+    (a, early), (b, _) = (both(4, seed=n, jitter_ns=20 * MS, strategy=lambda edge: at_two(order)) for n in (1, 2))
+    assert a[2].snapshot() == b[2].snapshot()
+    (x,), (y,) = ([e.at_ns for e in run[2].entries if e.cause_type == "release"] for run in (a, b))
+    assert x != y
+    compare_edges(a, early)  # 正配不受影响
+    (row,) = rows([a])
+    assert (row["filled_e2"], row["hold"], row["released_at_ns"]) == (0, "released", x)
+    for other in (b[2:], (b[2], a[3]), (a[2], b[3])):
+        with pytest.raises(Unverified, match="账本"):
+            compare_edges((*a[:2], *other), early)
+
+
+def held_position(side, *later):
+    """2 秒先建仓 200（side 一侧）并了结，再下 later 各单：(决策秒, 名称, 方向, 限价, 数量, 类型)。"""
+    limit = {"yes": 5500, "no": 4900}
+    plan = {}
+    for second, name, where, price, count, tif in ((2, "open", side, limit[side], 200, "ioc"), *later):
+        i = intent(name, count, tif)
+        plan.setdefault(second * 1000 * MS, []).append(
+            replace(i, market=replace(i.market, ticker=TICKER), outcome_side=where, limit_yes_e4=price, decided_at_ns=second * 1000 * MS, valid_until_ns=5500 * MS)
+        )
+    return FixedIntents({at: tuple(v) for at, v in plan.items()}, range(1000 * MS, 6000 * MS, 1000 * MS))
+
+
+@pytest.mark.parametrize("side, other, cross, rest", [("yes", "no", 4900, 5300), ("no", "yes", 5500, 5100)])
+@pytest.mark.parametrize("fills", [True, False])
+def test_唯一的纯平仓单从未占用预留(both, side, other, cross, rest, fills):
+    """G4-EDGE-170-04：成交或撤销都没有预留分录，不是错账，也不能编出释放时刻。"""
+    close = (3, "close", other, cross if fills else rest, 200, "ioc" if fills else "gtc")
+    runs = both(8, end_s=6, strategy=lambda edge: held_position(side, close))
+    assert compare_edges(*runs)["orders"] == 2
+    for run in runs:
+        row = _orders(*run)["close"]
+        assert (row["filled_e2"], row["end"] is not None) == (200 if fills else 0, True)
+        assert (row["reservation"], row["hold"], row["released_at_ns"]) == ([], "never", None)
+
+
+@pytest.mark.parametrize("side, other, rest", [("yes", "no", 5300), ("no", "yes", 5100)])
+def test_后来另有挂单时平仓单才首次占用(both, side, other, rest):
+    """首次占用晚于送出，时刻取第二张单预留之时。"""
+    runs = both(8, end_s=6, strategy=lambda edge: held_position(side, (3, "close", other, rest, 200, "gtc"), (4, "more", other, rest, 100, "gtc")))
+    for run in runs:
+        row = _orders(*run)["close"]
+        assert row["submitted_at_ns"] == 3000 * MS and row["reservation"][0][0] == 4000 * MS and row["reservation"][0][1] > 0
+        assert row["hold"] == "released" and row["released_at_ns"] >= 4000 * MS
+        aligned(row, run[2])
+    compare_edges(*runs)
+
+
+def test_运行结束时仍未终结的委托显示仍占用(both):
+    order = replace(intent(count=200, tif="gtc"), limit_yes_e4=5300)
+    for run in both(8, strategy=lambda edge: at_two(replace(order))):
+        cut = replace(run[0], trace=tuple(t for t in run[0].trace if t["type"] != "report"))
+        book = LedgerAccount().ledger
+        for fact, at in run[3][1:2]:
+            book.apply(fact, at)
+        row = _orders(cut, run[1], book, run[3][:2])["i1"]
+        assert (row["hold"], row["released_at_ns"], row["end"]) == ("held", None, None)
+
+
+def test_正式账户所存的事实可直接核对_含结果与到账(desk, tmp_path):  # noqa: F811
+    """经 OMS 入账，抖动使终态与成交先后不定；结果或到账的时刻不符也拒绝。"""
+    seen = set()
+    for name in ("i1", "i2", "i3", "i4", "i5", "i6"):  # 抖动随委托号而变
+        path = tmp_path / f"edges-{name}.db"
+        account = desk(path=path)
+        r, _ = official.run(account, {official.SEE: (official.intent(name=name),)}, latency=LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=20 * MS))
+        with sqlite3.connect(path) as db:
+            facts = [(decode(json.loads(body)), at) for at, body in db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+        row = _orders(r, {}, account.ledger, facts)[name]
+        seen.add(next(t["report"]["kind"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] in ("fill", "closed")))
+        assert (row["filled_e2"], row["hold"]) == (200, "released")
+    assert seen == {"fill", "closed"}
+    for kind in (Determination, SettlementPaid):
+        for t in r.trace:
+            if t["type"] == "account_event" and (t["kind"] == "result") == (kind is Determination):
+                moved = replace(r, trace=tuple(x | {"at_ns": x["at_ns"] + 1} if x is t else x for x in r.trace))
+                with pytest.raises(Unverified, match=f"账本收到 {kind.__name__}"):
+                    _orders(moved, {}, account.ledger, facts)
