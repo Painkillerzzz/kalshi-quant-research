@@ -81,7 +81,7 @@ class Account:
         for i in intents:
             if isinstance(i, CancelRequested):
                 self.apply(i, now)
-                ok.append(Submission(f"cancel:{i.intent_id}", (ENV, "A"), i))
+                ok.append(Submission(f"cancel:{i.intent_id}", (ENV, self.markets[i.intent_id].ticker), i))
                 continue
             r = self.apply(Reserve(i, self.w.windows or (self.w.terms,), True, f"i-{i.intent_id}"), now)
             self.markets[i.intent_id] = i.market

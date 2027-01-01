@@ -23,6 +23,7 @@ from kqr.ingest.evidence import summary
 from kqr.ingest.segments import PACKED_HEAD, SegmentReader, open_segment, read_sealed, restored
 from kqr.standard.continuity import FrameVerdicts, _frame_key, _frame_market, group_verdicts
 from kqr.standard.quality import Connections, Setbacks, _Lane, _replay
+from kqr.standard.relay import Audit, claim_in
 from kqr.standard.trades import may_trade
 
 FRAME = re.compile(rb'\{"kind":"ws_frame",[^{}\\]*?"connection_instance_id":"([^"\\]*)"')
@@ -68,6 +69,7 @@ class Part:
     evidence: tuple  # 见 evidence.summary
     others: list  # 推送帧以外的全部记录
     trades: list  # 可能是成交的推送帧
+    claims: list  # 推送帧中的市场判定 (采集序号, 判定, 引用)
     streams: dict  # 帧键去掉序号 → (首个序号, 最小, 最大)
     suspects: set  # 本段内序号没有增长的帧键
     times: tuple | None  # 收到时刻的最小与最大
@@ -85,7 +87,7 @@ def _stored(root: Path, name: str) -> tuple[bytes, bool]:
 
 def scan(root: Path, name: str, start: int, end: int) -> Part:
     stored, packed = _stored(root, name)
-    out = Part(len(stored), 0, sha256(stored), (), [], [], {}, set(), None, [], {}, False, Setbacks())
+    out = Part(len(stored), 0, sha256(stored), (), [], [], [], {}, set(), None, [], {}, False, Setbacks())
     low = high = None
 
     def sized(n):
@@ -106,6 +108,8 @@ def scan(root: Path, name: str, start: int, end: int) -> Part:
                     counts[c] = counts.get(c, 0) + 1
                 if may_trade(rec):
                     out.trades.append(rec)
+                if said := claim_in(rec):
+                    out.claims.append((rec["ingest_seq"], said, rec["raw_ref"]))
                 if key := _frame_key(rec):
                     stream, seq = key[:4], key[4]
                     if (seen := out.streams.get(stream)) is None:
@@ -182,7 +186,7 @@ class Scan:
         self.pool, self.reader, self.start, self.end = pool, reader, start, end
         self._sinks = others, trades
         self._parts = {}  # 段名 → 去掉记录本身的摘要
-        self._connections, self._clock = Connections(), Setbacks()
+        self._connections, self._clock, self._audit = Connections(), Setbacks(), Audit()
         self.reads = Counter()  # 段名 → 整段读取次数，含核对那一次
         self.stored_bytes = 0  # 历次整段读取时文件的实际字节数之和，期间被压缩替换的按替换后的大小计
 
@@ -193,6 +197,10 @@ class Scan:
             for sink, records in zip(self._sinks, (part.others, part.trades)):
                 for r in records:
                     sink(r)
+            for r in part.others:
+                self._audit.saw(r)
+            for c in part.claims:
+                self._audit.claimed(*c)
             for step in part.steps:
                 if step.get("kind") == "ws_open":
                     self._connections.opened(step)
@@ -200,7 +208,7 @@ class Scan:
                     for c, n in step.items():
                         self._connections.arrived(c, n)
             self._clock.then(part.clock)
-            part.others = part.trades = part.steps = None
+            part.others = part.trades = part.claims = part.steps = None
             self._parts[name] = part
             self.reads[name] += 1
             self.stored_bytes += part.size
@@ -237,7 +245,7 @@ class Scan:
             self.stored_bytes += used
             for key, row in rows:
                 groups.setdefault(key, []).append(row)
-        return group_verdicts(groups)
+        return group_verdicts(groups, self._audit)
 
     def survey(self, damages: list[dict]) -> tuple[list[dict], list[tuple], Setbacks]:
         """与 quality._survey 相同。"""
@@ -272,7 +280,7 @@ class Scan:
             group = min(groups, key=lambda g: g[0])
             group[0] += sum(frames.get(c, 0) for c in lane) + 1
             group[1] |= lane
-        slim = FrameVerdicts(verdicts.duplicates, verdicts.conflicts, set(), [])
+        slim = FrameVerdicts(verdicts.duplicates, verdicts.conflicts, set(), verdicts.unproven, [])
         # 没有自己的连接但有连接打开的段也要读：别路的连接打开时可能取代自己
         tasks = [(self.reader.root, [(n, p.stored) for n, p in self._parts.items() if p.opens or not mine.isdisjoint(p.frames)], mine, connections, frozenset(planned), spots, slim, start, end)
                  for _, mine in groups if mine]  # fmt: skip

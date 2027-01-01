@@ -69,12 +69,15 @@ def _ended(book: Book, orders: list[dict]) -> str:
 
 
 def _run(data: dict) -> str:
-    return f"运行 {data['run_id']}" + (f"（由 {data['converted_from']} 转换）" if data["converted_from"] else "")
+    if (source := data["source"]) is None:
+        return f"运行 {data['run_id']}"
+    older = f"；该文件自称更早由 {data['converted_from']} 转来，未核对" if data["converted_from"] != source["schema_version"] else ""
+    return f"运行 {data['run_id']}（由 {source['schema_version']} 转换，原件摘要 {source['sha256'][:12]}{older}）"
 
 
-def _finish(book: Book, title: str, environment, subtitle, body: str) -> dict[str, str]:
+def _finish(book: Book, title: str, environment, subtitle, body: str, market="same") -> dict[str, str]:
     # 证据页也核对本页全部链接，断链即失败
-    return {f"{book.page}.html": document(book.page, title, environment, body, subtitle), f"evidence-{book.page}.html": document(book.page, f"{title}：证据", environment, book.evidence(), subtitle)}
+    return {f"{book.page}.html": document(book.page, title, environment, body, subtitle, market), f"evidence-{book.page}.html": document(book.page, f"{title}：证据", environment, book.evidence(), subtitle, market)}
 
 
 def empty(page: str, title: str) -> dict[str, str]:
@@ -227,7 +230,7 @@ def account(data: dict) -> dict[str, str]:
     touching = lambda *names: [("entry", x["entry_id"]) for x in data["entries"] if any(leg["account"] in names for leg in x["legs"])]  # noqa: E731
     everything = [("entry", x["entry_id"]) for x in data["entries"]]
     if not everything:
-        return _finish(book, title, data["environment"], _run(data), _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"))
+        return _finish(book, title, data["environment"], _run(data), _alerts(book, al.declared(data) + al.from_account(data, a)) + section("没有分录", note="账本为空，不计算任何资金指标。"), data["market_environment"])
 
     def sources(item, market=None):
         if item == "fees":
@@ -298,10 +301,10 @@ def account(data: dict) -> dict[str, str]:
         series = [(r["at_ns"], r["cash_available_e6"] + r["cash_reserved_e6"], r["equity_low_e6"], r["equity_high_e6"]) for r in ordered]
         listing = table(["时刻", "可用现金", "预留", "权益下界", "权益上界"], [[book.link(("equity", str(r["at_ns"])), when(r["at_ns"])), *(scaled(r[k], 6) for k in ("cash_available_e6", "cash_reserved_e6", "equity_low_e6", "equity_high_e6"))] for r in ordered], (1, 2, 3, 4))
         body += section("权益与现金", equity(series), f"<details><summary>数据表</summary>{listing}</details>")
-    body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="主要由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
+    body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
     mark = {"pass": ("good", "通过"), "fail": ("critical", "未通过")}
     body += section("对账", table(["检查", "结果", "说明"], [[e(c["name"]), f'<span style="color:var(--{mark[c["status"]][0]})">{SEVERITY[mark[c["status"]][0]][1]}</span> {mark[c["status"]][1]}', e(c["detail"])] for c in a["checks"]]))
-    return _finish(book, title, data["environment"], _run(data), body)
+    return _finish(book, title, data["environment"], _run(data), body, data["market_environment"])
 
 
 def _grades(book: Book, data: dict, a: dict, held: list[str]) -> str:

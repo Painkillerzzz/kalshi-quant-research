@@ -679,6 +679,23 @@ def test_a_receipt_counts_only_when_it_names_the_whole_chain_page_by_page(fault,
         assert r.complete and (r.pages, len(r.evidence_ids), r.open_gaps, r.listed_at_ns) == (2, 3, (), T0 + 60 * S - S // 2)
 
 
+@pytest.mark.parametrize("last", ["p", "q"])
+def test_a_list_finished_by_two_recorders_backs_no_receipt(last):
+    """同一次采集可由另一进程续完，成员与名单照常给出；但其中有别的进程写的页，谁的留痕都不能拿它作凭据。"""
+    t = Tape()
+    checked(t, 0, last)
+    skip(t, 5, "started", last)
+    a, b = page(t, 10, [row(1)], None, "a"), page(t, 11, [row(2)], "a", "")
+    for ref, who in ((a, "p" if last == "q" else "q"), (b, last)):
+        by(t, who, ref)
+        next(r for r in t.rows if r["raw_ref"] == ref)["run_id"] = "r"
+    by(t, last, receipt(t, 60, row(1), row(2), kept=[a, b], saved=False))
+    skip(t, 61, "ended", last)
+    r = roster(t, 70)
+    assert set(names(r)) == {"E1", "E2"} and r.listed_at_ns == T0 + 10 * S
+    assert (r.complete, r.detail, r.last_failure.reason, len(r.open_gaps)) == (False, "discovery_gap_open", "receipt_unmatched", 1)
+
+
 # ---- 事件归属 ----
 
 M = "SYNBTC-E1-T"
