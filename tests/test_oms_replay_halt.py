@@ -7,6 +7,7 @@ from replay_stubs import ENV, MS, visible_books
 from test_oms_ledger import ACCEPTED, CASH, RULES, SOURCES, TICKER, Fixed, chain_intent, config, ends, event, make, market  # noqa: F401 夹具
 
 from kqr.ledger.types import CancelRequested, CashMove, Fill
+from kqr.oms.ports import Scopes
 from kqr.oms.reconcile import reconcile
 from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import GateResult, Kind, LatencyModel, Report, TiePolicy
@@ -88,6 +89,77 @@ def test_loss_of_a_time_varying_valuation_is_noticed_without_any_intent(tmp_path
         assert sent(account, 2000) == [] and kinds(account) == {"drawdown"}
     finally:
         account.close()
+
+
+@pytest.fixture
+def valued(tmp_path):
+    """估值由测试给出的账户；`worth` 为数值、None 或要抛出的异常。"""
+    worth = {"now": 0}
+
+    def value(me):
+        if isinstance(worth["now"], Exception):
+            raise worth["now"]
+        return worth["now"]
+
+    account = ReplayAccount(tmp_path / "v.db", environment=ENV, account="SYN", cash_e6={0: CASH}, fees=Fixed("0.07"), fee_environment=ENV, precision_e6=100,
+                            precision_verified=False, sources={**SOURCES, "valuation": "v1"}, scopes=lambda t: Scopes("KXSYN", None, "SYN-U"), risk=config(),
+                            start_ns=0, pnl_e6=value)  # fmt: skip
+    yield account, worth
+    account.close()
+
+
+BROKEN = [None, ValueError("no quote")]
+
+
+@pytest.mark.parametrize("bad", BROKEN, ids=["none", "raises"])
+def test_unknown_valuation_halts_and_cancels_resting(valued, bad):
+    """G6-OMS-19：估值失效且没有策略意图，存量挂单也须撤；估值恢复不自动解锁。"""
+    account, worth = valued
+    resting(account, ACCEPTED)
+    assert sent(account, 1150) == []
+    worth["now"] = bad
+    held = account.oms.account.reserved_e6("i1")
+    assert sent(account, 1200) == ["i1:cancel:1"] and [sent(account, t) for t in (1201, 1202)] == [[], []]
+    (alert,) = account.oms.alerts().values()
+    assert (alert["kind"], alert["needs_review"], alert["detail"]) == ("loss_unknown", True, "ValueError" if bad else "") and held > 0
+    fill = "fill", Fill(ENV, "f1", "i1", TICKER, "yes", 5400, 200, "maker", 1050 * MS, 1, "b")
+    say(account, fill, fill, at=1250)
+    assert account.oms.order("i1").booked_e2 == 200 and account.oms.account.reserved_e6("i1") > 0
+    say(account, ends("cancelled", 200), at=1300)
+    assert account.oms.order("i1").state == "CANCELED" and account.oms.account.reserved_e6("i1") == 0
+    worth["now"] = 0
+    assert sent(account, 1400) == [] and kinds(account) == {"loss_unknown"}
+    again = dataclasses.replace(chain_intent(), intent_id="i2")
+    assert account.on_intents((again,), 1400 * MS).rejections == (("i2", "alert:loss_unknown"),)
+
+
+@pytest.mark.parametrize("bad", BROKEN, ids=["none", "raises"])
+def test_unknown_valuation_cancels_an_order_in_flight_once_accepted(valued, bad):
+    account, worth = valued
+    resting(account)
+    worth["now"] = bad
+    assert sent(account, 1050) == []
+    worth["now"] = 0
+    say(account, ACCEPTED, at=1100)
+    assert sent(account, 1100) == ["i1:cancel:1"]
+
+
+@pytest.mark.parametrize("bad", BROKEN, ids=["none", "raises"])
+def test_unknown_valuation_end_to_end(valued, bad):
+    """估值在两次决策之间失效，策略没有再出意图：最迟在下一决策时刻撤单，两端只剩这条告警。"""
+    account, worth = valued
+    visible = account.view
+
+    def view(now_ns):
+        if now_ns >= 1000 * MS and account.oms.orders():
+            worth["now"] = bad
+        return visible(now_ns)
+
+    account.view = view
+    r, venue = chain(account)
+    (guard,) = of(r, "guard")
+    assert (guard["cause"], guard["at_ns"]) == ("decision", 3000 * MS) and venue.record("i1").cause == "user"
+    assert reconcile(venue.records(), account) == ("alert:loss_unknown",)
 
 
 def test_any_alert_needing_review_cancels_resting(make):  # noqa: F811

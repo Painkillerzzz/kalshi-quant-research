@@ -54,13 +54,13 @@ def lossy(drop=None, change=lambda r: r):
 def test_lost_close_keeps_the_order_open_here(make):  # noqa: F811
     account = make(lossy(lambda r: isinstance(r.body, OrderClosed)))
     _, venue = run(market(), chain_intent(), account=account)
-    assert reconcile(venue.records(), account) == ("state:i1", "reserved:i1")
+    assert reconcile(venue.records(), account) == ("reserved:i1", "state:i1")
 
 
 def test_lost_fill_shows_in_count_fills_position_and_cash(make):  # noqa: F811
     account = make(lossy(lambda r: isinstance(r.body, Fill)))
     _, venue = run(market()[:1], chain_intent(), account=account)
-    assert reconcile(venue.records(), account) == ("state:i1", "filled:i1", "fills:i1", "reserved:i1", f"position:{TICKER}", "cash:0")
+    assert reconcile(venue.records(), account) == ("filled:i1", "fills:i1", "reserved:i1", "state:i1", f"position:{TICKER}", "cash:0")
 
 
 def test_wrong_price_and_wrong_reason_are_found(make):  # noqa: F811
@@ -71,7 +71,7 @@ def test_wrong_price_and_wrong_reason_are_found(make):  # noqa: F811
 
     account = make(lossy(change=change))
     _, venue = run(market(), chain_intent(), account=account)
-    assert reconcile(venue.records(), account) == ("reason:i1", "fills:i1", "cash:0")
+    assert reconcile(venue.records(), account) == ("fills:i1", "reason:i1", "cash:0")
 
 
 def test_order_known_to_one_side_only(make):  # noqa: F811
@@ -81,6 +81,67 @@ def test_order_known_to_one_side_only(make):  # noqa: F811
     stranger = dataclasses.replace(record, intent=dataclasses.replace(record.intent, intent_id="zz"))
     assert "not_at_venue:i1" in reconcile((), account)
     assert "unknown_here:zz" in reconcile((record, stranger), account)
+
+
+def unfilled(name="i1", **patch):
+    return dataclasses.replace(chain_intent(), intent_id=name, limit_yes_e4=5000, **patch)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("environment", "replay"), ("outcome_side", "no"), ("limit_yes_e4", 4900), ("tif", "fok"), ("valid_until_ns", 2001 * MS), ("count_e2", 300),
+    ("subaccount", 1), ("market", {"ticker": "KXSYN-B"}), ("market", {"exchange_index": 1}), ("market", {"event_ticker": "OTHER"}),
+])  # fmt: skip
+def test_same_id_with_other_terms_is_found_even_without_any_fill(make, field, value):  # noqa: F811
+    """G6-OMS-18：零成交、正常了结，持仓与现金都一样，只有条款不同。"""
+    account = make()
+    _, venue = run(market(), unfilled(), account=account)
+    (record,) = venue.records()
+    assert record.filled_e2 == 0 and reconcile([record], account) == ()
+    value = dataclasses.replace(record.intent.market, **value) if field == "market" else value
+    other = dataclasses.replace(record, intent=dataclasses.replace(record.intent, **{field: value}))
+    assert reconcile([other], account) == (f"terms.{field}:i1",)
+    for pair in ([record, other], [other, record]):  # 后一份不得覆盖前一份
+        assert reconcile(pair, account) == ("duplicate:i1", f"terms.{field}:i1")
+
+
+def test_terms_kept_by_the_ledger_are_checked_too(make, monkeypatch):  # noqa: F811
+    account = make()
+    _, venue = run(market(), unfilled(), account=account)
+    real = account.ledger.intents()
+    monkeypatch.setattr(type(account.ledger), "intents", lambda self: {i: dataclasses.replace(x, limit_yes_e4=4900) for i, x in real.items()})
+    assert reconcile(venue.records(), account) == ("ledger_terms.limit_yes_e4:i1",)
+
+
+def test_repeated_record_is_reported(make):  # noqa: F811
+    account = make()
+    _, venue = run(market(), chain_intent(), account=account)
+    assert reconcile(venue.records() * 2, account) == ("duplicate:i1",)
+
+
+def test_shrunk_order_is_compared_by_the_approved_count(make):  # noqa: F811
+    account = make(order_e6=1_200_000)
+    account._allow_reduce = True
+    _, venue = run(market(), chain_intent(), account=account)
+    order = account.oms.order("i1")
+    assert venue.record("i1").intent.count_e2 == order.count_e2 < order.intent.count_e2 == 400 and reconcile(venue.records(), account) == ()
+
+
+def test_open_quantity_is_compared(make):  # noqa: F811
+    account = make(lossy(lambda r: isinstance(r.body, OrderClosed)))
+    _, venue = run(market(), gtc(), gtc="rest", account=account)
+    (record,) = venue.records()
+    resting = dataclasses.replace(record, closed_reason=None, open_e2=200)
+    assert reconcile([resting], account) == ()
+    assert reconcile([dataclasses.replace(resting, open_e2=100)], account) == ("open:i1",)
+
+
+def test_intents_are_indexed_once(make, monkeypatch):  # noqa: F811
+    """G6-OMS-20：逐笔复制全部委托会使大批量对账成平方增长。"""
+    account = make(inflight_orders=100)
+    _, venue = run(market(), *(dataclasses.replace(chain_intent(), intent_id=f"i{n}", count_e2=1) for n in range(40)), account=account)
+    calls, real = [], type(account.ledger).intents
+    monkeypatch.setattr(type(account.ledger), "intents", lambda self: calls.append(1) or real(self))
+    assert len(account.ledger.accepted_fills()) == 40 and reconcile(venue.records(), account) == () and calls == [1]
 
 
 def test_open_alert_is_a_difference(make):  # noqa: F811
