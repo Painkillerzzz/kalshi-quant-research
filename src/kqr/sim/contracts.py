@@ -11,6 +11,7 @@ from enum import StrEnum
 from kqr.catalog.contracts import COUNT_STEP_E2, ContractTable
 from kqr.catalog.types import ContractQuery, RuleChange
 from kqr.replay.api import Entity, Event, Kind, Tier
+from kqr.replay.record import lines_sha256, plain
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules
@@ -61,10 +62,14 @@ class ExchangeRules:
         self.contracts, self.environment, self.edge, self.tickers = contracts, environment, Edge(edge), tuple(sorted(set(tickers)))
         self._spans: dict[str, dict[str, list[_Span]]] = {}
         self._between: dict[str, list[tuple[int, int]]] = {}  # 各次变更的半开区间
+        used = []
         for ticker in self.tickers:
-            history = contracts.history(environment, ticker)
+            history = [c for c in contracts.history(environment, ticker) if c.field in FIELDS]
+            used += [[ticker, plain(c)] for c in history]
             self._between[ticker] = []
             self._spans[ticker] = {f: self._read([c for c in history if c.field == f], self._between[ticker]) for f in FIELDS}
+        self.changes_sha256 = lines_sha256(used)
+        """所用目录内容的摘要，与取哪一端无关：两端各跑一遍时据此认出是同一版目录。"""
 
     def _read(self, line: list[RuleChange], between: list[tuple[int, int]]) -> list[_Span]:
         if undated := [c for c in line if c.reason == "undated"]:

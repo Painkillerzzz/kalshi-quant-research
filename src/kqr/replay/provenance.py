@@ -111,7 +111,7 @@ def _rules(venue: Venue, environment: str, sources: Mapping[str, AsOf]) -> tuple
     if bad := sorted(n for n, s in sources.items() if (n == "contract" or hasattr(s, "contracts")) and getattr(s, "contracts", None) is not source.contracts):
         raise Unverified(f"策略所见的合约与撮合规则不是同一份合约目录：{', '.join(bad)}")
     events = source.events()
-    return events, {"edge": str(source.edge), "markets": sorted(source.tickers), "events_sha256": lines_sha256(plain(e) for e in events)}
+    return events, {"edge": str(source.edge), "markets": sorted(source.tickers), "events_sha256": lines_sha256(plain(e) for e in events), "changes_sha256": source.changes_sha256}
 
 
 def replay_from_books(

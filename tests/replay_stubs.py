@@ -34,7 +34,7 @@ def visible_books(events):
 class StubRules:
     """替身撮合不查规则，只声明覆盖哪些市场，没有变更事件。"""
 
-    environment, edge, contracts = ENV, "late", None
+    environment, edge, contracts, changes_sha256 = ENV, "late", None, "0" * 64
 
     def __init__(self, *tickers):
         self.tickers = tickers

@@ -341,6 +341,8 @@ def test_规则与变更事件同出一源才可收入样本(store):  # noqa: F8
         assert (told[edge]["edge"], told[edge]["markets"]) == (edge, [TICKER]) and r.manifest["streams"][f"rules:{TICKER}"]["kinds"] == {"market_rules": 3}
         assert record["unverified_streams"] == ["life"]
     assert told[Edge.LATE]["events_sha256"] != told[Edge.EARLY]["events_sha256"]
+    other = ExchangeRules(catalog(1500, close="1970-01-01T00:00:06Z", updated_time=STATED), ENV, [TICKER], Edge.LATE)
+    assert told[Edge.LATE]["changes_sha256"] == told[Edge.EARLY]["changes_sha256"] != other.changes_sha256  # 同一版目录的两端可以认出
 
     for events in (source(Edge.EARLY).events(), [Event("other", 1, Kind.MARKET_RULES, (ENV, TICKER), 1000 * MS, 1, 1000 * MS, Tier.V1, "x")]):  # 晚端撮合配早端事件，或改名混入
         for venue in (bound(source()), SimVenue(data_environment=ENV, rules=source().rules, grade=lambda *_: Grade.C)):
