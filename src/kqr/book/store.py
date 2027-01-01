@@ -38,6 +38,13 @@ class _Series:
         return bisect_right(self.times, at)
 
 
+class _Folded:
+    """折叠到的位置与结果。向后查询时接着折叠，结果与从快照重算相同。"""
+
+    def __init__(self):
+        self.done, self.levels = 0, {}
+
+
 class _LaneBook:
     """一路订阅中的一个市场。"""
 
@@ -48,7 +55,7 @@ class _LaneBook:
         self.depth = depth  # 交易所当时的深度可知的时段，只供交易所线
         self.certified = certified  # 再扣除本机没有及时收到的，供认证
         self._starts = [s["start_ns"] for s in certified]
-        self._done, self._levels = 0, {}  # 上次折叠到的位置与结果。向后查询时接着折叠，结果与从快照重算相同
+        self._asked = _Folded()
 
     def state(self, at: int) -> dict | None:
         n = self.states.upto(at)
@@ -59,13 +66,13 @@ class _LaneBook:
         return self.certified[n - 1] if n and at < self.certified[n - 1]["end_ns"] else None
 
     def book(self, at: int) -> tuple[Book, str]:
-        return self.fold(self.events.upto(at), at)
+        return self.fold(self.events.upto(at), at, self._asked)
 
-    def fold(self, n: int, at: int) -> tuple[Book, str]:
-        """前 n 条快照与增量之后的簿，自最近一份快照起算。"""
+    def fold(self, n: int, at: int, last: "_Folded") -> tuple[Book, str]:
+        """前 n 条快照与增量之后的簿，自最近一份快照起算。last 为调用方自己的进度，交易所线与时点查询不得共用：前者总是超前，共用时后者每次都要从快照重折。"""
         base = self.bases[bisect_left(self.bases, n) - 1]
-        start = self._done if base < self._done <= n else base
-        levels = self._levels if start != base else {}
+        start = last.done if base < last.done <= n else base
+        levels = last.levels if start != base else {}
         for r in self.events.rows[start:n]:
             if "levels" in r:
                 levels = {(x["book_side"], x["yes_price_e4"]): x["count_e2"] for x in r["levels"]}
@@ -74,19 +81,19 @@ class _LaneBook:
                 levels[key] = levels.get(key, 0) + r["count_e2"]
                 if not levels[key]:
                     del levels[key]
-        self._done, self._levels = n, levels
-        last = self.events.rows[n - 1]
+        last.done, last.levels = n, levels
+        row = self.events.rows[n - 1]
         side = lambda name: ((p, c) for (s, p), c in levels.items() if s == name)  # noqa: E731
-        book = Book(tuple(sorted(side("bid"), reverse=True)), tuple(sorted(side("ask"))), last["available_at_ns"],
-                    self.proofs[bisect_right(self.proofs, at) - 1], last["event_time_ns"], self.events.rows[base]["raw_ref"], self.lane)  # fmt: skip
-        return book, last["raw_ref"]
+        book = Book(tuple(sorted(side("bid"), reverse=True)), tuple(sorted(side("ask"))), row["available_at_ns"],
+                    self.proofs[bisect_right(self.proofs, at) - 1], row["event_time_ns"], self.events.rows[base]["raw_ref"], self.lane)  # fmt: skip
+        return book, row["raw_ref"]
 
     def proven_ns(self) -> int:
         return sum(s["end_ns"] - s["start_ns"] for s in self.depth if s["state"] == "valid")
 
     def changes(self, closed: dict | None) -> Iterator[BookChange]:
         """交易所线：只含深度事后可知的时段，时段之间记一次失效。收到得晚而序号连续的变化照常列出，各带得知时刻。closed 为任一路最早得知收盘的区间，自此终止。"""
-        seq, standing = 0, False  # standing：上一条给出了簿
+        seq, standing, last = 0, False, _Folded()  # standing：上一条给出了簿
         spans = self.depth
         if closed:
             until = closed["start_ns"]
@@ -94,7 +101,7 @@ class _LaneBook:
         for s in spans:
             if s["state"] == "valid":
                 for i in range(bisect_left(self.events.times, s["start_ns"]), bisect_left(self.events.times, s["end_ns"])):
-                    book, ref = self.fold(i + 1, self.events.times[i])
+                    book, ref = self.fold(i + 1, self.events.times[i], last)
                     if not (ok := not crossed(book)) and not standing:
                         continue
                     at = book.event_time_ns

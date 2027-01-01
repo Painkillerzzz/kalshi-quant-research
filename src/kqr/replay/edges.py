@@ -12,8 +12,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import fields, replace
 
 from kqr.ledger.book import Book
-from kqr.ledger.types import CloseCorrected, FillBooking, Intent, OrderClosed, Reserve
-from kqr.replay.engine import ReplayResult
+from kqr.ledger.types import CloseCorrected, FillBooking, Intent, LedgerEntry, OrderClosed, Reserve
+from kqr.replay.engine import STRATEGY_ERROR, ReplayResult
 from kqr.replay.provenance import Unverified, _intact, ledger_row, valid_runs
 from kqr.replay.record import plain
 
@@ -28,7 +28,9 @@ def compare_edges(late: Run, early: Run) -> dict:
     """各为 `replay_from_books` 返回的结果与记录，加上该次运行的账户按次序所收的 (事实, 时刻)，依次为晚端与早端。两次运行除取哪一端外有任何不同即拒绝。
 
     differing 列出有任何不同的每张委托，两端并列；只有一端送出的，另一端为空。委托按意图号（即 client_order_id）对应，
-    同号而内容不同的，在 fields 里以 intent.<字段> 逐项列出。valid_runs 为各端各市场有效的决策段，两端可以不同。
+    同号而内容不同的，在 fields 里以 intent.<字段> 逐项列出。valid_runs 为各端各市场有效的决策段，两端可以不同，某端始终没有有效规则也照常列出。
+    strategy_errors 为各端策略出错的决策 [序号, 原因]，other_ages_ns 为策略查询盘口实际用过、却与登记不符的龄期上限。任一端有其一，
+    attribution 即为 blocked：没有分歧可能只是两端同样出错。否则为 unproven 而不是可以归因，因为证据等级的来源还没有绑定（G5-EVAL-25）。
     """
     runs = {"late": late, "early": early}
     for name, (result, record, *_) in runs.items():
@@ -47,11 +49,14 @@ def compare_edges(late: Run, early: Run) -> dict:
         one, two = (orders[e].get(name) for e in runs)
         if changed := _changed(one, two) if one and two else ["sent"]:
             differing.append({"intent_id": name, "fields": changed, "late": one, "early": two})
+    errors = {name: [[t["index"], t["reason"]] for t in q.trace if t["type"] == "decision" and (t["reason"] or "").startswith(STRATEGY_ERROR)] for name, (q, *_) in runs.items()}
+    ages = {name: [v for v in r["policy_ages_ns"] if v != r["max_age_ns"]] for name, (_, r, *_) in runs.items()}
     decided = [[(t["reason"], t["intents"]) for t in result.trace if t["type"] == "decision"] for result, *_ in runs.values()]
     return {
         "schema": SCHEMA, "changes_sha256": x["rules"]["changes_sha256"],
         **{name: {"replay_manifest_sha256": r["replay_manifest_sha256"], "trace_sha256": r["trace_sha256"], "rules_events_sha256": r["rules"]["events_sha256"],
-                  "valid_runs": valid_runs(q, r, r["coverage"])} for name, (q, r, *_) in runs.items()},
+                  "valid_runs": valid_runs(q, r, r["coverage"]), "strategy_errors": errors[name], "other_ages_ns": ages[name]} for name, (q, r, *_) in runs.items()},
+        "attribution": "blocked" if any((*errors.values(), *ages.values())) else "unproven",
         "decisions": len(decided[0]), "decisions_differing": sum(p != q for p, q in zip(*decided, strict=True)),
         "orders": len(names), "differing": differing,
     }  # fmt: skip
@@ -74,6 +79,7 @@ def _orders(result: ReplayResult, record: Mapping, facts: Facts) -> dict[str, di
     """每张送出的委托的结果。
 
     ended 为交易所一侧终结的时刻，end_received 为本方首次收到终态的时刻。reservation 为账本为它占用的预留每次变动后的余额，
+    按分录次序逐条保留，同一时刻可以有多条；peak_reserved 为其中最大的。
     hold 区分 never（从未占用，如唯一的纯平仓单）、held（仍占用）与 released；首次占用可以晚于送出，released 为最后一次归零的时刻，
     从未占用或仍占用的为空。yes_notional_e6 是成交价与数量之积，不是现金流。
     """
@@ -94,21 +100,14 @@ def _orders(result: ReplayResult, record: Mapping, facts: Facts) -> dict[str, di
         told = (ends[n][0], ends[n][2]["filled_count_e2"]) if n in ends else (None, None)
         if (times[OrderClosed].get(n), v.final_e2) not in (told, (full, v.approved_e2)):
             raise Unverified("账本的终态或其时刻与运行记录送达的不一致")
-    held, mine = defaultdict(list), defaultdict(list)
-    for e in book.entries:
-        if e.cause_type in ("reserve", "release"):
-            path = held[e.cause_id]
-            left = (path[-1][1] if path else 0) + sum(v for account, v in e.legs if account == "cash_reserved")
-            if path and path[-1][0] == e.at_ns:
-                path.pop()
-            path.append([e.at_ns, left])
+    held, mine = _held(book.entries), defaultdict(list)
     for f, _ in accepted.values():
         mine[f.intent_id].append(f)
     out = {}
     for n, intent in intents.items():
         request, at, _ = sent[n]
         received, ended, body = ends.get(n, (None, None, {}))
-        path = held[n]
+        path = held.get(n, [])
         hold = "never" if not path else "held" if path[-1][1] else "released"
         out[n] = {
             "intent": plain(intent), "request_id": request, "approved_e2": views[n].approved_e2, "submitted_at_ns": at, "arrived_at_ns": arrived.get(request),
@@ -116,9 +115,19 @@ def _orders(result: ReplayResult, record: Mapping, facts: Facts) -> dict[str, di
                       for f in sorted(mine[n], key=lambda f: (f.exec_at_ns, f.exec_seq, f.fill_id))],
             "filled_e2": sum(f.count_e2 for f in mine[n]), "yes_notional_e6": sum(f.count_e2 * f.yes_price_e4 for f in mine[n]),
             "end": body.get("reason"), "ended_at_ns": ended, "end_received_at_ns": received,
-            "reservation": path, "hold": hold, "released_at_ns": path[-1][0] if hold == "released" else None,
+            "reservation": path, "peak_reserved_e6": max((v for _, v in path), default=0), "hold": hold, "released_at_ns": path[-1][0] if hold == "released" else None,
         }  # fmt: skip
     return out
+
+
+def _held(entries: Iterable[LedgerEntry]) -> dict[str, list[list[int]]]:
+    """各委托的预留每次变动后的 [时刻, 余额]，从未占用的不在其中。"""
+    out = defaultdict(list)
+    for e in entries:
+        if e.cause_type in ("reserve", "release"):
+            path = out[e.cause_id]
+            path.append([e.at_ns, (path[-1][1] if path else 0) + sum(v for account, v in e.legs if account == "cash_reserved")])
+    return dict(out)
 
 
 def _replayed(record: Mapping, facts: Facts) -> tuple[Book, dict[type, dict[str, int]]]:
