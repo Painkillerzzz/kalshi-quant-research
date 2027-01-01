@@ -118,7 +118,7 @@ PYTHONPATH=src python -m kqr.structure research/examples/structure_scan.syntheti
 
 `tests/test_structure_evidence.py` 从合成原始记录开始：落盘封存、核验、重建盘口、查出三类答案，再扫描。它核对每条腿的证据都指回一条决策前收到的记录，以及决策之后才收到的内容不影响结果，包括之后出现断号的情形。
 
-`tests/test_structure_replay.py` 用正式回放、撮合与账本核对数字：逐个结算结果的现金变动与 `net_by_state_e6` 相等；单腿持有与撤出和 `single_leg` 相等；各腿先后到达、盘口在途中变化、部分成交、分币价位、整单拆成零散成交、两种账户精度，以及任务书第 06 节的压力情景（延迟加倍、可见量减半、恶化一档、三者联合）下，持有到结算的实际结果都不低于 `floor_net_e6`。下单的策略只在测试里，扫描本身不产生意图。`tests/test_structure_fees.py` 让扫描与账本取同一份合成公告：逐笔费用与最终现金相同，拆单后的净费不超过 `fee_upper_e6`，挂单费率未知时账本拒绝入账而不当作免费。费率变更前后各用当时可见且有效的版本，金额另以手算核对；决策后才公布的修订不改变原扫描。`fee_upper_e6` 与 `floor_net_e6` 只对决策时已知的费率成立：决策后才公布、成交前已生效的加价按新价实付，账本记 `fee_above_reserved`，扫描无从预知。使用这两个数时须连同 `fee_effective_to_ns` 与 `blocking` 一起看。
+`tests/test_structure_replay.py` 用正式回放、撮合与账本核对数字：逐个结算结果的现金变动与 `net_by_state_e6` 相等；单腿持有与撤出和 `single_leg` 相等；各腿先后到达、盘口在途中变化、部分成交、分币价位、整单拆成零散成交、两种账户精度，以及任务书第 06 节的压力情景（延迟加倍、可见量减半、恶化一档、三者联合）下，持有到结算的实际结果都不低于 `floor_net_e6`。下单的策略只在测试里，扫描本身不产生意图。`tests/test_structure_fees.py` 让扫描与账本取同一份合成公告：逐笔费用与最终现金相同，拆单后的净费不超过 `fee_upper_e6`，挂单费率未知时账本拒绝入账而不当作免费。费率变更前后各用当时可见且有效的版本，金额另以手算核对；决策后才公布的修订不改变原扫描。`fee_upper_e6` 与 `floor_net_e6` 只对决策时已知的费率成立：决策后才公布、成交前已生效的加价按新价实付，账本记 `fee_above_reserved`，扫描无从预知。使用这两个数时须连同 `fee_effective_to_ns` 与 `blocking` 一起看。`tests/test_structure_eval.py` 再经研究评估的正式导出：成本、净额与扫描一致，同一事件的各腿算一组，未成交的一腿计入成交率，两套组合不能重复使用同一深度。
 
 其余测试在 `tests/test_structure.py`，其中一项用随机结果、随机部分成交与随机拆单的独立计算核对最低净额。
 

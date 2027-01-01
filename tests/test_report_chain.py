@@ -19,6 +19,7 @@ from kqr.ledger.book import BookFailed
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.models.interface import ModelCard
 from kqr.oms import engine as oms_engine
+from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Report, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, lines, replay, tie_sensitivity
@@ -575,6 +576,51 @@ def test_one_reason_with_two_quantities_waits_for_a_human(make, chosen):
     assert (o["state"], o["closure"]["filled_e2"]) == ("canceled" if chosen == 300 else "closing", chosen)
     assert ("已了结订单" in page, len(a["opportunities"])) == ((True, 1) if chosen == 300 else (False, 0))
     account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
+
+
+def test_wrong_ruling_is_shown_and_then_corrected_on_the_same_chain(make):
+    """成交与终态都来自同一次回放，只是账户先听到一份错误的终态，尾笔又迟到。误选 300 后尾笔被拒收，再改判 400 才入账。
+
+    每一步都从头生成页面：尾笔入账前告警不被“已了结”掩盖，重开库后内容相同。
+    """
+    tail = []
+
+    def watch(self, report, now_ns):
+        if isinstance(report.body, Fill) and report.body.yes_price_e4 == 5600:
+            tail.append(report)
+            return
+        if isinstance(report.body, OrderClosed):
+            ReplayAccount.on_report(self, replace(report, report_id="false", body=replace(report.body, filled_count_e2=300, evidence_id="false")), now_ns)
+        ReplayAccount.on_report(self, report, now_ns)
+
+    account = make(watch)
+    book = replace(market()[0], payload=depth((5400, 200), (5500, 100), (5600, 100)))
+    r, venue = oms_run([book], replace(chain_intent(), count_e2=500, limit_yes_e4=5600), account=account)
+    own = {"records": venue.records(), "trace": r.trace}
+    assert len(tail) == 1 and [f["yes_price_e4"] for f in shown(account, **own)[0]["fills"]] == [5400, 5500]
+    assert shown(account, **own)[0]["orders"][0]["state"] == "disputed"
+
+    account.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    ReplayAccount.on_report(account, tail[0], 8000 * MS)
+    s, _, page = shown(account, **own)
+    o = s["orders"][0]
+    assert (o["state"], o["closure"]["filled_e2"], len(s["fills"])) == ("canceled", 300, 2)
+    held = {a["kind"]: a["end_ns"] for a in s["alerts"]}
+    assert held["fill_not_booked"] is None and held["order_mismatch"] is None and held["ledger_incident"] is None
+    assert "成交未入账" in page and "未采信、未入账，损益不可认证" in page
+
+    account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
+        oms.correct_close("i1", "reviewer", "checked", "t2", filled_e2=400)
+        s, a, page = shown(account, oms, **own)
+        o = s["orders"][0]
+        assert (o["state"], o["closure"]["filled_e2"], o["closure"]["evidence_id"]) == ("canceled", 400, "t2")
+        assert [f["yes_price_e4"] for f in s["fills"]] == [5400, 5500, 5600] and s["positions"][0]["qty_e2"] == 400
+        assert [x["unfilled_e2"] for x in a["opportunities"]] == [100] and s["equity"][-1]["cash_reserved_e6"] == 0
+        assert {k for k, end in ((x["kind"], x["end_ns"]) for x in s["alerts"]) if end is None} >= {"fill_not_booked", "order_mismatch"}  # 更正不代替复核
     with reopened(account) as oms:
         assert shown(account, oms, **own)[0] == s
 
