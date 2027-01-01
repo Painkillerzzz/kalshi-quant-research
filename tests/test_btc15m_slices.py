@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 
+from kqr.core.visibility import FactTable
 from kqr.data.report import coverage
 from kqr.data.store import Dataset, write
 from kqr.data.vault import Vault, write_labels
@@ -116,6 +117,28 @@ def test_trade_window_ends_where_the_proof_ends_and_is_visible_no_earlier_than_t
     assert reason(stale, "trade_count") == "window_unproven"
     quiet_book = one("normal", 60, replace(W, books=tuple(f for f in W.books if f.available_at_ns < t - 90 * SECOND)))
     assert reason(quiet_book, "bid") == "stale" and value(quiet_book, "trade_count") == len(inside)
+
+
+def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
+    """盘口库按（市场, 决策时刻）答复覆盖证明，见 #136。接上后与登记成事实的同一份证明给出同样的切片，证明作废时写缺失而不是零。"""
+
+    class Store:
+        broken = False
+
+        def trade_coverage_as_of(self, market, decision_time_ns):
+            a = FactTable(W.feeds).as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
+            return replace(a, value=None, reason="not_yet_available", detail="trade_gap") if self.broken else a
+
+    store, rows = Store(), [r for r in x.universe("synthetic", W.plan, W.contracts()) if r.selected]
+    extractor, inputs = W.open()
+    made = lambda: list(build(rows, lambda: (extractor, {**inputs, "trade_feed": x.TradeProofs(store)}), "s"))  # noqa: E731
+    assert made() == list(build(rows, W.open, "s"))
+    store.broken = True
+    for s in made():
+        v = {v.name: v for v in s.values}["trade_count"]
+        assert (v.value, v.reason) == (None, "window_unproven") and v.stamp.evidence_ids
+    with pytest.raises(ValueError, match="龄期"):
+        x.TradeProofs(store).as_of(("synthetic", "trade_feed", "M"), 0, max_age_ns=1)
 
 
 def test_missing_trade_proof_shows_in_the_coverage_report(tmp_path):

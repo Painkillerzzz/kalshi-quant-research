@@ -165,8 +165,20 @@ class TradeFeed:
             raise ValueError("覆盖的起点晚于终点")
 
 
+@dataclass(frozen=True)
+class TradeProofs:
+    """把盘口库逐笔频道的覆盖证明（trade_coverage_as_of）接成 trade_feed 数据源，答案原样交出。龄期由特征构建按 proved_ns 判断。"""
+
+    store: object
+
+    def as_of(self, entity, decision_time_ns, *, max_age_ns, min_tier="V2") -> Answer:
+        if max_age_ns is not None:
+            raise ValueError("覆盖证明不在这里限龄期")
+        return self.store.trade_coverage_as_of(entity[2], decision_time_ns)
+
+
 def sources(contracts: ContractQuery, books: BookView, feeds: Facts, ticks: Iterable[IndexTick], environment: str) -> Mapping[str, Facts]:
-    """feeds 为逐笔订阅的覆盖证明。没有就传空的 FactTable，逐笔统计随之一律写 window_unproven。"""
+    """feeds 为逐笔订阅的覆盖证明，盘口库的经 TradeProofs 接入。没有就传空的 FactTable，逐笔统计随之一律写 window_unproven。"""
     return {"trade_feed": feeds, "contract": Definitions(contracts), "strike": Strikes(contracts), "book": books, "index": FactTable(index_facts(ticks, environment))}
 
 
