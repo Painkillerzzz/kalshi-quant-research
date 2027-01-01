@@ -138,9 +138,11 @@ def test_ordinary_progress_and_repeated_pages_are_not_disagreements(check):
 @pytest.mark.parametrize(("result", "final", "paid", "kind", "code"), [
     ("yes", "100.01", "1.0000", "matches", 0), ("yes", "100.01", "1", "matches", 0), ("no", "99.99", "0.00", "matches", 0),
     ("yes", "100.01", "0.0000", "contradictions", 3), ("no", "99.99", "1.0000", "contradictions", 3), ("yes", "100.01", "0.5000", "contradictions", 3),
-    ("yes", "100.01", None, "missing", 0), ("no", "99.99", "", "missing", 0),
+    ("yes", "100.01", None, "missing", 0), ("no", "99.99", None, "missing", 0), ("yes", "100.01", "", "unreadable", 3), ("no", "99.99", "", "unreadable", 3),
     ("yes", "100.01", "1e0", "unreadable", 3), ("yes", "100.01", "abc", "unreadable", 3),
-    ("yes", "100.01", 1, "unreadable", 3), ("yes", "100.01", 1.0, "unreadable", 3), ("yes", "100.01", "1.00000", "unreadable", 3), ("no", "99.99", 0, "unreadable", 3), ("no", "99.99", "0", "matches", 0),
+    ("yes", "100.01", 1, "unreadable", 3), ("yes", "100.01", 1.0, "unreadable", 3), ("yes", "100.01", "1.0000000", "unreadable", 3), ("no", "99.99", 0, "unreadable", 3), ("no", "99.99", "0", "matches", 0),
+    ("yes", "100.01", "1.000000", "matches", 0), ("yes", "100.01", "1.00000", "matches", 0), ("no", "99.99", "0.000000", "matches", 0),
+    ("yes", "100.01", "0.999999", "contradictions", 3), ("yes", "100.01", "1.000001", "unreadable", 3), ("no", "99.99", "0.000001", "contradictions", 3), ("no", "99.99", "-0", "unreadable", 3),
 ])  # fmt: skip
 def test_the_published_payout_is_checked_against_the_result(check, result, final, paid, kind, code):
     """公布值、方向与时刻都相符，支付仍可能相反。没有提供与明确矛盾分开计。"""
@@ -151,11 +153,11 @@ def test_the_published_payout_is_checked_against_the_result(check, result, final
 
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize(("result", "final"), [("yes", "100.01"), ("no", "99.99")])
-@pytest.mark.parametrize(("kind", "found"), [("wrong", "payout_contradictions"), ("bad", "payout_unreadable"), ("number", "payout_unreadable"), ("right", None), ("other_form", None), ("absent", None)])
+@pytest.mark.parametrize(("kind", "found"), [("wrong", "payout_contradictions"), ("bad", "payout_unreadable"), ("number", "payout_unreadable"), ("empty", "payout_unreadable"), ("right", None), ("other_form", None), ("absent", None)])
 def test_a_bad_payout_is_found_on_either_side_even_when_the_other_gives_none(check, result, final, kind, found, swap):
     """一侧没有提供支付，另一侧给出的仍按它自己的结果核对。没有提供、等值的不同写法都不算错。"""
     right, wrong = ("1.0000", "0.0000") if result == "yes" else ("0.0000", "1.0000")
-    paid = {"wrong": wrong, "bad": "abc", "number": int(right[0]), "right": right, "other_form": right[0], "absent": None}[kind]
+    paid = {"wrong": wrong, "bad": "abc", "number": int(right[0]), "empty": "", "right": right, "other_form": right[0], "absent": None}[kind]
     chain, other = (market(1, final, result=result, settlement_value_dollars=v) for v in ((paid, None) if swap else (None, paid)))
     code, out, _ = check(chain, more=[{"rows": [other], **NEW}])
     g, outside = out["fingerprints"][check.prints[0]], out["outside_run"]
@@ -164,6 +166,20 @@ def test_a_bad_payout_is_found_on_either_side_even_when_the_other_gives_none(che
     for k in ("payout_contradictions", "payout_unreadable"):
         assert (at[k], quiet[k]) == (int(k == found), 0)
     assert g["payout_missing"] == (0 if swap and kind != "absent" else 1)
+
+
+def test_an_absent_field_is_counted_as_missing_and_never_as_a_match(check):
+    row = market(1)
+    del row["settlement_value_dollars"]
+    code, out, _ = check(row)
+    g = out["fingerprints"][check.prints[0]]
+    assert (code, g["payout_missing"], g["payout_matches"]) == (0, 1, 0)
+
+
+def test_a_contract_with_an_unreadable_and_an_opposite_payout_keeps_both_reasons(check):
+    rows = [market(1, settlement_value_dollars=v) for v in ("abc", "0.0000")]
+    code, out, _ = check(market(1), more=[{"rows": rows, **NEW}])
+    assert (code, out["outside_run"]["payout_contradictions"], out["outside_run"]["payout_unreadable"]) == (3, 1, 1)
 
 
 def test_one_wrong_payout_among_right_ones_is_enough(check):

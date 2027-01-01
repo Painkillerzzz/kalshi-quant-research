@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from replay_stubs import StubRules
 from test_book import Books
 from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, experiment, go, member
 from test_quality import plan
@@ -22,7 +23,7 @@ from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
 from kqr.ledger.fees import terms_from_version
 from kqr.ledger.types import CancelRequested
-from kqr.replay.api import Decision
+from kqr.replay.api import Decision, Event, Kind, Tier
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig
 from kqr.replay.provenance import Unverified, replay_from_books
@@ -71,6 +72,19 @@ class Reader(Fitted):
         return super().decide(clock, state, account, params)
 
 
+class OpenRules(StubRules):
+    """各市场一直开放，没有规则变更。"""
+
+    def rules(self, ticker, at_ns):
+        return replace(RULES, close_ns=100 * D) if ticker in self.tickers else None
+
+    def unusable(self, ticker, at_ns):
+        return None if ticker in self.tickers else "unknown"
+
+    def graded(self, grade):
+        return grade
+
+
 class Lab:
     def __init__(self, books, names=("M",), change=lambda setup, parts: None):
         self.books, self.names, self.change = books, names, change
@@ -86,14 +100,15 @@ class Lab:
         w.terms = terms_from_version(setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value, 100)
         config = ReplayConfig(setup.environment, setup.start_ns, setup.decision_end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
         strategy = NeverTrade() if setup.role == NO_TRADE else Reader(w.plan, config.decision_times(), setup.fit_cutoff_ns)
-        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r}
+        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r, "rules": OpenRules(*markets)}
+        parts["again"] = parts["rules"]
         self.change(setup, parts)
         account, books = w.account(w), parts["books"]
-        venue = lambda: SimVenue(data_environment=ENV, rules=lambda t, at: replace(RULES, close_ns=100 * D), grade=lambda t, at: Grade.C, model=setup.fill)  # noqa: E731
+        venue = lambda rules: SimVenue.from_contracts(rules, lambda t, at: Grade.C, model=setup.fill)  # noqa: E731
         until = setup.end_ns
-        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(), account, max_age_ns=parts["age"])
+        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(parts["rules"]), account, max_age_ns=parts["age"])
         events = [*w.events, *(e for m in parts["markets"] for e in book_events((ENV, m), books.window(m, setup.start_ns, until)[1]))]
-        return Completed(account.book, account.facts, Source(result, config, tuple(events), venue(), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
+        return Completed(account.book, account.facts, Source(result, config, tuple(events), venue(parts["again"]), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
 
 
 def gated(threshold="0.9", **kw):
@@ -423,6 +438,44 @@ def test_a_consistent_record_left_by_an_older_rule_is_refused(registry, store):
         go(desk(registry, Lab(store(tape()), change=lambda s, p: p.update(record=older))))
 
 
+def halted(edit=None, record=lambda r: r):
+    """奇数日的市场自零时起停牌，全程不恢复，盘口照常。"""
+    def change(setup, parts):
+        w = parts["world"]
+        days = [d for d in range(setup.start_ns // D, setup.end_ns // D) if d % 2 == PARITY]
+        w.events += [Event("status", d, Kind.MARKET_HALT, (ENV, f"M{d}"), d * D, 1, d * D, Tier.V1, f"halt-{d}") for d in days]
+        if edit:
+            edit(setup, parts)
+        parts["record"] = record
+    return change
+
+
+def open_all_along(r):
+    """改成全程可以撮合，并更新记录摘要。"""
+    body = {k: v for k, v in r.items() if k != "record_sha256"} | {"venue_coverage": {m: [[0, rows[-1][1], None]] for m, rows in r["venue_coverage"].items()}}
+    return body | {"record_sha256": digest(body)}
+
+
+def test_a_halted_market_stays_in_the_denominator_and_its_record_is_rebuilt(registry, store):
+    """G4-142-05：没有委托时，运行记录看不出停牌。须由入口重建撮合状态，与同源记录比对。"""
+    books, e = store(tape()), gated("0.4")
+    m = go(desk(registry, Lab(books, change=halted(no_orders)), e=e))[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "11", "1")
+    with pytest.raises(Unverified, match="重建的结果不符"):
+        go(desk(registry, Lab(books, change=halted(no_orders, open_all_along)), e=e))
+    with pytest.raises(Unverified, match="目标市场之内"):  # 停牌期间下了单
+        go(desk(registry, Lab(books, change=halted()), e=e))
+    assert [r["status"] for r in registry._bodies("finish")][-2:] == ["failed"] * 2
+
+
+def test_the_rebuilt_venue_must_state_the_same_rules(registry, store):
+    def change(setup, parts):
+        parts["again"] = OpenRules(*parts["markets"])
+        parts["again"].edge = "early"
+    with pytest.raises(Unverified, match="规则来源"):
+        go(desk(registry, Lab(store(tape()), change=change)))
+
+
 def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path):
     """滚动测试合格而盲测段缺半数盘口：只回否决结论。"""
     lab = Lab(store(tape(at=lambda n, d: 1 if d < 15 else 2)))
@@ -458,6 +511,40 @@ def test_coverage_equal_to_the_threshold_is_not_rejected(registry, store, thresh
     books = store(tape(at=lambda n, d: 5 + 2 * (d % 2)))
     out = go(desk(registry, Lab(books, change=no_orders), e=e))
     assert rejected(e, out) is outcome
+
+
+def covered(metric, good, total, threshold, op, shown):
+    """只看一条覆盖率否决条款：shown 为取舍后的展示值。"""
+    row = (gated() if metric == "book_coverage" else experiment()).as_dict()
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] != metric] + [{"metric": metric, "op": op, "threshold": threshold, "effect": "reject", "scenario": "base"}]
+    part = {"book_coverage": "valid", "coverage": "shared"}[metric]
+    return f"{metric}@base" in judge(Experiment.from_dict(row), {"base": {metric: shown, f"{metric}:{part}": str(good), f"{metric}:total": str(total)}}, attempts=1).failed
+
+
+@pytest.mark.parametrize("metric", ["book_coverage", "coverage"])
+@pytest.mark.parametrize("good, total, threshold, op, shown, hit", [
+    (16, 24, "0.666666666667", "lt", "0.666666666667", True),  # 展示值恰等于门槛，实际更小
+    (8, 24, "0.333333333333", "le", "0.333333333333", False),  # 反向：实际略大于门槛
+    (12, 24, "0.5", "lt", "0.500000000000", False),
+    (12, 24, "0.5", "le", "0.500000000000", True),
+])  # fmt: skip
+def test_coverage_is_judged_on_the_counts_not_the_rounded_text(metric, good, total, threshold, op, shown, hit):
+    """G5-EVAL-150-05。"""
+    assert covered(metric, good, total, threshold, op, shown) is hit
+
+
+@pytest.mark.parametrize("metric, part", [("book_coverage", "valid"), ("coverage", "shared")])
+@pytest.mark.parametrize("counts", [
+    {"total": "24"}, {"part": "16"}, {}, {"part": "-1", "total": "24"}, {"part": "25", "total": "24"}, {"part": "0", "total": "0"}, {"part": "16.0", "total": "24"}, {"part": "x", "total": "24"},
+])  # fmt: skip
+@pytest.mark.parametrize("op", ["lt", "le"])
+def test_coverage_without_whole_counts_is_no_evidence(metric, part, counts, op):
+    """G5-EVAL-150-05：16/24 的展示值恰等于门槛。计数缺失或不合法时不得退回展示值。"""
+    row = (gated() if metric == "book_coverage" else experiment()).as_dict()
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] != metric] + [{"metric": metric, "op": op, "threshold": "0.666666666667", "effect": "reject", "scenario": "base"}]
+    found = {metric: "0.666666666667"} | {f"{metric}:{part if k == 'part' else k}": v for k, v in counts.items()}
+    v = judge(Experiment.from_dict(row), {"base": found}, attempts=1)
+    assert f"{metric}@base" in v.missing and f"{metric}@base" not in v.failed and v.outcome in ("insufficient_evidence", "rejected")
 
 
 def test_the_rule_and_the_origin_come_together(registry, store):

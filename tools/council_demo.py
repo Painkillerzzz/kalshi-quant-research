@@ -95,7 +95,12 @@ def main() -> int:
     print("合成数据，只验证流程，不代表任何模型的能力")
     for name, a in report.arms.items():
         brier = f"{a.forecast.brier.mean:.4f}" if a.forecast else "-"
-        print(f"{name:34} 样本 {a.samples} 判对 {a.correct}/{a.decided} Brier {brier} 调用 {a.calls} 延迟中位 {a.latency_ns.get('p50', 0) / S:g}s")
+        print(f"{name:34} 样本 {a.samples} 判对 {a.correct}/{a.decided} Brier {brier}（自身 {a.scored_markets or 0} 个市场） 调用 {a.calls} 延迟中位 {a.latency_ns.get('p50', 0) / S:g}s")
+    c = report.common
+    print(f"以上各行来自各自的子集，不能横向排名。共同部分：{len(c.decided_arms)} 种方法都有分类的样本 {c.decided}/{c.samples}，{len(c.scored_arms)} 种方法都有概率评分的市场 {c.scored}/{c.markets}")
+    for name in sorted({*c.correct, *c.brier}):
+        print(f"{name:34} 共同判对 {c.correct.get(name, '-')} 共同 Brier {f'{c.brier[name]:.4f}' if name in c.brier else '-'}")
+    print("".join(f"{x}\n" for x in c.notes), end="")
     return 0
 
 

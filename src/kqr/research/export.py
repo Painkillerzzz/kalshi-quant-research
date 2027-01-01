@@ -10,7 +10,7 @@
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from itertools import accumulate
 
@@ -22,6 +22,7 @@ from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
+from kqr.replay.provenance import VenueLog
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
 from kqr.research.stress import fee_table_sha256
@@ -56,10 +57,12 @@ def export_run(
     group_of: Callable[[MarketRef], str],
     max_quote_age_ns: int,
     marks: Iterable[int] = (),
+    watch: Iterable[str] = (),
 ) -> TradingRun:
     """`facts` 为按送达次序的 (事实, 送达时刻)。报价超龄或费率当时未公布的持仓按没有报价处理。
 
     `marks` 为额外估值时刻；回撤只在估值时刻可见，不是连续路径的上界。
+    `watch` 为须在重跑中逐次决策记下撮合能否成交的市场，见 `TradingRun.venue_coverage`。
     """
     facts, marks = list(facts), list(marks)
     if any(type(t) is not int for t in (start_ns, end_ns, max_quote_age_ns, *marks, *(at for _, at in facts))):
@@ -175,7 +178,7 @@ def export_run(
             mark(at)
     if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
         raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
-    exchange = _rerun(source, facts, approved)
+    exchange = _rerun(source, facts, approved, tuple(watch))
     issues |= _check_fee_use(source, dict(used))
 
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
@@ -193,7 +196,7 @@ def export_run(
     }  # fmt: skip
     return TradingRun(
         ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
-        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills),
+        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills), {m: tuple(map(tuple, rows)) for m, rows in exchange.log_of_venue.rows.items()},
     )  # fmt: skip
 
 
@@ -254,8 +257,9 @@ class _Callbacks:
 class _Exchange(_Run):
     """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
 
-    def __init__(self, source: Source, bodies: dict[str, object]):
+    def __init__(self, source: Source, bodies: dict[str, object], watch: tuple[str, ...]):
         super().__init__(source.config, source.events, (), {}, None, source.venue, None)
+        self.log_of_venue = VenueLog(watch, source.venue.untradable)
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
@@ -289,7 +293,7 @@ class _Exchange(_Run):
                     self.push(self.arrival_ns(t["at_ns"], s.request_id, t["at_ns"] if own else index), ARRIVAL, (s, None))
 
     def decision(self, at_ns, index) -> None:
-        pass
+        self.log_of_venue.ask(index, at_ns)
 
     def apply(self, at_ns, placed) -> None:
         if placed.event.kind in BOOKS:
@@ -346,7 +350,7 @@ def _check_manifest(source: Source) -> None:
         raise ValueError("重跑须用尚未用过的模拟交易所")
 
 
-def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent]) -> _Exchange:
+def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent], watch: tuple[str, ...]) -> _Exchange:
     """`approved` 为账本重放得出的获批意图，数量已按批准的缩减。发出的请求须与之逐一对应，不多不少。"""
     r = source.result
     bodies = {(at, digest(plain(i))): i for (at, _), i in approved.items()}
@@ -354,19 +358,38 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
     if wrong := [i.intent_id for key, i in bodies.items() if sent[key] != 1]:
         raise ValueError(f"账本批准的意图没有恰好发出一次，或发出的内容、数量与批准的不同: {wrong}")
     bodies |= {(at, digest(plain(f))): f for f, at in facts if isinstance(f, CancelRequested)}
-    exchange = _Exchange(source, bodies)
+    exchange = _Exchange(source, bodies, watch)
     exchange.go()
     if _outcome(exchange.trace) != _outcome(r.trace):
         raise ValueError("重跑得到的到达、回报与结算送达同原记录不符")
 
     delivered = {(t["at_ns"], digest(t["report"]["body"])) for t in r.trace if t["type"] == "report"}
     settled = {(at, digest(encode(f))) for at, f in exchange.settled}
+    full = _filled_up(r.trace, {i.intent_id: i.count_e2 for i in approved.values()})
     for f, at in facts:  # 成交在重放账本时已逐笔核对
-        if isinstance(f, OrderClosed) and (at, digest(plain(f))) not in delivered:
+        if isinstance(f, OrderClosed) and (at, digest(plain(f))) not in delivered and not (f.reason == "filled" and (at, f.intent_id, f.filled_count_e2, f.evidence_id) in full):
             raise ValueError(f"{f.intent_id} 的成交或终态不在该时刻送达的回报中")
         if isinstance(f, (Determination, SettlementPaid)) and (at, digest(encode(f))) not in settled:
             raise ValueError(f"{f.ticker} 的结果或到账不在该时刻送达的事件中")
     return exchange
+
+
+def _filled_up(trace, counts: Mapping[str, int]) -> set[tuple]:
+    """使订单恰好全部成交的那笔成交：(送达时刻, 意图, 数量, 证据)。订单管理此时即记终态，以该笔成交为据，不等随后的终态回报。
+
+    同一成交重复送达只计一次。限制：成交曾被搁置、由别的订单的回报带动入账时，终态时刻晚于成交送达，这里对不上，导出拒绝。
+    """
+    out, got, seen = set(), Counter(), set()
+    for t in trace:
+        if t["type"] == "report" and t["report"]["kind"] == "fill":
+            f = t["report"]["body"]
+            if f["fill_id"] in seen:
+                continue
+            seen.add(f["fill_id"])
+            got[f["intent_id"]] += f["count_e2"]
+            if got[f["intent_id"]] == counts.get(f["intent_id"]):
+                out.add((t["at_ns"], f["intent_id"], got[f["intent_id"]], f["evidence_id"]))
+    return out
 
 
 def _check_fee_use(source: Source, used: dict[int, list[dict]]) -> set[str]:

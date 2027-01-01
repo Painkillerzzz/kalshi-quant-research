@@ -5,12 +5,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # 模型已接入（#120），缺任何一件都是误删或改名，算失败；全部删掉也一样
 # 每组用例逐个点名：只凭通配，整组删掉一组仍会通过。改名或增减用例组时同步改这里
-groups=(demo modules predictions sequences tabular torch) missing=()
+groups=(columns demo modules predictions sequences store tabular torch) missing=()
 for part in src/kqr/learn/__main__.py tests/learn_samples.py "${groups[@]/#/tests/test_learn_}" requirements-ml.txt; do
   case "$part" in tests/test_learn_*) part+=.py ;; esac
   [ -e "$part" ] || missing+=("$part")
 done
 if [ "${#missing[@]}" != 0 ]; then echo "模型接入的材料不完整，缺: ${missing[*]}" >&2; exit 1; fi
+# 反过来也要核对：未登记的文件若为空或收集不到用例，报告里不会出现它
+for f in tests/test_learn_*.py; do
+  known=; for g in "${groups[@]}"; do [ "$f" != "tests/test_learn_$g.py" ] || known=1; done
+  # 变量名须加花括号：macOS 自带的 bash 3.2 会把紧随其后的中文首字节并入变量名
+  [ -n "$known" ] || { echo "未登记的模型用例文件: ${f}，请加入本脚本的 groups" >&2; exit 1; }
+done
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 "$1" -m venv "$work/venv"; py="$work/venv/bin/python"
 "$py" -VV

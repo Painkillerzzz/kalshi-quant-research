@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from kqr.external import cfbench
 from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
@@ -223,7 +224,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         return self.at
 
 
-def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), silent=False, copies=1):
+def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), silent=False, copies=1, closing=None):
     """逐次连接推送给定的帧，推完断开；silent 时改为再无动静。帧写成 (连接后第几秒到达, 帧)，已到而未读的留在缓冲里。
 
     disk_s 为第 disk_until 秒之前每次刷盘阻塞的秒数。返回各次连接留存的原文，以及各次连接持续的秒数。
@@ -247,7 +248,7 @@ def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), sil
             if self.next is None:
                 if silent:
                     await asyncio.Event().wait()
-                raise ConnectionClosedError(None, None)
+                raise ConnectionClosedError(closing, None)
             at, frame = self.next if isinstance(self.next, tuple) else (0, self.next)
             if (left := self.opened + at - asyncio.get_running_loop().time()) > 0:
                 await asyncio.sleep(left)
@@ -280,6 +281,12 @@ def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), sil
 
 def closings(root):
     return [r["reason"] for r in SegmentReader(root).records() if r["kind"] == "ws_close"]
+
+
+@pytest.mark.parametrize(("closing", "kept"), [(None, [("closed_abnormal", None)]), (Close(1000, ""), [("closed_1000", None)]), (Close(1008, "too slow"), [("closed_1008", "too slow")])], ids=["没有关闭帧", "没有说明", "有说明"])
+def test_the_reason_given_by_the_server_is_kept(tmp_path, monkeypatch, closing, kept):
+    replay(tmp_path / "d", monkeypatch, [[]], closing=closing)
+    assert [(r["reason"], r.get("close_text")) for r in SegmentReader(tmp_path / "d").records() if r["kind"] == "ws_close"] == kept
 
 
 @pytest.mark.parametrize("pace_s", [0.1, 1])
@@ -881,6 +888,35 @@ def test_a_planned_lane_that_never_appeared_is_all_missing(tmp_path, capsys):
     assert report(root, window=(CLOSE, CLOSE + MINUTE))["planned"]["lanes_expected"] is None
     with pytest.raises(SystemExit):
         report_main(["--data-dir", str(root), "--lane", "BRTI#a"])
+
+
+def minute_of(root, *, lane="BRTI#a", again=None):
+    """一路在 [收盘−60 秒, 收盘＋60 秒) 内逐秒齐全，均值都对；again 为同一路另一连接在第 5 秒给出的值。"""
+    mean = lambda a, b: f"{sum(range(a, b)) / 60:.8f}"  # noqa: E731
+    push = lambda s: tick(CLOSE + s * 1000, str(100 + s), quarter=(RISING, 60) if s == 0 else None, trailing=(mean(40, 100), 60) if s == 0 else None)  # noqa: E731
+    with SegmentStore(root, environment="synthetic") as store:
+        for n, frames in enumerate([[(s, push(s)) for s in range(-60, 60)], *([[(5, tick(CLOSE + 5000, again))]] if again else [])]):
+            base = {"source": "kalshi_ws", "connection_instance_id": f"c{n}"}
+            store.append({**base, "kind": "ws_open", "subscription_id": lane, "received_at_ns": (CLOSE - 61_000) * 10**6})
+            for s, m in frames:
+                store.append({**base, "kind": "ws_frame", "received_at_ns": (CLOSE + s * 1000 + 50) * 10**6, "raw": json.dumps(m)})
+    return root
+
+
+def test_a_planned_window_says_what_falls_short(tmp_path):
+    """各路合并后的零缺不等于齐全：只录到计划外的一路时，计划内的那路全缺。有冲突的点在，却不能用来复算。"""
+    at = (CLOSE, CLOSE + MINUTE)
+    whole_lane = minute_of(tmp_path / "a")
+    fine = report(whole_lane, window=at, expected=["BRTI#a"])["planned"]
+    assert fine["short"] == [] and fine["lanes_unexpected"] == []
+    assert report(whole_lane, window=at)["planned"]["short"] == ["lanes_not_given"]
+    other = report(minute_of(tmp_path / "b", lane="BRTI#b"), window=at, expected=["BRTI#a"])["planned"]
+    assert other["missing_points"] == 0 and other["lanes"]["BRTI#a"]["missing_points"] == 60 and other["lanes_unexpected"] == ["BRTI#b"]
+    assert other["short"] == ["lanes", "lanes_unexpected"]
+    clash = report(minute_of(tmp_path / "c", again="7"), window=at, expected=["BRTI#a"])["planned"]
+    assert (clash["missing_points"], clash["conflicts"], clash["short"]) == (0, 1, ["conflicts"])
+    early = report(whole_lane, window=(CLOSE - 2 * MINUTE, CLOSE + MINUTE), expected=["BRTI#a"])["planned"]
+    assert early["short"] == ["missing_points", "lanes", "trailing_average"]
 
 
 def test_a_planned_window_must_make_sense(tmp_path, capsys):

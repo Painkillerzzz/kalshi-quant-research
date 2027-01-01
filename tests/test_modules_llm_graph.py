@@ -134,3 +134,22 @@ def test_a_withdrawn_online_model_is_refused_despite_an_earlier_answer():
     asked = []
     gate, _ = rounds("online", rules=replace(allowed, online_models=frozenset()), asked=asked)
     assert once(gate, cache)[0] == "error" and asked == []
+
+
+@pytest.mark.parametrize("replica, asked", [(0, ["llm-a"]), (1, ["llm-a", "llm-b"])])
+def test_only_a_declared_replica_is_an_independent_answer(replica, asked):
+    """同一次运行内完全相同的两个节点只问一次、只计一次费；写明不同 replica 的才各问一次、各自留痕。"""
+    seen = []
+    gate, _ = rounds("synthetic", asked=seen)
+    reg = registry(llm=lambda params: LlmModule(gate, params, Frozen(0, "syn:freeze")))
+    node = lambda name, n: NodeSpec(name, "llm", "1", PARAMS | {"output": "distribution"}, (Link("request", "input:request"),), limits=ROOM, replica=n)  # noqa: E731
+    pair = node("llm-a", 0), node("llm-b", replica)
+    if not replica:
+        with pytest.raises(ValueError, match="replica"):  # 同一个答案不能在一次聚合里算两票
+            compile_graph(graph(*pair, mean("mean", "llm-a", "llm-b")), reg)
+    apart = leaf("x", 0.5), leaf("y", 0.1), mean("m-a", "llm-a", "x"), mean("m-b", "llm-b", "y"), mean("top", "m-a", "m-b")
+    plan = compile_graph(graph(*pair, *apart), reg)
+    done = Session(plan, "run").execute(run_spec(inputs={"request": sourced(request(), subject())}, permissions=OPEN, limits=ROOM + ROOM))
+    rows = {row["path"]: row["shared_from"] for row in done.trace}
+    assert [r.task_id for r in seen] == asked and done.used.calls == len(asked)
+    assert (rows["llm-a"], rows["llm-b"]) == (None, None if replica else "llm-a")

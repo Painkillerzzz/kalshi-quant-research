@@ -579,7 +579,7 @@ def test_the_mark_and_revisions_do_not_depend_on_input_order():
         assert coarse(tape) == want
 
 
-@pytest.mark.parametrize("sid, seq", [(None, 1), ("1", 1), (True, 1), (1, None), (1, "1"), (1, 1.5)])
+@pytest.mark.parametrize("sid, seq", [(None, 1), ("1", 1), (True, 1), (1, None), (1, "1"), (1, 1.5), (0, 1), (-1, 1), (1, 0), (1, -1), (0, 0), (None, None)])
 def test_a_frame_without_an_integer_subscription_and_sequence_is_audited_but_proves_nothing(sid, seq):
     """没有完整的帧键就查不出同一帧给过两份内容。它既不提供结果，也不推翻已有的结果。"""
 
@@ -598,3 +598,42 @@ def test_a_frame_without_an_integer_subscription_and_sequence_is_audited_but_pro
     tape.determined(45, seq=4, result="no", value="0.0000")
     stripped(tape)
     assert known(tape, 50) == (0, "yes", 10_000, None)
+    tape.determined(55, seq=5, result="no", value="0.0000")  # 独立的合格终态照常修订，且只自收到时起生效
+    assert known(tape, 54) == (0, "yes", 10_000, None) and known(tape, 55)[1:3] == ("no", 0)
+
+
+@pytest.mark.parametrize("source", ["page", "frame"])
+@pytest.mark.parametrize("result, value, want", [
+    ("yes", "1", 10_000), ("yes", "1.00", 10_000), ("yes", "1.000000", 10_000), ("no", "0", 0), ("no", "0.000000", 0), ("scalar", "0.420000", 4200), ("scalar", "0.5", 5000),
+    ("yes", "0.999999", "result_contradicts_value"), ("yes", "1.000001", "unknown_result_or_value"), ("no", "0.000001", "result_contradicts_value"),
+    ("scalar", "0.333333", "value_finer_than_stored"), ("scalar", "1.000001", "unknown_result_or_value"),
+    ("yes", "1.0000000", "unknown_result_or_value"), ("yes", "1e0", "unknown_result_or_value"), ("yes", "", "unknown_result_or_value"), ("yes", 1, "unknown_result_or_value"), ("no", "-0", "unknown_result_or_value"), ("yes", "１", "unknown_result_or_value"), ("yes", "1\n", "unknown_result_or_value"),
+])  # fmt: skip
+def test_the_payout_is_read_by_value_up_to_six_places_and_never_rounded(source, result, value, want):
+    """响应至多六位小数。等值写法相同；多出的非零位不舍入，YES、NO 即为矛盾，比例结算存不下时不给结果。"""
+    tape = Tape()
+    tape.page(20, result=result, settlement_value_dollars=value, expiration_value="50.00" if result == "no" else "51.00") if source == "page" else tape.determined(20, result=result, value=value)
+    table = SettlementTable(tape.rows)
+    if isinstance(want, int):
+        assert known(tape, 20)[:3] == (0, result, want) and table.audit == ()
+    else:
+        assert known(tape, 20) is None and [a["reason"] for a in table.audit] == [want]
+
+
+def test_another_way_to_write_the_same_payout_is_not_a_revision():
+    tape = Tape()
+    tape.determined(20, value="1.0000")
+    tape.page(40, settlement_value_dollars="1.000000")
+    tape.page(50, settlement_value_dollars="1")
+    assert known(tape, 60) == (0, "yes", 10_000, "51.00")
+
+
+def test_keys_equal_only_as_text_are_not_the_same_frame():
+    """数字 7 与文本 "7" 不是同一帧：后者不合格，不能使前者变成矛盾。"""
+    tape = Tape()
+    tape.determined(21, seq=7)
+    tape.determined(25, seq=7, result="no", value="0.0000")
+    raw = {**json.loads(tape.rows[-1]["raw"]), "seq": "7"}
+    tape.rows[-1]["raw"] = raw = json.dumps(raw)
+    tape.rows[-1]["raw_sha256"] = sha256(raw)
+    assert known(tape, 30) == (0, "yes", 10_000, None)
