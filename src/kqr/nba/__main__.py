@@ -4,8 +4,9 @@
     python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --source market_mid --out report.json
     python -m kqr.nba evaluate --synthetic --out report.json
     python -m kqr.nba dataset --task slate --data-dir <留存目录> --environment prod --first 2030-01-04 --last 2030-01-05 --commit <提交> --licenses <许可登记>.json --out <目录>
+    python -m kqr.nba labels --dataset <数据集目录> --data-dir <留存目录> [--data-dir <盘口录制目录>] --out <标签目录>
 
-返回码：0 完成；1 输入不合法；2 参数错误；3 已写出，但没有一场可入样。
+返回码：0 完成；1 输入不合法；2 参数错误；3 已写出，但没有一场可入样，或没有一个可用结果。
 """
 
 import argparse
@@ -94,6 +95,19 @@ def _dataset(a) -> tuple[dict, bool]:
     return made, bool(made["slices"])
 
 
+def _labels(a) -> tuple[dict, bool]:
+    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征。"""
+    from kqr.data.store import Dataset
+    from kqr.data.vault import write_labels
+    from kqr.ingest.segments import SegmentReader
+    from kqr.nba.labels import labels, relevant, summary
+
+    d = Dataset(a.dataset)
+    rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
+    made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], d.universe())
+    return {**write_labels(a.out, made), "markets": summary(states)}, any(s in ("usable", "scalar") for s in states.values())
+
+
 def _opened(extractor, catalog):
     return extractor, dataset.sources(catalog)
 
@@ -125,10 +139,15 @@ def main(argv=None) -> int:
     d.add_argument("--commit", help="生成代码的完整提交")
     d.add_argument("--licenses", type=Path, help="许可登记 JSON：来源到各用途状态与依据")
     d.add_argument("--out", type=Path, required=True)
+    t = sub.add_parser("labels", help="为一份数据集写出结算标签")
+    t.add_argument("--dataset", type=Path, required=True)
+    t.add_argument("--data-dir", type=Path, action="append", help="可给多个：轻量留存与盘口录制各有一部分")
+    t.add_argument("--synthetic", action="store_true", help="用内置合成场景代替留存")
+    t.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     real = {
         "build": lambda: (a.data_dir, a.environment, a.at), "evaluate": lambda: (a.slate, a.config),
-        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses),
+        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses), "labels": lambda: (a.data_dir,),
     }[a.command]()  # fmt: skip
     if a.synthetic and any(real) or not a.synthetic and not all(real):
         p.error("须给出全部输入，或只用 --synthetic")
@@ -138,6 +157,10 @@ def main(argv=None) -> int:
         if a.command == "dataset":
             made, usable = _dataset(a)
             print(json.dumps({k: made[k] for k in ("snapshot_id", "samples", "slices", "content_sha256")}, indent=1))
+            return 0 if usable else 3
+        if a.command == "labels":
+            made, usable = _labels(a)
+            print(json.dumps(made, indent=1))
             return 0 if usable else 3
         if a.command == "build":
             table = ForecastTable(a.forecasts.read_text(encoding="utf-8"), exploratory=a.exploratory_forecasts) if a.forecasts else None

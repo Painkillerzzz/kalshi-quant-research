@@ -87,6 +87,15 @@ def pages(postpone_at: int | None = POSTPONED_AT, order: int = 1):
     return p
 
 
+def settled_pages():
+    """同一场景赛后的目录页：两场正常结算，延期的一场按公允价。"""
+    p, at = pages(), FAIR_AT + HOUR
+    return p.markets(at, [
+        {**m, "status": "finalized", "result": "scalar" if 0 < (v := FINAL[m["ticker"][-3:]]) < 10_000 else "yes" if v else "no", "settlement_value_dollars": f"{v / 10_000:.4f}", "expiration_value": "", "settlement_ts": iso(FAIR_AT), "updated_time": iso(FAIR_AT)}
+        for pair in STARTS for m in pair_markets(pair)
+    ])  # fmt: skip
+
+
 def market_events(stale=("AAA",), depth=DEPTH) -> list[Event]:
     """每个市场一路行情，来源时刻后 50 毫秒可见。stale 各市场只有开盘时的一份，此后再无更新。"""
     out, seq = [], {}

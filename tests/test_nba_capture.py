@@ -8,6 +8,7 @@ import pytest
 from helpers import http_server
 from test_reference import PDF
 
+from kqr.catalog.settlements import SettlementTable
 from kqr.core.canonical import sha256
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.reference import TermsClient
@@ -15,7 +16,7 @@ from kqr.ingest.rest import Endpoint, ReadClient
 from kqr.ingest.segments import SegmentStore
 from kqr.nba.capture import GAP_S, WINDOW_MAX, WINDOW_S, Capture, Stopped, Throttle, main
 from kqr.nba.fixtures import SERIES, EntryPolicy, NbaCatalog
-from kqr.nba.synthetic import APPROVED, SOURCES, T0, event, milestone, pair_markets
+from kqr.nba.synthetic import APPROVED, SOURCES, T0, event, iso, milestone, pair_markets
 
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
 
@@ -365,3 +366,48 @@ def test_入口只取一轮并以退出码表示失败(tmp_path):
     for n, kw in enumerate(({"pdf": "x"}, {"cursor": {}})):
         with http_server(site(["AAABBB"], **kw)) as (port, _):
             assert main(["--environment", "synthetic", "--data-dir", str(tmp_path / f"bad{n}"), "--loopback-port", str(port), "--once"]) == 2
+
+
+def test_已结算市场按间隔另取_收盘后不再在售的一场也留下结果(tmp_path):
+    """第二轮起 A 场收盘，目录页不再给出它，只有按结算时刻查的页里有。"""
+    asked, world = [], World()
+
+    def respond(path, q, n):
+        if path != "/markets":
+            return site(["AAABBB", "CCCDDD"])(path, q, n)
+        if "min_settled_ts" in q:
+            asked.append((world.s, q))
+            return 200, {}, {"markets": [{**m, "status": "finalized", "result": "yes" if m["ticker"].endswith("AAA") else "no", "settlement_value_dollars": "1.0000" if m["ticker"].endswith("AAA") else "0.0000", "settlement_ts": iso(T0), "updated_time": iso(T0 + 60 * 10**9)} for m in pair_markets("AAABBB")] if len(asked) > 1 else [], "cursor": ""}
+        return 200, {}, {"markets": [m for p in (["CCCDDD"] if len(asked) > 1 else ["AAABBB", "CCCDDD"]) for m in pair_markets(p)], "cursor": ""}
+
+    with http_server(respond) as (port, _), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        c = world.capture(store, port, results_s=180)
+        for i in range(5):
+            world.s = max(world.s, 60.0 * i)
+            assert c.round() == []
+    rows = list(verify_evidence(tmp_path / "d").reader.records())
+    assert len(asked) == 2 and asked[1][0] - asked[0][0] >= 180 - GAP_S * 3
+    assert 0 <= T0 // 10**9 + asked[0][0] - 7 * 86_400 - int(asked[0][1]["min_settled_ts"]) <= GAP_S + 1 and set(asked[0][1]) == {"series_ticker", "min_settled_ts", "limit"}
+    table = SettlementTable(rows)
+    assert [table.history("synthetic", f"{E}-{t}")[-1].result for t in ("AAA", "BBB")] == ["yes", "no"]
+    cat = NbaCatalog(rows, "synthetic", MAPPED)
+    assert cat.rejected == [] and cat.entry(E, world.ns(), POLICY).reason == "market_not_open" and cat.entry(event("CCCDDD"), world.ns(), POLICY).game
+
+
+def test_结算页取不到或读不出_报价照常且下一轮重取(tmp_path):
+    for n, bad in enumerate(((404, {}, {}), (200, {}, {"markets": [1], "cursor": ""}))):
+        hits, world = [], World()
+
+        def respond(path, q, i, bad=bad, hits=hits):
+            if "min_settled_ts" in q:
+                hits.append(1)
+                return bad if len(hits) == 1 else (200, {}, {"markets": [], "cursor": ""})
+            return site(["AAABBB"])(path, q, i)
+
+        with http_server(respond) as (port, _), SegmentStore(tmp_path / str(n), environment="synthetic") as store:
+            c = world.capture(store, port, results_s=3600)
+            assert c.round() == ["results"]
+            first = world.ns()
+            assert (c.round(), c.round(), len(hits)) == ([], [], 2)
+        rows = list(verify_evidence(tmp_path / str(n)).reader.records())
+        assert NbaCatalog(rows, "synthetic", MAPPED).entry(E, first, POLICY).game
