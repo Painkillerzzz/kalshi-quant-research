@@ -106,14 +106,14 @@ def member(ticker, event, close, reason=None):
     return CatalogMember(ticker, event, close, 0, "seen", reason, None)
 
 
-def desk(registry, lab, e=None, fees=None, catalog=None, **kw):
+def desk(registry, lab, e=None, fees=None, catalog=None, labels=None, **kw):
     e = e or experiment()
     registry.register(e)
     if kw.get("universe"):
         catalog = catalog or Listing()
         kw = {"max_listing_age_ns": D} | kw | {"universe": catalog.recording(kw["universe"]) if isinstance(catalog, Listing) else kw["universe"]}
     protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1"} | kw))
-    return OutOfSample(registry, e.experiment_id, lab, fees=fees or Fees(FREE), inputs={}, protocol=protocol, catalog=catalog)
+    return OutOfSample(registry, e.experiment_id, lab, fees=fees or Fees(FREE), inputs={}, protocol=protocol, catalog=catalog, labels=labels)
 
 
 def go(d, phase="test"):
