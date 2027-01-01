@@ -221,9 +221,9 @@ def needy(**kw):
 
 
 def test_未授予的能力_未就绪与探索模块在运行前拒绝():
-    for kw in ({"capabilities": ("account_view",)}, {"capabilities": ("external",), "provider": "acme"}):
-        with pytest.raises(ValueError, match="能力"):
-            bind(needy(**kw), run_spec())
+    with pytest.raises(ValueError, match="能力"):
+        bind(needy(capabilities=("account_view",)), run_spec())
+    bind(needy(capabilities=("external",), provider="acme"), run_spec())  # 关闭外部调用时图仍可运行，该节点由调度器记为 denied
     bind(needy(capabilities=("account_view",)), run_spec(permissions=Permissions(("account_view",))))
     with pytest.raises(ValueError, match="决策之后"):
         bind(needy(ready_at_ns=T + 1), run_spec())

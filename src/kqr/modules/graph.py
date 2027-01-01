@@ -340,6 +340,7 @@ def bind(plan: Plan, run: RunSpec) -> None:
             check_payload(i.kind, e.payload, subject)
             _need(i.kind != "quantity" or e.payload.unit == i.unit, f"输入 {i.name} 的单位不符")
     for n in plan.nodes:
-        _need(set(n.spec.capabilities) <= set(run.permissions.capabilities), f"{n.path} 需要的能力没有授予: {n.spec.capabilities}")
+        local = set(n.spec.capabilities) - {"external"}  # 关闭外部调用不影响本地节点：该节点在执行时记为 denied，由上层按最低有效数处理
+        _need(local <= set(run.permissions.capabilities), f"{n.path} 需要的能力没有授予: {n.spec.capabilities}")
         _need(n.spec.ready_at_ns <= run.decision_time_ns, f"{n.path} 在决策之后才就绪")
         _need(run.exploratory or not n.spec.exploratory, f"{n.path} 只能用于探索")
