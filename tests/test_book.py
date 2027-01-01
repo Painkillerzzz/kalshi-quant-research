@@ -1024,6 +1024,29 @@ def test_pass_that_stops_early_is_never_published(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_swallowed_mismatch_still_blocks_publication(tmp_path, monkeypatch):
+    """读取方吞掉差异异常后继续，也不能发布。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    shifted = []
+
+    def records():
+        *head, last = copy.deepcopy(t.rows)
+        yield from head
+        yield last | ({"received_at_ns": 9 * S} if shifted else {})
+
+    def swallowing(source, damages):
+        yield from rebuild_rows(source, damages)
+        shifted.append(1)
+        with pytest.raises(ValueError, match="各轮"):
+            list(source())
+
+    monkeypatch.setattr("kqr.book.build.rebuild_rows", swallowing)
+    with pytest.raises(ValueError, match="未与首轮比对一致"):
+        write_books(records, tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_steady_source_gives_the_same_digest_every_time(tmp_path):
     t = Books().open(0)
     t.snap(1, 1)
