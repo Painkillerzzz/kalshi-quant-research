@@ -4,6 +4,7 @@ import os
 import random
 import shutil
 import sqlite3
+from pathlib import Path
 
 import pytest
 from helpers import Tape, delta, http_server, market, snapshot
@@ -298,7 +299,8 @@ def test_damage_on_disk_reaches_the_report(tmp_path):
 
 @pytest.mark.parametrize("old,new", [(b'"received_at_ns":12000000000', b'"received_at_ns":19000000000'), (b'"received_at_ns":28000000000', b'"received_at_ns":21000000000')], ids=["最早后移", "最晚前移"])
 @pytest.mark.parametrize("stuck", [False, True])
-def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_path, monkeypatch, old, new, stuck):
+@pytest.mark.parametrize("lost", [False, True], ids=["清单保留", "首次重启前清单丢失"])
+def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_path, monkeypatch, old, new, stuck, lost):
     """段内时刻不可信：从上一条已封记录（10 秒）到下一段首条（30 秒）都是缺口。报告与盘口库一致，重建清单后也一样。"""
     from kqr.book.build import main
 
@@ -318,11 +320,13 @@ def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_pat
         promote = s._promote
         s._promote = lambda path: (path.write_bytes(path.read_bytes().replace(old, new)), promote(path))[1]
         if stuck:
-            monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(5, "I/O error")) if "damaged" in str(b) else real(a, b))
+            monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(5, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
         for x in parts[1]:
             s.append(strip(x))
         s.seal()
     monkeypatch.setattr(os, "replace", real)
+    if lost:
+        fresh_manifest(root)
     with SegmentStore(root, environment="synthetic", clock=late) as s:
         rest = opened(Tape(), 30, conn="c2", markets=(M1,), sub="a")
         rest.rows[0]["subscription"]["use_yes_price"] = False

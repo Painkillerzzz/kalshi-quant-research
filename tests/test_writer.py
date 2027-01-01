@@ -752,11 +752,12 @@ def alter(path, old, new):
 @pytest.mark.parametrize("change", [(b"777000", b"777600"), (b"777999", b"777001")], ids=["最早后移", "最晚前移"])
 @pytest.mark.parametrize("stuck", [False, True])
 @pytest.mark.parametrize("background", [False, True])
-def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, monkeypatch, background, stuck, change):
+@pytest.mark.parametrize("lost", [0, 2], ids=["首次重启前清单丢失", "隔离后清单丢失"])
+def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, monkeypatch, background, stuck, change, lost):
     """收到时刻变了一位，仍是合法的记录，raw 摘要也对。封段发现后移入 damaged/；移走失败的由下次接管认出。检查点不推进。"""
     root, real = tmp_path / "d", os.replace
     if stuck:
-        monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")) if "damaged" in str(b) else real(a, b))
+        monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
     with SegmentStore(root, environment="synthetic") as s:
         s.append({"kind": "note", "raw": "先前", "received_at_ns": 100})
     (good,) = SegmentReader(root).segments
@@ -773,7 +774,7 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
     assert s.failed
     monkeypatch.setattr(os, "replace", real)
     for i in range(3):
-        if i == 2:
+        if i == lost:
             for p in root.glob("manifest.sqlite3*"):
                 p.unlink()
         with SegmentStore(root, environment="synthetic") as again:
@@ -790,12 +791,14 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
     assert (span["start_ns"], span["end_ns"] >= 887999) == (100, True)
 
 
-def test_g1_109_01_an_interruption_while_sealing_is_still_adopted(tmp_path):
-    """已登记应有的摘要而尚未改名即中断，内容没有变：照常接管，重复启动结果相同。"""
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("at", ["before_rename", "after_seal", "after_manifest"])
+def test_g1_109_01_an_interruption_while_sealing_is_still_adopted(tmp_path, at, lost):
+    """已登记应有的摘要而封段中断，内容没有变：照常接管一次，重复启动结果相同，清单丢失也一样。"""
     root = tmp_path / "d"
 
     def fault(point):
-        if point == "before_rename":
+        if point == at:
             raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt), SegmentStore(root, environment="synthetic", fault=fault) as s:
@@ -804,9 +807,30 @@ def test_g1_109_01_an_interruption_while_sealing_is_still_adopted(tmp_path):
             s.seal()
         finally:
             s.failed = True  # 进程已中断，不再收尾
+    if lost:
+        for p in root.glob("manifest.sqlite3*"):
+            p.unlink()
     for _ in range(3):
         with SegmentStore(root, environment="synthetic") as again:
             assert not again.damages and [r["raw"] for r in again.records()] == ["a"]
+        assert not list((root / "open").iterdir()) and len(SegmentReader(root).segments) == 1
+
+
+def test_g1_109_01_a_torn_tail_is_still_adopted_without_the_manifest(tmp_path):
+    """没有走到封段的残尾没有应有摘要，照常截去残行接管一次。"""
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "a", "received_at_ns": 1})
+        s.flush()
+        s.failed = True
+    (path,) = (root / "open").iterdir()
+    path.write_bytes(path.read_bytes() + b'{"kind":"no')
+    for p in root.glob("manifest.sqlite3*"):
+        p.unlink()
+    for _ in range(2):
+        with SegmentStore(root, environment="synthetic") as again:
+            assert not again.damages and [r["raw"] for r in again.records()] == ["a"]
+    assert len(list((root / "adopted").iterdir())) == 1
 
 
 @pytest.mark.parametrize("slow", ["write", "sync"])

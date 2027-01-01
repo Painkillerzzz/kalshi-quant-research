@@ -125,8 +125,8 @@ def measure(frames: int, *, rate: float = 0, timeout_s: float = 600, missing: in
         trusted = os.environ.get("SSL_CERT_FILE")
         os.environ["SSL_CERT_FILE"] = pem = str(certificate(Path(d)))
         peer = context.Process(target=exchange, args=(ports, go, frames, rate, pem, missing), daemon=True)
-        peer.start()
         try:
+            peer.start()
             root = Path(d) / "d"
             with SegmentStore(root, environment="synthetic") as store, BackgroundStore(store, lambda *_: None) as queue:
                 began, seconds, cpu, stall = asyncio.run(receive(queue))
@@ -139,8 +139,9 @@ def measure(frames: int, *, rate: float = 0, timeout_s: float = 600, missing: in
                 del os.environ["SSL_CERT_FILE"]
             else:
                 os.environ["SSL_CERT_FILE"] = trusted
-            peer.terminate()
-            peer.join()
+            if peer.pid is not None:  # 可能没有启动成功
+                peer.terminate()
+                peer.join()
     at = lambda q: delays[min(len(delays) - 1, int(q * len(delays)))]  # noqa: E731
     return {
         "frames": frames, "segments": segments, "receive_s": round(seconds, 2), "durable_s": round(durable, 2), "received_per_s": round(frames / seconds), "durable_per_s": round(frames / durable),

@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import os
 import sys
 import time
 from pathlib import Path
@@ -202,3 +203,15 @@ def test_g1_109_03_a_slow_disk_at_the_end_shows_in_the_durable_time(monkeypatch)
     monkeypatch.setattr(segments, "sync", lambda fd: (time.sleep(0.3), real(fd)))
     found = bench_receive.measure(300)
     assert found["durable_s"] >= found["receive_s"] + 0.6
+
+
+@pytest.mark.parametrize("before", [None, "原来的.pem"])
+def test_g1_109_05_a_failed_start_restores_the_trust_setting(monkeypatch, before):
+    """推送进程没能启动：报错，信任设置恢复成调用之前的样子。"""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    if before:
+        monkeypatch.setenv("SSL_CERT_FILE", before)
+    monkeypatch.setattr("multiprocessing.process.BaseProcess.start", lambda self: (_ for _ in ()).throw(OSError("无法启动")))
+    with pytest.raises(OSError, match="无法启动"):
+        bench_receive.measure(10)
+    assert os.environ.get("SSL_CERT_FILE") == before

@@ -41,7 +41,6 @@ CREATE TABLE IF NOT EXISTS adoptions(
   original TEXT PRIMARY KEY, segment_sha256 TEXT, kept_bytes INTEGER NOT NULL, dropped_bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS damages(
   original TEXT PRIMARY KEY, sha256 TEXT NOT NULL, intact_prefix_bytes INTEGER NOT NULL, intact_after_damage INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS expected_digests(original TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
 """
 
 
@@ -168,17 +167,12 @@ def restored(name: str, stored: bytes, packed: bool) -> bytes:
     return content
 
 
-def mark(root: Path) -> None:
-    """写下标记并落盘。须在删除第一份原文之前完成。"""
-    path = root / "sealed" / f"{MARKER_NAME}{PLAIN}"
-    if os.path.lexists(path):
-        if read_regular(path) != MARKER:
-            raise StoreFailed("压缩标记的内容不符")
-        return
-    tmp = path.with_name(f"{uuid.uuid4()}{PACKING}")
+def put_file(path: Path, data: bytes, suffix: str = ".tmp") -> None:
+    """原子写出一个只读小文件并落盘：要么没有，要么完整。"""
+    tmp = path.with_name(f"{uuid.uuid4()}{suffix}")
     try:
         with open(tmp, "xb", opener=private) as f:
-            f.write(MARKER)
+            f.write(data)
             f.flush()
             sync(f.fileno())
         os.chmod(tmp, 0o400)
@@ -188,13 +182,24 @@ def mark(root: Path) -> None:
     _fsync_dir(path.parent)
 
 
+def mark(root: Path) -> None:
+    """写下标记并落盘。须在删除第一份原文之前完成。"""
+    path = root / "sealed" / f"{MARKER_NAME}{PLAIN}"
+    if os.path.lexists(path):
+        if read_regular(path) != MARKER:
+            raise StoreFailed("压缩标记的内容不符")
+        return
+    put_file(path, MARKER, PACKING)
+
+
 PACKING = ".packing"  # 压缩进程的临时文件。与录制端的 .tmp 分开，后者启动时会清掉上次中断的残留
 
 
+EXPECTED = ".sha256"  # open/ 中与段文件同名加此后缀：封段前登记的应有摘要。不放进清单库，清单可以丢失重建，这份证据不能随之消失
 PARTS = ("open", "sealed", "adopted", "damaged", "blobs")
 _STORE_FILES = re.compile(r"writer\.lock|compact\.lock|manifest\.sqlite3(-wal|-shm|-journal)?")
 _BACKUP_FILES = re.compile(r"manifest-\d+\.sqlite3(-wal|-shm|-journal)?|backup-\d+\.json|[0-9a-f-]{36}\.tmp")
-_MEMBERS = re.compile(r"[0-9a-f]{64}(\.jsonl(\.xz)?)?|[0-9a-f-]{36}-\d+\.jsonl|[0-9a-f-]{36}\.(tmp|packing)")
+_MEMBERS = re.compile(r"[0-9a-f]{64}(\.jsonl(\.xz)?)?|[0-9a-f-]{36}-\d+\.jsonl(\.sha256)?|[0-9a-f-]{36}\.(tmp|packing)")
 
 
 def _lstat(path: Path):
@@ -636,7 +641,7 @@ class SegmentStore:
 
     def _clear_temporaries(self) -> None:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
-        for d in ("sealed", "blobs"):
+        for d in ("open", "sealed", "blobs"):
             clear_leftovers(self.root / d, ".tmp")
 
     def _promote(self, path: Path) -> str:
@@ -644,10 +649,11 @@ class SegmentStore:
 
         读回整个文件求摘要，须与写入时累计的相同。不逐行解析：那是上千万步的纯 Python 计算，即使在另一线程也会拖住接收。
         不符的移入 damaged/：改动可能恰好仍是合法的记录（例如收到时刻变了一位），接管时逐行检查看不出来。
-        应有的摘要在读回之前先登记，因此移走之前中断或移走失败的，下次接管仍认得出。
+        应有的摘要在读回之前先落盘在段文件旁边，因此移走之前中断或移走失败的，即使清单也丢失，下次接管仍认得出。
         """
         name = self._tally.hash.hexdigest()
-        self.db.execute("INSERT OR REPLACE INTO expected_digests VALUES(?,?)", (path.name, name))
+        expected = path.with_name(path.name + EXPECTED)
+        put_file(expected, name.encode())
         found = hashlib.sha256()
         with open(path, "rb") as f:
             while data := f.read(CHUNK):
@@ -665,8 +671,9 @@ class SegmentStore:
         _fsync_dir(self.root / "sealed")
         _fsync_dir(self.root / "open")
         self._fault("after_seal")
-        self._enter(name, self._tally, path.name)
+        self._enter(name, self._tally)
         self._fault("after_manifest")
+        expected.unlink()
         return name
 
     def _set_aside(self, path: Path) -> None:
@@ -695,7 +702,7 @@ class SegmentStore:
         tally.bytes = len(data)
         self._enter(name, tally)
 
-    def _enter(self, name: str, tally: "_Tally", original: str | None = None) -> None:
+    def _enter(self, name: str, tally: "_Tally") -> None:
         header = tally.header
         self.db.execute("BEGIN IMMEDIATE")
         # 索引来自段内记录，与清单行同一事务写入，因此丢失检查点或重建 SQLite 后仍然完整
@@ -705,7 +712,6 @@ class SegmentStore:
             (name, header["recorder_instance_id"], header["environment"], tally.rows, tally.bytes, *tally.seqs, *tally.times,
              json.dumps(header, ensure_ascii=False, sort_keys=True)),
         )
-        self.db.execute("DELETE FROM expected_digests WHERE original=?", (original,))
         self.db.execute("COMMIT")
 
     def rebuild_manifest(self) -> None:
@@ -753,8 +759,8 @@ class SegmentStore:
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
-            expected = self.db.execute("SELECT sha256 FROM expected_digests WHERE original=?", (path.name,)).fetchone()
-            if after or expected and expected[0] != sha256(data):  # 已写完并刷盘、正在封段的，内容须与写入时一字不差
+            expected = path.with_name(path.name + EXPECTED)
+            if after or expected.exists() and read_regular(expected) != sha256(data).encode():  # 已写完并刷盘、正在封段的，内容须与写入时一字不差
                 self._set_aside(path)
                 continue
             name = self._publish(path, data[:end]) if len(records) > 1 else None
@@ -762,6 +768,9 @@ class SegmentStore:
             os.replace(path, self.root / "adopted" / path.name)
             _fsync_dir(self.root / "adopted")
             _fsync_dir(self.root / "open")
+        for path in (self.root / "open").glob(f"*{PLAIN}{EXPECTED}"):  # 对应的段都已离开 open/
+            if _MEMBERS.fullmatch(path.name):
+                path.unlink()
 
         for path in sorted((self.root / "damaged").glob("*.jsonl")):
             data = path.read_bytes()
