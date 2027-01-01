@@ -46,7 +46,7 @@ def main() -> int:
         seconds["predict"] += time.perf_counter() - start
         made = check(
             [r for r, _ in found], samples, output="settlement", outcomes=world.outcomes, now_ns=time.time_ns(),
-            universe=[world.universe[i] for i in sorted(fold.test)], requests=[request(world, s) for s in samples], features=world.access.features,
+            universe=[world.universe[i] for i in sorted(fold.test)], requests=[request(world, s) for s in samples], features=world.access.features, model=model,
         )  # fmt: skip
         lines += [json.dumps(asdict(r), ensure_ascii=False) for r in made]
         pairs += [(example(world, s), p) for s, (_, p) in zip(samples, found, strict=True)]

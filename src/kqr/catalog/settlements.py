@@ -12,6 +12,7 @@ from kqr.catalog.markets import PageError, market_rows
 from kqr.catalog.rules import DefinitionInvalid, plain, settles_yes
 from kqr.core.canonical import loads, utc_ns
 from kqr.core.visibility import _instant
+from kqr.standard.relay import frame_key
 
 NS = 10**9
 TIMES = ("determined_at_ns", "settled_at_ns")
@@ -153,10 +154,13 @@ class SettlementTable:
         body = msg.get("msg") if isinstance(msg, dict) and msg.get("type") == "market_lifecycle_v2" else None
         if not isinstance(body, dict) or not isinstance(ticker := body.get("market_ticker"), str):
             return
+        sid, seq = frame_key(msg)
+        if sid is None:
+            return self._note(rec, ticker, "unsequenced_frame")  # 没有合格的帧键就查不出矛盾，不能作证
         env, now = rec["environment"], rec["received_at_ns"]
         sent = msg.get("sending_ts_ms")
         said = sent * 10**6 if type(sent) is int else now
-        frame = (env, rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
+        frame = (env, rec["connection_instance_id"], sid, seq)
         first, first_said, shas = self._frames.setdefault(frame, (ticker, said, set()))
         if (sha := rec["raw_sha256"]) in shas:
             return self._note(rec, ticker, "redelivered_frame")  # 同一帧只算一次
@@ -171,8 +175,7 @@ class SettlementTable:
             return
         last = self._last(key)
         content, heard = (said, repr(sorted(body.items()))), self._heard.setdefault(key, set())
-        seq = msg.get("seq")
-        source = _Source(said, type(sent) is int, ((frame[:3], seq),) if type(seq) is int else (), type(sent) is int and content in heard)
+        source = _Source(said, type(sent) is int, ((frame[:3], seq),), type(sent) is int and content in heard)
         if body.get("event_type") == "determined":
             heard.add(content)
             try:

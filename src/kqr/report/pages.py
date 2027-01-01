@@ -5,7 +5,7 @@ from decimal import Decimal
 from kqr.report import alerts as al
 from kqr.report.attribution import attribute
 from kqr.report.html import SEVERITY, Book, diverging, document, e, equity, hours, legend, percent, reliability, scaled, section, strip, table, usd, when
-from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS, V1
+from kqr.report.inputs import ALERT_KINDS, GRADES, REASON_SOURCES, SCENARIOS
 
 STATE = {"valid": ("有效", "good"), "gap": ("缺口", "critical"), "resync": ("等待快照", "warning"), "maintenance": ("维护", "ink2"), "not_open": ("未开盘", "track")}
 ITEM_NAMES = {
@@ -161,7 +161,7 @@ def replay(data: dict) -> dict[str, str]:
     tiles = [book.tile(f"{g} 级有效占比" if g != "lost" else "失效占比", percent(sums[g] * 1_000_000 // whole if whole else None), "该档时长 ÷（三档有效 + 失效），失效含盘口失效与输入不足，留在分母", every, note) for g, note in (("C", "可复现的撮合估计"), ("B", "只报情景区间"), ("A", "只报概率表现"), ("lost", "期间不成交"))]
     failed = [c for c in data["checks"] if c["status"] == "fail"]
     tiles.append(book.tile("未通过的检查", str(len(failed)), "状态为 fail 的可复现检查数", [("evidence", c["evidence_id"]) for c in data["checks"]] or [("manifest", "run")], f"未运行 {sum(c['status'] == 'not_run' for c in data['checks'])}"))
-    funnel = [[e(STAGES[f["stage"]]), _reason(f["reason"], f["reason_source"]) if f["reason_source"] or data["converted_from"] == V1 and f["stage"] in ("partially_filled", "unfilled") else e(f["reason"] or "—"), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
+    funnel = [[e(STAGES[f["stage"]]), _reason(f["reason"], f["reason_source"]) if f["reason_source"] or f["stage"] in ("partially_filled", "unfilled") else e(f["reason"] or "—"), book.metric(f"漏斗 {i + 1} {STAGES[f['stage']]} {f['reason'] or ''}".strip(), f"{f['count']:,}", "回放输出的计数", [("evidence", f["evidence_id"])])] for i, f in enumerate(data["funnel"])]
     status = {"pass": ("good", "通过"), "fail": ("critical", "未通过"), "not_run": ("warning", "未运行")}
     checks = [[e(c["name"]), f'<span style="color:var(--{status[c["status"]][0]})">{SEVERITY[status[c["status"]][0]][1]}</span> {status[c["status"]][1]}', e(c["detail"]), book.link(("evidence", c["evidence_id"]), "查看")] for c in data["checks"]]
     body = f'<div class="tiles">{"".join(tiles)}</div>' + _alerts(book, al.declared(data) + al.from_replay(data))

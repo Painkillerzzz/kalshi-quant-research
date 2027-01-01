@@ -40,14 +40,17 @@ class Batch:
 
 def rebatched(tables: Iterable[pa.Table], size: int) -> Iterator[pa.Table]:
     """重新分批，每批恰为 size 行，末批除外。"""
-    held = None
+    held, n = [], 0  # 凑够一批才拼接，分区再碎也不反复整理已持有的块
     for t in tables:
-        held = pa.concat_tables([held, t]) if held else t
-        while held.num_rows >= size:
-            yield held.slice(0, size).combine_chunks()
-            held = held.slice(size)
+        while n + t.num_rows >= size:
+            take = size - n
+            yield pa.concat_tables([*held, t.slice(0, take)]).combine_chunks()
+            held, n, t = [], 0, t.slice(take)
+        if t.num_rows:
+            held.append(t)
+            n += t.num_rows
     if held:
-        yield held.combine_chunks()
+        yield pa.concat_tables(held).combine_chunks()
 
 
 def _visible(stamp: pa.Array) -> pa.Array:
