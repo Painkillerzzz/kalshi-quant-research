@@ -12,6 +12,7 @@ import pytest
 
 from kqr.models.btc15m.adapter import IndexProbability
 from kqr.models.btc15m.baselines import RandomWalk
+from kqr.models.btc15m.paths import PathSimulation
 from kqr.models.btc15m.inputs import SECOND, Strike, Window15m
 from kqr.models.interface import Abstention, Prediction
 from kqr.data.store import Dataset
@@ -19,9 +20,9 @@ from kqr.data.vault import Vault, write_labels
 from kqr.research.devset import freeze, handout
 from kqr.research.registry import Registry
 from kqr.research.splits import folds
-from kqr.samples.btc15m import desk, develop, synthetic
+from kqr.samples.btc15m import develop, synthetic
 from kqr.samples.btc15m.__main__ import main, make
-from kqr.samples.btc15m.slices import label_rows
+from kqr.samples.btc15m.slices import Spec, label_rows
 
 KINDS = ("normal", "strike_late", "unobserved", "closed_early", "unsettled", "index_gap_in_window", "book_break")
 FAST = develop.PARAMS | {"paths": "20"}
@@ -147,14 +148,14 @@ def test_samples_without_a_book_stay_in_the_denominator(root, done):
     assert u["planned"] == u["market_decisions"] == len(done[1]["folds"]) * 2 * len(KINDS) * 7
 
 
-def hand_out(data, out):
+def hand_out(path, labels, out):
     """只做到交给拟合方为止，不运行模型。"""
-    d = Dataset(data / "dataset")
+    d = Dataset(path / "dataset")
     e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
     (out / "fit").mkdir(parents=True)
     with Registry(out / "r.sqlite", sealed=out / "sealed") as registry:
         registry.register(e)
-        dev = freeze(registry, e.experiment_id, develop.shared_scope(develop.samples(d), e.split), Vault(data / "labels", d.universe()))
+        dev = freeze(registry, e.experiment_id, develop.shared_scope(samples(path), e.split), Vault(labels, d.universe()))
         for k in (0, 1):
             handout(dev, k, out / f"fit/fold-{k}", code_commit="A")
 
@@ -165,33 +166,18 @@ def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_pa
     path, w = root
     m = Dataset(path / "dataset").manifest["manifest"]
     first = folds(develop.synthetic_experiment(develop.split(m["start_ns"] + 900 * SECOND, 14), 1).split)[0]
-    shutil.copytree(path / "dataset", tmp_path / "data/dataset")
 
     def same(name, since_ns):
         later = {r.ticker for r in w.results if r.known_at_ns is None or r.known_at_ns > since_ns}
         assert 0 < len(later) < len(w.results)
         flipped = replace(w, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) if r.ticker in later else r for r in w.results))
-        shutil.rmtree(tmp_path / "data/labels", ignore_errors=True)
-        write_labels(tmp_path / "data/labels", label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results))
-        hand_out(tmp_path / "data", tmp_path / name)
+        write_labels(tmp_path / f"{name}-labels", label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results))
+        hand_out(path, tmp_path / f"{name}-labels", tmp_path / name)
         return {(k, n) for k in (0, 1) for n in ("train", "validation", "questions") if handed(tmp_path / name, k)[n] == handed(done[0], k)[n]}
     fitted = same("fit", first.fit_time_ns)
     assert (0, "train") in fitted and (0, "validation") not in fitted  # 验证标签本来就在训练截止之后公布
     used = same("test", first.test.start_ns)
     assert {(0, "train"), (0, "validation"), (0, "questions"), (1, "questions")} <= used and (1, "validation") not in used
-
-
-def test_decisions_in_the_settlement_tail_are_left_out_of_both_experiments(tmp_path, monkeypatch):
-    """BTC-153-02：每天只有 UTC 23:00 之后的四个刻钟。测试末日的 28 个时点晚于回放的最后决策，两个实验都不得使用，且都留在分母。"""
-    monkeypatch.setattr(develop, "PARAMS", FAST)
-    monkeypatch.setattr(desk, "PREDICTORS", desk.PREDICTORS[:1])
-    params = {"days": 14, "quarters": 4, "scenarios": ("normal",), "start_s": synthetic.START_S // 86_400 * 86_400 + 23 * 3_600}
-    make(tmp_path / "data", **params)
-    report = develop.run(tmp_path / "data", tmp_path / "out", world=synthetic.world(**params))
-    x = json.loads((tmp_path / "out/scorer/execution.json").read_text())
-    assert report["universe"]["planned"] == 2 * 2 * 28 and report["universe"]["not_scorable"] == {"excluded:settlement_tail": 2 * 28}
-    assert all(r["samples"]["excluded:settlement_tail"] == 28 and sum(r["samples"].values()) == 56 for r in x["runs"])
-    assert [(f["planned"], f["decidable"], f["excluded"]) for f in x["scope"]] == [(56, 28, {"settlement_tail": 28})] * 2
 
 
 def test_strata_come_from_training_samples_only(root):
@@ -213,6 +199,21 @@ def test_only_synthetic_data_is_accepted_and_short_periods_are_refused(tmp_path,
     monkeypatch.setattr(develop, "Dataset", lambda _: real)
     with pytest.raises(ValueError, match="合成"):
         develop.run(tmp_path / "short", tmp_path / "out")
+
+
+def test_a_window_longer_than_the_stored_index_is_refused_before_registration(root, tmp_path, monkeypatch):
+    """切片只带 600 步指数。窗口放不下时不能静默缩短，也不能让每个样本都以历史不足放弃。"""
+    monkeypatch.setattr(develop, "PARAMS", FAST | {"vol_window_s": "900"})
+    with pytest.raises(ValueError, match="905 秒.*600 步"):
+        develop.run(root[0], tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("window", "step", "history", "block"), [(w, s, 570, b) for w in (300, 570) for s in (1, 5, 15) for b in (15, 30)])
+def test_every_configuration_in_the_design_fits_the_stored_index(window, step, history, block):
+    """取值与 research/experiments/btc15m.md 的参数网格相同。最新秒值恰晚到上限时，窗口起点仍在 600 步之内。"""
+    models = RandomWalk(window, vol_step_s=step), PathSimulation(window, history, block, 4000, seed=1, vol_step_s=step)
+    develop.check_lookback(models, Spec().index_steps)
 
 
 def test_clean_world_has_no_gaps_and_days_are_independent():

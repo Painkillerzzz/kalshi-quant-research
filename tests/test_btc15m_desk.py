@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import replace
+from functools import cache
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +93,8 @@ def test_each_predictor_runs_every_fold_and_scenario_once(done):
     assert [(r["predictor"], r["fold"], r["scenario"]) for r in x["runs"]] == [(p, f, s) for p in desk.PREDICTORS for f in (0, 1) for s in x["scenarios"]]
     assert x["status"] == "synthetic_only" and x["attempts"] == 4  # 三个预测者与概率实验同族
     with Registry(root / "out/scorer/registry.sqlite", sealed=root / "out/scorer/sealed") as registry:
+        registry.verify()  # 关闭后重新打开，登记链完整，尝试次数与报告相同
+        assert registry.multiplicity("SYN-BTC15M") == x["attempts"]
         rows = [r for r in registry._bodies("finish") if r["experiment_id"] == x["experiment_id"]]
         assert len(rows) == len(x["runs"]) and {(r["status"], r["phase"]) for r in rows} == {("completed", "test")}
         assert not registry._bodies("blind")
@@ -177,6 +180,13 @@ def test_samples_kept_out_of_scoring_are_still_decided_and_counted_apart():
         develop.tables(dev, [*rows, SimpleNamespace(**vars(rows[0]) | {"sample_id": "d"})], fitted, record)
 
 
+@cache
+def planned(root):
+    """样本全集与其中的问题。下面各例只换结算，样本是同一份，读一次即可。"""
+    d = Dataset(root / "data/dataset")
+    return develop.samples(d), tuple(d.universe())
+
+
 def first_test(root):
     m = Dataset(root / "data/dataset").manifest["manifest"]
     return develop.folds(develop.synthetic_experiment(develop.split(m["start_ns"] + 900 * SECOND, 14), 1).split)[0].test
@@ -190,12 +200,14 @@ def relabelled(root, out, w, change):
 
 
 @pytest.mark.parametrize("how", ["flip", "drop", "late", "value"])
-def test_scoring_and_replay_must_use_the_same_settlement(done, tmp_path, how):
+def test_scoring_and_replay_must_use_the_same_settlement(done, tmp_path, monkeypatch, how):
     """BTC-153-01：请求与概率都不变，只有评分端的结算被改。一边按 YES 评分、另一边按 NO 结账的运行不得有任何输出。"""
     w, test = synthetic.world(**WORLD), first_test(done[0])
     one = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
     changed = {"flip": lambda: replace(one, result={"yes": "no", "no": "yes"}[one.result]), "drop": lambda: None, "late": lambda: replace(one, known_at_ns=test.end_ns + SECOND), "value": lambda: replace(one, value_e2=one.value_e2 + 1)}[how]()
     data = relabelled(done[0], tmp_path, w, lambda r: changed if r is one else r)
+    universe, _ = planned(done[0])
+    monkeypatch.setattr(develop, "samples", lambda d: universe)
     with pytest.raises(ValueError, match=f"{one.ticker}.*结算不一致"):
         develop.run(data, tmp_path / "out", world=w)
     assert not list((tmp_path / "out").rglob("*.json*")) and not (tmp_path / "out/scorer/predictions.parquet").exists()
@@ -258,12 +270,13 @@ def test_results_outside_the_test_segments_are_never_opened(done, again):
 
 def reconciled(root, out, w, labels=None):
     """对账的逐份结果。labels 为评分端所用的环境，缺省与回放相同。"""
-    data = relabelled(root, out, labels or w, lambda r: r)
-    d = Dataset(data / "dataset")
+    universe, rows = planned(root)
+    given = labels or w
+    write_labels(out / "labels", label_rows("synthetic", given.plan, given.contracts(), given.results))
     with Registry(out / "r.sqlite", sealed=out / "sealed") as registry:
-        e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
+        e = develop.synthetic_experiment(develop.split(Dataset(root / "data/dataset").manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
         registry.register(e)
-        universe, vault = develop.samples(d), Vault(data / "labels", d.universe())
+        vault = Vault(out / "labels", rows)
         return develop.settlements(freeze(registry, e.experiment_id, universe, vault), vault, universe, w)
 
 

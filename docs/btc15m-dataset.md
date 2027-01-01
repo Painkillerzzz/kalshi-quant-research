@@ -30,6 +30,16 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 - 结算端点与舍入取 `kqr.models.btc15m.settlement` 的默认值，都写入清单。端点决定结算窗口取哪些秒，另写入特征版本；舍入只影响标签，不进特征版本。改变特征口径不改样本键。
 - 指数只接受 BRTI，其他现货价格一律报错。
 
+## 规则映射待核准时
+
+该系列的映射目前为 `proposed`，正式查询一律返回 `needs_mapping`，样本全部放弃但留在分母。要先看数据是否可用，可另走探索：`universe`、`sources`、`Btc15m`、`label_rows` 与 `build` 都传 `exploratory=True`，合约改问 `explore_as_of`。合成环境用 `build --proposed` 试跑。
+
+- 每个样本多一列 `mapping_status`（`mapped` 或 `proposed`），取决策时的状态，不用后来的覆盖先前的。这一列只标明用途，不应作为模型输入。
+- `proposed` 的样本带质量标记 `exploration_only`，只能写成探索切片；写成正式切片、登记进正式实验都会报错。探索样本的特征版本不同，按正式版本登记的模型不收。
+- `coverage.json`、`report.json` 与 `predictions.parquet` 都写明映射状态；`coverage.json` 另按合约计数，这些数不得计入正式可比样本。
+- 探索样本的对照登记为探索实验，只比较概率，不回放成交。
+
+
 ## 已知限制
 
 - 真实的逐笔覆盖证明由盘口库的 `trade_coverage_as_of` 给出，经 `TradeProofs` 接入；盘口库一侧尚未合入。没有它，逐笔统计全部为 `window_unproven`。它只随下一笔成交推进，长时间没有成交的时段同样写 `window_unproven`。
@@ -58,7 +68,7 @@ PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tm
 2. 正式录制已起算并通过完整性核对；已知收到时刻不可用的时段写明并排除，不从分母里删掉。
 3. 结算指数有带收到时刻的实时录制。事后回补的没有可见时刻，只供复算与探索。
 4. 指数用于研究特征的许可已确认，写进清单的许可栏。未确认即按不准许处理。
-5. 每份合约的定义与目标价带首次可见时刻；官方结算带证据与最早可知时刻。该系列的规则映射须已核准：仍为待核准时，正式口径一律返回 `needs_mapping`，全部样本都会被放弃。
+5. 每份合约的定义与目标价带首次可见时刻；官方结算带证据与最早可知时刻。该系列的规则映射须已核准：仍为待核准时，正式口径一律返回 `needs_mapping`，全部样本都会被放弃，探索样本不能顶替。
 6. 开发段的起止、全集与排除规则在读取结算之前写定；结算口径留作检验的时段不得使用。
 7. 先出覆盖报告，再看任何模型结果。报告给出应有数、入选数、各类缺失，以及三个模型同时可答的样本数。
 

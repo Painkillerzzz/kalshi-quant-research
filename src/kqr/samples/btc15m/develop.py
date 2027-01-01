@@ -7,7 +7,7 @@
 import json
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
@@ -31,7 +31,7 @@ from kqr.research.experiment import Experiment
 from kqr.research.registry import Registry
 from kqr.research.splits import folds
 from kqr.samples.btc15m import desk, synthetic
-from kqr.samples.btc15m.slices import LENGTH_S, REMAINING_S, SERIES, label_rows
+from kqr.samples.btc15m.slices import LENGTH_S, REMAINING_S, SERIES, contract_at, label_rows, mappings
 from kqr.samples.btc15m.synthetic import World
 
 DAY = 86_400 * SECOND
@@ -40,7 +40,7 @@ MID, WALK = "market_mid", "random_walk"
 MODELS = (MODEL, WALK, MID)
 ANSWERS = {
     "sample_id": pa.string(), "fold": pa.int64(), "model": pa.string(), "model_id": pa.string(), "model_version": pa.string(), "mode": pa.string(), "train_cutoff_ns": pa.int64(),
-    "request_sha256": pa.string(), "p_yes": pa.float64(), "low": pa.float64(), "high": pa.float64(), "abstained": pa.string(), "strata": pa.string(),
+    "request_sha256": pa.string(), "p_yes": pa.float64(), "low": pa.float64(), "high": pa.float64(), "abstained": pa.string(), "strata": pa.string(), "mapping_status": pa.string(),
 }  # fmt: skip
 
 
@@ -60,14 +60,23 @@ def samples(d: Dataset) -> list[Sample]:
     return [Sample.from_universe(r, request(next(pieces), r) if r.selected else None) for r in d.universe()]
 
 
+def indexed(params: Mapping[str, str], seed: int, convention: Convention) -> tuple[RandomWalk, PathSimulation]:
+    p = {k: int(v) for k, v in params.items()}
+    return RandomWalk(p["vol_window_s"], convention=convention), PathSimulation(p["vol_window_s"], p["history_s"], p["block_s"], p["paths"], seed=seed, convention=convention)
+
+
+def check_lookback(models: Iterable[RandomWalk | PathSimulation], steps: int) -> None:
+    """窗口须整个落在切片的指数序列里，含最新秒值允许的晚到。放不下的不静默缩短。"""
+    if (need := max(m.lookback_s for m in models)) >= steps:
+        raise ValueError(f"模型需要最近 {need} 秒的指数，样本切片只有 {steps} 步")
+
+
 def launcher(convention: Convention, record: list[dict], fitted: dict[int, dict]) -> Callable[[Job], Answers]:
     """record 收下逐样本的应答，供写成预测表；fitted 收下各轮的模型，执行后实验沿用，不另行拟合。"""
 
     def launch(job: Job) -> Answers:
-        p, cut = {k: int(v) for k, v in job.params.items()}, job.fold.fit_time_ns
-        strata = _cuts([x.request for x in job.training.values()], p["vol_window_s"])
-        walk = RandomWalk(p["vol_window_s"], convention=convention)
-        paths = PathSimulation(p["vol_window_s"], p["history_s"], p["block_s"], p["paths"], seed=job.seed, convention=convention)
+        cut, (walk, paths) = job.fold.fit_time_ns, indexed(job.params, job.seed, convention)
+        strata = _cuts([x.request for x in job.training.values()], walk.vol_window_s)
         # 切片已按最后证明连续的时刻判过盘口龄期，不再按最后变动时刻重判：安静的盘口仍然有效
         models = {MODEL: IndexProbability(paths, cut, volatility_cuts=strata), WALK: IndexProbability(walk, cut, volatility_cuts=strata), MID: MidProbability(MarketMid(LENGTH_S * SECOND), cut)}
         fitted[job.fold.index] = models
@@ -111,13 +120,13 @@ def split(first_close_ns: int, days: int) -> dict:
             "expanding": True, "group_rule": "event", "blind_start_ns": start + (days - 2) * DAY, "blind_end_ns": start + days * DAY}  # fmt: skip
 
 
-def synthetic_experiment(split: dict, seed: int) -> Experiment:
+def synthetic_experiment(split: dict, seed: int, *, exploratory: bool = False) -> Experiment:
     return Experiment.from_dict({
         "schema_version": "experiment/1", "kind": "forecast", "family_id": "SYN-BTC15M", "title": "合成：KXBTC15M 既有模型的概率对照",
         "hypothesis": {"edge_source": "合成：无，只核对实现", "counterparty": "合成：无", "valid_when": "合成路径为随机游走", "invalid_when": "不适用",
                        "predictions": [{"statement": "最后一分钟固定已实现样本后，概率在各时间层校准", "metric": "log_loss_by_remaining", "expected": "不高于随机游走"}]},
         "scope": {"environment": "synthetic", "series": [SERIES], "universe_rule": "计划内的全部刻钟", "exclusions": ["未观测到挂牌", "决策时已收盘", "合约规则不可用", "测试段末尾只等结算的一小时"],
-                  "decision_interval_ns": 10 * SECOND, "evidence_levels": ["A"], "exploratory": False},
+                  "decision_interval_ns": 10 * SECOND, "evidence_levels": ["A"], "exploratory": exploratory},
         "split": split, "baselines": ["no_trade", MID, WALK], "grid": [{"name": k, "values": [v]} for k, v in PARAMS.items()],
         "criteria": [{"metric": "brier_minus_market_mid", "op": "ge", "threshold": "0", "effect": "reject", "scenario": "base"}],
         "resampling": {"day_offset_ns": 0, "block_days": 1, "resamples": 2000, "seed": seed},
@@ -166,7 +175,7 @@ def settlements(dev: DevSet, vault: Vault, universe: Sequence[Sample], world: Wo
                     raise ValueError(f"{ticker} 的评分标签与回放结算不一致: {sorted(k for k in a | b if a.get(k) != b.get(k))}")
             if not opened and (at := known_at.get(ticker)) is not None and at < end:
                 raise ValueError(f"{ticker} 的结算不一致: 开发集没有取用，回放却在本段内得到结果")
-            known = contracts.contract_as_of(synthetic.ENVIRONMENT, ticker, end - 1, max_age_ns=None)
+            known = contract_at(contracts, synthetic.ENVIRONMENT, ticker, end - 1, exploratory=False)
             if not known.ok or known.value.definition.close_time_ns != closed.get(ticker):
                 raise ValueError(f"{ticker} 的结算不一致: 实际收盘与合约定义不符")
             r = replayed(limit) if opened else None
@@ -252,9 +261,14 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
     manifest = d.manifest["manifest"]
     if manifest["environment"] != "synthetic":
         raise ValueError("这里的登记只用于合成样本；真实样本须在授权环境先登记实验与盲测段")
+    convention = Convention(manifest["config"]["rounding"], manifest["config"]["endpoint"])
+    check_lookback(indexed(PARAMS, seed, convention), next(q.max_steps for q in d.features.sequences if q.name == "index_path"))
     first, last = manifest["start_ns"] + LENGTH_S * SECOND, manifest["end_ns"]
     plan = split(first, (last - first) // DAY + 1)
-    experiment, trading = synthetic_experiment(plan, seed), desk.experiment(plan, seed)
+    status = {s.sample_id: m for s, m in mappings(d).items()}
+    explored = any(x != "mapped" for x in status.values())  # 映射待核准的样本只比较概率，登记为探索实验，不回放成交
+    world = None if explored else world
+    experiment, trading = synthetic_experiment(plan, seed, exploratory=explored), desk.experiment(plan, seed)
     commit, built = code_version(), manifest["commit"]  # 运行版本与样本的构建版本分开记录
     if world is not None and dict(synthetic.manifest(world, seed=manifest["seed"], commit=built).inputs) != dict(manifest["inputs"]):
         raise ValueError("给出的合成环境不是构建这份样本的那一个")
@@ -265,14 +279,15 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
     fit.mkdir()
     with Registry(own / "registry.sqlite", sealed=own / "sealed") as registry:
         registry.register(experiment)
-        registry.register(trading)  # 须先于导出开发集：导出之后不能再登记盲测段与之重叠的实验
+        if not explored:
+            registry.register(trading)  # 须先于导出开发集：导出之后不能再登记盲测段与之重叠的实验
         vault = Vault(root / "labels", d.universe())
         dev = freeze(registry, experiment.experiment_id, universe, vault)
         settled = settlements(dev, vault, universe, world) if world is not None else None  # 矛盾时到此为止，不留下任何结果
         archive(dev, own / "devset", code_commit=commit)
         for a in dev.allocations:
             handout(dev, a.fold.index, fit / f"fold-{a.fold.index}", code_commit=commit)
-        report = describe(registry, dev, launcher(Convention(manifest["config"]["rounding"], manifest["config"]["endpoint"]), record, fitted), params=PARAMS, seed=seed, code_commit=commit,
+        report = describe(registry, dev, launcher(convention, record, fitted), params=PARAMS, seed=seed, code_commit=commit,
                           remaining_edges_ns=tuple(sorted(d * SECOND for d in REMAINING_S)))  # fmt: skip
         original = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
         (own / "devset-report.json").write_text(original, encoding="utf-8")  # 登记库里的报告摘要指的是这一份，下面的 report.json 另有增补
@@ -283,8 +298,10 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
             execution = desk.run(registry, trading, released(dev, universe, world), tables(dev, universe, fitted, record), book_sha256=book, seed=seed, code_commit=commit, basis=held)
             execution |= held | {"settlements": dict(sorted(Counter(r["status"] for r in settled).items())), "scope": scope(dev, universe, settled, record), "code_commit": commit, "dataset_commit": built}
             (own / "execution.json").write_text(json.dumps(execution | {"dataset_sha256": d.manifest["dataset_sha256"], "registry_head": registry.head()}, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    for r in record:
+        r["mapping_status"] = status[r["sample_id"]]
     record.sort(key=lambda r: (r["fold"], r["model"], r["sample_id"]))
     pq.write_table(pa.Table.from_pylist(record, pa.schema([pa.field(k, v) for k, v in ANSWERS.items()])), own / "predictions.parquet", compression="zstd")
-    report |= {"dataset_commit": built, "devset_report_sha256": sha256(original), "snapshot_id": d.snapshot_id, "dataset_sha256": d.manifest["dataset_sha256"], "predictions_sha256": sha256((own / "predictions.parquet").read_bytes()), "note": "合成数据只核对实现，差异不代表市场"}
+    report |= {"dataset_commit": built, "devset_report_sha256": sha256(original), "snapshot_id": d.snapshot_id, "dataset_sha256": d.manifest["dataset_sha256"], "predictions_sha256": sha256((own / "predictions.parquet").read_bytes()), "mapping_status": dict(sorted(Counter(status.values()).items())), "note": "合成数据只核对实现，差异不代表市场" + ("。规则映射待核准，只供探索与诊断，没有回放成交" if explored else "")}
     (own / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return report
