@@ -92,7 +92,7 @@ def _paired(found: dict[str, list[LabelRow]], left: dict[str, str]) -> dict[str,
 def _agreed(found: dict[str, list[LabelRow]]) -> dict[str, list[LabelRow]]:
     """按可知时刻走一遍。两边都有结果而不合的，自那一刻起两边各立一条没有结果的修订；到两边都有结果且相合时，各以当时的内容另立修订恢复。
 
-    停用期间的改动不单独成行，证据并入恢复的那一行。一侧被撤回不算消除了矛盾，仍停用。
+    停用期间的改动不单独成行。恢复的那一行先列本市场当前结果的证据，评分一方取第一项，其后是停用与恢复的依据。一侧被撤回不算消除了矛盾，仍停用。
     """
     out: dict[str, list[LabelRow]] = {t: [] for t in found}
     latest: dict[str, LabelRow] = {}
@@ -110,7 +110,7 @@ def _agreed(found: dict[str, list[LabelRow]]) -> dict[str, list[LabelRow]]:
                 tier = max(r.tier for r in latest.values())
                 for t, r in latest.items():
                     kept = {} if resumes else {"result": None, "yes_value_e4": None, "final_value_raw": None, "settled_at_ns": None, "settled_at_coarse": False, "reason": "pair_conflict"}
-                    out[t].append(replace(r, revision=out[t][-1].revision + 1 if out[t] else 0, observation=0, evidence_ids=cited, tier=tier, available_at_ns=at, **kept))
+                    out[t].append(replace(r, revision=out[t][-1].revision + 1 if out[t] else 0, observation=0, evidence_ids=tuple(dict.fromkeys((*r.evidence_ids, *cited))), tier=tier, available_at_ns=at, **kept))
             stopped, cited = not resumes, () if resumes else cited
             continue
         for t, rows in new.items():
@@ -137,7 +137,7 @@ def summary(rows: Iterable[LabelRow], states: Mapping[str, tuple[str, str | None
     for r in rows:
         by_ticker.setdefault(r.ticker, []).append(r)
     games = {e: [by_ticker.get(t, ()) for t in two] for e, two in pairs(universe).items()}
-    both = lambda picked: sum(all(r and r.result is not None for r in two) for two in picked)  # noqa: E731
+    both = lambda picked: sum(len(two := list(rows)) == 2 and all(r and r.result is not None for r in two) for rows in picked)  # noqa: E731
     chosen = [r.sample.sample_id for r in universe if r.selected]
     return {
         "markets": _tally(s for s, _ in states.values()),

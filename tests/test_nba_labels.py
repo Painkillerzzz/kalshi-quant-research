@@ -1,19 +1,23 @@
 """NBA 结算标签：由留存到标签库，再按截止时刻读取。全部为合成数据。"""
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
 from kqr.catalog.settlements import SettlementTable
 from kqr.core.canonical import sha256
 from kqr.data import vault
+from kqr.data.hindsight import known_by
 from kqr.data.store import Dataset
+from kqr.data.types import text_sha256
 from kqr.data.vault import Vault, write_labels
 from kqr.nba.__main__ import main
-from kqr.nba.labels import labels, pairs, relevant
+from kqr.nba.labels import labels, pairs, relevant, summary
 from kqr.nba.synthetic import ENV, HOUR, T0, Pages, event, iso, pair_markets
 
 A, C, E = map(event, ("AAABBB", "CCCDDD", "EEEFFF"))
@@ -68,6 +72,14 @@ def test_单场与赛日取得同一批标签并按截止时刻读取(tmp_path, 
     assert slate.known_at([day.sample.sample_id]) == {day.sample.sample_id: last} and slate.scorer(last - 1)([day.sample.sample_id]) == {}
 
 
+def test_齐全须恰有两个市场_没有挂牌或只见一侧的不计(universe):
+    rows, states = convert(results(results(listed(), NIGHT, "AAABBB", "1.0000", "0.0000"), NIGHT, "CCCDDD", "0.0000", "1.0000"), universe["game"])
+    for kept, want in ((2, 2), (1, 1), (0, 1)):  # A 场在全集里留下几个市场
+        some = [replace(r, tickers=tuple(sorted(r.tickers)[:kept]), excluded="market_not_open", excluded_known_at_ns=r.sample.decision_time_ns) if r.event_tickers == (A,) else r for r in universe["game"]]
+        got = summary(rows, {}, some, lambda ids: {})["games"]
+        assert got == {"all": 3, "paired": want, "paired_formal": want}
+
+
 def test_未入样的比赛同样取标签(universe):
     assert any(r.excluded for r in universe["game"]) and set(pairs(universe["game"])) == {A, C, E} and all(len(t) == 2 for t in pairs(universe["game"]).values())
 
@@ -79,6 +91,7 @@ def flip(pages, steps):
     return pages
 
 
+KINDS = ("fixture", "listing", "lifecycle")  # 全集来自前两类，标签来自后两类
 YES, NO, FAIR = "1.0000", "0.0000", "0.4600"
 REVERSED = [(0, "AAA", YES), (0, "BBB", NO), (1, "AAA", NO), (2, "BBB", YES)]  # 一是一否，都为否，再更正为一否一是
 
@@ -122,7 +135,38 @@ def test_冲突链上每行的修订号_原因与证据(universe):
         (t, h, h, v, None if v else "pair_conflict") for t, chain in (("AAA", ("yes", None, "no")), ("BBB", ("no", None, "yes"))) for h, v in enumerate(chain)
     ]
     stop, resumed = rows[1], rows[2]
-    assert stop.evidence_ids == rows[4].evidence_ids and len(set(resumed.evidence_ids) - set(stop.evidence_ids)) == 1 and states["AAABBB-AAA"] == "not_final"
+    assert set(stop.evidence_ids) == set(rows[4].evidence_ids) and len(set(resumed.evidence_ids) - set(stop.evidence_ids)) == 1 and states["AAABBB-AAA"] == "not_final"
+
+
+def cite(rows, team, at):
+    """该侧截至 at 的评分证据。"""
+    return known_by([r for r in rows if r.ticker == f"{A}-{team}"], at).label().evidence_id
+
+
+@pytest.mark.parametrize("task", ["game", "slate"])
+@pytest.mark.parametrize("steps, own", [
+    (REVERSED, {"AAA": 2, "BBB": 3}),
+    ([(0, "BBB", NO), (0, "AAA", YES), (1, "BBB", YES), (2, "AAA", NO)], {"AAA": 3, "BBB": 2}),
+    ([(0, "AAA", YES), (1, "BBB", YES), (2, "BBB", NO)], {"AAA": 0, "BBB": 2}),
+], ids=["甲先更正", "乙先更正", "甲侧始终未变"])  # fmt: skip
+def test_恢复后两侧的评分证据各是自己的结果(tmp_path, universe, task, steps, own):
+    make = lambda: results(results(flip(listed(), steps), NIGHT, "CCCDDD", NO, YES), NIGHT, "EEEFFF", YES, NO)  # noqa: E731
+    p, at = make(), NIGHT + 2 * HOUR
+    frames = [r["raw_ref"] for r in p.rows if r["kind"] == "ws_frame"]
+    rows, _ = convert(p, universe[task])
+    p.rows = [r for r in p.rows if r["received_at_ns"] <= at]
+    for some in (rows, convert(p, universe[task])[0]):
+        got = {x.ticker[-3:]: x for labels_ in scored(tmp_path, universe[task], some, at)[1].values() for x in labels_ if x.ticker.startswith(A)}
+        assert {t: x.evidence_id for t, x in got.items()} == {t: frames[n] for t, n in own.items()} and {x.available_at_ns for x in got.values()} == {at}
+        last = [known_by([r for r in some if r.ticker == f"{A}-{t}"], at) for t in ("AAA", "BBB")]
+        assert all(set(r.evidence_ids) >= set(frames[-3:]) for r in last)  # 停用与恢复的依据仍在
+
+
+def test_同一页恢复的两侧以该页为首条证据(universe):
+    p = results(flip(listed(), REVERSED[:3]), NIGHT + 2 * HOUR, "AAABBB", NO, YES)
+    rows, _ = convert(p, universe["game"])
+    frames = [r["raw_ref"] for r in p.rows if r["kind"] == "ws_frame"]
+    assert cite(rows, "BBB", NIGHT + 2 * HOUR) == p.rows[-1]["raw_ref"] and cite(rows, "AAA", NIGHT + 2 * HOUR) in (frames[2], p.rows[-1]["raw_ref"])
 
 
 def test_停用期间撤回一侧不算消除矛盾_恢复后补齐结算时刻仍是同一修订(universe):
@@ -252,10 +296,11 @@ def test_命令写出标签并报告各市场现状(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("states, kinds, code", [
-    ({"local_use": "allowed", "store": "allowed"}, ("listing", "lifecycle"), 0), ({"local_use": "allowed", "store": "allowed", "training": "denied"}, ("listing", "lifecycle"), 0), ({"local_use": "allowed"}, ("listing", "lifecycle"), 1),
-    ({"store": "allowed"}, ("listing", "lifecycle"), 1), ({"local_use": "allowed", "store": "allowed"}, ("listing",), 1), ({"local_use": "allowed", "store": "allowed"}, ("lifecycle",), 1),
+    ({"local_use": "allowed", "store": "allowed"}, KINDS, 0), ({"local_use": "allowed", "store": "allowed", "training": "denied"}, KINDS, 0), ({"local_use": "allowed"}, KINDS, 1),
+    ({"store": "allowed"}, KINDS, 1), ({"local_use": "allowed", "store": "allowed"}, ("fixture", "listing"), 1), ({"local_use": "allowed", "store": "allowed"}, ("fixture", "lifecycle"), 1),
+    ({"local_use": "allowed", "store": "allowed"}, ("listing", "lifecycle"), 1),
 ])  # fmt: skip
-def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch, states, kinds, code):
+def test_由留存写标签须先有全集与标签各来源的许可(tmp_path, monkeypatch, states, kinds, code):
     """两个留存目录合用，帧与页各在一处。"""
     data, f, opened = tmp_path / "data", tmp_path / "licenses.json", []
     assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
@@ -285,12 +330,65 @@ def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch,
 def test_等级_齐全场数与正式可评分数分列_后者为零即返回三(tmp_path, monkeypatch, capsys, make, games, tiers):
     data, f, pages = tmp_path / "data", tmp_path / "licenses.json", make()
     assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
-    f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} for k in ("listing", "lifecycle")}), encoding="utf-8")
+    f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} for k in KINDS}), encoding="utf-8")
     monkeypatch.setattr("kqr.ingest.segments.SegmentReader", lambda root: type("R", (), {"records": lambda self: iter(pages.rows)})())
     capsys.readouterr()
     code = main(["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f), "--out", str(tmp_path / "out")])
     got = json.loads(capsys.readouterr().out)
     assert (got["games"], got["tiers"], got["samples"]["scorable"]) == (games, tiers, games["paired_formal"]) and code == (0 if games["paired_formal"] else 3)
+
+
+def as_prod(root):
+    """把合成数据集的环境改写为生产，摘要重算，用来走一遍非合成的路径。内容仍全部虚构。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    at, m = root / "universe/part-0.parquet", json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    t = pq.read_table(at)
+    rows = [json.loads(json.dumps(r, default=str).replace('"synthetic"', '"prod"')) for r in t.to_pylist()]
+    pq.write_table(pa.Table.from_pylist(rows, schema=t.schema), at)
+    m["manifest"]["environment"] = "prod"
+    m["files"]["universe/part-0.parquet"] = hashlib.sha256(at.read_bytes()).hexdigest()
+    m["dataset_sha256"] = text_sha256({k: v for k, v in m.items() if k != "dataset_sha256"})
+    (root / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+
+@pytest.mark.parametrize("task", ["game", "slate"])
+def test_赛程许可撤回后不得再用全集写标签_读前与中途都拒绝_原目标不变(tmp_path, monkeypatch, capsys, task):
+    data, f, pages = tmp_path / "data", tmp_path / "licenses.json", results(results(results(listed(), NIGHT, "AAABBB", YES, NO), NIGHT, "CCCDDD", NO, YES), NIGHT, "EEEFFF", YES, NO)
+    assert main(["dataset", "--task", task, "--synthetic", "--out", str(data)]) == 0
+    as_prod(data)
+    for r in pages.rows:
+        r["environment"] = "prod"
+
+    def register(**fixture):
+        f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} | (fixture if k == "fixture" else {}) for k in KINDS}), encoding="utf-8")
+
+    def reader(root, revoke=None):
+        def records(self):
+            yield from pages.rows
+            if revoke:
+                register(**revoke)
+
+        return type("R", (), {"records": records})()
+
+    command = ["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f), "--out"]
+    monkeypatch.setattr("kqr.ingest.segments.SegmentReader", reader)
+    register()
+    assert main([*command, str(tmp_path / "before")]) == 0  # past、quote 没有登记也可以
+    kept = {p: p.read_bytes() for p in (tmp_path / "before").iterdir()}
+    for no in ({"local_use": "denied"}, {"store": "denied"}):
+        register(**no)
+        opened = []
+        monkeypatch.setattr("kqr.data.store.Dataset.__init__", lambda *a, _o=opened, **kw: _o.append(1))
+        capsys.readouterr()
+        assert main([*command, str(tmp_path / "out")]) == 1 and not opened  # 先于读全集
+        monkeypatch.undo()
+        register()
+        monkeypatch.setattr("kqr.ingest.segments.SegmentReader", lambda root, _n=no: reader(root, _n))
+        assert main([*command, str(tmp_path / "out")]) == 1 and capsys.readouterr().out == ""
+        monkeypatch.undo()
+    assert {p.name for p in tmp_path.iterdir()} == {"data", f.name, "before"} and {p: p.read_bytes() for p in (tmp_path / "before").iterdir()} == kept
 
 
 @pytest.mark.parametrize("stage", ["write_rows", "publish"])
@@ -299,7 +397,7 @@ def test_标签写完后撤回留存许可_正式与暂存都不留(tmp_path, mo
     assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
 
     def register(store):
-        f.write_text(json.dumps({k: {"local_use": "allowed", "store": store, "basis": "合成数据"} for k in ("listing", "lifecycle")}), encoding="utf-8")
+        f.write_text(json.dumps({k: {"local_use": "allowed", "store": store, "basis": "合成数据"} for k in KINDS}), encoding="utf-8")
 
     def after(*a, **kw):
         out = real(*a, **kw)

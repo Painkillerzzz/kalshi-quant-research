@@ -149,14 +149,14 @@ def _dataset(a) -> tuple[dict, bool]:
 
 
 def _labels(a) -> tuple[dict, bool]:
-    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征。成功即至少一个入样样本可正式评分；只有单侧或只有回补的照写，返回 3。"""
+    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征，所以核对全集的来源与标签的来源，不要求特征独有的。成功即至少一个入样样本可正式评分；只有单侧或只有回补的照写，返回 3。"""
     from kqr.data.store import Dataset
     from kqr.data.vault import Vault, write_labels
     from kqr.ingest.segments import SegmentReader
     from kqr.nba.labels import KINDS, labels, relevant, summary
 
-    allow = partial(_permit, a.licenses, () if a.synthetic else KINDS)
-    allow()  # 先于打开留存
+    allow = partial(_permit, a.licenses, () if a.synthetic else tuple(dict.fromkeys((*dataset.ROSTER, *KINDS))))
+    allow()  # 先于读全集与打开留存
     d = Dataset(a.dataset, licenses=None if a.synthetic else partial(_registered, a.licenses))
     rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
     universe = tuple(d.universe())
