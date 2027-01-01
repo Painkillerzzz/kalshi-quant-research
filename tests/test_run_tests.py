@@ -287,8 +287,8 @@ def spied(tmp_path, monkeypatch):
     def checked(send):
         def signalled(pid, number):
             assert next(p for p in started if p.pid == pid).returncode is None, "已回收的编号"
+            sent.append(number)  # 先记下：整组都已退出、只差回收时，macOS 的 killpg 会报错
             send(pid, number)
-            sent.append(number)
 
         return signalled
 
