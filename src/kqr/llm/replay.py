@@ -60,7 +60,7 @@ class Replay:
         if hashlib.sha256(text.encode()).hexdigest() != sha256:
             raise ValueError("封存记录与登记的摘要不符")
         self.rounds: dict[str, dict[str, dict[int, _Row]]] = {}
-        for line in text.splitlines():
+        for line in text.removesuffix("\n").split("\n") if text else ():  # splitlines 会在 U+2028 等合法字符处误断
             key, request_id, attempt, row = _row(json.loads(line))
             if self.rounds.setdefault(key, {}).setdefault(request_id, {}).setdefault(attempt, row) != row:
                 raise ValueError(f"同一次尝试有互相冲突的记录 {key[:12]}")

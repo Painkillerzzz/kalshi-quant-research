@@ -225,3 +225,16 @@ def test_one_attempt_recorded_at_two_prices_is_a_conflict(usage, prices):
     for rows in ((a, b), (b, a)):
         with pytest.raises(ValueError, match="冲突"):
             load(*rows)
+
+
+@pytest.mark.parametrize("mark", ["\x85", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\n", "\r\n"])
+def test_text_with_any_line_separator_is_replayed_as_it_was(mark):
+    """这些字符在 JSON 里合法，有的不转义就写下；只有 \\n 才分行，换行符本身总是转义的。"""
+    body = json.loads(ANSWER) | {"rationale": f"前{mark}后"}
+    rows = [x for i in ("r1", "r2") for x in lines(Reply(text=json.dumps(body, ensure_ascii=False)), request=replace(R, request_id=i))]
+    for i in ("r1", "r2"):
+        r = load(*rows).generate(replace(R, request_id=i))
+        assert (r.status, r.forecast.rationale) == ("ok", f"前{mark}后")
+    for bad in ((rows[0], rows[1][:-9]), (rows[0][:-9] + "\n", rows[1]), (rows[0].rstrip("\n"), rows[1]), (rows[0], "\n", rows[1])):
+        with pytest.raises(ValueError):
+            load(*bad)

@@ -60,7 +60,7 @@ class Gate:
         with self.lock:
             if self.generator is None:
                 self._halted()
-                self.generator = self._guard(f"{self.policy.mode} 的生成器构造不出来", self.generators[self.policy.mode])
+                self.generator = self._guard(f"{self.policy.mode} 的生成器构造不出来", lambda: self.generators[self.policy.mode]())  # 没有登记的也在此停机，不改用别的方式
         view = self.views(request) if request.tools else None
         if view is not None and view.now_ns != request.decision_time_ns:
             raise ValueError("视图没有绑定在决策时刻")

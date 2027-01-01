@@ -772,6 +772,22 @@ def test_any_fault_in_the_records_stops_those_still_waiting_and_shows_no_content
     assert broken != "construct" or made == [1]  # 停机后不再构造，也就不再碰凭据
 
 
+@pytest.mark.parametrize("mode", ["synthetic", "replay", "online"])
+def test_a_mode_without_a_generator_stops_and_never_falls_back(mode):
+    """准入通过而当前方式没有登记构造函数：停机，不改用别的方式，事后补上也不恢复。"""
+    b = live()
+    b.gate.policy = b.policy = replace(b.policy, mode=mode)
+    b.gate.generators = {m: explode for m in ("synthetic", "replay", "online") if m != mode}
+    ask = {"model": ModelRef("fixture", "m") if mode == "synthetic" else GPT, "limits": Limits(max_cost_microusd=10**9)}
+    for i in ("r1", "r1", "r2"):
+        with pytest.raises(RecordFault, match="构造不出来：KeyError" if i == "r1" else "不再发送"):
+            b.ask(request_id=i, **ask)
+    b.gate.generators[mode] = explode
+    with pytest.raises(RecordFault, match="不再发送"):
+        b.ask(request_id="r3", **ask)
+    assert b.audit("send") == [] and b.gate.counts == Counts(asked=3) and (b.budget.total.requests, b.budget.total.tokens, b.budget.total.concurrency) == (0, 0, 0)
+
+
 @pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])
 @pytest.mark.parametrize("http", [408, 504, 400, 500])
 def test_a_vendor_cannot_declare_its_own_call_unsent(vendor, http):
