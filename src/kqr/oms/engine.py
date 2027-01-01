@@ -36,7 +36,7 @@ AMBIGUOUS_CODES = frozenset({"order_in_progress", "order_already_exists"})
 ALERT_KINDS = frozenset({
     "unknown_order", "unknown_order_overdue", "fills_missing", "cancel_unconfirmed", "duplicate_external_order", "order_resurfaced", "order_mismatch",
     "foreign_order", "fill_unmatched", "fill_invalid", "fill_conflict", "fill_not_booked", "fill_after_close", "ledger_rejected", "ledger_failed", "fee_invalid",
-    "reconcile_mismatch", "daily_loss", "drawdown", "manual_halt",
+    "reconcile_mismatch", "daily_loss", "drawdown", "loss_unknown", "manual_halt",
 })  # 看板等下游据此核对，不得只认其中一部分
 SELF_CLOSING = frozenset({"unknown_order", "fills_missing", "cancel_unconfirmed"})  # 查证后自动解除，不接受人工解除
 
@@ -318,7 +318,7 @@ class Oms:
         def total(same: Callable[[Scopes, Scopes], bool]) -> int:
             return sum(c for t, c in lines + inflight if (s := self.scopes(t)) is None or mine is None or same(s, mine))
 
-        loss, drawdown = self._mark()
+        loss, drawdown, _ = self._mark()
         return Exposure(
             market_e6=sum(c for t, c in lines + inflight if t == market),
             event_e6=total(lambda a, b: a.event == b.event),
@@ -328,14 +328,17 @@ class Oms:
             inflight_e6=sum(c for _, c in inflight), inflight_orders=len(live), day_loss_e6=loss, drawdown_e6=drawdown,
         )
 
-    def _mark(self) -> tuple[int | None, int | None]:
-        """记录损益水位，返回（当日亏损, 回撤）。新一天的起点取前一日最后水位与当前值的较高者，停机期间的亏损不会漏掉。"""
+    def _mark(self) -> tuple[int | None, int | None, str]:
+        """记录损益水位，返回（当日亏损, 回撤, 无法估值的原因）。新一天的起点取前一日最后水位与当前值的较高者，停机期间的亏损不会漏掉。"""
+        problem = ""
         try:
             pnl = self.pnl_e6()
-        except Exception:
-            pnl = None
+            if pnl is not None and type(pnl) is not int:
+                raise TypeError("估值须为整数")
+        except Exception as e:
+            pnl, problem = None, type(e).__name__
         if pnl is None or self.risk.timezone is None:
-            return None, None
+            return None, None, problem
         day = datetime.fromtimestamp(self.clock() // 10**9, self.risk.timezone).date().isoformat()
         last, peak = self.store.meta("pnl_last"), self.store.meta("pnl_peak")
         if day > (self.store.meta("pnl_day") or ""):  # 只向前翻日，时钟回拨不重置起点
@@ -344,7 +347,7 @@ class Oms:
         peak = pnl if peak is None else max(pnl, int(peak))
         self.store.set_meta("pnl_peak", str(peak))
         self.store.set_meta("pnl_last", str(pnl))
-        return int(self.store.meta("pnl_day_base")) - pnl, peak - pnl
+        return int(self.store.meta("pnl_day_base")) - pnl, peak - pnl, ""
 
     def _begin(self, order: Order) -> bool:
         """发送前的最后一步。返回真之后，外部可能已有订单。"""
@@ -667,14 +670,33 @@ class Oms:
                 errors.append(e)
         return errors
 
+    def _check_losses(self) -> None:
+        """达到亏损限额即告警。设了亏损限额却算不出亏损，等于限额失效，同样告警，估值恢复也不自动解除。"""
+        loss, drawdown, problem = self._mark()
+        if loss is None and self.risk.limits.keys() & {"daily_loss_e6", "drawdown_e6"}:
+            self._alert("loss_unknown", "oms:pnl", detail=problem)
+        for kind, name, value in (("daily_loss", "daily_loss_e6", loss), ("drawdown", "drawdown_e6", drawdown)):
+            if value is not None and name in self.risk.limits and value >= self.risk.limits[name] and value > 0:
+                self._alert(kind, "oms:pnl")
+
+    def _halted(self) -> bool:
+        return any(a["needs_review"] for a in self.alerts().values())
+
+    def watch(self) -> list[str]:
+        """供回放使用，相当于不访问交易所的 `tick`：检查亏损限额，停机时登记撤掉全部挂单。返回待撤订单，由调用方发送，可重复调用。"""
+        with self._tx():
+            self._check_losses()
+        if self._halted():
+            for order in self._live():
+                if order.state in RESTING:
+                    self.mark_cancel(order.intent.intent_id, "oms:halt")
+        return [o.intent.intent_id for o in self._live() if o.state == "CANCEL_PENDING"]
+
     def tick(self) -> list[str]:
         """周期调用：查证未知订单、补发撤单、检查亏损限额。有须复核的告警时撤掉全部挂单。返回仍可能在场的订单。"""
         now = self.clock()
         with self._tx():
-            loss, drawdown = self._mark()
-            for kind, name, value in (("daily_loss", "daily_loss_e6", loss), ("drawdown", "drawdown_e6", drawdown)):
-                if value is not None and name in self.risk.limits and value >= self.risk.limits[name] and value > 0:
-                    self._alert(kind, "oms:pnl")
+            self._check_losses()
             for order in self._live():
                 if order.state == "RESERVED":  # 发送前的事务失败，从未发出
                     self._never_placed(order, "NOT_SENT", "not_sent", "oms:not_sent")
@@ -692,7 +714,7 @@ class Oms:
                     self._alert("unknown_order_overdue", evidence, **where)
                 if order.state == "CLOSING" and order.booked_e2 < order.declared_e2 and now - order.since_ns >= self.timing.settle_ns:
                     self._alert("fills_missing", evidence, **where)
-        halted = any(a["needs_review"] for a in self.alerts().values())
+        halted = self._halted()
         cancels = [
             o.intent.intent_id for o in self._live()
             if o.state == "CANCEL_PENDING" or o.state in RESTING and o.intent.valid_until_ns <= now or halted and o.state in ("UNKNOWN", *RESTING)
