@@ -36,7 +36,7 @@ PART_SECONDS = 40
 LIMIT_SECONDS = 690  # 须小于工作流中测试步骤的 12 分钟
 DUMP_SECONDS = 5  # 等它打出停在哪一行，以及强杀后等它退出
 POLL_SECONDS = 0.5  # 隔多久看一次有没有中断
-CANCEL = threading.Event()  # 每份自成进程组，终端的 Ctrl-C 传不到：主线程只置位，由各份自己的线程停掉
+CANCEL = threading.Event()  # 每份自成进程组，终端的 Ctrl-C 传不到：主线程只置位，由各份自己的线程停掉；入口被强杀时由各份自己停（follow）
 WHOLE = {"test_btc15m_desk.py", "test_btc15m_develop.py"}  # 耗时大半在模块级夹具，分份会各建一次，总耗时反而更长
 
 
@@ -56,8 +56,16 @@ class Recorder:
         self.reports.append([report.nodeid, report.when, report.outcome])
 
 
-def run_one(path: str, record: str, part: str, parts: str) -> int:
+def follow(parent: int) -> None:
+    """启动本进程的入口一旦不在，就停掉自己所在的整个进程组。组号就是本进程的编号，本进程还在，不会已归别人。"""
+    while os.getppid() == parent:
+        time.sleep(POLL_SECONDS)
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+
+def run_one(path: str, record: str, part: str, parts: str, parent: str) -> int:
     """子进程：跑一个文件的一份，会话正常返回后才写记录。"""
+    threading.Thread(target=follow, args=(int(parent),), daemon=True).start()
     import pytest
 
     sys.path[0] = str(ROOT)  # 与 python -m pytest 相同，不让 tools/ 进入导入路径
@@ -113,7 +121,7 @@ def run(path: Path, results: Path, part: int, parts: int, deadline: float) -> tu
     if start >= deadline or CANCEL.is_set():
         return 0.0, 124, None, "到总时限或中断时还没有开始\n"
     with (results / f"{path.stem}.{part}.log").open("w+", encoding="utf-8", errors="replace") as log:  # 写文件而非管道：子孙进程占着管道时，读的一方会一直等
-        p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, process_group=0)
+        p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts), str(os.getpid())], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, process_group=0)
         code, note = None, ""
         while code is None:
             try:

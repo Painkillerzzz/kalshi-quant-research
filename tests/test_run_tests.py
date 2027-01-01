@@ -1,6 +1,7 @@
 """并行测试入口：任何一个文件失败、没有用例或放错位置，整体都不能算通过。"""
 
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -154,62 +155,119 @@ def test_parts_pass_only_if_they_add_up_to_the_whole_file(second, problem):
     assert ok is (problem is None) and (problem or "执行 2") in note
 
 
-BEAT = "import pathlib, sys, time\nwhile True: pathlib.Path(sys.argv[1]).open('a').write('.'); time.sleep(0.05)"
-WAITS = f"""import subprocess, sys
+# 夹具进程都打开同一个管道文件写心跳。写的一方全部退出后，读的一方才读到结尾，由此确认没有遗留，不必查编号；没有人读时它们会自己出错退出，另外最多活 120 秒
+BEAT = "import os, sys, time\npipe = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)\nfor _ in range(1200): os.write(pipe, b'.'); time.sleep(0.1)"
+WAITS = f"""import os, subprocess, sys; pipe = os.open("PIPE", os.O_WRONLY | os.O_NONBLOCK)
 def test_ok(): pass
 def test_stuck():
-    subprocess.run([sys.executable, "-c", {BEAT!r}, "LOG"])
+    subprocess.run([sys.executable, "-c", {BEAT!r}, "PIPE"])
 """
-STUBBORN = f"""import signal, subprocess, sys, time
+STUBBORN = f"""import os, signal, subprocess, sys, time; pipe = os.open("PIPE", os.O_WRONLY | os.O_NONBLOCK)
 def test_stuck():
     signal.signal(signal.SIGABRT, signal.SIG_IGN)
-    while True:
-        subprocess.Popen([sys.executable, "-c", {BEAT!r}, "LOG"])  # 清理期间也在不断派生
+    for _ in range(100):  # 清理期间也在不断派生
+        subprocess.Popen([sys.executable, "-c", {BEAT!r}, "PIPE"])
         time.sleep(0.3)
+    time.sleep(60)
 """
+# 在一份测试里再跑一个入口，即本文件自己的做法
+NESTED = """import subprocess, sys
+from pathlib import Path
+def test_inner():
+    inner = subprocess.Popen([sys.executable, "INNER", "2"])
+    Path("INNER.pid").write_text(str(inner.pid))
+    assert inner.wait() == 0
+"""
+SLEEPS = "import time\ndef test_stuck():\n    time.sleep(120)\n"
 
 
-def stuck_run(tmp_path, body, limit=6, dump=2):
-    """一份卡住、一份正常；PATH 为空，所以不能靠 ps 之类的外部命令。返回（进程，心跳文件）。"""
-    (tmp_path / "tools").mkdir()
-    (tmp_path / "tests").mkdir()
-    text, log = TOOL.read_text(), tmp_path / "beats"
+def entry(root, tests, limit=6, dump=2):
+    """在 root 下放一份入口与测试文件，返回入口的路径。先写的文件先跑。"""
+    (root / "tools").mkdir(parents=True)
+    (root / "tests").mkdir()
+    text = TOOL.read_text()
     assert "\nLIMIT_SECONDS = 690" in text and "\nDUMP_SECONDS = 5" in text
-    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", f"\nLIMIT_SECONDS = {limit}").replace("\nDUMP_SECONDS = 5", f"\nDUMP_SECONDS = {dump}"))
-    for name, source in {"test_a.py": GOOD, "test_b.py": body.replace("LOG", str(log))}.items():
-        (tmp_path / "tests" / name).write_text(source)
-    (tmp_path / "tools/test_seconds.json").write_text('{"test_b.py": 9, "test_a.py": 1}')
-    return subprocess.Popen([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], env={"PATH": "", "COLUMNS": "20"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True), log
+    (root / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", f"\nLIMIT_SECONDS = {limit}").replace("\nDUMP_SECONDS = 5", f"\nDUMP_SECONDS = {dump}"))
+    for name, source in tests.items():
+        (root / "tests" / name).write_text(source)
+    (root / "tools/test_seconds.json").write_text(json.dumps({name: 9 - i for i, name in enumerate(tests)}))
+    return root / "tools/run_tests.py"
 
 
-def assert_silent(log):
-    """子孙进程每 0.05 秒写一次；都停了就不再变长。"""
-    size = log.stat().st_size
-    time.sleep(1)
-    assert 0 < size == log.stat().st_size
+def launch(tool):
+    """PATH 为空，所以不能靠 ps 之类的外部命令。"""
+    return subprocess.Popen([sys.executable, str(tool), "2"], env={"PATH": "", "COLUMNS": "20"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+@pytest.fixture
+def beats(tmp_path):
+    """心跳管道：start() 等到第一次心跳，gone() 确认写的一方已全部退出，且之后没有新的。"""
+    path = tmp_path / "beats"
+    os.mkfifo(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+
+    def read():
+        """返回读到的字节；还有进程开着管道但没有新心跳时为 None。"""
+        try:
+            return os.read(fd, 1 << 16)
+        except BlockingIOError:
+            return None
+
+    def wait(found, seconds):
+        until = time.monotonic() + seconds
+        while not (ok := found(read())) and time.monotonic() < until:
+            time.sleep(0.02)
+        return ok
+
+    yield SimpleNamespace(path=path, start=lambda: wait(bool, 40), gone=lambda: wait(lambda got: got == b"", 10) and not wait(lambda got: got != b"", 1))
+    os.close(fd)
 
 
 @pytest.mark.parametrize(("body", "where"), [(WAITS, 'test_b.py", line 4 in test_stuck'), (STUBBORN, "")], ids=["waits_for_a_child", "ignores_abort_and_keeps_spawning"])
-def test_a_stuck_file_is_named_and_all_its_processes_are_stopped(tmp_path, body, where):
+def test_a_stuck_file_is_named_and_all_its_processes_are_stopped(tmp_path, beats, body, where):
     """一台 macOS 上曾有文件卡到工作流限时，日志里没有它的名字。"""
-    p, log = stuck_run(tmp_path, body)
+    p = launch(entry(tmp_path / "x", {"test_b.py": body.replace("PIPE", str(beats.path)), "test_a.py": GOOD}))
+    assert beats.start()
     out = p.communicate(timeout=60)[0]
     assert p.returncode == 1 and "失败：['test_b.py']" in out and "== test_a.py" in out and "到总时限或中断时仍没有跑完" in out, out
-    assert where in out
-    assert_silent(log)
+    assert where in out and beats.gone()
 
 
 @pytest.mark.parametrize(("limit", "after"), [(600, 0), (8, 9)], ids=["while_running", "while_a_stuck_file_dumps_its_stack"])
-def test_an_interrupted_run_leaves_no_process(tmp_path, limit, after):
+def test_an_interrupted_run_leaves_no_process(tmp_path, beats, limit, after):
     """第二种情形：到时限后要等 300 秒让它打出堆栈，中断须让这段等待立即结束。"""
-    p, log = stuck_run(tmp_path, STUBBORN, limit, 300)
     start = time.monotonic()
-    while not (log.exists() and log.stat().st_size and time.monotonic() > start + after) and time.monotonic() < start + 30:
-        time.sleep(0.05)
+    p = launch(entry(tmp_path / "x", {"test_b.py": STUBBORN.replace("PIPE", str(beats.path)), "test_a.py": GOOD}, limit, 300))
+    assert beats.start()
+    time.sleep(max(0, start + after - time.monotonic()))
     p.send_signal(signal.SIGINT)
     out = p.communicate(timeout=30)[0]
     assert p.returncode and "KeyboardInterrupt" in out, out
-    assert_silent(log)
+    assert beats.gone()
+
+
+@pytest.mark.parametrize("how", ["interrupt_outermost", "kill_outermost", "outermost_limit", "kill_middle"])
+def test_a_nested_run_stops_when_an_outer_layer_is_gone(tmp_path, beats, how):
+    """内层的每一份另有进程组，外层停掉中间层时够不到它，须由它自己发现入口已不在。外层的正常文件照常通过，无关进程不受影响。"""
+    inner = entry(tmp_path / "inner", {"test_b.py": STUBBORN.replace("PIPE", str(beats.path)), "test_a.py": GOOD}, 600)
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        p = launch(entry(tmp_path / "outer", {"test_n.py": NESTED.replace("INNER", str(inner)), "test_a.py": GOOD}, 12 if how == "outermost_limit" else 600))
+        assert beats.start()
+        if how == "interrupt_outermost":
+            p.send_signal(signal.SIGINT)
+        elif how == "kill_outermost":
+            p.kill()
+        elif how == "kill_middle":
+            os.kill(int(Path(f"{inner}.pid").read_text()), signal.SIGKILL)
+        assert beats.gone() if how != "outermost_limit" else True
+        out = p.communicate(timeout=40)[0]
+        assert p.returncode and beats.gone(), out
+        assert how not in ("outermost_limit", "kill_middle") or "失败：['test_n.py']" in out and "== test_a.py" in out, out
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
 
 
 @pytest.fixture
@@ -258,7 +316,7 @@ def interrupt_when(monkeypatch, tool, ready):
 def test_an_interrupt_during_submission_does_not_wait_for_the_limit(tmp_path, monkeypatch, spied):
     tool, started, _ = spied
     for i in range(4):
-        (tmp_path / f"tests/test_{i}.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+        (tmp_path / f"tests/test_{i}.py").write_text(SLEEPS)
     interrupt_when(monkeypatch, tool, lambda n: n == 1)
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
@@ -269,7 +327,7 @@ def test_an_interrupt_during_submission_does_not_wait_for_the_limit(tmp_path, mo
 def test_an_interrupt_right_after_a_process_starts_stops_it(tmp_path, monkeypatch, spied):
     """进程已创建、线程还没开始等它时中断。"""
     tool, started, _ = spied
-    (tmp_path / "test_a.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+    (tmp_path / "test_a.py").write_text(SLEEPS)
     start, popen = time.monotonic(), tool.subprocess.Popen
     monkeypatch.setattr(tool.subprocess, "Popen", lambda *a, **k: (popen(*a, **k), tool.CANCEL.set())[0])
     assert tool.run(tmp_path / "test_a.py", tmp_path, 0, 1, start + 600)[1:3] == (124, None)
@@ -282,7 +340,7 @@ def test_an_interrupt_stops_every_group(tmp_path, monkeypatch, spied, dumping):
     """两份卡住、六份正常。中断与正常退出重叠，或发生在发出 SIGABRT 之后的等待里；每份都已回收，且没有向回收过的编号发信号。"""
     tool, started, sent = spied
     for i in range(2):
-        (tmp_path / f"tests/test_stuck{i}.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+        (tmp_path / f"tests/test_stuck{i}.py").write_text(SLEEPS)
     for i in range(6):
         (tmp_path / f"tests/test_ok{i}.py").write_text(GOOD)
     monkeypatch.setattr(tool, "DUMP_SECONDS", 300)
