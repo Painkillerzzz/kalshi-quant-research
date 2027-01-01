@@ -10,6 +10,7 @@ from test_replay_full_chain import TICKER
 from test_sim_contracts import RestWhenDiscovered, shortened
 
 from kqr.replay.api import LatencyModel, TiePolicy
+from kqr.replay.baselines import NeverTrade
 from kqr.replay.edges import compare_edges
 from kqr.replay.engine import ReplayConfig
 from kqr.replay.provenance import Unverified, replay_from_books
@@ -22,7 +23,7 @@ from kqr.sim.venue import SimVenue
 def both(store):  # noqa: F811
     books = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER)))
 
-    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True):
+    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True, strategy=RestWhenDiscovered):
         """收盘原为 5 秒，3 秒时发出改动，改为 close_s 秒。委托 2.05 秒到达，先成交一半，余量挂单。"""
         t = Tape()
         t.markets(0, common({**chain.ROW, "close_time": "1970-01-01T00:00:05Z"}, exchange_index=0), series="SYNHIGH")
@@ -33,7 +34,7 @@ def both(store):  # noqa: F811
         for edge in edges:
             rules = ExchangeRules(contracts, ENV, [TICKER], edge)
             venue = SimVenue.from_contracts(rules, lambda *_: Grade.C, gtc="rest") if bound else SimVenue(data_environment=ENV, rules=rules.rules, grade=lambda *_: Grade.C, gtc="rest")
-            out.append(replay_from_books(config, books.root, books.manifest["books_sha256"], [TICKER], 8000 * MS, [], {"contract": VisibleContracts(contracts)}, RestWhenDiscovered(), venue, LedgerAccount()))
+            out.append(replay_from_books(config, books.root, books.manifest["books_sha256"], [TICKER], 8000 * MS, [], {"contract": VisibleContracts(contracts)}, strategy(), venue, LedgerAccount()))
         return out
 
     return go
@@ -63,6 +64,13 @@ def test_成交分歧两端并列_不择优(both):
     assert [(row[e]["filled_e2"], row[e]["yes_notional_e6"], row[e]["end"]) for e in ("late", "early")] == [(200, 200 * 5400, "cancelled"), (0, 0, "rejected")]
     assert (got["late"]["valid_runs"], got["early"]["valid_runs"]) == ({TICKER: [[1, 3]]}, {TICKER: []})  # 早端自 1 秒后即收盘，有效决策不同也要看得见
     assert not {"best", "worst", "pnl"} & got.keys()
+
+
+def test_空仓时仍列出两端各自的有效决策(both):
+    """没有委托可比，规则不同带来的有效决策差别仍须看得见，分母不变。"""
+    got = compare_edges(*both(2, strategy=NeverTrade))
+    assert (got["orders"], got["differing"], got["decisions"], got["decisions_differing"]) == (0, [], 3, 0)
+    assert (got["late"]["valid_runs"], got["early"]["valid_runs"]) == ({TICKER: [[1, 3]]}, {TICKER: []})
 
 
 def test_不是同一样本的两端或记录不可核对时拒绝(both):
