@@ -107,6 +107,17 @@ class FeeSegment:
     status_reason: str | None  # scenario 的原因
     tier: str  # V1 实测或 V2 可证
 
+    def evidence(self, used_for: str, ref: str, intent_id: str, fee_environment: str) -> dict:
+        """一次使用的依据，写入运行记录；研究导出按同一格式重新得出并比较。"""
+        t = self.terms
+        return {
+            "used_for": used_for, "ref": ref, "intent_id": intent_id,
+            "fee_version_id": t.fee_version_id, "taker_rate": t.taker_rate, "maker_rate": t.maker_rate,
+            "effective_from_ns": t.effective_from_ns, "effective_to_ns": t.effective_to_ns, "status": t.status,
+            "status_reason": self.status_reason, "evidence_id": self.evidence_id, "tier": self.tier, "fee_environment": fee_environment,
+            "available_at_ns": self.available_at_ns, "known_as_of_ns": self.decided_at_ns,
+        }  # fmt: skip
+
 
 def _sound(answer, series: str, event: str, at: int, decided_at_ns: int) -> None:
     """答案须有证据、可见时间可证且不晚于决策、对象与时刻相符。不符是查询方的错误，直接报错，不当作未知。环境不在答案中，由查询方按所传环境保证，这里没有核对。"""
