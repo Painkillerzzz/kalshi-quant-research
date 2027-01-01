@@ -270,6 +270,37 @@ def test_reuse_past_the_deadline_is_late_and_other_requests_cannot_reuse():
         result().reuse(request(sample_id="s2"))
 
 
+@pytest.mark.parametrize("exploratory", [False, True])
+def test_reused_results_cannot_claim_an_impossible_origin(exploratory):
+    """相同内容的请求共用决策与截止，原请求不可能在这之外发出。"""
+    first, again = request(exploratory=exploratory), request(request_id="r2", issued_at_ns=T + 20, exploratory=exploratory)
+    clocks = {"started_at_ns": T + 200, "completed_at_ns": T + 210} if exploratory else {}
+    used = result(first, **clocks).reuse(again)
+    restored(used).check(again)
+    assert restored(used).reuse(again) == used
+    origin = used.record()["origin"]
+    for issued in (T - 1, *([T + 101] if exploratory else [])):
+        bad = {"origin": origin | {"issued_at_ns": issued}} | ({"available_at_ns": max(issued + 10, T + 30)} if exploratory else {})
+        for use in (GenerationResult.check, GenerationResult.reuse):
+            with pytest.raises(ValueError, match="原请求"):
+                use(restored(used, **bad), again)
+        direct = restored(result(first, **clocks), issued_at_ns=issued, **({"available_at_ns": issued + 10} if exploratory else {}))
+        with pytest.raises(ValueError, match="原请求"):
+            direct.reuse(again)
+    for blank in BLANKS:
+        with pytest.raises(ValueError, match="标识"):
+            restored(used, origin=origin | {"request_id": blank})
+        with pytest.raises(ValueError, match="标识"):
+            restored(result(first, **clocks), request_id=blank)
+
+
+def test_failures_keep_a_possible_origin_too():
+    again = request(request_id="r2", issued_at_ns=T + 20)
+    used = result(status="refused", reason="safety").reuse(again)
+    with pytest.raises(ValueError, match="原请求"):
+        restored(used, origin=used.record()["origin"] | {"issued_at_ns": T - 1}).check(again)
+
+
 @pytest.mark.parametrize("cited", [(), ("E2",), ("E1", "E2")])
 def test_predictions_must_rest_on_visible_evidence(cited):
     r = Forecast(BINARY.digest(), probabilities=(0.6, 0.4), evidence_ids=cited)
@@ -279,6 +310,32 @@ def test_predictions_must_rest_on_visible_evidence(cited):
         restored(result(), forecast=result().record()["forecast"] | {"evidence_ids": list(cited)}).check(request())
     with pytest.raises(ValueError, match="预测"):
         result(status="no_evidence", reason="x", forecast=r)
+
+
+BLANKS = ["", " ", "\n\t", "\u3000"]
+
+
+@pytest.mark.parametrize("blank", BLANKS)
+def test_blank_identifiers_are_neither_evidence_nor_sources(blank):
+    """请求与预测写着同一个空白标识时，包含关系成立，却没有可追溯的证据。"""
+    for ids in ((blank,), ("E1", blank)):
+        for make in (
+            lambda: Text("x", ("s",), ids), lambda: Text("x", ids), lambda: ToolResult("c", "n", "{}", ("s",), ids), lambda: ToolResult("c", "n", "{}", ids),
+            lambda: Forecast(BINARY.digest(), probabilities=(0.6, 0.4), evidence_ids=ids), lambda: restored(result(), sources=list(ids)),
+            lambda: restored(result(), forecast=result().record()["forecast"] | {"evidence_ids": list(ids)}),
+        ):  # fmt: skip
+            with pytest.raises(ValueError, match="空白"):
+                make()
+    assert restored(result()).forecast.evidence_ids == ("E1",)
+    Text("x", ("s",)), ToolResult("c", "n", "{}", ("s",))  # 没有证据用空元组
+    restored(result(status="abstained", forecast=Forecast(BINARY.digest(), abstain_reason="不足"))).check(request())
+
+
+@pytest.mark.parametrize("field", ["request_id", "task_id", "sample_id", "environment", "prompt_version", "snapshot_id", "permission_digest", "agent_id"])
+def test_request_identifiers_cannot_be_blank(field):
+    for blank in BLANKS:
+        with pytest.raises(ValueError, match="不完整"):
+            request(**{field: blank})
 
 
 def test_optional_evidence_still_has_to_exist():
@@ -320,7 +377,30 @@ def test_zero_attempts_means_nothing_was_sent():
             result(**kw, attempts=0)
 
 
-@pytest.mark.parametrize("blank", ["", " ", "\n\t", "\u3000"])
+@pytest.mark.parametrize("usage", [Usage(5, None), Usage(None, 5), Usage(None, None, 5), Usage(None, None, None, 5), Usage(0, None, 0, 1)])
+def test_unknown_total_does_not_hide_usage_without_sending(usage):
+    denied = result(status="denied", reason="x", attempts=0)
+    for make in (lambda: result(status="denied", reason="x", usage=usage, attempts=0), lambda: restored(denied, usage=result(usage=usage).record()["usage"])):
+        with pytest.raises(ValueError, match="没有发送"):
+            make()
+    assert restored(result(usage=usage)).usage == usage  # 正常发送时，未知分项照常保留
+
+
+@pytest.mark.parametrize("status", FAILURES)
+def test_only_failures_before_sending_may_have_zero_attempts(status):
+    if status in types.UNSENT:
+        r = result(status=status, reason="x", attempts=0, usage=Usage(0, None))
+        assert restored(r) == r
+        for kw in ({"provider_request_id": "p"}, {"served_version": "v"}, {"retry_after_ns": 1}, {"text": "x"}):
+            with pytest.raises(ValueError, match="没有发送"):
+                result(status=status, reason="x", attempts=0, **kw)
+        return
+    for make in (lambda: result(status=status, reason="x", attempts=0), lambda: restored(result(status=status, reason="x"), attempts=0)):
+        with pytest.raises(ValueError, match="没有发送"):
+            make()
+
+
+@pytest.mark.parametrize("blank", BLANKS)
 def test_blank_reasons_and_votes_are_not_answers(blank):
     for kw in ({"abstain_reason": blank}, {"choice": blank}, {"abstain_reason": blank, "probabilities": (0.6, 0.4)}, {"choice": blank, "probabilities": (0.6, 0.4)}):
         with pytest.raises(ValueError):
