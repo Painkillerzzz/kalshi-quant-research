@@ -22,7 +22,7 @@ MARKETS = ["SYN-A", "SYN-B", "SYN-C"]
 
 
 def tape(rng: random.Random, n: int) -> list[dict]:
-    """三路订阅交错，含重复、冲突、倒退、断号、坏帧、换连接、未声明身份、被取代后的迟到帧、空连接标识与抽检。"""
+    """三路订阅交错，含重复、冲突、倒退、断号、坏帧、换连接、时钟回拨、未声明身份、被取代后的迟到帧、空连接标识与抽检。"""
     out, at, made = [], 0, 0
     live, old = {}, []
 
@@ -37,7 +37,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         put("ws_open", conn, book_command_id=1, subscription={"market_tickers": markets, "use_yes_price": rng.random() < 0.5}, **identity)
         if lane in live:
             old.append(live[lane])
-        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": []}
+        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": [], "timed": rng.random() < 0.6}
         put("ws_frame", conn, raw=json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
         for m in markets:
             book(live[lane], m)
@@ -55,11 +55,13 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         connect(lane)
     for i in range(n):
         at += rng.randrange(S // 2)
+        if rng.random() < 0.02:  # 时钟回拨
+            at = max(0, at - rng.randrange(8 * S))
         c, x = live[rng.randrange(3)], rng.random()
         m = rng.choice(c["markets"])
         if x < 0.55:
             c["seq"] += 1
-            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes"}})
+            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes", "ts_ms": at // 10**6 - rng.choice([0, 0, 40, 900, 6000, 20_000]) if c["timed"] and rng.random() < 0.9 else None}})
         elif x < 0.62:
             frame(c, {"type": "trade", "sid": 2, "seq": i + 1, "msg": {"trade_id": f"t{rng.randrange(40)}", "market_ticker": m, "yes_price_dollars": "0.5000", "count_fp": f"{rng.randrange(1, 3)}.00", "taker_outcome_side": "yes", "ts_ms": 1}})
         elif x < 0.70:
@@ -76,10 +78,16 @@ def tape(rng: random.Random, n: int) -> list[dict]:
             frame(rng.choice(old), {"type": "ok", "sid": 1, "seq": 900 + i, "msg": {}})
         elif x < 0.90:
             put("ws_event", c["conn"], event="snapshot_check", markets=c["markets"])
-        elif x < 0.92:
+        elif x < 0.905:
+            put("storage_event", event="receive_stalled", lasted_ms=rng.choice([2000, 7000]))
+        elif x < 0.91:
+            put("storage_event", event="write_backlog", state=rng.choice(["started", "ended"]), late_ms=5000)
+        elif x < 0.93:
+            put("ws_event", c["conn"], event="receive_paused", state=rng.choice(["started", "ended"]))
+        elif x < 0.935:
             put("ws_frame", raw='{"type":"ok"}')
         elif x < 0.95:
-            put("rest_page", path=f"/markets/{m}/orderbook", raw=json.dumps({"orderbook_fp": {"yes_dollars": [["0.4000", "5.00"]], "no_dollars": []}}), requested_at_ns=max(0, at - S))
+            put("rest_page", path=f"/markets/{m}/orderbook", raw=json.dumps({"orderbook_fp": {"yes_dollars": [["0.4000", "5.00"]], "no_dollars": []}}), requested_at_ns=max(0, at - S) if rng.random() < 0.9 else at + S)
         else:
             if rng.random() < 0.5:
                 put("ws_close", c["conn"], reason="cancelled")
@@ -147,18 +155,46 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
             assert (list(t.facts()), t.evidence_sha256, t.conflicts, t.rejected) == trades
 
 
+@pytest.mark.parametrize("cuts", ["不切", "两次之间", "逐条"])
+def test_g1_write_16_two_setbacks_stay_separate_across_segments(tmp_path, pools, cuts):
+    """第一段末尾读数 30 秒；第二段以延后写入的倒置抽检（22→21 秒）开头，随后才是 29 秒。23 秒不受影响。"""
+    from test_quality import two_setbacks
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        for r in two_setbacks():
+            if cuts == "逐条" or cuts == "两次之间" and r["kind"] == "rest_page":
+                s.seal()
+            s.append({k: v for k, v in r.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")})
+    reader, plan = SegmentReader(tmp_path / "d"), {"start_ns": 0, "end_ns": 40 * S, "markets": {"SYN-M1": [[0, 40 * S]]}}
+    assert len(reader.segments) == {"不切": 1, "两次之间": 2}.get(cuts, len(two_setbacks()))
+    single = quality_report(reader.records, plan)
+    for pool in pools:
+        rest = []
+        scan = Scan(pool, reader, 0, 40 * S, rest.append, lambda _: None)
+        list(scan.evidence())
+        assert quality_report(unread, plan, [], scan.verdicts(), lambda: iter(rest), scan) == single
+    assert [(x["from_ns"] // S, x["to_ns"] // S) for x in single["clock_setbacks"]] == [(21, 22), (29, 30)]
+    assert [(x["start_ns"] // S, x["end_ns"] // S) for x in single["markets"]["SYN-M1"]["intervals"] if x["state"] != "valid"] == [(16, 22), (24, 30)]
+
+
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
-    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0}
+    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0, "回拨": 0, "时刻不明": 0}
     for seed in range(40):
         rows = [{**r, "ingest_seq": i, "raw_ref": str(i), "raw_sha256": r.get("raw"), "environment": "synthetic"} for i, r in enumerate(tape(random.Random(seed), 160))]
         v = judge_frames(ordered(rows))
-        connections, _ = _survey(ordered(rows), [], 0, 10**18)
+        connections, _, clock = _survey(ordered(rows), [], 0, 10**18)
         reached["跨段重复"] += bool(v.duplicates)
         reached["冲突"] += bool(v.conflicts)
         reached["迟到"] += any(c["late_frames"] for c in connections)
+        end = rows[-1]["received_at_ns"] + 1
+        lost = quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
+        reached["收到偏晚"] += "received_late" in lost
+        reached["回拨"] += bool(clock.spans)
+        reached["时刻不明"] += "received_untimed" in lost
+        reached["停读"] += "receive_paused" in lost
         reached["取代"] += any(c["superseded_by"] for c in connections)
-    assert min(reached.values()) >= 30, reached
+    assert reached.pop("停读") >= 10 and reached.pop("时刻不明") >= 10 and min(reached.values()) >= 30, reached
 
 
 def test_supersession_is_seen_from_a_segment_without_own_records(tmp_path, pools):

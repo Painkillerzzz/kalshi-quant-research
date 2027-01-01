@@ -114,7 +114,7 @@ def lane(name: str, sessions: list[tuple], events, delay: float, check_every: fl
                 named = {} if m is None else {"market_ticker": m}
                 if how == "first":
                     kind, sid = ("orderbook_delta", 1) if m in markets else ("ticker", 3)
-                    body = {**named, "price_dollars": "0.4000", "delta_fp": "0.00", "side": "yes"}
+                    body = {**named, "price_dollars": "0.4000", "delta_fp": "0.00", "side": "yes", "ts_ms": T0 * 1000 + int(t * 1000)}
                     x = frame(kind, sid, body)
                     sent[g] = kind, sid, seq[sid], body
                     yield t, x, [("copy", f"r{g}", m, x["raw"]), *([book("delta")] if sid == 1 else [])]
@@ -140,7 +140,7 @@ def lane(name: str, sessions: list[tuple], events, delay: float, check_every: fl
                 yield from snapshots(t)
             k += 1
             depth[m] = depth.get(m, 10) + step
-            body = {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": f"{step}.00", "side": "yes"}
+            body = {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": f"{step}.00", "side": "yes", "ts_ms": ms}
             fault = next((f for f, every in (("same", fault_every), ("other", fault_every * 7 // 5), ("lost", fault_every * 2 + 1)) if fault_every and k % every == 0), None)
             x = frame("orderbook_delta", 1, body)
             if fault == "lost":
@@ -256,8 +256,8 @@ class Metered(SegmentStore):
         self._published, self._written = published, written
         super().__init__(*a, **kw)
 
-    def _publish(self, *a, **kw):
-        name = super()._publish(*a, **kw)
+    def _promote(self, *a, **kw):
+        name = super()._promote(*a, **kw)
         self._published.append((name, time.monotonic()))
         return name
 

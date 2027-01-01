@@ -6,6 +6,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -27,7 +28,8 @@ from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
 from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.spot import spot_check
-from kqr.ingest.ws import CaptureStopped, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
+from kqr.ingest.writer import BackgroundStore
+from kqr.ingest.ws import CaptureStopped, Courier, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
 
 NS = 10**9
 
@@ -42,6 +44,7 @@ class LiveConfig:
     snapshot_interval_s: float = 60
     spot_interval_s: float = 60
     retry_stopped_s: float = 300  # 一路停采后多久重新尝试
+    pending_mb: float = 512  # 内存中待写内容达到此值即暂停接收，直到降下来
     min_free_gb: float = 15  # 磁盘剩余低于此值时提醒，每小时一次；不停止录制
 
     @classmethod
@@ -83,10 +86,13 @@ TERMS_EVERY_S = 600.0  # 同一系列仅因定义字段变化而留存目录页�
 DISCOVERY_REMIND_S = 600
 RESUME_BYTES = 256 * 10**6  # 有这么多空间才尝试恢复，避免刚恢复又写满。只是重试条件，是否写满由错误码判定
 RETRY_FULL_S = 30.0
+COVER_TICK_S = 0.25
+UNCOVERED_S = 1.0  # 一个市场的各路同时失去盘口超过此值即告警
+FIRST_COVER_S = 20.0  # 刚开始录的市场，首次取得盘口的宽限
 
 
 class Live:
-    def __init__(self, store: SegmentStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, chores: Callable[[], None] = lambda: None, **recorder_options):
+    def __init__(self, store: SegmentStore | BackgroundStore, public: ReadClient, client: ReadClient, config: LiveConfig, *, resuming: bool = False, chores: Callable[[], None] = lambda: None, **recorder_options):
         if public.signer is not None:
             raise RequestRefused("公开查询不得携带签名身份")
         if public.endpoint != client.endpoint:
@@ -97,12 +103,15 @@ class Live:
         self.lanes: dict[str, tuple[str, list[str], asyncio.Task]] = {}  # 标识 → (系列, 市场, 任务)
         self._resting: dict[str, float] = {}
         self._spot: list[str] = []
+        self._wanted: dict[str, set[str]] = {}  # 系列 → 此刻应录的市场
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
         self._reminded = float("-inf")
-        self._chores = chores  # 每轮查询目录前调用一次
+        self._chores = chores  # 每轮查询目录前调用一次，在另一线程中
+        self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
+        self._skipping: dict[str, dict] = {}  # 正在跳过的系列 → 其间失败的次数与最后原因
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
         self._resuming = resuming  # 刚从写满中恢复：存储已恢复，等首路收到快照后再报告行情恢复
@@ -111,13 +120,15 @@ class Live:
         """一直运行到被取消，或写盘失败、权限失效等无法继续的错误。单路停采只提示，过一段时间重试。"""
         self._fatal = asyncio.get_running_loop().create_future()
         spot = asyncio.create_task(self._vital(spot_check(self.store, self.public, self._spot, interval_s=self.config.spot_interval_s)))
+        watch = [asyncio.create_task(self._vital(self._cover()))]
+        if isinstance(self.store, BackgroundStore):
+            watch.append(asyncio.create_task(self._vital(self.store.watch())))
         try:
             n = 0
             while rounds is None or n < rounds:
                 n += 1
                 deliver()
-                self._watch_space()
-                self._chores()
+                self._housekeep()
                 for series in self.config.series:
                     await self._refresh(series)
                 if self._resuming and any(r._recovered for r in self._recorders.values()):
@@ -127,12 +138,26 @@ class Live:
                 if self._fatal.done():
                     self._fatal.result()
         finally:
-            tasks = [spot, *(t for *_, t in self.lanes.values())]
+            if self._housekeeping:
+                self._housekeeping.join(1)
+            tasks = [spot, *watch, *(t for *_, t in self.lanes.values())]
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if self._fatal.done() and not self._fatal.cancelled():
                 self._fatal.exception()  # 已在上面抛出，或正在因别的原因退出
+
+    def _housekeep(self) -> None:
+        """查剩余空间、启动压缩进程都要碰磁盘，放在另一线程。上一轮还没结束就跳过本轮。"""
+        if self._housekeeping and self._housekeeping.is_alive():
+            return
+
+        def work():
+            self._watch_space()
+            self._chores()
+
+        self._housekeeping = threading.Thread(target=work, name="kqr-chores", daemon=True)
+        self._housekeeping.start()
 
     def _watch_space(self) -> None:
         free = shutil.disk_usage(self.store.root).free / 1e9
@@ -141,6 +166,30 @@ class Live:
         elif time.monotonic() - self._reminded >= REMIND_S:
             self._reminded = time.monotonic()
             _notice("disk_low", "", f"磁盘剩余 {free:.1f} GB，低于提醒线 {self.config.min_free_gb:g} GB，请清理；录制仍在继续")
+
+    async def _cover(self) -> None:
+        """逐个市场看是否至少有一路正在提供可信盘口。全部同时断开时告警并写入段内，恢复时给出时长；只断一路不是缺口，照常重连。"""
+        now = time.monotonic
+        since: dict[str, float] = {}  # 市场 → 失去全部盘口的时刻
+        lost: set[str] = set()  # 已告警的
+        held: set[str] = set()  # 曾经有过盘口的
+        while True:
+            await asyncio.sleep(COVER_TICK_S)
+            wanted = {m for ms in self._wanted.values() for m in ms}
+            covered = {m for m in wanted if any(r.covers(m) for r in self._recorders.values())}
+            if back := sorted(covered & lost):
+                lasted = max(now() - since[m] for m in back)
+                self._coverage("coverage_restored", back, f"已恢复，各路同时中断约 {lasted:.1f} 秒", lasted_ms=round(lasted * 1000))
+            held = held & wanted | covered
+            lost &= wanted - covered
+            since = {m: since.get(m, now()) for m in wanted - covered}
+            if fresh := sorted(m for m, at in since.items() if m not in lost and now() - at >= (UNCOVERED_S if m in held else FIRST_COVER_S)):
+                lost |= set(fresh)
+                self._coverage("coverage_lost", fresh, "各路都没有盘口，正在形成缺口；自动重连")
+
+    def _coverage(self, event: str, markets: list[str], reason: str, **detail) -> None:
+        self.store.append({"kind": "storage_event", "source": "recorder", "event": event, "markets": markets, **detail, "received_at_ns": time.time_ns()})
+        _notice(event, "", f"{reason}：{', '.join(markets[:5])}{f' 等 {len(markets)} 个市场' if len(markets) > 5 else ''}")
 
     async def _vital(self, work) -> None:
         try:
@@ -157,7 +206,10 @@ class Live:
         """取目录并据此增减各路。任何一次坏目录（失败、截断、空页、骤减）都不影响仍应录制的各路。
 
         每个市场以最近一次目录给出的时间为准，录到收盘后的保留期结束；从目录中消失不算收盘。
+        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内；
+        其间查询失败同样算跳过。直到有一次完整取回、留存并采用，跳过才结束。
         """
+        asked = time.time_ns()
         try:
             pages = await asyncio.to_thread(self._list, series)
             rows = [r for p in pages for r in market_rows(p.response.text)[0]]
@@ -165,27 +217,57 @@ class Live:
             terms = digest(sorted(([r["ticker"], source_definition(r)] for r in rows), key=lambda x: x[0]))
         except Exception as e:  # 只含网络与解析；落盘在下面，其错误照常终止录制
             now = time.monotonic()
+            reason = str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__
+            if self.store.full:  # 逐次写入会加重积压，只记开始，其后的次数在结束时给出
+                self._skip(series, asked, reason)
+            else:
+                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "raw_kept": False, "requested_at_ns": asked, "received_at_ns": time.time_ns()})
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
                 self._failing[series] = now
-                _notice("discovery_failed", series, str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__)
+                _notice("discovery_failed", series, reason)
         else:
+            skipping = self.store.full
+            if skipping:
+                self._skip(series, asked, None)
             if self._failing.pop(series, None) is not None:
                 _notice("discovery_recovered", series, "目录查询已恢复")
             # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
-            last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
-            if shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S:
-                for p in pages:
-                    r = p.response
-                    self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
-                self._shape[series] = shape, terms, time.monotonic()
-            self._merge(series, rows)
+            last_shape, last_terms, at, kept = self._shape.get(series, (None, None, 0.0, []))
+            changed = shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S
+            if changed and not skipping:
+                kept, last_terms = [], terms
+                for r in (p.response for p in pages):
+                    kept.append(self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text})["ingest_seq"])
+                self._shape[series] = shape, terms, time.monotonic(), kept
+            if not skipping:
+                # 每次完整取回都在末尾留一条：没有另存时，分得清“没有变化”与“没有查到”；另存时，证明各页已写全，写到一半中断的没有这一条
+                facts = {}
+                for r in rows:  # 翻页期间目录变动，同一市场可能列出两次
+                    facts.setdefault(r["ticker"], set()).add(digest([r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"], source_definition(r)]))
+                self.store.append({
+                    "kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_checked", "series": series, "saved": changed, "pages": len(pages), "rows": len(rows), "markets": len(facts), "conflicts": sorted(m for m, f in facts.items() if len(f) > 1), "min_close_ts": pages[0].response.params["min_close_ts"],
+                    "requested_at_ns": pages[0].response.requested_at_ns, "received_at_ns": pages[-1].response.received_at_ns,
+                    "markets_sha256": digest([list(x) for x in shape]), "terms_sha256": terms, "kept_terms_sha256": last_terms, "kept_ingest_seqs": kept,
+                })  # fmt: skip
+                self._merge(series, rows)
+                if series in self._skipping:
+                    self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "ended", "series": series, **self._skipping.pop(series), "received_at_ns": time.time_ns()})
         now = self.public.clock()
         known = self._known.get(series, {})
         for m in [m for m, r in known.items() if now >= utc_ns(r["close_time"]) + self.config.linger_s * NS]:
             del known[m]
         await self._reconcile(series, due(list(known.values()), now, self.config))
+
+    def _skip(self, series: str, asked: int, failed: str | None) -> None:
+        """待写内容过多，这一次查询不留存也不采用。首次写入段内，failed 为查询本身失败的原因。"""
+        if series not in self._skipping:
+            self._skipping[series] = {"failures": 0, "last_reason": None}
+            self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started", "series": series, "since_ns": asked, "reason": failed, "raw_kept": False, "received_at_ns": time.time_ns()})
+        if failed:
+            self._skipping[series]["failures"] += 1
+            self._skipping[series]["last_reason"] = failed
 
     def _merge(self, series: str, rows: list[dict]) -> None:
         known = self._known.setdefault(series, {})
@@ -200,7 +282,7 @@ class Live:
 
     async def _reconcile(self, series: str, wanted: dict[str, list[str]]) -> None:
         now = asyncio.get_running_loop().time
-        active = {m for markets in wanted.values() for m in markets}
+        self._wanted[series] = active = {m for markets in wanted.values() for m in markets}
         for name, (owner, markets, task) in list(self.lanes.items()):
             if task.done():
                 del self.lanes[name]
@@ -306,7 +388,8 @@ class Compactor:
                 self.process.wait(self.grace_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.process.wait()
+                with contextlib.suppress(subprocess.TimeoutExpired):  # 卡在磁盘上的进程要等读写返回才会消失，不为它拖住退出
+                    self.process.wait(self.grace_s)
 
 
 def _handle(stop: threading.Event) -> None:
@@ -320,18 +403,21 @@ def _pause(stop: threading.Event, seconds: float) -> None:
     stop.wait(seconds)
 
 
-def _prove(store: SegmentStore, since_ns: int, reason: str) -> None:
-    """写满之后，核对中断前最后封存的几段（含刚接管的未封段）仍可读，再写入一条记录并封段。做到了才算存储已恢复。"""
+def _prove(store: SegmentStore, since_ns: int, reason: str, unconfirmed_ns: int) -> None:
+    """since_ns 是发现写不进去的时刻，unconfirmed_ns 是未确认落盘的各条记录中最早的收到时刻。
+
+    写满之后，核对中断前最后封存的几段（含刚接管的未封段）仍可读，再写入一条记录并封段。做到了才算存储已恢复。"""
     for (name,) in store.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq DESC LIMIT 3").fetchall():
         store.verify(name)
-    store.append({"kind": "storage_event", "source": "recorder", "event": "recovered", "interrupted_at_ns": since_ns, "reason": reason, "received_at_ns": time.time_ns()})
+    store.append({"kind": "storage_event", "source": "recorder", "event": "recovered", "interrupted_at_ns": since_ns, "unconfirmed_since_ns": unconfirmed_ns, "reason": reason, "received_at_ns": time.time_ns()})
     store.seal()
 
 
 def _record(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig, stop: threading.Event | None = None) -> None:
     compactor = Compactor(root)
     try:
-        _record_until(stop or threading.Event(), compactor, root, environment, raw, public, client, config)
+        with Courier():
+            _record_until(stop or threading.Event(), compactor, root, environment, raw, public, client, config)
     finally:
         compactor.stop()
 
@@ -341,6 +427,7 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
     outage, reminded = None, 0.0
     while not stop.is_set():
         _handle(stop)
+        queued = None
         try:
             with SegmentStore(root, environment=environment, config={"live": raw}) as store:
                 if store.damages:
@@ -353,13 +440,16 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
                 if stop.is_set():
                     return
                 _emit("stdout", "开始录制")
-                asyncio.run(_until_signal(Live(store, public, client, config, resuming=resuming, chores=compactor.ensure)))
+                with BackgroundStore(store, lambda alert, reason: _notice(alert, "", reason), limit_bytes=int(config.pending_mb * 1e6)) as queued:
+                    asyncio.run(_until_signal(Live(queued, public, client, config, resuming=resuming, chores=compactor.ensure)))
                 stop.set()
         except (StoreFailed, OSError, sqlite3.Error) as e:
             if not out_of_space(e):
                 raise
             if outage is None:
-                outage, reminded = (time.time_ns(), str(e)), float("-inf")
+                now = time.time_ns()
+                lost = queued.lost_since_ns if queued else None
+                outage, reminded = (now, str(e), now if lost is None else min(lost, now)), float("-inf")
         if outage and time.monotonic() - reminded >= REMIND_S:
             reminded = time.monotonic()
             _notice("disk_full", "", f"没有空间可写，录制中断；已落盘的数据不受影响，清理后自动恢复。原因：{outage[1]}")
