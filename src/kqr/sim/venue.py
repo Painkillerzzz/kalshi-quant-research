@@ -283,6 +283,8 @@ class SimVenue:
         known = self._records.get(body.intent_id)
         if isinstance(body, Intent) and body.market.ticker != ticker or known and known.intent.market.ticker != ticker:
             raise ValueError("请求的市场与委托不一致")
+        if known and known.intent.environment != body.environment:
+            raise ValueError(f"请求的账户环境 {body.environment} 与原委托的环境 {known.intent.environment} 不一致")
         if isinstance(body, Intent) and at_ns < body.decided_at_ns:
             raise ValueError(f"委托在决策之前到达: {at_ns} < {body.decided_at_ns}")
 
@@ -325,6 +327,9 @@ class SimVenue:
             market.due_ns = due_ns
             if due_ns is not None:
                 heapq.heappush(self._deadlines, (due_ns, ticker))
+                if len(self._deadlines) > 2 * len(self._markets) + 16:  # 过期项过半才重建，均摊为常数
+                    self._deadlines = [(m.due_ns, t) for t, m in self._markets.items() if m.due_ns is not None]
+                    heapq.heapify(self._deadlines)
 
     @staticmethod
     def _due(market: _Market, rules: MarketRules | None, at_ns: int) -> list[tuple[str, str]]:

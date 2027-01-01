@@ -183,3 +183,15 @@ def test_header_carries_identity(tmp_path):
         s.seal()
         h = json.loads(s.db.execute("SELECT header FROM raw_segments").fetchone()[0])
         assert h["config"] == {"a": 1} and h["recorder_instance_id"] == s.recorder_instance_id
+
+
+def test_sealing_renames_the_written_file_instead_of_writing_it_again(tmp_path, monkeypatch):
+    with open_store(tmp_path) as s:
+        s.append(note(0))
+        s.flush()
+        path, before = s._path, s._path.stat()
+        monkeypatch.setattr(s, "_write_once", lambda *_: pytest.fail("封段不应再写一遍"))
+        name = s.seal()
+        sealed = tmp_path / "sealed" / f"{name}.jsonl"
+        assert (sealed.stat().st_ino, sealed.stat().st_mode & 0o777) == (before.st_ino, 0o400) and not path.exists()
+        assert raws(s) == ["r0"]

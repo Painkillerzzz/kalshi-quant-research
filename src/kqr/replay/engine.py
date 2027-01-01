@@ -13,6 +13,7 @@ from pathlib import Path
 import kqr
 from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Answer
+from kqr.ledger.types import CancelRequested
 from kqr.replay.api import (
     ENVIRONMENTS,
     Account,
@@ -20,6 +21,7 @@ from kqr.replay.api import (
     Clock,
     Decision,
     Event,
+    GateResult,
     Kind,
     LatencyModel,
     Report,
@@ -81,6 +83,10 @@ def source_sha256() -> str:
     return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sorted(root.rglob("*.py"))})
 
 
+class TooManyGuardCancels(RuntimeError):
+    """账户对同一委托自行撤单的次数超过限额。撤单被拒的回报又引出下一次撤单，不设限则永远跑不完。"""
+
+
 @dataclass(frozen=True)
 class ReplayConfig:
     environment: str
@@ -94,14 +100,15 @@ class ReplayConfig:
     inputs: Mapping[str, str]  # 每个可见数据源的输入摘要，键与 sources 相同
     code_version: str
     max_undecided: int = 10_000  # 每个来源同时留在内存里的事件上限；超过即终止运行，不截断
+    max_guard_cancels: int = 10  # 账户对同一委托自行撤单（含补撤）的次数上限；超过即终止运行，不截断
 
     def __post_init__(self):
         if self.environment not in ENVIRONMENTS:
             raise ValueError("环境缺失或未知")
-        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed", "max_undecided") if type(getattr(self, n)) is not int]:
+        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed", "max_undecided", "max_guard_cancels") if type(getattr(self, n)) is not int]:
             raise TypeError(f"须为整数: {bad}")
-        if self.max_undecided <= 0:
-            raise ValueError("缓存限额须为正")
+        if self.max_undecided <= 0 or self.max_guard_cancels <= 0:
+            raise ValueError("缓存与撤单限额须为正")
         if self.step_ns <= 0 or self.end_ns <= self.start_ns or not self.code_version:
             raise ValueError("决策时段或代码版本不合法")
         object.__setattr__(self, "tie_policy", TiePolicy(self.tie_policy))
@@ -118,7 +125,7 @@ class ReplayResult:
     manifest_sha256: str
     trace: tuple[dict, ...]
     trace_sha256: str
-    outcome_sha256: str  # 只含意图、拒绝与回报，用于比较两种同刻规则的结论
+    outcome_sha256: str  # 只含意图、风控结果、账户自行撤单与回报，用于比较两种同刻规则的结论
     stats: dict = field(default_factory=dict)
 
     def write(self, directory: Path) -> None:
@@ -166,6 +173,8 @@ class _Run:
         self.heap: list[tuple] = []
         self.order = self.sent = 0
         self.last_book: dict = {}
+        self.ordered: dict[str, tuple] = {}  # 已送出的委托 → （市场，账户环境）
+        self.guarded: Counter = Counter()  # 账户对各委托自行撤单的次数
         self.timers: list[int] = []  # 已排定的唤醒时刻，由晚到早；只有早于全部已排定的才新增
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
@@ -273,6 +282,28 @@ class _Run:
             evidence = self.account.on_account_event(item, at_ns)
             self.log(at_ns, "account_event", kind=str(item.kind), entity=list(item.entity), evidence_id=item.evidence_id)
             self.evidence(at_ns, "account_event", evidence)
+        self.guard(at_ns, "report" if isinstance(item, Report) else "account_event")
+
+    def guard(self, at_ns, cause: str) -> None:
+        """账户自行核对停机条件，只能撤单。不经过策略，但同样计入计算延迟：核对也要时间，且撤得晚对本方不利。"""
+        if (check := getattr(self.account, "on_clock", None)) is None:  # 见 GuardedAccount
+            return
+        gate = check(at_ns)
+        if not isinstance(gate, GateResult):
+            raise TypeError("账户核对没有返回 GateResult")
+        if gate.rejections or not all(isinstance(s.body, CancelRequested) for s in gate.submissions):
+            raise ValueError("账户核对只能撤单，不得发出新单或拒绝意图")
+        for s in gate.submissions:  # 委托有限、每张的次数有限，所以自动撤单引出的回报链必然终止
+            name = s.body.intent_id
+            if name not in self.ordered:
+                raise ValueError(f"账户自行撤单 {s.request_id} 的委托 {name} 从未送出")
+            self.guarded[name] += 1
+            if self.guarded[name] > self.c.max_guard_cancels:
+                raise TooManyGuardCancels(f"委托 {name} 在 {at_ns} 第 {self.guarded[name]} 次自行撤单，超过限额 {self.c.max_guard_cancels}")
+        if gate.submissions or gate.evidence:
+            self.log(at_ns, "guard", cause=cause, submissions=plain(gate.submissions))
+            self.evidence(at_ns, "guard", gate.evidence)
+            self.send(gate.submissions, at_ns, at_ns)
 
     def evidence(self, at_ns, cause: str, rows) -> None:
         """紧跟在它所说明的那条记录之后。"""
@@ -280,7 +311,8 @@ class _Run:
             self.log(at_ns, "evidence", cause=cause, rows=plain(list(rows)))
 
     def decision(self, at_ns, index) -> None:
-        state = _visible_state(self.sources, self.c.environment, at_ns, self.c.latency.feed_stress_ns)
+        self.guard(at_ns, "decision")
+        state = self.visible(at_ns)
         account = self.account.view(at_ns)  # 账户出错须终止运行，不能算作策略放弃
         try:
             d = self.strategy.decide(Clock(at_ns, index, self.seeded("decision", index)), state, account, self.c.params)
@@ -296,11 +328,33 @@ class _Run:
         gate = self.account.on_intents(d.intents, at_ns)
         self.log(at_ns, "gate", submissions=plain(gate.submissions), rejections=plain(gate.rejections))
         self.evidence(at_ns, "gate", gate.evidence)
-        for s in gate.submissions:
+        self.send(gate.submissions, at_ns, index)
+
+    def send(self, submissions, at_ns, key: int) -> None:
+        """key 与请求标识一起决定抖动：策略的请求用决策序号，账户核对用当时的时刻。"""
+        self.match(submissions)
+        state = self.visible(at_ns)
+        for s in submissions:
             if s.entity[0] != self.c.environment:
                 raise ValueError("请求的环境与运行不符")
-            delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s.request_id, index)
-            self.push(at_ns + delay, ARRIVAL, (s, self.decision_quote(state, s, at_ns)))
+            self.push(self.arrival_ns(at_ns, s.request_id, key), ARRIVAL, (s, self.decision_quote(state, s, at_ns)))
+
+    def match(self, submissions) -> None:
+        """同一委托的全部请求须同一市场、同一账户环境。在入队之前核对：委托可能还在途，撮合那时认不出错配。账户环境可以与行情环境不同。"""
+        read = lambda body, name: body.get(name) if isinstance(body, Mapping) else getattr(body, name, None)  # noqa: E731
+        rows = [(read(s.body, "intent_id"), (s.entity, read(s.body, "environment")), isinstance(s.body, CancelRequested)) for s in submissions]
+        for name, where, is_cancel in rows:
+            if name is not None and not is_cancel:
+                self.ordered.setdefault(name, where)
+        for name, where, _ in rows:
+            if self.ordered.get(name, where) != where:
+                raise ValueError(f"委托 {name} 的请求与原委托的市场或账户环境不符: {where} / {self.ordered[name]}")
+
+    def arrival_ns(self, at_ns: int, request_id: str, key: int) -> int:
+        return at_ns + self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", request_id, key)
+
+    def visible(self, at_ns: int):
+        return _visible_state(self.sources, self.c.environment, at_ns, self.c.latency.feed_stress_ns)
 
     def decision_quote(self, state, submission: Submission, at_ns) -> dict | None:
         if "book" not in self.sources:
@@ -333,7 +387,7 @@ def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, 
         "event_count": sum(t["count"] for t in streams.values()),
         "stream_order": stream_order(streams, config.tie_policy),
     }
-    outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "report")]
+    outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "guard", "report")]
     return ReplayResult(manifest, sha256(lines([manifest])), tuple(run.trace), sha256(lines(run.trace)), sha256(lines(outcome)), dict(sorted(run.stats.items())))
 
 

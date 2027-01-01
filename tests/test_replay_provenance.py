@@ -12,13 +12,14 @@ from test_replay_chain import TICKER as CHAIN_TICKER
 from test_replay_full_chain import TICKER, BuyWhenDiscovered, Contracts, catalog, lifecycle, rules_from, settlement_events
 
 from kqr.book.store import StoreInvalid
-from kqr.core.canonical import digest
+from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import FactTable
 from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, replay_from_books, require_sample, verify_book_events
+from kqr.replay.record import lines
 from kqr.replay.timeline import book_events
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
@@ -315,6 +316,11 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
     assert {t["report"]["request_id"] for t in cancelled[0].trace if t["type"] == "report"} == {"i1"}
     require_sample(*cancelled, [CHAIN_TICKER])
+    r, record = cancelled  # 账户自行撤单记为 guard，与策略撤单同样处理
+    trace = tuple({**t, "type": "guard", "cause": "report"} if t["type"] == "gate" and t["at_ns"] == 3000 * MS else t for t in r.trace)
+    assert trace != r.trace
+    stated = {k: v for k, v in record.items() if k != "record_sha256"} | {"trace_sha256": sha256(lines(trace))}
+    require_sample(replace(r, trace=trace), stated | {"record_sha256": digest(stated)}, [CHAIN_TICKER])
     with pytest.raises(Unverified, match="窗口之外"):  # 不撤单则挂到 4.6 秒，跨出窗口
         require_sample(*go({1000 * MS: (order,)}, 4500), [CHAIN_TICKER])
     require_sample(*go({1000 * MS: (order,)}, 4700), [CHAIN_TICKER])
@@ -411,7 +417,49 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/1"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/2"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
+
+
+def test_延迟压力下策略看不到的恢复不得当作可见的零交易(store):  # noqa: F811
+    """10 秒恢复，唯一一次决策在 11 秒。交易所线此时已可用，行情延迟 2 秒的策略仍看不到任何快照。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(30, 2, M1)
+    books = store(t)
+
+    def go(stress, **kw):
+        return replay_from_books(settings(11 * S, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+    r, record = go(0)
+    assert record["coverage"] == {M1: [[0, 1, True, None]]}
+    require_sample(r, record, [M1])
+    r, record = go(2 * S)
+    ((_, _, usable, reason),) = record["coverage"][M1]
+    assert usable and reason
+    with pytest.raises(Unverified, match="又看得到可用盘口"):
+        require_sample(r, record, [M1])
+    r, record = go(2 * S, end_ns=15 * S, step_ns=S)  # 之后的决策看得到，可以收入；看不到的那次仍在分母里
+    assert record["coverage"][M1] == [[0, 1, True, reason], [1, 4, True, None]]
+    require_sample(r, record, [M1])
+
+
+def test_逐次决策的覆盖与策略和撮合各自所见一致(store):  # noqa: F811
+    kinds = set()
+    for seed in range(6):
+        books, r = store(noisy(seed)), random.Random(seed)
+        for _ in range(8):
+            at, stress = r.randrange(0, 150 * S), r.choice([0, 1, S // 2, 5 * S])
+            config = settings(at, end_ns=at + 60 * S, step_ns=r.choice([S // 2, 7 * S // 3]), latency=replace(LAG, feed_stress_ns=stress))
+            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+            rows, times = record["coverage"][M1], config.decision_times()
+            assert [i for a, b, *_ in rows for i in range(a, b)] == list(range(len(times)))
+            for a, b, usable, reason in rows:
+                for i in range(a, b):
+                    seen = books.as_of(("synthetic", "book", M1), times[i] - stress, max_age_ns=None)
+                    assert reason == (None if seen.ok else ":".join(x for x in (seen.reason, seen.detail) if x))
+                    assert usable == any(x <= times[i] < y for x, y in record["windows"][0]["usable"])
+                kinds.add((usable, reason is None))
+    assert len(kinds) == 4
