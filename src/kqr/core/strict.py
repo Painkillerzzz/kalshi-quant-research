@@ -5,24 +5,30 @@ NaN 与任何数比较都为假，会让“晚于决策时刻”的检查失效�
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date
 from functools import cache
 from types import NoneType, UnionType
 from typing import get_args, get_origin, get_type_hints
 
-_hints = cache(get_type_hints)
+EXACT = (int, str, bool, date, NoneType)
+
+
+@cache
+def _plan(cls) -> tuple[tuple[str, Callable[[object], bool], object], ...]:
+    """每个字段的核对函数，每个类只解析一次。"""
+    hints = get_type_hints(cls)
+    return tuple((f.name, _checker(hints[f.name]), hints[f.name]) for f in fields(cls))
 
 
 def strict(cls):
     rules = cls.__dict__.get("__post_init__")
 
     def __post_init__(self):
-        hints = _hints(type(self))
-        for f in fields(self):
-            if not _fits(getattr(self, f.name), hints[f.name]):
-                raise ValueError(f"{type(self).__name__}.{f.name} 应为 {hints[f.name]}，实为 {_show(getattr(self, f.name))}")
+        for name, fits, kind in _plan(type(self)):
+            if not fits(getattr(self, name)):
+                raise ValueError(f"{type(self).__name__}.{name} 应为 {kind}，实为 {_show(getattr(self, name))}")
         if rules is not None:
             rules(self)
 
@@ -45,22 +51,33 @@ def _finite(value: int | float) -> bool:
         return False
 
 
+def _float(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and _finite(value)
+
+
 def _fits(value, kind) -> bool:
-    if kind in (int, str, bool, date, NoneType):
-        return type(value) is kind
+    return _checker(kind)(value)
+
+
+@cache
+def _checker(kind) -> Callable[[object], bool]:
+    if kind in EXACT:
+        return lambda value: type(value) is kind
     if kind is float:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and _finite(value)
+        return _float
     if is_dataclass(kind):
-        return isinstance(value, kind)
+        return lambda value: isinstance(value, kind)
     origin, args = get_origin(kind), get_args(kind)
     if origin is UnionType:
-        return any(_fits(value, k) for k in args)
+        exact, rest = frozenset(k for k in args if k in EXACT), tuple(_checker(k) for k in args if k not in EXACT)
+        return lambda value: type(value) in exact or any(fits(value) for fits in rest)
+    if origin is tuple and args[-1] is Ellipsis:
+        each = _checker(args[0])
+        return lambda value: type(value) is tuple and all(map(each, value))
     if origin is tuple:
-        if type(value) is not tuple:
-            return False
-        if args[-1] is Ellipsis:
-            return all(_fits(v, args[0]) for v in value)
-        return len(value) == len(args) and all(map(_fits, value, args))
+        parts = tuple(map(_checker, args))
+        return lambda value: type(value) is tuple and len(value) == len(parts) and all(fits(v) for fits, v in zip(parts, value, strict=True))
     if origin in (dict, Mapping):
-        return isinstance(value, Mapping) and all(_fits(k, args[0]) and _fits(v, args[1]) for k, v in value.items())
+        key, item = map(_checker, args)
+        return lambda value: isinstance(value, Mapping) and all(key(k) and item(v) for k, v in value.items())
     raise TypeError(f"不支持核对 {kind}")
