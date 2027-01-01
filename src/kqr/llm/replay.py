@@ -128,6 +128,9 @@ def _row(row: dict) -> tuple[str, str, int, _Row]:
             raise ValueError("封存记录的费用与所记单价不符")
         counted = row["counted"]
         if (result.request_digest, result.request_id) == where[:2] and isinstance(counted, list) and len(counted) == 3 and all(map(_natural, counted)):
+            spent = 0 if result.attempts == 0 else result.usage and result.usage.total  # 未知的按当时的预留计，无从核对
+            if counted[0] > 1 or counted[0] < result.attempts or spent not in (None, counted[1]) or result.cost_microusd not in (None, counted[2]):
+                raise ValueError("封存记录计入上限的数目与用量、费用不符")
             return *where, _Row(row["last"], result, tuple(counted), price)
     elif set(row) == shared | {"withheld"}:
         sources = row["withheld"]

@@ -294,6 +294,10 @@ class GenerationRequest:
         """缓存与封存记录的键。不含逻辑标识、发出时刻与原生输出，其余任一不同都是另一个请求。"""
         return _digest(self, drop=("request_id", "issued_at_ns"))
 
+    def fingerprint(self) -> str:
+        """连同逻辑标识与发出时刻，用来核对重投的是不是同一个请求。"""
+        return _digest(self)
+
 
 @dataclass(frozen=True)
 @strict

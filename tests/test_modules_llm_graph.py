@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from modules_synthetic import T, graph, leaf, mean, registry, request, run_spec, subject
+from test_llm_gate import fresh
 from test_modules_llm import PARAMS, PROB, Bench, sourced
 
 from kqr.llm.budget import Budget, Caps, Price
@@ -87,7 +88,7 @@ def rounds(mode, *, text="", answer=PROB, keep=True, took=10, rules=None, asked=
         "replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest()),
     }
     rules = rules or Policy(llm_enabled=True, mode=mode)
-    return Gate(rules, made, Budget(caps, caps), lambda line: None, lambda: now[0], lambda ns: None, prices={("fixture", "syn"): Price(1, 1)}, recorder=Recorder(lines.append, lambda _: keep)), lines
+    return Gate(rules, made, Budget(caps, caps), lambda line: None, lambda: now[0], lambda ns: None, prices={("fixture", "syn"): Price(1, 1)}, recorder=Recorder(lines.append, lambda _: keep), ledger=fresh() if mode == "online" else None), lines
 
 
 def once(gate, cache, *, node="llm", run_id="run"):

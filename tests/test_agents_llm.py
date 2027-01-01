@@ -10,6 +10,7 @@ from dataclasses import replace
 import pytest
 from agents_synthetic import T0, S, member, task
 from agents_synthetic import Scripted as Fixed
+from test_llm_gate import fresh
 
 from kqr.agents.aggregate import Rule, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan
@@ -87,7 +88,7 @@ class Bench:
         models = frozenset((m.provider, m.model_id) for m in roster)
         policy = Policy(**{"llm_enabled": True, "mode": mode, "agent_messages": True, "online_models": models} | rules)
         self.ledger = Budget(caps, caps)
-        self.gate = Gate(policy, made, self.ledger, log, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)), recorder=Recorder(store or self.lines.append, lambda sources: True))
+        self.gate = Gate(policy, made, self.ledger, log, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)), recorder=Recorder(store or self.lines.append, lambda sources: True), ledger=fresh() if mode == "online" else None)
         groups = [[m] for m in roster] if split else [roster]
         self.agents = {m.member_id: a for g in groups for a in [LlmAgents(self.gate, g, {m.member_id: prompt(m.member_id) for m in g})] for m in g}
         self.budget, self.roster = CallBudget(calls, calls), roster

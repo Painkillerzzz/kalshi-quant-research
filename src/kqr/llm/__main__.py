@@ -3,10 +3,13 @@
 import json
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from kqr.core.visibility import Fact, FactTable
 from kqr.llm.budget import Budget, Caps, Price
 from kqr.llm.gate import Gate
+from kqr.llm.ledger import Ledger
 from kqr.llm.policy import Egress, Policy, Scope
 from kqr.llm.replay import Scripted
 from kqr.llm.tools import latest
@@ -37,12 +40,12 @@ def respond(request: GenerationRequest) -> Reply:
     return Reply(text=json.dumps({"probabilities": {"s0": p, "s1": 1 - p}, "abstain_reason": None, "evidence_ids": [row["evidence_id"]], "rationale": "合成依据"}, ensure_ascii=False))
 
 
-def ask(title: str, model: ModelRef, caps: Caps, **rules) -> None:
+def ask(title: str, model: ModelRef, caps: Caps, ledger: Ledger | None = None, **rules) -> None:
     policy = Policy(llm_enabled=True, harness_enabled=True, experiment=SCOPE, tasks={"demo": SCOPE}, agents={"single": SCOPE}, **rules)
     ticks = iter(range(101, 10**6))
     log = []
     gate = Gate(policy, dict.fromkeys(("synthetic", "online"), lambda: Scripted(respond, lambda: next(ticks))), Budget(caps, caps), log.append, lambda: next(ticks), lambda ns: None,
-                tools=(TOOL,), views=lambda request: View(), prices={(MODEL.provider, MODEL.model_id): Price(1, 1)})  # fmt: skip
+                tools=(TOOL,), views=lambda request: View(), prices={(MODEL.provider, MODEL.model_id): Price(1, 1)}, ledger=ledger)  # fmt: skip
     question = Question("SYN", "最高温高于 70", "synthetic-1", 10**6, ("yes", "no"))
     r = gate.predict(GenerationRequest(
         title, "demo", "syn-1", "synthetic", 100, 100, 10**5, model, (Message("user", (Text("请预测", ("syn:prompt",)),)),), "demo-1", "syn", policy.digest(),
@@ -56,7 +59,8 @@ def main() -> int:
     ask("合成工具循环", ModelRef("fixture", "syn"), caps)
     ask("来源未获准外发", MODEL, caps, mode="online", online_models=frozenset({(MODEL.provider, MODEL.model_id)}))
     allowed = Egress(frozenset({"syn:prompt"}), frozenset({("syn:prompt", MODEL.provider)}))
-    ask("支出上限为零", MODEL, caps, mode="online", online_models=frozenset({(MODEL.provider, MODEL.model_id)}), egress=allowed)
+    with TemporaryDirectory() as folder:
+        ask("支出上限为零", MODEL, caps, Ledger(Path(folder) / "llm.db", lambda sources: True, create=True), mode="online", online_models=frozenset({(MODEL.provider, MODEL.model_id)}), egress=allowed)
     return 0
 
 
