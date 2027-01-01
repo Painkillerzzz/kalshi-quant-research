@@ -10,14 +10,14 @@ from decimal import Decimal, InvalidOperation
 
 from kqr.catalog.markets import PageError, market_rows
 from kqr.catalog.rules import DefinitionInvalid, plain, settles_yes
-from kqr.core.canonical import loads, utc_ns
+from kqr.core.canonical import fixed, loads, utc_ns
 from kqr.core.visibility import _instant
 from kqr.standard.relay import frame_key
 
 NS = 10**9
 TIMES = ("determined_at_ns", "settled_at_ns")
 FILLED = ("event_ticker", "final_value", *TIMES)
-VALUE = re.compile(r"[01]\.\d{4}")
+VALUE = re.compile(r"[01](?:\.[0-9]{1,6})?")
 
 
 @dataclass(frozen=True)
@@ -266,12 +266,20 @@ class SettlementTable:
             Settlement(*key, old.event_ticker, old.revision + 1, None, None, None, None, None, ref, now, "V1", reason))  # fmt: skip
 
 
+def payout_e6(raw) -> int | None:
+    """每份支付的原文，以百万分之一美元计，不舍入。接口的响应是至多六位小数的定点字符串；其他类型、写法或超出 0 至 1 美元的为空。"""
+    e6 = fixed(raw, 6) if isinstance(raw, str) and VALUE.fullmatch(raw) else None
+    return e6 if e6 is not None and e6 <= 10**6 else None
+
+
 def _result(result, value) -> tuple[str, int]:
-    if result not in ("yes", "no", "scalar") or not isinstance(value, str) or not VALUE.fullmatch(value) or (e4 := int(value.replace(".", ""))) > 10_000:
+    if result not in ("yes", "no", "scalar") or (e6 := payout_e6(value)) is None:
         raise _Bad("unknown_result_or_value")
-    if result != "scalar" and e4 != (10_000 if result == "yes" else 0):
+    if result != "scalar" and e6 != (10**6 if result == "yes" else 0):
         raise _Bad("result_contradicts_value")
-    return result, e4
+    if e6 % 100:
+        raise _Bad("value_finer_than_stored")  # 只会是比例结算。标签存到万分之一美元，存不下的不舍入，不给结果
+    return result, e6 // 100
 
 
 def _from_page(rec: dict, row: dict, live: bool) -> Settlement | None:

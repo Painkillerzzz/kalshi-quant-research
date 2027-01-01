@@ -21,7 +21,7 @@ from kqr.ledger.types import FillBooking, MarketRef, Reserve
 from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.record import plain
-from kqr.research.experiment import BASE, BOOK_COVERAGE, COVERAGE, RELATIVE, Trial, number, required_scenarios, rivals
+from kqr.research.experiment import BASE, BOOK_COVERAGE, COUNTED, COVERAGE, RELATIVE, Trial, number, required_scenarios, rivals
 from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
@@ -343,7 +343,7 @@ class OutOfSample:
                 "coverage:closed": str(count(c for c in cases if c.excluded is None and c.labels) - count(live)),
                 "coverage:unusable": str(len(roll.unusable) + count(live) - count(answerable))}  # fmt: skip
         if not answerable:
-            return out | {COVERAGE: "0"}, cited
+            return out | {COVERAGE: "0", f"{COVERAGE}:{COUNTED[COVERAGE]}": "0"}, cited
         scores = {side: score(done.forecasts[side]) for side in given}
         if MARKET_MID in names:
             scores[MARKET_MID] = mid_scores(answerable, setup.environment, mids)
@@ -361,7 +361,7 @@ class OutOfSample:
             for metric, diff in zip((p + name for p in RELATIVE), (c.brier_diff, c.log_loss_diff), strict=True):
                 # 只在双方都打分的决策上比较，各自独有的数量一并记下
                 out |= {metric: text(diff.mean), f"{metric}:only_model": str(c.only_model), f"{metric}:only_baseline": str(c.only_baseline)}
-        return out | {COVERAGE: text(min(shared) / total)}, cited
+        return out | {COVERAGE: text(min(shared) / total), f"{COVERAGE}:{COUNTED[COVERAGE]}": str(min(shared))}, cited
 
 
 def _decisions(setup: Setup) -> range:

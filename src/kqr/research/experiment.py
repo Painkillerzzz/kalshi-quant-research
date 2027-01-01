@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from decimal import Decimal
+from fractions import Fraction
 from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
@@ -19,7 +20,7 @@ from kqr.core.strict import strict
 DIGEST = re.compile("[0-9a-f]{64}")
 KINDS = ("forecast", "trading")  # forecast 只比较概率，没有成本与成交，不能晋级
 EFFECTS = ("promote", "reject")
-OPS = {"gt": Decimal.__gt__, "ge": Decimal.__ge__, "lt": Decimal.__lt__, "le": Decimal.__le__}
+OPS = {"gt": Fraction.__gt__, "ge": Fraction.__ge__, "lt": Fraction.__lt__, "le": Fraction.__le__}
 GROUP_RULES = ("event", "station_day", "game_day")  # game_day 供跨场组合：同一赛日的全部比赛为一组
 BASE = "base"
 SINGLE_STRESS = ("latency_x2", "visible_size_half", "worse_one_tick")
@@ -28,6 +29,8 @@ LOWER_BOUND = "net_daily_mean_lower_e6"  # 日净收益均值的分块置信下�
 STRESS_LOSS = "worst_loss_e6"
 COVERAGE = "coverage"  # 双方都打分的市场决策数除以预测全集
 BOOK_COVERAGE = "book_coverage"  # 盘口有效的市场决策数除以目录当时未收盘的全部市场决策数
+WHOLE = re.compile(r"[0-9]+", re.ASCII)
+COUNTED = {COVERAGE: "shared", BOOK_COVERAGE: "valid"}  # 比率 → 分子的计数名；分母一律为 total
 # 指标的好坏方向：1 越大越好，-1 越小越好。晋级条件须朝好的方向，否决条件须朝坏的方向
 DIRECTIONS = {
     LOWER_BOUND: 1, STRESS_LOSS: -1,
@@ -185,8 +188,19 @@ class Criterion:
         if self.effect == "promote" and self.metric == LOWER_BOUND and (self.op != "gt" or number(self.threshold) < 0):
             raise ValueError("置信下界须严格大于不小于零的阈值，否则会放行亏损")
 
-    def holds(self, value: Decimal) -> bool:
-        return OPS[self.op](value, Decimal(self.threshold))
+    def value(self, found: Mapping[str, str]) -> Fraction | None:
+        """一个情景的指标中供判定的值，没有的为空。两项覆盖率由计数算出，计数不全或不合法即没有证据，不退回取舍后的展示值。"""
+        if self.metric not in found:
+            return None
+        if self.metric not in COUNTED:
+            return Fraction(number(found[self.metric]))
+        good, total = (found.get(f"{self.metric}:{k}", "") for k in (COUNTED[self.metric], "total"))
+        if not (WHOLE.fullmatch(good) and WHOLE.fullmatch(total)) or not 0 <= int(good) <= int(total) or not int(total):
+            return None
+        return Fraction(int(good), int(total))
+
+    def holds(self, value: Fraction) -> bool:
+        return OPS[self.op](value, Fraction(self.threshold))
 
 
 @dataclass(frozen=True)
