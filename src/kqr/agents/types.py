@@ -235,7 +235,10 @@ def _object(properties: dict, required: list[str]) -> dict:
 
 @dataclass(frozen=True)
 class Reply:
-    """一次调用的结果。status 只有 ok 才会被采用，其余原样留痕（refused、truncated、timeout、rate_limited 等）。"""
+    """一次调用的结果。status 只有 ok 才会被采用，其余原样留痕（refused、truncated、timeout、rate_limited 等）。
+
+    这里没有工具证据的字段：工具结果由执行器登记在 Receipts，作答只能引用登记过的标识。
+    """
 
     turn_digest: str
     status: str
@@ -244,7 +247,6 @@ class Reply:
     finished_at_ns: int
     request_id: str | None = None
     model_version: str | None = None  # 实际服务的版本
-    tool_evidence: Mapping[str, str] = field(default_factory=dict)  # 工具返回的证据标识到来源
     tokens_in: int | None = None
     tokens_out: int | None = None
     cost_micro_usd: int | None = None  # 未知为空，不得写零
@@ -258,7 +260,6 @@ class Reply:
             raise ValueError("时刻、用量与费用须为整数")
         if not self.status or self.attempts < (self.status == OK):
             raise ValueError("缺少状态，或尝试次数不合法；有结果的调用至少尝试过一次")
-        object.__setattr__(self, "tool_evidence", dict(self.tool_evidence))
 
 
 @dataclass(frozen=True)

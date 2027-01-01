@@ -6,9 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from agents_synthetic import BUCKETS, T0, S, Scripted, member, task
+from agents_synthetic import BUCKETS, T0, S, Scripted, Tooled, member, task
 from kqr.agents.aggregate import Rule, pool, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan, Mailbox
+from kqr.agents.receipts import Receipts
 from kqr.agents.types import AllowList, Reply, Statement, Task
 
 ABC = tuple(member(x) for x in "abc")
@@ -152,7 +153,7 @@ class Untouched:
 
 
 def refused(first, t, roster, match, plan=PLAN):
-    c = Council(dict.fromkeys("abc", Untouched()), Untouched(), Untouched())
+    c = Council(dict.fromkeys("abc", Untouched()), Untouched(), Untouched(), receipts=Receipts(OPEN))
     with pytest.raises(ValueError, match=match):
         c.debate(t, roster, first, plan)
 
@@ -260,25 +261,119 @@ def test_two_rounds_show_the_latest_statement():
 
 
 def test_tool_evidence_does_not_leak_to_members_without_the_tool():
-    roster = (member("a", tools=("book",)), member("b"), member("c"))
-    agents = {"a": Scripted({"choice": "yes", "evidence_ids": ["tool-1"]}, 0.6, tool_evidence={"tool-1": "synthetic"}), "b": Scripted(0.6), "c": Scripted(0.6)}
-    first, d = debate(agents, roster=roster)
+    roster, receipts = (member("a", tools=("book",)), member("b"), member("c")), Receipts(OPEN)
+    agents = {"a": Tooled(receipts), "b": Scripted(0.6), "c": Scripted(0.6)}
+    first, d = debate(agents, roster=roster, receipts=receipts)
     assert status(first)["a"] == "ok"
     seen = {x: sum(p.statement is not None for p in agents[x].turns[1].peers) for x in "abc"}
     assert seen == {"a": 2, "b": 1, "c": 1}
     assert {(r.sender, r.recipient, r.reason) for r in d.phases[0].rejected} == {("a", "b", "tool_not_permitted"), ("a", "c", "tool_not_permitted")}
 
 
-def test_peer_summary_inherits_source_restrictions():
-    """a 的工具用到只许发给自家的来源，观点就不能转给另一家。"""
-    roster = (member("a", tools=("x",)), member("b", tools=("x",), provider="other"), member("c", tools=("x",)))
+@pytest.mark.parametrize("cite", [True, False])
+def test_peer_summary_inherits_source_restrictions(cite):
+    """a 的工具用到只许发给自家的来源，观点就不能转给另一家；作答里不提用过工具也一样。"""
+    roster = (member("a", tools=("book",)), member("b", tools=("book",), provider="other"), member("c", tools=("book",)))
     egress = AllowList({"fixture": frozenset({"synthetic", "licensed"}), "other": frozenset({"synthetic"})})
-    agents = {x: Scripted(0.6) for x in "bc"} | {"a": Scripted(0.6, tool_evidence={"t": "licensed"})}
-    _, d = debate(agents, roster=roster, egress=egress)
+    receipts = Receipts(egress)
+    agents = {x: Scripted(0.6) for x in "bc"} | {"a": Tooled(receipts, source="licensed", cite=cite)}
+    _, d = debate(agents, roster=roster, egress=egress, receipts=receipts)
     rejected = [r for r in d.phases[0].rejected]
     assert [(r.sender, r.recipient, r.reason.split(":")[0]) for r in rejected] == [("a", "b", "egress_denied")]
     # c 听过 a 之后，c 的质疑与修订同样带上该来源
     assert ("c", "b") in {(r.sender, r.recipient) for r in d.phases[1].rejected}
+
+
+TOOLED = (member("a", tools=("book",)), *ABC[1:])
+
+
+def tooled(agent, receipts, t=None, roster=TOOLED):
+    c, first = ask({"a": agent, "b": Scripted(0.6), "c": Scripted(0.6)}, t, roster, receipts=receipts)
+    return c, first
+
+
+def test_forged_tool_evidence_is_refused():
+    """G5-AGENTS-118-02：没有登记过的标识不能当作证据，作答里也没有地方可以自报来源。"""
+    forged = Scripted({"choice": "yes", "evidence_ids": ["x"]})
+    _, first = tooled(forged, Receipts(OPEN))
+    assert status(first) == {"a": "unknown_evidence", "b": "ok", "c": "ok"}
+    with pytest.raises(TypeError):
+        Reply("t", "ok", {}, 0, 1, tool_evidence={"x": "forged"})
+
+
+def test_registered_tool_evidence_is_accepted_and_stays_usable_in_later_rounds():
+    receipts = Receipts(OPEN)
+    agent = Tooled(receipts)
+    c, first = tooled(agent, receipts)
+    assert status(first)["a"] == "ok" and first.seen["a"].evidence == task().request.evidence_ids | {agent.issued[0].evidence_id}
+    agent.cite = False
+    agent.payloads = [{"choice": "yes", "evidence_ids": [agent.issued[0].evidence_id]}]
+    d = c.debate(task(), TOOLED, first, PLAN)
+    assert status(d.final)["a"] == "ok"
+
+
+@pytest.mark.parametrize("where", ["task", "member", "replica"])
+def test_receipt_of_another_call_is_refused(where):
+    receipts = Receipts(OPEN)
+    agent = Tooled(receipts)
+    c, _ = tooled(agent, receipts)
+    borrowed = Scripted({"choice": "yes", "evidence_ids": [agent.issued[0].evidence_id]})
+    if where == "task":
+        _, again = tooled(borrowed, receipts, task("s2"))
+    elif where == "member":
+        _, again = ask({"a": Scripted(0.6), "b": borrowed, "c": Scripted(0.6)}, None, TOOLED, receipts=receipts)
+    else:
+        again = council({"a": borrowed, "b": Scripted(0.6), "c": Scripted(0.6)}, receipts=receipts).ask(task(), TOOLED, 30 * S, replica=1)
+    assert status(again)["b" if where == "member" else "a"] == "unknown_evidence"
+
+
+@pytest.mark.parametrize("cite", [True, False])
+@pytest.mark.parametrize("late", [{"available_at": T0 + 1}, {"returned_after": 5 * S + 1}, {"returned_after": -1}])
+def test_late_receipt_voids_the_answer_even_if_not_cited(late, cite):
+    """决策之后才可得，或返回时刻不在本次调用之内。边界各差一纳秒。"""
+    receipts = Receipts(OPEN)
+    _, first = tooled(Tooled(receipts, cite=cite, **late), receipts)
+    assert status(first) == {"a": "unknown_evidence", "b": "ok", "c": "ok"}
+    for edge in ({"available_at": T0}, {"returned_after": 5 * S}, {"returned_after": 0}):
+        fine = Receipts(OPEN)
+        assert status(tooled(Tooled(fine, cite=cite, **edge), fine)[1])["a"] == "ok"
+
+
+@pytest.mark.parametrize("bad", [{"tool": "web"}, {"source": "licensed"}])
+def test_tool_or_source_without_permission_is_never_registered(bad):
+    receipts = Receipts(OPEN)
+    agent = Tooled(receipts, **bad)
+    _, first = tooled(agent, receipts)
+    assert status(first)["a"] == "agent_error:PermissionError" and agent.issued == [] and receipts.of(agent.turns[0]) == ()
+
+
+def test_sources_count_even_when_the_call_fails_after_using_a_tool():
+    class Breaks(Tooled):
+        def act(self, turn):
+            super().act(turn)
+            raise RuntimeError
+
+    egress = AllowList({"fixture": frozenset({"synthetic", "licensed"})})
+    receipts = Receipts(egress)
+    _, first = ask({"a": Breaks(receipts, source="licensed"), "b": Scripted(0.6), "c": Scripted(0.6)}, None, TOOLED, egress=egress, receipts=receipts)
+    assert first.seen["a"].sources == {"synthetic", "licensed"}
+
+
+def test_receipt_identity_covers_every_field():
+    receipts = Receipts(OPEN)
+    agent = Tooled(receipts)
+    tooled(agent, receipts)
+    r = agent.issued[0]
+    others = [replace(r, **{k: v + 1 if isinstance(v, int) else v + "x"}) for k, v in vars(r).items() if k != "evidence_id" and k != "available_at_ns"]
+    others.append(replace(r, available_at_ns=r.available_at_ns - 1))
+    assert len({x.evidence_id for x in [r, *others]}) == 8
+    with pytest.raises(ValueError, match="可得之前"):
+        replace(r, available_at_ns=r.returned_at_ns + 1)
+
+
+def test_members_with_tools_need_a_registry():
+    with pytest.raises(ValueError, match="登记处"):
+        ask({x: Scripted(0.6) for x in "abc"}, None, TOOLED)
 
 
 def test_mailbox_refuses_foreign_duplicate_stale_and_unauthorised_messages():
@@ -319,7 +414,7 @@ def test_contract_lists_states_and_peers():
 
 def test_turn_digest_isolates_permissions_models_prompts_and_replicas():
     agents = {x: Scripted(0.6) for x in "abc"}
-    c, _ = ask(agents)
+    c, _ = ask(agents, receipts=Receipts(OPEN))
     c.ask(task(), ABC, 30 * S, replica=1)
     c.ask(task(), (member("a", tools=("book",)), *ABC[1:]), 30 * S)
     c.ask(task(), (member("a", prompt_version="p2"), *ABC[1:]), 30 * S)

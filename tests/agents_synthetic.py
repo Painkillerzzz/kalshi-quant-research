@@ -1,5 +1,7 @@
 """多智能体测试用的合成任务与替身。全部数值为虚构。"""
 
+from dataclasses import replace
+
 from kqr.agents.types import Answer, Member, Reply, StateDef, Statement, Task
 from kqr.models.interface import Feature, MarketTerms, PredictionRequest
 
@@ -53,3 +55,20 @@ class Scripted:
         if isinstance(payload, (int, float)):
             payload = {"probabilities": {"yes": payload, "no": 1 - payload, "abnormal": 0.0}, "evidence_ids": ["idx"]}
         return Reply(**{"turn_digest": turn.digest(), "status": "ok", "payload": payload, "started_at_ns": turn.opens_at_ns, "finished_at_ns": turn.opens_at_ns + self.delay, "cost_micro_usd": 0} | self.reply)
+
+
+class Tooled(Scripted):
+    """首轮与修订时先用一次工具，经执行器登记后引用回执。cite 为假则用了却不说。"""
+
+    def __init__(self, receipts, *, source="synthetic", available_at=T0 - S, returned_after=S, cite=True, p=0.6, tool="book"):
+        super().__init__(p)
+        self.receipts, self.source, self.available_at, self.returned_after, self.cite, self.tool = receipts, source, available_at, returned_after, cite, tool
+        self.issued = []
+
+    def act(self, turn):
+        reply = super().act(turn)
+        if turn.phase == "challenge":
+            return reply
+        at = turn.opens_at_ns + self.returned_after
+        self.issued.append(self.receipts.record(turn, self.tool, {"q": "depth"}, {"bid": "0.40"}, self.source, available_at_ns=self.available_at, returned_at_ns=at))
+        return replace(reply, payload=reply.payload | {"evidence_ids": [self.issued[-1].evidence_id]}) if self.cite else reply

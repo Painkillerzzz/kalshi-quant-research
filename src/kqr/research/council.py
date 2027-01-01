@@ -16,6 +16,7 @@ from typing import get_args, get_origin, get_type_hints
 
 from kqr.agents.aggregate import MAX_VOTING, MEAN, SINGLE, Rule, pool, tally, vote
 from kqr.agents.council import CallBudget, Council, Debate, DebatePlan, Phase
+from kqr.agents.receipts import Receipts
 from kqr.agents.types import OK, Agent, Answer, Egress, Member, Statement, Task, _freeze, digest
 from kqr.core.strict import strict
 from kqr.models.interface import Abstention, Label, Prediction, ProbabilityModel, TrainingExample
@@ -138,12 +139,12 @@ class Run:
     transcripts: tuple[Transcript, ...]
 
 
-def run(design: Design, samples: Sequence[Sample], models: Mapping[str, ProbabilityModel], agents: Mapping[str, Agent] | None, egress: Egress | None, *, mapper: Callable = map) -> Run:
-    """逐样本作答。大模型关闭时不触碰 agents 与 egress，只有传统基准。"""
+def run(design: Design, samples: Sequence[Sample], models: Mapping[str, ProbabilityModel], agents: Mapping[str, Agent] | None, egress: Egress | None, *, receipts: Receipts | None = None, mapper: Callable = map) -> Run:
+    """逐样本作答。成员有工具时须给出执行器登记用的 receipts。大模型关闭时不触碰 agents 与 egress，只有传统基准。"""
     samples = sorted(samples, key=lambda s: s.sample_id)
     if not samples or len({s.sample_id for s in samples}) != len(samples):
         raise ValueError("样本为空或重复")
-    council = Council(agents, egress, CallBudget(design.calls_per_sample, design.calls_total), require_evidence=design.require_evidence, mapper=mapper) if design.llm_enabled else None
+    council = Council(agents, egress, CallBudget(design.calls_per_sample, design.calls_total), receipts=receipts, require_evidence=design.require_evidence, mapper=mapper) if design.llm_enabled else None
     records, transcripts = [], []
     for s in samples:
         for name, view in design.baselines.items():

@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from kqr.agents.fixture import FixtureAgent  # noqa: E402
+from kqr.agents.receipts import Receipts  # noqa: E402
 from kqr.agents.tape import Recorder, Sealed, Tape  # noqa: E402
 from kqr.agents.types import AllowList, MissingRecord, StateDef, Task, flat  # noqa: E402
 from kqr.models.interface import Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State  # noqa: E402
@@ -77,9 +78,11 @@ def main() -> int:
         design = load_design(json.loads(args.design.read_text(encoding="utf-8")))
         tape = Tape.loads(args.replay.read_text(encoding="utf-8")) if args.replay else Tape()
         members = {"a": (1.0, 4, 0.2), "b": (0.6, 6, 0.5), "c": (0.3, 9, 0.8)}
-        agents = {m: Sealed(tape) if args.replay else Recorder(FixtureAgent(estimator(m, k), latency_ns=s * S, pull=p), tape) for m, (k, s, p) in members.items()}
+        egress = AllowList({"fixture": frozenset({"synthetic"})})
+        receipts = Receipts(egress)
+        agents = {m: Sealed(tape, receipts) if args.replay else Recorder(FixtureAgent(estimator(m, k), latency_ns=s * S, pull=p), tape, receipts) for m, (k, s, p) in members.items()}
         samples, labels = build()
-        done = run(design, samples, {"uniform": Uniform()}, agents, AllowList({"fixture": frozenset({"synthetic"})}))
+        done = run(design, samples, {"uniform": Uniform()}, agents, egress, receipts=receipts)
         report = evaluate(done, samples, labels, Resampling(0, 1, 1000, 7), alpha=0.05)
         args.out.mkdir(parents=True, exist_ok=True)
     except (ValueError, KeyError, OSError, MissingRecord) as e:

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from threading import Lock
 from types import MappingProxyType
 
+from kqr.agents.receipts import Receipts
 from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, Answer, Challenge, Egress, Halt, Member, Message, Peer, Reply, Statement, Task, Turn, digest
 from kqr.core.strict import strict
 
@@ -152,15 +153,18 @@ class Mailbox:
 
 
 class Council:
-    """agents 按成员标识给出。mapper 在线时可换成线程池的 map，须保持次序。"""
+    """agents 按成员标识给出。mapper 在线时可换成线程池的 map，须保持次序。
 
-    def __init__(self, agents: Mapping[str, Agent], egress: Egress, budget: CallBudget, *, require_evidence: bool = True, mapper: Callable = map):
+    成员有工具时须给出执行器登记用的同一份 receipts。
+    """
+
+    def __init__(self, agents: Mapping[str, Agent], egress: Egress, budget: CallBudget, *, receipts: Receipts | None = None, require_evidence: bool = True, mapper: Callable = map):
         self._agents, self._egress, self._budget = agents, egress, budget
-        self._require_evidence, self._map = require_evidence, mapper
+        self._receipts, self._require_evidence, self._map = receipts, require_evidence, mapper
 
     def ask(self, task: Task, roster: Sequence[Member], timeout_ns: int, *, replica: int = 0) -> Phase:
         """一轮独立作答，互不可见。"""
-        roster = _ordered(roster)
+        roster = self._equipped(roster)
         start = task.request.decision_time_ns
         turns = [Turn(task, m, ANSWER, 0, replica, start, min(start + timeout_ns, task.deadline_ns)) for m in roster]
         return self._phase(turns, {m.member_id: _given(task) for m in roster})
@@ -170,7 +174,7 @@ class Council:
 
         首轮须出自同一任务与同样配置的成员，否则在提前停止、预留预算、转发与调用之前拒绝。
         """
-        roster = _ordered(roster)
+        roster = self._equipped(roster)
         if initial.kind != ANSWER or [a.member_id for a in initial.answers] != [m.member_id for m in roster]:
             raise ValueError("首轮与成员名单不符")
         if initial.task_digest != task.digest:
@@ -198,6 +202,12 @@ class Council:
                 return Debate(initial, tuple(phases), None, "deadline")
             last = revise
         return Debate(initial, tuple(phases), last, "completed")
+
+    def _equipped(self, roster: Sequence[Member]) -> list[Member]:
+        roster = _ordered(roster)
+        if self._receipts is None and any(m.tools for m in roster):
+            raise ValueError("成员有工具，须给出工具回执的登记处")
+        return roster
 
     def _exchange(self, task, roster, box: Mailbox, kind: str, n: int, last: Phase, timeout_ns: int, own, heard) -> Phase:
         """公布上一阶段的结果，再让各成员作答。质疑阶段公布观点，修订阶段公布质疑。"""
@@ -240,13 +250,16 @@ class Council:
                 answers.append(Answer(me, status[me]))
                 continue
             reply = results[me]
+            receipts = self._receipts.of(t) if self._receipts else ()
+            # 执行过的工具一律计入来源，不论作答是否提到、调用是否成功
+            seen[me] = Seen(seen[me].sources | {r.source for r in receipts}, seen[me].evidence | {r.evidence_id for r in receipts})
             if isinstance(reply, str):
                 answers.append(Answer(me, reply))
                 calls.append(Call(me, t.digest(), None))
                 continue
             calls.append(Call(me, t.digest(), reply))
-            seen[me] = Seen(seen[me].sources | set(reply.tool_evidence.values()), seen[me].evidence | set(reply.tool_evidence))
-            answers.append(self._check(t, reply, seen[me].evidence, {} if names is None else names[me]))
+            timely = all(r.timely(t, reply.finished_at_ns) for r in receipts)
+            answers.append(self._check(t, reply, seen[me].evidence, timely, {} if names is None else names[me]))
         first, called = turns[0], [a for a in answers if a.member_id in results]
         on_time = [a.finished_at_ns for a in called if a.finished_at_ns is not None]
         closes = first.opens_at_ns if not called else max(on_time) if len(on_time) == len(called) else first.deadline_ns
@@ -261,7 +274,7 @@ class Council:
             return f"agent_error:{type(e).__name__}"
         return reply if isinstance(reply, Reply) else "agent_error:no_reply"
 
-    def _check(self, turn: Turn, reply: Reply, evidence: frozenset[str], names: Mapping[str, str]) -> Answer:
+    def _check(self, turn: Turn, reply: Reply, evidence: frozenset[str], timely: bool, names: Mapping[str, str]) -> Answer:
         me, done = turn.member.member_id, reply.finished_at_ns
         if reply.turn_digest != turn.digest():
             return Answer(me, "wrong_turn")
@@ -278,7 +291,7 @@ class Council:
         except (ValueError, TypeError, KeyError, AttributeError):
             return Answer(me, "malformed", finished_at_ns=done)
         cited = {e for x in (statement, *challenges) if x for e in x.evidence_ids}
-        if cited - evidence:
+        if cited - evidence or not timely:  # 看过决策之后才有的内容，即使没有引用也作废
             status = "unknown_evidence"
         elif statement and self._require_evidence and not cited:
             status = "no_evidence"

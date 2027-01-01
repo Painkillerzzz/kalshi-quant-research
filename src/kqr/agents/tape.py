@@ -1,4 +1,4 @@
-"""封存与离线回放。
+"""封存与离线回放。工具回执随每次调用一起封存，回放时放回登记处。
 
 每次调用按 turn.digest() 存一份。回放只读记录，没有记录即停下，不会改为在线调用；
 记录里的完成时刻原样返回，缓存命中不会让答案提前可用。
@@ -7,6 +7,7 @@
 import json
 from threading import Lock
 
+from kqr.agents.receipts import Receipt, Receipts
 from kqr.agents.types import Agent, AlreadySealed, Halt, MissingRecord, Reply, Turn, digest, flat
 
 FIELDS = tuple(Reply.__dataclass_fields__)
@@ -17,10 +18,11 @@ class Tape:
         self._rows: dict[str, dict] = {}
         self._lock = Lock()
 
-    def seal(self, turn: Turn, reply: Reply | None, error: str | None = None) -> None:
+    def seal(self, turn: Turn, reply: Reply | None, error: str | None = None, receipts: tuple[Receipt, ...] = ()) -> None:
         row = {
             "turn": turn.digest(), "task_id": turn.task.task_id, "sample_id": turn.task.sample_id, "member_id": turn.member.member_id, "phase": turn.phase, "round": turn.round, "replica": turn.replica,
             "error": error, "reply": None if reply is None else {k: _plain(getattr(reply, k)) for k in FIELDS},
+            "receipts": [flat(r) for r in receipts],
         }  # fmt: skip
         with self._lock:
             if row["turn"] in self._rows:
@@ -52,8 +54,8 @@ class Tape:
 class Recorder:
     """包在真实或合成的适配器外面，原样转交并封存。是否允许保存由调用方事先核对许可。"""
 
-    def __init__(self, agent: Agent, tape: Tape):
-        self._agent, self._tape = agent, tape
+    def __init__(self, agent: Agent, tape: Tape, receipts: Receipts):
+        self._agent, self._tape, self._receipts = agent, tape, receipts
 
     def act(self, turn: Turn) -> Reply:
         try:
@@ -61,20 +63,22 @@ class Recorder:
         except Halt:
             raise
         except Exception as e:
-            self._tape.seal(turn, None, type(e).__name__)
+            self._tape.seal(turn, None, type(e).__name__, self._receipts.of(turn))
             raise
-        self._tape.seal(turn, reply)
+        self._tape.seal(turn, reply, receipts=self._receipts.of(turn))
         return reply
 
 
 class Sealed:
     """离线替身：只从记录作答。"""
 
-    def __init__(self, tape: Tape):
-        self._tape = tape
+    def __init__(self, tape: Tape, receipts: Receipts):
+        self._tape, self._receipts = tape, receipts
 
     def act(self, turn: Turn) -> Reply:
         row = self._tape.get(turn)
+        for r in row["receipts"]:
+            self._receipts.restore(Receipt(**r))
         if row["reply"] is None:
             raise type(row["error"], (Exception,), {})("封存的适配器错误")
         return Reply(**row["reply"])

@@ -11,6 +11,7 @@ import pytest
 from agents_synthetic import BUCKETS, T0, S, Scripted, member, task
 from kqr.agents.aggregate import Rule
 from kqr.agents.council import DebatePlan
+from kqr.agents.receipts import Receipts
 from kqr.agents.types import AllowList, flat
 from kqr.models.interface import Abstention, Feature, Label, ModelCard, Prediction, State
 from kqr.research.council import Design, PanelPlan, Sample, evaluate, load_design, run
@@ -52,7 +53,7 @@ def agents():
 
 
 def go(design=DESIGN, samples=SAMPLES, who=None, labels=LABELS, **kw):
-    r = run(design, samples, {"flat": Flat()}, who if who is not None else agents(), OPEN)
+    r = run(design, samples, {"flat": Flat()}, who if who is not None else agents(), OPEN, receipts=Receipts(OPEN))
     return r, evaluate(r, samples, labels, RS, alpha=0.05, **kw)
 
 
