@@ -689,7 +689,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/8"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/9"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -1137,7 +1137,8 @@ def test_an_order_must_come_from_a_decision_that_read_that_book(store, how, ok):
             elif how == "expired":
                 assert look(age=0).reason == "stale"
             elif how == "kept view" and last:
-                assert look(kept[0]).ok
+                with pytest.raises(RuntimeError, match="已结束"):
+                    look(kept[0])
             elif how == "swallowed":
                 with pytest.raises(ValueError):
                     state.as_of(("prod", "book", M1), max_age_ns=None)
@@ -1161,19 +1162,21 @@ def test_a_malformed_read_record_is_refused(store):  # noqa: F811
         with pytest.raises(Unverified, match="读取记录"):
             valid_runs(r, resealed(record, policy_reads={M1: runs}), [M1])
         with pytest.raises(Unverified, match="读取记录"):
-            valid_runs(r, resealed(record, policy_trades={M1: [[*x, None] for x in runs]}), [M1])
-    for back in ("1", 1.0, True):
+            valid_runs(r, resealed(record, policy_trades={M1: [[*x, None, True] for x in runs]}), [M1])
+    for asked in (("1", True), (1.0, True), (True, True), (1, None), (1, 1), (None, False), (1,)):
         with pytest.raises(Unverified, match="读取记录"):
-            valid_runs(r, resealed(record, policy_trades={M1: [[0, 1, back]]}), [M1])
+            valid_runs(r, resealed(record, policy_trades={M1: [[0, 1, *asked]]}), [M1])
 
 
-def test_trade_reads_are_proven_only_where_the_tape_was_continuous(store):  # noqa: F811
+def asking(store, plan, at=41 * S, stress=0, late=()):  # noqa: F811
+    """10 秒开始连续，20、30、40 秒各有一笔成交。plan 为各次决策（每秒一次）依次的回看时长，空表示不给下限。"""
     t = Books().open(10, markets=(M1,))
     t.snap(10, 1, M1)
-    for n, at in enumerate((20, 30, 40), 2):
-        t.trade(at, f"t{n}", n)
+    for n, when in enumerate((20, 30, 40), 2):
+        t.trade(when, f"t{n}", n)
+    for n, (seen, happened) in enumerate(late, 5):
+        t.trade(seen, f"t{n}", n, ts_ms=happened * 1000)
     books = store(t)
-    plan = {0: [], 1: [None], 2: [5 * S, None, 2 * S], 3: [2 * S, 5 * S], 4: [5 * S], 5: [40 * S]}  # 各次决策的回看时长
 
     class Look(NeverTrade):
         def decide(self, clock, state, account, params):
@@ -1181,13 +1184,62 @@ def test_trade_reads_are_proven_only_where_the_tape_was_continuous(store):  # no
                 state.trades(M1, since_ns=None if back is None else clock.now_ns - back)
             return super().decide(clock, state, account, params)
 
-    def go(at, stress=0):
-        return replay_from_books(settings(at, end_ns=at + 6 * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress)), books.root, sha(books), [M1], 90 * S, [], {}, Look(), StubVenue(), StubAccount())
+    r, record = replay_from_books(settings(at, end_ns=at + len(plan) * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress)), books.root, sha(books), [M1], 90 * S, [], {}, Look(), StubVenue(), StubAccount())
+    return record["policy_trades"].get(M1, []), {k.removeprefix("trade_reads:"): v for k, v in trade_reads(r, record, books).items()}, [books.trade_coverage_as_of(M1, at + i * S - stress) for i in range(len(plan))]
 
-    r, record = go(41 * S)
-    assert record["policy_trades"] == {M1: [[1, 3, None], [3, 5, 5 * S], [5, 6, 40 * S]]}
-    proofs = [books.trade_coverage_as_of(M1, (41 + i) * S) for i in range(6)]
-    assert all(p.ok for p in proofs)
-    want = {"trade_reads": 5, "trade_reads:proven": 4, "trade_reads:unbounded": 2, "trade_reads:tail_max_ns": 45 * S - proofs[4].value.proved_ns}
-    assert trade_reads(r, record, books) == want  # 最后一次回看早于证明的起点
-    assert trade_reads(*go(41 * S, 40 * S), books)["trade_reads:proven"] == 0  # 延迟压力下当时还没有证明
+
+def test_trade_reads_are_proven_only_where_the_tape_was_continuous(store):  # noqa: F811
+    rows, got, proofs = asking(store, [[], [None], [5 * S, None, 2 * S], [2 * S, 5 * S], [5 * S], [40 * S]])
+    assert rows == [[1, 2, None, True], [2, 3, 5 * S, True], [3, 5, 5 * S, False], [5, 6, 40 * S, False]]
+    (end,) = {p.value.proved_ns for p in proofs}
+    assert end == 39 * S  # 证明比最后一笔成交早一秒。43 秒回看五秒与它相交，44、45 秒的不相交；最后一次回看早于证明的起点
+    assert got == {"trade_reads": 5, "history": 5, "unbounded": 2, "bounded": 4, "proven": 1, "tail_max_ns": 46 * S - end}
+    _, got, _ = asking(store, [[], [None], [5 * S], [5 * S], [5 * S], [40 * S]], stress=40 * S)
+    assert (got["history"], got["proven"]) == (0, 0)  # 延迟压力下当时还没有证明
+
+
+@pytest.mark.parametrize("asked", [[40 * S], [40 * S, None], [None, 40 * S], [None, 1 * S, 40 * S, None]])
+def test_asking_again_never_hides_an_unproven_window(store, asked):  # noqa: F811
+    """G5-EVAL-201-01：同一次决策另查一次不给下限的，不能把已有的缺口记成有证明。"""
+    _, got, _ = asking(store, [asked], at=46 * S)
+    assert (got["trade_reads"], got["bounded"], got["proven"], got["unbounded"]) == (1, 1, 0, int(None in asked))
+
+
+def test_history_alone_proves_no_window(store):  # noqa: F811
+    assert asking(store, [[None]], at=46 * S)[1] == {"trade_reads": 1, "history": 1, "unbounded": 1, "bounded": 0, "proven": 0, "tail_max_ns": 0}
+    _, got, _ = asking(store, [[S]], at=46 * S)  # 证明止于 40 秒附近，所查的最近一秒一点没有盖住，不能当作没有成交
+    assert (got["history"], got["proven"], got["tail_max_ns"]) == (1, 0, S)
+    _, got, (proof,) = asking(store, [[3 * S]], at=46 * S, late=[(44, 33)])  # 窗口里看得到一笔晚到的旧成交，它证明不了最近三秒
+    assert proof.value.proved_ns < 43 * S and (got["history"], got["proven"], got["tail_max_ns"]) == (1, 0, 3 * S)
+    _, got, _ = asking(store, [[3 * S]], at=46 * S, stress=5 * S)  # 当时只看得到 41 秒以前，所查的时段全在其后
+    assert (got["history"], got["proven"], got["tail_max_ns"]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("swallow", [False, True])
+@pytest.mark.parametrize("query", [
+    lambda s: s.trades(M1), lambda s: s.trades("none"), lambda s: s.trades(M1, since_ns=0), lambda s: s.trade_coverage(M1), lambda s: s.as_of((ENV, "book", M1), max_age_ns=None),
+])  # fmt: skip
+def test_a_view_cannot_be_used_after_its_decision(store, query, swallow):  # noqa: F811
+    """G5-EVAL-201-02：沿用以前决策的视图查到的逐笔没有记录，会从分母里消失。"""
+    kept, got = [], []
+
+    class Keep(NeverTrade):
+        def decide(self, clock, state, account, params):
+            query(state)  # 当次照常可查
+            kept.append((state, state.trade_coverage))
+            if clock.decision_index:
+                for late in (lambda: query(kept[0][0]), lambda: kept[0][1](M1)):  # 连同事先取出的方法
+                    try:
+                        got.append(late())
+                    except RuntimeError as e:
+                        assert "已结束" in str(e)
+                        if not swallow:
+                            raise
+            return super().decide(clock, state, account, params)
+
+    r, record = replay_from_books(settings(15 * S, end_ns=15 * S + 2), (books := store(tape())).root, sha(books), [M1], 25 * S, [], {}, Keep(), StubVenue(), StubAccount())
+    assert not got
+    if swallow:
+        return require_sample(r, record, [M1])
+    with pytest.raises(Unverified, match="策略出错"):
+        require_sample(r, record, [M1])

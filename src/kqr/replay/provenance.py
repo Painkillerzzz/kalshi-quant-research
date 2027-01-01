@@ -27,7 +27,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines_sha256, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/9"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，/7 没有账户事实的摘要，/8 没有策略逐次读到的盘口与逐笔，不再接受
+RECORD_SCHEMA = "book-provenance/10"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，/7 没有账户事实的摘要，/8 没有策略逐次读到的盘口与逐笔，/9 的逐笔查询混淆了有无下限，不再接受
 
 
 class Unverified(RuntimeError):
@@ -82,18 +82,18 @@ def _mark(runs: list[list[int]], index: int) -> None:
 
 
 def _ask(runs: list[list], index: int, back: int | None) -> None:
-    """同一次决策查过几次的，记回看最长的一次。"""
+    """同一次决策查过几次的，给了下限的记回看最长的一次，是否另有没给下限的单独记，两者互不覆盖。"""
+    longest, unbounded = back, back is None
     if runs and runs[-1][1] == index + 1:
-        last = runs[-1][2]
-        if last is None or back is not None and back <= last:
-            return
-        runs[-1][1] = index
-        if runs[-1][0] == index:
+        *_, was, had = last = runs[-1]
+        longest, unbounded = max((x for x in (was, back) if x is not None), default=None), had or unbounded
+        last[1] = index
+        if last[0] == index:
             runs.pop()
-    if runs and runs[-1][1:] == [index, back]:
+    if runs and runs[-1][1:] == [index, longest, unbounded]:
         runs[-1][1] = index + 1
     else:
-        runs.append([index, index + 1, back])
+        runs.append([index, index + 1, longest, unbounded])
 
 
 class _Watched:
@@ -106,7 +106,7 @@ class _Watched:
     def __init__(self, strategy: Strategy, log: VenueLog):
         self._strategy, self._log, self.ages = strategy, log, set()
         self.reads: dict[str, list[list[int]]] = {}  # 市场 → 读到盘口的各段 [首次序号, 末次序号之后)
-        self.trades: dict[str, list[list]] = {}  # 市场 → 查询逐笔的各段 [首次序号, 末次序号之后, 回看时长]，没有下限的时长为空
+        self.trades: dict[str, list[list]] = {}  # 市场 → 查询逐笔的各段 [首次序号, 末次序号之后, 给了下限的最长回看, 是否另有不给下限的]
         self.broken: Exception | None = None
 
     def __getattr__(self, name):
@@ -120,30 +120,40 @@ class _Watched:
         ages, index, live = self.ages, clock.decision_index, [True]
         reads, trades, now = self.reads, self.trades, clock.now_ns
 
+        def current():
+            if not live:  # 读到的是旧时刻的内容，又无从记在哪次决策名下
+                raise RuntimeError("这次决策已结束，不得再用它的视图")
+
         class State:
             __slots__ = ()
 
             def __getattr__(self, name):  # 其余查询原样交给引擎绑定好时刻的视图
-                return getattr(state, name)
+                def call(*args, **kw):
+                    current()
+                    return getattr(state, name)(*args, **kw)
+                current()
+                getattr(state, name)  # 没有这项查询的当场报错
+                return call
 
             def as_of(self, entity, *, max_age_ns, min_tier="V2"):
+                current()
                 answer = state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
                 if entity[1] == "book":
                     ages.add(max_age_ns)
-                    if answer.ok and live:
+                    if answer.ok:
                         _mark(reads.setdefault(entity[2], []), index)
                 return answer
 
             def trades(self, market, *, since_ns=None):
+                current()
                 rows = state.trades(market, since_ns=since_ns)
-                if live:
-                    _ask(trades.setdefault(market, []), index, None if since_ns is None else now - since_ns)
+                _ask(trades.setdefault(market, []), index, None if since_ns is None else now - since_ns)
                 return rows
 
         try:
             return self._strategy.decide(clock, State(), account, params)
         finally:
-            live.clear()  # 策略留着视图在以后的决策里再用，读到的是旧时刻的盘口，不算当次读过
+            live.clear()
 
 
 def _reason(a) -> str | None:
@@ -313,11 +323,11 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
             at = row[1]
         if at != total:
             raise Unverified(f"{m} 的覆盖记录止于第 {at} 次决策，运行共 {total} 次")
-    for name, size in (("policy_reads", 2), ("policy_trades", 3)):
+    for name, size in (("policy_reads", 2), ("policy_trades", 4)):
         for m, runs in record[name].items():
             at = 0
             for run in runs:
-                if len(run) != size or any(type(x) is not int for x in run[:2]) or not at <= run[0] < run[1] <= total or size == 3 and run[2] is not None and type(run[2]) is not int:
+                if len(run) != size or any(type(x) is not int for x in run[:2]) or not at <= run[0] < run[1] <= total or size == 4 and (type(run[3]) is not bool or type(run[2]) is not int and (run[2] is not None or not run[3])):
                     raise Unverified(f"{m} 的策略读取记录不合法")
                 at = run[1]
     return total
