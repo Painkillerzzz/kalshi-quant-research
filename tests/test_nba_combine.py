@@ -1,0 +1,249 @@
+"""NBA 概率表与跨场分配（NBA-02）。数据全部虚构。"""
+
+from dataclasses import replace
+from fractions import Fraction
+from itertools import permutations
+
+import pytest
+
+from kqr.core.canonical import utc_ns
+from kqr.ledger.book import Book
+from kqr.ledger.types import FeeTerms, Intent, MarketRef
+from kqr.nba.combine import Candidate, Config, Holding, Leg, Stake, hold_e6, plan, stress
+from kqr.nba.fixtures import EntryPolicy, Game, Quote
+from kqr.nba.forecasts import COLUMNS, ForecastTable, GameForecast, WinProbability, both_sides, market_mid, rating
+from kqr.nba.synthetic import HOUR, MIN, RULE, T0, event, standard
+
+F = Fraction
+RATE = F("0.07")
+CFG = Config("risk_limited", 1_000_000_000, 100, 250_000, 50_000, 60_000, 100_000, 200_000)
+KW = {"cash_e6": {3: 10**12}, "step_e2": 100, "precision_e6": 100}
+
+
+def game(pair, day="2030-01-04", shard=3, away=None):
+    a, h = pair[:3], pair[3:]
+    return Game(event(pair), f"game-{pair}", f"team-{away or a}", f"team-{h}", f"{pair}-{a}", f"{pair}-{h}", shard, T0 + 12 * HOUR, T0 + 12 * HOUR, day, "REG", 0, RULE, ("p",))
+
+
+def cand(pair, p="0.60", *, band="0.02", ask=5000, size=10**7, away_legs=None, home_legs=None, **kw):
+    """看好客队。客队 YES 与主队 NO 支付相同。"""
+    g, mid, w = game(pair, **kw), F(p), F(band)
+    teams = both_sides(g.away_team_id, g.home_team_id, WinProbability(mid - w, mid, mid + w), F(0))
+    legs = {
+        g.away_team_id: away_legs if away_legs is not None else (Leg(g.away_ticker, "yes", ((ask, size),)),),
+        g.home_team_id: home_legs if home_legs is not None else (Leg(g.home_ticker, "yes", ((ask, size),)),),
+    }
+    return Candidate(g, GameForecast(g.fixture_id, teams, F(0), T0, T0, "syn", "1", ("e",)), legs, RATE)
+
+
+SLATE = [cand("AAABBB", "0.62"), cand("CCCDDD", "0.60"), cand("EEEFFF", "0.58"), cand("GGGHHH", "0.50")]
+
+
+def csv(*rows):
+    base = {"fixture_id": "game-AAABBB", "team_id": "team-AAA", "p_win": "0.6", "p_low": "0.55", "p_high": "0.65", "p_void": "0", "generated_at": "2030-01-04T11:00:00Z",
+            "data_cutoff": "2030-01-04T10:00:00Z", "model_id": "ext", "model_version": "1", "evidence_id": "sheet:1"}  # fmt: skip
+    return "\n".join([",".join(COLUMNS), *(",".join((base | r)[c] for c in COLUMNS) for r in rows)])
+
+
+# ---- 分配 ----
+
+
+def test_调换候选与持仓的次序_结果完全相同():
+    held = [Holding(event("IIIJJJ"), "team-III", ("team-III", "team-JJJ"), "2030-01-04", 3, 7_000_001), Holding(event("AAABBB"), "team-AAA", ("team-AAA", "team-BBB"), "2030-01-04", 3, 5_000_003)]
+    for cfg in (CFG, replace(CFG, allocator="equal"), replace(CFG, allocator="flat")):
+        first = plan(SLATE, {"x": "no"}, held, cfg, **KW)
+        for order in permutations(SLATE):
+            assert plan(order, {"x": "no"}, held[::-1], cfg, **KW) == first
+
+
+def test_每场恰有一行_不入选的也写明原因():
+    p = plan(SLATE, {event("KKKLLL"): "fixture_postponed"}, [], CFG, **KW)
+    got = {r.event_ticker[-6:]: r.reason for r in p.rows}
+    assert got == {"AAABBB": None, "CCCDDD": None, "EEEFFF": None, "GGGHHH": "no_edge", "KKKLLL": "fixture_postponed"}
+
+
+def test_各级限额都按全部输光计_且不超过():
+    cfg = replace(CFG, day_cap_ppm=80_000)
+    p, b = plan(SLATE, {}, [], cfg, **KW), CFG.budget_e6
+    assert max(p.exposure["game"].values()) <= b * CFG.game_cap_ppm // 10**6
+    assert max(p.exposure["team"].values()) <= b * CFG.team_cap_ppm // 10**6
+    assert p.exposure["day"]["2030-01-04"] <= b * cfg.day_cap_ppm // 10**6
+    assert p.exposure["day"]["2030-01-04"] == p.exposure["total"]["all"] == sum(o.hold_e6 for o in p.orders) > b * 7 // 100
+    assert all("day" in r.bound_by for r in p.rows if not r.reason)
+
+
+def test_同一球队连打两场_合并受球队限额():
+    a, b = cand("AAABBB", "0.7"), cand("CCCDDD", "0.7", day="2030-01-05", away="AAA")
+    p = plan([a, b], {}, [], CFG, **KW)
+    assert p.exposure["team"]["team-AAA"] <= 60_000_000 < p.exposure["game"][event("AAABBB")] + 50_000_000
+    assert all("team" in r.bound_by for r in p.rows)
+
+
+def test_同场两种买法合并为一个敞口_先买便宜的():
+    """客队 YES 卖 0.50，主队市场买价 0.51 即客队方向只要 0.49。深度各自有限，两张委托共享同一场限额。"""
+    legs = (Leg("AAABBB-AAA", "yes", ((5000, 3000),)), Leg("AAABBB-BBB", "no", ((5100, 2000),)))
+    p = plan([cand("AAABBB", away_legs=legs)], {}, [], CFG, **KW)
+    assert [(o.ticker, o.outcome_side, o.count_e2) for o in p.orders] == [("AAABBB-BBB", "no", 2000), ("AAABBB-AAA", "yes", 3000)]
+    assert p.exposure["game"] == {event("AAABBB"): sum(o.hold_e6 for o in p.orders)}
+    tight = plan([cand("AAABBB", away_legs=legs)], {}, [], replace(CFG, game_cap_ppm=12_000), **KW)
+    assert sum(o.hold_e6 for o in tight.orders) <= 12_000_000
+
+
+def test_两队都有优势时只取一边():
+    """两边卖价都低于各自胜率，不同时买入两队当作分散。"""
+    p = plan([cand("AAABBB", "0.50", band="0.01", ask=4000)], {}, [], CFG, **KW)
+    assert len(p.orders) == 1 and p.rows[0].team_id == "team-AAA"
+
+
+def test_已持有另一边时不反向加仓():
+    held = [Holding(event("AAABBB"), "team-BBB", ("team-AAA", "team-BBB"), "2030-01-04", 3, 10_000)]
+    p = plan(SLATE[:1], {}, held, CFG, **KW)
+    assert p.orders == () and p.rows[0].reason == "opposite_held" and p.rows[0].held_e6 == 10_000
+
+
+def test_已冻结在别场的资金占用预算与同日限额():
+    """延期的那场不能再入样，但钱还压着。"""
+    held = [Holding(event("IIIJJJ"), "team-III", ("team-III", "team-JJJ"), "2030-01-04", 3, 60_000_000)]
+    p = plan(SLATE, {event("IIIJJJ"): "void_expected"}, held, CFG, **KW)
+    assert sum(o.hold_e6 for o in p.orders) <= 40_000_000 and p.exposure["day"]["2030-01-04"] <= 100_000_000
+    assert next(r for r in p.rows if r.reason == "void_expected").held_e6 == 60_000_000
+    full = plan(SLATE, {}, [replace(held[0], cost_e6=150_000_000)], CFG, **KW)
+    assert full.orders == () and {r.reason for r in full.rows} == {"at_limit", "no_edge"}
+
+
+def test_现金按分片限制():
+    p = plan([*SLATE[:2], cand("KKKLLL", "0.6", shard=5)], {}, [], CFG, cash_e6={3: 30_000_000, 5: 0}, step_e2=100, precision_e6=100)
+    assert sum(o.hold_e6 for o in p.orders) <= 30_000_000 and not any(o.event_ticker == event("KKKLLL") for o in p.orders)
+    assert all("shard" in r.bound_by for r in p.rows)
+
+
+def test_过期的一侧不用_也不拿对面深度代替():
+    stale = Leg("AAABBB-AAA", "yes", (), "stale")
+    only = plan([cand("AAABBB", away_legs=(stale,), home_legs=(stale,))], {}, [], CFG, **KW)
+    assert only.orders == () and only.rows[0].reason == "no_usable_book" and only.rows[0].unusable_legs == (("AAABBB-AAA", "yes", "stale"),)
+    other = plan([cand("AAABBB", away_legs=(stale, Leg("AAABBB-BBB", "no", ((5000, 500),))))], {}, [], CFG, **KW)
+    assert [(o.ticker, o.count_e2) for o in other.orders] == [("AAABBB-BBB", 500)]
+
+
+def test_深处的档没有优势就不吃():
+    p = plan([cand("AAABBB", away_legs=(Leg("AAABBB-AAA", "yes", ((5000, 300), (5500, 300), (5900, 10**7))),))], {}, [], CFG, **KW)
+    assert [(o.limit_yes_e4, o.count_e2) for o in p.orders] == [(5500, 600)]  # 0.58 − 0.59 已为负
+
+
+def test_全部无优势时持有现金():
+    for name in ("equal", "risk_limited"):
+        p = plan([cand("AAABBB", "0.5"), cand("CCCDDD", "0.5")], {}, [], replace(CFG, allocator=name), **KW)
+        assert p.orders == () and {r.reason for r in p.rows} == {"no_edge"} and p.exposure["total"] == {}
+
+
+def test_等额对照只看场数与总额_各场相等():
+    p = plan(SLATE, {}, [], replace(CFG, allocator="equal"), **KW)
+    assert {r.desired_e6 for r in p.rows if not r.reason} == {66_666_666}
+    assert p.exposure["total"]["all"] <= 200_000_000 and max(p.exposure["game"].values()) > 50_000_000  # 没有单场限额
+
+
+def test_没有预算时只做归一化研究():
+    p = plan(SLATE, {}, [], replace(CFG, budget_e6=None), **KW | {"cash_e6": {}})
+    assert p.orders == () and sum(r.target_e6 for r in p.rows) in range(90 * 10**9, 10**11 + 1)  # 只有占单位的比例有意义；逐级缩减不回填，所以可能用不满
+
+
+@pytest.mark.parametrize("bad", [{"allocator": "votes"}, {"game_cap_ppm": 1_000_001}, {"kelly_ppm": -1}, {"min_edge_e4": 1.0}, {"budget_e6": True}])
+def test_配置不合法即拒绝(bad):
+    with pytest.raises(ValueError):
+        replace(CFG, **bad)
+    with pytest.raises(ValueError, match="恰好"):
+        Config.load({k: v for k, v in vars(CFG).items() if k != "kelly_ppm"})
+
+
+def test_同一场不得出现两次():
+    with pytest.raises(ValueError, match="多次"):
+        plan([SLATE[0], SLATE[0]], {}, [], CFG, **KW)
+
+
+@pytest.mark.parametrize("side, limit, count, step", [("yes", 5300, 700, 100), ("no", 3100, 12_300, 100), ("yes", 100, 1, 1), ("no", 9900, 77, 1)])
+def test_占用与账本的预留一致(side, limit, count, step):
+    ref = MarketRef("M", "E", "S", 3, step, "binary_1usd")
+    fee = FeeTerms("v", "0.07", None, 0, None, "scenario")
+    i = Intent("synthetic", "i", "s", ref, side, limit, count, "ioc", 1, 2, ("e",), None)
+    assert Book("synthetic", 100, False).quote(i, (fee,)) == hold_e6(RATE, side, limit, count, step, 100)
+
+
+# ---- 概率 ----
+
+
+def entry():
+    return standard().catalog().entry(event("AAABBB"), T0, EntryPolicy()).game
+
+
+def test_一行概率推出两队_两行一致则不重复计票():
+    one, g = ForecastTable(csv({"p_void": "0.02"})), entry()
+    f = one.forecast(g, T0, max_age_ns=None).value
+    assert f.teams["team-BBB"] == WinProbability(F("0.33"), F("0.38"), F("0.43")) and f.data_cutoff_ns == utc_ns("2030-01-04T10:00:00Z")
+    both = ForecastTable(csv({}, {"team_id": "team-BBB", "p_win": "0.4", "p_low": "0.35", "p_high": "0.45"}))
+    assert both.forecast(g, T0, max_age_ns=None).value.teams == ForecastTable(csv({})).forecast(g, T0, max_age_ns=None).value.teams
+    clash = ForecastTable(csv({}, {"team_id": "team-BBB", "p_win": "0.5", "p_low": "0.35", "p_high": "0.55"}))
+    assert clash.forecast(g, T0, max_age_ns=None).detail == "teams_disagree"
+
+
+def test_生成时刻之前查不到_缺场与过旧都不补():
+    t, g, made = ForecastTable(csv({})), entry(), utc_ns("2030-01-04T11:00:00Z")
+    assert t.forecast(g, made - 1, max_age_ns=None).reason == "not_yet_available"
+    assert t.forecast(g, made, max_age_ns=None).ok
+    assert t.forecast(g, made + HOUR + 1, max_age_ns=HOUR).reason == "stale"
+    assert t.forecast(replace(g, fixture_id="game-other"), T0, max_age_ns=None).reason == "not_yet_available"
+    assert t.forecast(replace(g, away_team_id="team-ZZZ"), T0, max_age_ns=None).detail == "team_not_in_game"
+
+
+def test_后生成的版本不改写此前的答案_行序不影响摘要():
+    a, b = {}, {"generated_at": "2030-01-04T11:30:00Z", "p_win": "0.5", "p_low": "0.5", "p_high": "0.5"}
+    x, y, g = ForecastTable(csv(a, b)), ForecastTable(csv(b, a)), entry()
+    assert x.sha256 == y.sha256
+    at = utc_ns("2030-01-04T11:30:00Z")
+    assert [x.forecast(g, t, max_age_ns=None).value.teams["team-AAA"].mid for t in (at - 1, at)] == [F("0.6"), F("0.5")]
+
+
+@pytest.mark.parametrize("bad", [{"p_win": "60%"}, {"p_win": "nan"}, {"p_low": "0.7"}, {"p_high": "1.0", "p_void": "0.1"}, {"data_cutoff": "2030-01-04T11:00:01Z"}, {"evidence_id": ""}])
+def test_一行不合法整表拒绝(bad):
+    with pytest.raises(ValueError):
+        ForecastTable(csv({}, {"fixture_id": "game-CCCDDD", **bad}))
+
+
+def test_两个模型不混在一张表():
+    with pytest.raises(ValueError, match="一个模型"):
+        ForecastTable(csv({}, {"model_version": "2"}))
+
+
+def test_市场基准取两个市场的最优价_单边或交叉则没有():
+    g = entry()
+    f = market_mid(g, Quote((4000, 100), (4400, 100)), Quote((5700, 100), (5900, 100)), T0, ("q",))
+    assert f.teams[g.home_team_id] == WinProbability(F("0.57"), F("0.58"), F("0.59"))
+    assert market_mid(g, Quote(None, None), Quote((5700, 1), None), T0, ("q",)) is None
+    assert market_mid(g, Quote((4500, 1), None), Quote((5700, 1), None), T0, ("q",)) is None
+
+
+def past(team, margins):
+    return [{"structured_id": team, "opponent_structured_id": "team-Z", "date": f"2030-01-0{i + 1}T00:00:00Z", "points": 100 + m, "opponent_points": 100} for i, m in enumerate(margins)]
+
+
+def test_评级只用当时已知的赛果_场数不足即没有():
+    p = standard()
+    g = p.catalog().entry(event("AAABBB"), T0, EntryPolicy()).game
+    assert rating(p.catalog(), g, T0) is None
+    p.fixture(T0 + MIN, "AAABBB", past=past("team-AAA", (10, 12, 8)) + past("team-BBB", (-10, -12, -8)))
+    c = p.catalog()
+    assert rating(c, g, T0 + MIN - 1) is None
+    f = rating(c, g, T0 + MIN)
+    assert f.teams["team-AAA"].mid > F("0.6") and f.data_cutoff_ns == T0 + MIN and f.teams["team-AAA"].low < f.teams["team-AAA"].mid
+
+
+# ---- 情景 ----
+
+
+def test_共同不利冲击与全部输光():
+    s = [Stake("a", "t", "d1", 1000, 5_000_000, F("0.6"), F(0)), Stake("b", "u", "d2", 1000, 4_000_000, F("0.5"), F(0))]
+    r = stress(s)
+    assert (r["all_lose_e6"], r["worst_day_e6"], r["all_win_e6"], r["expected_e6"]) == (-9_000_000, -5_000_000, 11_000_000, 2_000_000)
+    assert r["expected_after_shock_e6"] == {"50000": 1_000_000, "100000": 0, "200000": -2_000_000}
+    assert r["all_void_at_half_e6"] == 1_000_000 and stress(s[::-1]) == r
+    with pytest.raises(ValueError):
+        stress([s[0], s[0]])

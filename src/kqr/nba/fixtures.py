@@ -143,6 +143,7 @@ class NbaCatalog:
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events = [], {}, {}
+        self.event_of: dict[str, str] = {}  # 市场 → 比赛，取自目录页的字段，不拆解市场代码
         said: dict[tuple, Fixture] = {}
         sources, self._terms, terms_url, documents = None, [], None, {}
         for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
@@ -179,6 +180,7 @@ class NbaCatalog:
                         facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
                         self._events.setdefault(event, at)
                         facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
+                        self.event_of |= {t: event for t, _ in quotes}
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))
         self.facts = FactTable(facts)  # 供共享数据入口直接按时点查询

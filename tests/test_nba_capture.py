@@ -1,7 +1,7 @@
 """NBA 轻量留存：服务端为本机模拟。"""
 
 from helpers import http_server
-from nba_synthetic import APPROVED, SOURCES, event, milestone, pair_markets
+from kqr.nba.synthetic import APPROVED, SOURCES, event, milestone, pair_markets
 from test_reference import PDF
 
 from kqr.core.canonical import sha256

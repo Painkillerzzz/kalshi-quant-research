@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import pytest
-from nba_synthetic import APPROVED, DAY, ENV, HOUR, MIN, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
+from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 from kqr.nba.fixtures import EntryPolicy, NbaCatalog, Quote, event_day
 from kqr.nba.rules import APPROVALS, RuleInvalid, fingerprint
