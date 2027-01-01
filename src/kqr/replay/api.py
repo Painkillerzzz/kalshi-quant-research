@@ -317,3 +317,10 @@ class Account(Protocol):
     def on_account_event(self, event: Event, now_ns: int) -> Sequence[Mapping] | None:
         """RESULT、FUNDS_AVAILABLE 与更正。"""
         ...
+
+    def on_clock(self, now_ns: int) -> GateResult:
+        """自行核对停机条件（如亏损限额），需要时撤单。每次送达入账之后，以及每个决策时刻取 view 之前调用。
+
+        只能返回 CancelRequested，不得有新单或拒绝。可以不实现，视为从不撤单。
+        """
+        ...

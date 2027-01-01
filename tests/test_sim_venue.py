@@ -732,3 +732,14 @@ def test_一个市场规则非法时其他市场也不先被终结():
     assert [r.body.intent_id for r in v.on_time(901)] == ["o1", "b"]
     with pytest.raises(ValueError):
         v.on_time(900)
+
+
+def test_反复挂撤不使到时索引随历史增长_较早到期的其他市场照常终结():
+    v, other = ready(gtc="rest"), ("synthetic", "SYN-B")
+    v.on_event(book(1, asks=F1, entity=other), 1)
+    v.on_submission(order("a", limit=100, tif="gtc", until=700), 1)
+    for n in range(1000):
+        v.on_submission(order(f"b{n}", limit=100, tif="gtc", until=800 + n % 100, ticker="SYN-B"), 2)
+        v.on_submission(dataclasses.replace(cancel(f"b{n}", f"c{n}"), entity=other), 2)
+    assert len(v._deadlines) <= 32
+    assert v.next_deadline_ns() == 701 and closed(v.on_time(701)) == ("expired", 0) and v.next_deadline_ns() is None
