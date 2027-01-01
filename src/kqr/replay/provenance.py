@@ -26,7 +26,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines_sha256, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/7"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，不再接受
+RECORD_SCHEMA = "book-provenance/8"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，/7 没有策略逐次读到的市场，不再接受
 
 
 class Unverified(RuntimeError):
@@ -60,8 +60,15 @@ class VenueLog:
                 rows.append([index, index + 1, reason])
 
 
+def _mark(runs: list[list[int]], index: int) -> None:
+    if runs and index <= runs[-1][1]:
+        runs[-1][1] = max(runs[-1][1], index + 1)
+    else:
+        runs.append([index, index + 1])
+
+
 class _Watched:
-    """记下策略查询盘口时实际用的龄期上限，其余原样转交。引擎自己为成交归因所做的查询不经过这里。
+    """记下策略查询盘口时实际用的龄期上限，与逐次决策读到了哪些市场的盘口，其余原样转交。引擎自己为成交归因所做的查询不经过这里。
 
     另在每次决策的当下问撮合：此刻到达的委托是否必然不能成交。
     停牌、收盘、规则、证据等级、撮合自己的簿与龄期都取它当时的实际状态，不看策略是否下单，也不在跑完后用终态推算。
@@ -69,6 +76,7 @@ class _Watched:
 
     def __init__(self, strategy: Strategy, log: VenueLog):
         self._strategy, self._log, self.ages = strategy, log, set()
+        self.reads: dict[str, list[list[int]]] = {}  # 市场 → 读到盘口的各段 [首次序号, 末次序号之后)
         self.broken: Exception | None = None
 
     def __getattr__(self, name):
@@ -79,7 +87,8 @@ class _Watched:
             self._log.ask(clock.decision_index, clock.now_ns)
         except Exception as e:  # 引擎把这里抛出的异常当作策略放弃，所以记下，跑完后再抛
             self.broken = self.broken or e
-        ages = self.ages
+        ages, index, live = self.ages, clock.decision_index, [True]
+        reads = self.reads
 
         class State:
             __slots__ = ()
@@ -91,9 +100,14 @@ class _Watched:
                 answer = state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
                 if entity[1] == "book":
                     ages.add(max_age_ns)
+                    if answer.ok and live:
+                        _mark(reads.setdefault(entity[2], []), index)
                 return answer
 
-        return self._strategy.decide(clock, State(), account, params)
+        try:
+            return self._strategy.decide(clock, State(), account, params)
+        finally:
+            live.clear()  # 策略留着视图在以后的决策里再用，读到的是旧时刻的盘口，不算当次读过
 
 
 def _reason(a) -> str | None:
@@ -184,7 +198,7 @@ def replay_from_books(
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)), rules=rules,
-        venue_coverage=log.rows,
+        venue_coverage=log.rows, policy_reads=dict(sorted(watched.reads.items())),
     )  # fmt: skip
 
 
@@ -262,6 +276,12 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
             at = row[1]
         if at != total:
             raise Unverified(f"{m} 的覆盖记录止于第 {at} 次决策，运行共 {total} 次")
+    for m, runs in record["policy_reads"].items():
+        at = -1
+        for run in runs:
+            if len(run) != 2 or any(type(x) is not int for x in run) or not at < run[0] < run[1] <= total:
+                raise Unverified(f"{m} 的策略读取记录不合法")
+            at = run[1]
     return total
 
 
@@ -275,6 +295,7 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     - 目标市场非空（allow_empty 时可以为空，此时不得有任何请求，缺失由调用方计入分母），逐一有窗口，且至少一次决策时撮合可以成交、有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
       须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
     - 每个目标市场的撮合规则都有来源，变更事件与撮合所用的是同一份。在名单内不等于有规则，逐次决策的可用与否另见 venue_coverage，它还含停牌、收盘与撮合自己的快照龄期。取早端还是晚端记在 rules 中，单独一端只是敏感性情景。
+    - 每个下单请求都出自当次决策读到过该市场盘口的策略。没有读到而下单，依据只能来自别处，逐次决策的覆盖便说明不了它。撤单不受此限。
     - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
       撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
@@ -300,6 +321,10 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             reports.setdefault(t["report"]["request_id"], []).append(t["report"])
         elif t["type"] in ("gate", "guard"):  # guard 为账户自行撤单
             cancels |= {s["request_id"] for s in t["submissions"] if s["body"].keys() == cancel_fields}
+    for at_ns, index, market in orders(result):
+        runs = record["policy_reads"].get(market, [])
+        if not (k := bisect_right(runs, index, key=lambda x: x[0])) or index >= runs[k - 1][1]:
+            raise Unverified(f"第 {index} 次决策（{at_ns}）向 {market} 下单，当次却没有读到它的盘口")
     for t in result.trace:
         if t["type"] != "arrival":
             continue
@@ -315,6 +340,13 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
         raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期且获认证的可用盘口：{', '.join(empty)}")
     if joint and not _joint(record, targets, total)["joint"]:
         raise Unverified("没有一次决策时各目标市场同时有效")
+
+
+def orders(result: ReplayResult) -> list[tuple[int, int, str]]:
+    """策略送出的各个下单请求：(决策时刻, 决策序号, 市场)，不含撤单。"""
+    cancel, m = {f.name for f in fields(CancelRequested)}, result.manifest
+    return [(t["at_ns"], (t["at_ns"] - m["start_ns"]) // m["step_ns"], s["entity"][1])
+            for t in result.trace if t["type"] == "gate" for s in t["submissions"] if s["body"].keys() != cancel]  # fmt: skip
 
 
 def joint_coverage(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict:
