@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
-from kqr.ingest.segments import SegmentStore, StoreFailed
+from kqr.ingest.segments import CHUNK, SegmentStore, StoreFailed
 
 SEAL = None  # 队列中的封段标记
 TICK_S = 0.25
@@ -31,8 +31,9 @@ class BackgroundStore:
         """
         self._store, self._notice, self._clock = store, notice, clock
         self.flush_interval_s, self.late_s, self.stall_s, self.limit_bytes, self.spare_bytes, self.stop_s = flush_interval_s, late_s, stall_s, limit_bytes, spare_bytes, stop_s
-        self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行) 或封段标记
-        self._bytes = 0  # 尚未写入文件的字节数
+        self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行, 索引) 或封段标记
+        self._unsealed = 0  # 上次要求封段之后入队的条数
+        self._bytes = 0  # 尚未写入文件的字节数，含正在写的一批；已写入而未刷盘的不在内，至多约 segments.SYNC_BYTES
         self._oldest: float | None = None  # 已取走而未落盘的最早一条的入队时刻
         self._oldest_ns: int | None = None  # 已取走而未落盘的各条中最早的收到时刻；与入队先后无关
         self._more = threading.Condition()
@@ -42,7 +43,6 @@ class BackgroundStore:
         self._held: set[str] = set()  # 正在暂停读取的连接
         self._held_at = 0.0
         self._told = {}
-        self._progress = 0  # 写入与刷盘每完成一次即加一
         self.lost_since_ns: int | None = None  # 写盘失败时，未落盘各条中最早的收到时刻，取自记录本身，不由时长推算；没有未落盘的则为空
         self._thread = threading.Thread(target=self._work, name="kqr-writer", daemon=True)
 
@@ -80,7 +80,8 @@ class BackgroundStore:
                 self.lost_since_ns = at if self.lost_since_ns is None else min(at, self.lost_since_ns)
             self.check()
             rec, line = self._store.prepare(record)
-            self._queue.append((time.monotonic(), at, rec["ingest_seq"], line))
+            self._queue.append((time.monotonic(), at, rec["ingest_seq"], line, rec.get("index")))
+            self._unsealed += 1
             self._bytes += len(line)
             self._more.notify_all()
         return rec
@@ -94,7 +95,13 @@ class BackgroundStore:
         with self._more:
             self.check()
             self._queue.append(SEAL)
+            self._unsealed = 0
             self._more.notify_all()
+
+    @property
+    def unsealed(self) -> int:
+        """上次要求封段之后的记录数，各路合计。"""
+        return self._unsealed
 
     @property
     def full(self) -> bool:
@@ -141,11 +148,11 @@ class BackgroundStore:
         with self._more:
             self._closing = True
             self._more.notify_all()
-        seen, since = self._progress, time.monotonic()
+        seen, since = self._store.progress, time.monotonic()
         while self._thread.is_alive():
             self._thread.join(min(0.5, self.stop_s))
-            if self._progress != seen:
-                seen, since = self._progress, time.monotonic()
+            if self._store.progress != seen:
+                seen, since = self._store.progress, time.monotonic()
             elif self._thread.is_alive() and time.monotonic() - since >= self.stop_s:
                 late, size = self.pending()
                 with self._more:
@@ -167,22 +174,22 @@ class BackgroundStore:
                             self._more.wait()
                         elif not self._more.wait(max(0.0, synced + self.flush_interval_s - time.monotonic())):
                             break
-                    batch, sealing = [], False
-                    while self._queue and not sealing:
+                    batch, sealing, size = [], False, 0  # 每批至多约 CHUNK，积压再多也逐块写出
+                    while self._queue and not sealing and size < CHUNK:
                         x = self._queue.popleft()
                         if x is SEAL:
                             sealing = True
                         else:
                             batch.append(x)
+                            size += len(x[3])
                     if batch:
                         self._oldest = batch[0][0] if self._oldest is None else self._oldest
                         self._oldest_ns = min([x[1] for x in batch] + ([] if self._oldest_ns is None else [self._oldest_ns]))
                     last = self._closing and not self._queue
-                for *_, seq, line in batch:
-                    self._store.write(seq, line)
-                    self._progress += 1
+                if batch:
+                    self._store.write([(seq, line, at, index) for _, at, seq, line, index in batch])
                 with self._more:
-                    self._bytes -= sum(len(line) for *_, line in batch)
+                    self._bytes -= size
                     self._more.notify_all()
                 if sealing:
                     self._store.seal()
@@ -191,7 +198,6 @@ class BackgroundStore:
                 else:
                     continue
                 synced = time.monotonic()
-                self._progress += 1
                 with self._more:
                     self._oldest = self._oldest_ns = None
                 if last:

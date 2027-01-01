@@ -4,11 +4,13 @@ import os
 import random
 import shutil
 import sqlite3
+from pathlib import Path
 
 import pytest
 from helpers import Tape, delta, http_server, market, snapshot
 from test_rest import client, pages
 
+from kqr.book.store import BookStore
 from kqr.build import build, main
 from kqr.core.canonical import ListDigest, digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
@@ -19,9 +21,9 @@ from kqr.ingest.backup import backup, restore
 from kqr.ingest.catalog import capture_series, verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
-from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
-from kqr.standard.continuity import judge_frames, ordered
-from kqr.standard.quality import quality_report
+from kqr.ingest.segments import FOREVER, SCHEMA, SegmentReader, SegmentStore, StoreFailed
+from kqr.standard.continuity import join_span, judge_frames, ordered
+from kqr.standard.quality import Setbacks, quality_report
 
 M1, M2 = "SYN-M1", "SYN-M2"
 S = 10**9
@@ -173,7 +175,7 @@ def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
         if t == 70:
             opened(tape, 70, "c3", sub="a")
             tape.delta(100, 3, M1, "c3")
-    r = quality_report(sorted(tape.rows, key=lambda x: x["ingest_seq"]), plan(100))
+    r = quality_report(resequenced(tape.rows), plan(100))  # 采集序号与收到先后一致，否则等于时钟回拨
     assert seconds(r) == [("valid", None, 0, 50), ("gap", "connection_closed", 50, 70), ("valid", None, 70, 100)]
 
 
@@ -290,9 +292,92 @@ def test_damage_on_disk_reaches_the_report(tmp_path):
     path.write_bytes(data)
     SegmentStore(tmp_path, environment="synthetic", clock=lambda: next(clock)).close()
     (d,) = SegmentReader(tmp_path).damaged_spans()
-    assert (d["start_ns"], d["end_ns"]) == (100 * S, 104 * S)
+    assert (d["start_ns"], d["end_ns"]) == (0, FOREVER)  # 前后都没有完好的段
     r = build(tmp_path, plan(200, start=90))
-    assert seconds(r["quality"]) == [("gap", "never_subscribed", 90, 100), ("gap", "damaged_segment", 100, 200)]
+    assert seconds(r["quality"]) == [("gap", "damaged_segment", 90, 200)]
+
+
+@pytest.mark.parametrize("old,new", [(b'"received_at_ns":12000000000', b'"received_at_ns":19000000000'), (b'"received_at_ns":28000000000', b'"received_at_ns":21000000000')], ids=["最早后移", "最晚前移"])
+@pytest.mark.parametrize("stuck", [False, True])
+@pytest.mark.parametrize("lost", [False, True], ids=["清单保留", "首次重启前清单丢失"])
+def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_path, monkeypatch, old, new, stuck, lost):
+    """段内时刻不可信：从上一条已封记录（10 秒）到下一段首条（30 秒）都是缺口。报告与盘口库一致，重建清单后也一样。"""
+    from kqr.book.build import main
+
+    root, real = tmp_path / "d", os.replace
+    tape = Tape()
+    opened(tape, 0, markets=(M1,), sub="a")
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    for i, t in enumerate((10, 12, 20, 28, 30, 40), 2):
+        tape.delta(t, i, M1)
+    parts = [tape.rows[:-5], tape.rows[-5:-2], tape.rows[-2:]]
+    strip = lambda rec: {k: v for k, v in rec.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")}  # noqa: E731
+    late = lambda: 10**18  # 积压时段头晚于其中的记录  # noqa: E731
+    with pytest.raises(StoreFailed), SegmentStore(root, environment="synthetic", clock=late) as s:
+        for x in parts[0]:
+            s.append(strip(x))
+        s.seal()
+        promote = s._promote
+        s._promote = lambda path: (path.write_bytes(path.read_bytes().replace(old, new)), promote(path))[1]
+        if stuck:
+            monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(5, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
+        for x in parts[1]:
+            s.append(strip(x))
+        s.seal()
+    monkeypatch.setattr(os, "replace", real)
+    if lost:
+        fresh_manifest(root)
+    with SegmentStore(root, environment="synthetic", clock=late) as s:
+        rest = opened(Tape(), 30, conn="c2", markets=(M1,), sub="a")
+        rest.rows[0]["subscription"]["use_yes_price"] = False
+        rest.delta(40, 2, M1, "c2")
+        for x in rest.rows:
+            s.append(strip(x))
+    for again in range(2):
+        if again:
+            fresh_manifest(root)
+            SegmentStore(root, environment="synthetic").close()
+        (d,) = SegmentReader(root).damaged_spans()
+        assert d["start_ns"] == 10 * S and 30 * S - 1 <= d["end_ns"]
+        r = build(root, plan(40, (M1,)))["quality"]
+        lost = [(c, a, b) for state, c, a, b in seconds(r) if state != "valid"]
+        assert lost[0][:2] == ("damaged_segment", 10) and lost[-1][2] == 30 and all(a[2] == b[1] for a, b in zip(lost, lost[1:]))
+        out = tmp_path / f"book{again}"
+        assert main(["--data-dir", str(root), "--out", str(out)]) == 0
+        book = BookStore(out)
+        assert [book.as_of(("synthetic", "book", M1), t * S + 1000, max_age_ns=None, min_tier="V2").ok for t in (9, 11, 15, 25, 29, 31)] == [True, False, False, False, False, True]
+
+
+def test_g1_109_01_no_report_or_book_when_the_damaged_directory_cannot_be_listed(tmp_path, monkeypatch):
+    """损坏段列不出时不出报告，也不建盘口库，不能当作没有损坏。"""
+    from test_writer import unreadable
+
+    from kqr.book.build import main as build_book
+
+    tape = Tape()
+    opened(tape, 0, markets=(M1,), sub="a")
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        for x in tape.rows:
+            s.append({k: v for k, v in x.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")})
+    wanted = plan(40, (M1,))
+    for nth in range(1, 10):
+        with monkeypatch.context() as m:
+            seen = unreadable(m, root / "damaged", nth)
+            try:
+                build(root, wanted)
+            except StoreFailed:
+                continue
+            assert len(seen) < nth
+            break
+    assert nth > 1
+    unreadable(monkeypatch, root / "damaged", 1)
+    try:
+        code = build_book(["--data-dir", str(root), "--out", str(tmp_path / "book")])
+    except StoreFailed:
+        code = 1
+    assert code != 0 and not (tmp_path / "book").exists()
 
 
 # ---- G1-08 流式判定与全量定义一致 ----
@@ -1144,8 +1229,9 @@ def test_g1_55_original_damaged_after_adoption_never_yields_another_segment(tmp_
             assert [d[:2] for d in s.damages] == [(name, sha256(data))] and s._seq == (4 if sealed else 1)
         assert SegmentReader(root).segments == ([a, b] if sealed else [a]) and (root / "damaged" / name).read_bytes() == data and not list((root / "adopted").iterdir())
     spans = SegmentReader(root).damaged_spans()
-    assert spans == ([] if sealed else [{"name": name, "start_ns": 5, "end_ns": spans[0]["end_ns"]}])
+    assert spans == ([] if sealed else [{"name": name, "start_ns": 1, "end_ns": FOREVER}])
     one_segment(root, 9)
+    spans = SegmentReader(root).damaged_spans()
     restore(backup(root, tmp_path / "bak"), tmp_path / "back")
     assert (tmp_path / "back" / "damaged" / name).read_bytes() == data and SegmentReader(tmp_path / "back").damaged_spans() == spans
     seqs = [r["ingest_seq"] for r in SegmentReader(tmp_path / "back").records()]
@@ -1180,3 +1266,550 @@ def test_g1_55_whole_bad_line_present_at_adoption_still_matches_its_segment(tmp_
     backup(root, tmp_path / "bak")
     SegmentStore(root, environment="synthetic").close()
     assert (root / "adopted" / name).read_bytes() == data and SegmentReader(root).damaged_spans() == []
+
+
+# ---- 收到时刻是否及时（G1-WRITE-03）----
+
+
+class Timed(Tape):
+    """带交易所时刻的增量，以及录制进程自己的记录。"""
+
+    def late(self, t, seq, sent, conn="c1", m="SYN-M1"):
+        body = delta(seq, m)
+        body["msg"]["ts_ms"] = round(sent * 1000)
+        return self.frame(t, body, conn)
+
+    def note(self, t, event, instance="r1", **x):
+        rec = self.add(t, "storage_event", None, event=event, recorder_instance_id=instance, **x)
+        rec["source"] = "recorder"
+        return rec
+
+
+def timely(tape, end, start=0):
+    """[(起, 止, 原因)]，只列一个市场。"""
+    r = quality_report(tape.rows, {"start_ns": int(start * 10**9), "end_ns": int(end * 10**9), "markets": {"SYN-M1": [[int(start * 10**9), int(end * 10**9)]]}})
+    assert r["total"]["unknown_gap_ns"] == 0
+    return [(s["start_ns"] / 1e9, s["end_ns"] / 1e9, s["cause"]) for s in r["markets"]["SYN-M1"]["intervals"]], r["markets"]["SYN-M1"]
+
+
+def begun(conn="c1", t=0, lane="x"):
+    tape = Timed()
+    tape.open(t, conn)
+    tape.rows[-2]["subscription"], tape.rows[-2]["subscription_id"] = {"market_tickers": ["SYN-M1"]}, lane
+    tape.snap(t, 1, "SYN-M1", conn)
+    return tape
+
+
+def test_g1_write_03_continuous_but_late_is_not_valid():
+    """序号全部连续，接收停顿 8 秒：变化发生到收到之间不算有效，两端照旧。"""
+    tape = begun()
+    tape.late(10, 2, 9.9)
+    for i, sent in enumerate((12, 13, 19.5)):  # 20 秒时一起读到
+        tape.late(20, 3 + i, sent)
+    tape.late(30, 6, 26)  # 晚 4 秒，在门槛之内
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "received_late"), (20, 30, None)]
+    assert m["receive_delay"] == [{"subscription_id": "x", "hour_ns": 0, "deltas": 4, "untimed": 0, "unverified": 0, "rejected": 0, "p50_ms": 500, "p95_ms": 8000, "p99_ms": 8000, "max_ms": 8000, "over_5s": 2}]  # 恰在报告结束时收到的不计入本报告
+
+
+def test_late_periods_join_and_never_start_before_the_connection():
+    tape = begun(t=5)
+    tape.late(12, 2, 1)  # 早于连接打开：快照已含此前的变化
+    tape.late(18, 3, 11)
+    tape.late(40, 4, 30)
+    tape.late(41, 5, 20)  # 较早的变化更晚才到，把前一段并进来
+    spans, _ = timely(tape, 41)
+    assert spans == [(0, 5, "not_connected"), (5, 18, "received_late"), (18, 20, None), (20, 41, "received_late")]
+
+
+def test_another_timely_copy_covers_a_late_one():
+    tape = begun()
+    other = begun("c2", lane="y")
+    tape.late(20, 2, 10)
+    other.late(10.1, 2, 10, "c2")
+    other.late(20, 3, 19.9, "c2")
+    tape.delta(21, 3, "SYN-M1")
+    rows = sorted(tape.rows + other.rows, key=lambda r: r["received_at_ns"])
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    spans, m = timely(tape, 20.5)
+    assert [c for *_, c in spans] == [None] * len(spans) and [(x["subscription_id"], x["deltas"], x["over_5s"]) for x in m["receive_delay"]] == [("x", 1, 1), ("y", 2, 0)]
+
+
+def untimed(tape, t, seq, conn="c1"):
+    return tape.frame(t, delta(seq, "SYN-M1"), conn)
+
+
+def test_g1_write_14_a_delta_of_unknown_time_leaves_its_past_unproven():
+    """20 秒收到没有时刻的增量：它可能 12 秒就已发生，也可能更早。收到之后重新可证。"""
+    tape = begun()
+    untimed(tape, 20, 2)
+    tape.late(30, 3, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 20, "received_untimed"), (20, 30, None)] and m["receive_delay"][0]["untimed"] == 1
+
+
+@pytest.mark.parametrize("before,after,expected", [
+    (11, 20, [(0, 11, None), (11, 20, "received_untimed"), (20, 30, None)]),  # 变化按次序送达，不会早于上一次变化
+    (17, 20, [(0, 30, None)]),  # 就算紧接在上一次之后，也没有超过门槛
+    (15, 20, [(0, 30, None)]),  # 恰好 5 秒
+])
+def test_g1_write_14_the_previous_change_bounds_an_unknown_time(before, after, expected):
+    tape = begun()
+    tape.late(before, 2, before)
+    untimed(tape, after, 3)
+    tape.late(30, 4, 29.9)
+    assert timely(tape, 30)[0] == expected
+
+
+@pytest.mark.parametrize("read,ahead_ns,expected", [
+    (20 * 10**9, 5 * 10**9, [(0, 30, None)]),  # 恰好 5 秒
+    (20 * 10**9 - 1, 5 * 10**9 + 1, [(0, 20, "received_untimed"), (20, 30, None)]),  # 多 1 纳秒，取整后看不出
+    (20 * 10**9, 5 * 10**9 + 10**6, [(0, 20, "received_untimed"), (20, 30, None)]),
+])
+@pytest.mark.parametrize("then", [22, 26])
+def test_g1_write_15_future_times_are_judged_in_nanoseconds_and_bound_nothing(read, ahead_ns, expected, then):
+    """收到时刻之后的来源时刻不能抬高其后变化的下界：26 秒收到的无时刻增量，最早可能紧接在 20 秒之后。"""
+    tape = begun()
+    tape.late(20, 2, 0)
+    tape.rows[-1]["received_at_ns"] = read
+    raw = json.loads(tape.rows[-1]["raw"])
+    raw["msg"]["ts_ms"] = (read + ahead_ns) // 10**6
+    tape.rows[-1]["raw"] = json.dumps(raw)
+    untimed(tape, then, 3)
+    tape.late(30, 4, 29.9)
+    if then == 26:
+        expected = [(0, 20, None), (20, 26, "received_untimed"), (26, 30, None)] if expected[0][2] is None else [(0, 26, "received_untimed"), (26, 30, None)]
+    elif expected[0][2]:
+        expected = [(0, 22, "received_untimed"), (22, 30, None)]  # 连接以来没有一次可信的时刻
+    assert [(round(a), round(b), c) for a, b, c in timely(tape, 30)[0]] == expected
+
+
+def test_g1_write_15_a_source_time_that_goes_back_lowers_the_bound():
+    """来源时刻倒退，说明它不能当作单调的下界：以最近一次为准。"""
+    tape = begun()
+    tape.late(12, 2, 12)
+    tape.late(12.5, 3, 9)
+    untimed(tape, 16, 4)
+    tape.late(30, 5, 29.9)
+    assert timely(tape, 30)[0] == [(0, 9, None), (9, 16, "received_untimed"), (16, 30, None)]
+
+
+def test_g1_write_14_a_time_far_in_the_future_proves_nothing():
+    tape = begun()
+    tape.late(20, 2, 26)
+    untimed(tape, 22, 3)
+    tape.late(30, 4, 29.9)
+    assert timely(tape, 30)[0] == [(0, 22, "received_untimed"), (22, 30, None)]
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_g1_write_14_only_a_lane_that_proves_its_timeliness_is_adopted(both):
+    tape = begun()
+    untimed(tape, 20, 2)
+    other = begun("c2", lane="y")
+    untimed(other, 20, 2, "c2") if both else other.late(20, 2, 19.9, "c2")
+    for lane, conn in ((tape, "c1"), (other, "c2")):
+        lane.late(30, 3, 29.9, conn)
+    rest_check(tape, 15.1, 15, [["0.4000", "10.00"]])
+    tape.rows = resequenced(tape.rows + other.rows)
+    spans, m = timely(tape, 30)
+    assert {c for a, b, c in spans if b <= 20} == ({"received_untimed"} if both else {None})
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(not both), "differed": 0, "incomparable": int(both)}
+
+
+@pytest.mark.parametrize("lasted,expected", [(7000, [(0, 22.75, None), (22.75, 30, "receive_stalled"), (30, 40, None)]), (2000, [(0, 40, None)])])
+def test_a_recorded_stall_counts_even_when_the_market_is_quiet(lasted, expected):
+    tape = begun()
+    tape.note(30, "receive_stalled", lasted_ms=lasted)
+    tape.snap(40, 2, "SYN-M1")
+    assert timely(tape, 40)[0] == expected
+
+
+def test_a_backlog_that_caught_up_does_not_count():
+    tape = begun()
+    tape.note(10, "write_backlog", state="started", late_ms=5000)
+    tape.note(25, "write_backlog", state="ended", late_ms=20000)
+    tape.snap(40, 2, "SYN-M1")
+    assert timely(tape, 40)[0] == [(0, 40, None)]
+
+
+def paused(tape, t, state, conn="c1"):
+    return tape.add(t, "ws_event", conn, event="receive_paused", state=state)
+
+
+def test_every_pause_counts_for_the_connection_that_paused():
+    """停读再短也不算有效，只影响停读的那一路；另一路没有停的，采用另一路。"""
+    tape = begun()
+    for a, b in ((10, 10.15), (12, 18)):
+        paused(tape, a, "started")
+        paused(tape, b, "ended")
+    tape.snap(40, 2, "SYN-M1")
+    alone, _ = timely(tape, 40)
+    assert alone == [(0, 10, None), (10, 10.15, "receive_paused"), (10.15, 12, None), (12, 18, "receive_paused"), (18, 40, None)]
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 15 * 10**9, "markets": {"SYN-M1": [[0, 15 * 10**9]]}})
+    assert r["receive_pauses"] == [{"subscription_id": "x", "markets": ["SYN-M1"], "pauses": 2, "paused_ns": 3_150_000_000, "longest_ns": 3 * 10**9}]
+    other = begun("c2", lane="y")
+    other.snap(40, 2, "SYN-M1", "c2")
+    rows = sorted(tape.rows + other.rows, key=lambda r: r["received_at_ns"])
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    assert {c for *_, c in timely(tape, 40)[0]} == {None}
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_pause_without_an_end_lasts_until_the_connection_is_gone(closed):
+    """停读中断开、取消或进程中断：没有终点，到该连接结束；新连接取得快照后照常有效。"""
+    tape = begun()
+    paused(tape, 20, "started")
+    tape.late(25, 2, 24.9)
+    if closed:
+        tape.add(30, "ws_close", "c1", reason="cancelled")
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
+    spans, _ = timely(tape, 80)
+    assert spans[:2] == [(0, 20, None), (20, 25, "receive_paused")] and spans[-2:] == [(60, 70, "awaiting_snapshot"), (70, 80, None)]
+    assert not any(c is None for a, _, c in spans if 20 <= a < 70)
+
+
+def test_a_killed_recorder_with_an_open_backlog_is_not_certified_until_a_new_snapshot():
+    tape = begun()
+    tape.note(20, "write_backlog", state="started", late_ms=5000)
+    tape.late(25, 2, 24.9)  # 已落盘的一部分；其后的队列随进程丢失
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
+    for r in tape.rows:
+        r["recorder_instance_id"] = "r2" if r["received_at_ns"] >= 60 * 10**9 else "r1"
+    assert timely(tape, 80)[0] == [(0, 15, None), (15, 25, "write_backlog_open"), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot"), (70, 80, None)]
+
+
+def test_alarms_still_open_at_the_end_of_the_report_reach_the_end():
+    for add, cause in ((lambda t: paused(t, 20, "started"), "receive_paused"), (lambda t: t.note(20, "write_backlog", state="started", late_ms=0), "write_backlog_open")):
+        tape = begun()
+        add(tape)
+        tape.snap(40, 2, "SYN-M1")
+        assert timely(tape, 40)[0] == [(0, 20, None), (20, 40, cause)]
+
+
+def test_delay_percentiles_are_observed_values_per_subscription_and_hour():
+    tape = begun()
+    for i in range(100):
+        tape.late(10 + i, 2 + i, 10 + i - (i + 1) / 100)  # 晚 10 至 1000 毫秒，各一条
+    tape.late(3600, 102, 3593)
+    untimed(tape, 3601, 103)
+    _, m = timely(tape, 3602)
+    assert m["receive_delay"] == [
+        {"subscription_id": "x", "hour_ns": 0, "deltas": 100, "untimed": 0, "unverified": 0, "rejected": 0, "p50_ms": 500, "p95_ms": 950, "p99_ms": 990, "max_ms": 1000, "over_5s": 0},
+        {"subscription_id": "x", "hour_ns": 3600 * 10**9, "deltas": 2, "untimed": 1, "unverified": 0, "rejected": 0, "p50_ms": 7000, "p95_ms": 7000, "p99_ms": 7000, "max_ms": 7000, "over_5s": 1},
+    ]
+
+
+def test_lost_tail_without_any_alarm_stays_a_gap():
+    """进程被杀时连告警也没有落盘：最后一条已落盘的连续帧之后，到新快照为止都不算有效。"""
+    tape = begun()
+    tape.late(25, 2, 24.9)
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    assert timely(tape, 70)[0][:3] == [(0, 25, None), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot")]
+
+
+def test_a_first_session_that_never_reached_the_disk_is_still_a_gap():
+    """第一次录制的打开记录还没落盘写盘就失败：段内只剩恢复记录。恢复后的首个快照之前全程是缺口，留在分母。"""
+    tape = Timed()
+    tape.note(50, "recovered", "r2", interrupted_at_ns=20 * 10**9, unconfirmed_since_ns=5 * 10**9, reason="x")
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
+    spans, m = timely(tape, 80)
+    assert spans == [(0, 60, "not_connected"), (60, 70, "awaiting_snapshot"), (70, 80, None)] and m["expected_ns"] == 80 * 10**9
+
+
+def test_a_market_missed_while_the_directory_was_skipped_stays_in_the_denominator():
+    """应录名单来自独立的目录采集，不从录制结果推断：跳过目录期间漏掉的新市场全程是缺口。"""
+    tape = begun()
+    tape.note(10, "discovery_skipped", state="started", series="SYN", since_ns=9 * 10**9)
+    tape.late(40, 2, 39.9)
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]], "SYN-NEW": [[10 * 10**9, 40 * 10**9]]}})
+    assert r["markets"]["SYN-NEW"]["lost_ns"] == {"never_subscribed": 30 * 10**9} and r["total"]["expected_ns"] == 70 * 10**9
+
+
+@pytest.mark.parametrize("extra_ns,over", [(0, 0), (1, 1), (10**6, 1)])
+def test_g1_write_11_the_gap_and_the_count_use_one_criterion(extra_ns, over):
+    tape = begun()
+    rec = tape.late(20, 2, 15)
+    rec["received_at_ns"] = 20 * 10**9 + extra_ns
+    tape.late(30, 3, 29.9)
+    spans, m = timely(tape, 30)
+    assert m["receive_delay"][0]["over_5s"] == over == [c for *_, c in spans].count("received_late")
+    assert m["receive_delay"][0]["max_ms"] == 5000 + over
+
+
+def test_deltas_received_while_waiting_for_a_snapshot_count_and_still_expose_lateness():
+    """断号后等快照时收到的增量也计入负载；它若晚到，断号之前那段同样不是当时可见。"""
+    tape = begun()
+    tape.late(15, 2, 14.9)
+    tape.late(20, 4, 12)
+    tape.snap(30, 5, "SYN-M1")
+    spans, m = timely(tape, 30)
+    assert spans[:2] == [(0, 12, None), (12, 15, "received_late")] and [m["receive_delay"][0][k] for k in ("deltas", "unverified")] == [2, 1]
+
+
+def rest_check(tape, at, asked, levels):
+    rec = tape.add(at, "rest_page", None, path="/markets/SYN-M1/orderbook", params={}, requested_at_ns=int(asked * 10**9), raw=json.dumps({"orderbook_fp": {"yes_dollars": levels, "no_dollars": []}}), raw_sha256="0" * 64)
+    rec["source"] = "kalshi_rest"
+
+
+def late_lane(tape):
+    tape.late(20, 2, 12)
+
+
+def paused_lane(tape):
+    paused(tape, 12, "started")
+    paused(tape, 20, "ended")
+
+
+def stalled(tape):
+    tape.note(20, "receive_stalled", lasted_ms=7750)
+
+
+def backlogged(tape):
+    tape.note(20, "write_backlog", state="started", late_ms=8000)
+
+
+@pytest.mark.parametrize("fault,lane_only", [(late_lane, True), (paused_lane, True), (stalled, False), (backlogged, False)])
+@pytest.mark.parametrize("asked,at,usable", [(15, 15.1, False), (8, 9.9, True), (8, 10.5, False)])
+def test_g1_write_10_a_spot_check_never_relies_on_a_late_lane(fault, lane_only, asked, at, usable):
+    """12 至 20 秒没有及时收到。容差窗碰到这段即不下结论；另一路及时的，只采用另一路的结论。"""
+    tape = begun()
+    fault(tape)
+    tape.late(40, 3 if fault is late_lane else 2, 39.9)
+    other = begun("c2", lane="y")
+    other.late(40, 2, 39.9, "c2")
+    rest_check(tape, at, asked, [["0.4000", "10.00"]])
+    tape.rows = resequenced(tape.rows)
+    _, m = timely(tape, 40)
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(usable), "differed": 0, "incomparable": int(not usable)}
+    tape.rows = resequenced(tape.rows + other.rows)
+    _, m = timely(tape, 40)
+    good = usable or lane_only
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(good), "differed": 0, "incomparable": int(not good)}
+
+
+def resequenced(rows):
+    rows = sorted(rows, key=lambda r: r["received_at_ns"])
+    return [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+
+
+def test_g1_write_10_the_timely_lane_decides_even_when_it_differs():
+    tape = begun()
+    late_lane(tape)
+    other = begun("c2", lane="y")
+    other.late(12.1, 2, 12, "c2")
+    for t, seq, lane, conn in ((30, 3, tape, "c1"), (30, 3, other, "c2")):
+        lane.late(t, seq, 29.9, conn)
+    rest_check(tape, 15.1, 15, [["0.4000", "10.00"]])  # 与晚到那一路此刻仍未变化的簿相同，与及时那一路不同
+    tape.rows = resequenced(tape.rows + other.rows)
+    _, m = timely(tape, 30)
+    assert m["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 1, "incomparable": 0}
+
+
+@pytest.mark.parametrize("edge", ["before", "after"])
+def test_g1_write_10_the_window_looks_past_the_edges_of_the_report(edge):
+    """容差窗越出报告时段的部分同样要可信：停读恰在报告开始前结束，或恰在报告结束后开始。"""
+    tape = begun()
+    if edge == "before":
+        paused(tape, 5, "started")
+        paused(tape, 9.5, "ended")
+        rest_check(tape, 10.2, 10.1, [["0.4000", "10.00"]])
+    else:
+        rest_check(tape, 29.9, 29.8, [["0.4000", "10.00"]])
+        paused(tape, 30.5, "started")
+    tape.snap(40, 2, "SYN-M1")
+    _, m = timely(tape, 30, start=10)
+    assert m["snapshot_checks"]["rest"]["incomparable"] == 1
+
+
+def test_g1_write_12_every_delta_is_counted_once_and_quarantined_ones_apart():
+    """正常、负深度而迟到、等待快照、原样重复、同号冲突混合。隔离的不进延迟统计，但它暴露的迟到仍然降级。"""
+    tape = begun()
+    good = [tape.late(5, 2, 4.9)]
+    bad = tape.late(20, 3, 12)
+    body = json.loads(bad["raw"])
+    body["msg"]["delta_fp"] = "-50.00"
+    bad["raw"] = json.dumps(body)
+    bad["raw_sha256"] = sha256(bad["raw"])
+    waiting = [tape.late(21, 4, 20.8)]
+    tape.rows.append({**waiting[0], "received_at_ns": 22 * 10**9, "ingest_seq": len(tape.rows), "raw_ref": f"t:{len(tape.rows)}"})
+    tape.snap(25, 5, "SYN-M1")
+    good += [tape.late(26, 6, 25.7), untimed(tape, 27, 7)]
+    tape.late(30, 8, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans[:2] == [(0, 5, None), (5, 20, "inconsistent_book")] or spans[:2] == [(0, 12, None), (12, 20, "received_late")]
+    assert not any(c is None and b > 12 and a < 25 for a, b, c in spans)
+    d = m["receive_delay"][0]
+    assert (d["deltas"], d["unverified"], d["rejected"], d["untimed"], d["over_5s"], d["max_ms"]) == (len(good) + len(waiting), len(waiting), 1, 1, 0, 300)
+    assert m["frame_anomalies"][0]["duplicates"] == 1
+
+
+@pytest.mark.parametrize("back,expected", [(0, [(0, 40, None)]), (3, [(0, 12, None), (12, 20, "clock_went_back"), (20, 40, None)])])
+def test_a_clock_set_back_makes_the_ambiguous_period_a_gap(back, expected):
+    """20 秒后回拨到 17 秒。真实晚了 7 秒的一条只测得 4 秒，因此缺口还要再往前 5 秒。"""
+    tape = begun()
+    tape.late(20, 2, 19.9)
+    tape.late(20 - back, 3, 13 if back else 19.9)
+    tape.late(40, 4, 39.9)
+    spans, _ = timely(tape, 40)
+    assert spans == expected
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]]}})
+    assert r["clock_setbacks"] == ([{"from_ns": 17 * 10**9, "to_ns": 20 * 10**9, "unusable_from_ns": 12 * 10**9, "evidence_ref": "t:4"}] if back else [])
+    rest_check(tape, 10.2, 10.1, [["0.4000", "10.00"]])
+    tape.rows.insert(3, tape.rows.pop())
+    tape.rows = [{**x, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, x in enumerate(tape.rows)]
+    assert timely(tape, 40)[1]["snapshot_checks"]["rest"] == ({"agreed": 0, "differed": 0, "incomparable": 1} if back else {"agreed": 1, "differed": 0, "incomparable": 0})
+
+
+def test_setbacks_do_not_depend_on_where_the_records_are_split():
+    rng = random.Random(3)
+    for _ in range(300):
+        at, rows = 50, []
+        for i in range(30):
+            at = max(0, at + rng.choice((0, 1, 2, 3, 3, 5, -4, -9)))
+            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "storage_event", "rest_page", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}", **({"requested_at_ns": at - rng.choice((0, 2, 2, -1, -6))} if rng.random() < 0.3 else {})})
+        whole = Setbacks()
+        for x in rows:
+            whole.saw(x)
+        joined, cuts = Setbacks(), sorted(rng.choices(range(31), k=4))
+        for a, b in zip([0, *cuts], [*cuts, 30]):
+            part = Setbacks()
+            for x in rows[a:b]:
+                part.saw(x)
+            joined.then(part)
+        assert joined == whole
+
+
+def earlier_evidence(tape, source):
+    """20 秒的读数不在推送连接里，只在录制进程的告警或随后写入的 REST 页里；其后推送的读数回到 17 秒。"""
+    tape.late(10, 2, 9.9)
+    if source == "告警":
+        tape.note(20, "receive_stalled", lasted_ms=2000)
+    else:
+        rest_check(tape, 20, 19.9, [["0.4000", "11.00"]])
+    tape.late(17, 3, 13)
+    tape.late(30, 4, 29.9)
+
+
+@pytest.mark.parametrize("source", ["告警", "REST"])
+def test_g1_write_13_any_earlier_reading_reveals_a_setback(source):
+    tape = begun()
+    earlier_evidence(tape, source)
+    rest_check(tape, 30.2, 30.1, [["0.4000", "13.00"]])
+    spans, _ = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "clock_went_back"), (20, 30, None)]
+    other = begun("c2", lane="y")
+    for t, seq in ((10.5, 2), (17.5, 3), (30, 4)):
+        other.late(t, seq, t - 0.1, "c2")
+    at = {"c1": tape.rows, "c2": other.rows}
+    rows = at["c1"][:4] + at["c2"][:4] + at["c1"][4:6] + at["c2"][4:5] + at["c1"][6:7] + at["c2"][5:] + at["c1"][7:]
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    assert any(a < 15 < b and c == "clock_went_back" for a, b, c in timely(tape, 30)[0])  # 对各路都成立
+
+
+@pytest.mark.parametrize("source", ["倒置的抽检", "抽检失败"])
+def test_g1_write_13_ordered_readings_reveal_a_setback_no_push_shows(source):
+    """推送的读数本身单调：回拨只见于同一次抽检的请求与收到，或只见于抽检失败的记录。"""
+    tape = begun()
+    tape.late(10, 2, 9.9)
+    if source == "倒置的抽检":
+        rest_check(tape, 17, 20, [["0.4000", "11.00"]])
+        tape.late(17.1, 3, 13)
+    else:
+        tape.late(20, 3, 19.9)
+        tape.add(17, "rest_event", None, event="spot_check_failed", reason="x")
+    tape.late(30, 4, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "clock_went_back"), (20, 30, None)]
+    assert m["snapshot_checks"]["rest"]["agreed"] == m["snapshot_checks"]["rest"]["differed"] == 0
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 16 * 10**9, "markets": {"SYN-M1": [[0, 16 * 10**9]]}})
+    assert [(x["from_ns"], x["to_ns"]) for x in r["clock_setbacks"]] == [(17 * 10**9, 20 * 10**9)]
+
+
+def test_g1_write_13_an_inverted_check_is_incomparable_wherever_it_falls():
+    """请求与收到只差 1 纳秒也说明回拨，窗口不可信。"""
+    tape = begun()
+    rest_check(tape, 20, 20, [["0.4000", "10.00"]])
+    tape.rows[-1]["requested_at_ns"] += 1
+    tape.late(30, 2, 29.9)
+    assert timely(tape, 30)[1]["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 0, "incomparable": 1}
+
+
+@pytest.mark.parametrize("added,expected", [
+    ([(29, 30), (21, 22)], [(21, 22), (29, 30)]),  # 倒序，不相交
+    ([(21, 22), (29, 30)], [(21, 22), (29, 30)]),
+    ([(22, 30), (21, 22)], [(21, 30)]),  # 相接
+    ([(20, 30), (22, 25)], [(20, 30)]),  # 嵌套
+    ([(22, 25), (20, 30)], [(20, 30)]),
+    ([(25, 30), (21, 26)], [(21, 30)]),  # 重叠
+    ([(29, 30), (21, 22), (10, 11), (22, 29)], [(10, 11), (21, 30)]),  # 补上中间，连起两侧
+])
+def test_g1_write_16_spans_are_a_true_union_in_any_order(added, expected):
+    clock, joined = Setbacks(), []
+    for i, (low, high) in enumerate(added):
+        clock._add((low, i, f"t:{i}"), high)
+        join_span(joined, low, high, f"t:{i}")
+    assert [(a, b) for a, b, *_ in clock.spans] == [(a, b) for a, b, _ in joined] == expected
+    assert [ref for *_, ref in clock.spans] == [min((low, i, f"t:{i}") for i, (low, _) in enumerate(added) if a <= low <= b)[2] for a, b in expected]
+
+
+def two_setbacks():
+    """23 秒夹在两次回拨之间：22→21 秒见于延后写入的抽检，30→29 秒见于告警。"""
+    tape = begun()
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    for i, t in enumerate((10, 15, 20, 25), 2):
+        tape.late(t, i, t - 0.1)
+    tape.note(30, "compactor_restarted")
+    rest_check(tape, 21, 22, [["0.4000", "14.00"]])
+    tape.note(29, "compactor_restarted")
+    tape.late(40, 6, 39.9)
+    return tape.rows
+
+
+def test_g1_write_16_two_separate_setbacks_stay_separate_however_the_records_are_split():
+    rows = two_setbacks()
+    whole = Setbacks()
+    for x in rows:
+        whole.saw(x)
+    assert [(a // S, b // S) for a, b, *_ in whole.spans] == [(21, 22), (29, 30)]
+    cut = next(i for i, x in enumerate(rows) if x["kind"] == "rest_page")
+    for parts in ([rows], [rows[:cut], rows[cut:]], *([rows[:i], rows[i:]] for i in range(1, len(rows))), [[x] for x in rows]):
+        joined = Setbacks()
+        for part in parts:
+            one = Setbacks()
+            for x in part:
+                one.saw(x)
+            joined.then(one)
+        assert joined == whole
+    r = quality_report(rows, plan(40, (M1,)))
+    assert [(s["start_ns"] // S, s["end_ns"] // S) for s in r["markets"][M1]["intervals"] if s["state"] != "valid"] == [(16, 22), (24, 30)] and len(r["clock_setbacks"]) == 2
+
+
+def test_g1_write_13_a_page_written_late_is_not_a_setback():
+    """目录页先取时刻、收齐后才写入，读数低于其前的推送是正常的。"""
+    tape = begun()
+    tape.late(20, 2, 19.9)
+    rest_check(tape, 14, 13.9, [["0.4000", "10.00"]])
+    tape.late(30, 3, 29.9)
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 30 * 10**9, "markets": {"SYN-M1": [[0, 30 * 10**9]]}})
+    assert r["clock_setbacks"] == [] and r["total"]["coverage_ppm"] == 1_000_000
+
+
+def test_g1_write_13_a_setback_after_the_report_ends_is_still_listed_when_it_matters():
+    """报告止于 16 秒，回拨的最低读数为 17 秒，但不可用时段从 12 秒起：影响了报告，就要列出。"""
+    tape = begun()
+    earlier_evidence(tape, "告警")
+    for end, listed in ((16, 1), (12, 0)):
+        r = quality_report(tape.rows, {"start_ns": 0, "end_ns": end * 10**9, "markets": {"SYN-M1": [[0, end * 10**9]]}})
+        assert len(r["clock_setbacks"]) == listed and r["markets"]["SYN-M1"]["lost_ns"] == ({"clock_went_back": 4 * 10**9} if listed else {})

@@ -15,6 +15,7 @@ def _decimal(text: str) -> Decimal:
 
 
 DEEPEST = 100  # 对象与数组的嵌套层数上限。此后逐层递归的规范化、比较与摘要在此范围内不会耗尽调用栈
+_DECODER = json.JSONDecoder(parse_float=_decimal)  # json.loads 带参数时每次都新建解码器，占解析的三分之一
 
 
 def loads(text: str | bytes):
@@ -22,7 +23,7 @@ def loads(text: str | bytes):
     指数超限的数值、过深的嵌套、孤立的代理字符（不能编码，也就不能求摘要）。
     """
     try:
-        value = json.loads(text, parse_float=_decimal)
+        value = _DECODER.decode(text) if isinstance(text, str) and text[:1] != "\ufeff" else json.loads(text, parse_float=_decimal)
         if "\\ud" in (text if isinstance(text, str) else text.decode("utf-8", "replace")).lower():
             json.dumps(value, ensure_ascii=False, default=str).encode()
     except (ArithmeticError, RecursionError) as e:
