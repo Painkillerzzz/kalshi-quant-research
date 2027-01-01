@@ -72,15 +72,20 @@ def audit(rows: Iterable[UniverseRow], open_inputs: Callable[[], Opened], snapsh
             yield AuditRow(r.sample.sample_id, snapshot_id, f"{source}.trades", "unproven", "trades_not_certified", method)
 
 
-def audited(rows: Iterable[UniverseRow], audits: Iterable[AuditRow], source: str) -> dict:
-    """一个来源的认证汇总。分母是样本全集；放弃的、没有认证的都单列，不从分母减去。"""
+def audited(rows: Iterable[UniverseRow], audits: Iterable[AuditRow], source: str, *, snapshot_id: str, method: str) -> dict:
+    """一份快照按一种认证方法、对一个来源的汇总。分母是样本全集；放弃的、没有认证的都单列，不从分母减去。
+
+    该来源的行里混有别的快照或方法即报错：它们的有效结论不能补上本批缺的认证。
+    """
     found: dict[str, AuditRow] = {}
     for a in audits:
         if a.source == source:
+            if (a.snapshot_id, a.method) != (snapshot_id, method):
+                raise ValueError(f"认证的快照或认证方法与所要的不同: {a}")
             if a.sample_id in found:
-                raise ValueError("同一样本的认证重复，不同快照须分开汇总")
+                raise ValueError("同一样本的认证重复")
             found[a.sample_id] = a
     rows = in_order(rows)
     picked = [found.get(r.sample.sample_id) for r in rows if r.selected]
     bad = Counter(f"{a.state}:{a.cause}" for a in picked if a and a.state != "valid")
-    return {"samples": len(rows), "excluded": len(rows) - len(picked), "valid": sum(a is not None and a.state == "valid" for a in picked), "not_valid": dict(sorted(bad.items())), "unaudited": picked.count(None)}
+    return {"snapshot_id": snapshot_id, "method": method, "samples": len(rows), "excluded": len(rows) - len(picked), "valid": sum(a is not None and a.state == "valid" for a in picked), "not_valid": dict(sorted(bad.items())), "unaudited": picked.count(None)}

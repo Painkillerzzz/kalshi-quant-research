@@ -57,3 +57,14 @@ def test_compare_exit_code_follows_the_content(tmp_path, capsys):
     assert main(["compare", *sets[:2]]) == 0 and main(["compare", *sets[1:]]) == 1
     with pytest.raises(FileExistsError):
         main(["synthetic", "nba_game", "--out", str(tmp_path / "a")])
+
+
+def test_report_follows_a_given_permission_register(tmp_path, capsys):
+    main(["synthetic", "nba_game", "--out", str(tmp_path / "x")])
+    given = {n: {"local_use": "allowed", "basis": "合成数据"} for n in ("contract", "fixture", "quote", "result")}
+    path, ask = tmp_path / "licenses.json", ["report", str(tmp_path / "x/dataset"), "--licenses", str(tmp_path / "licenses.json")]
+    path.write_text(json.dumps(given))
+    assert main(ask) == 0
+    path.write_text(json.dumps(given | {"quote": {"local_use": "denied"}}))
+    with pytest.raises(PermissionError, match="quote"):
+        main(ask)

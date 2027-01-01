@@ -11,6 +11,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from kqr.data.manifest import License
 from kqr.data.report import coverage
 from kqr.data.store import Dataset, write
 from kqr.data.synthetic import DOMAINS, manifest, opener, world
@@ -27,7 +28,9 @@ def main(argv=None) -> int:
     a.add_argument("--size", type=int, default=6)
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--jobs", type=int, default=1)
-    sub.add_parser("report").add_argument("dataset", type=Path)
+    r = sub.add_parser("report")
+    r.add_argument("dataset", type=Path)
+    r.add_argument("--licenses", type=Path, help="现行许可登记，JSON：来源到各用途状态与依据；非合成数据必填")
     b = sub.add_parser("compare")
     b.add_argument("first", type=Path)
     b.add_argument("second", type=Path)
@@ -40,7 +43,8 @@ def main(argv=None) -> int:
         write(args.out / "dataset", m, w.extractor.features, w.universe, slices)
         out = write_labels(args.out / "labels", w.labels, w.targets) | {"dataset": str(args.out / "dataset")}
     elif args.command == "report":
-        out = coverage(Dataset(args.dataset))
+        now = args.licenses and (lambda: {k: License(**v) for k, v in json.loads(args.licenses.read_text(encoding="utf-8")).items()})
+        out = coverage(Dataset(args.dataset, licenses=now))
     else:
         one, two = ({s.sample.sample_id: s.content_sha256() for s in Dataset(x).slices()} for x in (args.first, args.second))
         out = {"same": sum(two.get(k) == v for k, v in one.items()), "changed": sum(k in two and two[k] != v for k, v in one.items()), "only_first": len(one.keys() - two.keys()), "only_second": len(two.keys() - one.keys())}

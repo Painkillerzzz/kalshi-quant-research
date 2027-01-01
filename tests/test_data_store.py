@@ -16,7 +16,7 @@ import pytest
 
 from kqr.core.canonical import sha256
 from kqr.core.visibility import Fact
-from kqr.data.hindsight import LabelRow
+from kqr.data.hindsight import LabelRow, TargetRow
 from kqr.data.manifest import License
 from kqr.data.store import BATCH, Dataset, DatasetInvalid, read_rows, write, write_predictions, write_rows
 from kqr.data.synthetic import DOMAINS, ENV, H, S, manifest, opener, world
@@ -329,32 +329,122 @@ def test_predictions_are_checked_against_the_stored_slices_when_written(tmp_path
     assert not (tmp_path / "q.parquet").exists()
 
 
+# ---- 快照标识 ----
+
+
+def test_the_snapshot_follows_every_decision_input():
+    """任一条事实、成交或全集内容变化都换快照；只打乱次序、只改事后标签则不变。"""
+    w = WORLDS["btc15m"]
+    of = lambda x: manifest(x, "btc15m").snapshot_id  # noqa: E731
+    same, t, f = of(w), w.trades[3], w.facts[3]
+    swap = lambda rows, i, **kw: (*rows[:i], replace(rows[i], **kw), *rows[i + 1 :])  # noqa: E731
+    trades = [w.trades[:3] + w.trades[4:], *(swap(w.trades, 3, **kw) for kw in (
+        {"trade_id": "x"}, {"yes_price_e4": t.yes_price_e4 + 1}, {"count_e2": t.count_e2 + 1}, {"taker_outcome_side": "no" if t.taker_outcome_side == "yes" else "yes"},
+        {"available_at_ns": t.available_at_ns + 1}, {"trade_time_ms": t.trade_time_ms + 1}, {"evidence_id": "x"}, {"is_block_trade": True}))]  # fmt: skip
+    facts = [w.facts[:3] + w.facts[4:], *(swap(w.facts, 3, **kw) for kw in ({"value": 1}, {"order": (*f.order, 1)}, {"tier": "V2"}, {"available_at_ns": f.available_at_ns + 1}, {"age_from_ns": f.age_from_ns + 1}))]
+    changed = [*(replace(w, trades=x) for x in trades), *(replace(w, facts=x) for x in facts), replace(w, universe=swap(w.universe, 0, group_id="x"))]
+    assert len({same, *map(of, changed)}) == len(changed) + 1
+    mixed = lambda rows: tuple(random.Random(1).sample(rows, len(rows)))  # noqa: E731
+    shuffled = replace(w, facts=mixed(w.facts), trades=mixed(w.trades), universe=mixed(w.universe))
+    assert of(shuffled) == same and contents(build(shuffled.universe, shuffled.open, same)) == contents(build(w.universe, w.open, same))
+    assert of(replace(w, labels=(), targets=())) == same
+
+
+def test_one_visible_trade_changes_the_slice_and_the_snapshot_together():
+    w = WORLDS["btc15m"]
+    before = list(build(w.universe, w.open, manifest(w, "btc15m").snapshot_id))
+    used = next(s for s in before if s.sequences[2].steps)
+    gone = used.sequences[2].steps[-1].stamp.evidence_ids[0]
+    less = replace(w, trades=tuple(t for t in w.trades if t.evidence_id != gone))
+    after = next(s for s in build(less.universe, less.open, manifest(less, "btc15m").snapshot_id) if s.sample == used.sample)
+    assert after.sequences[2] != used.sequences[2] and after.snapshot_id != used.snapshot_id
+
+
+def test_the_cutoff_covers_trades_and_a_trade_is_given_once():
+    w = WORLDS["btc15m"]
+    last = max(f.available_at_ns for f in w.facts) + S
+    late = replace(w, trades=(*w.trades[:-1], replace(w.trades[-1], available_at_ns=last)))
+    assert manifest(late, "btc15m").cutoff_ns == last
+    with pytest.raises(ValueError, match="成交重复"):
+        replace(w, trades=(*w.trades, replace(w.trades[0], count_e2=1))).open()
+
+
 # ---- 许可与证据 ----
 
 
-def test_permission_is_checked_again_on_every_read(tmp_path):
-    w = WORLDS["weather_high"]
-    m = manifest(w, "weather_high")
-    only = License(local_use="allowed", basis="用户确认")
-    m = replace(m, sources=tuple(replace(s, license=only) if s.name == "forecast" else s for s in m.sources))
-    write(tmp_path / "d", m, w.extractor.features, w.universe, build(w.universe, w.open, m.snapshot_id))
-    local, training = Dataset(tmp_path / "d"), Dataset(tmp_path / "d", use="training")
-    names = {x.name for x in (*local.features.features, *local.features.sequences)}
-    free = training.allowed()
-    assert local.allowed() == names and free < names and all("forecast" not in c.source for c in w.extractor.features.features if c.name in free)
-    assert list(local.slices()) and list(training.slices(columns=free))
-    for ask in (lambda: next(training.slices()), lambda: training.get(w.universe[0].sample.sample_id), lambda: next(training.slices(columns=names - free))):
+REFUSED = [License(local_use="denied"), License(), None]  # 收回、改为未知、从登记里删去
+
+
+def register(domain, root):
+    """一份可以随时改动的许可登记，与用它打开的数据集。"""
+    now = {s.name: s.license for s in manifest(WORLDS[domain], domain).sources}
+    return now, Dataset(root / "d", licenses=lambda: now)
+
+
+def change(now, source, to):
+    now.pop(source) if to is None else now.update({source: to})
+
+
+@pytest.mark.parametrize("to", REFUSED)
+def test_a_withdrawn_source_is_refused_by_a_dataset_already_open(tmp_path, to):
+    save(tmp_path / "d", "weather_high")
+    now, d = register("weather_high", tmp_path)
+    names, one = d.allowed(), next(d.slices()).sample.sample_id
+    assert names == {x.name for x in (*d.features.features, *d.features.sequences)} and d.get(one)
+    change(now, "forecast", to)
+    free = d.allowed()
+    assert free < names and all("forecast" not in c.source for c in d.features.features if c.name in free)
+    for ask in (lambda: next(d.slices()), lambda: d.get(one), lambda: next(d.slices(columns=names - free)), lambda: next(d.slices(sample_ids=[one]))):
         with pytest.raises(PermissionError, match="forecast"):
             ask()
-    now = {s.name: s.license for s in m.sources}
-    withdrawn = Dataset(tmp_path / "d", licenses=now | {"forecast": License(local_use="denied")})  # 写入之后许可被收回
-    unlisted = Dataset(tmp_path / "d", licenses={k: v for k, v in now.items() if k != "forecast"})
-    for d in (withdrawn, unlisted):
-        assert d.allowed() == free
-        with pytest.raises(PermissionError):
-            next(d.slices())
+    assert list(d.slices(columns=free))  # 其余各列照常可读
+
+
+@pytest.mark.parametrize("to", REFUSED)
+def test_contract_terms_are_not_given_without_permission_even_with_no_columns(tmp_path, to):
+    """每个切片都带合约条款，所以条款的来源不准许时，空投影也不给。"""
+    save(tmp_path / "d", "weather_high")
+    now, d = register("weather_high", tmp_path)
+    one = next(d.slices(columns=())).sample.sample_id
+    change(now, "contract", to)
+    assert d.allowed() == frozenset()
+    for ask in (lambda: next(d.slices(columns=())), lambda: d.get(one), lambda: next(d.slices(columns=["observed_high"]))):
+        with pytest.raises(PermissionError, match="contract"):
+            ask()
+
+
+def test_a_read_in_progress_stops_after_permission_is_withdrawn(tmp_path, monkeypatch):
+    monkeypatch.setattr("kqr.data.store.BATCH", 4)
+    save(tmp_path / "d", "nba_game")
+    now, d = register("nba_game", tmp_path)
+    reading, got = d.slices(), 0
+    next(reading)
+    change(now, "result", None)
+    with pytest.raises(PermissionError, match="result"):
+        for _ in reading:
+            got += 1
+    assert got < 4 < d.manifest["slices"]
+
+
+def test_each_use_is_permitted_separately(tmp_path):
+    save(tmp_path / "d", "weather_high")
+    now, _ = register("weather_high", tmp_path)
+    now["forecast"] = License(local_use="allowed", basis="用户确认")
+    local, training = (Dataset(tmp_path / "d", use=u, licenses=lambda: now) for u in ("local_use", "training"))
+    assert list(local.slices()) and training.allowed() < local.allowed()
+    with pytest.raises(PermissionError, match="forecast"):
+        next(training.slices())
     with pytest.raises(ValueError, match="用途"):
         Dataset(tmp_path / "d", use="anything")
+
+
+def test_only_synthetic_data_may_rely_on_the_permissions_written_with_it(tmp_path):
+    w = WORLDS["nba_game"]
+    m = replace(manifest(w, "nba_game"), environment="prod")
+    write(tmp_path / "d", m, w.extractor.features, (), ())
+    with pytest.raises(ValueError, match="许可"):
+        Dataset(tmp_path / "d")
+    assert Dataset(tmp_path / "d", licenses=dict).allowed() == frozenset()
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
@@ -393,6 +483,65 @@ def test_inference_never_opens_or_needs_the_labels(tmp_path):
             (tmp_path / "labels").rename(tmp_path / "elsewhere")
         done = subprocess.run([sys.executable, "-c", INFER, str(tmp_path / "dataset"), str(tmp_path / "labels")], env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
+
+
+# ---- 标签的整批写入 ----
+
+
+def corrected(rows):
+    """改了首行的内容而没有另立修订。"""
+    return [*rows, replace(rows[0], observation=1, evidence_ids=("other",), **({"final_value_raw": "-99.0"} if isinstance(rows[0], LabelRow) else {"value_raw": "-99.0"}))]
+
+
+@pytest.mark.parametrize("bad", ["labels", "targets"])
+@pytest.mark.parametrize("fault", [corrected, lambda rows: [*rows, replace(rows[0], evidence_ids=("other",))]])
+def test_labels_are_written_whole_or_not_at_all(tmp_path, bad, fault):
+    """两张表都核对过才写出；任何一张不符都不留下半份，改正后可在原处重写。"""
+    w = WORLDS["weather_high"]
+    good = {"labels": w.labels, "targets": w.targets}
+    with pytest.raises(ValueError, match="修订|主键"):
+        write_labels(tmp_path / "l", **good | {bad: fault(good[bad])})
+    assert list(tmp_path.iterdir()) == []
+    assert write_labels(tmp_path / "l", **good) == {"labels": len(w.labels), "targets": len(w.targets)}
+    with pytest.raises(FileExistsError):
+        write_labels(tmp_path / "l", **good)
+    Vault(tmp_path / "l", w.universe)
+
+
+def test_a_failure_while_writing_the_second_table_leaves_nothing(tmp_path, monkeypatch):
+    import kqr.data.vault as module
+
+    w, real = WORLDS["weather_high"], module.write_rows
+
+    def broken(path, *a):
+        if path.name == "targets.parquet":
+            raise OSError("磁盘已满")
+        return real(path, *a)
+
+    monkeypatch.setattr(module, "write_rows", broken)
+    with pytest.raises(OSError, match="磁盘"):
+        write_labels(tmp_path / "l", w.labels, w.targets)
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    write_labels(tmp_path / "l", w.labels, w.targets)
+
+
+def _write_batch(job):
+    root, seed = job
+    w = world("weather_high", seed=seed)
+    try:
+        write_labels(root, w.labels, w.targets)
+    except FileExistsError:
+        return None
+    return seed
+
+
+def test_concurrent_label_batches_are_never_mixed(tmp_path):
+    with get_context("spawn").Pool(3) as pool:
+        made = [x for x in pool.map(_write_batch, [(tmp_path / "l", n) for n in (1, 2, 3)], chunksize=1) if x]
+    assert len(made) == 1 and [p.name for p in tmp_path.iterdir()] == ["l"]
+    w = world("weather_high", seed=made[0])
+    assert set(read_rows(tmp_path / "l/labels.parquet", LabelRow)) == set(w.labels) and set(read_rows(tmp_path / "l/targets.parquet", TargetRow)) == set(w.targets)
 
 
 @pytest.fixture

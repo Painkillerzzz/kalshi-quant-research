@@ -1,5 +1,7 @@
 """事后质量认证：只标记样本，不改切片、不减分母。重点是录制时钟在两段之间回拨。只用合成数据。"""
 
+from dataclasses import replace
+
 import pytest
 from test_book import M1, TIES, Books, S, store  # noqa: F401
 
@@ -60,6 +62,10 @@ def run(s, rows, trades=False):
     return audit(rows, lambda: (Quotes(trades), {"book": s}), SNAP, METHOD)
 
 
+def summed(rows, audits, source="book"):
+    return audited(rows, audits, source, snapshot_id=SNAP, method=METHOD)
+
+
 def states(rows, audits):
     found = {a.sample_id: (a.state, a.cause) for a in audits if a.source == "book"}
     return [found.get(r.sample.sample_id) for r in rows]
@@ -85,9 +91,9 @@ def test_audits_change_neither_slices_nor_the_denominator(store):  # noqa: F811
     before = [x.content_sha256() for x in build(rows, lambda: (Quotes(), {"book": s}), SNAP)]
     audits = list(run(s, rows))
     assert before == [x.content_sha256() for x in build(rows, lambda: (Quotes(), {"book": s}), SNAP)]
-    out = audited(rows, audits, "book")
-    assert out == {"samples": 4, "excluded": 1, "valid": 2, "not_valid": {"gap:clock_went_back": 1}, "unaudited": 0}
-    assert audited(rows, audits[1:], "book")["unaudited"] == 1  # 没有认证的单列，不当作有效
+    out = summed(rows, audits)
+    assert out == {"snapshot_id": SNAP, "method": METHOD, "samples": 4, "excluded": 1, "valid": 2, "not_valid": {"gap:clock_went_back": 1}, "unaudited": 0}
+    assert summed(rows, audits[1:])["unaudited"] == 1  # 没有认证的单列，不当作有效
 
 
 def test_trades_are_reported_as_unproven(store):  # noqa: F811
@@ -130,5 +136,16 @@ def test_audits_of_another_source_or_twice_are_not_mixed(store):  # noqa: F811
     rows = [row(9)]
     (a,) = run(store(restarted(0)), rows)
     with pytest.raises(ValueError, match="重复"):
-        audited(rows, [a, a], "book")
-    assert audited(rows, [a], "index")["unaudited"] == 1
+        summed(rows, [a, a])
+    assert summed(rows, [a], "index")["unaudited"] == 1
+
+
+@pytest.mark.parametrize("other", [{"snapshot_id": "old"}, {"method": "book-tables/2"}])
+def test_audits_of_another_snapshot_or_method_do_not_fill_in(store, other):  # noqa: F811
+    """样本不重叠时也拒绝：旧快照或另一口径的有效结论不能补上本批缺的认证。"""
+    rows = [row(9), row(11)]
+    a, b = run(store(restarted(0)), rows)
+    with pytest.raises(ValueError, match="快照或认证方法"):
+        summed(rows, [a, replace(b, **other)])
+    out = summed(rows, [a])
+    assert (out["samples"], out["valid"], out["unaudited"]) == (2, 1, 1)

@@ -13,7 +13,7 @@ import json
 import math
 import os
 import shutil
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from itertools import islice
 from pathlib import Path
@@ -178,18 +178,23 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
         }  # fmt: skip
         body = json.loads(json.dumps(body))
         _save(tmp / "manifest.json", body | {"dataset_sha256": text_sha256(body)})
-        try:
-            tmp.rename(root)
-        except OSError:
-            if root.is_dir():  # 写的过程中别处已写成同一目录
-                raise FileExistsError(f"{root} 已存在，不覆盖") from None
-            raise
+        publish(tmp, root)
     except BaseException:
         for p in parts.values():
             p.close()
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+
+
+def publish(tmp: Path, root: Path) -> None:
+    """把写好的目录一次改名到位。写的过程中别处已写成同一目录时报已存在。"""
+    try:
+        tmp.rename(root)
+    except OSError:
+        if root.is_dir():
+            raise FileExistsError(f"{root} 已存在，不覆盖") from None
+        raise
 
 
 def manifest_row(m: Manifest) -> dict:
@@ -226,14 +231,17 @@ def _feature_set(d: dict) -> FeatureSet:
 
 
 class Dataset:
-    """use 为本次读取的用途，每次读取都按它核对所取各列的来源许可，不准许即报 PermissionError。
+    """use 为本次读取的用途，每次读取都按它核对合约条款与所取各列的来源许可，不准许即报 PermissionError。
 
-    licenses 为现行的许可登记，给出时取代写入当时的那份，未列出的来源按未知处理。许可可能在写入之后变化，正式使用须给出。
+    licenses 为取得现行许可登记的函数，每次读取都重新调用，长时间的读取途中也会再核对；登记里没有的来源按未知处理。
+    不给时用写入当时的登记，看不到其后的撤回，所以只限合成数据。
     """
 
-    def __init__(self, root: Path, *, use: str = "local_use", licenses: Mapping[str, License] | None = None):
+    def __init__(self, root: Path, *, use: str = "local_use", licenses: Callable[[], Mapping[str, License]] | None = None):
         if use not in USES:
             raise ValueError(f"没有这种用途: {use}")
+        if licenses is not None and not callable(licenses):
+            raise TypeError("licenses 须为返回现行登记的函数，直接给一份登记看不到其后的撤回")
         self.root, self.use = Path(root), use
         try:
             self.manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
@@ -247,18 +255,28 @@ class Dataset:
             raise DatasetInvalid(f"数据集缺失或不可读：{type(e).__name__}: {e}") from None
         self.features, self.snapshot_id = _feature_set(self.manifest["features"]), self.manifest["snapshot_id"]
         stated = {s["name"]: License(**s["license"]) for s in self.manifest["manifest"]["sources"]}
-        self._licenses = stated if licenses is None else dict(licenses)
+        if licenses is None and self.manifest["manifest"]["environment"] != "synthetic":
+            raise ValueError("读取非合成数据须给出现行许可登记 licenses")
+        self._licenses = licenses or (lambda: stated)
         rows = pq.read_table(self.root / "universe/part-0.parquet").to_pylist()
         self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
 
-    def _refused(self, name: str) -> list[str]:
-        """一列特征或序列的来源中，不准许本次用途的。"""
-        channels = next((q.channels for q in self.features.sequences if q.name == name), None) or [f for f in self.features.features if f.name == name]
-        return sorted({s for c in channels for s in c.source if not self._licenses.get(s, License()).allows(self.use)})
+    def _refused(self, names: Iterable[str]) -> dict[str, list[str]]:
+        """按此刻的登记，合约条款与所列特征、序列中不准许本次用途的，及其来源。"""
+        now = self._licenses()
+        needs = {f.name: f.source for f in self.features.features} | {q.name: [s for c in q.channels for s in c.source] for q in self.features.sequences}
+        needs = {"terms": self.manifest["manifest"]["terms_sources"]} | {n: needs[n] for n in sorted(names)}
+        return {n: bad for n, sources in needs.items() if (bad := sorted({s for s in sources if not now.get(s, License()).allows(self.use)}))}
+
+    def _permit(self, names: Iterable[str]) -> None:
+        if refused := self._refused(names):
+            raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
 
     def allowed(self) -> frozenset[str]:
-        """本次用途可读的特征与序列名。"""
-        return frozenset(x.name for x in (*self.features.features, *self.features.sequences) if not self._refused(x.name))
+        """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
+        names = {x.name for x in (*self.features.features, *self.features.sequences)}
+        refused = self._refused(names)
+        return frozenset() if "terms" in refused else frozenset(names - refused.keys())
 
     def universe(self, *, start_ns=None, end_ns=None, entities=None) -> Iterator[UniverseRow]:
         wanted = None if entities is None else {tuple(e) for e in entities}
@@ -281,8 +299,7 @@ class Dataset:
         names = known if columns is None else set(columns)
         if names - known:
             raise ValueError(f"没有这些列: {sorted(names - known)}")
-        if refused := {n: r for n in sorted(names) if (r := self._refused(n))}:
-            raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
+        self._permit(names)
         asked = None if sample_ids is None else set(sample_ids)
         if asked is not None and asked - self._universe.keys():
             raise KeyError(f"没有这些样本: {sorted(asked - self._universe.keys())[:3]}")
@@ -291,8 +308,11 @@ class Dataset:
             i = r.sample.sample_id
             if r.selected and (asked is None or i in asked) and shard_of(i, count) == index:
                 picked.setdefault(r.sample.decision_time_ns // self.manifest["partition_ns"], set()).add(i)
-        for part in sorted(picked):
-            yield from self._part(part, picked[part], names)
+        found = (s for part in sorted(picked) for s in self._part(part, picked[part], names))
+        for n, s in enumerate(found, 1):
+            yield s
+            if n % BATCH == 0:
+                self._permit(names)
 
     def _part(self, part: int, wanted: set[str], names: set[str]) -> Iterator[Slice]:
         features = [f for f in self.features.features if f.name in names]

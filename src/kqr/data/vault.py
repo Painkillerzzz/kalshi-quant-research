@@ -2,34 +2,54 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from uuid import uuid4
 
 from kqr.data.hindsight import LabelRow, TargetRow, history, known_by
-from kqr.data.store import read_rows, write_rows
+from kqr.data.store import publish, read_rows, write_rows
 from kqr.data.types import UniverseRow
 from kqr.models.interface import Label
 
 
+def _grouped(rows: Iterable, key: Callable) -> dict:
+    """每个市场或目标的全部行，逐组核对修订历史。"""
+    out: dict = {}
+    for r in rows:
+        out.setdefault(key(r), []).append(r)
+    return {k: history(v) for k, v in out.items()}
+
+
+def _by_market(rows: Iterable[LabelRow]) -> dict[tuple[str, str], tuple[LabelRow, ...]]:
+    return _grouped(rows, lambda r: (r.environment, r.ticker))
+
+
+def _by_target(rows: Iterable[TargetRow]) -> dict[tuple, tuple[TargetRow, ...]]:
+    return _grouped(rows, lambda r: (r.environment, r.entity, r.name))
+
+
 def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[TargetRow] = ()) -> dict[str, int]:
-    return {
-        "labels": write_rows(Path(root) / "labels.parquet", LabelRow, labels, lambda r: r.key),
-        "targets": write_rows(Path(root) / "targets.parquet", TargetRow, targets, lambda r: r.key),
-    }
+    """两张表作为一批写出：先核对两表的修订历史，都写好后一次改名到位。任何一步失败都不留下内容，已存在的目录不覆盖。"""
+    root, labels, targets = Path(root), list(labels), list(targets)
+    if root.exists():
+        raise FileExistsError(f"{root} 已存在，不覆盖")
+    _by_market(labels), _by_target(targets)
+    tmp = root.with_name(f".{root.name}.{uuid4().hex}.tmp")
+    try:
+        out = {"labels": write_rows(tmp / "labels.parquet", LabelRow, labels, lambda r: r.key), "targets": write_rows(tmp / "targets.parquet", TargetRow, targets, lambda r: r.key)}
+        publish(tmp, root)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return out
 
 
 class Vault:
     def __init__(self, root: Path, universe: Iterable[UniverseRow]):
         self._samples = {r.sample.sample_id: r for r in universe}
-        self._labels: dict[tuple[str, str], list[LabelRow]] = {}
-        self._targets: dict[tuple, list[TargetRow]] = {}
-        for r in read_rows(Path(root) / "labels.parquet", LabelRow):
-            self._labels.setdefault((r.environment, r.ticker), []).append(r)
-        for r in read_rows(Path(root) / "targets.parquet", TargetRow):
-            self._targets.setdefault((r.environment, r.entity, r.name), []).append(r)
-        for table in (self._labels, self._targets):
-            for k, rows in table.items():
-                table[k] = history(rows)
+        self._labels = _by_market(read_rows(Path(root) / "labels.parquet", LabelRow))
+        self._targets = _by_target(read_rows(Path(root) / "targets.parquet", TargetRow))
 
     def known_at(self, sample_ids: Iterable[str], *, exploratory: bool = False) -> Mapping[str, int | None]:
         out = {}
@@ -45,7 +65,7 @@ class Vault:
         out = {}
         for i in sample_ids:
             s = self._samples[i].sample
-            if r := known_by(self._targets.get((s.environment, s.entity, name), []), known_by_ns, exploratory=exploratory):
+            if r := known_by(self._targets.get((s.environment, s.entity, name), ()), known_by_ns, exploratory=exploratory):
                 out[i] = r
         return out
 
@@ -58,6 +78,6 @@ class Vault:
 
         return ask
 
-    def _of(self, sample_id: str) -> dict[str, list[LabelRow]]:
+    def _of(self, sample_id: str) -> dict[str, tuple[LabelRow, ...]]:
         r = self._samples[sample_id]
-        return {t: self._labels.get((r.sample.environment, t), []) for t in r.tickers}
+        return {t: self._labels.get((r.sample.environment, t), ()) for t in r.tickers}

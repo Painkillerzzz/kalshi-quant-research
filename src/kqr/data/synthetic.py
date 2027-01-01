@@ -24,7 +24,7 @@ START = int(datetime(2030, 1, 7, tzinfo=UTC).timestamp()) * S
 
 @dataclass(frozen=True)
 class World:
-    """一个域的原始事实、应有样本与标签。facts 可以替换后重建，用来检验未来内容不影响先前的切片。"""
+    """一个域的原始事实、应有样本与标签。facts、trades 可以替换后重建，用来检验未来内容不影响先前的切片。"""
 
     extractor: Extractor
     universe: tuple[UniverseRow, ...]
@@ -46,6 +46,8 @@ class Books:
     """盘口取值为空表示自此失效。"""
 
     def __init__(self, table: FactTable, trades: tuple[PublicTrade, ...]):
+        if len({t.trade_id for t in trades}) != len(trades):
+            raise ValueError("成交重复")
         self._table, self._trades = table, sorted(trades, key=lambda t: (t.available_at_ns, t.trade_id))
 
     def as_of(self, entity, decision_time_ns, *, max_age_ns, min_tier="V2") -> Answer:
@@ -64,9 +66,9 @@ def world(domain: str, *, size: int = 6, seed: int = 1) -> World:
 def manifest(w: World, domain: str, *, seed: int = 1, commit: str = "synthetic") -> Manifest:
     times = [r.sample.decision_time_ns for r in w.universe]
     allowed = License(**dict.fromkeys(("collect", "store", "local_use", "training", "external_transfer", "redistribution"), "allowed"), basis="合成数据")
-    sources = tuple(Source(s, allowed, Coverage(deployed=False, collected=False)) for s in sorted(w.extractor.features.sources))
-    facts = text_sha256(sorted([list(map(str, f.entity)), repr(f.order), f.evidence_id, f.available_at_ns, repr(f.value)] for f in w.facts))
-    return Manifest(ENV, commit, min(times), max(times) + 1, sources, (("facts", facts),), max(f.available_at_ns or 0 for f in w.facts), {"samples": w.universe[0].sample.definition},
+    sources = tuple(Source(s, allowed, Coverage(deployed=False, collected=False)) for s in sorted({*w.extractor.features.sources, "contract"}))
+    inputs = tuple((name, text_sha256(sorted(text_sha256(repr(r)) for r in rows))) for name, rows in (("facts", w.facts), ("trades", w.trades), ("universe", w.universe)))  # 每条记录的全部字段，与次序无关
+    return Manifest(ENV, commit, min(times), max(times) + 1, sources, inputs, max(x.available_at_ns or 0 for x in (*w.facts, *w.trades)), {"samples": w.universe[0].sample.definition},
                     w.extractor.features.feature_version, seed, {"domain": domain})  # fmt: skip
 
 
