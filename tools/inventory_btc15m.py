@@ -13,8 +13,8 @@
 comparable 指三个模型可以同样本比较，须同时满足（原因前缀即所属来源，各来源给出最先遇到的一条）：
 - contract：决策时已能看到完整的合约定义与目标价，且规则映射已获批准。登记仍为 proposed，或规则、条款变了而登记里没有的，都是 needs_mapping。
 - book：回看 60 秒的每一秒，都在 30 秒内证明过连续、事后认证通过、买卖两侧都有报价。决策那一秒不合格就写它的原因，否则写最早不合格的一秒的；各原因的秒数在 causes。
-- index：最新可见的整秒不早于 5 秒前；回看 600 秒内没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
-- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的只在历史接口见到，没有当时的收到时刻。
+- index：最新可见的整秒不早于 5 秒前；从那一秒往前数 600 秒，没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
+- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的，结算时刻只在历史接口见到，没有当时的收到时刻；comparable_with_forward_label 是除去它们之后的可比数。盲测时段的市场在建结算表之前剔除，结果不被解析。
 登记中有 proposed 时，另给 exploratory_if_mapped：假设它们都获批准，还缺什么。只供提前发现问题，不进 comparable，也不能用来挑选正式样本。
 逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
 settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
@@ -145,24 +145,29 @@ class Index:
             if len(known) > 1:
                 self.clash[s] = sorted(known.values())[1]
 
-    def at(self, t: int, close: int) -> tuple[dict, str | None]:
-        """(回看窗口的计数, 不可用的原因)。t 与 close 为 Unix 秒。"""
+    def at(self, t: int, close: int) -> tuple[dict, str | None, int]:
+        """(回看窗口的计数, 不可用的原因, 实际用到的各秒中最早的源时刻或收到时刻)。t 与 close 为 Unix 秒。
+
+        波动窗口从最新可见的一秒往前数，所以用到的秒可以早于 t−600。一秒也看不到时按最早可能的算。
+        """
         seen = lambda s: s in self.first and self.first[s] <= t * NS  # noqa: E731
         span = range(t - INDEX_BACK + 1, t + 1)
         visible = {s for s in range(t - INDEX_BACK - INDEX_AGE, t + 1) if seen(s)}
         last = max(visible, default=None)
         inside = [s for s in span if s in visible]
         late = sum(s in self.first for s in span) - len(inside)
-        clash = {s for s in visible if self.clash.get(s, t * NS + 1) <= t * NS}
+        used = [s for s in visible if s >= last - INDEX_BACK] if visible else []
+        since = min((min(s, self.first[s] // NS) for s in used), default=t - INDEX_AGE - INDEX_BACK)
+        clash = {s for s in used if self.clash.get(s, t * NS + 1) <= t * NS}
         n = {"due": INDEX_BACK, "visible": len(inside), "late": late, "never": INDEX_BACK - len(inside) - late, "conflict": len(clash), "age_s": None if last is None else t - last}
         if last is None:
-            return n, "not_yet_available"
+            return n, "not_yet_available", since
         pairs = lambda w: sum(s in visible and s - 1 in visible for s in range(last - w + 1, last + 1))  # noqa: E731
         why = (
             "stale" if t - last > INDEX_AGE else "conflict" if clash else "insufficient_history" if any(pairs(w) < MIN_COVERAGE * w for w in VOLATILITY)
             else "settlement_gap" if any(s not in visible for s in range(close - SETTLE, min(close, last))) else None
         )  # fmt: skip
-        return n, why
+        return n, why, min(since, last - INDEX_BACK)
 
     def window(self, close: int) -> dict:
         due = range(close - SETTLE, close)
@@ -186,6 +191,37 @@ def read_notes(path: Path | None) -> list[tuple[str, int, int, str]]:
 
 
 # ---- 判断 ----
+
+
+def unsealed(records: list[dict], tickers: set[str]) -> list[dict]:
+    """结算表可以处理的记录：只含 tickers 的目录行与生命周期帧。其余市场的结果不交给它，也就不会被解析。
+
+    同一帧号给出过两份内容的，两边都不可信。另一份属于其余市场时，只留帧号与原文摘要，不带合约与结果。
+    """
+    out, others, keys = [], [], set()
+    for rec in records:
+        if rec["kind"] == "rest_page" and rec["path"] in SIDES:
+            try:
+                rows = market_rows(rec["raw"])[0]
+            except PageError:
+                continue
+            if kept := [r for r in rows if r["ticker"] in tickers]:
+                out.append(rec if len(kept) == len(rows) else {**rec, "raw": json.dumps({"markets": kept, "cursor": ""}, default=str)})
+        elif rec["kind"] == "ws_frame":
+            try:
+                message = loads(rec["raw"])
+                body = message["msg"] if message["type"] == "market_lifecycle_v2" else {}
+                ticker = body.get("market_ticker")
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+            key = rec["connection_instance_id"], str(message.get("sid")), str(message.get("seq"))
+            if isinstance(ticker, str) and ticker in tickers:
+                out.append(rec)
+                keys.add(key)
+            elif isinstance(ticker, str):
+                bare = {k: message.get(k) for k in ("type", "sid", "seq", "sending_ts_ms")}
+                others.append((key, {**rec, "raw": json.dumps({**bare, "msg": {"market_ticker": ""}})}))
+    return [*out, *(rec for key, rec in others if key in keys)]
 
 
 def contract_at(table: ContractTable, environment: str, ticker: str, t: int, close: int) -> str | None:
@@ -239,9 +275,12 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
         raise ValueError("读取期间回补目录有变化")
     quiet, slots, closes = paused(first, last), [], range(first + QUARTER, last + 1, QUARTER)
     only = {q: names[0] for q in closes if len(names := sorted(listed.get(q, ()))) == 1 and not any(names[0] in others for other, others in listed.items() if other != q)}
-    # 与写标签库用同一套判断。制度标识与假定延迟不影响现状，这里不写库，也不带出结果。
-    rows, unfit = label_rows(SettlementTable(kept), kept, environment, [t for q, t in only.items() if not SEALED[0] < q <= SEALED[1]], regime="inventory", assumed_delay_ns=0)
-    labels = {t: tuple(group) for t, group in groupby(rows, key=lambda r: r.ticker)}
+    # 与写标签库用同一套判断。制度标识与假定延迟不影响现状，这里不写库，也不带出结果。盲区与归属不明的市场先剔除，再建结算表。
+    labels, unfit = {}, {}
+    if asked := [t for q, t in only.items() if not SEALED[0] < q <= SEALED[1]]:
+        settling = unsealed(kept, set(asked))
+        rows, unfit = label_rows(SettlementTable(settling), settling, environment, asked, regime="inventory", assumed_delay_ns=0)
+        labels = {t: tuple(group) for t, group in groupby(rows, key=lambda r: r.ticker)}
     for close in closes:
         names, ticker = sorted(listed.get(close, ())), only.get(close)
         state = "listed" if ticker else "ambiguous" if names else "unobserved"
@@ -252,8 +291,10 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
         points = []
         for left in LEFT:
             t, why, flags, p = close - left, {}, [], {"left_s": left, "book": None, "index": None, "trades": "not_checked"}
+            # 登记的时段按收到时刻给出。盘口回看的第一秒可以依据 BOOK_AGE 秒前的证明，一律按最早可能的算。
+            since = {"book": t - BOOK_BACK + 1 - BOOK_AGE, "index": t}
             if index:
-                p["index"], why["index"] = index.at(t, close)
+                p["index"], why["index"], since["index"] = index.at(t, close)
             else:
                 why["index"] = "not_checked"
             if ticker:
@@ -263,8 +304,8 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
                     p["book"], why["book"] = book_at(store, environment, ticker, t)
                 else:
                     why["book"] = "not_checked"
-                for source, back in (("book", BOOK_BACK), ("index", INDEX_BACK)):
-                    effects = touched(notes, source, t - back, t)
+                for source, start in since.items():
+                    effects = touched(notes, source, start, t)
                     if "unusable" in effects and why[source] != "not_checked":
                         why[source] = "receive_time_unusable"
                     flags += [f"{source}:receive_time_upper_bound"] * ("upper_bound" in effects)
@@ -303,7 +344,7 @@ def summarised(slots: list[dict]) -> dict:
     return {
         "slots": {"planned": len(slots), **{k: states[k] for k in ("listed", "unobserved", "ambiguous")}, "in_maintenance": sum(s["in_maintenance"] for s in slots)},
         "labels": dict(Counter(s["label"]["state"] for s in slots if s["label"]["state"])),
-        "samples": {"planned": len(points), "comparable": sum(not p["missing"] for _, p in points)},
+        "samples": {"planned": len(points), "comparable": sum(not p["missing"] for _, p in points), "comparable_with_forward_label": sum(not p["missing"] and s["label"]["tier"] != "V3" for s, p in points)},
         "first_missing": first(p["missing"] for _, p in points),  # 每个样本只计一次，与 comparable 合计等于分母
         "exploratory_if_mapped": {"comparable": sum(not x for x in supposed), "first_missing": first(supposed)} if supposed else None,
         "flags": dict(Counter(f for _, p in points for f in p["flags"])),

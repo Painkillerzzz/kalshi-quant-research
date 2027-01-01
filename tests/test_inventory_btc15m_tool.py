@@ -14,6 +14,7 @@ from test_contracts import AVERAGE, GRID, TERMS, approve, series_body
 from test_rules import btc
 
 from kqr.book.build import write_books
+from kqr.catalog import settlements
 from kqr.catalog.rules import template
 from kqr.external.cfbench import HISTORY_PATH
 from kqr.ingest.segments import SegmentStore
@@ -48,6 +49,7 @@ class World:
     def __init__(self, root):
         self.root, self.env = root, "synthetic"
         self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
+        self.frames = []  # (收到时刻, 合约, 事件, 其他字段)，序号默认依次递增
         self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
         self.wrong = {}  # 源时刻 → 另一份不同的数值
         self.book_gap, self.book_late, self.one_sided = (), (), ()
@@ -63,6 +65,9 @@ class World:
             page(OPEN - 898, "/events", {"events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC"}], "cursor": ""})
             for at, path, *rows in self.pages:
                 page(at, path, {"markets": rows, "cursor": ""}, series_ticker="SYNBTC")
+            for n, (at, ticker, event, kw) in enumerate(self.frames, 1):
+                msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": kw.get("seq", n), "sending_ts_ms": at * 1000, "msg": {"market_ticker": ticker, "event_type": event, **{k: v for k, v in kw.items() if k != "seq"}}}
+                s.append({"source": "kalshi_ws", "connection_instance_id": "c", "kind": "ws_frame", "received_at_ns": at * S, "raw": json.dumps(msg)})
         return d
 
     def books(self):
@@ -128,7 +133,7 @@ def test_a_complete_contract_is_usable_at_every_point_and_unlisted_quarters_stay
     summary, detail = take()
     assert missing(detail) == {n: [] for n in LEFT}
     assert summary["slots"] == {"planned": 3, "listed": 1, "unobserved": 2, "ambiguous": 0, "in_maintenance": 0}
-    assert summary["samples"] == {"planned": 21, "comparable": 7}
+    assert summary["samples"] == {"planned": 21, "comparable": 7, "comparable_with_forward_label": 7}
     assert summary["by_left"]["840"] == {"planned": 3, "comparable": 1, "missing": {"contract:unobserved_listing": 2}}
     c = slot(detail)
     assert c["label"] == {"state": "usable", "tier": "V1"} and c["settlement_window"]["live"] == {"missing": 0, "after_close": 0, "conflict": 0, "max_delay_ms": 300}
@@ -145,7 +150,7 @@ def test_an_unapproved_rule_mapping_leaves_nothing_comparable(world, take, monke
     world.pages[1] = (OPEN + 400, "/markets", row(updated_time=iso(OPEN + 399)))
     summary, detail = take()
     assert missing(detail) == {n: ["contract:needs_mapping"] for n in LEFT}
-    assert summary["rule_mapping"] == {"proposed": 1} and summary["samples"] == {"planned": 21, "comparable": 0}
+    assert summary["rule_mapping"] == {"proposed": 1} and summary["samples"] == {"planned": 21, "comparable": 0, "comparable_with_forward_label": 0}
     assert all(g["comparable"] == 0 for k in ("by_left", "by_close_hour") for g in summary[k].values())
     assert {p["left_s"]: p["exploratory_if_mapped"]["missing"] for p in slot(detail)["points"]} == {n: ["contract:strike_pending"] if n >= 600 else [] for n in LEFT}
     assert summary["exploratory_if_mapped"] == {"comparable": 5, "first_missing": {"contract:strike_pending": 2, "contract:unobserved_listing": 14}}
@@ -252,6 +257,49 @@ def test_registered_intervals_with_unusable_receive_times_are_named(take):
     assert summary["flags"] == {"index:receive_time_upper_bound": 1}
 
 
+@pytest.mark.parametrize("effect", ["unusable", "upper_bound"])
+@pytest.mark.parametrize("age", [0, 1, 5])
+@pytest.mark.parametrize("status", ["mapped", "proposed"])
+def test_an_interval_is_checked_against_the_seconds_actually_used(world, take, monkeypatch, age, effect, status):
+    """波动窗口从最新可见的一秒往前数 600 秒，不从决策时刻数。首秒碰到即算，再早一秒不算。"""
+    monkeypatch.setattr(tool, "APPROVALS", tuple(replace(a, status=status) for a in tool.APPROVALS))
+    t = CLOSE - 300
+    world.seconds = {s: 0 for s in world.seconds if not t - age < s <= t}
+    for start, hit in ((t - age - 600, True), (t - age - 601, False)):
+        world.root = world.root / str(hit)
+        world.root.mkdir()
+        summary, detail = take(notes=[{"source": "index", "from": iso(start), "to": iso(start + 1), "effect": effect, "why": "disk"}])
+        p = next(p for p in slot(detail)["points"] if p["left_s"] == 300)
+        why = ["index:receive_time_unusable"] * (hit and effect == "unusable")
+        told = p["missing"] if status == "mapped" else p["exploratory_if_mapped"]["missing"]
+        assert p["index"]["age_s"] == age and told == why and p["flags"] == ["index:receive_time_upper_bound"] * (hit and effect == "upper_bound")
+        assert p["missing"] == ["contract:needs_mapping"] * (status == "proposed") + why
+        group = summary["by_left"]["300"]
+        assert group["planned"] == 3 and group["comparable"] == (status == "mapped" and not why) and group["missing"].get("index:receive_time_unusable", 0) == len(why)
+        assert summary["samples"]["planned"] == 21 and (status == "mapped" or summary["exploratory_if_mapped"]["first_missing"].get("index:receive_time_unusable", 0) >= len(why))
+
+
+def test_a_second_received_before_its_source_time_is_still_covered(world, take):
+    """两边时钟不齐时，收到时刻可以早于源时间。"""
+    world.seconds[CLOSE - 900] = -1.5
+    notes = [{"source": "index", "from": iso(CLOSE - 902), "to": iso(CLOSE - 901), "effect": "unusable", "why": "disk"}]
+    assert missing(take(notes=notes)[1])[300] == ["index:receive_time_unusable"]
+
+
+def test_a_conflict_before_the_seconds_actually_used_does_not_count(world, take):
+    world.wrong = {CLOSE - 902: "60001.00"}  # 最新可见为 t−1，用到 t−601
+    assert missing(take()[1])[300] == []
+
+
+def test_a_book_interval_reaches_back_to_the_oldest_proof_a_look_back_may_rest_on(world, take):
+    """回看的第一秒可以依据 30 秒前的证明。"""
+    for start, hit in ((CLOSE - 389, True), (CLOSE - 390, False)):
+        world.root = world.root / str(hit)
+        world.root.mkdir()
+        got = missing(take(notes=[{"source": "book", "from": iso(start), "to": iso(start + 1), "effect": "unusable", "why": "disk"}])[1])
+        assert got[300] == ["book:receive_time_unusable"] * hit
+
+
 def test_every_reason_is_listed_and_a_partition_keeps_one_each(world, take):
     world.levels, world.pages = {"yes": [["0.4000", "10.00"]]}, world.pages[:1]
     summary, detail = take()
@@ -297,14 +345,81 @@ def test_the_label_state_is_the_one_the_label_store_would_give(world, take, forw
     assert sum(g["comparable"] for g in summary["by_close_hour"].values()) == 7 * usable and summary["first_missing"].get(f"label:{state}", 0) == 7 * (not usable)
 
 
-def test_sealed_quarters_report_recording_only_and_never_ask_for_the_result(world, take, monkeypatch):
+def test_samples_whose_label_has_only_backfill_are_counted_apart(world, take):
+    world.pages[1:] = [(CLOSE + 60, "/markets", settled_row(settlement_ts=None)), (CLOSE + 7200, "/historical/markets", settled_row())]
+    assert take()[0]["samples"] == {"planned": 21, "comparable": 7, "comparable_with_forward_label": 0}
+    world.root = world.root / "forward"
+    world.root.mkdir()
+    world.pages.pop()
+    world.pages[1] = (CLOSE + 60, "/markets", settled_row())
+    assert take()[0]["samples"]["comparable_with_forward_label"] == 7
+
+
+@pytest.fixture
+def parsed(monkeypatch):
+    """结算解析入口实际收到的内容。"""
+    got = {"tables": 0, "raws": [], "pages": [], "results": []}
+    init, page, result = settlements.SettlementTable.__init__, settlements._from_page, settlements._result
+
+    def table(self, records):
+        records = list(records)
+        got["tables"] += 1
+        got["raws"] += [r["raw"] for r in records]
+        init(self, records)
+
+    monkeypatch.setattr(settlements.SettlementTable, "__init__", table)
+    monkeypatch.setattr(settlements, "_from_page", lambda rec, row, live: (got["pages"].append(row["ticker"]), page(rec, row, live))[1])
+    monkeypatch.setattr(settlements, "_result", lambda *a: (got["results"].append(a), result(*a))[1])
+    return got
+
+
+def other(close, **kw):
+    """另一刻钟的合约。"""
+    name = f"SYNBTC-Q{close - CLOSE:+d}"
+    return {"ticker": f"{name}-00", "event_ticker": name, "open_time": iso(close - 900), "close_time": iso(close), **kw}
+
+
+SECRET = {"result": "scalar", "settlement_value_dollars": "0.1357", "expiration_value": "61357.13"}
+
+
+def test_a_range_that_is_all_sealed_reports_recording_only_and_builds_no_settlement_table(world, take, parsed, monkeypatch):
     monkeypatch.setattr(tool, "SEALED", (CLOSE - 900, CLOSE))
-    ask = tool.label_rows
-    monkeypatch.setattr(tool, "label_rows", lambda table, records, env, tickers, **kw: ask(table, records, env, tickers, **kw) if not list(tickers) else pytest.fail("盲测段不得查询结算"))
-    summary, detail = take()
+    summary, detail = take(last=CLOSE)
     c = slot(detail)
     assert c["label"] == {"state": "sealed", "tier": None} and set(map(tuple, missing(detail).values())) == {("label:sealed",)}
-    assert c["settlement_window"]["live"]["missing"] == 0 and summary["samples"]["comparable"] == 0
+    assert c["settlement_window"]["live"]["missing"] == 0 and summary["samples"]["comparable"] == 0 and summary["slots"]["planned"] == 2
+    assert parsed == {"tables": 0, "raws": [], "pages": [], "results": []}
+
+
+def test_sealed_results_are_removed_before_settlements_are_parsed(world, take, parsed, monkeypatch):
+    """盲区为 (起, 止]：收盘恰在起点的不算，恰在终点的算。同一页、同一连接里混有两边的市场。"""
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    sealed, after = other(CLOSE + 900), other(CLOSE + 1800)
+    world.pages[1:] = [(CLOSE + 2000, "/markets", settled_row(), settled_row(**sealed, **SECRET), settled_row(**after)), (CLOSE + 7200, "/historical/markets", settled_row(**sealed, **SECRET), settled_row())]
+    done = {"result": "yes", "settlement_value": "1.0000"}
+    world.frames = [(CLOSE + 1900, MARKET, "determined", done), (CLOSE + 1901, sealed["ticker"], "determined", {"result": "scalar", "settlement_value": "0.1357"}), (CLOSE + 1902, sealed["ticker"], "settled", {"settled_ts": CLOSE + 1357}), (CLOSE + 1903, after["ticker"], "determined", done)]
+    summary, detail = take(last=CLOSE + 1800)
+    assert [slot(detail, q)["label"] for q in (CLOSE, CLOSE + 900, CLOSE + 1800)] == [{"state": "usable", "tier": "V1"}, {"state": "sealed", "tier": None}, {"state": "usable", "tier": "V1"}]
+    assert all("label:sealed" in p["missing"] for p in slot(detail, CLOSE + 900)["points"]) and summary["samples"]["planned"] == 28
+    assert parsed["tables"] == 1 and set(parsed["pages"]) == {MARKET, after["ticker"]} and set(parsed["results"]) == {("yes", "1.0000")}
+    assert not [r for r in parsed["raws"] if sealed["ticker"] in r or "1357" in r]
+
+
+def test_a_market_claiming_both_a_sealed_and_an_open_quarter_is_not_parsed(world, take, parsed, monkeypatch):
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    world.pages[1:] = [(CLOSE + 1000, "/markets", settled_row(**SECRET, close_time=iso(CLOSE + 900)))]
+    _, detail = take(last=CLOSE + 1800)
+    assert slot(detail)["state"] == slot(detail, CLOSE + 900)["state"] == "ambiguous" and parsed["tables"] == 0
+
+
+def test_a_frame_replaced_by_sealed_content_still_makes_the_open_market_a_conflict(world, take, parsed, monkeypatch):
+    """同一帧号先后给出两份内容，一份属盲区。非盲区的那份照样不可信，盲区的结果仍不传入。"""
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    sealed = other(CLOSE + 900)
+    world.pages[1:] = [(CLOSE + 1000, "/markets", row(**sealed))]
+    world.frames = [(CLOSE + 50, MARKET, "determined", {"seq": 1, "result": "yes", "settlement_value": "1.0000"}), (CLOSE + 51, sealed["ticker"], "determined", {"seq": 1, "result": "scalar", "settlement_value": "0.1357"})]
+    _, detail = take()
+    assert slot(detail)["label"]["state"] == "conflict" and not [r for r in parsed["raws"] if sealed["ticker"] in r or "1357" in r]
 
 
 def test_output_has_no_prices_index_values_or_results(take, world):
