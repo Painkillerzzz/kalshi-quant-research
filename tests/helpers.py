@@ -31,6 +31,7 @@ def btc15m_samples_read_once():
             kept[key] = tuple(read(d))
         return list(kept[key])
 
+    samples.uncached = read
     develop.samples = samples
     try:
         yield
