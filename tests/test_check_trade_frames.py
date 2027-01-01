@@ -72,4 +72,10 @@ def test_a_degraded_channel_or_a_silent_lane_is_not_a_pass(check):
 
 def test_unusable_input_is_refused(check, tmp_path):
     assert tool.main(["--market-dir", str(tmp_path / "none")]) == 1
-    assert check(good(), before=lambda root: next((root / "sealed").iterdir()).write_bytes(b"x"))[0] == 1
+
+    def spoil(root):
+        (path,) = (root / "sealed").iterdir()
+        path.chmod(0o600)
+        path.write_bytes(b"x")
+
+    assert check(good(), before=spoil)[0] == 1
