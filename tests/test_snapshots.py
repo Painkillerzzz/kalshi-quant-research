@@ -201,7 +201,7 @@ BAD_LEVELS = [("maybe", "0.4000", "1.00"), (None, "0.4000", "1.00"), ([], "0.400
 
 
 def raw_delta(tape, t, seq, side, price, count, m=M1):
-    return tape.frame(t, {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {"market_ticker": m, "side": side, "price_dollars": price, "delta_fp": count}})
+    return tape.frame(t, {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {"market_ticker": m, "side": side, "price_dollars": price, "delta_fp": count, "ts_ms": int(t * 1000)}})
 
 
 def live(tape, end, m=M1):
@@ -386,7 +386,7 @@ def test_b4_conflated_subscription_is_not_compared():
     tape.snap(20, 3, M1, yes=(("0.4000", "12.00"),))
     tape.delta(40, 4, M1)
     r = report(tape, 40)
-    assert seconds(r) == [("valid", None, 0, 40)] and r["snapshot_differences"] == []
+    assert r["snapshot_differences"] == [] and r["markets"][M1]["lost_ns"] == {"received_untimed": 40 * S}  # 聚合增量只给最后一次变化的时刻，不能证明及时
 
 
 # ---- REST 抽检 ----
