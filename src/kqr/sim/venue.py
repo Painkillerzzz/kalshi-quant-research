@@ -12,7 +12,7 @@ from kqr.book.types import Book, Level, PublicTrade
 from kqr.ledger.types import CancelRequested, Fill, Intent, OrderClosed
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.sim.evidence import Grade
-from kqr.sim.taker import Consumed, FillModel, InvalidBook, Match, Order, PriceGrid, check_book, match
+from kqr.sim.taker import Consumed, FillModel, InvalidBook, Match, Order, PriceGrid, check_book, check_grid, match
 
 ORDER_ENVIRONMENTS = ("replay", "paper", "synthetic")
 NO_FILL = (0, 0)
@@ -163,6 +163,8 @@ class SimVenue:
         if not (isinstance(data_environment, str) and data_environment and isinstance(model, FillModel)):
             raise ValueError("缺少数据环境或成交假设")
         self._env, self._rules, self._grade, self._model = data_environment, rules, grade, model
+        self.rule_source = None
+        """规则的来源，只由 from_contracts 写入。回放入口从中取变更事件；为空的运行不得收入正式样本。"""
         self._gtc, self._max_age = gtc, max_snapshot_age_ns
         self.config: Mapping = asdict(model) | {
             "gtc": gtc, "max_snapshot_age_ns": max_snapshot_age_ns, "data_environment": data_environment}
@@ -174,7 +176,21 @@ class SimVenue:
         self._now = None
         self._deadlines: list[tuple[int, str]] = []  # 堆；与该市场 due_ns 不符的已失效，遇到再丢弃
 
+    @classmethod
+    def from_contracts(cls, source, grade: Callable[[str, int], Grade], **options) -> "SimVenue":
+        """规则与降级后的等级都取自 source（`kqr.sim.contracts.ExchangeRules`），并记住它，使撮合与变更事件不会各用一份。"""
+        venue = cls(data_environment=source.environment, rules=source.rules, grade=source.graded(grade), **options)
+        venue.rule_source = source
+        return venue
+
     # 查询
+
+    def untradable(self, ticker: str, at_ns: int) -> str | None:
+        """以目前已应用的事件为准，此刻到达的任何委托都不能成交的原因，可能成交时为空。与成交用同一套判断，不改变状态；委托本身的问题不在此列。"""
+        market, rules, grade = self._markets.get(ticker) or _Market(), self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
+        if rules is None and self.rule_source is not None:
+            return self.rule_source.unusable(ticker, at_ns) or "unknown_market"
+        return self._shut(market, rules, at_ns) or ("evidence_below_b" if grade < Grade.B else self._book_problem(market, rules, grade, at_ns))
 
     def record(self, intent_id: str) -> OrderRecord | None:
         """查单，用于丢失回报后的核对与归因。"""
@@ -345,12 +361,8 @@ class SimVenue:
 
     def _evaluate(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> _Outcome:
         nothing = Match((), 0, intent.count_e2)
-        refusal = (
-            "unknown_market" if rules is None
-            else "market_closed" if market.status is Kind.MARKET_CLOSE or at_ns >= rules.close_ns
-            else "market_not_open" if at_ns < rules.open_ns
-            else "market_halted" if market.status is Kind.MARKET_HALT
-            else "expired" if at_ns > intent.valid_until_ns
+        refusal = self._shut(market, rules, at_ns) or (
+            "expired" if at_ns > intent.valid_until_ns
             else "invalid_price" if not rules.grid.contains(intent.limit_yes_e4)
             else "invalid_count" if intent.count_e2 % rules.count_step_e2
             else "gtc_disabled" if intent.tif == "gtc" and self._gtc == "reject"
@@ -358,23 +370,33 @@ class SimVenue:
             else None)
         if refusal:
             return _Outcome(grade, nothing, refusal, refused=True)
-        if problem := self._book_problem(market, grade, at_ns):
+        if problem := self._book_problem(market, rules, grade, at_ns):
             return _Outcome(grade, nothing, problem)
         order = Order(intent.outcome_side, intent.limit_yes_e4, intent.count_e2, intent.tif)
         barrier = market.barrier(order.side)
-        try:
-            result = match(order, market.book.bids, market.book.asks, market.consumed, rules.grid, rules.count_step_e2,
-                           self._model, barrier)
-        except InvalidBook as e:
-            return _Outcome(grade, nothing, e.cause)
+        result = match(order, market.book.bids, market.book.asks, market.consumed, rules.grid, rules.count_step_e2, self._model, barrier)
         crosses = barrier is not None and (barrier <= order.limit_yes_e4 if order.side == "yes" else barrier >= order.limit_yes_e4)
         return _Outcome(grade, result, "self_trade_prevented" if crosses and result.unfilled_e2 else None)
 
-    def _book_problem(self, market: _Market, grade: Grade, at_ns: int) -> str | None:
+    @staticmethod
+    def _shut(market: _Market, rules: MarketRules | None, at_ns: int) -> str | None:
+        """市场此刻不接受任何委托的原因。"""
+        return ("unknown_market" if rules is None
+                else "market_closed" if market.status is Kind.MARKET_CLOSE or at_ns >= rules.close_ns
+                else "market_not_open" if at_ns < rules.open_ns
+                else "market_halted" if market.status is Kind.MARKET_HALT
+                else None)
+
+    def _book_problem(self, market: _Market, rules: MarketRules, grade: Grade, at_ns: int) -> str | None:
+        """整份盘口不可用于撮合的原因，与委托无关。每次按当时的网格重判，只有规则改变时也不会沿用旧结论。"""
         if market.invalid:
             return market.invalid
         if grade is Grade.B and self._max_age is not None and at_ns - market.book_at_ns > self._max_age:
             return "book_stale"
+        try:
+            check_grid(market.book.bids, market.book.asks, rules.grid)
+        except InvalidBook as e:
+            return e.cause
         return None
 
     def _score(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> tuple[int, int]:

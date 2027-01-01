@@ -59,6 +59,8 @@ def piece(i, *, gap=100, venue="a", opened=True, steps=None, env="synthetic", fe
 class Memory:
     """DataAccess 中本模块用到的部分。"""
 
+    use = "training"  # 合成数据
+
     features: FeatureSet
     rows: tuple[Slice, ...]
     snapshot_id: str = "snap"

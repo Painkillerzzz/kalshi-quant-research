@@ -1,6 +1,7 @@
 """只读 REST 客户端与分页。只有 get，不跟随重定向，主机写在代码里。"""
 
 import http.client
+import math
 import random
 import re
 import ssl
@@ -22,7 +23,7 @@ _T = r"[A-Za-z0-9_.-]+"
 # read 权限也能读到余额、仓位与订单，所以除主机外还限制路径。响应会落盘，此处只放公开数据。
 PUBLIC_PATHS = re.compile(
     rf"/exchange/(status|schedule)|/series(/fee_changes|/{_T})?|/events(/fee_changes|/{_T})?|/markets(/trades|/{_T}|/{_T}/orderbook)?"
-    rf"|/series/{_T}/markets/{_T}/candlesticks|/historical/(cutoff|markets|trades)|/historical/markets/{_T}(/candlesticks)?"
+    rf"|/series/{_T}/markets/{_T}/candlesticks|/historical/(cutoff|markets|trades)|/historical/markets/{_T}(/candlesticks)?|/milestones"
 )
 KEYS_PATH = "/api_keys"  # 响应含账户信息，只供启动时判定权限，不返回给调用方，也不落盘
 
@@ -32,9 +33,25 @@ class RequestRefused(RuntimeError):
 
 
 class RequestFailed(RuntimeError):
-    def __init__(self, message: str, status: int | None = None):
+    """retry_after_s 为服务端要求至少等待的秒数，从收到该响应起算；没有要求时为空。不重试了也要交给调用方，否则下次调度会提前。"""
+
+    def __init__(self, message: str, status: int | None = None, retry_after_s: float | None = None):
         super().__init__(message)
-        self.status = status
+        self.status, self.retry_after_s = status, retry_after_s
+
+
+def retry_after_s(header: str | None, now_s: float) -> float | None:
+    """Retry-After 要求等待的秒数，秒数与 HTTP 日期两种写法都认。没有、读不出或不是有限数时为空；已过去的日期为零。"""
+    if not header:
+        return None
+    try:
+        asked = float(header)
+    except ValueError:
+        try:
+            asked = parsedate_to_datetime(header).timestamp() - now_s
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(asked, 0.0) if math.isfinite(asked) else None
 
 
 class PaginationError(RuntimeError):
@@ -101,6 +118,7 @@ class ReadClient:
     timeout_s: float = 10.0
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     clock: Callable[[], int] = field(default=time.time_ns, repr=False)
+    pace: Callable[[], None] = field(default=lambda: None, repr=False)  # 每次实际发出之前调用，重试也算一次，供调用方按请求限速
     _proof: tuple | None = field(default=None, init=False, repr=False)  # 权限证明所对应的 (签名身份, 端点)
 
     def get(self, path: str, params: dict | None = None) -> Response:
@@ -134,7 +152,9 @@ class ReadClient:
     def _get(self, path: str, params: dict | None, signer: Signer | None, endpoint: Endpoint) -> Response:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         target = PREFIX + path + ("?" + urlencode(params) if params else "")
+        asked_s = None
         for attempt in range(1, self.max_attempts + 1):
+            self.pace()
             asked = self.clock()
             status, retry_after, body = self._once(target, path, signer, endpoint)
             if status == 200:
@@ -144,12 +164,13 @@ class ReadClient:
                     raise RequestFailed(f"GET {path} 返回非 UTF-8 内容", status) from None
             if status is not None and 300 <= status < 400:
                 raise RequestRefused(f"GET {path} 返回 {status}，不跟随重定向")
+            asked_s = retry_after_s(retry_after, self.clock() / 1e9)
             if status is not None and status != 429 and status < 500:
-                raise RequestFailed(f"GET {path} 返回 {status}", status)
+                raise RequestFailed(f"GET {path} 返回 {status}", status, asked_s)
             if attempt == self.max_attempts:
                 break
-            self.sleep(self._delay(attempt, retry_after, path))
-        raise RequestFailed(f"GET {path} 重试 {self.max_attempts} 次后仍失败，末次状态 {status or '无响应'}", status)
+            self.sleep(self._delay(attempt, retry_after, path, status))
+        raise RequestFailed(f"GET {path} 重试 {self.max_attempts} 次后仍失败，末次状态 {status or '无响应'}", status, asked_s)
 
     def _once(self, target: str, path: str, signer: Signer | None, endpoint: Endpoint):
         conn = endpoint.connect(self.timeout_s)
@@ -159,7 +180,7 @@ class ReadClient:
                 headers |= signer.headers(PREFIX + path)
             conn.request("GET", target, headers=headers)
             r = conn.getresponse()
-            return r.status, r.getheader("Retry-After"), r.read()
+            return r.status, r.getheader("Retry-After"), r.read() if r.status == 200 else b""  # 其余响应的正文用不到，不读，免得正文中断时连状态与等待要求一起丢掉
         except ssl.SSLCertVerificationError:
             raise RequestRefused(f"GET {path} 证书校验失败") from None
         except (OSError, http.client.HTTPException):
@@ -167,19 +188,13 @@ class ReadClient:
         finally:
             conn.close()
 
-    def _delay(self, attempt: int, retry_after: str | None, path: str) -> float:
+    def _delay(self, attempt: int, retry_after: str | None, path: str, status: int | None) -> float:
         backoff = min(self.max_delay_s, self.base_delay_s * 2 ** (attempt - 1)) * random.uniform(0.5, 1)
-        if not retry_after:
+        asked = retry_after_s(retry_after, self.clock() / 1e9)
+        if asked is None:
             return backoff
-        try:
-            asked = float(retry_after)
-        except ValueError:
-            try:
-                asked = parsedate_to_datetime(retry_after).timestamp() - self.clock() / 1e9
-            except (ValueError, TypeError):
-                return backoff
         if asked > self.max_delay_s:  # 不提前重试，交给下一次调度
-            raise RequestFailed(f"GET {path} 被要求等待超过上限", 429)
+            raise RequestFailed(f"GET {path} 被要求等待超过上限", status, asked)
         return max(asked, backoff)
 
 
