@@ -277,6 +277,31 @@ def test_one_participant_or_nothing_in_common_is_not_a_comparison():
     assert go()[1].common.notes == ()
 
 
+def test_demo_lists_both_participant_lists_even_when_nothing_is_shared():
+    """G5-AGENTS-173-02：两种方法全是平票，且各答不同的样本。"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        from council_demo import shared
+    finally:
+        sys.path.pop(0)
+
+    class Only(Scripted):
+        def __init__(self, *ids):
+            super().__init__()
+            self.ids = ids
+
+        def act(self, turn):
+            self.payloads = [0.5 if turn.task.sample_id in self.ids else {"abstain": "x"}]
+            return super().act(turn)
+
+    plan = PanelPlan("duo", "base", ABC[:2], (), 30 * S)
+    c = go(replace(DESIGN, panels=(plan,), baselines={}, reference=None), who={"a": Only("s0", "s1"), "b": Only("s2", "s3")})[1].common
+    text = shared(c)
+    assert (c.decided_arms, c.scored_arms, dict(c.brier)) == ((), ("duo/single/a", "duo/single/b"), {})
+    assert [x.split() for x in text if "duo/" in x] == [["duo/single/a", "Brier", "-"], ["duo/single/b", "Brier", "-"]]
+    assert text[-2:] == ["分类：没有方法参加", "概率：没有共同部分"]
+
+
 def test_latency_is_measured_to_the_moment_the_result_is_usable():
     who = agents() | {"b": Scripted(0.6, 0.7, delay=9 * S)}
     _, rep = go(who=who)
