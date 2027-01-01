@@ -103,6 +103,7 @@ def stream(
     version = access.features.feature_version
     if not shuffle:
         for b in access.batches(batch_size, sample_ids=sample_ids, shard=shard):
+            still_allowed(access)
             yield collate(join, b, version)
         return
     if sample_ids is None or set(sample_ids) - shuffle[1].ids:
