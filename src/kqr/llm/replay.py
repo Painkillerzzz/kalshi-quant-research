@@ -40,21 +40,30 @@ class Replay:
     def __init__(self, text: str, sha256: str):
         if hashlib.sha256(text.encode()).hexdigest() != sha256:
             raise ValueError("封存记录与登记的摘要不符")
-        self.rows: dict[str, GenerationResult | None] = {}
+        self.rows: dict[str, GenerationResult | tuple[str, ...]] = {}  # 不许留存内容的只有来源
         for line in text.splitlines():
-            row = json.loads(line)
-            key, result = row["request"], GenerationResult.from_record(row["result"]) if "result" in row else None
-            old = self.rows.get(key, result)
-            if old is not None and retryable(old):
-                old = result  # 可重试的失败之后是重试的结果
-            if old != result:
+            key, new = _row(json.loads(line))
+            old = self.rows.get(key, new)
+            retried = isinstance(old, GenerationResult) and isinstance(new, GenerationResult) and retryable(old)  # 可重试的失败之后是重试的结果
+            if old != new and not retried:
                 raise ValueError(f"同一请求有互相冲突的记录 {key[:12]}")
-            self.rows[key] = result
+            self.rows[key] = new
 
     def generate(self, request: GenerationRequest) -> GenerationResult:
         """保持原可用时刻；请求发出得更晚时加上原耗时，命中不会让答案变快。"""
         old = self.rows.get(request.digest())
-        if old is None:
-            reason = "content_withheld" if request.digest() in self.rows else "not_recorded"
+        if not isinstance(old, GenerationResult):
+            reason = "not_recorded" if old is None else "content_withheld"
             return GenerationResult.of(request, "replay_missing", started_at_ns=request.issued_at_ns, completed_at_ns=request.issued_at_ns, reason=reason, attempts=0)
         return old.reuse(request)
+
+
+def _row(row: dict) -> tuple[str, GenerationResult | tuple[str, ...]]:
+    """一行恰为一份结果，或一条只写来源的说明。"""
+    if set(row) == {"request", "result"}:
+        result = GenerationResult.from_record(row["result"])
+        if result.request_digest == row["request"]:
+            return row["request"], result
+    elif set(row) == {"request", "withheld"} and row["withheld"]:
+        return row["request"], tuple(row["withheld"])
+    raise ValueError("封存记录的字段或归属不对")

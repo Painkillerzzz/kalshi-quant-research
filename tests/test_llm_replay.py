@@ -99,3 +99,48 @@ def test_a_retry_replaces_the_retryable_failure_before_it():
     replies = [Reply("rate_limited", "busy"), Reply(text=ANSWER)]
     replay, (_, second), _ = sealed(R, R, generator=Scripted(lambda r: replies.pop(0), Clock()))
     assert replace(replay.generate(R), origin=None) == second
+
+
+def lines(*replies, withhold=()):
+    """同一请求依次得到的几行记录，withhold 列出只记来源的那几行。"""
+    out, clock = [], Clock()
+    for i, reply in enumerate(replies):
+        Recorder(Scripted(lambda _, reply=reply: reply, clock), out.append, lambda _, i=i: i not in withhold).generate(R)
+    return out
+
+
+def load(*rows):
+    text = "".join(rows)
+    return Replay(text, hashlib.sha256(text.encode()).hexdigest())
+
+
+GOOD, BUSY = Reply(text=ANSWER), Reply("rate_limited", "busy")
+
+
+@pytest.mark.parametrize("replies, withhold", [((GOOD, GOOD), {0}), ((GOOD, GOOD), {1}), ((BUSY, GOOD), {0}), ((BUSY, GOOD), {1}), ((GOOD, GOOD, GOOD), {0, 1})])
+def test_withheld_content_cannot_come_back_through_another_row(replies, withhold):
+    with pytest.raises(ValueError, match="冲突"):
+        load(*lines(*replies, withhold=withhold))
+
+
+def test_repeated_withheld_rows_stay_withheld():
+    for rows in (lines(GOOD, withhold={0}), lines(BUSY, GOOD, withhold={0, 1})):
+        r = load(*rows).generate(R)
+        assert (r.status, r.reason, r.text, r.attempts) == ("replay_missing", "content_withheld", None, 0)
+    first = lines(GOOD, withhold={0})[0]
+    with pytest.raises(ValueError, match="冲突"):
+        load(first, first.replace("syn:a", "syn:b"))
+
+
+def test_only_a_retryable_failure_gives_way_to_the_next_row():
+    assert load(*lines(BUSY, BUSY, GOOD)).generate(R).status == "ok"
+    for replies in ((GOOD, BUSY), (Reply("refused", "safety"), GOOD), (Reply("timeout", "timeout"), GOOD)):
+        with pytest.raises(ValueError, match="冲突"):
+            load(*lines(*replies))
+
+
+def test_each_row_is_one_result_or_one_withheld_note_for_its_own_key():
+    good, hidden = (json.loads(lines(GOOD, withhold=w)[0]) for w in ((), {0}))
+    for bad in (good | hidden, {"request": good["request"]}, good | {"request": "x"}, hidden | {"withheld": []}, good | {"说明": 1}):
+        with pytest.raises(ValueError, match="记录"):
+            load(json.dumps(bad) + "\n")
