@@ -513,6 +513,40 @@ def test_coverage_equal_to_the_threshold_is_not_rejected(registry, store, thresh
     assert rejected(e, out) is outcome
 
 
+def covered(metric, good, total, threshold, op, shown):
+    """只看一条覆盖率否决条款：shown 为取舍后的展示值。"""
+    row = (gated() if metric == "book_coverage" else experiment()).as_dict()
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] != metric] + [{"metric": metric, "op": op, "threshold": threshold, "effect": "reject", "scenario": "base"}]
+    part = {"book_coverage": "valid", "coverage": "shared"}[metric]
+    return f"{metric}@base" in judge(Experiment.from_dict(row), {"base": {metric: shown, f"{metric}:{part}": str(good), f"{metric}:total": str(total)}}, attempts=1).failed
+
+
+@pytest.mark.parametrize("metric", ["book_coverage", "coverage"])
+@pytest.mark.parametrize("good, total, threshold, op, shown, hit", [
+    (16, 24, "0.666666666667", "lt", "0.666666666667", True),  # 展示值恰等于门槛，实际更小
+    (8, 24, "0.333333333333", "le", "0.333333333333", False),  # 反向：实际略大于门槛
+    (12, 24, "0.5", "lt", "0.500000000000", False),
+    (12, 24, "0.5", "le", "0.500000000000", True),
+])  # fmt: skip
+def test_coverage_is_judged_on_the_counts_not_the_rounded_text(metric, good, total, threshold, op, shown, hit):
+    """G5-EVAL-150-05。"""
+    assert covered(metric, good, total, threshold, op, shown) is hit
+
+
+@pytest.mark.parametrize("metric, part", [("book_coverage", "valid"), ("coverage", "shared")])
+@pytest.mark.parametrize("counts", [
+    {"total": "24"}, {"part": "16"}, {}, {"part": "-1", "total": "24"}, {"part": "25", "total": "24"}, {"part": "0", "total": "0"}, {"part": "16.0", "total": "24"}, {"part": "x", "total": "24"},
+])  # fmt: skip
+@pytest.mark.parametrize("op", ["lt", "le"])
+def test_coverage_without_whole_counts_is_no_evidence(metric, part, counts, op):
+    """G5-EVAL-150-05：16/24 的展示值恰等于门槛。计数缺失或不合法时不得退回展示值。"""
+    row = (gated() if metric == "book_coverage" else experiment()).as_dict()
+    row["criteria"] = [c for c in row["criteria"] if c["metric"] != metric] + [{"metric": metric, "op": op, "threshold": "0.666666666667", "effect": "reject", "scenario": "base"}]
+    found = {metric: "0.666666666667"} | {f"{metric}:{part if k == 'part' else k}": v for k, v in counts.items()}
+    v = judge(Experiment.from_dict(row), {"base": found}, attempts=1)
+    assert f"{metric}@base" in v.missing and f"{metric}@base" not in v.failed and v.outcome in ("insufficient_evidence", "rejected")
+
+
 def test_the_rule_and_the_origin_come_together(registry, store):
     lab = Lab(store(tape()))
     desk(registry, lab)

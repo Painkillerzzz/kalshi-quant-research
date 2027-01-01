@@ -480,6 +480,10 @@ class Capabilities:
         return tuple(k for k, needed in needs if needed and not getattr(self, k)) + tuple(s for s in request.sampling.requested if s not in self.sampling)
 
 
+class RecordFault(ValueError):
+    """封存记录或审计写不下去、读不通，或生成器构造不出来。此后的结果无法复算，须停下整次实验，不当作一次普通失败。"""
+
+
 class Generator(Protocol):
     """一次模型调用。可能返回 tool_calls；除编程错误外不抛异常。须线程安全。"""
 

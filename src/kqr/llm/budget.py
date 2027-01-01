@@ -88,9 +88,9 @@ class Budget:
                 s.add(1, tokens, cost_microusd, 1)
             return Held(sample_id, tokens, cost_microusd)
 
-    def settle(self, held: Held, *, tokens: int | None, cost_microusd: int | None) -> None:
-        """实际超过预留时照实记入，之后的预留自然不再放行。"""
+    def settle(self, held: Held, *, tokens: int | None, cost_microusd: int | None, sent: bool = True) -> None:
+        """实际超过预留时照实记入，之后的预留自然不再放行。没有发出的连次数一并退回。"""
         with self.lock:
             for s in (self.total, self.spent(held.sample_id)):
-                s.add(0, 0 if tokens is None else tokens - held.tokens, 0 if cost_microusd is None else cost_microusd - held.cost_microusd, -1)
+                s.add(0 if sent else -1, 0 if tokens is None else tokens - held.tokens, 0 if cost_microusd is None else cost_microusd - held.cost_microusd, -1)
             self.lock.notify_all()
