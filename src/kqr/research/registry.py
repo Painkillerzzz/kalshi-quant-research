@@ -5,6 +5,9 @@
 
 能力边界：这里约束的是正常流程，不能阻止有文件权限的人绕过登记库直接读取数据或封存文件；
 摘要链能发现改写与中段删除，截去末尾须靠对外引用过的 head() 才能发现。
+
+给了锚点时，另一个文件记着唯一的末行摘要，登记库的末行与它相同才能使用。复制件与原件因此只有一份能继续，
+继续的那份含有全部尝试；旧备份与空库都接不上。锚点须与登记库分开存放、不随之复制；两个文件一起复制或回退仍发现不了。
 """
 
 import json
@@ -26,12 +29,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS log_once ON log(kind, key) WHERE kind != 'begi
 CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, '登记库只追加'); END;
 """
+ANCHOR = "CREATE TABLE IF NOT EXISTS anchor(one INTEGER PRIMARY KEY CHECK(one=1), head TEXT NOT NULL, pending TEXT); INSERT OR IGNORE INTO anchor VALUES(1, '', NULL);"
 DAY = 86_400 * 10**9
 OUTCOME_FIELDS = {"status": "started", "ledger_digest": None, "evidence": None, "metrics": None, "failure": None}
 
 
 class BlindRefused(RuntimeError):
     pass
+
+
+class StaleRegistry(RuntimeError):
+    """登记库不是锚点所指的那一份：别的复制件已继续登记，或这是旧备份、空库。"""
 
 
 @dataclass(frozen=True)
@@ -51,18 +59,39 @@ class Opening:
 
 
 class Registry:
-    def __init__(self, path: Path, *, sealed: Path, clock: Callable[[], int] = time.time_ns):
+    def __init__(self, path: Path, *, sealed: Path, anchor: Path | None = None, clock: Callable[[], int] = time.time_ns):
         self._sealed, self._clock = Path(sealed), clock
         self._db = sqlite3.connect(path, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
+        self._anchor = None
+        try:
+            if anchor is not None:
+                self._anchor = sqlite3.connect(anchor, isolation_level=None)
+                self._anchor.execute("PRAGMA synchronous=FULL")
+                self._anchor.executescript(ANCHOR)
+                with self._write():
+                    if self._get("anchored", "") is None:
+                        if self.head():
+                            raise StaleRegistry("登记库已有记录却从未接过锚点，无从知道此前有没有别的复制件")
+                        self._append("anchored", "", {})
+            elif self._get("anchored", "") is not None:
+                raise StaleRegistry("登记库接有锚点，须一并给出")
+        except BaseException:
+            self._close()
+            raise
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self._close()
+
+    def _close(self) -> None:
         self._db.close()
+        if self._anchor is not None:
+            self._anchor.close()
 
     # ---- 登记 ----
 
@@ -70,6 +99,8 @@ class Registry:
         key, p = experiment.experiment_id, experiment.power
         if p is not None and p.required_blocks < (need := terms(experiment, experiment.configurations).required_blocks):
             raise ValueError(f"样本量不足：按 {experiment.configurations} 个配置校正后至少需要 {need} 块")
+        if experiment.scope.environment != "synthetic" and self._anchor is None:
+            raise ValueError("非合成的实验须登记在接有锚点的登记库，否则复制登记库后的尝试会漏计")
         with self._write():
             if self._get("experiment", key) is not None:
                 return key
@@ -112,6 +143,7 @@ class Registry:
 
     def attempts(self, family_id: str) -> int:
         """族内实际试过多少种配置。换种子、换代码、换评估口径都算新的一次，轮次与压力情景不另算。"""
+        self._current()
         ids = {e.experiment_id for e in self._family(family_id)}
         return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"], t["protocol_digest"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
 
@@ -287,7 +319,23 @@ class Registry:
         return json.loads(row[0]) if row else None
 
     def _write(self):
-        return _Transaction(self._db)
+        return _Transaction(self)
+
+    def _current(self) -> None:
+        """末行须与锚点相同。上次写到一半的，先按锚点留下的内容补完。"""
+        if self._anchor is None:
+            return
+        if not self._db.in_transaction:
+            with self._write():
+                return
+        head, pending = self._anchor.execute("SELECT head, pending FROM anchor").fetchone()
+        if pending is not None:
+            rows = json.loads(pending)
+            if self.head() == head:
+                self._db.executemany("INSERT INTO log VALUES(?,?,?,?,?,?)", rows)
+            head = rows[-1][-1]
+        if self.head() != head:
+            raise StaleRegistry("登记库的末行与锚点不符：别的复制件已继续登记，或这是旧备份、空库")
 
     def _append(self, kind: str, key: str, body: dict) -> int:
         seq = self._db.execute("SELECT coalesce(max(seq), 0) + 1 FROM log").fetchone()[0]
@@ -297,16 +345,52 @@ class Registry:
 
 
 class _Transaction:
-    """先取写锁再读状态，两个进程不会各自读到旧状态后都写入。"""
+    """先取写锁再读状态，两个进程不会各自读到旧状态后都写入。
 
-    def __init__(self, db: sqlite3.Connection):
-        self._db = db
+    接有锚点时分三步：锚点记下旧末行与将写入的各行，登记库提交，锚点改记新末行。停在任一步都能由下一次打开补完，不丢也不重。
+    """
+
+    def __init__(self, registry: Registry):
+        self._r, self._db = registry, registry._db
 
     def __enter__(self):
         self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._r._current()
+            self._start = self._anchored()
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     def __exit__(self, kind, *_):
-        self._db.execute("ROLLBACK" if kind else "COMMIT")
+        if kind or self._r._anchor is None:
+            self._db.execute("ROLLBACK" if kind else "COMMIT")
+            return
+        anchor = self._r._anchor
+        try:
+            rows = self._db.execute("SELECT * FROM log WHERE seq > coalesce((SELECT seq FROM log WHERE chain=?), 0) ORDER BY seq", (self._start[0],)).fetchall()
+            if rows:
+                # 比较并更换：取得写锁之后别的复制件若已前进，这里改不动任何一行
+                done = anchor.execute("UPDATE anchor SET head=?, pending=? WHERE head=? AND pending IS ?", (self._start[0], json.dumps(rows, ensure_ascii=False), *self._start)).rowcount
+                if done != 1:
+                    raise StaleRegistry("别的复制件已继续登记，这一份不能再用")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        if not rows:
+            self._db.execute("COMMIT")
+            return
+        _step("before_commit")
+        self._db.execute("COMMIT")
+        _step("before_confirm")
+        anchor.execute("UPDATE anchor SET head=?, pending=NULL WHERE head=? AND pending=?", (rows[-1][-1], self._start[0], json.dumps(rows, ensure_ascii=False)))
+
+    def _anchored(self) -> tuple[str, str | None]:
+        return ("", None) if self._r._anchor is None else self._r._anchor.execute("SELECT head, pending FROM anchor").fetchone()
+
+
+def _step(name: str) -> None:
+    """用例在此模拟进程中止。"""
 
 
 def _with_evidence(e: Experiment, verdict: Verdict, evidence: Mapping[str, Mapping[str, str]]) -> Verdict:
