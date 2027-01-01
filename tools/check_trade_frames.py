@@ -5,11 +5,11 @@
 
 覆盖比例的时间轴是成交时刻。观察窗为一路首次连接到最后一条记录的收到时刻，同一市场取各路观察窗的并集；区间先裁到窗内再取并集，没有证明的时间留在分母。
 - promised  曾经承诺收全的。
-- standing  各段作废或结束时仍成立的，已扣除因迟到而让出的两端。
+- standing  各段作废或结束时仍成立的，已扣除因迟到而让出的两端；让到一点不剩的整段撤回。
 - usable    该时刻之前整 60 秒都在 standing 之内，且没有争议、已撤回或漏收的成交，即可以据此认定有没有成交。
 lanes_ppm 按路与市场合计，markets 为任一路可用即可用；worst 为最差的一个市场。一路断开后再未重连的，其后不在它自己的窗内，缺口看录制的覆盖率报告。
 
-退出码：0 序号逐条连续、承诺从未被后到的逐笔推翻，且每一路都得到过证明；3 有任一项不符或证据不足；1 输入不可用。通过不等于 G2 验收。
+退出码：0 序号逐条连续、承诺从未被后到的逐笔推翻，成交时刻的颠倒不超过证明所让出的 1 秒，且每一路都有仍成立的证明；3 有任一项不符或证据不足；1 输入不可用。通过不等于 G2 验收。
 """
 
 import argparse
@@ -19,7 +19,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from kqr.book.rebuild import BAD_TRADE, book_rows, lane_name, timeline  # noqa: E402
+from kqr.book.rebuild import BAD_TRADE, DISORDER_MS, book_rows, lane_name, timeline  # noqa: E402
 from kqr.core.canonical import ListDigest, digest  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.standard.continuity import judge_frames  # noqa: E402
@@ -152,6 +152,8 @@ def examine(records) -> dict:
         lane = row["lane"]
         spans.add(lane)
         if row["cause"] is not None:
+            if row["cause"] == "excess_disorder":
+                proofs.pop(lane, None)  # 同一段的结论被撤回，不是正常结束
             close(lane)
             causes[row["cause"]] += 1
         else:
@@ -163,7 +165,7 @@ def examine(records) -> dict:
         doubts.setdefault(market, set()).add(ms)
     return {
         **{k: count[k] for k in ("records", "connections", "trade_frames", "block_trades", "invalid_trades", "promises_broken")},
-        "lanes": len(spans), "lanes_ever_proven": len(standing), "trade_subscriptions": len(markets), "subscriptions_with_several_markets": sum(len(m) > 1 for m in markets.values()),
+        "lanes": len(spans), "lanes_proven": len(standing), "trade_subscriptions": len(markets), "subscriptions_with_several_markets": sum(len(m) > 1 for m in markets.values()),
         "causes": dict(sorted(causes.items())), "disorder": dict(sorted(disorder.items())), "worst_disorder_ms": worst,
         "disputed_or_missed_moments": sum(len(x) for x in doubts.values()), **coverage(covers, promised, standing, doubts), "proofs": rows.count, "proofs_sha256": rows.hexdigest(),
     }  # fmt: skip
@@ -183,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     out = {"segments": len(names), "segments_sha256": digest(names), "damaged_segments": damaged, "unsealed_segments": reader.unsealed} | out
     broken = sum(out["causes"].get(k, 0) for k in ("sequence_gap", "sequence_conflict", "missing_seq", "invalid_trade", "unreadable_frame", "subscription_changed"))
-    out["as_assumed"] = not (damaged or broken or out["promises_broken"] or out["invalid_trades"]) and 0 < out["lanes"] == out["lanes_ever_proven"]
+    out["as_assumed"] = not (damaged or broken or out["promises_broken"] or out["worst_disorder_ms"] > DISORDER_MS or out["invalid_trades"]) and 0 < out["lanes"] == out["lanes_proven"]
     print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0 if out["as_assumed"] else 3
 

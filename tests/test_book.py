@@ -1468,6 +1468,17 @@ def test_trade_coverage_gives_way_to_the_disorder_it_has_seen(store):
     assert cover(s, 20) == (2.0, 19.0, "a") and cover(s, 21) == cover(s, 23) == (4.001, 16.999, "a")
 
 
+def test_trade_coverage_says_so_when_disorder_empties_the_proof(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(20, "b", 2)
+    t.trade(21, "c", 3, ts_ms=1_500)
+    t.trade(60, "d", 4)
+    s = store(t)
+    assert cover(s, 1) == ("not_yet_available", "awaiting_trade") and cover(s, 20) == (2.0, 19.0, "a")
+    assert cover(s, 21) == ("not_yet_available", "excess_disorder") and cover(s, 60) == (19.501, 41.499, "a")
+
+
 def test_trade_coverage_starts_after_a_disputed_trade(store):
     """争议成交不计入 trades_as_of，含它的时段因此不能算收全。得知争议之前照当时所知回答。"""
     t = Books().open(0).open(0, "c2", sub="b")

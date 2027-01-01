@@ -43,7 +43,7 @@ def check(tmp_path, capsys):
 
 def test_consecutive_frames_pass_and_only_counts_are_printed(check):
     code, out, text = check(good())
-    assert code == 0 and out["as_assumed"] and (out["trade_frames"], out["lanes"], out["lanes_ever_proven"], out["promises_broken"]) == (8, 2, 2, 0)
+    assert code == 0 and out["as_assumed"] and (out["trade_frames"], out["lanes"], out["lanes_proven"], out["promises_broken"]) == (8, 2, 2, 0)
     assert out["subscriptions_with_several_markets"] == 2 and out["disorder"] == {"in_order": 8} and out["markets"]["promised_ppm"] == out["lanes_ppm"]["promised_ppm"] == 866_666
     assert not [x for x in (M1, M2, "trade-", "0.41", str(T0)[:8]) if x in text]
 
@@ -104,7 +104,7 @@ def test_a_degraded_channel_or_a_silent_lane_is_not_a_pass(check):
     t = Books().open(T0)
     t.add(T0 + 1, "ws_event", "c1", event="channel_degraded", channel="trade", reason="x")
     code, out, _ = check(t)
-    assert code == 3 and out["causes"] == {"awaiting_trade": 1, "channel_degraded": 1} and out["lanes_ever_proven"] == 0
+    assert code == 3 and out["causes"] == {"awaiting_trade": 1, "channel_degraded": 1} and out["lanes_proven"] == 0
 
 
 def test_unusable_input_is_refused(check, tmp_path):
@@ -193,3 +193,37 @@ def test_trd_136_09_equal_hashes_do_not_merge_different_trades(monkeypatch):
     heard = tool.Heard()
     a, b = ({"ticker": Same(x), "trade_time_ms": 5, "yes_price_e4": 1} for x in ("m", "n"))
     assert [heard.fresh(Same("i"), a), heard.fresh(Same("i"), b), heard.fresh(Same("i"), dict(a)), heard.fresh(Same("j"), a)] == [True, True, False, True]
+
+
+def made(t, *trades, conn="c1", first=1):
+    for i, (at, ms) in enumerate(trades, first):
+        t.trade(T0 + at, f"{conn}-{i}", i, conn=conn, ts_ms=T0 * 1000 + ms)
+    return t
+
+
+def test_trd_147_01_a_proof_emptied_by_a_late_trade_leaves_nothing_standing(check):
+    """先承诺 [1, 199)。201 秒收到成交时刻 0.5 秒的一笔，在承诺之外，但两端要多让出 199.501 秒，整段不再成立。"""
+    late = ((0, 0), (200, 200_000), (201, 500))
+    code, out, _ = check(made(Books().open(T0, markets=(M1,)), *late))
+    assert code == 3 and out["promises_broken"] == 0 and out["causes"] == {"awaiting_trade": 1, "excess_disorder": 1}
+    assert out["markets"] == {"count": 1, "observed_ms": 201_000, "promised_ppm": 198 * 10**6 // 201, "standing_ppm": 0, "usable_ppm": 0, "worst_usable_ppm": 0} and out["lanes_proven"] == 0
+
+    got, out = shares(made(Books().open(T0, markets=(M1,)), *late, (600, 600_000)))  # 恢复后只算新的区间 [199.501, 400.499)
+    assert got[3:] == [(198_000 + 200_998) * 10**6 // 600_000, 200_998 * 10**6 // 600_000, 140_998 * 10**6 // 600_000] and not out["promises_broken"]
+
+
+def test_a_normal_end_keeps_the_last_proof_and_a_reconnect_adds_its_own(check):
+    def go(reopen):
+        t = made(Books().open(T0, markets=(M1,)), (0, 0), (200, 200_000))
+        t.add(T0 + 201, "ws_close", "c1", reason="closed")
+        return made(t.open(T0 + 202, "c2", markets=(M1,)), (210, 210_000), (400, 400_000), conn="c2") if reopen else t
+
+    assert shares(go(False))[0][3:] == [198_000 * 10**6 // 201_000] * 2 + [138_000 * 10**6 // 201_000]
+    assert shares(go(True))[0][3:] == [(198_000 + 188_000) * 10**6 // 400_000] * 2 + [(138_000 + 128_000) * 10**6 // 400_000]
+    assert check(go(True))[0] == 0
+
+
+def test_disorder_beyond_the_allowance_is_not_a_pass_even_if_every_promise_held(check):
+    t = made(Books().open(T0, markets=(M1,)), (0, 0), (1.5, 1_500), (1.6, 300), (300, 300_000))
+    code, out, _ = check(t)
+    assert code == 3 and out["worst_disorder_ms"] == 1200 and out["promises_broken"] == 0 and out["lanes_proven"] == 1
