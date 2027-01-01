@@ -3,18 +3,20 @@
 不采信调用方的汇总，一律重新推出再比较，任一不符即拒绝：
 - 事实重放到新账本，分录与状态须与原账本相同；
 - 用同一回放清单重跑交易所线，请求到达、同刻取舍、回报与结算送达须与原记录相同，撮合记录取自重跑；
+- 账户写入记录的费率依据须与费率表重新查得的逐条相同，并挂在实际产生它的那次回调之后，金额相同而公告、时刻或归属不同也拒绝；
+- 账户自行撤单须紧跟触发它的送达或决策，撤的是已送出的委托，次数不超过运行配置的上限；
 - 估值只用当时已可见的盘口事件与费率公告，内容不由调用方给出。
 """
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import accumulate
 
 from kqr.book.types import Book as Shown
 from kqr.catalog.types import FeeQuery
-from kqr.core.canonical import digest, sha256
+from kqr.core.canonical import digest, is_sha256, sha256
 from kqr.ledger.book import Book, Result
 from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
@@ -22,6 +24,7 @@ from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
+from kqr.research.stress import fee_table_sha256
 from kqr.research.trading import DAY, EquityPoint, FillPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import InvalidBook, check_book
@@ -75,6 +78,13 @@ def export_run(
     issues: set[str] = set()
 
     fee_evidence: list[dict] = []
+    callbacks = _Callbacks(source.result.trace)
+    used: dict[int, list[dict]] = defaultdict(list)  # 产生依据的那条记录的序号 → 账户应写下的费率依据
+    tried: set[str] = set()  # 送达时没能入账、搁置待重试的成交
+
+    def uses(seq: int, used_for: str, ref: str, intent_id: str, segments: tuple[FeeSegment, ...]) -> None:
+        if segments:
+            used[seq] += [plain(s.evidence(used_for, ref, intent_id, environment)) for s in segments]
 
     def fees_known(purpose: str, ref: MarketRef, first_ns: int, last_ns: int, known_ns: int) -> tuple[FeeSegment, ...]:
         """在 known_ns 时已公布的、覆盖 [first_ns, last_ns] 的费率及公告。查不到为空，答案不合约定则报错。"""
@@ -138,13 +148,19 @@ def export_run(
                     for terms in fact.fees:
                         _same_rate(fee_rates, terms)
                 # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
-                if tuple(x.terms for x in fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
+                known = fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)
+                uses(callbacks.reserving(at, i), "reserve", fact.evidence_id, i.intent_id, known)
+                if tuple(x.terms for x in known) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
-        elif isinstance(fact, FillBooking) and result.status == "applied":
+        elif isinstance(fact, FillBooking) and result.status != "applied":
+            callbacks.delivering(at, fact.fill, fact.fill.fill_id in tried)
+            tried.add(fact.fill.fill_id)
+        elif isinstance(fact, FillBooking):
             fills[fact.fill.intent_id].append(fact)
             booked_fills.append(FillPoint(at, fact.fill.ticker, fact.fill.count_e2))
             _same_rate(fee_rates, fact.fee)
             known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
+            uses(callbacks.delivering(at, fact.fill, fact.fill.fill_id in tried), "fill", fact.fill.fill_id, fact.fill.intent_id, known)
             # 生效终点可能后来才公布，不参与比较
             if not known or replace(known[0].terms, effective_to_ns=fact.fee.effective_to_ns) != fact.fee:
                 issues.add(f"fee_unproven: {fact.fee.fee_version_id}")
@@ -160,6 +176,7 @@ def export_run(
     if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
         raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
     exchange = _rerun(source, facts, approved)
+    issues |= _check_fee_use(source, dict(used))
 
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
     final = {v.market: (v.low_e6, v.high_e6) for v in valuations if v.at_ns == end_ns}
@@ -182,6 +199,57 @@ def export_run(
 
 # 重跑交易所线
 
+CANCEL = {f.name for f in fields(CancelRequested)}
+
+
+class _Callbacks:
+    """按运行记录还原账户的各次回调，由账本事实反推每条依据是在哪一次里产生的。一次决策或送达在记录中只有一条。"""
+
+    def __init__(self, trace: Sequence[dict]):
+        if any(type(t["seq"]) is not int or t["seq"] != n or type(t["at_ns"]) is not int for n, t in enumerate(trace)):
+            raise ValueError("记录的序号或时刻不合法")
+        self._gates: dict[tuple[int, str], int] = {}  # (时刻, 意图全文) → 风控结果的序号
+        self._reports: dict[str, list[tuple[int, int]]] = defaultdict(list)  # 回报内容 → (时刻, 序号)
+        self._identified: dict[int, list[int]] = defaultdict(list)  # 时刻 → 各委托首个回报的序号
+        decisions = [t["at_ns"] for t in trace if t["type"] == "decision"]
+        if any(a >= b for a, b in zip(decisions, decisions[1:])):
+            raise ValueError("同一时刻的决策不止一次，或先后颠倒，预留无从归属")
+        known = set()
+        for before, t in zip((None, *trace), trace):
+            if t["type"] == "gate":
+                if before is None or (before["type"], before["at_ns"]) != ("decision", t["at_ns"]):
+                    raise ValueError("风控结果没有紧跟决策")
+                if not before["intents"]:
+                    raise ValueError("空决策之后不应有风控结果")
+                given = Counter(digest(i) for i in before["intents"])
+                self._gates |= {(t["at_ns"], key): t["seq"] for key in given}
+                # 新单的内容经预留核对；撤单没有预留，在此逐笔对应决策
+                if Counter(digest(s["body"]) for s in t["submissions"] if s["body"].keys() == CANCEL) - given:
+                    raise ValueError("发出的撤单不在该次决策中")
+            elif t["type"] == "report":
+                body = t["report"]["body"]
+                self._reports[digest(body)].append((t["at_ns"], t["seq"]))
+                if body["intent_id"] not in known:
+                    known.add(body["intent_id"])
+                    self._identified[t["at_ns"]].append(t["seq"])
+
+    def reserving(self, at: int, intent: Intent) -> int:
+        """按意图全文对应，标识相同的撤单或改动过的新单都不算。预留保留缩量前的原始意图，批准后的数量另与发出的请求核对。"""
+        if (key := (at, digest(plain(intent)))) not in self._gates:
+            raise ValueError(f"{intent.intent_id} 的预留没有对应的决策与风控结果")
+        return self._gates[key]
+
+    def delivering(self, at: int, fill: Fill, retried: bool) -> int:
+        """成交在哪条回报的回调里入账：平常就是送达它的那条；送达时没能入账的，在此后首次认出另一张委托时重试。"""
+        rows = self._reports.get(digest(plain(fill)), [])
+        if not retried:
+            found = [seq for t, seq in rows if t == at]
+        else:
+            found = [seq for seq in self._identified.get(at, ()) if rows and seq > rows[0][1]]
+        if not found:
+            raise ValueError(f"{fill.intent_id} 的成交或终态不在该时刻送达的回报中")
+        return found[0]
+
 
 class _Exchange(_Run):
     """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
@@ -191,17 +259,34 @@ class _Exchange(_Run):
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
-        index = None
-        for t in source.result.trace:
+        index, requested = None, {}  # 委托 → 账本首次记下撤单请求的时刻
+        for (at, _), b in bodies.items():
+            if isinstance(b, CancelRequested):
+                requested[b.intent_id] = min(at, requested.get(b.intent_id, at))
+        for n, t in enumerate(source.result.trace):
             if t["type"] == "decision":
                 index = t["index"]
-            elif t["type"] == "gate":
+            elif t["type"] in ("gate", "guard"):
+                own = t["type"] == "guard"  # 账户自行撤单，不经策略
+                if own:
+                    _check_trigger(source.result.trace, n)
+                sent = []
                 for s in t["submissions"]:
                     body = bodies.get((t["at_ns"], digest(s["body"])))
-                    if body is None:
+                    if body is None and own and requested.get(s["body"].get("intent_id"), t["at_ns"]) < t["at_ns"]:
+                        body = CancelRequested(**s["body"])  # 补撤：账本此前已记下撤单请求，不再另记
+                    if body is None or own and not isinstance(body, CancelRequested):
                         raise ValueError(f"请求 {s['request_id']} 在账本中没有同一时刻获批的预留或撤单")
-                    delay = self.c.latency.compute_ns + self.c.latency.send_ns + self.jitter("send", s["request_id"], index)
-                    self.push(t["at_ns"] + delay, ARRIVAL, (Submission(s["request_id"], tuple(s["entity"]), body), None))
+                    if own:
+                        if body.intent_id not in self.ordered:
+                            raise ValueError(f"账户自行撤单 {s['request_id']} 的委托从未送出")
+                        self.guarded[body.intent_id] += 1
+                        if self.guarded[body.intent_id] > self.c.max_guard_cancels:
+                            raise ValueError(f"账户对 {body.intent_id} 自行撤单的次数超过运行配置的上限")
+                    sent.append(Submission(s["request_id"], tuple(s["entity"]), body))
+                self.match(sent)
+                for s in sent:
+                    self.push(self.arrival_ns(t["at_ns"], s.request_id, t["at_ns"] if own else index), ARRIVAL, (s, None))
 
     def decision(self, at_ns, index) -> None:
         pass
@@ -228,8 +313,19 @@ class _Exchange(_Run):
                 self.settled.append((at_ns, item.payload))
 
 
-def _outcome(trace) -> list[dict]:
-    return [{k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report", "account_event")]
+def _check_trigger(trace: Sequence[dict], n: int) -> None:
+    """自行撤单记在触发它的那条之后：送达的在其后，中间至多隔着该次送达的费率依据；决策的在其前，因为核对先于策略。"""
+    t = trace[n]
+    if t["cause"] == "decision":
+        near = next((x for x in trace[n + 1 : n + 3] if x["type"] != "evidence"), None)
+    else:
+        near = next((x for x in reversed(trace[max(n - 2, 0) : n]) if x["type"] != "evidence"), None)
+    if t["cause"] not in ("decision", "report", "account_event") or near is None or (near["type"], near["at_ns"]) != (t["cause"], t["at_ns"]):
+        raise ValueError("账户自行撤单没有紧邻触发它的送达或决策")
+
+
+def _outcome(trace) -> str:
+    return lines({k: v for k, v in t.items() if k not in ("seq", "decision_quote")} for t in trace if t["type"] in ("arrival", "report", "account_event"))
 
 
 def _check_manifest(source: Source) -> None:
@@ -242,7 +338,7 @@ def _check_manifest(source: Source) -> None:
         "venue": {"type": f"{type(source.venue).__module__}.{type(source.venue).__qualname__}", "config": plain(source.venue.config)},
         "streams": {name: Tally(rows).row() for name, rows in by_stream(source.events).items()},  # 汇总、总数与次序已随清单结构核对
     }
-    if wrong := [k for k, v in expected.items() if r.manifest.get(k) != v]:
+    if wrong := [k for k, v in expected.items() if lines([r.manifest.get(k)]) != lines([v])]:
         raise ValueError(f"与回放清单不符: {wrong}")
     if (sha256(lines([r.manifest])), sha256(lines(r.trace))) != (r.manifest_sha256, r.trace_sha256):
         raise ValueError("回放清单或记录与其摘要不符")
@@ -265,13 +361,35 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
 
     delivered = {(t["at_ns"], digest(t["report"]["body"])) for t in r.trace if t["type"] == "report"}
     settled = {(at, digest(encode(f))) for at, f in exchange.settled}
-    for f, at in facts:
-        body = f.fill if isinstance(f, FillBooking) else f
-        if isinstance(body, (Fill, OrderClosed)) and (at, digest(plain(body))) not in delivered:
-            raise ValueError(f"{body.intent_id} 的成交或终态不在该时刻送达的回报中")
-        if isinstance(body, (Determination, SettlementPaid)) and (at, digest(encode(body))) not in settled:
-            raise ValueError(f"{body.ticker} 的结果或到账不在该时刻送达的事件中")
+    for f, at in facts:  # 成交在重放账本时已逐笔核对
+        if isinstance(f, OrderClosed) and (at, digest(plain(f))) not in delivered:
+            raise ValueError(f"{f.intent_id} 的成交或终态不在该时刻送达的回报中")
+        if isinstance(f, (Determination, SettlementPaid)) and (at, digest(encode(f))) not in settled:
+            raise ValueError(f"{f.ticker} 的结果或到账不在该时刻送达的事件中")
     return exchange
+
+
+def _check_fee_use(source: Source, used: dict[int, list[dict]]) -> set[str]:
+    """回放时的费率表须与这里所用的是同一张，账户写下的每条依据须与重新查得的相同，且挂在产生它的那次回调之后，不多不少。
+
+    账户或费率表没有给出摘要的，无从证明用的是同一张表，结果不可认证。给出而不是 SHA-256 的直接拒绝。
+    """
+    ran, table = (source.result.manifest["account"].get("config") or {}).get("fees_sha256"), fee_table_sha256(source.fees)
+    if ran is not None and not is_sha256(ran):
+        raise ValueError(f"账户清单中费率表的摘要不是 SHA-256: {ran!r}")
+    if ran is not None and table is not None and ran != table:
+        raise ValueError("回放所用的费率表与导出所用的不同")
+    found = {}
+    for before, t in zip((None, *source.result.trace), source.result.trace):
+        if t["type"] != "evidence":
+            continue
+        if before is None or (before["type"], before["at_ns"]) != (t["cause"], t["at_ns"]):
+            raise ValueError("费率依据没有紧跟它所说明的记录")
+        found[before["seq"]] = t["rows"]
+    rows = lambda groups: lines([sorted(groups.items())])  # noqa: E731 比较文本，布尔与整数不混同
+    if (found or ran is not None) and rows(found) != rows(used):
+        raise ValueError("账户记录的费率依据与费率表重新查得的不同，或没有挂在产生它的记录之后")
+    return set() if ran is not None and table is not None else {"fee_table_unbound"}
 
 
 def _same_rate(seen: dict[str, tuple], terms: FeeTerms) -> None:

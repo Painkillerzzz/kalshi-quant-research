@@ -22,7 +22,7 @@ from kqr.core.canonical import sha256
 from kqr.ingest.evidence import summary
 from kqr.ingest.segments import PACKED_HEAD, SegmentReader, open_segment, read_sealed, restored
 from kqr.standard.continuity import FrameVerdicts, _frame_key, _frame_market, group_verdicts
-from kqr.standard.quality import Connections, _Lane, _replay
+from kqr.standard.quality import Connections, Setbacks, _Lane, _replay
 from kqr.standard.trades import may_trade
 
 FRAME = re.compile(rb'\{"kind":"ws_frame",[^{}\\]*?"connection_instance_id":"([^"\\]*)"')
@@ -74,6 +74,7 @@ class Part:
     steps: list  # 按次序：连接打开的记录，或其间各连接在报告时段内的帧数 {连接: 帧数}
     frames: dict  # 段内出现的连接 → 帧数。没有帧只有打开、关闭或事件的连接记为零
     opens: bool  # 有连接在本段打开
+    clock: Setbacks  # 本段内的时钟回拨
 
 
 def _stored(root: Path, name: str) -> tuple[bytes, bool]:
@@ -84,7 +85,7 @@ def _stored(root: Path, name: str) -> tuple[bytes, bool]:
 
 def scan(root: Path, name: str, start: int, end: int) -> Part:
     stored, packed = _stored(root, name)
-    out = Part(len(stored), 0, sha256(stored), (), [], [], {}, set(), None, [], {}, False)
+    out = Part(len(stored), 0, sha256(stored), (), [], [], {}, set(), None, [], {}, False, Setbacks())
     low = high = None
 
     def sized(n):
@@ -95,6 +96,7 @@ def scan(root: Path, name: str, start: int, end: int) -> Part:
         counts = None
         for rec in read_sealed(name, stored, packed, sized):
             at, c = rec.get("received_at_ns") or 0, rec.get("connection_instance_id")
+            out.clock.saw(rec)
             low, high = (at, at) if low is None else (min(low, at), max(high, at))
             if rec["kind"] == "ws_frame":
                 out.frames[c] = out.frames.get(c, 0) + 1
@@ -180,7 +182,7 @@ class Scan:
         self.pool, self.reader, self.start, self.end = pool, reader, start, end
         self._sinks = others, trades
         self._parts = {}  # 段名 → 去掉记录本身的摘要
-        self._connections = Connections()
+        self._connections, self._clock = Connections(), Setbacks()
         self.reads = Counter()  # 段名 → 整段读取次数，含核对那一次
         self.stored_bytes = 0  # 历次整段读取时文件的实际字节数之和，期间被压缩替换的按替换后的大小计
 
@@ -197,6 +199,7 @@ class Scan:
                 else:
                     for c, n in step.items():
                         self._connections.arrived(c, n)
+            self._clock.then(part.clock)
             part.others = part.trades = part.steps = None
             self._parts[name] = part
             self.reads[name] += 1
@@ -236,7 +239,7 @@ class Scan:
                 groups.setdefault(key, []).append(row)
         return group_verdicts(groups)
 
-    def survey(self, damages: list[dict]) -> tuple[list[dict], list[tuple]]:
+    def survey(self, damages: list[dict]) -> tuple[list[dict], list[tuple], Setbacks]:
         """与 quality._survey 相同。"""
         ends = sorted({d["end_ns"] for d in damages if d["start_ns"] is not None})
         following = dict.fromkeys(ends, self.end)
@@ -254,7 +257,7 @@ class Scan:
                 for e in inside:
                     following[e] = min(following[e], min(t for t in times if t > e))
         windows = [(d["name"], self.start, self.end) if d["start_ns"] is None else (d["name"], d["start_ns"], following[d["end_ns"]]) for d in damages]
-        return self._connections.listed(), windows
+        return self._connections.listed(), windows, self._clock
 
     def replay(self, connections: list[dict], planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int) -> list[_Lane]:
         """与 quality._replay 相同。各路按帧数分成进程数那么多组，每组只读含有自己连接的段。"""
