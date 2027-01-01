@@ -154,10 +154,12 @@ def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
     return Roll(cases, tuple(unusable), tuple(blocked), known.listings)
 
 
-def check_replay(roll: Roll, events: Iterable[Event], decisions: range) -> tuple[Case, ...]:
+def check_replay(roll: Roll, events: Iterable[Event], decisions: range, kinds: Mapping[tuple[str, int], str] | None = None) -> tuple[Case, ...]:
     """全集不得漏掉回放中看得到的市场与时刻，标签须就是回放中最新一版结算。返回可以作答的各项。
 
     目录里定义不可用的市场已计入分母，有盘口也不算漏掉。可以作答的须在事件的每个市场都已有盘口或开市、且都未收盘也未出结果之时；其余留在分母里，双方都不得作答。
+    `kinds` 为标签库核对过的各版结果类型。回放只有支付，比例结算恰为 0 或 1 美元时与 NO、YES 无从区分，所以有标签库时一律以它为准；
+    没有标签库的只能按支付推断，仅供合成诊断，收样一律须有标签库。
     收盘与结果取首次公布的时刻，来源时刻与本方可见时刻中较早的为准；之后的改判不会重新打开预测区间。
     """
     cases, (opened, quoted, ended, results) = roll.cases, ({}, {}, {}, {})
@@ -171,7 +173,7 @@ def check_replay(roll: Roll, events: Iterable[Event], decisions: range) -> tuple
             first = min(t for t in (e.earliest_ns, e.exchange_at_ns, e.available_at_ns) if t is not None)
             ended[ticker] = min(first, ended.get(ticker, first))
         if e.kind in (Kind.RESULT, Kind.RESULT_CORRECTION):
-            value = {10_000: "yes", 0: "no"}.get(e.payload.yes_value_e4, "scalar")
+            value = {10_000: "yes", 0: "no"}.get(e.payload.yes_value_e4, "scalar") if kinds is None else kinds[ticker, e.payload.revision]
             results.setdefault(ticker, {}).setdefault(e.payload.revision, []).append((value, e.available_at_ns, {e.evidence_id, e.payload.evidence_id}))
     listed: dict[str, set[int]] = {}
     for ticker, _, t, _ in roll.unusable:
