@@ -35,7 +35,7 @@ class Execution:
 
 
 class NbaSource:
-    """(环境, "nba", "events") 与 (环境, "nba", "entry"|"day", 比赛)。"""
+    """(环境, "nba", "events") 与 (环境, "nba", "entry"|"day", 比赛)，以及 (环境, "nba", "owner", 市场)。"""
 
     def __init__(self, catalog: NbaCatalog, policy: EntryPolicy):
         self.catalog, self.policy = catalog, policy
@@ -46,6 +46,8 @@ class NbaSource:
             return Answer(self.catalog.events(decision_time_ns))
         if what == "entry":
             return Answer(self.catalog.entry(rest[0], decision_time_ns, self.policy))
+        if what == "owner":
+            return self.catalog.event_at(rest[0], decision_time_ns)
         return Answer(str(self.catalog.known_day(rest[0], decision_time_ns)))
 
 
@@ -116,8 +118,8 @@ class PortfolioAccount(ReplayAccount):
 
 
 def scopes(catalog: NbaCatalog, ticker: str, now_ns: int) -> Scopes | None:
-    """风控的两个分组都用于赛日：station_day 为当时所知赛日，underlying 为原定赛日，两者同时受限。认不出的市场没有分组，即拒绝。"""
-    event = catalog.event_of.get(ticker)
+    """风控的两个分组都用于赛日：station_day 为当时所知赛日，underlying 为原定赛日，两者同时受限。当时认不出或归属有矛盾的市场没有分组，即拒绝。"""
+    event = catalog.event_at(ticker, now_ns).value
     return Scopes(event, f"NBA:{catalog.known_day(event, now_ns)}", f"NBA:{event_day(event)}") if event and event_day(event) else None
 
 
@@ -170,8 +172,8 @@ class PortfolioStrategy:
     def _holdings(self, state, account: Snapshot) -> list[Holding] | None:
         out = []
         for ticker, count in account.positions.items():
-            if ticker not in self._of:
-                return None  # 来历不明的持仓无法归到比赛，敞口算不出就不加仓
+            if ticker not in self._of or not state.as_of((self.environment, "nba", "owner", ticker), max_age_ns=None).ok:
+                return None  # 来历不明或归属已有矛盾的持仓无法归到比赛，敞口算不出就不加仓
             game, team = self._of[ticker]
             backed = team if count > 0 else next(t for t in game.teams if t != team)
             day = state.as_of((self.environment, "nba", "day", game.event_ticker), max_age_ns=None)
