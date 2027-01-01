@@ -155,7 +155,7 @@ python tools/modules_demo.py --graphs research/examples/modules/blend.json --out
 |---|---|
 | 既有统计模型（BTC 随机游走、市场中价）、标准库实现的小型表格模型与循环网络 | 实际运行并有测试 |
 | 大模型 | 只运行过离线替身。真实供应商未接入、未测试 |
-| 直接读取序列切片的模型 | 有端口与适配器，用标准库的小模型测试。PyTorch 经 `kqr.learn` 接入，该包合入前没有纳入本仓库的测试 |
+| 直接读取序列切片的模型 | 有端口与适配器，用标准库的小模型测试。`kqr.learn` 的表格模型与 PyTorch（CPU）在三个合成域上联测，见 `tests/test_learn_modules.py`；需要可选依赖，只在 `ml-checks` 中实际运行 |
 | LightGBM、XGBoost、scikit-learn、GPU | 未测试 |
 
 ## 11. 写一个模块

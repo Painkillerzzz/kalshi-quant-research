@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "tools" / "check_ml.sh"
-GROUPS = tuple(f"tests/test_learn_{g}.py" for g in ("demo", "predictions", "sequences", "tabular", "torch"))
+GROUPS = tuple(f"tests/test_learn_{g}.py" for g in ("demo", "modules", "predictions", "sequences", "tabular", "torch"))
 PARTS = ("src/kqr/learn/__main__.py", "tests/learn_samples.py", *GROUPS, "requirements-ml.txt")
 
 

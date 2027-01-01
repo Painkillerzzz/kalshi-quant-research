@@ -5,12 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # 一件都没有才是尚未接入。有任一件而缺别的，是误删或改名，算失败，不能当作没有接入
 # 每组用例逐个点名：只凭通配，整组删掉一组仍会通过。改名或增减用例组时同步改这里
-groups=(demo predictions sequences tabular torch) missing=()
+groups=(demo modules predictions sequences tabular torch) missing=()
 for part in src/kqr/learn/__main__.py tests/learn_samples.py "${groups[@]/#/tests/test_learn_}" requirements-ml.txt; do
   case "$part" in tests/test_learn_*) part+=.py ;; esac
   [ -e "$part" ] || missing+=("$part")
 done
-if [ "${#missing[@]}" = 8 ] && ! compgen -G 'tests/test_learn_*.py' > /dev/null; then echo "没有模型入口、专属用例与依赖清单，模型接入尚未合入，本次不检查"; exit 0; fi
+if [ "${#missing[@]}" = 9 ] && ! compgen -G 'tests/test_learn_*.py' > /dev/null; then echo "没有模型入口、专属用例与依赖清单，模型接入尚未合入，本次不检查"; exit 0; fi
 if [ "${#missing[@]}" != 0 ]; then echo "模型接入的材料不完整，缺: ${missing[*]}" >&2; exit 1; fi
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 "$1" -m venv "$work/venv"; py="$work/venv/bin/python"
