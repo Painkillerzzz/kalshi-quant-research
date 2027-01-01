@@ -3,6 +3,7 @@
 只检验链路与证据能否反查，数据全部为合成，不是阶段验收，也不代表收益。
 """
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -16,12 +17,13 @@ from test_replay_full_chain import run as run_listed
 
 from kqr.book.types import Book as Depth
 from kqr.catalog.fees import FeeTable
-from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, SettlementPaid
+from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, SettlementPaid, decode
 from kqr.oms.ports import Scopes
 from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
+from kqr.research.export import Source, export_run
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules, SimVenue
@@ -67,9 +69,13 @@ def intent(at=SEE, tif="ioc", name="i1", until=None):
     return Intent(ENV, name, "fixed", REF, "yes", 5500, 400, tif, at, until or at + 2 * H, ("synthetic",), None)
 
 
+def settings(start=SEE, latency=LATENCY, policy=TiePolicy.ADVERSE_FIRST):
+    return ReplayConfig(ENV, start, start + 8 * H, H, latency, policy, 1, {}, {"book": "0" * 64}, "test")
+
+
 def run(account, plan=None, *, start=SEE, events=None, latency=LATENCY, policy=TiePolicy.ADVERSE_FIRST, rules=lambda *_: RULES, venue_type=SimVenue):
     events = [BOOK, *life()] if events is None else events
-    cfg = ReplayConfig(ENV, start, start + 8 * H, H, latency, policy, 1, {}, {"book": "0" * 64}, "test")
+    cfg = settings(start, latency, policy)
     venue = venue_type(data_environment=ENV, rules=rules, grade=lambda *_: Grade.C, gtc="rest")
     r = replay(cfg, events, {"book": visible_books(events)}, FixedIntents({start: (intent(start),)} if plan is None else plan, cfg.decision_times()), venue, account)
     account.ledger.audit()
@@ -215,3 +221,23 @@ def test_从发现市场到到账_换成正式账户后与手算一致且可重�
         assert [row["used_for"] for _, row in trail(r)] == ["reserve", "fill"] and account.oms.order("i1").intent.market.ticker == LISTED
         results.append((r.manifest_sha256, r.trace_sha256, [e.to_row() for e in ledger.entries]))
     assert results[0] == results[1]
+
+
+def test_正式账户的费率依据在研究导出时逐条与费率表核对(desk):
+    """G3-FEE-06：换一张费率相同、公告不同的表，导出拒绝。"""
+    day = 24 * H
+    begin = T0 - T0 % day
+    account, events = desk(), [BOOK, *life()]
+    r, venue = run(account, events=events)
+    facts = [(decode(json.loads(body)), max(at, begin)) for at, body in account.oms.account._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+    other = Polls().quiet(H).quiet(2 * H)
+    other.rows = [x | {"raw_ref": "other-" + x["raw_ref"]} for x in other.rows]
+
+    def export(polls):
+        fresh = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+        source = Source(r, settings(), tuple(events), fresh, lambda *_: Grade.C, FeeTable(polls.rows, SCHEDULE))
+        return export_run(account.ledger, facts, source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)
+    out = export(BASE)
+    assert [p.net_e6 for p in out.positions] == [2_000_000 - 1_114_800] and "fee_table_unbound" not in out.issues
+    with pytest.raises(ValueError, match="费率表"):
+        export(other)

@@ -3,6 +3,7 @@
 不采信调用方的汇总，一律重新推出再比较，任一不符即拒绝：
 - 事实重放到新账本，分录与状态须与原账本相同；
 - 用同一回放清单重跑交易所线，请求到达、同刻取舍、回报与结算送达须与原记录相同，撮合记录取自重跑；
+- 账户写入记录的费率依据须与费率表重新查得的逐条相同，金额相同而公告或时刻不同也拒绝；
 - 估值只用当时已可见的盘口事件与费率公告，内容不由调用方给出。
 """
 
@@ -75,6 +76,10 @@ def export_run(
     issues: set[str] = set()
 
     fee_evidence: list[dict] = []
+    used: list[tuple[int, dict]] = []  # 账户在各时刻应写下的费率依据
+
+    def uses(at: int, used_for: str, ref: str, intent_id: str, segments: tuple[FeeSegment, ...]) -> None:
+        used.extend((at, plain(s.evidence(used_for, ref, intent_id, environment))) for s in segments)
 
     def fees_known(purpose: str, ref: MarketRef, first_ns: int, last_ns: int, known_ns: int) -> tuple[FeeSegment, ...]:
         """在 known_ns 时已公布的、覆盖 [first_ns, last_ns] 的费率及公告。查不到为空，答案不合约定则报错。"""
@@ -138,13 +143,16 @@ def export_run(
                     for terms in fact.fees:
                         _same_rate(fee_rates, terms)
                 # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
-                if tuple(x.terms for x in fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
+                known = fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)
+                uses(at, "reserve", fact.evidence_id, i.intent_id, known)
+                if tuple(x.terms for x in known) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
         elif isinstance(fact, FillBooking) and result.status == "applied":
             fills[fact.fill.intent_id].append(fact)
             booked_fills.append(FillPoint(at, fact.fill.ticker, fact.fill.count_e2))
             _same_rate(fee_rates, fact.fee)
             known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
+            uses(at, "fill", fact.fill.fill_id, fact.fill.intent_id, known)
             # 生效终点可能后来才公布，不参与比较
             if not known or replace(known[0].terms, effective_to_ns=fact.fee.effective_to_ns) != fact.fee:
                 issues.add(f"fee_unproven: {fact.fee.fee_version_id}")
@@ -160,6 +168,7 @@ def export_run(
     if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
         raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
     exchange = _rerun(source, facts, approved)
+    issues |= _check_fee_use(source, used)
 
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
     final = {v.market: (v.low_e6, v.high_e6) for v in valuations if v.at_ns == end_ns}
@@ -272,6 +281,26 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
         if isinstance(body, (Determination, SettlementPaid)) and (at, digest(encode(body))) not in settled:
             raise ValueError(f"{body.ticker} 的结果或到账不在该时刻送达的事件中")
     return exchange
+
+
+def _check_fee_use(source: Source, used: list[tuple[int, dict]]) -> set[str]:
+    """回放时的费率表须与这里所用的是同一张，账户写下的每条依据须与重新查得的相同，不多不少。
+
+    账户或费率表没有给出摘要的，无从证明用的是同一张表，结果不可认证。
+    """
+    ran, table = (source.result.manifest["account"].get("config") or {}).get("fees_sha256"), getattr(source.fees, "sha256", None)
+    if ran is not None and table is not None and ran != table:
+        raise ValueError("回放所用的费率表与导出所用的不同")
+    found = []
+    for before, t in zip((None, *source.result.trace), source.result.trace):
+        if t["type"] != "evidence":
+            continue
+        if before is None or (before["type"], before["at_ns"]) != (t["cause"], t["at_ns"]):
+            raise ValueError("费率依据没有紧跟它所说明的记录")
+        found += [(t["at_ns"], row) for row in t["rows"]]
+    if (found or ran is not None) and found != used:
+        raise ValueError("账户记录的费率依据与费率表重新查得的不同")
+    return set() if ran is not None and table is not None else {"fee_table_unbound"}
 
 
 def _same_rate(seen: dict[str, tuple], terms: FeeTerms) -> None:

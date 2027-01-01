@@ -11,6 +11,7 @@ from fractions import Fraction
 from itertools import product
 
 from kqr.catalog.types import FeeQuery
+from kqr.core.canonical import digest
 from kqr.replay.api import LatencyModel
 from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Costs, number
 from kqr.sim.taker import PPM, FillModel
@@ -85,6 +86,8 @@ class _ScaledFees:
 
     def __init__(self, query: FeeQuery, factor: str):
         self._query, self._factor = query, factor
+        inner = getattr(query, "sha256", None)
+        self.sha256 = None if inner is None else digest([inner, "scaled", factor])
 
     def fee_as_of(self, environment, series_ticker, event_ticker, trade_time_ns, decision_time_ns):
         answer = self._query.fee_as_of(environment, series_ticker, event_ticker, trade_time_ns, decision_time_ns)
