@@ -23,6 +23,7 @@ from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
 M1, M2 = "SYN-M1", "SYN-M2"
@@ -1064,3 +1065,244 @@ def test_store_of_the_previous_version_must_be_rebuilt(tmp_path, missing):
     (tmp_path / "o" / "manifest.json").write_text(json.dumps(old | {"books_sha256": digest(old)}))
     with pytest.raises(StoreInvalid, match="重建"):
         BookStore(tmp_path / "o")
+
+
+# ---- 收到不及时的时段：认证、选路、交易所线与策略各如何对待（G1-WRITE-03）----
+
+
+def note(t, at, event, **x):
+    rec = t.add(at, "storage_event", None, event=event, recorder_instance_id="r1", **x)
+    rec["source"] = "recorder"
+
+
+def faulty(fault, conn="c1", sub="a", t=None):
+    """0 秒建簿，12 至 20 秒没有及时收到，30 秒起连续。"""
+    t = t or Books()
+    t.open(0, conn, markets=(M1,), sub=sub)
+    t.snap(0, 1, conn=conn)
+    seq = 2
+    if fault == "received_late":
+        t.delta(20, 2, conn=conn, ts_ms=12_000)
+        seq = 3
+    elif fault == "receive_paused":
+        t.add(12, "ws_event", conn, event="receive_paused", state="started")
+        t.add(20, "ws_event", conn, event="receive_paused", state="ended")
+    elif fault == "receive_stalled":
+        note(t, 20, "receive_stalled", lasted_ms=7750)
+    elif fault == "write_backlog_open":
+        note(t, 20, "write_backlog", state="started", late_ms=8000)
+    t.delta(30, seq, conn=conn)
+    t.delta(40, seq + 1, conn=conn)
+    return t
+
+
+def in_order(t):
+    rows = sorted(t.rows, key=lambda r: r["received_at_ns"])
+    return [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+
+
+def reported(rows, end, markets=(M1,)):
+    return quality_report(rows, {"start_ns": 0, "end_ns": end * S, "markets": {m: [[0, end * S]] for m in markets}})["markets"]
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused", "receive_stalled", "write_backlog_open"])
+def test_g1_write_03_certificates_refuse_what_the_report_refuses(store, fault):
+    rows = in_order(faulty(fault))
+    s = store(None, rows=rows)
+    gap = ("invalid_book", fault)
+    assert s.certified_as_of(M1, 11 * S).ok and why(s.certified_as_of(M1, 15 * S)) == gap
+    for at, ok in ((12 * S - 1, True), (12 * S, False), (20 * S - 1, False), (20 * S + TIES, fault != "write_backlog_open"), (35 * S, fault != "write_backlog_open")):
+        assert s.certified_as_of(M1, at).ok is ok
+    spans = [(x["start_ns"], x["state"], x["cause"]) for x in reported(rows, 40)[M1]["intervals"]]
+    assert spans == [(0, "valid", None), (12 * S, "gap", fault)] + ([] if fault == "write_backlog_open" else [(20 * S, "valid", None)])
+    # 策略当时并不知道，照常看到过时的簿；交易所当时的深度仍然可知，晚到的变化按来源时间入线、按收到时刻得知
+    assert ask(s, 15).value.bids == ((4000, 1000),)
+    line = path(s)
+    assert not [x for x in line if isinstance(x[0], str) and x[0] != "unproven_tail"]
+    if fault == "received_late":
+        assert line[1] == (((4000, 1100),), 12 * S, 20 * S)
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused"])
+def test_g1_write_03_certificates_fall_back_to_the_timely_lane(store, fault):
+    t = faulty(fault)
+    faulty(None, "c2", "b", t)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    lanes = {at: s.certified_as_of(M1, at * S).value.lane[0] for at in (11, 15, 25)}
+    assert lanes == {11: "a", 15: "b", 25: "a"} and ask(s, 15).value.lane[0] == "a"
+    assert {x["state"] for x in reported(rows, 40)[M1]["intervals"]} == {"valid"}
+
+
+def states(intervals):
+    """[(起, 状态, 原因)]，相邻同状态同原因的合并；起点取整到毫秒，以略去为排序而推迟的纳秒。"""
+    out = []
+    for x in sorted(intervals, key=lambda x: x["start_ns"]):
+        row = round(x["start_ns"] / 1e6), x["state"], x["cause"]
+        if round(x["end_ns"] / 1e6) > row[0] and (not out or out[-1][1:] != row[1:]):
+            out.append(row)
+    return out
+
+
+@pytest.mark.parametrize("extra,late", [(0, False), (1, True)])
+@pytest.mark.parametrize("crowd", [1, 50])
+def test_g1_write_03_ordering_never_makes_a_delta_late(store, extra, late, crowd):
+    """同一纳秒先收到若干条无关记录，再收到恰好晚 5 秒的增量：排序推迟的纳秒不计入延迟；真实多 1 纳秒则两侧都降级。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    at = 17 * S + extra
+    for _ in range(crowd):
+        note(t, 17, "heartbeat")
+        t.rows[-1]["received_at_ns"] = at
+    t.delta(17, 2, ts_ms=12_000)
+    t.rows[-1]["received_at_ns"] = at
+    t.delta(30, 3)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    assert s.certified_as_of(M1, 15 * S).ok is not late
+    (report,) = reported(rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+    assert report["receive_delay"][0]["over_5s"] == late
+
+
+def test_g1_write_03_a_clock_set_back_is_refused_by_both(store):
+    """20 秒后回拨到 17 秒：两侧同样从 12 秒起不可用，到读数追上为止。策略线的时刻仍严格递增。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(20, 2)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(18, 4, ts_ms=18_000)
+    t.delta(30, 5)
+    s = store(t)
+    assert {why(s.certified_as_of(M1, at * S)) for at in (13, 16, 19)} == {("invalid_book", "clock_went_back")}
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok
+    (report,) = reported(t.rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "clock_went_back"), (20_000, "valid", None)]
+    times = [r["available_at_ns"] for r in s.table("book_deltas")]
+    assert times == sorted(set(times))
+
+
+def test_g1_write_14_certificates_need_a_known_time(store):
+    """20 秒收到没有时刻的变化：上一次变化之后都不能证明及时，认证与报告一致；另一路能证明的用另一路。策略当时照常看到。"""
+    def lane(t, conn, sub, **x):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(12, 2, conn=conn)
+        t.delta(20, 3, conn=conn, **x)
+        t.delta(30, 4, conn=conn)
+        return t
+
+    rows = in_order(lane(Books(), "c1", "a", ts_ms=None))
+    s = store(None, rows=rows)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "received_untimed")
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok and ask(s, 15).ok
+    assert states(reported(rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "received_untimed"), (20_000, "valid", None)]
+    both = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b")
+    assert store(None, rows=in_order(both)).certified_as_of(M1, 15 * S).value.lane[0] == "b"
+    neither = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b", ts_ms=None)
+    assert not store(None, rows=in_order(neither)).certified_as_of(M1, 15 * S).ok
+
+
+@pytest.mark.parametrize("before", [0, 1, 50])
+@pytest.mark.parametrize("over", [0, 1])
+def test_g1_write_14_records_in_the_same_nanosecond_do_not_shift_the_opening(store, before, over):
+    """开连接之前同一纳秒有若干条记录，盘口库里开连接的可见时刻被推后；是否超过 5 秒仍按原读数，两边结论相同。"""
+    t = Books()
+    for i in range(before):
+        note(t, 10, "compactor_restarted")
+    t.open(10, markets=(M1,))
+    t.snap(11, 1)
+    t.delta(15, 2, ts_ms=None)
+    t.rows[-1]["received_at_ns"] += over
+    rest = t.add(12.1, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=12 * S, raw=json.dumps({"orderbook_fp": {"yes_dollars": LEVELS["yes"], "no_dollars": LEVELS["no"]}}))
+    t.delta(20, 3)
+    t.delta(21, 4)
+    s, seen = store(None, rows=in_order(t)), reported(in_order(t), 21)[M1]
+    gap = any(a["start_ns"] <= 12 * S < a["end_ns"] and a["cause"] == "received_untimed" for a in seen["intervals"])
+    assert gap is bool(over) and s.certified_as_of(M1, 12 * S).ok is not gap and s.certified_as_of(M1, 16 * S).ok
+    assert ask(s, 12).ok  # 当时并不知道
+    assert seen["snapshot_checks"]["rest"]["incomparable"] == 1 and rest  # 窗口起点 10 秒时还没有快照
+
+
+@pytest.mark.parametrize("source", ["倒置的抽检", "抽检失败"])
+def test_g1_write_13_ordered_readings_reveal_a_setback_to_both(store, source):
+    def lane(t, conn, sub):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(10, 2, conn=conn)
+
+    t = Books()
+    lane(t, "c1", "a")
+    lane(t, "c2", "b")
+    t.rows = in_order(t)
+    if source == "倒置的抽检":
+        t.add(17, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=20 * S, raw="{}")
+        t.delta(17.1, 3, ts_ms=13_000)
+    else:
+        t.delta(20, 3)
+        t.add(17, "rest_event", None, event="spot_check_failed", reason="x")
+    t.delta(30, 4)
+    t.delta(30, 3, conn="c2")
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
+def test_g1_write_16_between_two_setbacks_is_still_certified(store):
+    from test_quality import two_setbacks
+
+    rows = two_setbacks()
+    s = store(None, rows=rows)
+    assert [s.certified_as_of(M1, t * S).ok for t in (15, 21, 23, 25, 35)] == [True, False, True, False, True]
+    assert states(reported(rows, 40)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 40 * S)
+
+
+def test_g1_write_13_an_alarm_reveals_a_setback_to_both(store):
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(10, 2)
+    note(t, 20, "receive_stalled", lasted_ms=2000)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(30, 4)
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
+def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
+    """随机的两路记录：任一时刻报告认为有效，当且仅当有一路的认证有效。"""
+    rng = random.Random(7)
+    seen = Counter()
+    for _ in range(12):
+        t = Books()
+        for conn, sub in (("c1", "a"), ("c2", "b")):
+            t.open(0, conn, markets=(M1,), sub=sub)
+            t.snap(0, 1, conn=conn)
+            at, seq = 0.0, 1
+            while at < 60:
+                at += rng.choice((rng.uniform(0.5, 6), 1.0))  # 两路常在同一刻收到
+                at = round(at, rng.choice((0, 3)))
+                kind = rng.random()
+                if kind < 0.15:
+                    t.add(at, "ws_event", conn, event="receive_paused", state="started")
+                    at += rng.uniform(0.1, 8)
+                    t.add(at, "ws_event", conn, event="receive_paused", state="ended")
+                elif kind < 0.2:
+                    at += 9
+                    note(t, at, "receive_stalled", lasted_ms=rng.choice((3000, 7000)))
+                else:
+                    seq += 2 if kind < 0.27 else 1
+                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 5, 7))) * 1000) if rng.random() < 0.9 else None)
+                    if kind < 0.27:
+                        seq += 1
+                        t.snap(at + 0.2, seq, conn=conn)
+        rows = in_order(t)
+        s, spans = store(None, rows=rows), reported(rows, 60)[M1]["intervals"]
+        certified = [r for r in s.table("certified_intervals")]
+        for x in spans:
+            for at in {x["start_ns"] + 2000, (x["start_ns"] + x["end_ns"]) // 2}:
+                if x["start_ns"] + 2000 <= at < x["end_ns"] - 2000:
+                    own = {r["state"] for r in certified if r["start_ns"] <= at < r["end_ns"]}
+                    assert (x["state"] == "valid") == ("valid" in own), (at, x, own)
+                    seen[x["cause"]] += 1
+    assert {"received_late", "receive_paused", "receive_stalled", "received_untimed", None} <= set(seen)

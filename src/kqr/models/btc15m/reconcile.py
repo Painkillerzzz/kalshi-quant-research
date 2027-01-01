@@ -134,6 +134,40 @@ def _published(raw: str) -> int:
         raise Unresolved("unexpected_precision") from None
 
 
+@dataclass(frozen=True)
+class Readiness:
+    unusable: Counter
+    comparable: int
+    target_comparable: int
+
+
+def readiness(points: Iterable[tuple[int, str]], contracts: list[Settled], c: Candidate) -> Readiness:
+    """样本外比对之前只查数据：冻结的口径下，有几份的结算值与目标价可以比。
+
+    只看公布值的格式与窗口内的点是否齐全，不求均值，也不与公布值比较，所以结果与相符与否无关。口径必须给定，不得由数据选出。
+    """
+    table, unusable, gaps = index(points), Counter(), {}
+
+    def usable(end_s: int) -> bool:
+        if end_s not in gaps:
+            try:
+                gaps[end_s] = bool(sample(table, end_s, c.sampling, c.endpoint))
+            except Unresolved:
+                gaps[end_s] = False
+        return gaps[end_s]
+
+    closing = opening = 0
+    for m in contracts:
+        try:
+            _published(m.floor_strike_raw), _published(m.expiration_value_raw)
+        except Unresolved as e:
+            unusable[str(e)] += 1
+            continue
+        closing += usable(m.close_s)
+        opening += usable(m.open_s)
+    return Readiness(unusable, closing, opening)
+
+
 def reconcile(points: Iterable[tuple[int, str]], contracts: list[Settled]) -> Report:
     table = index(points)
     means, rows, unusable, wrong = {}, {c: Row() for c in CANDIDATES}, Counter(), set()
