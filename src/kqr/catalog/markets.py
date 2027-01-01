@@ -4,7 +4,7 @@ source_definition_sha256 只覆盖接口原样给出的定义字段。合同里�
 条款与规则模板，属于 G2。
 """
 
-from kqr.core.canonical import digest, loads
+from kqr.core.canonical import TooDeep, digest, loads
 
 # 易变与标签之外的字段一律算定义，包括将来新增的未知字段：宁可多出一个版本，不悄悄忽略变化。
 VOLATILE = {
@@ -28,6 +28,8 @@ def market_rows(raw: str) -> tuple[list[dict], dict]:
     """目录页的唯一结构规则：正文是对象，markets 是数组，每行是对象且 ticker 为非空字符串。返回 (行, 正文)。"""
     try:
         body = loads(raw)
+    except TooDeep as e:
+        raise PageError(str(e)) from None
     except ValueError:
         raise PageError("正文不是合法 JSON") from None
     rows = body.get("markets") if isinstance(body, dict) else None

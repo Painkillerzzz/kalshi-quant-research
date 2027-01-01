@@ -3,6 +3,7 @@
 只检验链路与证据能否反查，数据全部为合成，不是阶段验收，也不代表收益。
 """
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -16,12 +17,16 @@ from test_replay_full_chain import run as run_listed
 
 from kqr.book.types import Book as Depth
 from kqr.catalog.fees import FeeTable
-from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, SettlementPaid
+from kqr.core.canonical import digest, sha256
+from kqr.core.visibility import Answer
+from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, SettlementPaid, decode
 from kqr.oms.ports import Scopes
 from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
+from kqr.replay.record import lines
+from kqr.research.export import Source, export_run
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules, SimVenue
@@ -67,9 +72,13 @@ def intent(at=SEE, tif="ioc", name="i1", until=None):
     return Intent(ENV, name, "fixed", REF, "yes", 5500, 400, tif, at, until or at + 2 * H, ("synthetic",), None)
 
 
+def settings(start=SEE, latency=LATENCY, policy=TiePolicy.ADVERSE_FIRST):
+    return ReplayConfig(ENV, start, start + 8 * H, H, latency, policy, 1, {}, {"book": "0" * 64}, "test")
+
+
 def run(account, plan=None, *, start=SEE, events=None, latency=LATENCY, policy=TiePolicy.ADVERSE_FIRST, rules=lambda *_: RULES, venue_type=SimVenue):
     events = [BOOK, *life()] if events is None else events
-    cfg = ReplayConfig(ENV, start, start + 8 * H, H, latency, policy, 1, {}, {"book": "0" * 64}, "test")
+    cfg = settings(start, latency, policy)
     venue = venue_type(data_environment=ENV, rules=rules, grade=lambda *_: Grade.C, gtc="rest")
     r = replay(cfg, events, {"book": visible_books(events)}, FixedIntents({start: (intent(start),)} if plan is None else plan, cfg.decision_times()), venue, account)
     account.ledger.audit()
@@ -215,3 +224,77 @@ def test_从发现市场到到账_换成正式账户后与手算一致且可重�
         assert [row["used_for"] for _, row in trail(r)] == ["reserve", "fill"] and account.oms.order("i1").intent.market.ticker == LISTED
         results.append((r.manifest_sha256, r.trace_sha256, [e.to_row() for e in ledger.entries]))
     assert results[0] == results[1]
+
+
+def test_正式账户的费率依据在研究导出时逐条与费率表核对(desk):
+    """G3-FEE-06：换一张费率相同、公告不同的表，导出拒绝。"""
+    day = 24 * H
+    begin = T0 - T0 % day
+    account, events = desk(), [BOOK, *life()]
+    r, venue = run(account, events=events)
+    facts = [(decode(json.loads(body)), max(at, begin)) for at, body in account.oms.account._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+    other = Polls().quiet(H).quiet(2 * H)
+    other.rows = [x | {"raw_ref": "other-" + x["raw_ref"]} for x in other.rows]
+
+    def export(polls):
+        fresh = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+        source = Source(r, settings(), tuple(events), fresh, lambda *_: Grade.C, FeeTable(polls.rows, SCHEDULE))
+        return export_run(account.ledger, facts, source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)
+    out = export(BASE)
+    assert [p.net_e6 for p in out.positions] == [2_000_000 - 1_114_800] and "fee_table_unbound" not in out.issues
+    with pytest.raises(ValueError, match="费率表"):
+        export(other)
+
+
+class Gap(FeeTable):
+    """费率查询在 [since, until) 之间没有答复，前后相同。"""
+
+    def __init__(self, since, until):
+        super().__init__(BASE.rows, SCHEDULE)
+        self.since, self.until = since, until
+        self.sha256 = digest([self.sha256, since, until])
+
+    def fee_as_of(self, environment, series, event, trade_ns, known_ns):
+        return Answer(reason="stale") if self.since <= known_ns < self.until else super().fee_as_of(environment, series, event, trade_ns, known_ns)
+
+
+def test_搁置的成交在之后的回报中入账_依据随实际入账的回调核对(desk):
+    """甲成交一半，送达时查不到费率而搁置；乙没有成交，其首个回报到来时重试入账。导出接受这一位置，不接受别的。"""
+    slow = replace(LATENCY, jitter_ns=10_000 * MS)
+    events = [BOOK, *life()]
+    early, late = "i1", "i8"  # 抖动由标识决定：i8 的首个回报晚于 i1 的成交
+    plan = {SEE: tuple(intent(name=n, tif="gtc", until=T0 + 9 * H) for n in (early, late))}
+    probe, _ = run(desk(), plan, events=events, latency=slow)
+    seen = [(t["at_ns"], t["report"]["body"]["intent_id"], t["report"]["kind"]) for t in probe.trace if t["type"] == "report"]
+    first = {n: min(at for at, name, _ in seen if name == n) for n in (early, late)}
+    assert next(at for at, name, kind in seen if (name, kind) == (early, "fill")) < first[late]
+    table = Gap(SEE + 1, first[late])
+    account = desk(table)
+    r, venue = run(account, plan, events=events, latency=slow)
+    (_, _), (_, _), (parent, row), *_ = trail(r)
+    assert (row["used_for"], row["intent_id"], parent["at_ns"], parent["report"]["body"]["intent_id"]) == ("fill", early, first[late], late)
+
+    day = 24 * H
+    begin = T0 - T0 % day
+    facts = [(decode(json.loads(body)), max(t, begin)) for t, body in account.oms.account._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+
+    def export(edit=lambda trace: None, keep=facts):
+        trace = json.loads(json.dumps(r.trace))
+        trace = [t | {"seq": n} for n, t in enumerate(edit(trace) or trace)]
+        fresh = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+        source = Source(replace(r, trace=tuple(trace), trace_sha256=sha256(lines(trace))), settings(latency=slow), tuple(events), fresh, lambda *_: Grade.C, table)
+        return export_run(account.ledger, keep, source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)
+    out = export()
+    assert sum(o.filled_e2 for o in out.orders) == sum(row["used_for"] == "fill" and venue.record(row["intent_id"]).filled_e2 for _, row in trail(r)) > 0
+    assert any(i.startswith("incident") for i in out.issues)  # 曾经搁置，不可认证
+
+    def move(kind, name):
+        def edit(trace):
+            notes = [t for t in trace if t["type"] == "evidence"]
+            trace.remove(notes[1])
+            i = trace.index(next(t for t in trace if t["type"] == "report" and t["report"]["kind"] == kind and t["report"]["body"]["intent_id"] == name))
+            trace.insert(i + 1, notes[1])
+        return edit
+    for target in (("fill", early), ("rested", early), ("accepted", early), ("closed", late)):
+        with pytest.raises(ValueError, match="费率依据"):
+            export(move(*target))
