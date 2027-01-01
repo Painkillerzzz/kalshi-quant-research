@@ -3,6 +3,7 @@
 import copy
 import json
 import pickle
+import warnings
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
@@ -12,6 +13,8 @@ from learn_samples import HAVE, needs
 
 pytestmark = needs("numpy")
 if HAVE["numpy"]:
+    import numpy as np
+
     from kqr.learn import demo
     from kqr.learn.launch import Launcher, state_of, table
     from kqr.learn.predictions import Base, stack
@@ -496,6 +499,73 @@ def test_fit_cannot_change_its_model_after_handing_it_over(case):
     for x in held["arrays"].values():
         x *= 2
     assert a.version == version == run.artifacts["model"][0].version == run.rows["model"][0].model_version
+
+
+def reshaped(x):
+    """普通读者能对一个数组头做的全部就地改动，不碰任何一个元素。"""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for change in (lambda: setattr(x, "dtype", "i8"), lambda: setattr(x, "shape", (1, x.size)), lambda: setattr(x, "strides", (0,) * x.ndim), lambda: setattr(x.base, "shape", (x.size, 1))):
+            try:
+                change()
+            except (AttributeError, TypeError, ValueError):
+                pass
+    return x
+
+
+def test_reshaping_targets_does_not_reach_the_next_model(case):
+    w, job = first(case)
+    seen = []
+
+    def rude(r):
+        seen.append([(x.shape, x.dtype.str, x.strides) for x in (r.targets.y, r.targets.weight)])
+        out = table(r)
+        reshaped(r.targets.y), reshaped(r.targets.weight)
+        return out
+
+    alone, run = launcher(w), launcher(w, one=rude, two=rude, model=table)
+    alone(job), run(job)
+    assert seen[0] == seen[1] and run.artifacts["model"][0].version == alone.artifacts["model"][0].version
+
+
+def test_reshaping_weights_someone_was_given_changes_nothing_kept(case, tmp_path):
+    w, job = first(case)
+    held = []
+
+    def keeps(r):
+        a, run = table(r)
+        held.append(a)
+        return a, run
+
+    run = launcher(w, model=keeps)
+    run(job)
+
+    def state():
+        a = run.results(job).artifacts["model"][0]
+        return a.version, [(k, v.shape, v.dtype.str, v.strides, v.tolist()) for k, v in a.arrays.items()], run.results(job).rows
+
+    before, got = state(), run.results(job)
+    for a in (held[0], got.folds[0].artifacts["model"], got.artifacts["model"][0]):
+        for x in (*a.arrays.values(), *dict(a.arrays).values(), *(v for _, v in a.arrays.items()), *(a.arrays[k] for k in a.arrays)):
+            reshaped(x)
+        assert state() == before
+    a = run.artifacts["model"][0]
+    a.save(tmp_path / "m")
+    assert type(a).load(tmp_path / "m").version == a.version == run.rows["model"][0].model_version
+
+
+def test_reading_weights_does_not_copy_them(case):
+    from kqr.learn.fixed import Arrays, fixed
+
+    w, job = first(case)
+    run = launcher(w)
+    run(job)
+    a, b = run.artifacts["model"][0], run.results(job).folds[0].artifacts["model"]
+    big = np.arange(12.0).reshape(3, 4)
+    kept = Arrays({"x": big, "part": big[1:, ::2], "none": np.empty((0, 3)), "one": np.array(2.0)})
+    assert all(np.shares_memory(a.arrays[k], b.arrays[k]) and np.shares_memory(a.arrays[k], replace(a, seed=9).arrays[k]) for k in a.arrays if a.arrays[k].size)
+    assert np.shares_memory(fixed(kept["x"]), kept["x"]) and fixed(kept["x"][1:]).tolist() == big[1:].tolist() and fixed(kept["x"].T).tolist() == big.T.tolist()
+    assert kept["part"].tolist() == big[1:, ::2].tolist() and kept["none"].shape == (0, 3) and kept["one"] == 2
 
 
 def test_artifacts_still_copy_and_pickle(case, tmp_path):

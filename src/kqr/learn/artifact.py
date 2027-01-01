@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from kqr.core.canonical import digest, sha256
-from kqr.learn.fixed import fixed
+from kqr.learn.fixed import Arrays, fixed
 from kqr.learn.training import Source, plain
 from kqr.models.interface import ModelCard
 
@@ -61,8 +61,9 @@ class Artifact:
         if self.ready_at_ns < self.cutoff_ns:
             raise ValueError("训练完成早于信息截止")
         Source.of(self).require({f"预处理器 {k} ": p for k, p in self.preps.items()})
-        for k in ("config", "preps", "arrays", "environment", "intake"):  # 版本由内容算出，登记之后不能再变
+        for k in ("config", "preps", "environment", "intake"):  # 版本由内容算出，登记之后不能再变
             object.__setattr__(self, k, fixed(getattr(self, k)))
+        object.__setattr__(self, "arrays", Arrays(self.arrays))
 
     def _meta(self) -> dict:
         row = {f.name: getattr(self, f.name) for f in fields(self)}
