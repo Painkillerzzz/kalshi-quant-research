@@ -215,11 +215,11 @@ def stream(
     for r in rows:
         batch.append(r)
         if len(batch) == batch_size:
-            still_allowed(access)
+            still_allowed(access, batch)
             yield batch
             batch = []
     if batch:
-        still_allowed(access)
+        still_allowed(access, batch)
         yield batch
 
 

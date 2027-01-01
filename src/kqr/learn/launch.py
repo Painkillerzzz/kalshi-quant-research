@@ -155,14 +155,14 @@ class Launcher:
         split = Split(scope, frozenset(job.questions), {i: job.groups[i] for i in (*job.training, *job.questions)})
         out, rows_of = {}, {}
         for name, (a, run) in fitted.items():
-            still_allowed(self.access)  # 样本只读入一次，交给每个模型之前都再核对现行许可
+            still_allowed(self.access, asked)  # 样本只读入一次，交给每个模型之前都再核对现行许可
             given = Predictor(a, run, self.outcomes, lambda s: job.questions[s.sample.sample_id])(asked, mode="out_of_fold")
             made = [abstain(x, reason) if (reason := self._missing(s)) else x for (x, _), s in zip(given, asked, strict=True)]
             if made:
                 check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features, model=a)
             rows_of[name] = tuple(made)
             out[name] = {x.sample_id: prediction(x, q, a.card()) for x, q in zip(made, requests, strict=True)}
-        still_allowed(self.access)
+        still_allowed(self.access, asked)
         self._done.setdefault(_trial(job), {})[scope.fold] = Batch(split, {name: a for name, (a, _) in fitted.items()}, rows_of)
         return out
 
@@ -203,6 +203,7 @@ class Launcher:
 
     def _read(self, wanted: Mapping[str, object], groups: Mapping[str, str]) -> tuple[Slice, ...]:
         rows = list(self.access.slices(sample_ids=frozenset(wanted))) if wanted else []
+        still_allowed(self.access, rows)
         roster(s.sample.sample_id for s in rows)
         found = {s.sample.sample_id: s for s in rows}
         if extra := found.keys() - wanted.keys():
@@ -244,8 +245,8 @@ class Launcher:
         return {"inputs_sha256": digest(sorted(inputs)), "groups_sha256": digest(sorted(groups)), "labels_version": self.labels_version, "labels_sha256": digest(sorted(labels, key=lambda x: x[0])), "labels_latest_ns": latest}
 
     def _fit(self, name: str, fit: Fit, r: Round, intake: Mapping[str, object]) -> tuple[Artifact, Run]:
-        still_allowed(self.access)
-        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup(), lambda: still_allowed(self.access))))  # 各模型各拿一份，互不影响
+        still_allowed(self.access, r.samples)
+        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup(), lambda: still_allowed(self.access, r.samples))))  # 各模型各拿一份，互不影响
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")
