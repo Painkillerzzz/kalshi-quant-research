@@ -106,7 +106,6 @@ class Recorder:
         self.records_per_segment, self.base_delay_s, self.max_delay_s = records_per_segment, base_delay_s, max_delay_s
         self.state = Continuity(markets, clock())
         self.degraded_retry_s = degraded_retry_s
-        self._since_seal = 0
         self._command = 0
         self._recovered = False
         self._connected = False
@@ -121,7 +120,6 @@ class Recorder:
     def _record(self, kind: str, connection: str, **extra) -> None:
         rec = self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
         self.state.feed({**rec, "raw_ref": f"live:{rec['ingest_seq']}"})
-        self._since_seal += 1
 
     def _backoff(self, failures: int) -> float:
         return min(self.max_delay_s, self.base_delay_s * 2 ** min(failures, 16)) * random.uniform(0.5, 1)
@@ -152,7 +150,6 @@ class Recorder:
             except (OSError, WebSocketException, TimeoutError):
                 pass  # 断线原因已记入 ws_close；建连失败时缺口本来就开着
             self.store.seal()
-            self._since_seal = 0
             failures = 0 if self._recovered else failures + 1
             protocol_failures = 0 if self._recovered else protocol_failures + (ended is not None)
             if ended and (ended.stop or protocol_failures >= self.max_protocol_failures):
@@ -237,7 +234,7 @@ class Recorder:
                             self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
                             self.store.release(connection, resumed=True)
                         # 平稳时连续读，至多隔 TEND_S 做一次下面的检查；有事要办或须停读的立即去办
-                        if pending or not self._recovered or self._unsure or self.state.need_snapshot or self.state.need_reconnect or self.store.full or self._since_seal >= self.records_per_segment or now() >= until:
+                        if pending or not self._recovered or self._unsure or self.state.need_snapshot or self.state.need_reconnect or self.store.full or self.store.unsealed >= self.records_per_segment or now() >= until:
                             break
             except TimeoutError:
                 pass
@@ -257,9 +254,8 @@ class Recorder:
                 self._unsure, self._listing = False, await self._send(ws, "list_subscriptions", {})
             if self.state.need_reconnect:
                 raise _EndSession("subscription_ended")
-            if self._since_seal >= self.records_per_segment:
+            if self.store.unsealed >= self.records_per_segment:
                 self.store.seal()
-                self._since_seal = 0
             if self.state.sid is None:
                 continue
             open_markets = {name: m for name, m in self.state.markets.items() if not m.closed}

@@ -714,3 +714,53 @@ def test_killed_with_a_backlog_leaves_a_prefix_without_holes(tmp_path):
     found = rows(tmp_path / "d")
     assert [r["ingest_seq"] for r in found] == list(range(len(found)))
     assert [r["raw"] for r in found[:-1]] == [f"r{i}" for i in range(len(found) - 1)] and 50 <= len(found) - 1 < 5000
+
+
+def test_the_manifest_written_while_recording_equals_one_rebuilt_from_the_segments(tmp_path):
+    """封段不再逐行解析，清单内容随写入累计。删掉清单由段文件重建，逐行相同。"""
+    import sqlite3
+
+    def manifest():
+        with contextlib.closing(sqlite3.connect(tmp_path / "d" / "manifest.sqlite3")) as db:
+            return [db.execute(f"SELECT * FROM {t} ORDER BY 1, 2").fetchall() for t in ("raw_segments", "record_index")]
+
+    with queued(tmp_path / "d") as q:
+        for i, at in enumerate([5, 3, 9, 7, 2**62, 1, 8, 8]):
+            q.append({"kind": "note", "raw": "行情\\n" * i, "received_at_ns": at, **({"index": [f"k{i % 3}", f"v{i}"]} if i % 2 else {})})
+            if i in (2, 3):
+                q.seal()
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        s.append({"kind": "note"})  # 直接写盘，且没有收到时刻
+    written = manifest()
+    assert len(written[0]) == 4 and len(written[1]) == 4
+    for p in (tmp_path / "d").glob("manifest.sqlite3*"):
+        p.unlink()
+    SegmentStore(tmp_path / "d", environment="synthetic").close()
+    assert manifest() == written
+
+
+def test_a_segment_that_reads_back_differently_is_not_sealed(tmp_path):
+    with pytest.raises(StoreFailed, match="读回的内容与写入的不符"), SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "aaaa", "received_at_ns": 1})
+        s.flush()
+        data = s._path.read_bytes()
+        with open(s._path, "r+b") as f:  # 磁盘上的字节被改动，行数与格式都不变
+            f.seek(data.index(b"aaaa"))
+            f.write(b"b")
+        s.seal()
+
+
+def test_connections_share_one_segment_counter(tmp_path):
+    """两路同时录制，合计达到上限封一次，不再紧跟一个很小的段。"""
+
+    async def go(q, port):
+        async with recording(q, port) as recorders:
+            for r in recorders:
+                r.records_per_segment = 60
+            await asyncio.sleep(1.5)
+
+    with exchange() as port, queued(tmp_path / "d") as q:
+        asyncio.run(go(q, port))
+    reader = SegmentReader(tmp_path / "d")
+    sizes = [len(list(reader.segment(n))) for n in reader.segments]
+    assert len(sizes) >= 4 and all(x >= 60 for x in sizes[1:-2])  # 首段在改上限之前，末两段由断开封出

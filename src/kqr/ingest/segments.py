@@ -377,6 +377,28 @@ def _origin(path: Path) -> tuple[str, int]:
     return instance, int(first)
 
 
+class _Tally:
+    """一段的清单内容，随写入累计。"""
+
+    def __init__(self, header: dict, line: bytes):
+        self.header, self.hash = header, hashlib.sha256(line)
+        self.rows, self.bytes, self.index = 0, len(line), []
+        self.seqs = self.times = (None, None)
+
+    def add(self, rows: list[tuple], data: bytes) -> None:
+        self.hash.update(data)
+        self.rows += len(rows)
+        self.bytes += len(data)
+        self.seqs = _span(self.seqs, [seq for seq, *_ in rows])
+        self.times = _span(self.times, [at for _, _, at, _ in rows if at is not None])
+        self.index += [(index[0], seq, index[1]) for seq, _, _, index in rows if index is not None]
+
+
+def _span(known: tuple, more: list) -> tuple:
+    more = more + [x for x in known if x is not None]
+    return min(more, default=None), max(more, default=None)
+
+
 class SegmentStore:
     full = False  # 直接写盘没有待写队列，见 writer.py
 
@@ -419,7 +441,7 @@ class SegmentStore:
     def append(self, record: dict) -> dict:
         """写入一条记录。返回后尚不保证持久，须等 flush。"""
         rec, line = self.prepare(record)
-        self.write(rec["ingest_seq"], line)
+        self.write([(rec["ingest_seq"], line, rec.get("received_at_ns"), rec.get("index"))])
         return rec
 
     def prepare(self, record: dict) -> tuple[dict, bytes]:
@@ -432,13 +454,21 @@ class SegmentStore:
         self._seq += 1
         return rec, line
 
-    def write(self, seq: int, line: bytes) -> None:
+    def write(self, rows: list[tuple]) -> None:
+        """写入一批：(采集序号, 一行, 收到时刻, 索引)，合成一次写出。段的统计与摘要在此累计，封段时不再逐行解析。"""
         self.check()
         if self._file is None:
-            self._open_segment(seq)
-        self._guard(lambda: self._file.write(line))
-        self._count += 1
+            self._open_segment(rows[0][0])
+        data = b"".join([line for _, line, *_ in rows])
+        self._guard(lambda: self._file.write(data))
+        self._tally.add(rows, data)
+        self._count += len(rows)
         self._fault("after_write")
+
+    @property
+    def unsealed(self) -> int:
+        """当前段的记录数。各路共用，达到上限时由最先看到的一路封段。"""
+        return self._count if self._file is not None else 0
 
     def check(self) -> None:
         if self.failed:
@@ -557,13 +587,15 @@ class SegmentStore:
             "config": self._config,
         }
 
+        line = _dump(header)
+
         def create():
             self._file = open(self._path, "xb", opener=private)
-            self._file.write(_dump(header))
+            self._file.write(line)
             _fsync_dir(self.root / "open")
 
         self._guard(create)
-        self._count = 0
+        self._count, self._tally = 0, _Tally(header, line)
 
     # ---- 封段与恢复 ----
 
@@ -589,9 +621,14 @@ class SegmentStore:
             clear_leftovers(self.root / d, ".tmp")
 
     def _promote(self, path: Path) -> str:
-        """写完并已刷盘的段直接改名进入 sealed/，不再写第二遍。改名是原子的，中断时文件恰在其中一处：在 open/ 的下次接管，在 sealed/ 的下次补登记。"""
-        data = path.read_bytes()
-        name = sha256(data)
+        """写完并已刷盘的段直接改名进入 sealed/，不再写第二遍。改名是原子的，中断时文件恰在其中一处：在 open/ 的下次接管，在 sealed/ 的下次补登记。
+
+        读回整个文件求摘要，须与写入时累计的相同。不逐行解析：那是上千万步的纯 Python 计算，即使在另一线程也会拖住接收。
+        """
+        with open(path, "rb") as f:
+            name = hashlib.file_digest(f, "sha256").hexdigest()
+        if name != self._tally.hash.hexdigest():
+            raise StoreFailed(f"段 {path.name} 读回的内容与写入的不符")
         target = self.root / "sealed" / f"{name}.jsonl"
         if target.exists():
             raise StoreFailed(f"已有段文件 {name[:12]}，不应再次封出")  # 段头含录制实例与时刻，不会相同
@@ -601,7 +638,7 @@ class SegmentStore:
         _fsync_dir(self.root / "sealed")
         _fsync_dir(self.root / "open")
         self._fault("after_seal")
-        self._register(name, data)
+        self._enter(name, self._tally)
         self._fault("after_manifest")
         return name
 
@@ -618,18 +655,22 @@ class SegmentStore:
         end, records, _ = _valid_prefix(data)
         if sha256(data) != name or end != len(data):
             raise StoreFailed(f"段文件 {name[:12]} 与摘要不符或内容损坏")
-        header, body = records[0], records[1:]
+        header = records[0]
         if header.get("format") != FORMAT:
             raise StoreFailed(f"段文件 {name[:12]} 的格式为 {header.get('format')}，本版本只读 {FORMAT}")
-        times = [r["received_at_ns"] for r in body if r.get("received_at_ns") is not None]
-        seqs = [r["ingest_seq"] for r in body]
+        tally = _Tally(header, b"")
+        tally.add([(r["ingest_seq"], b"", r.get("received_at_ns"), r.get("index")) for r in records[1:]], b"")
+        tally.bytes = len(data)
+        self._enter(name, tally)
+
+    def _enter(self, name: str, tally: "_Tally") -> None:
+        header = tally.header
         self.db.execute("BEGIN IMMEDIATE")
         # 索引来自段内记录，与清单行同一事务写入，因此丢失检查点或重建 SQLite 后仍然完整
-        self.db.executemany("INSERT OR IGNORE INTO record_index VALUES(?,?,?)", [(r["index"][0], r["ingest_seq"], r["index"][1]) for r in body if "index" in r])
+        self.db.executemany("INSERT OR IGNORE INTO record_index VALUES(?,?,?)", tally.index)
         self.db.execute(
             "INSERT OR IGNORE INTO raw_segments VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (name, header["recorder_instance_id"], header["environment"], len(body), len(data),
-             min(seqs, default=None), max(seqs, default=None), min(times, default=None), max(times, default=None),
+            (name, header["recorder_instance_id"], header["environment"], tally.rows, tally.bytes, *tally.seqs, *tally.times,
              json.dumps(header, ensure_ascii=False, sort_keys=True)),
         )
         self.db.execute("COMMIT")

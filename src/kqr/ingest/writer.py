@@ -31,7 +31,8 @@ class BackgroundStore:
         """
         self._store, self._notice, self._clock = store, notice, clock
         self.flush_interval_s, self.late_s, self.stall_s, self.limit_bytes, self.spare_bytes, self.stop_s = flush_interval_s, late_s, stall_s, limit_bytes, spare_bytes, stop_s
-        self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行) 或封段标记
+        self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行, 索引) 或封段标记
+        self._unsealed = 0  # 上次要求封段之后入队的条数
         self._bytes = 0  # 尚未写入文件的字节数
         self._oldest: float | None = None  # 已取走而未落盘的最早一条的入队时刻
         self._oldest_ns: int | None = None  # 已取走而未落盘的各条中最早的收到时刻；与入队先后无关
@@ -80,7 +81,8 @@ class BackgroundStore:
                 self.lost_since_ns = at if self.lost_since_ns is None else min(at, self.lost_since_ns)
             self.check()
             rec, line = self._store.prepare(record)
-            self._queue.append((time.monotonic(), at, rec["ingest_seq"], line))
+            self._queue.append((time.monotonic(), at, rec["ingest_seq"], line, rec.get("index")))
+            self._unsealed += 1
             self._bytes += len(line)
             self._more.notify_all()
         return rec
@@ -94,7 +96,13 @@ class BackgroundStore:
         with self._more:
             self.check()
             self._queue.append(SEAL)
+            self._unsealed = 0
             self._more.notify_all()
+
+    @property
+    def unsealed(self) -> int:
+        """上次要求封段之后的记录数，各路合计。"""
+        return self._unsealed
 
     @property
     def full(self) -> bool:
@@ -178,11 +186,11 @@ class BackgroundStore:
                         self._oldest = batch[0][0] if self._oldest is None else self._oldest
                         self._oldest_ns = min([x[1] for x in batch] + ([] if self._oldest_ns is None else [self._oldest_ns]))
                     last = self._closing and not self._queue
-                for *_, seq, line in batch:
-                    self._store.write(seq, line)
+                if batch:
+                    self._store.write([(seq, line, at, index) for _, at, seq, line, index in batch])
                     self._progress += 1
                 with self._more:
-                    self._bytes -= sum(len(line) for *_, line in batch)
+                    self._bytes -= sum(len(x[3]) for x in batch)
                     self._more.notify_all()
                 if sealing:
                     self._store.seal()
