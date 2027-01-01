@@ -189,8 +189,8 @@ def settlements(dev: DevSet, vault: Vault, universe: Sequence[Sample], world: Wo
 
 def scored_status(dev: DevSet, vault: Vault, record: Sequence[dict], status: Mapping[str, str], expected: int) -> dict[str, int]:
     """共同评分的样本按映射状态计数：各模型都给出概率，且盲测段开始之前已有结果。合计须与报告的共同评分数相同。"""
-    given = Counter(r["sample_id"] for r in record if r["p_yes"] is not None)
-    done = vault.scorer(min(low for low, _ in dev.opening.sealed) - 1, exploratory=dev.experiment.scope.exploratory)(i for i, n in given.items() if n == len({r["model"] for r in record}))
+    given, models = Counter(r["sample_id"] for r in record if r["p_yes"] is not None), len({r["model"] for r in record})
+    done = vault.scorer(min(low for low, _ in dev.opening.sealed) - 1, exploratory=dev.experiment.scope.exploratory)(i for i, n in given.items() if n == models)
     out = dict(sorted(Counter(status[i] for i in done).items()))
     if sum(out.values()) != expected:
         raise ValueError(f"按映射状态计的共同评分合计 {sum(out.values())}，报告为 {expected}")
@@ -278,7 +278,7 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
     first, last = manifest["start_ns"] + LENGTH_S * SECOND, manifest["end_ns"]
     plan = split(first, (last - first) // DAY + 1)
     explored, seen = mode(d)  # 经探索查询得来的样本只比较概率，登记为探索实验，不回放成交
-    status, vault = {s.sample_id: m for s, m in seen.items()}, settled_labels(root / "labels", d)
+    status, vault = {s.sample_id: m for s, m in seen.items()}, settled_labels(root, d)
     world = None if explored else world
     experiment, trading = synthetic_experiment(plan, seed, exploratory=explored), desk.experiment(plan, seed)
     commit, built = code_version(), manifest["commit"]  # 运行版本与样本的构建版本分开记录

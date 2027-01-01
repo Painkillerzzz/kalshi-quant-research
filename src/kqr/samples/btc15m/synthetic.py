@@ -17,6 +17,7 @@ from kqr.data.manifest import Source as Origin
 from kqr.data.types import text_sha256
 from kqr.models.btc15m.inputs import SECOND, IndexTick
 from kqr.models.btc15m.settlement import DEFAULT, Convention, settle
+from kqr.samples.btc15m.labels import Rules, rule_history
 from kqr.samples.btc15m.slices import DEFINITION, LENGTH_S, SERIES, SOURCES, Btc15m, Planned, Spec, TradeFeed, feature_set, planned, sources, universe
 
 ENVIRONMENT, START_S = "synthetic", 1_800_000_000
@@ -64,9 +65,23 @@ class World:
     def contracts(self) -> "Contracts":
         return Contracts(self.definitions, self.mapping, self.withdrawn_s)
 
+    def rules(self) -> Rules:
+        """各合约条款与映射状态的历史，与查询方式无关。决定样本身份，也供评分端核对标签的依据。"""
+        changes: dict[str, list[int]] = {}
+        for f in self.definitions:
+            changes.setdefault(f.entity[2], []).append(f.available_at_ns)
+        if self.withdrawn_s is not None:
+            for ticker, seen in changes.items():
+                seen.append(max(min(seen), _close_s(ticker) * SECOND - self.withdrawn_s * SECOND))
+        return rule_history(self.contracts(), ENVIRONMENT, changes)
+
     def open(self, spec: Spec = Spec()):
         """供 kqr.data.view.build 使用。"""
         return Btc15m(spec, self.exploratory), sources(self.contracts(), Books(self.books, self.trades), FactTable(self.feeds), self.ticks, ENVIRONMENT, exploratory=self.exploratory)
+
+
+def _close_s(ticker: str) -> int:
+    return int(ticker.removeprefix(f"{SERIES}-SYN"))
 
 
 class Contracts:
@@ -78,7 +93,7 @@ class Contracts:
         self._table, self._mapping, self._withdrawn_s = FactTable(facts), mapping, withdrawn_s
 
     def _status(self, ticker: str, at_ns: int) -> str:
-        gone = self._withdrawn_s is not None and at_ns >= (int(ticker.removeprefix(f"{SERIES}-SYN")) - self._withdrawn_s) * SECOND
+        gone = self._withdrawn_s is not None and at_ns >= (_close_s(ticker) - self._withdrawn_s) * SECOND
         return "proposed" if gone else self._mapping
 
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
@@ -227,5 +242,5 @@ def manifest(w: World, *, seed: int, commit: str, spec: Spec = Spec()) -> Manife
     asked = {"contracts": "explore_as_of"} if w.exploratory else {}
     closes = [p.close_ns for p in w.plan]
     return Manifest(ENVIRONMENT, commit, closes[0] - LENGTH_S * SECOND, closes[-1], tuple(Origin(s, allowed, Coverage(deployed=False, collected=False), (SERIES,)) for s in SOURCES),
-                    tuple((k, text_sha256(sorted(map(repr, v)))) for k, v in inputs.items()), max(x.available_at_ns for v in facts.values() for x in v), {"samples": DEFINITION},
+                    (*((k, text_sha256(sorted(map(repr, v)))) for k, v in inputs.items()), ("rules", text_sha256(w.rules()))), max(x.available_at_ns for v in facts.values() for x in v), {"samples": DEFINITION},
                     feature_set(spec, exploratory=w.exploratory).feature_version, seed, asked | {"endpoint": spec.convention.endpoint, "rounding": spec.convention.rounding})  # fmt: skip

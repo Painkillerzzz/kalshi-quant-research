@@ -118,7 +118,7 @@ def test_predictions_do_not_change_when_outcomes_change(root, done, tmp_path, mo
     monkeypatch.setattr(develop, "PARAMS", FAST)
     _, w = root
     flipped = replace(w, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) for r in w.results))
-    shutil.copytree(root[0] / "dataset", tmp_path / "data/dataset")
+    shutil.copytree(root[0], tmp_path / "data", ignore=shutil.ignore_patterns("labels"))
     write_settled(tmp_path / "data/labels", Dataset(root[0] / "dataset").snapshot_id, label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results), flipped.contracts())
     report = develop.run(tmp_path / "data", tmp_path / "out")
     assert report["predictions_sha256"] == done[1]["predictions_sha256"]
@@ -226,6 +226,19 @@ def test_every_configuration_in_the_design_fits_the_stored_index(window, step, h
     develop.check_lookback(models, need + 1)  # 两端都要：窗口 n 个收益须有 n + 1 个秒值
     with pytest.raises(ValueError, match=f"{need} 秒"):
         develop.check_lookback(models, need)
+
+
+def test_common_scores_are_counted_by_status_sample_by_sample():
+    """BTC-180-06：缺答、未结算与被排除的都不计；样本翻倍后各状态也翻倍，与逐个核对相同。"""
+    for copies in (1, 2):
+        ids = [f"{i}-{k}" for i in range(copies) for k in ("a", "b", "c", "unanswered", "unsettled")]  # 被排除的没有请求，不在预测表里
+        status = {i: "proposed" if i.endswith("b") else "mapped" for i in [*ids, "excluded"]}
+        record = [{"sample_id": i, "model": m, "p_yes": None if i.endswith("unanswered") and m == "y" else 0.5} for i in ids for m in ("x", "y", "z")]
+        dev = SimpleNamespace(opening=SimpleNamespace(sealed=[(10, 20)]), experiment=SimpleNamespace(scope=SimpleNamespace(exploratory=True)))
+        vault = SimpleNamespace(scorer=lambda by, *, exploratory: lambda asked: {i: () for i in asked if by == 9 and not i.endswith("unsettled")})
+        assert develop.scored_status(dev, vault, record, status, 3 * copies) == {"mapped": 2 * copies, "proposed": copies}
+        with pytest.raises(ValueError, match="共同评分合计"):
+            develop.scored_status(dev, vault, record, status, 3 * copies + 1)
 
 
 def launched(root, **params):

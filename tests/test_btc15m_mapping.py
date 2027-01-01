@@ -21,7 +21,7 @@ from kqr.research.registry import Registry
 from kqr.samples.btc15m import develop, synthetic
 from kqr.samples.btc15m import slices as x
 from kqr.samples.btc15m.__main__ import main, make
-from kqr.samples.btc15m.labels import settled, write_settled
+from kqr.samples.btc15m.labels import settled, write_rules, write_settled
 
 ENV = synthetic.ENVIRONMENT
 KINDS = ("normal", "strike_late", "closed_early")
@@ -196,6 +196,8 @@ def test_a_manifest_that_contradicts_its_slices_is_refused_before_anything_is_wr
         data = edited(formal, tmp_path / "data", lambda c: c.update(contracts="latest"))
     else:
         w, data = synthetic.world(1, days=14, scenarios=("closed_early",)), tmp_path / "data"
+        (tmp_path / "data").mkdir()
+        write_rules(data / "rules.json", w.rules())
         rows, m = x.universe(ENV, w.plan, w.contracts()), synthetic.manifest(w, seed=1, commit="A")
         write(data / "dataset", m, x.Btc15m().features, rows, build(rows, w.open, m.snapshot_id, exploratory=True))
         shutil.copytree(formal / "labels", data / "labels")
@@ -218,7 +220,7 @@ def test_labels_of_another_query_or_sample_are_refused(formal, tmp_path, monkeyp
     d = Dataset(formal / "dataset")
 
     def swapped(name, write):
-        shutil.copytree(formal / "dataset", tmp_path / name / "dataset")
+        shutil.copytree(formal, tmp_path / name, ignore=shutil.ignore_patterns("labels"))
         write(tmp_path / name / "labels")
         return tmp_path / name
 
@@ -242,11 +244,80 @@ def test_labels_of_another_query_or_sample_are_refused(formal, tmp_path, monkeyp
         source = json.loads((p / "source.json").read_text())
         (p / "source.json").write_text(json.dumps(source | {"contracts": "contract_as_of"}))
 
-    for name, write, why in (("table", table_only, "内容摘要"), ("relaxed", relaxed, "尚未核准")):
+    for name, write, why in (("table", table_only, "内容摘要"), ("relaxed", relaxed, "规则依据")):
         with pytest.raises(ValueError, match=why):
-            settled(swapped(name, write) / "labels", d)
+            settled(swapped(name, write), d)
     good = swapped("good", lambda p: write_settled(p, d.snapshot_id, given, plain.contracts()))
     assert develop.run(good, tmp_path / "good-out")["exploratory"] is False
+
+
+def relabel(source, out, change):
+    """复制样本，只改标签目录里的来源说明，不动标签表。"""
+    shutil.copytree(source, out)
+    path = out / "labels/source.json"
+    body = json.loads(path.read_text())
+    change(body)
+    path.write_text(json.dumps(body))
+    return out
+
+
+def test_labels_of_two_mapping_histories_cannot_be_exchanged(tmp_path):
+    """BTC-180-04：同一种子、同样的行情与入选名单，只有映射何时退回待核准不同。快照因此不同，两份实际生成的标签目录互换即拒绝；重建则快照不变。"""
+    steady, turned = ({"explore": True} | kw for kw in ({}, {"withdrawn_s": 400}))
+    a, b = small(tmp_path / "a", **steady), small(tmp_path / "b", **turned)
+    (da, db) = (Dataset(p / "dataset") for p in (a, b))
+    assert list(da.universe()) == list(db.universe()) and da.snapshot_id != db.snapshot_id
+    for kept, other, d in ((a, b, da), (b, a, db)):
+        out = tmp_path / f"{kept.name}-swapped"
+        shutil.copytree(kept, out, ignore=shutil.ignore_patterns("labels"))
+        shutil.copytree(other / "labels", out / "labels")
+        with pytest.raises(ValueError, match="所属样本"):
+            develop.run(out, tmp_path / "out")
+        shutil.copy(other / "rules.json", out / "rules.json")
+        with pytest.raises(ValueError, match="规则历史"):
+            settled(out, d)
+    assert not (tmp_path / "out").exists()
+    again = synthetic.world(1, days=14, scenarios=("closed_early",), **turned)
+    assert synthetic.manifest(again, seed=1, commit=db.manifest["manifest"]["commit"]).snapshot_id == db.snapshot_id
+    late = synthetic.world(1, days=14, scenarios=("closed_early",), explore=True, withdrawn_s=399)
+    assert synthetic.manifest(late, seed=1, commit=db.manifest["manifest"]["commit"]).snapshot_id != db.snapshot_id
+
+
+def test_incomplete_or_foreign_rule_evidence_is_refused_before_anything_is_written(formal, tmp_path):
+    """BTC-180-02 剩余项：标签表与 mapped 都不动，只缺一项依据，或把依据换成同一合约的另一版，都不收。"""
+    history = json.loads((formal / "rules.json").read_text())
+    ticker = history[0]["ticker"]
+    first, last = (pick(v for v in history if v["ticker"] == ticker) for pick in (next, lambda vs: list(vs)[-1]))
+    assert first["definition_sha256"] != last["definition_sha256"]
+    of = lambda body: next(r for r in body["rules"] if r["ticker"] == ticker)  # noqa: E731
+    bad = {
+        "no_definition": lambda b: of(b).pop("definition_sha256"), "no_evidence": lambda b: of(b).pop("definition_evidence"), "no_status": lambda b: of(b).pop("mapping_status"),
+        "older_version": lambda b: of(b).update({k: first[k] for k in ("definition_sha256", "definition_evidence")}), "other_definition": lambda b: of(b).update(definition_sha256=first["definition_sha256"]),
+        "other_evidence": lambda b: of(b).update(definition_evidence=first["definition_evidence"]), "one_short": lambda b: b["rules"].pop(), "twice": lambda b: b["rules"].append(b["rules"][0]),
+        "no_rules": lambda b: b.pop("rules"), "extra": lambda b: b.update(note="x"),
+    }
+    for name, change in bad.items():
+        with pytest.raises(ValueError, match="规则依据|缺项"):
+            develop.run(relabel(formal, tmp_path / name, change), tmp_path / "out")
+    for name in ("edited", "gone"):
+        shutil.copytree(formal, tmp_path / name)
+        rules = tmp_path / name / "rules.json"
+        rules.write_text(json.dumps(history[1:])) if name == "edited" else rules.unlink()
+        with pytest.raises(ValueError, match="规则历史"):
+            develop.run(tmp_path / name, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_second_observation_of_the_same_revision_is_read_back(formal, tmp_path):
+    """BTC-180-05：先知道结果，稍后才补足结算时刻，是同一修订的两次观测，各有一条依据。"""
+    w, d = synthetic.world(1, days=14, scenarios=("closed_early",)), Dataset(formal / "dataset")
+    full, *rest = x.label_rows(ENV, w.plan, w.contracts(), w.results)
+    early = replace(full, settled_at_ns=None, final_value_raw=None)
+    late = replace(full, observation=1, available_at_ns=full.available_at_ns + 60 * x.SECOND, evidence_ids=("later",))
+    shutil.copytree(formal, tmp_path / "data", ignore=shutil.ignore_patterns("labels"))
+    write_settled(tmp_path / "data/labels", d.snapshot_id, [early, late, *rest], w.contracts())
+    vault, one = settled(tmp_path / "data", d), next(r.sample.sample_id for r in d.universe() if r.tickers == (full.ticker,))
+    assert [vault.labels((one,), t)[one][0].settled_at_ns for t in (late.available_at_ns - 1, late.available_at_ns)] == [None, full.settled_at_ns]
 
 
 def test_a_later_correction_never_changes_what_was_known_before(formal, tmp_path):
@@ -254,8 +325,9 @@ def test_a_later_correction_never_changes_what_was_known_before(formal, tmp_path
     rows = x.label_rows(ENV, w.plan, w.contracts(), w.results)
     other = {"yes": "no", "no": "yes"}[rows[0].result]
     fixed = replace(rows[0], revision=1, result=other, yes_value_e4=x.PAYS_E4[other], evidence_ids=("later",), available_at_ns=rows[0].available_at_ns + 10**12)
-    write_settled(tmp_path / "labels", d.snapshot_id, [*rows, fixed], w.contracts())
-    vault, one = settled(tmp_path / "labels", d), next(r.sample.sample_id for r in d.universe() if r.tickers == (rows[0].ticker,))
+    shutil.copytree(formal, tmp_path / "data", ignore=shutil.ignore_patterns("labels"))
+    write_settled(tmp_path / "data/labels", d.snapshot_id, [*rows, fixed], w.contracts())
+    vault, one = settled(tmp_path / "data", d), next(r.sample.sample_id for r in d.universe() if r.tickers == (rows[0].ticker,))
     assert [vault.labels((one,), t)[one][0].result for t in (fixed.available_at_ns - 1, fixed.available_at_ns)] == [rows[0].result, other]
 
 

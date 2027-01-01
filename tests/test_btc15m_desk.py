@@ -202,7 +202,7 @@ def first_test(root):
 
 def relabelled(root, out, w, change):
     """同一份样本，标签换成 change 改过的结算。"""
-    shutil.copytree(root / "data/dataset", out / "data/dataset")
+    shutil.copytree(root / "data", out / "data", ignore=shutil.ignore_patterns("labels"))
     rows = label_rows("synthetic", w.plan, w.contracts(), [x for r in w.results if (x := change(r))])
     write_settled(out / "data/labels", Dataset(out / "data/dataset").snapshot_id, rows, w.contracts())
     return out / "data"
