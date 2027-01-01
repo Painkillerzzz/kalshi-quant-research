@@ -230,10 +230,33 @@ def deltas(root):
     return out
 
 
+class Watched:
+    """一路所见的存储。另外记下它每次查到“仍须停读”的时刻：这就是它实际没有在读的时候，与段内的记录无关，也不受机器快慢影响。"""
+
+    def __init__(self, store):
+        self._store, self.stops = store, []
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    @property
+    def draining(self):
+        if found := self._store.draining:
+            self.stops.append(time.time_ns())
+        return found
+
+
+def lane(store, port, c):
+    """一路录制。它实际停读的时刻留在 store.stops[名字]。"""
+    r = Recorder(Watched(store), [M], port=port, subscription_id=f"lane#{c}")
+    store.stops = {**getattr(store, "stops", {}), r.subscription_id: r.store.stops}
+    return r
+
+
 @contextlib.asynccontextmanager
 async def recording(store, port, lanes="ab", watched=True):
     """在同一个事件循环里录制并监视，同真实入口。"""
-    recorders = [Recorder(store, [M], port=port, subscription_id=f"lane#{c}") for c in lanes]
+    recorders = [lane(store, port, c) for c in lanes]
     tasks = [asyncio.create_task(r.run()) for r in recorders] + [asyncio.create_task(store.watch())] * watched
     await until(lambda: all(r._recovered for r in recorders))
     try:
@@ -265,16 +288,21 @@ def test_a_full_queue_pauses_reading_but_not_the_loop(tmp_path, disk):
         asyncio.run(go(q, port))
     found = deltas(tmp_path / "d")
     assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in found.values())
-    assert all(x and x[0][1] for x in pauses(tmp_path / "d").values())  # 磁盘慢时放行后可能再停一次
+    assert all(x and x[0][1] for x in pauses(tmp_path / "d", q.stops).values())  # 磁盘慢时放行后可能再停一次
     assert told.count("receive_paused") == told.count("receive_continued") == 1
 
 
-def pauses(root, lag_s=0.1):
-    """{连接: [(停读, 恢复或空)]}。同时核对：收到偏晚的帧全部落在本连接记录的停读之内。"""
-    out = {}
+def pauses(root, stops):
+    """{连接: [(停读, 恢复或空)]}。同时核对：每一次实际停读都落在本连接记录的停读之内。
+
+    不看收到时刻偏晚多少：机器繁忙时事件循环或对端迟迟得不到执行，没有停读的帧也会晚到。
+    """
+    out, names = {}, {}
     for r in rows(root):
         if r["kind"] == "ws_open":
             out[r["connection_instance_id"]] = []
+            assert r["subscription_id"] not in names  # 每路只连一次
+            names[r["subscription_id"]] = r["connection_instance_id"]
         elif r.get("event") == "receive_paused":
             spans = out[r["connection_instance_id"]]
             if r["state"] == "started":
@@ -283,9 +311,9 @@ def pauses(root, lag_s=0.1):
             else:
                 spans[-1] = (spans[-1][0], r["received_at_ns"])
                 assert abs(r["lasted_ms"] - (spans[-1][1] - spans[-1][0]) / 1e6) < 50
-    for r in rows(root):
-        if r["kind"] == "ws_frame" and '"ts_ms"' in r["raw"] and r["received_at_ns"] / 1e9 - json.loads(r["raw"])["msg"]["ts_ms"] / 1e3 > lag_s:
-            assert any(a <= r["received_at_ns"] <= (b or float("inf")) for a, b in out[r["connection_instance_id"]])
+    assert set(stops) == set(names) and all(stops.values())
+    for name, times in stops.items():
+        assert all(any(a <= at <= (b or float("inf")) for a, b in out[names[name]]) for at in times)
     return out
 
 
@@ -303,7 +331,7 @@ def test_every_short_pause_is_recorded_by_the_connection_itself(tmp_path, disk):
 
     with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
         asyncio.run(go(q, port))
-    found = pauses(tmp_path / "d")
+    found = pauses(tmp_path / "d", q.stops)
     assert len(found) == 2 and all(sum(b - a >= 0.14e9 for a, b in x if b) >= 3 for x in found.values())  # 磁盘慢时会另有更短的
     assert all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in deltas(tmp_path / "d").values())
 
@@ -314,7 +342,7 @@ def test_a_connection_cancelled_while_paused_leaves_its_pause_open(tmp_path, dis
 
     async def go(q, port):
         async with recording(q, port, "a"):
-            other = Recorder(q, [M], port=port, subscription_id="lane#b")
+            other = lane(q, port, "b")
             task = asyncio.create_task(other.run())
             await until(lambda: other._recovered)
             with disk.held():
@@ -326,9 +354,9 @@ def test_a_connection_cancelled_while_paused_leaves_its_pause_open(tmp_path, dis
 
     with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
         asyncio.run(go(q, port))
-    a, b = pauses(tmp_path / "d").values()
+    a, b = pauses(tmp_path / "d", q.stops).values()
     assert len(a) == len(b) == 1 and a[0][1] and b[0][1] is None and told[:2] == ["receive_paused", "receive_continued"]
-    last = [r for r in rows(tmp_path / "d") if r.get("connection_instance_id") == list(pauses(tmp_path / "d"))[1]][-1]
+    last = [r for r in rows(tmp_path / "d") if r.get("connection_instance_id") == list(pauses(tmp_path / "d", q.stops))[1]][-1]
     assert last["kind"] == "ws_close" and last["reason"] == "cancelled"
 
 
