@@ -208,7 +208,7 @@ def main(argv=None) -> int:
     p.add_argument("--data-dir", required=True, type=Path)
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
-    p.add_argument("--pause-s", type=float, default=0.2, help="每次请求之间的间隔")
+    p.add_argument("--pause-s", type=float, default=2, help="每次请求之间的间隔。公开接口按出口地址限流，同机的录制共用这份额度")
     p.add_argument("--loopback-port", type=int, help="仅用于 synthetic")
     a = p.parse_args(argv)
     first, last = _instant(a.first), _instant(a.last)
