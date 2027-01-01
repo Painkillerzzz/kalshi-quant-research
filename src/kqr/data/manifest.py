@@ -66,7 +66,12 @@ class Coverage:
 
     @property
     def missing(self) -> int | None:
-        return None if self.expected is None or self.records is None else self.expected - self.records
+        return None if self.expected is None or self.records is None else max(0, self.expected - self.records)
+
+    @property
+    def surplus(self) -> int | None:
+        """多于应有的条数，与缺失分开报告。"""
+        return None if self.expected is None or self.records is None else max(0, self.records - self.expected)
 
 
 @dataclass(frozen=True)

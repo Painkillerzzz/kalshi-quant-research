@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from kqr.data.hindsight import LabelRow
+from kqr.data.hindsight import AuditRow, LabelRow, TargetRow, history, known_by
 from kqr.data.manifest import Coverage, License, Manifest, Source
-from kqr.data.types import Axis, FeatureSet, FeatureSpec, PredictionRow, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value
+from kqr.data.types import MISSING, UNOBSERVED, Axis, FeatureSet, FeatureSpec, PredictionRow, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value
 from kqr.models.interface import MarketTerms, State
 
 T = 1_800_000_000 * 10**9
@@ -22,7 +22,7 @@ SET = FeatureSet("btc15m-base", "1", (BID, REGIME), (BOOK,))
 
 
 def stamp(at=T - S, **kw):
-    return Stamp(("raw:1",), "V1", at, received_at_ns=at, **kw)
+    return Stamp(**(dict(evidence_ids=("raw:1",), tier="V1", available_at_ns=at, received_at_ns=at, age_from_ns=at) | kw))
 
 
 def step(at, n=8, **kw):
@@ -135,6 +135,52 @@ def test_future_contract_terms_are_rejected():
         piece(terms=(terms,))
 
 
+def test_v1_needs_a_receipt_and_v2_a_positive_delay():
+    with pytest.raises(ValueError, match="收到"):
+        Stamp(("r",), "V1", T)
+    with pytest.raises(ValueError, match="齐套"):
+        Stamp(("r",), "V2", T)
+    for basis in ("record", "query", "derived"):
+        for late in (T, T + 1):
+            with pytest.raises(ValueError):
+                Stamp(("r",), "V2", T, complete_at_ns=late, basis=basis)
+        assert Stamp(("r",), "V2", T, complete_at_ns=T - 1, basis=basis)
+    assert Stamp(("r",), "V1", T, basis="query") and Stamp(("r",), "V2", T, basis="derived")
+    with pytest.raises(ValueError):
+        Stamp(("r",), "V1", T, received_at_ns=T, basis="guess")
+
+
+def aged(age_from, at=T, **kw):
+    """限龄 5 秒的买价。收到时刻另给，与龄期起点无关。"""
+    return piece(values=(Value("yes_bid_e4", 1, stamp=stamp(at, age_from_ns=age_from), **kw), Value("vol_bucket", "low", stamp=stamp())))
+
+
+def test_the_registered_age_limit_is_enforced():
+    SET.check(aged(T - 5 * S))  # 恰好 5 秒仍可用
+    for old in (aged(T - 5 * S - 1), aged(T - 6 * S, at=T - 6 * S), aged(T - 3600 * S)):  # 超出 1 纳秒；无有效期的旧报价；旧内容刚刚收到
+        with pytest.raises(ValueError, match="龄期上限"):
+            SET.check(old)
+    for unknown in (aged(None), aged(T + 1)):  # 没有写起点；起点在将来
+        with pytest.raises(ValueError, match="龄期起点"):
+            SET.check(unknown)
+    SET.check(piece(values=(Value("yes_bid_e4", None, "stale", stamp(T - 6 * S)), Value("vol_bucket", "low", stamp=stamp(age_from_ns=None)))))  # 已写作缺失；不限龄的不必写
+
+
+def test_each_step_has_its_own_moment_of_ageing():
+    """等距网格以该步时刻计龄，其余以决策时刻计龄；已发布的未来预报照常可用。"""
+    channel = replace(BID, name="c")
+    grid = SequenceSpec("s", "grid", 60 * S, 9, (channel,), step_ns=S)
+    row = lambda at, age: Sequence("s", (Step(at, (1,), (None,), stamp(age)),))  # noqa: E731
+    grid.check(row(T - 20 * S, T - 25 * S), T)
+    with pytest.raises(ValueError, match="龄期上限"):
+        grid.check(row(T - 20 * S, T - 25 * S - 1), T)
+    source = replace(grid, time_axis="source", step_ns=None)
+    source.check(row(T + 3600 * S, T - 5 * S), T)
+    for at in (T - 20 * S, T + 3600 * S):
+        with pytest.raises(ValueError, match="龄期上限"):
+            source.check(row(at, T - 6 * S), T)
+
+
 def test_expired_values_must_be_given_as_stale():
     with pytest.raises(ValueError, match="有效期"):
         piece(values=(Value("yes_bid_e4", 1, stamp=stamp(), valid_until_ns=T),))
@@ -175,6 +221,38 @@ def test_steps_are_ordered_by_time_then_sequence_number():
             Sequence("book", bad)
 
 
+@pytest.mark.parametrize("reason", sorted(set(MISSING) - set(UNOBSERVED)))
+def test_a_missing_reason_that_states_a_fact_needs_visible_evidence(reason):
+    """停牌、收盘、未开赛等是对外界的判断，事后才确认的不能成为决策信号。值、单元与空序列同样对待。"""
+    makers = (
+        lambda e: dict(values=(Value("yes_bid_e4", None, reason, e),)),
+        lambda e: dict(sequences=(Sequence("book", (Step(T, (None,), (reason,), e),)),)),
+        lambda e: dict(sequences=(Sequence("book", (), reason, stamp=e),)),
+    )
+    for make in makers:
+        with pytest.raises(ValueError, match="证据"):
+            make(None)
+        with pytest.raises(ValueError, match="决策之后"):
+            piece(**make(stamp(T + 1)))
+        with pytest.raises(ValueError, match="探索"):
+            piece(**make(Stamp(("r",), "V3", None, assumed_at_ns=T)))
+        piece(**make(stamp(T)))
+
+
+@pytest.mark.parametrize("reason", UNOBSERVED)
+def test_having_observed_nothing_needs_no_evidence(reason):
+    piece(values=(Value("yes_bid_e4", None, reason),), sequences=(Sequence("book", (), reason),))
+
+
+def test_sequence_level_evidence_belongs_to_an_empty_sequence():
+    with pytest.raises(ValueError):
+        Sequence("book", (step(T),), stamp=stamp())
+    strict = replace(SET, sequences=(replace(BOOK, channels=tuple(replace(c, min_tier="V1") for c in BOOK.channels)),))
+    v2 = Stamp(("r",), "V2", T, complete_at_ns=T - S)
+    with pytest.raises(ValueError, match="档位"):
+        strict.check(piece(feature_version=strict.feature_version, sequences=(Sequence("book", (), "halted", stamp=v2),)))
+
+
 # ---- 特征清单 ----
 
 
@@ -212,7 +290,7 @@ def test_a_category_outside_the_vocabulary_is_kept_as_is():
 
 def test_evidence_below_the_registered_tier_is_rejected():
     strict = replace(SET, features=(replace(BID, min_tier="V1"), REGIME))
-    v2 = Value("yes_bid_e4", 1, stamp=Stamp(("r",), "V2", T - S))
+    v2 = Value("yes_bid_e4", 1, stamp=Stamp(("r",), "V2", T - S, complete_at_ns=T - 2 * S, age_from_ns=T - 2 * S))
     with pytest.raises(ValueError, match="档位"):
         strict.check(piece(feature_version=strict.feature_version, values=(v2, Value("vol_bucket", "low", stamp=stamp()))))
 
@@ -238,20 +316,62 @@ TERMS = MarketTerms("M1", "d", "greater_or_equal", "1", None, "USD", T + S, "raw
 
 
 def test_slice_becomes_a_prediction_request_for_statistical_models():
-    r = piece(terms=(TERMS,)).request("S", "E1", SET, names=("yes_bid_e4",))
+    r = piece(terms=(TERMS,)).request(universe(), SET, names=("yes_bid_e4",))
     assert (r.feature("yes_bid_e4").value, r.decision_time_ns, r.feature_version) == (0.42, T, SET.feature_version)
     with pytest.raises(ValueError, match="清单之外"):
-        piece(terms=(TERMS,)).request("S", "E1", SET, names=("nope",))
+        piece(terms=(TERMS,)).request(universe(), SET, names=("nope",))
 
 
 def test_the_request_digest_covers_categories_and_sequences():
-    ask = lambda **kw: piece(terms=(TERMS,), **kw).request("S", "E1", SET)  # noqa: E731
+    ask = lambda **kw: piece(terms=(TERMS,), **kw).request(universe(), SET)  # noqa: E731
     r = ask()
     assert r.feature("vol_bucket=low").value == 1 and r.feature("book").value == 2
     bid, bucket = piece().values
     changed = [ask(values=(bid, replace(bucket, value="high"))), ask(sequences=(Sequence("book", (step(T - 2 * S), step(T))),)), ask(sequences=(Sequence("book", (), "not_yet_available"),))]
     assert len({x.digest() for x in (r, *changed)}) == 4
     assert changed[1].feature("book").available_at_ns == T
+
+
+def test_a_wholly_missing_sequence_is_still_bound_by_the_request():
+    """没有任何证据时不能带证据标识，步数、位置、单元原因与截断标志仍须分得开。"""
+    gap = lambda at, *reasons: Step(at, (None,) * len(reasons), reasons, None)  # noqa: E731
+    a, b = "not_yet_available", "not_collected"
+    shapes = [(gap(T, a, a),), (gap(T - S, a, a), gap(T, a, a)), (gap(T - S, a, a),), (gap(T, a, b),), (gap(T, b, a),)]
+    options = [Sequence("book", x) for x in shapes] + [Sequence("book", shapes[0], truncated=True), Sequence("book", (), a)]
+    asked = [piece(terms=(TERMS,), sequences=(q,)).request(universe(), SET) for q in options]
+    assert len({r.digest() for r in asked}) == len(options)
+    assert all(r.feature("book").value is None and not r.feature("book").evidence_ids for r in asked)
+    closed = [piece(terms=(TERMS,), sequences=(Sequence("book", (), "closed", stamp=stamp(evidence_ids=(e,))),)).request(universe(), SET) for e in ("x", "y")]
+    assert closed[0].digest() == closed[1].digest() and closed[0].feature("book").available_at_ns == T - S
+
+
+def two_events(**kw):
+    return universe(**(dict(event_tickers=("E1", "E2"), tickers=("M1", "M2", "M3"), ticker_events=("E1", "E2", "E2")) | kw))
+
+
+def test_markets_are_listed_per_event():
+    assert (two_events().markets("E1"), two_events().markets("E2"), universe().markets("E1")) == (("M1",), ("M2", "M3"), ("M1",))
+    for bad in (dict(ticker_events=()), dict(ticker_events=("E1", "E2")), dict(ticker_events=("E1",) * 3), dict(ticker_events=("E1", "E2", "E3"))):
+        with pytest.raises(ValueError, match="事件"):
+            two_events(**bad)
+    with pytest.raises(ValueError, match="不含"):
+        universe().markets("E2")
+
+
+def test_a_request_takes_its_event_and_markets_from_the_universe():
+    terms = tuple(replace(TERMS, ticker=m) for m in ("M1", "M2", "M3"))
+    both = piece(terms=terms)
+    assert [m.ticker for m in both.request(two_events(), SET, event_ticker="E2").markets] == ["M2", "M3"]
+    for source, row, event in (
+        (both, two_events(), None),  # 没有点名
+        (both, two_events(), "E3"),
+        (piece(terms=terms[:2]), two_events(), "E2"),  # 漏了一个分桶
+        (both, universe(), "E1"),  # 条款含名单之外的市场
+        (piece(terms=(TERMS,)), universe(sample=replace(SAMPLE, decision_time_ns=T + S)), None),
+        (piece(terms=(TERMS,)), universe(group_id="other"), None),
+    ):
+        with pytest.raises(ValueError):
+            source.request(row, SET, event_ticker=event)
 
 
 def test_sequence_digest_ignores_where_the_evidence_is_stored():
@@ -314,6 +434,81 @@ def test_abstention_is_not_a_probability():
             prediction(**bad)
 
 
+def test_blank_reasons_and_identifiers_do_not_count_as_given():
+    label = dict(environment="synthetic", event_ticker="E1", ticker="M1", revision=0, regime="r", result=None, yes_value_e4=None, final_value_raw=None, settled_at_ns=T, tier="V1", available_at_ns=T)
+    audit = dict(sample_id="s", snapshot_id="p", source="book", state="gap", cause="late", method="m")
+    assert LabelRow(**label, evidence_ids=("e",), reason="withdrawn") and AuditRow(**audit)
+    for blank in ("", " ", "\t"):
+        for make in (
+            lambda b: prediction(states=(), abstained=b),
+            lambda b: universe(excluded=b, excluded_known_at_ns=T),
+            lambda b: universe(tickers=("M1", b)),
+            lambda b: LabelRow(**label, evidence_ids=("e",), reason=b),
+            lambda b: LabelRow(**label, evidence_ids=("e", b), reason="withdrawn"),
+            lambda b: AuditRow(**(audit | {"cause": b})),
+            lambda b: AuditRow(**(audit | {"method": b})),
+        ):
+            with pytest.raises(ValueError):
+                make(blank)
+
+
+def test_a_restored_prediction_is_checked_against_its_slice_and_request():
+    """各字段单独合法也不够：换成别的样本、时刻、快照、特征、分组或请求都要拒绝。"""
+    terms = (MarketTerms("M1", "d", "greater", "1", None, "USD", T + 60 * S, "c:1", "V1", T - S),)
+    source = piece(terms=terms)
+    request = source.request(universe(), SET)
+    good = prediction(request_digest=request.digest())
+    good.check(source, universe(), request, SET)
+    for bad in (dict(sample_id="other"), dict(decision_time_ns=T - S, model_ready_at_ns=T - 2 * S), dict(snapshot_id="other"), dict(feature_version="other"), dict(group_id="other"), dict(request_digest="other"), dict(exploratory=True)):
+        with pytest.raises(ValueError, match="不是"):
+            replace(good, **bad).check(source, universe(), request, SET)
+    others = piece(terms=terms, sample=replace(SAMPLE, decision_time_ns=T + S)), piece(terms=terms, values=(Value("yes_bid_e4", 4300, stamp=stamp()), source.values[1])), piece(terms=(replace(terms[0], evidence_id="c:2"),))
+    for other in others:  # 摘要与请求自洽，但请求来自另一份切片
+        foreign = other.request(universe(sample=other.sample), SET)
+        with pytest.raises(ValueError, match="请求"):
+            replace(good, request_digest=foreign.digest()).check(source, universe(), foreign, SET)
+    part = source.request(universe(), SET, ["yes_bid_e4"])
+    replace(good, request_digest=part.digest()).check(source, universe(), part, SET)  # 只用其中一部分特征的模型
+
+
+def test_a_prediction_cannot_name_another_event_series_or_market():
+    """请求与摘要自洽也不够：系列、事件、市场以样本全集为准。"""
+    source = piece(terms=(TERMS,))
+    request = source.request(universe(), SET)
+    for bad in (dict(event_ticker="E2"), dict(series_ticker="S2"), dict(markets=(replace(TERMS, ticker="M2"),))):
+        forged = replace(request, **bad)
+        with pytest.raises(ValueError):
+            prediction(request_digest=forged.digest()).check(source, universe(), forged, SET)
+    other = (State("up", 0.6, ("M2",)), State("down", 0.4), State("abnormal", 0.0, abnormal=True))
+    with pytest.raises(ValueError):
+        prediction(request_digest=request.digest(), states=other).check(source, universe(), request, SET)
+    prediction(request_digest=request.digest(), intervals=(("M1", 0.5, 0.7),), interval_level="0.9").check(source, universe(), request, SET)
+    with pytest.raises(ValueError, match="全部市场"):
+        prediction(request_digest=request.digest(), intervals=(("M1", 0.5, 0.7), ("M2", 0.0, 0.1))).check(source, universe(), request, SET)
+    prediction(request_digest=request.digest(), output="daily_high", states=(), value=71.5, unit="degF").check(source, universe(), request, SET)
+
+
+def test_a_distribution_obeys_the_model_interface():
+    up, down, odd = prediction().states
+    for bad in (
+        dict(states=(up, down)),  # 没有异常结算状态
+        dict(states=(up, replace(down, probability=0.4), odd, replace(odd, name="odd2"))),
+        dict(states=(up, replace(down, probability=0.4 + 1e-6), odd)),
+        dict(intervals=(("M1", 0.1, 0.2),)),  # YES 概率 0.6 不在区间内
+        dict(intervals=(("M1", 0.5, 0.7), ("M1", 0.4, 0.8))),
+        dict(intervals=(("M2", 0.0, 0.1),)),  # 漏了 YES 市场
+        dict(interval_level="0.9"),  # 没有区间却写覆盖率
+        dict(states=(), value=1.0, unit="degF", intervals=(("M1", 0.5, 0.7),)),
+    ):
+        with pytest.raises(ValueError):
+            prediction(**bad)
+
+
+def test_a_fold_number_is_not_negative():
+    with pytest.raises(ValueError):
+        prediction(mode="out_of_fold", fold=-1, available_at_ns=None)
+
+
 def test_numeric_and_quantile_outputs():
     assert prediction(states=(), value=71.5, unit="degF", quantiles=(("0.1", 68.0), ("0.9", 75.0)))
     for bad in (dict(quantiles=(("0.9", 75.0), ("0.1", 68.0))), dict(quantiles=(("0.1", 75.0), ("0.9", 68.0))), dict(value=1.0, unit="")):
@@ -333,6 +528,37 @@ def test_labels_know_when_they_became_known():
         LabelRow(**(row | {"yes_value_e4": 0}), tier="V1", available_at_ns=T)
     with pytest.raises(ValueError):
         LabelRow(**(row | {"result": None, "yes_value_e4": None}), tier="V1", available_at_ns=T)
+
+
+def result(observation=0, revision=0, at=T, **kw):
+    row = dict(environment="synthetic", event_ticker="E1", ticker="M1", revision=revision, regime="r", result="yes", yes_value_e4=10_000, final_value_raw=None, settled_at_ns=None,
+               evidence_ids=(f"e{revision}.{observation}",), tier="V1", available_at_ns=at, observation=observation)  # fmt: skip
+    return LabelRow(**(row | kw))
+
+
+def test_later_details_of_one_revision_neither_leak_nor_delay_the_result():
+    """T1 得知结果，T2 同一修订补齐最终值，T3 撤回：三个截止点各自还原。"""
+    first, filled = result(), result(1, at=T + S, final_value_raw="71", settled_at_ns=T)
+    withdrawn = result(0, 1, T + 2 * S, result=None, yes_value_e4=None, reason="withdrawn")
+    rows = [withdrawn, filled, first, filled]  # 乱序且重复导入
+    assert history(rows) == (first, filled, withdrawn)
+    assert [known_by(rows, t) for t in (T - 1, T, T + S - 1, T + S, T + 2 * S)] == [None, first, first, filled, withdrawn]
+    same = result(1, at=T, final_value_raw="71")  # 同一时刻的两次观测以观测序号为先后
+    assert known_by([same, first], T) == same
+    with pytest.raises(ValueError, match="主键相同"):
+        history([first, replace(first, final_value_raw="71")])
+    with pytest.raises(ValueError, match="更早"):
+        history([first, result(1, at=T - 1, final_value_raw="71")])
+    with pytest.raises(ValueError, match="同一个市场"):
+        history([first, replace(first, ticker="M2")])
+
+
+def test_targets_of_one_entity_are_kept_apart_by_name():
+    high = TargetRow("synthetic", ("station_day", "KNYC", "2030-01-07"), "daily_high", 0, "71", "degF", ("e",), "V1", T)
+    low = replace(high, name="daily_low", value_raw="50")
+    assert high.key != low.key and known_by([high], T) == high
+    with pytest.raises(ValueError, match="同一个市场或目标"):
+        history([high, low])
 
 
 def test_prediction_inputs_cannot_reach_labels_or_model_frameworks():
@@ -363,7 +589,8 @@ def test_unknown_permission_counts_as_denied():
 def test_unreported_coverage_stays_unknown():
     c = Coverage()
     assert (c.records, c.expected, c.missing) == (None, None, None)
-    assert Coverage(expected=10, records=7).missing == 3
+    assert (Coverage(expected=10, records=7).missing, Coverage(expected=10, records=7).surplus) == (3, 0)
+    assert (Coverage(expected=10, records=12).missing, Coverage(expected=10, records=12).surplus) == (0, 2)
 
 
 def test_snapshot_id_follows_inputs_and_not_their_order():

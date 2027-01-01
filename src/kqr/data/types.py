@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import Protocol
 
 from kqr.core.canonical import sha256
 from kqr.core.strict import strict
 from kqr.core.visibility import REASONS, TIERS, Answer
-from kqr.models.interface import EVIDENCED_REASONS, TOLERANCE, Feature, MarketTerms, PredictionRequest, State
+from kqr.models.interface import Feature, MarketTerms, ModelCard, Prediction, PredictionRequest, State
 
 ENVIRONMENTS = ("prod", "demo", "paper", "synthetic")
 SAMPLE_SCHEMA = "sample/1"
@@ -29,7 +30,8 @@ SAMPLE_SCHEMA = "sample/1"
 MISSING = (
     *REASONS, "no_level", "halted", "not_open", "closed", "not_started", "strike_pending", "window_unproven", "insufficient_history", "not_collected", "not_applicable",
 )  # fmt: skip
-NEEDS_EVIDENCE = (*EVIDENCED_REASONS, "invalid_book", "no_level", "strike_pending")  # 看到了证据才能得出的缺失原因
+# 只表示自己没有观测，不含对外界的判断。其余原因都是由事实得出的结论，须附当时可见的证据
+UNOBSERVED = ("not_yet_available", "not_collected", "not_applicable", "insufficient_history", "needs_mapping", "unsupported")
 DTYPES = ("fixed", "float", "category", "bool")
 LABEL_FIELDS = frozenset({"result", "expiration_value", "settlement_value", "settlement_ts", "yes_value_e4", "final_value_raw"})
 Cell = int | float | str | bool | None
@@ -92,25 +94,39 @@ class UniverseRow:
     expected_sources: tuple[str, ...]
     excluded: str | None = None
     excluded_known_at_ns: int | None = None
+    ticker_events: tuple[str, ...] = ()  # 与 tickers 逐项对应的事件。含多个事件时必填，只有一个时可省
 
     def __post_init__(self):
-        if not _filled(self.series_ticker, self.group_id) or not self.expected_sources:
-            raise ValueError("样本缺少系列、分组或预期来源")
+        if not _filled(self.series_ticker, self.group_id, *self.event_tickers, *self.tickers, *self.expected_sources) or not self.expected_sources:
+            raise ValueError("样本缺少系列、分组或预期来源，或标识为空白")
         if any(len(set(x)) != len(x) for x in (self.event_tickers, self.tickers, self.expected_sources)):
             raise ValueError("事件、市场或来源重复")
-        if (self.excluded is None) != (self.excluded_known_at_ns is None) or self.excluded == "":
+        if (self.excluded is None) != (self.excluded_known_at_ns is None) or self.excluded is not None and not _filled(self.excluded):
             raise ValueError("放弃原因与得知时刻须同时给出")
         if self.excluded_known_at_ns is not None and self.excluded_known_at_ns > self.sample.decision_time_ns:
             raise ValueError("不能用事后才知道的原因剔除样本")
         if self.selected and not (self.event_tickers and self.tickers):
             raise ValueError("入选的样本须有事件与市场")
+        if self.ticker_events and len(self.ticker_events) != len(self.tickers) or not self.ticker_events and self.tickers and len(self.event_tickers) > 1:
+            raise ValueError("含多个事件时须逐个市场写明所属事件")
+        if self.ticker_events and set(self.ticker_events) != set(self.event_tickers):
+            raise ValueError("市场所属的事件与事件名单不符")
 
     @property
     def selected(self) -> bool:
         return self.excluded is None
 
+    def markets(self, event_ticker: str) -> tuple[str, ...]:
+        """一个事件在决策时已知的全部市场。"""
+        if event_ticker not in self.event_tickers:
+            raise ValueError(f"样本不含事件 {event_ticker}")
+        return tuple(t for t, e in zip(self.tickers, self.ticker_events or self.event_tickers * len(self.tickers), strict=True) if e == event_ticker)
+
 
 # ---- 证据与取值 ----
+
+
+BASES = ("record", "query", "derived")  # 直接取自原始记录；取自可见性查询的答案，档位已由该层核验；由多项证据推导
 
 
 @dataclass(frozen=True)
@@ -128,6 +144,8 @@ class Stamp:
     complete_at_ns: int | None = None  # 最后一个必需输入可读的时刻
     revision: str | None = None
     seq: int = 0  # 同一时刻多条内容的先后
+    age_from_ns: int | None = None  # 龄期从这一刻起算，与 visibility.Answer 同义。限龄的取值必填
+    basis: str = "record"  # 见 BASES
 
     def __post_init__(self):
         if not self.evidence_ids or not _filled(*self.evidence_ids) or self.tier not in TIERS:
@@ -136,6 +154,10 @@ class Stamp:
             raise ValueError("可见档位与时刻不符")
         if self.tier == "V2" and self.received_at_ns is not None:
             raise ValueError("V2 为回补，没有收到时刻")
+        if self.basis not in BASES or self.basis == "record" and (self.tier == "V1" and self.received_at_ns is None or self.tier == "V2" and self.complete_at_ns is None):
+            raise ValueError("直接取自记录的，V1 须有收到时刻，V2 须有齐套时刻")
+        if self.tier == "V2" and self.complete_at_ns is not None and self.complete_at_ns >= self.available_at_ns:
+            raise ValueError("V2 的可见时刻须在齐套之后另加延迟")
         if self.available_at_ns is not None and any(t is not None and t > self.available_at_ns for t in (self.received_at_ns, self.complete_at_ns)):
             raise ValueError("可见时刻早于收到或齐套时刻")
 
@@ -147,7 +169,7 @@ class Stamp:
 def _check_cell(what: str, value: Cell, reason: str | None, stamp: Stamp | None) -> None:
     if (value is None) != (reason is not None) or reason is not None and reason not in MISSING:
         raise ValueError(f"{what} 须恰有取值与已知的缺失原因之一")
-    if stamp is None and (value is not None or reason in NEEDS_EVIDENCE):
+    if stamp is None and (value is not None or reason is not None and reason not in UNOBSERVED):
         raise ValueError(f"{what} 缺少证据")
 
 
@@ -195,10 +217,15 @@ class Sequence:
     steps: tuple[Step, ...]
     reason: str | None = None  # 一步也没有时的原因
     truncated: bool = False  # 更早的步因步数上限未列出
+    stamp: Stamp | None = None  # 一步也没有时，得出该原因的证据
 
     def __post_init__(self):
         if bool(self.steps) != (self.reason is None) or self.reason is not None and self.reason not in MISSING:
             raise ValueError(f"序列 {self.name} 为空时须写明原因，否则不得写")
+        if self.steps and self.stamp is not None or self.truncated and not self.steps:
+            raise ValueError(f"序列 {self.name} 有步时证据写在各步，为空时没有截断")
+        if not self.steps:
+            _check_cell(f"序列 {self.name}", None, self.reason, self.stamp)
         if any(a.key >= b.key for a, b in zip(self.steps, self.steps[1:], strict=False)):
             raise ValueError(f"序列 {self.name} 的步须按时刻与序号的顺序排列，不得重复")
 
@@ -220,12 +247,14 @@ class FeatureSpec:
     places: int = 0
     categories: tuple[str, ...] = ()  # 冻结的词表。词表之外的取值照原样给出，由训练侧走未知值路径
     window_ns: int | None = None  # 聚合窗口
-    max_age_ns: int | None = None  # 超过即为 stale；为空表示不设上限
+    max_age_ns: int | None = None  # 超过即为 stale，恰好相等仍可用；为空表示不设上限
     min_tier: str = "V2"
 
     def __post_init__(self):
         if self.name.rsplit(".", 1)[-1] in LABEL_FIELDS:
             raise ValueError(f"{self.name} 是标签字段，不能作为特征")
+        if set(self.name) & set("=#"):
+            raise ValueError("名称不得含 = 与 #")
         if not _filled(self.name, self.description) or not self.source or self.dtype not in DTYPES or self.min_tier not in TIERS:
             raise ValueError(f"特征 {self.name!r} 的登记不完整")
         if self.places < 0 or self.places and self.dtype != "fixed" or self.categories and self.dtype != "category" or len(set(self.categories)) != len(self.categories):
@@ -233,12 +262,18 @@ class FeatureSpec:
         if any(x is not None and x <= 0 for x in (self.window_ns, self.max_age_ns)):
             raise ValueError(f"特征 {self.name} 的窗口与龄期上限须为正")
 
-    def check(self, value: Cell, stamp: Stamp | None) -> None:
+    def check(self, value: Cell, stamp: Stamp | None, at_ns: int) -> None:
+        """at_ns 为计龄时点。"""
         kind = {"fixed": int, "float": float, "category": str, "bool": bool}[self.dtype]
         if value is not None and type(value) is not kind:
             raise ValueError(f"{self.name} 应为 {self.dtype}，实为 {type(value).__name__}")
         if stamp is not None and stamp.tier > self.min_tier:
             raise ValueError(f"{self.name} 的证据档位 {stamp.tier} 低于登记的 {self.min_tier}")
+        if self.max_age_ns is not None and value is not None:
+            if stamp.age_from_ns is None or stamp.age_from_ns > at_ns:
+                raise ValueError(f"{self.name} 限龄，须写明不晚于计龄时点的龄期起点")
+            if at_ns - stamp.age_from_ns > self.max_age_ns:
+                raise ValueError(f"{self.name} 已超过龄期上限，须写作缺失")
 
 
 @dataclass(frozen=True)
@@ -258,7 +293,10 @@ TIME_AXES = ("grid", "source", "visible")  # 决策时刻往前的等距网格�
 @dataclass(frozen=True)
 @strict
 class SequenceSpec:
-    """单步形状为 (*axes, channels)，按此次序展开，通道变化最快。"""
+    """单步形状为 (*axes, channels)，按此次序展开，通道变化最快。
+
+    通道限龄时，grid 的各步以该步时刻计龄，即当时的状态当时是否过期；source 与 visible 以决策时刻计龄。
+    """
 
     name: str
     time_axis: str
@@ -269,7 +307,7 @@ class SequenceSpec:
     axes: tuple[Axis, ...] = ()
 
     def __post_init__(self):
-        if not self.name or self.time_axis not in TIME_AXES or self.lookback_ns <= 0 or self.max_steps < 1 or not self.channels:
+        if not self.name or set(self.name) & set("=#") or self.time_axis not in TIME_AXES or self.lookback_ns <= 0 or self.max_steps < 1 or not self.channels:
             raise ValueError(f"序列 {self.name!r} 的登记不完整")
         if (self.time_axis == "grid") != (self.step_ns is not None) or self.step_ns is not None and self.step_ns <= 0:
             raise ValueError("只有等距网格须给出步长")
@@ -281,6 +319,8 @@ class SequenceSpec:
         return (*(len(a.labels) for a in self.axes), len(self.channels))
 
     def check(self, sequence: Sequence, decision_time_ns: int) -> None:
+        for c in self.channels if sequence.stamp else ():
+            c.check(None, sequence.stamp, decision_time_ns)
         if len(sequence.steps) > self.max_steps:
             raise ValueError(f"序列 {self.name} 超出步数上限")
         for s in sequence.steps:
@@ -293,7 +333,7 @@ class SequenceSpec:
             if self.time_axis == "visible" and (s.stamp is None or s.at_ns != s.stamp.visible_at_ns):
                 raise ValueError(f"序列 {self.name} 的时刻须为可见时刻")
             for i, v in enumerate(s.values):
-                self.channels[i % len(self.channels)].check(v, s.stamp)
+                self.channels[i % len(self.channels)].check(v, s.stamp, s.at_ns if self.time_axis == "grid" else decision_time_ns)
 
 
 @dataclass(frozen=True)
@@ -326,7 +366,7 @@ class FeatureSet:
         if [v.name for v in piece.values] != [f.name for f in self.features] or [q.name for q in piece.sequences] != [q.name for q in self.sequences]:
             raise ValueError("切片的特征或序列与清单不一致")
         for f, v in zip(self.features, piece.values, strict=True):
-            f.check(v.value, v.stamp)
+            f.check(v.value, v.stamp, piece.sample.decision_time_ns)
         for spec, q in zip(self.sequences, piece.sequences, strict=True):
             spec.check(q, piece.sample.decision_time_ns)
 
@@ -364,7 +404,7 @@ class Slice:
     def _seen(self) -> Iterator[tuple[str, str, int]]:
         for m in self.terms:
             yield m.ticker, m.tier, m.assumed_at_ns if m.tier == "V3" else m.available_at_ns
-        for name, stamp in [*((v.name, v.stamp) for v in self.values), *((q.name, s.stamp) for q in self.sequences for s in q.steps)]:
+        for name, stamp in [*((v.name, v.stamp) for v in self.values), *((q.name, x.stamp) for q in self.sequences for x in (q, *q.steps))]:
             if stamp is not None:
                 yield name, stamp.tier, stamp.visible_at_ns
 
@@ -372,33 +412,50 @@ class Slice:
         """重新分段、分区或并行重建后不变；取值、各时刻、修订与原因改变则变。"""
         return _content(self)
 
-    def request(self, series_ticker: str, event_ticker: str, features: FeatureSet, names: Iterable[str] | None = None) -> PredictionRequest:
+    def request(self, row: UniverseRow, features: FeatureSet, names: Iterable[str] | None = None, *, event_ticker: str | None = None) -> PredictionRequest:
         """接到既有的概率模型接口。names 为空时含全部特征与序列，请求摘要由此绑定全部输入。
 
+        系列、事件与市场名单取自样本全集，条款须恰好覆盖该事件的全部市场。含多个事件的样本须点名其一。
         定点值在此换算；类别写成“名称=取值”，值为 1；序列写成步数，以其内容摘要为证据标识，序列本身仍从切片读取。
         """
+        if (row.sample, row.group_id) != (self.sample, self.group_id) or not row.selected:
+            raise ValueError("样本全集的这一行不是这份切片的")
+        if event_ticker is None and len(row.event_tickers) != 1:
+            raise ValueError("样本含多个事件，须点名其一")
+        event = event_ticker or row.event_tickers[0]
+        listed, terms = row.markets(event), {m.ticker: m for m in self.terms}
+        if len(terms) != len(self.terms) or terms.keys() - set(row.tickers) or set(listed) - terms.keys():
+            raise ValueError(f"条款未恰好覆盖 {event} 的全部市场")
         wanted = {v.name for v in (*self.values, *self.sequences)} if names is None else set(names)
         if wanted - {v.name for v in (*self.values, *self.sequences)}:
             raise ValueError("请求了清单之外的特征")
         places = {f.name: f.places for f in features.features}
         out = [_feature(v, places[v.name]) for v in self.values if v.name in wanted]
-        out += [_sequence_feature(q) for q in self.sequences if q.name in wanted]
-        return PredictionRequest(self.sample.environment, series_ticker, event_ticker, self.terms, self.sample.decision_time_ns, self.feature_version, tuple(out), self.exploratory)
+        out += [f for q in self.sequences if q.name in wanted for f in _sequence_features(q)]
+        return PredictionRequest(self.sample.environment, row.series_ticker, event, tuple(terms[t] for t in listed), self.sample.decision_time_ns, self.feature_version, tuple(out), self.exploratory)
+
+
+def _seen(stamps: list[Stamp]) -> tuple[int | None, str, int | None]:
+    """多项证据合起来的可见时刻、档位与假定时刻。"""
+    tier, latest = max(s.tier for s in stamps), max(s.visible_at_ns for s in stamps)
+    return (None, tier, latest) if tier == "V3" else (latest, tier, None)
 
 
 def _feature(v: Value, places: int) -> Feature:
-    seen = (v.stamp.evidence_ids, v.stamp.available_at_ns, v.stamp.tier, v.stamp.assumed_at_ns) if v.stamp else ()
+    seen = (v.stamp.evidence_ids, *_seen([v.stamp])) if v.stamp else ()
     if isinstance(v.value, str):
         return Feature(f"{v.name}={v.value}", 1.0, None, *seen)
     return Feature(v.name, v.value if v.value is None or isinstance(v.value, float) else float(Decimal(int(v.value)).scaleb(-places)), v.reason, *seen)
 
 
-def _sequence_feature(q: Sequence) -> Feature:
-    stamps = [s.stamp for s in q.steps if s.stamp]
-    if not stamps:
-        return Feature(q.name, None, q.reason or q.steps[-1].reasons[0])
-    tier, latest = max(s.tier for s in stamps), max(s.visible_at_ns for s in stamps)
-    return Feature(q.name, float(len(q.steps)), None, (q.content_sha256(),), *((None, tier, latest) if tier == "V3" else (latest, tier)))
+def _sequence_features(q: Sequence) -> Iterator[Feature]:
+    """没有任何证据的序列不能带证据标识，其内容摘要另写成一项缺失特征“名称#content”，原因栏为摘要。"""
+    digest, stamps = q.content_sha256(), [x.stamp for x in (q, *q.steps) if x.stamp]
+    if stamps:
+        yield Feature(q.name, float(len(q.steps)) if q.steps else None, q.reason, (digest,), *_seen(stamps))
+    else:
+        yield Feature(q.name, None, q.reason or q.steps[-1].reasons[0])
+        yield Feature(f"{q.name}#content", None, f"sha256:{digest}")
 
 
 # ---- 预测记录 ----
@@ -434,7 +491,7 @@ class PredictionRow:
     value: float | None = None
     unit: str = ""
     quantiles: tuple[tuple[str, float], ...] = ()  # (分位水平的十进制文本, 取值)，升序
-    intervals: tuple[tuple[str, float, float], ...] = ()  # (市场, 下界, 上界)
+    intervals: tuple[tuple[str, float, float], ...] = ()  # (市场, 下界, 上界)，只随 states。可以整体不给；给则须覆盖该事件的全部市场
     interval_level: str | None = None
     baseline_id: str | None = None  # 对照所用基准的 model_id
     abstained: str | None = None
@@ -450,26 +507,53 @@ class PredictionRow:
         ready, cutoff = self.model_ready_at_ns, self.train_cutoff_ns
         if self.mode == "forward" and (ready is None or ready > self.decision_time_ns or cutoff is not None and cutoff > ready):
             raise ValueError("前向预测的模型须在决策之前就绪，且不早于训练截止")
-        if (self.mode == "out_of_fold") != (self.fold is not None):
-            raise ValueError("折外预测须写明折号，其他方式不得写")
+        if (self.mode == "out_of_fold") != (self.fold is not None) or self.fold is not None and self.fold < 0:
+            raise ValueError("折外预测须写明非负折号，其他方式不得写")
         if self.train_cutoff_ns is not None and self.train_cutoff_ns > self.decision_time_ns:
             raise ValueError("训练截止晚于决策时刻")
         given = bool(self.states) or self.value is not None or bool(self.quantiles)
-        if given == (self.abstained is not None) or self.abstained == "" or self.abstained and self.intervals:
+        if given == (self.abstained is not None) or self.abstained is not None and (not _filled(self.abstained) or self.intervals):
             raise ValueError("须恰有输出与放弃原因之一")
-        if self.states and (len({s.name for s in self.states}) != len(self.states) or abs(math.fsum(s.probability for s in self.states) - 1) > TOLERANCE):
-            raise ValueError("状态重名，或概率之和不为一")
+        if self.intervals and not self.states or self.interval_level is not None and not self.intervals or len({m for m, _, _ in self.intervals}) != len(self.intervals):
+            raise ValueError("区间只随状态分布给出，每个市场一个；没有区间时不写覆盖率")
+        if self.states:
+            self._distribution()
         if (self.value is not None or self.quantiles) and not self.unit:
             raise ValueError("数值输出须写明单位")
         levels, points = [Decimal(q) for q, _ in self.quantiles], [x for _, x in self.quantiles]
         if any(not 0 < q < 1 for q in levels) or sorted(set(levels)) != levels or sorted(points) != points:
             raise ValueError("分位水平须在 0 与 1 之间严格递增，取值不减")
-        if any(not 0 <= low <= high <= 1 for _, low, high in self.intervals) or self.interval_level is not None and not 0 < Decimal(self.interval_level) < 1:
-            raise ValueError("概率区间或覆盖率不合法")
 
     @property
     def key(self) -> tuple:
         return self.sample_id, self.snapshot_id, self.feature_version, self.output, self.model_id, self.model_version, self.mode, self.fold
+
+    def _distribution(self, tickers: Iterable[str] = ()) -> Prediction:
+        """借用概率模型接口的约束：恰有一个异常状态、概率之和为一、各市场概率在自己的区间内。没有给区间的按单点核对。"""
+        bounds = {m: (low, high) for m, low, high in self.intervals}
+        if not bounds:
+            for m in {*tickers, *(m for s in self.states for m in s.yes_markets)}:
+                p = min(1.0, math.fsum(s.probability for s in self.states if m in s.yes_markets))
+                bounds[m] = p, p
+        fitted = self.decision_time_ns if self.train_cutoff_ns is None else self.train_cutoff_ns
+        card = ModelCard(self.model_id, self.model_version, "raw", self.feature_version, fitted)
+        return Prediction(self.request_digest, self.exploratory, "", self.decision_time_ns, card, self.states, bounds, self.interval_level, ())
+
+    def check(self, piece: Slice, row: UniverseRow, request: PredictionRequest, features: FeatureSet) -> None:
+        """写入与读回时核对它确由这份切片与请求得出。单看本行无法发现换了样本、事件或请求。
+
+        row 须来自样本全集，不由预测一方提供：系列、事件与市场名单以它为准。
+        """
+        s = piece.sample
+        mine = self.sample_id, self.decision_time_ns, self.snapshot_id, self.feature_version, self.group_id, self.exploratory
+        if mine != (s.sample_id, s.decision_time_ns, piece.snapshot_id, piece.feature_version, piece.group_id, piece.exploratory):
+            raise ValueError("预测不是由这份切片得出")
+        features.check(piece)
+        names = {re.split("[=#]", f.name)[0] for f in request.features}
+        if self.request_digest != request.digest() or request != piece.request(row, features, names, event_ticker=request.event_ticker):
+            raise ValueError("预测不是由这个请求得出")
+        if self.states:
+            replace(self._distribution(request.tickers), event_ticker=request.event_ticker).check(request)
 
     def usable_at(self, t_ns: int) -> bool:
         return self.available_at_ns is not None and self.available_at_ns <= t_ns
