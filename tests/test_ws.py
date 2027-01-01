@@ -586,13 +586,30 @@ SLOW = "WebSocket server delivery exceeded 15 seconds"
 
 
 @pytest.mark.parametrize(("close", "kept"), [(None, ("closed_abnormal", None)), ((1000, ""), ("closed_1000", None)), ((1008, SLOW), ("closed_1008", SLOW)), ((1008, "policy"), ("closed_1008", "policy")), ((1008, ""), ("closed_1008", None))], ids=["没有关闭帧", "没有说明", "写入受阻", "同码其他原因", "同码没有说明"])
-def test_the_reason_given_by_the_server_is_kept(tmp_path, close, kept):
-    def leave(ws, cid):
-        ws.closer = asyncio.ensure_future(ws.close(*close)) if close else ws.transport.abort()
+def test_the_reason_given_by_the_server_is_kept(tmp_path, monkeypatch, close, kept):
+    """录下说明，而断开照样使旧簿失效：时段取实际首末记录，并包含断开之后。"""
+    last, stored, append = delta(3, M1), [], SegmentStore.append
+    monkeypatch.setattr(SegmentStore, "append", lambda s, r: (append(s, r), stored.append(r.get("raw")))[0])
 
-    rows, _ = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2)], max_connections=1, others=leave)
-    assert [(r["reason"], r.get("close_text")) for r in rows if r["kind"] == "ws_close"] == [kept]
-    assert rebuild(rows, [M1, M2], 0, 10**18)[0] == rebuild([{k: v for k, v in r.items() if k != "close_text"} for r in rows], [M1, M2], 0, 10**18)[0]
+    async def later(ws):
+        while json.dumps(last) not in stored:  # 先收到一段可证明连续的盘口再断开
+            await asyncio.sleep(0.01)
+        await ws.close(*close) if close else ws.transport.abort()
+
+    def leave(ws, cid):
+        ws.closer = asyncio.ensure_future(later(ws))
+
+    rows, _ = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2), last], max_connections=1, others=leave)
+    (shut,) = [r for r in rows if r["kind"] == "ws_close"]
+    assert (shut["reason"], shut.get("close_text")) == kept
+    start, end = rows[0]["received_at_ns"], shut["received_at_ns"] + 10**9
+    out = rebuild(rows, [M1, M2], start, end)[0]
+    for m in (M1, M2):
+        spans = [s for s in out if s["market"] == m]
+        proved = next(r["received_at_ns"] for r in rows if r.get("raw") == json.dumps(last))
+        assert [s["end_ns"] for s in spans if s["state"] == "valid"] == [proved]
+        assert (spans[-1]["state"], spans[-1]["cause"], spans[-1]["start_ns"], spans[-1]["end_ns"]) == ("gap", "connection_closed", proved, end)
+    assert out == rebuild([{k: v for k, v in r.items() if k != "close_text"} for r in rows], [M1, M2], start, end)[0]
 
 
 def test_g1_06_other_channel_error_only_degrades(tmp_path):

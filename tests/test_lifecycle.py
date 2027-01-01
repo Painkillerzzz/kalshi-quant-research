@@ -393,6 +393,23 @@ def test_a_failing_feed_leaves_the_books_alone(tmp_path, keys, answer, capsys): 
     assert len(of(root, "ws_open")) == 1 and len(of(root, "feed_open")) >= 3
 
 
+def test_the_reason_given_by_the_server_is_kept_for_the_feed(tmp_path):
+    """全市场消息连接的关闭记为 feed_close，说明同样留存。"""
+
+    async def session(ws):
+        await ws.recv()
+        await ws.close(1008, "WebSocket server delivery exceeded 15 seconds")
+
+    async def go():
+        async with serve(session, "127.0.0.1", 0) as srv:
+            with SegmentStore(tmp_path, environment="synthetic") as s:
+                await asyncio.wait_for(LifecycleFeed(s, tell=lambda note: None, port=srv.sockets[0].getsockname()[1], subscription_id="lifecycle#a", **FAST).run(max_connections=1), 5)
+
+    asyncio.run(go())
+    (shut,) = of(tmp_path, "feed_close")
+    assert (shut["reason"], shut["close_text"]) == ("closed_1008", "WebSocket server delivery exceeded 15 seconds") and not of(tmp_path, "ws_close")
+
+
 def test_a_pause_of_the_feed_is_recorded_until_everything_is_read(tmp_path):
     """待写内容过多时这条连接同样停读，起止记在它名下。"""
 
