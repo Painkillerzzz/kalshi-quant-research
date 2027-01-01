@@ -214,9 +214,12 @@ class Limits:
     max_tool_rounds: int = 0
     max_tool_calls: int = 0
     max_cost_microusd: int = 0
+    max_requests: int | None = None  # 整次预测的请求数与词元数，含重试与工具循环；空即只受实验与样本预算约束
+    max_tokens: int | None = None
 
     def __post_init__(self):
         _need(min(self.max_output_tokens, self.timeout_ns, self.max_attempts) > 0 and min(self.max_tool_rounds, self.max_tool_calls, self.max_cost_microusd) >= 0, "上限不合理")
+        _need(min(self.max_requests or 0, self.max_tokens or 0) >= 0, "上限不合理")
 
 
 @dataclass(frozen=True)
@@ -260,17 +263,31 @@ class GenerationRequest:
         _need(len({t.name for t in self.tools}) == len(self.tools), "工具重名")
         _need(self.round >= 0, "轮次不能为负")
 
-    def _labelled(self) -> tuple[Text | ToolResult, ...]:
+    @property
+    def labelled(self) -> tuple[Text | ToolResult, ...]:
+        """带来源的全部内容。"""
         parts = [p for m in self.messages for p in m.parts if not isinstance(p, ToolCall)]
         return (*([self.system] if self.system else []), *parts)
 
     @property
     def sources(self) -> tuple[str, ...]:
-        return tuple(sorted({s for p in self._labelled() for s in p.sources}))
+        return tuple(sorted({s for p in self.labelled for s in p.sources}))
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
-        return tuple(sorted({e for p in self._labelled() for e in p.evidence_ids}))
+        return tuple(sorted({e for p in self.labelled for e in p.evidence_ids}))
+
+    def extends(self, first: GenerationRequest) -> bool:
+        """是否只在 first 之后接上模型与工具的对话，其余完全相同，且发出不早于它。"""
+        n = len(first.messages)
+        same = replace(self, messages=first.messages, issued_at_ns=first.issued_at_ns) == first
+        return same and self.messages[:n] == first.messages and all(m.role != "user" for m in self.messages[n:]) and self.issued_at_ns >= first.issued_at_ns
+
+    @property
+    def tool_evidence(self) -> tuple[tuple[str, str], ...]:
+        """宿主执行的工具返回的（证据标识, 来源）。"""
+        rows = [p for m in self.messages for p in m.parts if isinstance(p, ToolResult)]
+        return tuple(dict.fromkeys((e, s) for p in rows for e in p.evidence_ids for s in p.sources))
 
     def digest(self) -> str:
         """缓存与封存记录的键。不含逻辑标识、发出时刻与原生输出，其余任一不同都是另一个请求。"""
@@ -344,6 +361,7 @@ class GenerationResult:
     cost_microusd: int | None = None  # 空即未知，不能按免费处理
     attempts: int = 1  # 实际发送的次数；发送之前就被拒绝的为零
     retry_after_ns: int | None = None  # 供应商要求的等待时长，仅限流与过载时有
+    tool_evidence: tuple[tuple[str, str], ...] = ()  # 工具循环中取得的（证据标识, 来源），须与宿主执行过的工具结果一致
     origin: Origin | None = None  # 仅复用封存结果时有
     native: Native | None = field(default=None, repr=False, compare=False)
 
@@ -368,19 +386,28 @@ class GenerationResult:
         nothing = not self.cost_microusd and (self.usage is None or self.usage.empty) and all(x is None for x in replied)
         _need(self.attempts > 0 or (self.status in UNSENT and nothing), "没有发送就没有回复、用量与费用，且只能是未发送的状态")
         _need((self.status == "tool_calls") == bool(self.tool_calls), "工具调用是中间状态，须单独给出")
+        _need(self.native is None or self.status == "tool_calls", "原生输出只在工具循环内交接")
         _need((self.status in FAILURES) == _given(self.reason) == (self.reason is not None), "失败须有原因，且只有失败才有")
         _need(self.status in ("ok", "abstained") or (self.forecast is None and self.payload is None), "失败与中间状态不带预测")
         _need((self.status == "abstained") == (self.forecast is not None and self.forecast.abstain_reason is not None), "弃权须与状态一致")
 
-    def check(self, request: GenerationRequest) -> None:
-        """核对结果确属这次请求，且满足它的截止与证据要求。恢复封存记录后也要调用。"""
+    def check(self, request: GenerationRequest, last: GenerationRequest | None = None) -> None:
+        """核对结果确属这次请求，且满足它的截止与证据要求。恢复封存记录后也要调用。
+
+        经过重试或工具循环的，须给出宿主最后一次发送的请求 last：结果属于 last，而 last 只能在原请求之后接上对话。
+        新增的来源与证据因此都来自 last 里宿主执行过的工具结果，不能由结果自报。
+        """
+        if last is not None:
+            _need(last.extends(request), "最后一次发送的请求不是原请求的延续")
+            request = last
+        _need(self.tool_evidence == (last.tool_evidence if last else ()), "工具证据与宿主执行的工具结果不符")
         mine = (self.request_id, self.issued_at_ns, *self._content())
         theirs = (request.request_id, request.issued_at_ns, *_content_of(request))
         _need(mine == theirs, "结果不属于这个请求")
         self._check_origin(request)
+        _need(self.status in FAILURES or self.available_at_ns <= request.deadline_ns, "截止之后的答案不能记为成功，工具请求也不再执行")
         if self.status not in ("ok", "abstained"):
             return
-        _need(self.available_at_ns <= request.deadline_ns, "截止之后的答案不能记为成功")
         if request.question is not None:
             _need(self.forecast is not None, "没有得到预测")
             self.forecast.check(request.question)
@@ -483,6 +510,7 @@ _hints = cache(get_type_hints)
 def _build(kind, value):
     if is_dataclass(kind):
         _need(isinstance(value, Mapping) and value.get("kind") == kind.__name__, f"记录不是 {kind.__name__}")
+        _need(set(value) - {"kind"} == set(_hints(kind)) - {"native"}, f"{kind.__name__} 记录的字段与约定不符")
         return kind(**{k: _build(_hints(kind)[k], v) for k, v in value.items() if k != "kind"})
     if isinstance(value, list):
         inner = next(a for k in (kind, *get_args(kind)) if getattr(k, "__origin__", None) is tuple for a in get_args(k))

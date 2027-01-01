@@ -1,6 +1,7 @@
 """NBA 轻量留存：服务端为本机模拟。"""
 
 from dataclasses import replace
+from email.utils import formatdate
 
 import pytest
 from helpers import http_server
@@ -210,6 +211,7 @@ def test_按实际请求限速_含翻页条款重试与跨轮(tmp_path, fault):
         c = world.capture(store, port, fixtures_s=60)
         for _ in range(5):
             c.round()
+            world.s += c.throttle.remaining()
     assert len(sent) == len(seen) >= 2 * WINDOW_MAX and windows(sent) <= WINDOW_MAX
     assert windows(sent) == WINDOW_MAX or fault  # 界限确实顶到，不是碰巧没超
 
@@ -226,6 +228,82 @@ def test_节流器按发出时刻计_叫停后不再发出():
     halted()
     with pytest.raises(Stopped):
         halted()
+
+
+def held(tmp_path, respond, until, interval_s=60, slow_s=0.0):
+    """按主循环的节奏跑到虚拟时刻 until。respond(路径, 该路径第几次, 此刻) 返回 None 即正常答复；每个请求耗时 slow_s。返回 (收到各请求的时刻与路径, 记录, 采集器)。"""
+    world, sent, counts = World(), [], {}
+
+    def server(path, q, n):
+        sent.append((world.s, path))
+        world.s += slow_s
+        counts[path] = counts.get(path, 0) + 1
+        return respond(path, counts[path], world.s) or site(["AAABBB"])(path, q, n)
+
+    with http_server(server) as (port, _), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        c = world.capture(store, port, interval_s=interval_s)
+        while world.s < until:
+            began = world.s
+            c.round()
+            world.s += max(c.pause_s(world.s - began), 0.001)
+    return sent, list(verify_evidence(tmp_path / "d").reader.records()), c
+
+
+SERIES_PATH = f"/series/{SERIES}"
+
+
+@pytest.mark.parametrize("asked", [300, 3600])  # 后者超过本地 10 分钟上限
+@pytest.mark.parametrize("dated", [False, True])
+@pytest.mark.parametrize("slow_s", [0.0, 50.0])
+@pytest.mark.parametrize("where", ["首次", "末次重试", "条款", "目录"])
+def test_服务端要求的最早重试时刻跨轮有效_到期前一次请求也不发(tmp_path, asked, dated, slow_s, where):
+    path, nth = {"首次": (SERIES_PATH, 1), "末次重试": (SERIES_PATH, 3), "条款": ("/contract_terms/SYN.pdf", 1), "目录": ("/markets", 1)}[where]
+    answered = []
+
+    def respond(p, i, now):
+        if p != path or i > nth:
+            return None
+        if i < nth:
+            return 429, {}, {}
+        answered.append(now)
+        return 429, {"Retry-After": formatdate(-(-(T0 / 1e9 + now + asked) // 1), usegmt=True) if dated else str(asked)}, {}
+
+    sent, rows, _ = held(tmp_path, respond, asked + 1500, slow_s=slow_s)
+    (at,) = answered
+    later = sent[[p for _, p in sent].index(path) + nth :]
+    assert at + asked - 1e-6 <= later[0][0] <= at + asked + 62  # 不提前，到期后一个间隔内恢复
+    assert any(p == path for _, p in later)
+    assert sum(r["kind"] == "rest_page" for r in rows) == sum(p != "/contract_terms/SYN.pdf" for _, p in sent) - nth * (where != "条款")  # 等待前后取得的都留着
+    assert len([r for r in rows if r["kind"] == "schedule_event"]) == 1
+
+
+def test_没有等待头时逐轮加倍退避_恢复后回到原间隔(tmp_path):
+    sent, _, _ = held(tmp_path, lambda p, i, now: (429, {}, {}) if p == SERIES_PATH and i <= 18 else None, 4200)
+    tries = [t for t, p in sent if p == SERIES_PATH][:19]
+    gaps = [b - a for a, b in zip(tries[2::3], tries[3::3])]
+    assert all(want - 1e-6 <= got <= want + 62 for want, got in zip([120, 240, 480, 600, 600, 600], gaps, strict=True))
+    quotes = [t for t, p in sent if p == "/markets"]
+    assert quotes[0] > tries[18] and all(b - a < 70 for a, b in zip(quotes, quotes[1:]))  # 每十分钟有一轮先取系列页与条款，多六秒
+
+
+def test_服务端以_503_要求等待同样照办(tmp_path):
+    sent, _, _ = held(tmp_path, lambda p, i, now: (503, {"Retry-After": "300"}, {}) if p == "/markets" and i == 1 else None, 600)
+    first, second = [t for t, p in sent if p == "/markets"][:2]
+    assert second - first >= 300 and not any(first < t < first + 300 for t, _ in sent)
+
+
+def test_等待中停止不再发出请求_已取得的照样落盘(tmp_path):
+    def server(path, q, n):
+        return (429, {"Retry-After": "40"}, {}) if path == "/markets" else site(["AAABBB"])(path, q, n)
+
+    with http_server(server) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        world = World()
+        c = world.capture(store, port)
+        c.throttle.sleep = lambda s: world.sleep(s if s < 30 else 1)  # 较长的那次等待中途被叫停
+        assert c.round() == [] and sum(p.endswith("/markets") for _, p, *_ in seen) == 1
+        assert c.throttle.remaining() > 30 and c.round() == [] and sum(p.endswith("/markets") for _, p, *_ in seen) == 1
+    kinds = [r["kind"] for r in verify_evidence(tmp_path / "d").reader.records()]
+    assert kinds.count("rest_page") == 1 and kinds.count("contract_terms") == 1
 
 
 def test_中途叫停时已取得的照样落盘(tmp_path):
