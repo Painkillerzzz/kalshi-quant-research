@@ -4,12 +4,12 @@
 """
 
 import random
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from decimal import Decimal
 
 from kqr.book.types import Book, PublicTrade
 from kqr.catalog.mappings import BRTI_15M
-from kqr.catalog.types import Contract, ContractDefinition, PriceRange
+from kqr.catalog.types import Contract, ContractDefinition, ExploratoryContract, PriceRange
 from kqr.core.canonical import digest
 from kqr.core.visibility import Answer, Fact, FactTable
 from kqr.data.manifest import Coverage, License, Manifest
@@ -17,6 +17,7 @@ from kqr.data.manifest import Source as Origin
 from kqr.data.types import text_sha256
 from kqr.models.btc15m.inputs import SECOND, IndexTick
 from kqr.models.btc15m.settlement import DEFAULT, Convention, settle
+from kqr.samples.btc15m.labels import Rules, rule_history
 from kqr.samples.btc15m.slices import DEFINITION, LENGTH_S, SERIES, SOURCES, Btc15m, Planned, Spec, TradeFeed, feature_set, planned, sources, universe
 
 ENVIRONMENT, START_S = "synthetic", 1_800_000_000
@@ -53,21 +54,55 @@ class World:
     ticks: tuple[IndexTick, ...]
     results: tuple[OfficialResult, ...]
     scenarios: dict[int, str]  # 收盘时刻 → 异常种类
+    mapping: str = "mapped"  # 规则映射的登记状态；proposed 时只能走探索
+    explore: bool = False  # 映射已核准时也按探索查询
+    withdrawn_s: int | None = None  # 距计划收盘还有这么多秒起，条款修订，映射退回待核准
+
+    @property
+    def exploratory(self) -> bool:
+        return self.explore or self.mapping != "mapped"
 
     def contracts(self) -> "Contracts":
-        return Contracts(self.definitions)
+        return Contracts(self.definitions, self.mapping, self.withdrawn_s)
+
+    def rules(self) -> Rules:
+        """各合约条款与映射状态的历史，与查询方式无关。决定样本身份，也供评分端核对标签的依据。"""
+        changes: dict[str, list[int]] = {}
+        for f in self.definitions:
+            changes.setdefault(f.entity[2], []).append(f.available_at_ns)
+        if self.withdrawn_s is not None:
+            for ticker, seen in changes.items():
+                seen.append(max(min(seen), _close_s(ticker) * SECOND - self.withdrawn_s * SECOND))
+        return rule_history(self.contracts(), ENVIRONMENT, changes)
 
     def open(self, spec: Spec = Spec()):
         """供 kqr.data.view.build 使用。"""
-        return Btc15m(spec), sources(self.contracts(), Books(self.books, self.trades), FactTable(self.feeds), self.ticks, ENVIRONMENT)
+        return Btc15m(spec, self.exploratory), sources(self.contracts(), Books(self.books, self.trades), FactTable(self.feeds), self.ticks, ENVIRONMENT, exploratory=self.exploratory)
+
+
+def _close_s(ticker: str) -> int:
+    return int(ticker.removeprefix(f"{SERIES}-SYN"))
 
 
 class Contracts:
-    def __init__(self, facts):
-        self._table = FactTable(facts)
+    """两种查询的约定与 kqr.catalog.contracts.ContractTable 相同。"""
+
+    def __init__(self, facts, mapping: str = "mapped", withdrawn_s: int | None = None):
+        if mapping not in ("mapped", "proposed"):
+            raise ValueError(f"不认识的映射状态: {mapping}")
+        self._table, self._mapping, self._withdrawn_s = FactTable(facts), mapping, withdrawn_s
+
+    def _status(self, ticker: str, at_ns: int) -> str:
+        gone = self._withdrawn_s is not None and at_ns >= (_close_s(ticker) - self._withdrawn_s) * SECOND
+        return "proposed" if gone else self._mapping
 
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
-        return self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        return replace(a, value=None, reason="needs_mapping") if a.ok and self._status(ticker, decision_time_ns) != "mapped" else a
+
+    def explore_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+        a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        return replace(a, value=ExploratoryContract(**{f.name: getattr(a.value, f.name) for f in fields(a.value)}, mapping_status=self._status(ticker, decision_time_ns))) if a.ok else a
 
 
 class Books:
@@ -84,7 +119,7 @@ class Books:
         return tuple(x for x in self._trades if x.market == market and (since_ns or 0) <= x.available_at_ns <= decision_time_ns)
 
 
-def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS, start_s: int = START_S) -> World:
+def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS, start_s: int = START_S, mapping: str = "mapped", explore: bool = False, withdrawn_s: int | None = None) -> World:
     """scenarios 依次循环取用；只取 normal 时没有任何异常，可核对校准。
 
     每天自 start_s 起连续 quarters 个刻钟，共 days 天，各天互相独立。一天至多 90 个，相邻两天的历史窗口才不会重叠。"""
@@ -92,7 +127,7 @@ def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention 
         raise ValueError("每天的刻钟数须在 1 与 90 之间，天数须为正")
     parts = [_day(random.Random(f"{seed}/{d}") if d else random.Random(seed), start_s // LENGTH_S * LENGTH_S + d * 86_400, quarters, convention, sigma * (1 + d % 3), scenarios) for d in range(days)]
     join = lambda name: tuple(x for p in parts for x in getattr(p, name))  # noqa: E731
-    return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()})
+    return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()}, mapping, explore, withdrawn_s)
 
 
 def opened(params: dict):
@@ -203,8 +238,9 @@ def _trades(rng: random.Random, ticker: str, opened: int, close: int) -> list[Pu
 def manifest(w: World, *, seed: int, commit: str, spec: Spec = Spec()) -> Manifest:
     allowed = License(**dict.fromkeys(("collect", "store", "local_use", "training", "external_transfer", "redistribution"), "allowed"), basis="合成数据")
     facts = {"definitions": w.definitions, "books": w.books, "trades": w.trades, "trade_feeds": w.feeds, "index": w.ticks}
-    inputs = facts | {"universe": universe(ENVIRONMENT, w.plan, w.contracts())}
+    inputs = facts | {"universe": universe(ENVIRONMENT, w.plan, w.contracts(), exploratory=w.exploratory)}
+    asked = {"contracts": "explore_as_of"} if w.exploratory else {}
     closes = [p.close_ns for p in w.plan]
     return Manifest(ENVIRONMENT, commit, closes[0] - LENGTH_S * SECOND, closes[-1], tuple(Origin(s, allowed, Coverage(deployed=False, collected=False), (SERIES,)) for s in SOURCES),
-                    tuple((k, text_sha256(sorted(map(repr, v)))) for k, v in inputs.items()), max(x.available_at_ns for v in facts.values() for x in v), {"samples": DEFINITION},
-                    feature_set(spec).feature_version, seed, {"endpoint": spec.convention.endpoint, "rounding": spec.convention.rounding})  # fmt: skip
+                    (*((k, text_sha256(sorted(map(repr, v)))) for k, v in inputs.items()), ("rules", text_sha256(w.rules()))), max(x.available_at_ns for v in facts.values() for x in v), {"samples": DEFINITION},
+                    feature_set(spec, exploratory=w.exploratory).feature_version, seed, asked | {"endpoint": spec.convention.endpoint, "rounding": spec.convention.rounding})  # fmt: skip
