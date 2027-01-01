@@ -1363,3 +1363,249 @@ def test_rules_follow_relative_and_local_imports(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     assert set(builder_files(tmp_path, "kqr.a")) == {"kqr", "kqr.a", "kqr.b", "kqr.p", "kqr.p.c", "kqr.d"}
+
+
+# ---- 逐笔订阅自己的连续证明 ----
+
+
+def cover(s, at, m=M1):
+    """(起, 止, 哪一路) 以秒计；不成立时为原因。"""
+    a = s.trade_coverage_as_of(m, int(at * S) + TIES)
+    return (a.value.since_ns / S, a.value.proved_ns / S, a.value.lane.split("|")[0]) if a.ok else (a.reason, a.detail)
+
+
+def test_trade_coverage_ends_at_the_last_trade_whatever_else_arrives(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.trade(10, "a", 7)  # 首条序号不必为 1，从它起算
+    t.trade(11, "b", 8)
+    t.trade(40, "c", 9, m=M2)  # 同一订阅的其他市场也推进证明
+    t.delta(90, 2)
+    s = store(t)
+    assert cover(s, 5) == ("not_yet_available", "awaiting_trade") and cover(s, 10)[0] == cover(s, 11)[0] == "not_yet_available"
+    assert cover(s, 39) == ("not_yet_available", "awaiting_trade")
+    assert cover(s, 40) == cover(s, 200) == (11.0, 39.0, "a")  # 两端各让出 1 秒乱序余量；盘口帧与静默不推进
+    assert cover(s, 40, M2) == (11.0, 39.0, "a") and s.trade_coverage_as_of("SYN-M9", 50 * S).reason == "not_yet_available"
+    a = s.trade_coverage_as_of(M1, 200 * S)
+    assert (a.available_at_ns // S, a.evidence_id, a.tier) == (40, t.rows[5]["raw_ref"], "V1")
+
+
+@pytest.mark.parametrize("fault", ["断号", "重号", "没有序号", "断连", "内容不合法", "退订", "换了标识"])
+def test_trade_coverage_restarts_after_any_break(store, fault):
+    t = Books().open(0)
+    for i, at in enumerate((1, 5, 10), 1):
+        t.trade(at, f"a{i}", i)
+    seq, sid, conn = 4, 2, "c1"
+    if fault == "断号":
+        seq = 5
+    elif fault == "重号":
+        t.trade(20, "x", 3)
+    elif fault == "没有序号":
+        t.trade(20, "x", None)
+    elif fault == "断连":
+        t.add(20, "ws_close", "c1", reason="closed")
+        t.open(21, conn := "c2")
+        seq = 1
+    elif fault == "内容不合法":
+        t.trade(20, "x", 4, price="bad")
+        seq = 5
+    elif fault == "退订":
+        t.frame(20, {"type": "unsubscribed", "sid": 2, "seq": 4})
+        seq = 5
+    else:
+        sid, seq = 3, 1
+    for i, at in enumerate((30, 50)):
+        t.trade(at, f"b{i}", seq + i, conn=conn)
+        t.rows[-1]["raw"] = t.rows[-1]["raw"].replace('"sid": 2', f'"sid": {sid}')
+    s = store(t)
+    assert cover(s, 10) == (2.0, 9.0, "a") and cover(s, 30)[0] == "not_yet_available" and cover(s, 50) == (31.0, 49.0, "a")
+    causes = {"断号": "sequence_gap", "重号": "sequence_conflict", "没有序号": "missing_seq", "断连": "awaiting_trade", "内容不合法": "invalid_trade", "退订": "unsubscribed", "换了标识": "subscription_changed"}
+    assert cover(s, 30)[1] == causes[fault] and (fault != "断连" or cover(s, 20.5)[1] == "connection_closed")
+
+
+@pytest.mark.parametrize("heard", [False, True])
+def test_trade_coverage_ends_when_its_channel_degrades(store, heard):
+    """G2-TRD-136-01：证明建立之后频道降级即作废；恢复之前收到的逐笔不算，恢复后从新的首条起算。其他频道降级无关。"""
+    event = lambda at, name, channel="trade": t.add(at, "ws_event", "c1", event=name, channel=channel, reason="x")  # noqa: E731
+    t = Books().open(0)
+    for i, at in enumerate((1, 5, 10), 1):
+        t.trade(at, f"a{i}", i)
+    event(12, "channel_degraded", "market_lifecycle_v2")
+    event(20, "channel_degraded")
+    if heard:
+        t.trade(22, "h1", 4)
+        t.trade(28, "h2", 5)
+    event(30, "channel_recovered", "market_lifecycle_v2")
+    event(31, "channel_recovered")
+    for i, at in enumerate((40, 50), 6 if heard else 4):  # 序号即使与降级前相接，也不接续
+        t.trade(at, f"b{i}", i)
+    s = store(t)
+    assert cover(s, 15) == (2.0, 9.0, "a")
+    assert {cover(s, at) for at in (20, 25, 29, 30)} == {("not_yet_available", "channel_degraded")}
+    assert cover(s, 35) == cover(s, 40) == ("not_yet_available", "awaiting_trade") and cover(s, 50) == (41.0, 49.0, "a")
+
+
+def test_trade_coverage_ignores_an_identical_redelivery_and_other_channels(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(9, "b", 2)
+    t.rows.append({**t.rows[-1], "ingest_seq": len(t.rows), "raw_ref": "again", "received_at_ns": 10 * S})
+    t.frame(11, {"type": "ok", "id": 5, "sid": 1, "seq": 9, "msg": {}})
+    t.frame(12, {"type": "ok", "id": 6, "sid": 2, "seq": 3, "msg": {}})  # 占用逐笔序号的回复
+    t.trade(20, "c", 4)
+    assert cover(store(t), 20) == (2.0, 19.0, "a")
+
+
+def test_trade_coverage_gives_way_to_the_disorder_it_has_seen(store):
+    """成交时刻的乱序超过 1 秒时，两端都让出实际见过的最大乱序；大宗补报不算乱序，远在未来的时刻不推进。"""
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(20, "b", 2)
+    t.trade(21, "c", 3, ts_ms=17_000)
+    t.trade(22, "d", 4, ts_ms=1_000, is_block_trade=True)
+    t.trade(23, "e", 5, ts_ms=900_000)
+    s = store(t)
+    assert cover(s, 20) == (2.0, 19.0, "a") and cover(s, 21) == cover(s, 23) == (4.001, 16.999, "a")
+
+
+def test_trade_coverage_starts_after_a_disputed_trade(store):
+    """争议成交不计入 trades_as_of，含它的时段因此不能算收全。得知争议之前照当时所知回答。"""
+    t = Books().open(0).open(0, "c2", sub="b")
+    for conn in ("c1", "c2"):
+        t.trade(1, "a", 1, conn=conn)
+        t.trade(5, "x", 2, conn=conn, count="2.00" if conn == "c1" else "9.00")
+    t.trade(9, "b", 3)
+    t.trade(9, "b", 3, conn="c2")
+    t.rows[5], t.rows[6] = t.rows[5], t.rows[6]
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    assert cover(s, 9) == (5.001, 8.0, "a")
+    assert cover(s, 9, M2) == (2.0, 8.0, "a")
+
+
+def test_trd_136_03_reused_sequence_numbers_never_rebuild_a_proof_over_withdrawn_trades(store):
+    """同一连接把一段序号重新用了一遍：相互矛盾的帧已从逐笔中撤回，证明也不得由它们建立或延伸。"""
+    t = Books().open(0)
+    for i, (at, seq) in enumerate(((1, 1), (5, 2), (10, 3), (20, 1), (30, 2), (35, 3), (40, 4), (50, 5))):
+        t.trade(at, f"t{i}", seq)
+    s = store(t)
+    assert cover(s, 10) == cover(s, 15) == (2.0, 9.0, "a")  # 得知冲突之前的答案不变
+    assert {cover(s, at) for at in (20, 30, 35, 40)} == {("not_yet_available", "sequence_conflict")}
+    assert [x.trade_id for x in s.trades_as_of(M1, 40 * S + TIES)] == ["t6"]  # 35 秒那笔已撤回
+    assert cover(s, 50) == (41.0, 49.0, "a")  # 序号超过此前见过的最大值，才是没有争议的新段
+
+
+def test_trade_coverage_counts_sequence_numbers_used_while_the_channel_was_down(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.add(5, "ws_event", "c1", event="channel_degraded", channel="trade", reason="x")
+    t.trade(6, "b", 2)
+    t.trade(7, "c", 3)
+    t.add(8, "ws_event", "c1", event="channel_recovered", channel="trade", reason="x")
+    for at, name, seq in ((10, "d", 2), (20, "e", 3), (30, "f", 4), (40, "g", 5)):
+        t.trade(at, name, seq)
+    s = store(t)
+    assert cover(s, 20)[0] == cover(s, 30)[0] == "not_yet_available" and cover(s, 40) == (31.0, 39.0, "a")
+
+
+def test_trade_coverage_ignores_an_identical_redelivery_of_any_earlier_frame(store):
+    t = Books().open(0)
+    for at, seq in ((1, 1), (5, 2), (9, 3)):
+        t.trade(at, f"t{seq}", seq)
+    t.rows.append({**t.rows[-3], "ingest_seq": len(t.rows), "raw_ref": "again", "received_at_ns": 10 * S})
+    t.trade(20, "t4", 4)
+    s = store(t)
+    assert cover(s, 10) == (2.0, 8.0, "a") and cover(s, 20) == (2.0, 19.0, "a")
+
+
+def test_trade_coverage_never_spans_a_withdrawn_trade_dated_inside_a_later_proof(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(10, "b", 2)
+    t.trade(20, "x", 2, ts_ms=23_000)  # 与上一条冲突，成交时刻略超前
+    t.trade(21, "c", 3)
+    t.trade(40, "d", 4)
+    a = store(t).trade_coverage_as_of(M1, 40 * S + TIES)
+    assert (a.value.since_ns, a.value.proved_ns) == (23_001 * 10**6, 39 * S)
+
+
+def test_trd_136_04_a_dispute_dates_the_shortened_proof_by_when_it_was_learned(store):
+    t = Books().open(0).open(0, "c2", sub="b")
+    for at, name, seq in ((1, "a", 1), (5, "x", 2), (10, "b", 3)):
+        t.trade(at, name, seq)
+    old, proof = t.rows[-2]["raw_ref"], t.rows[-1]["raw_ref"]
+    t.trade(12, "x", 1, conn="c2", count="9.00", ts_ms=5000)
+    new, s = t.rows[-1]["raw_ref"], store(t)
+    for at, since, known, related in ((10, 2000, 10, ()), (11, 2000, 10, ()), (12, 5001, 12, (old, new)), (30, 5001, 12, (old, new))):
+        (a, *_) = s.trade_coverages_as_of(M1, at * S + TIES).values()
+        assert (a.value.since_ns // 10**6, a.value.proved_ns // S, a.available_at_ns // S, a.evidence_id, a.related_evidence) == (since, 9, known, proof, related)
+
+
+def test_trade_coverage_never_spans_a_trade_left_out_however_frames_collide(store):
+    """随机重用序号、原样重发、同编号不同内容：凡收到过而成交时刻落在证明之内的，同一时刻都查得到；答案在其标注的可见时刻就已成立。"""
+    rng, proven, shortened = random.Random(11), 0, 0
+    for _ in range(40):
+        t, at, seqs, got = Books().open(0).open(0, "c2", sub="b"), 1.0, {"c1": 0, "c2": 0}, []
+        for i in range(50):
+            at = round(at + rng.uniform(0.1, 1.5), 3)
+            for conn in seqs:
+                x = rng.random()
+                if x < 0.03 and seqs[conn] > 3:
+                    seqs[conn] -= rng.randrange(1, 4)  # 之后的序号与先前的相撞
+                elif x < 0.06 and (mine := [r for r in t.rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == conn and '"trade"' in r["raw"]]):
+                    t.rows.append({**rng.choice(mine), "ingest_seq": len(t.rows), "raw_ref": f"again{len(t.rows)}", "received_at_ns": int(at * S)})
+                    continue
+                seqs[conn] += 1
+                made = int((at - rng.choice((0.01, 0.3, 0.9))) * 1000)
+                t.trade(at, f"t{i}" if rng.random() < 0.95 else f"{conn}-{i}", seqs[conn], conn=conn, ts_ms=made if rng.random() < 0.05 else int(at * 1000), count=rng.choice(["2.00"] * 30 + ["3.00"]))
+                got.append((t.rows[-1]["received_at_ns"], json.loads(t.rows[-1]["raw"])["msg"]))
+        s = store(t)
+        for k in rng.sample(range(len(t.rows)), 20):
+            asked = t.rows[k]["received_at_ns"] + TIES
+            seen = {x.trade_id for x in s.trades_as_of(M1, asked)}
+            for lane, a in s.trade_coverages_as_of(M1, asked).items():
+                if a.ok:
+                    proven += 1
+                    shortened += bool(a.related_evidence)
+                    assert {m["trade_id"] for when, m in got if when <= asked and a.value.since_ns <= m["ts_ms"] * 10**6 < a.value.proved_ns} <= seen
+                    assert s.trade_coverages_as_of(M1, a.available_at_ns)[lane] == a and a.available_at_ns <= asked
+    assert proven > 200 and shortened > 20
+
+
+def test_trade_coverage_takes_the_lane_proven_furthest_and_lists_all(store):
+    t = Books().open(0).open(0, "c2", sub="b")
+    for at, conn, seq in ((1, "c1", 1), (1, "c2", 1), (9, "c1", 2), (15, "c2", 2)):
+        t.trade(at, f"{conn}{seq}", seq, conn=conn)
+    s = store(t)
+    assert cover(s, 9) == (2.0, 8.0, "a") and cover(s, 15) == (2.0, 14.0, "b")
+    every = s.trade_coverages_as_of(M1, 15 * S + TIES)
+    assert [(k.split("|")[0], a.value.proved_ns // S) for k, a in every.items()] == [("a", 8), ("b", 14)]
+
+
+def test_trade_coverage_keeps_its_promise_on_random_records(store):
+    """承诺：成交时刻落在 [起, 止) 的非大宗逐笔，到那时都已可见。答案也不随之后的记录改变。"""
+    rng, proven = random.Random(5), 0
+    for _ in range(25):
+        t, sent, seqs, at = Books().open(0).open(0, "c2", sub="b"), [], {"c1": 0, "c2": 0}, 1.0
+        for i in range(60):
+            at = round(at + rng.uniform(0.05, 1.5), 3)
+            made = round(at - rng.choice((0.01, 0.05, 0.3, 0.9)), 3)  # 乱序不足 1 秒
+            sent.append((int(made * 1000), f"t{i}", m := rng.choice((M1, M2)), at))
+            for conn in seqs:
+                seqs[conn] += 1
+                if rng.random() > 0.06:  # 两路各自漏收
+                    t.trade(at, f"t{i}", seqs[conn], m=m, conn=conn, ts_ms=int(made * 1000))
+        s, cut = store(t), None
+        for k in rng.sample(range(len(t.rows)), 15):
+            asked = t.rows[k]["received_at_ns"] + TIES
+            for m in (M1, M2):
+                seen = {x.trade_id for x in s.trades_as_of(m, asked)}
+                for a in s.trade_coverages_as_of(m, asked).values():
+                    if a.ok:
+                        proven += 1
+                        due = {i for ms, i, where, _ in sent if where == m and a.value.since_ns <= ms * 10**6 < a.value.proved_ns}
+                        assert due <= seen and a.available_at_ns <= asked
+            cut = asked
+        past = store(None, rows=[r for r in t.rows if r["received_at_ns"] + TIES <= cut])
+        assert all(past.trade_coverages_as_of(m, cut) == s.trade_coverages_as_of(m, cut) for m in (M1, M2))
+    assert proven > 200
