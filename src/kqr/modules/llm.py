@@ -11,7 +11,7 @@ from collections.abc import Mapping
 
 from kqr.llm.gate import Gate
 from kqr.llm.policy import AGENT
-from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, Text
+from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, RecordFault, Text
 from kqr.models.render import meaning, render
 from kqr.modules.types import Amount, Choice, Context, Distribution, Frozen, Halt, ModuleSpec, Port, Received, Result, Subject, _need, digest
 
@@ -32,6 +32,7 @@ class LlmModule:
         _need(REQUIRED <= set(params) <= REQUIRED | set(OPTIONAL), f"参数须为 {sorted(REQUIRED)}，可选 {sorted(OPTIONAL)}")
         _need(params["output"] in ("distribution", "choice"), "输出只能是 distribution 或 choice")
         self._gate, self._params = gate, OPTIONAL | dict(params)
+        _need(all(self._params[k].isascii() and self._params[k].isdigit() and int(self._params[k]) > 0 for k in OPTIONAL), f"{sorted(OPTIONAL)} 须为正整数")
         rules = digest([gate.policy.digest(), gate.policy.mode, gate.policy.llm_enabled])  # 权限或执行方式不同，结果不得互相复用
         self.spec = ModuleSpec("llm", VERSION, params, (Port("request", "features"),), params["output"], capabilities=("external",), provider=params["provider"], artifact_sha256=rules, frozen=frozen)
 
@@ -47,14 +48,18 @@ class LlmModule:
         vote = p["output"] == "choice"
         question = Question(subject.event_ticker, meaning(subject.states), subject.rules_sha256, min(m.close_time_ns for m in features.markets), tuple(s.name for s in subject.states))
         ask = Text(render(features, question.event, question.direction), sources, tuple(sorted(features.evidence_ids)))
-        result = self._gate.predict(GenerationRequest(
+        request = GenerationRequest(
             f"{ctx.run_id}/{ctx.node}/{subject.sha256}", ctx.node, subject.sample_id, subject.environment, subject.decision_time_ns, ctx.started_at_ns, ctx.deadline_ns,
             ModelRef(p["provider"], p["model_id"]), (Message("user", (ask,)),), p["prompt_version"], ctx.snapshot_id, self._gate.policy.digest(),
             system=Text(p["prompt"], (p["prompt_source"],)), question=None if vote else question, response_schema=_ballot(question) if vote else None,
             limits=Limits(int(p["max_output_tokens"]), int(p["timeout_ns"]), int(p["max_attempts"]), max_cost_microusd=ctx.limits.cost_micro_usd,
                           max_requests=ctx.limits.calls, max_tokens=ctx.limits.tokens),
             exploratory=ctx.mode == "offline",
-        ))  # fmt: skip
+        )  # fmt: skip
+        try:
+            result = self._gate.predict(request)
+        except RecordFault as e:
+            raise Halt(f"{ctx.node}：{e}") from e
         if result.status == "replay_missing":
             raise Halt(f"{ctx.node} 没有封存记录：{result.reason}")
         known = {"used": _used(result), "elapsed_ns": max(0, result.available_at_ns - ctx.started_at_ns)}

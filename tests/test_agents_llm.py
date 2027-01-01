@@ -7,12 +7,14 @@ from dataclasses import replace
 
 import pytest
 from agents_synthetic import T0, S, member, task
+from agents_synthetic import Scripted as Fixed
 
 from kqr.agents.aggregate import Rule, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan
 from kqr.agents.llm import LlmAgents
-from kqr.agents.types import AlreadySealed, MissingRecord
-from kqr.llm.budget import Budget, Caps
+from kqr.agents.types import AlreadySealed, Halt, MissingRecord, Turn
+from kqr.llm.budget import Budget, Caps, Price
+from kqr.llm.client import finish
 from kqr.llm.gate import Gate
 from kqr.llm.policy import Egress, Policy
 from kqr.llm.replay import Recorder, Replay, Scripted
@@ -32,7 +34,7 @@ def prompt(name):
 
 def one(name, **kw):
     params = {"prompt_sha256": hashlib.sha256(prompt(name).text.encode()).hexdigest()} | kw.pop("params", {})
-    return member(name, params=params, **kw)
+    return member(name, params=params, **{"sources": prompt(name).sources} | kw)
 
 
 ROSTER = [one(n) for n in SAYS]
@@ -48,26 +50,41 @@ def answer(request):
     return Reply(text=json.dumps({"probabilities": {"yes": p, "no": 1 - p, "abnormal": 0.0}, "evidence_ids": ["idx"], "rationale": "差距为正"}), usage=Usage(10, 5))
 
 
+class Local:
+    """本地替身，可以担任任何供应商名下的成员，用来核对外发许可。不联网。"""
+
+    def __init__(self, respond, clock):
+        self.respond, self.clock = respond, clock
+
+    def generate(self, request):
+        started = self.clock()
+        reply = self.respond(request)
+        return finish(request, reply, started, self.clock())
+
+
 class Bench:
-    def __init__(self, respond=answer, *, roster=ROSTER, mode="synthetic", sealed="", now=T0, took=S, calls=99, **rules):
-        self.seen, self.now, self.lines = [], now, []
+    def __init__(self, respond=answer, *, roster=ROSTER, mode="synthetic", sealed="", now=T0, took=S, calls=99, store=None, audit=None, split=False, mapper=map, **rules):
+        self.seen, self.now, self.lines, self.audit = [], now, [], []
 
         def reply(r):
             self.seen.append(r)
             self.now += took
             return respond(r)
 
-        clock, caps = lambda: self.now, Caps(requests=99, tokens=10**7)
+        clock, caps = lambda: self.now, Caps(requests=99, tokens=10**7, cost_microusd=10**9, concurrency=4)
         made = {
-            "online": lambda: Scripted(reply, clock),
-            "synthetic": lambda: Recorder(Scripted(reply, clock), self.lines.append, lambda sources: True),
+            "online": lambda: Local(reply, clock),
+            "synthetic": lambda: Recorder(Scripted(reply, clock), store or self.lines.append, lambda sources: True),
             "replay": lambda: Replay(sealed, hashlib.sha256(sealed.encode()).hexdigest()),
         }
-        policy = Policy(**{"llm_enabled": True, "mode": mode, "agent_messages": True} | rules)
-        self.gate = Gate(policy, made, Budget(caps, caps), lambda line: None, clock, lambda ns: None)
-        self.agents = LlmAgents(self.gate, roster, {m.member_id: prompt(m.member_id) for m in roster})
+        models = frozenset((m.provider, m.model_id) for m in roster)
+        policy = Policy(**{"llm_enabled": True, "mode": mode, "agent_messages": True, "online_models": models} | rules)
+        self.ledger = Budget(caps, caps)
+        self.gate = Gate(policy, made, self.ledger, audit or self.audit.append, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)))
+        groups = [[m] for m in roster] if split else [roster]
+        self.agents = {m.member_id: a for g in groups for a in [LlmAgents(self.gate, g, {m.member_id: prompt(m.member_id) for m in g})] for m in g}
         self.budget, self.roster = CallBudget(calls, calls), roster
-        self.council = Council(dict.fromkeys(SAYS, self.agents), policy.egress, self.budget)
+        self.council = Council(self.agents, policy.egress, self.budget, mapper=mapper)
 
     def ask(self, t=None, **kw):
         return self.council.ask(t or task(), self.roster, 60 * S, **kw)
@@ -107,18 +124,72 @@ def test_agent_messages_need_their_own_switch():
     assert {c.reply.detail for p in done.phases for c in p.calls} == {"agent_messages_disabled"}
 
 
-def test_another_members_prompt_is_not_forwarded_without_a_licence():
-    """a 的提示词不准发给 b 的供应商时，b 可以独立作答，但看不到受它影响的观点。"""
-    roster = [one("a", provider="openai"), one("b", provider="google")]
-    licensed = frozenset({"synthetic", "prompt:a", "prompt:b"})
-    approved = frozenset({("synthetic", "openai"), ("synthetic", "google"), ("prompt:a", "openai"), ("prompt:b", "google")})
-    models = frozenset((m.provider, m.model_id) for m in roster)
-    b = Bench(explode, roster=roster, mode="online", online_models=models, egress=Egress(licensed, approved))
-    first = b.council.ask(task(), roster, 60 * S)
-    assert {c.reply.detail for c in first.calls} == {"price_unknown"}  # 许可都通过，停在没有登记价格；没有真实发送
-    spoken = replace(first, answers=tuple(replace(a, status="ok", statement=Bench().ask().answers[0].statement) for a in first.answers))
-    done = b.council.debate(task(), roster, spoken, PLAN)
-    assert [c.reply.detail for c in done.phases[0].calls] == ["egress:prompt:b", "egress:prompt:a"]
+def licensed(**approved):
+    """每位成员的提示词各准发给哪几家；任务数据三家都准。"""
+    pairs = {("synthetic", p) for p in VENDORS.values()} | {(f"prompt:{name}", VENDORS[to]) for name, who in approved.items() for to in who}
+    return Egress(frozenset(s for s, _ in pairs), frozenset(pairs))
+
+
+VENDORS = {"a": "openai", "b": "google", "c": "anthropic"}
+ABROAD = [one(n, provider=v, params={"max_cost_microusd": "1000"}) for n, v in VENDORS.items()]
+
+
+def gossip(request):
+    """把看到过的全部暗号写进依据，模拟内容经改写后继续流传。"""
+    said = " ".join(x.text for x in request.labelled)
+    marks = sorted({f"mark-{request.agent_id}"} | {f"mark-{n}" for n in SAYS if f"mark-{n}" in said})
+    reply = answer(request)
+    row = json.loads(reply.text)
+    return Reply(text=json.dumps(row | ({"rationale": " ".join(marks)} if "probabilities" in row else {})))
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_a_prompt_never_reaches_an_unlicensed_vendor_even_second_hand(split):
+    """甲的提示词准发给乙、不准发给丙。乙听过甲之后，它的话也不能再转给丙；每位成员各用一个适配器时同样。"""
+    b = Bench(gossip, roster=ABROAD, mode="online", split=split, egress=licensed(a="ab", b="abc", c="abc"))
+    done = b.council.debate(task(), ABROAD, b.ask(), DebatePlan(2, 10 * S, 10 * S))
+    assert done.ended == "completed" and all(a.status == "ok" for p in done.phases for a in p.answers)
+    told = {n: [" ".join(x.text for x in r.labelled) for r in b.seen if r.agent_id == n] for n in SAYS}
+    assert any("mark-a" in t for t in told["b"]) and any("mark-b" in t for t in told["c"]) and not any("mark-a" in t for t in told["c"])
+    assert not any("prompt:a" in r.sources for r in b.seen if r.agent_id == "c")
+    refused = [{(x.sender, x.recipient) for x in p.rejected} for p in done.phases if p.kind == "challenge"]
+    assert refused == [{("a", "c")}, {("a", "c"), ("b", "c")}] and {x.reason.split(":")[0] for p in done.phases for x in p.rejected} == {"egress_denied"}
+
+
+def test_a_members_own_prompt_is_checked_before_it_is_sent():
+    b = Bench(roster=ABROAD, mode="online", egress=licensed(a="a", b="a", c="c"))
+    assert {a.member_id: a.status for a in b.ask().answers} == {"a": "ok", "b": "egress_denied", "c": "ok"}
+    assert {r.agent_id for r in b.seen} == {"a", "c"}
+
+
+@pytest.mark.parametrize("sources, heard", [(None, False), ((), True), (("other",), True)])
+def test_a_member_that_declares_no_sources_is_not_quoted(sources, heard):
+    """名单里混有别的适配器。没有声明来源的照常作答、计入人数，但它的话不转发，并留痕。"""
+    b = Bench()
+    b.roster = [*ROSTER[:2], member("z", sources=sources)]
+    b.agents["z"] = Fixed(0.9, 0.9)
+    first = b.ask()
+    done = b.council.debate(task(), b.roster, first, PLAN)
+    assert [a.status for a in first.answers] == ["ok"] * 3 == [a.status for a in done.final.answers]
+    assert {(x.sender, x.reason) for p in done.phases for x in p.rejected} == (set() if heard else {("z", "sources_undeclared")})
+    assert all(("other" in r.sources) == (sources == ("other",)) for r in b.seen[2:])
+
+
+def test_sources_changed_after_the_first_round_invalidate_it():
+    b = Bench()
+    first = b.ask()
+    changed = [replace(ROSTER[0], sources=("prompt:new",)), *ROSTER[1:]]
+    with pytest.raises(ValueError, match="成员配置"):
+        b.council.debate(task(), changed, first, PLAN)
+    assert len(b.seen) == 3
+
+
+def test_a_turn_without_its_sources_is_refused():
+    b = Bench()
+    turn = Turn(task(), ROSTER[0], "answer", 0, 0, T0, T0 + S)
+    with pytest.raises(ValueError, match="来源不完整"):
+        b.agents["a"].act(turn)
+    assert b.seen == []
 
 
 def test_each_execution_is_sealed_and_replayed_on_its_own():
@@ -169,7 +240,9 @@ def test_forward_task_uses_the_real_clock_and_late_answers_do_not_count():
 
 @pytest.mark.parametrize(
     "change, why",
-    [({"tools": ("book",)}, "工具"), ({"params": {"prompt_sha256": "0" * 64}}, "提示"), ({"params": {"temprature": "0"}}, "参数")],
+    [({"tools": ("book",)}, "工具"), ({"params": {"prompt_sha256": "0" * 64}}, "提示"), ({"params": {"temprature": "0"}}, "参数"),
+     ({"sources": None}, "来源"), ({"sources": ("else",)}, "来源"), ({"params": {"max_attempts": "0"}}, "上限"), ({"params": {"max_output_tokens": "0"}}, "上限"),
+     ({"params": {"timeout_ns": "1e9"}}, "整数"), ({"params": {"timeout_ns": ""}}, "整数"), ({"params": {"max_cost_microusd": "-1"}}, "整数")],
 )
 def test_settings_that_cannot_be_honoured_are_refused_up_front(change, why):
     with pytest.raises(ValueError, match=why):
@@ -193,7 +266,7 @@ def experiment(b, **kw):
     t0 = [T0, T0 + 86_400 * S]
     tasks = [task(f"s{i}", event=f"E{i}", t0=t, deadline=t + 120 * S) for i, t in enumerate(t0)]
     samples = [Sample(t.sample_id, t.request.event_ticker, {"base": t}) for t in tasks]
-    done = run(design, samples, {}, dict.fromkeys(SAYS, b.agents), b.gate.policy.egress, **kw)
+    done = run(design, samples, {}, b.agents, b.gate.policy.egress, **kw)
     labels = {s.sample_id: tuple(Label(m.ticker, "yes", "lab", "V1", T0 + 2 * 86_400 * S) for m in s.tasks["base"].request.markets) for s in samples}
     return done, evaluate(done, samples, labels, Resampling(0, 1, 1000, 7), alpha=0.05)
 
@@ -216,3 +289,47 @@ def test_threads_do_not_change_the_result():
     again = Bench(explode, mode="replay", sealed="".join(b.lines), now=T0 + 10**6 * S)
     with ThreadPoolExecutor(3) as pool:
         assert experiment(again, mapper=pool.map) == expected
+
+
+def failing(kind, at=1):
+    """第 at 次写 kind 类审计（空为封存记录）时磁盘写满。"""
+    count = [0]
+
+    def write(line):
+        if kind is None or json.loads(line)["kind"] == kind:
+            count[0] += 1
+            if count[0] >= at:
+                raise OSError("磁盘已满")
+
+    return write
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("where, sent", [({"store": None}, 1), ({"audit": "send"}, 0), ({"audit": "call"}, 1), ({"audit": "result"}, 1)])
+def test_a_record_that_cannot_be_written_stops_the_whole_experiment(where, sent, parallel):
+    """封存、发送前审计、生成后审计任一写失败：停下整次实验，没有报告，不再派发，也不重发。"""
+    with ThreadPoolExecutor(3) as pool:
+        b = Bench(mapper=pool.map if parallel else map, **{k: failing(v) for k, v in where.items()})
+        with pytest.raises(Halt, match="写不下去|不再发送"):
+            experiment(b, mapper=pool.map if parallel else map)
+        before = len(b.seen)
+        assert sent <= before <= (3 if parallel and sent else sent)
+        assert b.ledger.total.requests >= before and (sent == 0 or b.ledger.total.tokens > 0)
+        with pytest.raises(Halt):
+            b.ask()
+        assert len(b.seen) == before
+
+
+def test_calls_already_made_stay_counted_when_a_later_record_fails():
+    b = Bench(store=failing(None, at=3))
+    with pytest.raises(Halt):
+        b.ask()
+    assert len(b.seen) == 3 == b.budget.used
+
+
+@pytest.mark.parametrize("text, sha", [("{}", None), ("{}\n", "0" * 64), ("不是 JSON\n", None)])
+def test_a_damaged_archive_stops_everything(text, sha):
+    b = Bench(explode, mode="replay")
+    b.gate.generators["replay"] = lambda: Replay(text, sha or hashlib.sha256(text.encode()).hexdigest())
+    with pytest.raises(Halt, match="构造不出来"):
+        b.ask()

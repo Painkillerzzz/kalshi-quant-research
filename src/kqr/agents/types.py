@@ -112,9 +112,12 @@ class Member:
     tools: tuple[str, ...] = ()  # 空即关闭工具
     knowledge_cutoff_ns: int | None = None  # 训练资料的截止时刻，未公布则为空
     params: Mapping[str, str] = field(default_factory=dict)
+    sources: tuple[str, ...] | None = None  # 成员自带内容（如提示词）的来源，没有则写空元组。空值为未声明，它的话不转发给同伴
 
     def __post_init__(self):
         _freeze(self, "params")
+        if not all(self.sources or ()):
+            raise ValueError("来源不能为空白")
         if not (self.member_id and self.provider and self.model_id and self.model_version and self.prompt_version):
             raise ValueError("成员标识不完整，版本未知时写 unknown")
         if len(set(self.tools)) != len(self.tools):
@@ -210,6 +213,7 @@ class Turn:
     own: Statement | None = None
     peers: tuple[Peer, ...] = ()
     scope: str = ""  # 执行归属，例如成员组的名称。内容相同而归属不同的是两次执行，各自计数，不共用回执与记录
+    sources: tuple[str, ...] = ()  # 本次内容可能涉及的全部来源：任务、成员自带内容，以及同伴逐跳带来的
 
     def digest(self) -> str:
         """一次执行的标识，也是封存记录的键：任务、快照、权限、模型、提示、轮次、同伴内容与执行归属任一不同即不同。"""
