@@ -4,7 +4,7 @@
 特征表的列：样本标识各列，每项特征一列取值（列名即特征名）与一列出处（列名加 #，为结构）。
 存储自用的列以 # 开头，例如 #sample_id。特征与通道的名称不得含 #，所以不会与它们相冲。
 序列表每个样本一行：#steps 为各步的时刻与出处，每个通道一列取值，长度为 步数 × 各轴长度之积，次序与 Step.values 相同；列名加 # 为缺失原因。
-模型侧可以直接读 Parquet 取值列，不必还原成切片。
+这是内部格式，读取一律经 Dataset：逐个取用 slices，按列成批取用 batches。
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 from kqr.core.canonical import ListDigest
 from kqr.core.durable import sync
 from kqr.data.codec import arrow_type, columns, decode, encode, row, table
+from kqr.data.columnar import Batch, batch_of, rebatched
 from kqr.data.manifest import USES, License, Manifest
 from kqr.data.types import Axis, FeatureSet, FeatureSpec, PredictionRow, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value, shard_of, text_sha256
 from kqr.data.view import in_order
@@ -305,6 +306,25 @@ class Dataset:
         return next(self.slices(sample_ids=[sample_id]))
 
     def slices(self, *, start_ns=None, end_ns=None, entities=None, sample_ids=None, columns=None, shard=(0, 1)) -> Iterator[Slice]:
+        names, parts = self._plan(start_ns, end_ns, entities, sample_ids, columns, shard)
+        found = (s for part, wanted in parts for s in self._part(part, wanted, names))
+        for n, s in enumerate(found, 1):
+            yield s
+            if n % BATCH == 0:
+                self._permit(names)
+
+    def batches(self, size: int, *, start_ns=None, end_ns=None, entities=None, sample_ids=None, columns=None, shard=(0, 1)) -> Iterator[Batch]:
+        """与 slices 同样的样本、次序与许可核对，按列给出，每批恰为 size 个，末批除外。许可在每批之前核对。"""
+        if type(size) is not int or size < 1:
+            raise ValueError("每批的样本数须为正整数")
+        names, parts = self._plan(start_ns, end_ns, entities, sample_ids, columns, shard)
+        features, sequences = self._chosen(names)
+        for t in rebatched((t for part, wanted in parts for t in self._tables(part, wanted, features, sequences)), size):
+            self._permit(names)
+            yield batch_of(t, features, sequences)
+
+    def _plan(self, start_ns, end_ns, entities, sample_ids, columns, shard) -> tuple[set[str], list[tuple[str, set[str]]]]:
+        """核对条件与许可，给出要读的列，以及各分区目录与其中要读的样本。"""
         index, count = shard
         if type(index) is not int or type(count) is not int or not 0 <= index < count:
             raise ValueError("分片序号须在 0 与份数之间")
@@ -321,16 +341,27 @@ class Dataset:
             i = r.sample.sample_id
             if r.selected and (asked is None or i in asked) and shard_of(i, count) == index:
                 picked.setdefault(r.sample.decision_time_ns // self.manifest["partition_ns"], set()).add(i)
-        found = (s for part in sorted(picked) for s in self._part(part, picked[part], names))
-        for n, s in enumerate(found, 1):
-            yield s
-            if n % BATCH == 0:
-                self._permit(names)
+        return names, [(f"from={k * self.manifest['partition_ns']:020d}", picked[k]) for k in sorted(picked)]
 
-    def _part(self, part: int, wanted: set[str], names: set[str]) -> Iterator[Slice]:
-        features = [f for f in self.features.features if f.name in names]
-        sequences = [q for q in self.features.sequences if q.name in names]
-        where = f"from={part * self.manifest['partition_ns']:020d}"
+    def _chosen(self, names: set[str]) -> tuple[list[FeatureSpec], list[SequenceSpec]]:
+        return [f for f in self.features.features if f.name in names], [q for q in self.features.sequences if q.name in names]
+
+    def _tables(self, where: str, wanted: set[str], features: list[FeatureSpec], sequences: list[SequenceSpec]) -> Iterator[pa.Table]:
+        """一个分区按列的内容，每个序列收成一列。"""
+        head = ["#sample_id", "#group_id", "#decision_time_ns", "#exploratory"]
+        main = _batches(self.root / "features" / where, [*head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_batches(self.root / _folder(q) / where, None, wanted) for q in sequences]
+        for t, *qs in zip(main, *others, strict=True):
+            if any(not q["#sample_id"].equals(t["#sample_id"]) for q in qs):
+                raise DatasetInvalid("特征与序列的样本次序不同")
+            if t.num_rows:
+                out = pa.Table.from_batches([t])
+                for spec, q in zip(sequences, qs, strict=True):
+                    out = out.append_column(f"##{spec.name}", q.to_struct_array())
+                yield out
+
+    def _part(self, where: str, wanted: set[str], names: set[str]) -> Iterator[Slice]:
+        features, sequences = self._chosen(names)
         head = ["sample", "group_id", "exploratory", "terms"]
         rows = _rows(self.root / "features" / where, ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
         others = [_rows(self.root / _folder(q) / where, None, wanted) for q in sequences]
@@ -342,11 +373,16 @@ class Dataset:
                         tuple(_sequence(q, x) for q, x in zip(sequences, qs, strict=True)), h.exploratory)  # fmt: skip
 
 
-def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
+def _batches(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[pa.RecordBatch]:
     keys = pa.array(sorted(wanted), T)
     with pq.ParquetFile(folder / "part-0.parquet") as f:
         for batch in f.iter_batches(BATCH, columns=names):
-            yield from batch.filter(pc.is_in(batch["#sample_id"], value_set=keys)).to_pylist()
+            yield batch.filter(pc.is_in(batch["#sample_id"], value_set=keys))
+
+
+def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
+    for batch in _batches(folder, names, wanted):
+        yield from batch.to_pylist()
 
 
 # ---- 逐行的表：预测、标签、质量认证 ----
