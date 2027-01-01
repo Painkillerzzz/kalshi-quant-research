@@ -7,11 +7,11 @@ from itertools import permutations
 from pathlib import Path
 
 import pytest
-from nba_synthetic import APPROVED, SOURCES, DAY, ENV, HOUR, MIN, T0, URL, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 from kqr.core.canonical import digest, utc_ns
 from kqr.nba.fixtures import EntryPolicy, NbaCatalog, Quote, event_day
 from kqr.nba.rules import APPROVALS, RuleInvalid, fingerprint
+from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, SOURCES, T0, URL, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 spec = importlib.util.spec_from_file_location("nba_rules", Path(__file__).parents[1] / "tools/nba_rules.py")
 nba_rules = importlib.util.module_from_spec(spec)
