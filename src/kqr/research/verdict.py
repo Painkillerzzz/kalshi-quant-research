@@ -47,14 +47,14 @@ def judge(experiment: Experiment, metrics: Mapping[str, Mapping[str, str]], *, a
     for c in experiment.criteria:
         name = f"{c.metric}@{c.scenario}"
         found = metrics.get(c.scenario, {})
-        value = found.get(c.metric)
+        value = c.value(found)
         if c.metric == LOWER_BOUND and number(found.get(ATTEMPTS, "0")) < attempts:
             value = None
         if value is None:
             missing.append(name)
-        elif c.effect == "reject" and c.holds(number(value)):
+        elif c.effect == "reject" and c.holds(value):
             rejected.append(name)
-        elif c.effect == "promote" and not c.holds(number(value)):
+        elif c.effect == "promote" and not c.holds(value):
             failed.append(name)
     if fixed.required_blocks is not None:
         blocks = metrics.get(BASE, {}).get(EFFECTIVE_BLOCKS)
