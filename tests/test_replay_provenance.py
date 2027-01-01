@@ -188,6 +188,16 @@ class BuyAtSeenAsk:
         return Decision.submit(buy(ticker=M1, limit=ask, count=100))
 
 
+class Reading(FixedIntents):
+    """照计划下单，每次决策先读一次盘口。"""
+
+    market, age = CHAIN_TICKER, None
+
+    def decide(self, clock, state, account, params):
+        state.as_of((ENV, "book", self.market), max_age_ns=self.age)
+        return super().decide(clock, state, account, params)
+
+
 def one_book(no_price):
     t = Books().open(0)
     t.snap(1, 1, levels={"yes": [["0.1000", "10.00"]], "no": [[no_price, "5.00"]]})
@@ -576,7 +586,7 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     order = replace(intent(tif="gtc"), valid_until_ns=4600 * MS)
 
     def go(plan, end):
-        strategy, venue = FixedIntents(plan, config.decision_times()), resting()
+        strategy, venue = Reading(plan, config.decision_times()), resting()
         return replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, LedgerAccount())
 
     cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
@@ -888,7 +898,7 @@ def test_账户自行撤单经真实引擎运行后归到原委托且只释放�
     def go(seed, jitter, end, halt=2000):
         config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), TiePolicy.ADVERSE_FIRST, seed, {}, {}, "test")
         venue, account = resting(), Halting(halt * MS)
-        strategy = FixedIntents({1000 * MS: (order,)}, config.decision_times())
+        strategy = Reading({1000 * MS: (order,)}, config.decision_times())
         out = replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, account)
         account.ledger.audit()
         assert account.closed == 1 and account.ledger.shard(0).reserved_e6 == 0
@@ -1085,3 +1095,45 @@ def test_certification_matches_the_lane_read_when_two_lanes_fall_silent_at_rando
         good = [i for i, (usable, _, _, doubt) in enumerate(rows) if usable and doubt is None]
         assert [i for a, b in valid_runs(result, record, [M1])[M1] for i in range(a, b)] == good
     assert {(False, True, False), (False, False, True), (False, True, True)} < combos  # 改读后一路时，两个方向与都获认证的都遇到过
+
+
+@pytest.mark.parametrize("how, ok", [("read", True), ("never", False), ("other market", False), ("expired", False), ("earlier decision", False), ("kept view", False), ("swallowed", False)])
+def test_an_order_must_come_from_a_decision_that_read_that_book(store, how, ok):  # noqa: F811
+    """逐次决策的覆盖按“策略读了盘口”推出。没有读就下单，依据来自别处，覆盖再高也说明不了它。"""
+    books, at, kept = store(tape()), 15 * S, []
+
+    class Policy(NeverTrade):
+        def decide(self, clock, state, account, params):
+            look = lambda view=state, market=M1, age=None: view.as_of((ENV, "book", market), max_age_ns=age)  # noqa: E731
+            kept.append(state)
+            last = clock.decision_index == 1
+            if how == "read" or how == "earlier decision" and not last:
+                look()
+            elif how == "other market":
+                look(market=M2)
+            elif how == "expired":
+                assert look(age=0).reason == "stale"
+            elif how == "kept view" and last:
+                assert look(kept[0]).ok
+            elif how == "swallowed":
+                with pytest.raises(ValueError):
+                    state.as_of(("prod", "book", M1), max_age_ns=None)
+            return Decision.submit(buy(ticker=M1, count=100)) if last else Decision.abstain("wait")
+
+    age = 0 if how == "expired" else None
+    r, record = replay_from_books(settings(at, end_ns=at + 2), books.root, sha(books), [M1, M2], 25 * S, [], {}, Policy(), StubVenue(), StubAccount())
+    assert record["policy_reads"] == {"read": {M1: [[0, 2]]}, "earlier decision": {M1: [[0, 1]]}}.get(how, {})
+    if age is not None:
+        record = resealed(record, policy_ages_ns=[None])  # 另有用例核对龄期，这里只看读取
+    if ok:
+        return require_sample(r, record, [M1])
+    with pytest.raises(Unverified, match="第 1 次决策.*没有读到"):
+        require_sample(r, record, [M1])
+
+
+def test_a_malformed_read_record_is_refused(store):  # noqa: F811
+    r, record = many(store(tape()), 3)
+    valid_runs(r, resealed(record, policy_reads={M1: [[0, 1], [2, 3]]}), [M1])
+    for runs in ([[0, 4]], [[1, 1]], [[-1, 2]], [[0, 2], [1, 3]], [[2, 3], [0, 1]], [[0]], [[0, True]], [[0.0, 1]]):
+        with pytest.raises(Unverified, match="读取记录"):
+            valid_runs(r, resealed(record, policy_reads={M1: runs}), [M1])

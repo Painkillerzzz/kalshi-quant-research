@@ -16,7 +16,7 @@ from kqr.core.strict import strict
 from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Kind
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _coverage, _intact, _rules, require_sample, valid_runs, verify_book_events
+from kqr.replay.provenance import Unverified, _coverage, _intact, _rules, orders, require_sample, valid_runs, verify_book_events
 from kqr.replay.record import Tally
 from kqr.replay.timeline import by_stream
 from kqr.research.universe import Roster
@@ -103,6 +103,8 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
                 raise Unverified(f"{s['entity'][1]} 在 {gate['at_ns']} 下单时，目录里没有可用的定义或已收盘")
 
     found = {"total": len(known.unseen), "valid": 0, "unusable": len(known.unseen), "missing_markets": len(targets - seen)}
+    sent = [(i, due[m, t]) for t, i, m in orders(result)]  # 上面已核对每一单的定义当时可用
+    found |= {"orders": len(sent), "orders_invalid": sum(not valid(m, i) for i, m in sent)}  # 策略当时无从得知盘口是否事后获认证，所以只计数，不作废
     for s, t in known.members:
         i, events = decisions.index(t), defaultdict(list)
         for m in known.due(s, t):

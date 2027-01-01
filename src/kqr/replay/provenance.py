@@ -321,10 +321,6 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             reports.setdefault(t["report"]["request_id"], []).append(t["report"])
         elif t["type"] in ("gate", "guard"):  # guard 为账户自行撤单
             cancels |= {s["request_id"] for s in t["submissions"] if s["body"].keys() == cancel_fields}
-    for at_ns, index, market in orders(result):
-        runs = record["policy_reads"].get(market, [])
-        if not (k := bisect_right(runs, index, key=lambda x: x[0])) or index >= runs[k - 1][1]:
-            raise Unverified(f"第 {index} 次决策（{at_ns}）向 {market} 下单，当次却没有读到它的盘口")
     for t in result.trace:
         if t["type"] != "arrival":
             continue
@@ -340,6 +336,10 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
         raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期且获认证的可用盘口：{', '.join(empty)}")
     if joint and not _joint(record, targets, total)["joint"]:
         raise Unverified("没有一次决策时各目标市场同时有效")
+    for at_ns, index, market in orders(result):
+        runs = record["policy_reads"].get(market, [])
+        if not (k := bisect_right(runs, index, key=lambda x: x[0])) or index >= runs[k - 1][1]:
+            raise Unverified(f"第 {index} 次决策（{at_ns}）向 {market} 下单，当次却没有读到它的盘口")
 
 
 def orders(result: ReplayResult) -> list[tuple[int, int, str]]:

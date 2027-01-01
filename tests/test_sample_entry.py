@@ -194,6 +194,7 @@ def test_a_sample_is_taken_from_the_registered_books(registry, store):
     out = go(desk(registry, Lab(store(tape())), e=e))
     m = out[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "22", "0")
+    assert (m["book_coverage:orders"], m["book_coverage:orders_invalid"]) == ("2", "0")
     assert float(m["book_coverage"]) == pytest.approx(11 / 12) and not rejected(e, out)
     assert out[0].report.daily_net_e6 == (500_000, 500_000)
     found = registry._bodies("finish")[0]["evidence"]
@@ -487,6 +488,13 @@ def test_a_halted_market_stays_in_the_denominator_and_its_record_is_rebuilt(regi
     with pytest.raises(Unverified, match="目标市场之内"):  # 停牌期间下了单
         go(desk(registry, Lab(books, change=halted()), e=e))
     assert [r["status"] for r in registry._bodies("finish")][-2:] == ["failed"] * 2
+
+
+def test_orders_sent_while_the_book_was_invalid_are_counted(registry, store):
+    def halt(setup, parts):
+        parts["world"].event(7 * D + 3 * H // 2, Kind.MARKET_HALT, None, "M7", stream="status")  # 1 时有效，2 时下单已停牌
+    m = go(desk(registry, Lab(store(tape()), change=halt), e=gated("0.4")))[0].metrics
+    assert (m["book_coverage:valid"], m["book_coverage:orders"], m["book_coverage:orders_invalid"]) == ("12", "2", "1")
 
 
 def test_the_rebuilt_venue_must_state_the_same_rules(registry, store):
