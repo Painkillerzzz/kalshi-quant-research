@@ -14,12 +14,15 @@ def _decimal(text: str) -> Decimal:
     return value
 
 
+_DECODER = json.JSONDecoder(parse_float=_decimal)  # json.loads 带参数时每次都新建解码器，占解析的三分之一
+
+
 def loads(text: str | bytes):
     """外来 JSON 的唯一入口。凡是后续无法规范化的内容都在这里报 ValueError，由调用方按坏记录处理，不会中止录制或重建：
     指数超限的数值、过深的嵌套、孤立的代理字符（不能编码，也就不能求摘要）。
     """
     try:
-        value = json.loads(text, parse_float=_decimal)
+        value = _DECODER.decode(text) if isinstance(text, str) and text[:1] != "\ufeff" else json.loads(text, parse_float=_decimal)
         if "\\ud" in (text if isinstance(text, str) else text.decode("utf-8", "replace")).lower():
             json.dumps(value, ensure_ascii=False, default=str).encode()
     except (ArithmeticError, RecursionError) as e:
