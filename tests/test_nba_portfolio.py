@@ -167,10 +167,11 @@ def test_命令_探索概率只做归一化研究(tmp_path):
     assert json.loads((tmp_path / "r1.json").read_text())["exploratory"] is True
     c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(s.CONFIG)}))
     assert run(1, "r2.json") == 1 and not (tmp_path / "r2.json").exists()
-    found, excluded = candidates(json.loads((tmp_path / "s1.json").read_text()), "external")  # 绕过命令行，直接规划同一快照
+    slate = json.loads((tmp_path / "s1.json").read_text())
+    slate_at, (found, excluded) = slate["at_ns"], candidates(slate, "external")  # 绕过命令行，直接规划同一快照
     for name in ALLOCATORS:
         with pytest.raises(ValueError, match="首次可用"):
-            plan(found, excluded, (), replace(s.CONFIG, allocator=name), cash_e6={3: 10**9}, step_e2=100, precision_e6=100)
+            plan(found, excluded, (), replace(s.CONFIG, allocator=name), at_ns=slate_at, cash_e6={3: 10**9}, step_e2=100, precision_e6=100)
 
 
 def _swap(g):
@@ -207,6 +208,44 @@ def test_命令_快照摘要一致但买法或概率对不上也拒绝_不写报
         out = tmp_path / f"r{n}.json"
         assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", "market_mid", "--out", str(out)]) == (1 if damage else 0)
         assert out.exists() == (not damage)
+
+
+def _late(key, by):
+    def damage(f, at):
+        f[key] = at + by
+        if key == "generated_at_ns" and f["available_at_ns"] is not None:
+            f["available_at_ns"] = max(f["available_at_ns"], at + by)
+
+    return damage
+
+
+TIMES = {
+    "可用恰在此刻": ("external", _late("available_at_ns", 0), 0),
+    "可用晚一纳秒": ("external", _late("available_at_ns", 1), 1),
+    "生成晚一纳秒": ("external", _late("generated_at_ns", 1), 1),
+    "生成晚于可用": ("external", lambda f, at: f.update(available_at_ns=f["generated_at_ns"] - 1), 1),
+    "缺可用时刻": ("external", lambda f, at: f.update(available_at_ns=None), 1),
+    "冒充当场算出": ("external", lambda f, at: f.update(available_at_ns=None, model_id="market_mid", model_version="1"), 1),
+    "中价生成恰在此刻": ("market_mid", _late("generated_at_ns", 0), 0),
+    "中价生成晚一纳秒": ("market_mid", _late("generated_at_ns", 1), 1),
+}
+
+
+@pytest.mark.parametrize("source, damage, code", TIMES.values(), ids=TIMES.keys())
+@pytest.mark.parametrize("which", [0, -1])
+def test_命令_快照摘要一致但概率晚于决策时刻也拒绝_不写报告(tmp_path, source, damage, code, which):
+    """只改一场，其余照旧。"""
+    table, built, c = tmp_path / "p.csv", tmp_path / "s.json", tmp_path / "c.json"
+    table.write_text(rows())
+    assert main(["build", "--synthetic", "--forecasts", str(table), "--out", str(built)]) == 0
+    slate = json.loads(built.read_text())
+    damage([g for g in slate["games"] if source in g.get("forecasts", {})][which]["forecasts"][source], slate["at_ns"])
+    slate["sha256"] = digest({k: v for k, v in slate.items() if k != "sha256"})
+    built.write_text(json.dumps(slate))
+    for n, budget in enumerate((s.CONFIG.budget_e6, 0, None)):
+        c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
+        out = tmp_path / f"r{n}.json"
+        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", source, "--out", str(out)]) == code and out.exists() == (not code)
 
 
 def test_并列比较列出各自的约束与机会(go):
@@ -271,10 +310,10 @@ def days_catalog():
 
 def days_candidate(catalog, g, now):
     a, h = g[0][:3], g[0][3:]
-    made = Game(event(*g), f"game-{g[0]}", f"team-{a}", f"team-{h}", f"{event(*g)}-{a}", f"{event(*g)}-{h}", 3, T0, T0, str(catalog.known_day(event(*g), now)), "REG", 0, RULE, ("p",))
+    made = Game(event(*g), f"game-{g[0]}", f"team-{a}", f"team-{h}", f"{event(*g)}-{a}", f"{event(*g)}-{h}", 3, now + 12 * HOUR, now + 12 * HOUR, str(catalog.known_day(event(*g), now)), "REG", 0, RULE, ("p",))
     teams = both_sides(f"team-{a}", f"team-{h}", WinProbability(*map(Fraction, ("0.58", "0.60", "0.62"))), Fraction(0))
     legs = {f"team-{x}": (Leg(f"{event(*g)}-{x}", "yes", ((5000, 10**7),)),) for x in (a, h)}
-    return Candidate(made, GameForecast(made.fixture_id, teams, Fraction(0), T0, T0, "syn", "1", ("e",)), legs, Fraction("0.07"))
+    return Candidate(made, GameForecast(made.fixture_id, teams, Fraction(0), T0, T0, "syn", "1", ("e",), T0), legs, Fraction("0.07"))
 
 
 @pytest.mark.parametrize("now, other, bound, limit", [
@@ -302,7 +341,7 @@ def test_延期前后_已有持仓加新单_计划与账户在同一处放行和
     seen, view = SimpleNamespace(as_of=lambda entity, max_age_ns: source.as_of(entity, now, max_age_ns=max_age_ns)), account.view(now)
     assert view.live_orders == () and view.cost_e6[fill.ticker] == 62_100_000 > account.ledger.max_loss()[fill.ticker]  # 已付费用两边都计入
     c = days_candidate(catalog, other, now)
-    p = plan([c], {}, strategy._holdings(seen, view), DAYS, cash_e6=view.available_e6, step_e2=100, precision_e6=100)
+    p = plan([c], {}, strategy._holdings(seen, view), DAYS, at_ns=now, cash_e6=view.available_e6, step_e2=100, precision_e6=100)
     (o,), cap = p.orders, 100_000_000
     assert all(v <= cap for k in ("day", "original_day") for v in p.exposure[k].values())
     if bound:  # 计划在这一组上用满：再多一步，账户即以同一组拒绝
@@ -320,7 +359,7 @@ def test_延期后两天各有新单_两组各自用满且互不挤占(tmp_path)
     catalog = days_catalog()
     held = days_candidate(catalog, HELD, MOVED_AT)
     h = Holding(event(*HELD), "team-AAA", held.game.teams, held.game.game_day, 3, 62_000_000)
-    p = plan([days_candidate(catalog, g, MOVED_AT) for g in (SAME, NEXT)], {}, [h], DAYS, cash_e6={3: s.CASH}, step_e2=100, precision_e6=100)
+    p = plan([days_candidate(catalog, g, MOVED_AT) for g in (SAME, NEXT)], {}, [h], DAYS, at_ns=MOVED_AT, cash_e6={3: s.CASH}, step_e2=100, precision_e6=100)
     assert {r.event_ticker: r.bound_by[-1] for r in p.rows} == {event(*SAME): "original_day", event(*NEXT): "day"}
     assert all(37_000_000 < r.planned_e6 <= 38_000_000 for r in p.rows)
     assert set(p.exposure["day"]) == set(p.exposure["original_day"]) == {"2031-01-01", "2031-01-02"}

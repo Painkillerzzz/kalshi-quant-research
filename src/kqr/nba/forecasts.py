@@ -38,6 +38,9 @@ class WinProbability:
             raise ValueError("概率范围不合法")
 
 
+BASELINES = {"market_mid": ("market_mid", "1"), "rating": ("last_games_rating", "1")}  # 来源名 → 模型。只有这两种由决策时已知内容当场算出，不另记首次可用时刻
+
+
 @dataclass(frozen=True)
 class GameForecast:
     fixture_id: str
@@ -58,8 +61,14 @@ class GameForecast:
             raise ValueError("胜率上限与异常结算之和超过一")
         if len(self.teams) != 2 or sum(t.mid for t in self.teams.values()) + self.p_void != 1:
             raise ValueError("须恰有两队，且两队胜率与异常结算之和为一")
+        if any(type(x) is not int for x in (self.data_cutoff_ns, self.generated_at_ns)) or self.available_at_ns is not None and type(self.available_at_ns) is not int:
+            raise ValueError("各时刻须为整数纳秒")
         if self.data_cutoff_ns > self.generated_at_ns:
             raise ValueError("数据截止晚于生成时刻")
+        if self.available_at_ns is None and (self.model_id, self.model_version) not in BASELINES.values():
+            raise ValueError("外部概率须写明首次可用的时刻")
+        if self.available_at_ns is not None and self.available_at_ns < self.generated_at_ns:
+            raise ValueError("首次可用早于生成时刻")
         if type(self.exploratory) is not bool:
             raise ValueError("exploratory 须为布尔值")
 
@@ -148,7 +157,7 @@ def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evid
         return None
     bid, ask = Fraction(max(bids), ONE_E4), Fraction(min(asks), ONE_E4)
     teams = both_sides(game.home_team_id, game.away_team_id, WinProbability(bid, (bid + ask) / 2, ask), Fraction(0))
-    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, "market_mid", "1", evidence_ids)
+    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, *BASELINES["market_mid"], evidence_ids)
 
 
 @dataclass(frozen=True)
@@ -178,4 +187,4 @@ def rating(catalog: NbaCatalog, game: Game, decision_time_ns: int, params: Ratin
     edge, band = means[game.home_team_id] - means[game.away_team_id] + params.home_points, params.band_z * math.sqrt(spread)
     low, mid, high = (probability(f"{1 / (1 + math.exp(-x / params.scale_points)):.6f}") for x in (edge - band, edge, edge + band))
     teams = both_sides(game.home_team_id, game.away_team_id, WinProbability(low, mid, high), Fraction(0))
-    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, cutoff, "last_games_rating", "1", tuple(sorted(set(evidence))))
+    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, cutoff, *BASELINES["rating"], tuple(sorted(set(evidence))))
