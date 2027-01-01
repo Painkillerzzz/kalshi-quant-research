@@ -71,9 +71,9 @@ def permission(environments: Iterable[str], sources: Iterable[str], uses: Iterab
 
     登记里没有的来源按未知处理。只有合成数据可以不给登记，此时不核对。
     """
-    if lost := set(uses) - set(USES):
-        raise ValueError(f"没有这种用途: {sorted(lost)}")
-    sources = sorted(set(sources))
+    uses, sources = tuple(uses), sorted(set(sources))
+    if not uses or set(uses) - set(USES):
+        raise ValueError(f"用途须为其中至少一种 {USES}: {uses}")
     if registry(licenses) is None:
         if set(environments) - {"synthetic"}:
             raise ValueError("读写非合成数据须给出现行许可登记 licenses")

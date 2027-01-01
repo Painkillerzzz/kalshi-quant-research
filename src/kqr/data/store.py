@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from contextlib import suppress
 from functools import cached_property, partial
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -348,10 +348,11 @@ class Dataset:
         return frozenset() if common else frozenset(names - refused.keys())
 
     def universe(self, *, start_ns=None, end_ns=None, entities=None) -> Iterator[UniverseRow]:
-        for n, r in enumerate(self._listed(start_ns, end_ns, entities)):
+        self._permit(())  # 先核对再筛选，不准许时看不出有没有符合条件的
+        for n, r in enumerate(self._listed(start_ns, end_ns, entities), 1):
+            yield r
             if n % BATCH == 0:
                 self._permit(())
-            yield r
 
     def _listed(self, start_ns, end_ns, entities) -> Iterator[UniverseRow]:
         wanted = None if entities is None else {tuple(e) for e in entities}
@@ -376,14 +377,15 @@ class Dataset:
                 self._permit(names)
 
     def batches(self, size: int, *, start_ns=None, end_ns=None, entities=None, sample_ids=None, columns=None, shard=(0, 1)) -> Iterator[Batch]:
-        """与 slices 同样的样本、次序与许可核对，按列给出，每批恰为 size 个，末批除外。许可在每批之前核对。"""
+        """与 slices 同样的样本、次序与许可核对，按列给出，每批恰为 size 个，末批除外。许可在每批之前与结束之前核对。"""
         if type(size) is not int or size < 1:
             raise ValueError("每批的样本数须为正整数")
         names, parts = self._plan(start_ns, end_ns, entities, sample_ids, columns, shard)
         features, sequences = self._chosen(names)
-        for t in rebatched((t for part, wanted in parts for t in self._tables(part, wanted, features, sequences)), size):
+        for t in chain(rebatched((t for part, wanted in parts for t in self._tables(part, wanted, features, sequences)), size), [None]):
             self._permit(names)
-            yield batch_of(t, features, sequences)
+            if t is not None:
+                yield batch_of(t, features, sequences)
 
     def _plan(self, start_ns, end_ns, entities, sample_ids, columns, shard) -> tuple[set[str], list[tuple[str, set[str]]]]:
         """核对条件与许可，给出要读的列，以及各分区目录与其中要读的样本。"""

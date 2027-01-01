@@ -10,7 +10,7 @@ import pytest
 
 from kqr.data import store
 from kqr.data.__main__ import main
-from kqr.data.manifest import Coverage, License, Source, read_registry
+from kqr.data.manifest import Coverage, License, Source, permission, read_registry
 from kqr.data.store import Dataset, DatasetInvalid, write, write_predictions
 from kqr.data.synthetic import manifest, world
 from kqr.data.vault import Vault, write_labels
@@ -561,3 +561,87 @@ def test_the_universe_is_not_read_before_its_sources_are_permitted(tmp_path, mon
     for name in only_features:
         d = Dataset(tmp_path / "d", licenses=lambda name=name: changed(full, name, None))
         assert len(list(d.universe())) == len(rows) and d.allowed() < Dataset(tmp_path / "d", licenses=lambda: full).allowed()
+
+
+def test_a_refused_reader_cannot_tell_which_samples_exist(tmp_path, monkeypatch):
+    """撤回后，条件命中与否、有无样本都一样拒绝；准许恢复后，没有命中的才给出空。"""
+    monkeypatch.setattr("kqr.data.store.BATCH", 2)
+    m, features, rows, made = real((*manifest(W, DOMAIN).sources, Source("schedule", KEEP, Coverage())))
+    full = registry() | {"schedule": KEEP}
+    m, now = replace(m, universe_sources=("schedule",)), full
+    write(tmp_path / "d", m, features, rows, made, licenses=lambda: full)
+    write(tmp_path / "empty", m, features, [], [], licenses=lambda: full)
+    there, t = made[0].sample.entity, made[0].sample.decision_time_ns
+    hits, misses = [{}, {"entities": [there]}], [{"entities": [("没有", "这个实体")]}, {"start_ns": t, "end_ns": t}, {"sample_ids": []}]
+    opened, empty = Dataset(tmp_path / "d", licenses=lambda: now), Dataset(tmp_path / "empty", licenses=lambda: now)
+    used = Dataset(tmp_path / "d", licenses=lambda: now)
+    assert list(used.universe())  # 全集已在内存里
+
+    def asks(d, kw):
+        yield from (lambda f=f: list(f(**kw)) for f in (d.slices, lambda **k: d.batches(2, **k)))
+        if "sample_ids" not in kw:
+            yield lambda: list(d.universe(**kw))
+
+    for to in (License(local_use="denied"), License(), None):
+        now = changed(full, "schedule", to)
+        for ask in [a for d in (opened, used) for kw in (*hits, *misses) for a in asks(d, kw)] + list(asks(empty, {})):
+            with pytest.raises(PermissionError, match="schedule"):
+                ask()
+        for i in (made[0].sample.sample_id, "没有这个样本"):
+            with pytest.raises(PermissionError, match="schedule"):
+                used.get(i)
+            with pytest.raises(PermissionError, match="schedule"):
+                next(used.slices(sample_ids=[i]))
+    now = full
+    assert all(ask() for d in (opened, used) for kw in hits for ask in asks(d, kw))
+    assert not any(ask() for d in (opened, used) for kw in misses for ask in asks(d, kw)) and not any(ask() for ask in asks(empty, {}))
+
+
+@pytest.mark.parametrize("more", [False, True])
+def test_withdrawal_at_the_end_of_a_segment_does_not_show_whether_more_follows(tmp_path, monkeypatch, more):
+    """刚好取完一段时撤回：后面还有没有，都一样拒绝。"""
+    m, features, rows, made = real()
+    now = registry()
+    write(tmp_path / "d", m, features, rows, made, licenses=registry)
+    size = 2
+    monkeypatch.setattr("kqr.data.store.BATCH", size)
+    ids = [s.sample.sample_id for s in made][: size + more]
+    times = sorted(r.sample.decision_time_ns for r in rows)
+    end = times[size] if not more else None
+    d = Dataset(tmp_path / "d", licenses=lambda: now)
+    whole = len(list(d.universe(end_ns=end)))
+    assert (whole > size) if more else (whole == size)
+    for x, n in ((d.universe(end_ns=end), size), (d.slices(sample_ids=ids), size), (d.batches(size, sample_ids=ids), 1)):
+        now = registry()
+        for _ in range(n):
+            next(x)
+        now = {}
+        with pytest.raises(PermissionError):
+            next(x)
+
+
+@pytest.mark.parametrize("to", [License(training="denied"), License(), None])
+@pytest.mark.parametrize("name", ["a", "b"])
+def test_uses_given_as_an_iterator_are_checked_every_time(name, to):
+    full = dict.fromkeys("ab", License(training="allowed", basis="测试"))
+    for uses in (("training",), iter(["training"])):
+        now = changed(full, name, to)
+        check = permission(iter([ENV]), iter("ab"), uses, lambda: now)
+        for _ in range(3):
+            with pytest.raises(PermissionError, match=name):
+                check()
+        now = full
+        check()
+        now = changed(full, name, to)
+        with pytest.raises(PermissionError, match=name):
+            check()
+    for none in ((), iter(())):
+        with pytest.raises(ValueError, match="用途"):
+            permission([ENV], "ab", none, lambda: full)
+
+
+def test_label_sources_given_as_an_iterator_are_all_recorded(tmp_path):
+    now = dict.fromkeys(("settlement", "listing"), KEEP)
+    write_labels(tmp_path / "l", iter(LABELS), iter(TARGETS), sources=iter(now), licenses=lambda: now)
+    with pytest.raises(PermissionError, match="listing"):
+        Vault(tmp_path / "l", real()[2], licenses=lambda: changed(now, "listing", None))
