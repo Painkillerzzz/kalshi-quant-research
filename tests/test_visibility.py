@@ -215,3 +215,16 @@ def test_nested_order_keys_sort_the_same_in_any_input_order():
     for seed in range(5):
         got = FactTable(random.Random(seed).sample(rows, len(rows)))
         assert all(got.as_of(E, t, max_age_ns=None) == want.as_of(E, t, max_age_ns=None) and got.each_as_of(E, t) == want.each_as_of(E, t) for t in range(9, 23))
+
+
+def test_sharing_one_timeline_between_tiers_never_changes_an_answer():
+    """只有 V1 的实体两档共用时间线，混有 V2 的各建各的。与只放该实体、只放合格档位的表逐刻相同，输入次序无关。"""
+    other = ("synthetic", "book", "SYN-Z9-A")
+    rows = [fact(10, 0, "a"), fact(20, 1, "b"), fact(30, 2, "c"), fact(12, 0, "x", entity=other), fact(22, 1, "y", tier="V2", entity=other), fact(32, 2, "z", entity=other)]
+    for order in (rows, rows[::-1]):
+        both = FactTable(order)
+        for entity in (E, other):
+            for tier in ("V1", "V2"):
+                alone = FactTable(f for f in order if f.entity == entity and f.tier <= tier)
+                for t in range(8, 36, 2):
+                    assert both.as_of(entity, t, max_age_ns=None, min_tier=tier) == alone.as_of(entity, t, max_age_ns=None, min_tier="V2")

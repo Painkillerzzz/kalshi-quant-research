@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import MISSING, DataAccess, FeatureSet, Sequence, Slice
 from kqr.learn.tabular import TabularBatch, TabularPrep
-from kqr.learn.training import Scope, Source, for_training, only, plain, still_allowed, roster
+from kqr.learn.training import Scope, Source, for_training, only, plain, roster, still_allowed
 
 CODES = ("padding", "observed", *MISSING)  # code 数组的取值
 

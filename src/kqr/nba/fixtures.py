@@ -312,7 +312,13 @@ class NbaCatalog:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))
                 if event is not None and path == "/milestones":
                     self._unread.setdefault(event, []).append((at, True, ref))
+        self.evidence = tuple(facts)  # 逐条事实，含不可用的。只供统计覆盖，含事后信息，不得用来取值
         self.facts = FactTable(facts)  # 供共享数据入口直接按时点查询
+
+    @property
+    def incomplete_pages(self) -> int:
+        """不能证明完整或读不出的赛程页数。"""
+        return sum(bad for rows in self._unread.values() for _, bad, _ in rows)
 
     def events(self, decision_time_ns: int) -> tuple[str, ...]:
         """当时已经见过的全部比赛，含此后不可入样的。覆盖率以此为分母。"""
