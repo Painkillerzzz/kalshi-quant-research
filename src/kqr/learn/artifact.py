@@ -7,7 +7,7 @@ import io
 import json
 import platform
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from importlib import metadata
 from pathlib import Path
 
@@ -50,6 +50,7 @@ class Artifact:
     environment: Mapping[str, str]
     ready_at_ns: int  # 程序实际训练完的时刻，与 cutoff_ns 是两回事
     exploratory: bool
+    intake: Mapping[str, object] = field(default_factory=dict)  # 取样记录：实际样本与遍数、剔除原因、标签与输入的摘要。由开发集入口填写，为空即没有核对过
 
     def __post_init__(self):
         if any(not isinstance(a, np.ndarray) or a.dtype.kind not in "fiub" for a in self.arrays.values()):

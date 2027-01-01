@@ -16,7 +16,7 @@ from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Predictor
 from kqr.learn.sequences import Collator, SeriesPrep
 from kqr.learn.tabular import TabularPrep
-from kqr.learn.training import Scope, Targets
+from kqr.learn.training import Scope, Tally, Targets
 from kqr.models.interface import Label, MarketTerms, TrainingExample
 from kqr.research.experiment import SplitPlan
 from kqr.research.splits import assign
@@ -227,7 +227,7 @@ def splits(w: World) -> tuple[Fold, ...]:
     return tuple(Fold(Scope(a.fold.index, a.fold.fit_time_ns, names(a.train)), names(a.validation), names(a.test), a.excluded) for a in found)
 
 
-def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3) -> Artifact:
+def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3, tally: Tally | None = None) -> Artifact:
     """path 为 table 或 deep。标签只取训练段。"""
     scope, features = fold.scope, w.access.features
     samples = list(w.access.slices(sample_ids=scope.ids))
@@ -244,7 +244,7 @@ def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3) -> Art
         preps["series"] = series.to_json()
         join = Collator(static, series)
         config |= {"epochs": epochs, "width": demo_net.WIDTH, "loader": demo_net.loader(w.access, join, targets, scope, seed=seed).config()}
-        arrays = demo_net.fit(w.access, join, targets, scope, len(w.states), seed=seed, epochs=epochs)
+        arrays = demo_net.fit(w.access, join, targets, scope, len(w.states), seed=seed, epochs=epochs, tally=tally)
     return Artifact(
         model_id=f"demo-{path}", output="settlement", states=w.states, unit="", feature_version=features.feature_version, fold=scope.fold, cutoff_ns=scope.cutoff_ns, scope_sha256=scope.digest(),
         training_digest=targets.digest, training_samples=len(targets.ids), snapshot_id=w.access.snapshot_id, seed=seed, config=config, preps=preps, arrays=arrays, code="demo", environment=runtime(),
