@@ -10,7 +10,7 @@
 
 只统计一次采集：范围终点之后才开始、走到底的各次中最晚的那次（run），且只读它最终有效的页（pages_sha256 为各页引用的摘要）。其他页的观察另列 outside_run，不计入各指纹：observed 为其中见到的范围内合约，final 为已有终态的；missing 为这次采集没有的，moved 为是否在范围内两边说法不一的，changed 为两边终态内容不同的，unreadable 为读不出的页或所属系列不明的行，payout_contradictions、payout_unreadable 为其中任一份终态的支付与它自己的结果相反或读不出的合约，所选采集缺支付时同样列出。同一合约从在售到终态的正常推进、重复翻页都不算不一致。走到底只说明开始时已存在的市场至少见到一次，不证明全集无漏。
 登记按环境、系列、指纹、条款摘要四项核对。结算源与条款取参考目录中最近的一份，说明的是采集当时，不证明合约上市时的版本。
-contradictions 为结果与公布值相反的合约；payout_matches、payout_contradictions、payout_missing、payout_unreadable 为公布的每份支付（YES 应为 1 美元，NO 应为 0）相符、相反、没有提供、不是至多四位小数的定点文本（如 JSON 数字、空串）的份数，一份合约可以同时计入后两种异常，只核对公布字段，不证明账户到账；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
+contradictions 为结果与公布值相反的合约；payout_matches、payout_contradictions、payout_missing、payout_unreadable 为公布的每份支付（YES 应为 1 美元，NO 应为 0）相符、相反、没有提供、不是 0 至 1 美元、至多六位小数的定点文本（如 JSON 数字、空串）的份数，一份合约可以同时计入后两种异常，只核对公布字段，不证明账户到账；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
 退出码：0 有这样一次采集，其他页没有与它不一致的观察（outside_run 除 observed、final 外都为零），范围内每份合约都有登记、都取用了、结果都是 YES 或 NO，且结果与支付都没有相反或读不出的（支付没有提供的只计数），每个指纹都有可核对的合约；3 其中任一不满足；1 输入不可用。
 """
 
@@ -27,7 +27,8 @@ from reconcile_btc15m import SERIES, instant, number, one_environment, second, s
 from kqr.catalog.mappings import APPROVALS  # noqa: E402
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.catalog.rules import DefinitionInvalid, template  # noqa: E402
-from kqr.core.canonical import FIXED, digest, fixed, loads  # noqa: E402
+from kqr.catalog.settlements import payout_e6  # noqa: E402
+from kqr.core.canonical import FIXED, digest, loads  # noqa: E402
 from kqr.ingest.catalog import SIDES, verify_runs  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 
@@ -85,16 +86,8 @@ def observed(records, first: int, last: int) -> tuple[dict[str, tuple[set, set, 
             if row.get("result") and row.get("status") == "finalized":
                 finals.add((second(row.get("open_time")), closes, number(row.get("floor_strike")), number(row.get("expiration_value")), str(row["result"]), instant(row.get("settlement_ts"))))
                 if row.get("settlement_value_dollars") is not None:  # 接口只允许缺失或 null 表示没有提供，空串按读不出处理
-                    paid.add((str(row["result"]), dollars(row["settlement_value_dollars"])))
+                    paid.add((str(row["result"]), payout_e6(row["settlement_value_dollars"])))
     return out, unreadable
-
-
-def dollars(raw) -> int | None:
-    """支付的原文，以万分之一美元计。须是至多四位小数的定点字符串；先核对原始类型，不经过任何规范化。"""
-    try:
-        return fixed(raw, 4) if type(raw) is str and len(raw.partition(".")[2]) <= 4 else None
-    except ValueError:
-        return None
 
 
 def payout(published: set[tuple[str, int | None]]) -> set[str]:
@@ -102,7 +95,7 @@ def payout(published: set[tuple[str, int | None]]) -> set[str]:
     told = {(r, v) for r, v in published if r in ("yes", "no")}
     if not told:
         return {"payout_missing"}
-    bad = {"payout_unreadable" if v is None else "payout_contradictions" for r, v in told if v != (10_000 if r == "yes" else 0)}
+    bad = {"payout_unreadable" if v is None else "payout_contradictions" for r, v in told if v != (10**6 if r == "yes" else 0)}
     return bad or {"payout_matches"}
 
 
