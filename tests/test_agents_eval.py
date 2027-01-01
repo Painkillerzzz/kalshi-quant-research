@@ -129,6 +129,14 @@ def test_unknown_cost_is_not_counted_as_free():
     assert (mean.known_cost_micro_usd, mean.unknown_cost_calls) == (40, 4)
 
 
+def test_call_that_was_never_sent_is_not_an_unknown_cost():
+    """适配器在发出之前就拒绝的调用，尝试次数为零，没有产生费用。"""
+    who = agents() | {"a": Scripted(0.9, status="denied", cost_micro_usd=None, attempts=0)}
+    _, rep = go(who=who)
+    a = rep.arms["trio/single/a"]
+    assert (a.unknown_cost_calls, a.failures) == (0, {"denied": 4})
+
+
 def test_debate_statistics():
     _, rep = go()
     d = rep.debates["trio"]

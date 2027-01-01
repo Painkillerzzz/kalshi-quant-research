@@ -9,7 +9,7 @@ import pytest
 from agents_synthetic import BUCKETS, T0, S, Scripted, member, task
 from kqr.agents.aggregate import Rule, pool, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan, Mailbox
-from kqr.agents.types import AllowList, Statement, Task
+from kqr.agents.types import AllowList, Reply, Statement, Task
 
 ABC = tuple(member(x) for x in "abc")
 OPEN = AllowList({"fixture": frozenset({"synthetic"})})
@@ -81,6 +81,11 @@ def test_every_invalid_answer_keeps_its_own_reason(payload, expected):
 def test_reply_envelope_is_checked(reply, expected):
     _, first = ask({"a": Scripted(0.6, **reply), "b": Scripted(0.6), "c": Scripted(0.6)})
     assert status(first)["a"] == expected
+
+
+def test_an_answer_needs_at_least_one_attempt():
+    with pytest.raises(ValueError):
+        Reply("t", "ok", {}, 0, 0, attempts=0)
 
 
 def test_zero_budget_by_default_calls_nobody():

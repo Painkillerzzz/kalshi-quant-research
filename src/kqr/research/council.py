@@ -202,7 +202,7 @@ def _record(design, arm, rule, task, members, answers, phases, at, failed) -> Re
             choice = vote(answers[0].statement)
     usable = choice is not None or isinstance(answer, Prediction)
     calls = [c.reply for p in phases for c in p.calls]
-    costs = [r.cost_micro_usd if r else None for r in calls]
+    costs = [0 if r and r.attempts == 0 else r.cost_micro_usd if r else None for r in calls]  # 没有发出的调用没有费用
     return Record(
         task.sample_id, arm, answer, choice, reason, at if usable else None, at - task.request.decision_time_ns if usable else None, len(calls),
         sum(c for c in costs if c is not None), costs.count(None), len(members), valid, dict(sorted(Counter(invalid.values()).items())), votes, disagreement, spread, _priced(design, task, members),

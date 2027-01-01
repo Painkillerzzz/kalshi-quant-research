@@ -248,7 +248,7 @@ class Reply:
     tokens_in: int | None = None
     tokens_out: int | None = None
     cost_micro_usd: int | None = None  # 未知为空，不得写零
-    attempts: int = 1
+    attempts: int = 1  # 零表示没有发出，例如许可或预算不允许
     detail: str | None = None
 
     def __post_init__(self):
@@ -256,8 +256,8 @@ class Reply:
         counts = (self.tokens_in, self.tokens_out, self.cost_micro_usd)
         if any(type(x) is not int for x in times) or any(x is not None and (type(x) is not int or x < 0) for x in counts):
             raise ValueError("时刻、用量与费用须为整数")
-        if not self.status or self.attempts < 1:
-            raise ValueError("缺少状态，或尝试次数不为正")
+        if not self.status or self.attempts < (self.status == OK):
+            raise ValueError("缺少状态，或尝试次数不合法；有结果的调用至少尝试过一次")
         object.__setattr__(self, "tool_evidence", dict(self.tool_evidence))
 
 
