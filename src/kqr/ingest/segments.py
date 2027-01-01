@@ -1,7 +1,7 @@
 """追加写段文件、清单与检查点。
 
 持久化边界是 fsync 返回的那一刻。清单可以由已封段文件重建，所以段文件是唯一事实来源。
-目录：open/ 正在写，sealed/<sha256>.jsonl 不可变（可由 compact.py 换成等价的 .jsonl.xz），adopted/ 被接管孤段的原文件，damaged/ 中部损坏的段（保全证据，不进清单），blobs/<sha256> 二进制对象。
+目录：open/ 正在写，sealed/<sha256>.jsonl 不可变（可由 compact.py 换成等价的 .jsonl.xz），adopted/ 被接管孤段的原文件，damaged/ 中部损坏或读回与写入不符的段（保全证据，不进清单），blobs/<sha256> 二进制对象。
 
 内容按摘要复用，观测按 (recorder_instance_id, ingest_seq) 唯一：同样的字节收到两次就是两次观测。
 """
@@ -23,6 +23,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 
+CHUNK = 2**20  # 一次写出或读回的字节数
 FORMAT = "raw-segment/1"  # 已冻结，不兼容的变更须换版本。/0 为早期试验格式，明确拒读
 
 SCHEMA = """
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS adoptions(
   original TEXT PRIMARY KEY, segment_sha256 TEXT, kept_bytes INTEGER NOT NULL, dropped_bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS damages(
   original TEXT PRIMARY KEY, sha256 TEXT NOT NULL, intact_prefix_bytes INTEGER NOT NULL, intact_after_damage INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS expected_digests(original TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
 """
 
 
@@ -415,6 +417,7 @@ class SegmentStore:
         self.failed = self._abandoned = False
         self._failure: Exception | None = None  # 首个写盘错误。其后各路的失败都归因于它
         self._synced = float("-inf")
+        self.progress = 0  # 每写出、读回一块或刷盘、封段一次即加一，停机时据此分辨慢与卡死
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -460,7 +463,13 @@ class SegmentStore:
         if self._file is None:
             self._open_segment(rows[0][0])
         data = b"".join([line for _, line, *_ in rows])
-        self._guard(lambda: self._file.write(data))
+
+        def put():
+            for at in range(0, len(data), CHUNK):
+                self._file.write(memoryview(data)[at : at + CHUNK])
+                self.progress += 1
+
+        self._guard(put)
         self._tally.add(rows, data)
         self._count += len(rows)
         self._fault("after_write")
@@ -506,6 +515,7 @@ class SegmentStore:
 
         self._guard(push)
         self._synced = time.monotonic()
+        self.progress += 1
         self._fault("after_fsync")
 
     def seal(self, checkpoints: dict | None = None) -> str | None:
@@ -515,7 +525,8 @@ class SegmentStore:
             self.flush()
             self._file.close()
             path, self._file = self._path, None
-            digest = self._guard(lambda: self._promote(path))
+            digest = self._guard(lambda: self._promote(path), StoreFailed)  # 读回不符同样使存储不可再用，检查点不再推进
+            self.progress += 1
         if checkpoints:
             self._guard(lambda: self._advance(checkpoints))
             self._fault("after_checkpoint")
@@ -569,10 +580,10 @@ class SegmentStore:
     def __exit__(self, *exc):
         self.close()
 
-    def _guard(self, action):
+    def _guard(self, action, *also):
         try:
             return action()
-        except (OSError, sqlite3.Error) as e:
+        except (OSError, sqlite3.Error, *also) as e:
             self.failed, self._failure = True, self._failure or e
             raise StoreFailed(f"写盘失败，停止采集: {self._failure}") from self._failure
 
@@ -624,10 +635,18 @@ class SegmentStore:
         """写完并已刷盘的段直接改名进入 sealed/，不再写第二遍。改名是原子的，中断时文件恰在其中一处：在 open/ 的下次接管，在 sealed/ 的下次补登记。
 
         读回整个文件求摘要，须与写入时累计的相同。不逐行解析：那是上千万步的纯 Python 计算，即使在另一线程也会拖住接收。
+        不符的移入 damaged/：改动可能恰好仍是合法的记录（例如收到时刻变了一位），接管时逐行检查看不出来。
+        应有的摘要在读回之前先登记，因此移走之前中断或移走失败的，下次接管仍认得出。
         """
+        name = self._tally.hash.hexdigest()
+        self.db.execute("INSERT OR REPLACE INTO expected_digests VALUES(?,?)", (path.name, name))
+        found = hashlib.sha256()
         with open(path, "rb") as f:
-            name = hashlib.file_digest(f, "sha256").hexdigest()
-        if name != self._tally.hash.hexdigest():
+            while data := f.read(CHUNK):
+                found.update(data)
+                self.progress += 1
+        if found.hexdigest() != name:
+            self._set_aside(path)
             raise StoreFailed(f"段 {path.name} 读回的内容与写入的不符")
         target = self.root / "sealed" / f"{name}.jsonl"
         if target.exists():
@@ -638,9 +657,14 @@ class SegmentStore:
         _fsync_dir(self.root / "sealed")
         _fsync_dir(self.root / "open")
         self._fault("after_seal")
-        self._enter(name, self._tally)
+        self._enter(name, self._tally, path.name)
         self._fault("after_manifest")
         return name
+
+    def _set_aside(self, path: Path) -> None:
+        os.replace(path, self.root / "damaged" / path.name)
+        _fsync_dir(self.root / "damaged")
+        _fsync_dir(path.parent)
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
@@ -663,7 +687,7 @@ class SegmentStore:
         tally.bytes = len(data)
         self._enter(name, tally)
 
-    def _enter(self, name: str, tally: "_Tally") -> None:
+    def _enter(self, name: str, tally: "_Tally", original: str | None = None) -> None:
         header = tally.header
         self.db.execute("BEGIN IMMEDIATE")
         # 索引来自段内记录，与清单行同一事务写入，因此丢失检查点或重建 SQLite 后仍然完整
@@ -673,6 +697,7 @@ class SegmentStore:
             (name, header["recorder_instance_id"], header["environment"], tally.rows, tally.bytes, *tally.seqs, *tally.times,
              json.dumps(header, ensure_ascii=False, sort_keys=True)),
         )
+        self.db.execute("DELETE FROM expected_digests WHERE original=?", (original,))
         self.db.execute("COMMIT")
 
     def rebuild_manifest(self) -> None:
@@ -687,7 +712,7 @@ class SegmentStore:
     def _adopt_orphans(self) -> None:
         """接管上次未封的段：截去残缺尾行，完整前缀封成新段，原文件移入 adopted/ 保留。
 
-        段中部损坏时整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
+        段中部损坏，或与封段前登记的摘要不符时，整段移入 damaged/ 并登记，不进清单，所覆盖的时段因此成为缺口。
         """
         self._resettle_adopted()
         self._adopt_open()
@@ -710,9 +735,7 @@ class SegmentStore:
                     last = _parse(data[:end].splitlines()[-1])["ingest_seq"]
                 taken = name and self.db.execute("SELECT 1 FROM raw_segments WHERE first_ingest_seq<=? AND last_ingest_seq>=?", (last, first)).fetchone()
                 if torn or taken:
-                    os.replace(path, self.root / "damaged" / path.name)
-                    _fsync_dir(self.root / "damaged")
-                    _fsync_dir(self.root / "adopted")
+                    self._set_aside(path)
                     continue
                 if name:
                     self._publish(path, data[:end])
@@ -722,10 +745,9 @@ class SegmentStore:
         for path in sorted((self.root / "open").glob("*.jsonl")):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
-            if after:
-                os.replace(path, self.root / "damaged" / path.name)
-                _fsync_dir(self.root / "damaged")
-                _fsync_dir(self.root / "open")
+            expected = self.db.execute("SELECT sha256 FROM expected_digests WHERE original=?", (path.name,)).fetchone()
+            if after or expected and expected[0] != sha256(data):  # 已写完并刷盘、正在封段的，内容须与写入时一字不差
+                self._set_aside(path)
                 continue
             name = self._publish(path, data[:end]) if len(records) > 1 else None
             self.db.execute("INSERT OR IGNORE INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
@@ -740,7 +762,7 @@ class SegmentStore:
 
     @property
     def damages(self) -> list[tuple]:
-        """中部损坏的段。非空时，相应时段不得用于认证。"""
+        """中部损坏或读回与写入不符的段。非空时，相应时段不得用于认证。"""
         return self.db.execute("SELECT * FROM damages ORDER BY original").fetchall()
 
     def records(self):

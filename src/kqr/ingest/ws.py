@@ -223,8 +223,8 @@ class Recorder:
                 # 服务端的回复与行情同在一条有序的数据流里：读到这条命令的回复，即证明停读期间积下的都已读完。没有回复则停读一直未结束，到期再问
                 self._marker, marked = await self._send(ws, "list_subscriptions", {}), now()
             try:
-                until = now() + TEND_S
-                async with asyncio.timeout(self.flush_interval_s):  # 一次限时读多帧。到期只在等待下一帧时中断，已读出的帧不会丢
+                until = None
+                async with asyncio.timeout(self.flush_interval_s) as tick:  # 一次限时读多帧。到期只在等待下一帧时中断，已读出的帧不会丢
                     while True:
                         raw = await ws.recv()
                         self._record("ws_frame", connection, raw=raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace"))
@@ -233,6 +233,9 @@ class Recorder:
                             lasted, self._paused = now() - self._paused, None
                             self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
                             self.store.release(connection, resumed=True)
+                        if until is None:  # 首帧之后至多 TEND_S，其后不再有帧也一样；一直没有帧则等满刷盘间隔
+                            until = now() + TEND_S
+                            tick.reschedule(until)
                         # 平稳时连续读，至多隔 TEND_S 做一次下面的检查；有事要办或须停读的立即去办
                         if pending or not self._recovered or self._unsure or self.state.need_snapshot or self.state.need_reconnect or self.store.full or self.store.unsealed >= self.records_per_segment or now() >= until:
                             break

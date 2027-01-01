@@ -739,6 +739,110 @@ def test_the_manifest_written_while_recording_equals_one_rebuilt_from_the_segmen
     assert manifest() == written
 
 
+def alter(path, old, new):
+    """磁盘上的字节被改动，长度、行数与格式都不变。"""
+    data = path.read_bytes()
+    assert len(old) == len(new) and data.count(old) == 1
+    with open(path, "r+b") as f:
+        f.seek(data.index(old))
+        f.write(new)
+    return data.replace(old, new)
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+@pytest.mark.parametrize("background", [False, True])
+def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, monkeypatch, background, stuck):
+    """收到时刻变了一位，仍是合法的记录，raw 摘要也对。封段发现后移入 damaged/；移走失败的由下次接管认出。检查点不推进。"""
+    root, real = tmp_path / "d", os.replace
+    if stuck:
+        monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")) if "damaged" in str(b) else real(a, b))
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "先前", "received_at_ns": 100})
+    (good,) = SegmentReader(root).segments
+    with pytest.raises(StoreFailed), SegmentStore(root, environment="synthetic") as s:
+        with BackgroundStore(s, ignore) if background else contextlib.nullcontext(s) as q:
+            q.append({"kind": "note", "raw": "aaaa", "received_at_ns": 777000})
+            q.append({"kind": "note", "raw": "bbbb", "received_at_ns": 777999})
+            promote, changed = s._promote, []
+            s._promote = lambda path: (changed.append(alter(path, b"777000", b"777600")), promote(path))[1]
+            if background:
+                q.seal()  # 错误在退出时报出
+            else:
+                q.seal({"流": 1})
+    assert s.failed
+    monkeypatch.setattr(os, "replace", real)
+    for i in range(3):
+        if i == 2:
+            for p in root.glob("manifest.sqlite3*"):
+                p.unlink()
+        with SegmentStore(root, environment="synthetic") as again:
+            ((name, digest, _, after),) = again.damages
+            assert digest == segments.sha256(changed[0]) and after == 0 and again.checkpoint("流") is None
+            assert [r["raw"] for r in again.records()] == ["先前"]
+    assert SegmentReader(root).segments == [good] and not list((root / "open").iterdir()) and (root / "damaged" / name).read_bytes() == changed[0]
+    (span,) = SegmentReader(root).damaged_spans()
+    assert span["name"] == name and span["start_ns"] <= 777600 and span["end_ns"] >= 777999
+
+
+def test_g1_109_01_an_interruption_while_sealing_is_still_adopted(tmp_path):
+    """已登记应有的摘要而尚未改名即中断，内容没有变：照常接管，重复启动结果相同。"""
+    root = tmp_path / "d"
+
+    def fault(point):
+        if point == "before_rename":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt), SegmentStore(root, environment="synthetic", fault=fault) as s:
+        s.append({"kind": "note", "raw": "a", "received_at_ns": 1})
+        try:
+            s.seal()
+        finally:
+            s.failed = True  # 进程已中断，不再收尾
+    for _ in range(3):
+        with SegmentStore(root, environment="synthetic") as again:
+            assert not again.damages and [r["raw"] for r in again.records()] == ["a"]
+
+
+@pytest.mark.parametrize("slow", ["write", "sync"])
+def test_g1_109_02_one_large_backlog_counts_as_progress(tmp_path, monkeypatch, slow):
+    """同一段里积下许多条，逐块写出的总时长超过 stop_s，其间一直有进展：全部落盘，由段文件重建的清单相同。"""
+    import kqr.ingest.writer as writer
+
+    monkeypatch.setattr(segments, "CHUNK", 1000)
+    monkeypatch.setattr(writer, "CHUNK", 1000)
+    monkeypatch.setattr(writer, "SYNC_BYTES", 2000)
+    root, n = tmp_path / "d", 60
+    with queued(root, stop_s=1, flush_interval_s=60) as q:
+        with q._more:  # 写盘线程取走之前先全部入队
+            for i in range(n):
+                q.append({"kind": "note", "raw": "x" * 900, "received_at_ns": i})
+        began = time.monotonic()
+        if slow == "sync":
+            real = segments.sync
+            monkeypatch.setattr(segments, "sync", lambda fd: (time.sleep(0.1), real(fd)))
+        else:
+            put = q._store.write
+            monkeypatch.setattr(q._store, "write", lambda x: (time.sleep(0.05), put(x)))
+    assert time.monotonic() - began > 2
+    assert [r["received_at_ns"] for r in rows(root)] == list(range(n))
+    with contextlib.closing(SegmentStore(root, environment="synthetic")) as s:
+        listed = s.db.execute("SELECT * FROM raw_segments").fetchall()
+    for p in root.glob("manifest.sqlite3*"):
+        p.unlink()
+    with contextlib.closing(SegmentStore(root, environment="synthetic")) as s:
+        assert s.db.execute("SELECT * FROM raw_segments").fetchall() == listed and len(listed) == 1
+
+
+def test_g1_109_02_one_record_larger_than_a_block_also_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(segments, "CHUNK", 1000)
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "y" * 5000, "received_at_ns": 1})
+        assert s.progress >= 5
+        s.seal()
+        assert s.progress >= 12  # 读回同样逐块计
+    assert [len(r["raw"]) for r in rows(tmp_path / "d")] == [5000]
+
+
 def test_a_segment_that_reads_back_differently_is_not_sealed(tmp_path):
     with pytest.raises(StoreFailed, match="读回的内容与写入的不符"), SegmentStore(tmp_path / "d", environment="synthetic") as s:
         s.append({"kind": "note", "raw": "aaaa", "received_at_ns": 1})
@@ -748,6 +852,57 @@ def test_a_segment_that_reads_back_differently_is_not_sealed(tmp_path):
             f.seek(data.index(b"aaaa"))
             f.write(b"b")
         s.seal()
+
+
+def test_g1_109_04_checks_follow_a_burst_even_when_nothing_else_arrives(tmp_path):
+    """突发后静默：首帧之后至多 0.05 秒就做各项检查，不等满刷盘间隔（这里为 30 秒）。快照检查到期才发，到期后有帧即发。"""
+
+    async def go(store):
+        r = Recorder(store, [M], port=1, subscription_id="x", flush_interval_s=30, snapshot_interval_s=0.5)
+        frames, asked, looks = asyncio.Queue(), [], []
+        type(store).full = property(lambda self: looks.append(time.monotonic()))
+
+        class Socket:
+            recv = staticmethod(frames.get)
+
+            async def send(self, text):
+                m = json.loads(text)
+                if m["cmd"] == "subscribe":
+                    channel = m["params"]["channels"][0]
+                    frames.put_nowait(json.dumps({"id": m["id"], "type": "subscribed", "msg": {"channel": channel, "sid": ["orderbook_delta", "trade", "market_lifecycle_v2"].index(channel) + 1}}))
+                    if channel == "orderbook_delta":
+                        frames.put_nowait(json.dumps(snapshot(1, M, 1)))
+                else:
+                    asked.append((time.monotonic(), m["params"]["action"]))
+
+        async def delta(seq):
+            frames.put_nowait(json.dumps({"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {"market_ticker": M, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes"}}))
+            await until(lambda: r.state.last_seq == seq)
+
+        began = time.monotonic()
+        task = asyncio.create_task(r._session(Socket()))
+        await until(lambda: r._recovered)
+        await delta(2)
+        await delta(3)
+        seen = len(looks)
+        async with asyncio.timeout(5):
+            while len(looks) == seen:
+                await asyncio.sleep(0.005)
+        for seq in range(4, 10**4):
+            await delta(seq)
+            await asyncio.sleep(0.01)
+            if asked:
+                break
+        ((at, action),) = asked
+        assert action == "get_snapshot" and at - began >= 0.5
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    class Watched(SegmentStore):
+        pass
+
+    with Watched(tmp_path / "d", environment="synthetic") as store:
+        asyncio.run(go(store))
 
 
 def test_connections_share_one_segment_counter(tmp_path):

@@ -1,7 +1,9 @@
 """基准自身的核对：期望值独立于被测代码，任何一处算错都必须被发现。"""
 
+import asyncio
 import copy
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -168,4 +170,35 @@ def test_g1_45_boundary_reads_packed_segments_independently(tmp_path):
 
 def test_receive_bench_reads_every_frame():
     found = bench_receive.measure(3000)
-    assert found["received"] == 3000 and found["frames_per_s"] > 0
+    assert found["frames"] == 3000 and found["segments"] >= 1 and found["received_per_s"] >= found["durable_per_s"] > 0 and 0 <= found["delay_ms"]["p50"] <= found["delay_ms"]["max"]
+
+
+def test_g1_109_03_a_frame_missing_in_the_middle_is_an_error():
+    """末序号不变，只凭它看不出漏帧。"""
+    with pytest.raises(RuntimeError, match="序号连续"):
+        bench_receive.measure(500, missing=200, timeout_s=60)
+
+
+def test_g1_109_03_a_failure_before_the_first_frame_ends_in_time(monkeypatch):
+    async def refuse(self):
+        raise OSError("连不上")
+
+    monkeypatch.setattr(bench_receive.Recorder, "run", refuse)
+    with pytest.raises(OSError, match="连不上"):
+        bench_receive.measure(10, timeout_s=60)
+
+    async def silent(self):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(bench_receive.Recorder, "run", silent)
+    with pytest.raises(TimeoutError, match="只收到序号 None"):
+        bench_receive.measure(10, timeout_s=3)
+
+
+def test_g1_109_03_a_slow_disk_at_the_end_shows_in_the_durable_time(monkeypatch):
+    import kqr.ingest.segments as segments
+
+    real = segments.sync
+    monkeypatch.setattr(segments, "sync", lambda fd: (time.sleep(0.3), real(fd)))
+    found = bench_receive.measure(300)
+    assert found["durable_s"] >= found["receive_s"] + 0.6
