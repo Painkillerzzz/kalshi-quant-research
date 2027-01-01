@@ -140,12 +140,11 @@ class Continuity:
 
     def feed(self, rec: dict) -> None:
         kind = rec["kind"]
-        if kind in ("ws_open", "ws_superseded"):
-            self._resumed(rec["received_at_ns"])
         if kind == "ws_open":
             self._opened(rec)
         elif kind == "ws_superseded":  # 重算时由后继连接的打开推出，不是段内记录
             if rec["connection_instance_id"] == self.current:
+                self._resumed(rec["received_at_ns"])
                 self._break("recorder_killed")
                 self.current = None
         elif rec.get("connection_instance_id") != self.current or self.current is None:
@@ -193,6 +192,7 @@ class Continuity:
         return [m for m in self.markets.values() if not m.closed]
 
     def _opened(self, rec: dict) -> None:
+        self._resumed(rec["received_at_ns"])
         if self.current is not None:  # 上一连接没有关闭记录，说明录制进程被杀
             self._break("recorder_killed")
         self.current, self.opened_ns = rec["connection_instance_id"], rec["received_at_ns"]
