@@ -314,6 +314,7 @@ class ModuleSpec:
         _need(_unique(p.name for p in self.inputs), "端口重名")
         _need(set(self.capabilities) <= set(CAPABILITIES) and _unique(self.capabilities), f"未知的能力 {self.capabilities}")
         _need(("external" in self.capabilities) == bool(self.provider), "外发须同时声明 external 与 provider")
+        _need("external" not in self.capabilities or self.capabilities == ("external",), "外发模块只能使用接入的输入，宿主才能在发送前核对来源")
         _need(self.state_version != "", "状态版本不能为空文本")
 
     @cached_property
@@ -358,7 +359,6 @@ class Result:
     used: Amount | None = Amount()  # 空表示实际用量未知，宿主按预留的全额计
     elapsed_ns: int = 0  # 封存记录中的实测耗时；宿主取它与自己计时中较长者
     state: str | None = None  # 有状态模块更新后的状态，由模块自行编码成文本
-    sources: tuple[str, ...] = ()  # 经可见状态读到的内容来自哪里。输入的来源由宿主继承，不必重复
 
     def __post_init__(self):
         _need(self.status in (OK, ABSTAINED, ERROR), f"模块不能宣布 {self.status}")
@@ -425,7 +425,7 @@ class Envelope:
 @dataclass(frozen=True)
 @strict
 class Received:
-    """交给模块的一个上游。source 是配置里的稳定名称，次序取自配置，与完成先后无关。"""
+    """交给模块的一个上游。source 是所在图的配置里写的名称，次序取自配置，与完成先后无关。"""
 
     source: str
     subject: Subject
@@ -454,10 +454,14 @@ class Context:
     state: str | None = None  # 有状态模块上次提交的状态，首次为空
 
 
+class Halt(Exception):
+    """须让整次运行停下的错误，不当作一个节点的失败。例如封存记录里没有这次调用。"""
+
+
 class Module(Protocol):
     """可组合的计算单元。相同输入与上下文须得到相同结果。
 
-    不得读系统时钟、联网或写账户；随机数只由 ctx.seed 产生。抛出异常记为 error。
+    不得读系统时钟、联网或写账户；随机数只由 ctx.seed 产生。抛出异常记为 error，Halt 除外。
     """
 
     @property

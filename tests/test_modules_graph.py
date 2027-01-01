@@ -64,6 +64,17 @@ def test_节点重名在构造时拒绝():
         graph(leaf("x"), leaf("x"), mean("m", "x"))
 
 
+def test_内容相同的两个节点不能当作两名成员():
+    """改个名字不会多出一票；有意的独立重复须写不同的序号。"""
+    with pytest.raises(ValueError, match="相同"):
+        compile_graph(graph(leaf("x", 0.4), leaf("y", 0.4), mean("m", "x", "y")), registry())
+    compile_graph(graph(leaf("x", 0.4), leaf("y", 0.4, replica=1), mean("m", "x", "y")), registry())
+    r = registry()
+    r.add_graph(ensemble())
+    with pytest.raises(ValueError, match="相同"):
+        compile_graph(graph(sub("a"), sub("b"), mean("m", "a", "b")), r)
+
+
 def test_节点循环与子图互相包含都拒绝():
     with pytest.raises(ValueError, match="循环"):
         compile_graph(graph(leaf("x"), mean("a", "x", "b"), mean("b", "a")), registry())
@@ -80,7 +91,7 @@ def test_两层嵌套展开成带路径的叶节点():
     r.add_graph(graph(sub("left"), leaf("solo", 0.9), mean("top", "left", "solo"), graph_id="outer"))
     plan = compile_graph(graph(sub("o", "outer"), label("vote", "o")), r)
     assert [n.path for n in plan.nodes] == ["o/left/x", "o/left/y", "o/left/m", "o/solo", "o/top", "vote"]
-    assert [s for _, s in plan.node("o/top").links] == ["o/left/m", "o/solo"]
+    assert plan.node("o/top").links == (("members", "o/left/m", "left"), ("members", "o/solo", "solo"))  # 末项为所在图内的名称
     assert plan.output == "vote" and plan.kind == "choice"
 
 
@@ -125,11 +136,15 @@ def test_子图不能掩盖跨事件连接():
         compile_graph(graph(outer, inputs=TWO, scopes=("a", "b")), r)
 
 
+class Both:
+    spec = ModuleSpec("both", "1", {}, (Port("t", "choice"), Port("p", "distribution")), "distribution")
+
+
 def test_展开后的节点数有上限():
-    r = registry()
+    r = registry(both=lambda params: Both())
     r.add_graph(ensemble("l0"))
     for i in range(1, 9):
-        r.add_graph(graph(sub("a", f"l{i - 1}"), sub("b", f"l{i - 1}"), mean("m", "a", "b"), graph_id=f"l{i}"))
+        r.add_graph(graph(sub("a", f"l{i - 1}"), label("t", "a"), sub("b", f"l{i - 1}"), leaf("z", i / 10), NodeSpec("m", "both", "1", {}, (Link("t", "t"), Link("p", "b"))), leaf("w", i / 10 + 0.05), mean("o", "m", "z", "w"), graph_id=f"l{i}"))
     with pytest.raises(ValueError, match=str(MAX_NODES)):
         compile_graph(graph(sub("s", "l8")), r)
 

@@ -164,8 +164,9 @@ class Leaf:
     node: NodeSpec
     spec: ModuleSpec
     scope: str
-    links: tuple[tuple[str, str], ...]  # (端口, 叶节点路径或 input:名称)，按配置次序
+    links: tuple[tuple[str, str, str], ...]  # (端口, 叶节点路径或 input:名称, 所在图内的名称)，按配置次序
     groups: tuple[Group, ...]  # 由外到内
+    identity: str  # 只取决于模块、上游与重复序号，与节点名称和所在子图无关
 
     def row(self) -> dict:
         n = self.node
@@ -224,6 +225,9 @@ def _expand(spec: GraphSpec, registry: Registry, prefix: str, inputs: Mapping[st
         done[name] = _place(node, found)
         return done[name]
 
+    def same(source: str) -> str:
+        return leaves[source].identity if source in leaves else source
+
     def _place(node: NodeSpec, found: list[tuple[Link, End]]) -> End:
         path, scope = prefix + node.node_id, scopes[spec.scope_of(node)]
         item = registry.get(node.module, node.version)
@@ -236,8 +240,11 @@ def _expand(spec: GraphSpec, registry: Registry, prefix: str, inputs: Mapping[st
             _need((need is not None) == p.tolerant and (need is None or 1 <= need <= n), f"{path} 的端口 {p.name} 的最低有效数须恰在 tolerant 端口写明，且在 1 与接入数之间")
         _need(set(node.min_valid) <= {p.name for p in module.inputs}, f"{path} 的最低有效数写给了没有的端口")
         _need("external" in module.capabilities or node.limits == Amount(), f"{path} 没有外部调用能力，不得预留外部消耗")
+        identity = digest([module.sha256, node.replica, scope, [(link.port, same(e[0])) for link, e in found]])
+        for p in module.inputs:
+            _need(_unique(same(e[0]) for link, e in found if link.port == p.name), f"{path}.{p.name} 接入了内容相同的节点，独立重复须写不同的 replica")
         _need(len(leaves) < MAX_NODES, f"展开后超过 {MAX_NODES} 个节点")
-        leaves[path] = Leaf(path, node, module, scope, tuple((link.port, e[0]) for link, e in found), groups)
+        leaves[path] = Leaf(path, node, module, scope, tuple((link.port, e[0], link.source) for link, e in found), groups, identity)
         return path, module.output, module.unit, scope
 
     def _inline(inner: GraphSpec, node: NodeSpec, path: str, scope: str, found: list[tuple[Link, End]]) -> End:

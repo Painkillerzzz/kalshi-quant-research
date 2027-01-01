@@ -139,6 +139,11 @@ def test_模块不能自行宣布由宿主判定的状态():
     assert m.Result.abstain("tie").status == "abstained" and m.Result.failed("bad").status == "error"
 
 
+def test_模块不能自报来源与时刻():
+    names = {f.name for f in dataclasses.fields(m.Result)}
+    assert not names & {"sources", "available_at_ns", "started_at_ns", "finished_at_ns"}
+
+
 def test_外部输入须在决策时可见():
     s, r = subject(), request()
     assert given(r, s).available_at_ns < T
@@ -165,6 +170,7 @@ def test_模块声明的参数版本端口改变摘要即变():
         {"capabilities": ("network",)},
         {"capabilities": ("external",)},  # 须写明发给哪一家
         {"provider": "acme"},
+        {"capabilities": ("external", "visible_state"), "provider": "acme"},  # 读到的内容绕过了宿主的外发核对
         {"inputs": (m.Port("p", "distribution"), m.Port("p", "choice"))},
         {"output": "quantity"},  # 数值须写明单位
     ],
