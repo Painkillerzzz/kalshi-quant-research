@@ -84,15 +84,20 @@ class Books:
         return tuple(x for x in self._trades if x.market == market and (since_ns or 0) <= x.available_at_ns <= decision_time_ns)
 
 
-def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS) -> World:
+def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS, start_s: int = START_S) -> World:
     """scenarios 依次循环取用；只取 normal 时没有任何异常，可核对校准。
 
-    每天连续 quarters 个刻钟，共 days 天，各天互相独立。一天至多 90 个，相邻两天的历史窗口才不会重叠。"""
+    每天自 start_s 起连续 quarters 个刻钟，共 days 天，各天互相独立。一天至多 90 个，相邻两天的历史窗口才不会重叠。"""
     if not 1 <= quarters <= 90 or days < 1:
         raise ValueError("每天的刻钟数须在 1 与 90 之间，天数须为正")
-    parts = [_day(random.Random(f"{seed}/{d}") if d else random.Random(seed), START_S // LENGTH_S * LENGTH_S + d * 86_400, quarters, convention, sigma * (1 + d % 3), scenarios) for d in range(days)]
+    parts = [_day(random.Random(f"{seed}/{d}") if d else random.Random(seed), start_s // LENGTH_S * LENGTH_S + d * 86_400, quarters, convention, sigma * (1 + d % 3), scenarios) for d in range(days)]
     join = lambda name: tuple(x for p in parts for x in getattr(p, name))  # noqa: E731
     return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()})
+
+
+def opened(params: dict):
+    """重建环境并打开，供并行构建的子进程调用，所以不能放在 __main__。"""
+    return world(**params).open()
 
 
 def _day(rng: random.Random, first: int, quarters: int, convention: Convention, sigma: float, scenarios: tuple[str, ...]) -> World:

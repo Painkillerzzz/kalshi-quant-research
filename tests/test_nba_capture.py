@@ -6,7 +6,6 @@ from email.utils import formatdate
 
 import pytest
 from helpers import http_server
-from nba_synthetic import APPROVED, SOURCES, T0, event, milestone, pair_markets
 from test_reference import PDF
 
 from kqr.core.canonical import sha256
@@ -16,6 +15,7 @@ from kqr.ingest.rest import Endpoint, ReadClient
 from kqr.ingest.segments import SegmentStore
 from kqr.nba.capture import GAP_S, WINDOW_MAX, WINDOW_S, Capture, Stopped, Throttle, main
 from kqr.nba.fixtures import SERIES, EntryPolicy, NbaCatalog
+from kqr.nba.synthetic import APPROVED, SOURCES, T0, event, milestone, pair_markets
 
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
 
@@ -254,6 +254,12 @@ def held(tmp_path, respond, until, interval_s=60, slow_s=0.0, timeout_s=10.0):
 SERIES_PATH = f"/series/{SERIES}"
 
 
+def header(now, asked, dated):
+    """(Retry-After 的写法, 它对应的最早重发时刻)。HTTP 日期只到秒，向上取整，期限按日期本身算。"""
+    at = -(-(T0 / 1e9 + now + asked) // 1)
+    return (formatdate(at, usegmt=True), at - T0 / 1e9) if dated else (str(asked), now + asked)
+
+
 @pytest.mark.parametrize("asked", [300, 3600])  # 后者超过本地 10 分钟上限
 @pytest.mark.parametrize("dated", [False, True])
 @pytest.mark.parametrize("slow_s", [0.0, 50.0])
@@ -267,13 +273,14 @@ def test_服务端要求的最早重试时刻跨轮有效_到期前一次请求�
             return None
         if i < nth:
             return 429, {}, {}
-        answered.append(now)
-        return 429, {"Retry-After": formatdate(-(-(T0 / 1e9 + now + asked) // 1), usegmt=True) if dated else str(asked)}, {}
+        text, due = header(now, asked, dated)
+        answered.append(due)
+        return 429, {"Retry-After": text}, {}
 
     sent, rows, _ = held(tmp_path, respond, asked + 1500, slow_s=slow_s)
-    (at,) = answered
+    (due,) = answered
     later = sent[[p for _, p in sent].index(path) + nth :]
-    assert at + asked - 1e-6 <= later[0][0] <= at + asked + 62  # 不提前，到期后一个间隔内恢复
+    assert due - 1e-5 <= later[0][0] <= due + 62  # 不提前，到期后一个间隔内恢复
     assert any(p == path for _, p in later)
     assert sum(r["kind"] == "rest_page" for r in rows) == sum(p != "/contract_terms/SYN.pdf" for _, p in sent) - nth * (where != "条款")  # 等待前后取得的都留着
     assert len([r for r in rows if r["kind"] == "schedule_event"]) == 1
@@ -291,17 +298,17 @@ def test_已收到等待要求而正文中断或超时_期限照样有效(tmp_pa
             return None
         if i < nth:
             return status, {}, {}
-        answered.append(now)
-        asked = formatdate(-(-(T0 / 1e9 + now + 300) // 1), usegmt=True) if dated else "300"
+        asked, due = header(now, 300, dated)
+        answered.append(due)
         return status, {"Retry-After": asked} | ({"Content-Length": "500"} if broken == "中断" else {}), "{" if broken == "中断" else lambda: gone.wait(0.5)
 
     try:
         sent, rows, _ = held(tmp_path, respond, 1500, timeout_s=0.25 if broken == "超时" else 10.0)
     finally:
         gone.set()
-    (at,) = answered
+    (due,) = answered
     later = sent[[i for i, (_, p) in enumerate(sent) if p == path][nth - 1] + 1 :]
-    assert at + 300 - 1e-6 <= later[0][0] <= at + 362 and any(p == path for _, p in later)
+    assert due - 1e-5 <= later[0][0] <= due + 62 and any(p == path for _, p in later)
     assert len([r for r in rows if r["kind"] == "schedule_event"]) == 1
     assert sum(r["kind"] == "rest_page" for r in rows) == sum(p != "/contract_terms/SYN.pdf" for _, p in sent) - nth
 
