@@ -38,11 +38,12 @@ class _Series:
 class _LaneBook:
     """一路订阅中的一个市场。"""
 
-    def __init__(self, lane: str, states: list[dict], snapshots: list[dict], deltas: list[dict], certified: list[dict], proofs: list[int]):
+    def __init__(self, lane: str, states: list[dict], snapshots: list[dict], deltas: list[dict], depth: list[dict], certified: list[dict], proofs: list[int]):
         self.lane, self.states, self.proofs = lane, _Series(states), proofs
         self.events = _Series(sorted(snapshots + deltas, key=lambda r: r["ingest_seq"]))
         self.bases = [i for i, r in enumerate(self.events.rows) if "levels" in r]
-        self.certified = certified
+        self.depth = depth  # 交易所当时的深度可知的时段，只供交易所线
+        self.certified = certified  # 再扣除本机没有及时收到的，供认证
         self._starts = [s["start_ns"] for s in certified]
         self._done, self._levels = 0, {}  # 上次折叠到的位置与结果。向后查询时接着折叠，结果与从快照重算相同
 
@@ -78,12 +79,12 @@ class _LaneBook:
         return book, last["raw_ref"]
 
     def proven_ns(self) -> int:
-        return sum(s["end_ns"] - s["start_ns"] for s in self.certified if s["state"] == "valid")
+        return sum(s["end_ns"] - s["start_ns"] for s in self.depth if s["state"] == "valid")
 
     def changes(self, closed: dict | None) -> Iterator[BookChange]:
-        """交易所线：只含事后有效的时段，时段之间记一次失效。closed 为任一路最早得知收盘的区间，自此终止。"""
+        """交易所线：只含深度事后可知的时段，时段之间记一次失效。收到得晚而序号连续的变化照常列出，各带得知时刻。closed 为任一路最早得知收盘的区间，自此终止。"""
         seq, standing = 0, False  # standing：上一条给出了簿
-        spans = self.certified
+        spans = self.depth
         if closed:
             until = closed["start_ns"]
             spans = [{**s, "end_ns": min(s["end_ns"], until)} for s in spans if s["start_ns"] < until] + [{**closed, "end_ns": until}]
@@ -206,7 +207,7 @@ class BookStore:
 
     def _line(self, market: str) -> Iterator[BookChange]:
         if lanes := self._lanes(market):
-            closed = min((s for b in lanes for s in b.certified if s["state"] == "not_open"), key=lambda s: s["start_ns"], default=None)
+            closed = min((s for b in lanes for s in b.depth if s["state"] == "not_open"), key=lambda s: s["start_ns"], default=None)
             yield from min(lanes, key=lambda b: (-b.proven_ns(), b.lane)).changes(closed)
 
     def update_times(self, market: str, start_ns: int, end_ns: int) -> tuple[int, ...]:
@@ -277,9 +278,9 @@ class BookStore:
     def _lanes(self, market: str) -> list[_LaneBook]:
         if market not in self._books:
             by_lane = {}
-            for i, table in enumerate(("book_states", "book_snapshots", "book_deltas", "certified_intervals")):
+            for i, table in enumerate(("book_states", "book_snapshots", "book_deltas", "depth_intervals", "certified_intervals")):
                 for r in self._read(table, "market", market):
-                    by_lane.setdefault(r["lane"], ([], [], [], []))[i].append(r)
+                    by_lane.setdefault(r["lane"], ([], [], [], [], []))[i].append(r)
             self._books[market] = [_LaneBook(lane, *rows, self._lane_proofs(lane)) for lane, rows in sorted(by_lane.items())]
         return self._books[market]
 

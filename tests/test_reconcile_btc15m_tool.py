@@ -11,6 +11,8 @@ import pytest
 from test_cfbench import keys  # noqa: F401  夹具
 from test_cfbench_history import START, Source, iso, run, span  # noqa: F401  夹具
 
+from kqr.ingest import absence
+from kqr.ingest.absence import event_name
 from kqr.ingest.segments import SegmentStore
 
 spec = importlib.util.spec_from_file_location("reconcile_btc15m", Path(__file__).parents[1] / "tools/reconcile_btc15m.py")
@@ -43,11 +45,25 @@ def average(end):
 
 def contract(end, **kw):
     target, final = average(end - QUARTER), average(end)
-    return {"ticker": f"KXBTC15M-T{end}", "event_ticker": f"KXBTC15M-E{end}", "open_time": iso(end - QUARTER), "close_time": iso(end), "floor_strike": json.loads(target, parse_float=float),
+    return {"ticker": f"KXBTC15M-T{end}", "event_ticker": event_name("KXBTC15M", end), "open_time": iso(end - QUARTER), "close_time": iso(end), "floor_strike": json.loads(target, parse_float=float),
             "expiration_value": final, "result": "yes" if Decimal(final) >= Decimal(target) else "no", "status": "finalized", "settlement_ts": iso(end + 5), **kw}  # fmt: skip
 
 
 ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
+
+
+def capture(store, *pages, live=(), asked=FIRST + 90000, run="r", drop=(), **params):
+    """与 kqr.ingest 所写同形的一次目录采集：切点、实时侧、历史侧、切点。pages 为历史侧各页，drop 为没有留存的步骤。"""
+    steps, cursor = [("/historical/cutoff", None, {"market_settled_ts": iso(FIRST + 86400)}), ("/markets", None, {"markets": list(live), "cursor": ""})], None
+    for n, rows in enumerate(pages or [[]], 1):
+        following = f"p{n}" if n < len(pages) else ""
+        steps.append(("/historical/markets", cursor, {"markets": rows, "cursor": following}))
+        cursor = following
+    for n, (path, cursor, body) in enumerate([*steps, steps[0]]):
+        if n not in drop:
+            query = {} if "cutoff" in path else {"series_ticker": "KXBTC15M", "limit": 1000, "cursor": cursor, **params}
+            times = {} if asked is None else {"requested_at_ns": (asked + n) * 10**9}
+            store.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": query, **times, "received_at_ns": ((asked or FIRST + 90000) + n) * 10**9 + 1, "raw": json.dumps(body), "run_id": run, "series": "KXBTC15M"})
 
 
 @pytest.fixture(scope="module")
@@ -57,7 +73,7 @@ def made():
 
 @pytest.fixture
 def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400):
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400, captures=(), evidence=None):
         if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
             if not (tmp_path / "i").exists():
                 shutil.copytree(made[hours], tmp_path / "i")
@@ -72,6 +88,12 @@ def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
         with SegmentStore(tmp_path / "c", environment=env) as s:
             for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):  # path 可逐页给出；第 n 页在 since 之后 n 秒收到
                 s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path if isinstance(path, str) else path[n], "params": {}, "received_at_ns": (since + n) * 10**9, "raw": json.dumps({"markets": page, "cursor": ""})})
+            for c in captures:
+                capture(s, **c)
+        if evidence is not None:
+            with SegmentStore(tmp_path / "a", environment=env) as s:
+                prove_absent(s, **evidence)
+            args = (*args, "--absence-dir", str(tmp_path / "a"))
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
         before()
@@ -81,6 +103,7 @@ def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
         text = capsys.readouterr().out
         return code, json.loads(text) if text else None, text
 
+    go.at = tmp_path
     return go
 
 
@@ -110,6 +133,65 @@ def test_a_wrong_frozen_convention_fails(check):
 def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(check):
     code, out, _ = check([contract(e) for e in ENDS], hours=(0, 2))  # 最后一份的收盘点在第三个小时
     assert (code, out["contracts"], out["compared"], out["index_not_fetched"], out["covers_every_quarter"]) == (3, 4, 3, 1, False) and not out["sample_complete"]
+
+
+HIDDEN = {"verdict", "agrees_with_every_contract", "result_mismatched", "anomaly_items", "anomalous_contracts", "anomaly_denominator", "candidates", "compared"}
+EXCLUSIVE = "first,close_exclusive,half_up"
+without = lambda *ms: {k: v for k, v in INDEX.items() if k not in ms}  # noqa: E731
+EDGE = (FIRST - 60) * 1000  # 首份开盘窗口的左端：左闭右开的窗口要用，左开右闭的不用
+
+
+@pytest.mark.parametrize("frozen", [TRUTH, EXCLUSIVE])
+@pytest.mark.parametrize("index", [None, without(EDGE)])
+def test_the_readiness_check_says_nothing_about_agreement(check, frozen, index):
+    """公布值全部相符、结算值或目标价不符、与任何口径都不符，只查齐全的输出与退出码都一样，只有输入版本不同。"""
+    a, *rest = (contract(e) for e in ENDS)
+    said = []
+    for change in ({}, {"expiration_value": "1.00"}, {"floor_strike": 2}, {"result": "no" if a["result"] == "yes" else "yes"}):
+        shutil.rmtree(check.at / "c", ignore_errors=True)
+        shutil.rmtree(check.at / "i", ignore_errors=True)
+        code, out, _ = check([{**a, **change}, *rest], "--frozen", frozen, "--check-inputs", index=index)
+        assert not HIDDEN & set(out) and (out["mode"], out["convention"]) == ("inputs_only", frozen)
+        said.append((code, {k: v for k, v in out.items() if k != "inputs"}))
+    assert said == [said[0]] * 4
+    whole = index is None or frozen == TRUTH  # 只看冻结的口径：别的候选缺点与它无关，它自己缺点则不完整
+    assert (said[0][0], said[0][1]["sample_complete"], said[0][1]["comparable"], said[0][1]["target_comparable"]) == ((0, True, 4, 4) if whole else (3, False, 4, 3))
+
+
+def test_the_readiness_check_never_compares(check, monkeypatch):
+    def refuse(*_):
+        raise AssertionError("只查齐全时不得比对")
+
+    monkeypatch.setattr(tool, "reconcile", refuse)
+    monkeypatch.setattr("kqr.models.btc15m.reconcile.round_e2", refuse)
+    monkeypatch.setattr("kqr.models.btc15m.reconcile.mean_of", refuse)
+    assert check([contract(e) for e in ENDS], "--frozen", TRUTH, "--check-inputs")[0] == 0
+
+
+def test_the_readiness_check_needs_a_frozen_convention(capsys):
+    with pytest.raises(SystemExit) as e:
+        tool.main(["--index-dir", "x", "--catalog-dir", "y", "--from", iso(FIRST), "--to", iso(FIRST + 3600), "--check-inputs"])
+    assert e.value.code == 2 and "--frozen" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("frozen", [TRUTH, EXCLUSIVE, "all,close_exclusive,down"])
+@pytest.mark.parametrize("how", ["closing_hour", "closing_points", "opening_points", "contract", "not_final", "result", "target", "extra_point"])
+def test_the_readiness_check_finds_what_would_make_the_sample_incomplete(check, frozen, how):
+    """末份收盘恰在回补终点时，收盘秒所在的小时没有抓取，即使冻结的口径不用那一秒。完整与否须与正式复算一致。"""
+    a, *rest = (contract(e) for e in ENDS)
+    a = {**a, **{"not_final": {"status": "determined"}, "result": {"expiration_value": "x"}, "target": {"floor_strike": "1.005"}}.get(how, {})}
+    index = {"closing_points": without((FIRST + QUARTER - 10) * 1000), "opening_points": without((FIRST - 10) * 1000), "extra_point": INDEX | {(FIRST + QUARTER - 10) * 1000 + 1: "1.00"}}.get(how)
+    rows = rest if how == "contract" else [a, *rest]
+    kw = {"hours": (0, 2)} if how == "closing_hour" else {"index": index}
+    code, out, _ = check(rows, "--frozen", frozen, "--check-inputs", **kw)
+    assert (code, out["sample_complete"]) == (3, False) and not HIDDEN & set(out)
+    # 收盘窗口缺点的那份，次份的开盘窗口也随之缺
+    assert (out["comparable"], out["target_comparable"]) == {"opening_points": (4, 3)}.get(how, (3, 3))
+    assert out["index_not_fetched"] == (how == "closing_hour")
+    shutil.rmtree(check.at / "c")
+    shutil.rmtree(check.at / "i")
+    final = check(rows, "--frozen", frozen, **kw)[1]
+    assert (final["compared"], final["sample_complete"]) == (out["comparable"], False) and all(final[k] == out[k] for k in out.keys() & final.keys() - {"mode", "inputs"})
 
 
 def test_missing_points_are_unresolved_not_a_mismatch(check):
@@ -177,6 +259,161 @@ def test_contracts_off_the_quarter_or_of_another_length_break_the_coverage(check
     rows[2] |= change
     code, out, _ = check(rows, *frozen)
     assert code == 3 and not out["covers_every_quarter"] and out[counted] == 1
+
+
+def pause(monkeypatch, a, b):
+    monkeypatch.setattr(absence, "maintenance", lambda start, end: [[a * 10**9, b * 10**9]])
+
+
+@pytest.fixture
+def second_quarter_paused(monkeypatch):
+    """第二个刻钟恰在维护内。"""
+    pause(monkeypatch, ENDS[0], ENDS[1])
+
+
+def prove_absent(store, listed, quiet=(ENDS[1],), asked=FIRST + 90000, run_id="a"):
+    """与 kqr.ingest.absence 所写同形：枚举一页，再点查候选与两侧对照。listed 为交易所实有的收盘。"""
+    event = lambda c: {"event_ticker": event_name("KXBTC15M", c), "series_ticker": "KXBTC15M", "strike_date": iso(c)}  # noqa: E731
+    run = {"source": "kalshi_rest", "run_id": run_id, "series": "KXBTC15M", "requested_at_ns": asked * 10**9, "received_at_ns": asked * 10**9 + 1}
+    store.append({"kind": "rest_page", "path": "/events", "params": {"series_ticker": "KXBTC15M", "limit": 200}, "raw": json.dumps({"events": [event(c) for c in listed], "cursor": ""}), **run})
+    for c in sorted({*quiet, *absence.controls(set(quiet))}):
+        path = f"/events/{event_name('KXBTC15M', c)}"
+        store.append({"kind": "rest_page", "path": path, "params": {}, "raw": json.dumps({"event": event(c)}), **run} if c in listed else {"kind": "rest_event", "event": "not_found", "path": path, "status": 404, **run})
+
+
+def ends(*absent):
+    return [s for n, s in enumerate(ENDS) if n not in absent]
+
+
+def but(*absent):
+    return [contract(s) for n, s in enumerate(ENDS) if n not in absent]
+
+
+frozen_or_not = pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+
+
+@frozen_or_not
+@pytest.mark.parametrize(("absent", "inside", "missing"), [((1,), 0, 0), ((), 1, 0), ((1, 3), 0, 1), ((3,), 1, 1)])
+def test_only_quarters_proven_unlisted_may_be_absent(check, second_quarter_paused, frozen, absent, inside, missing):
+    """两种证据齐全，缺了才不算缺；有则照常取用；别处的缺一份仍不通过。"""
+    rows = but(*absent)
+    code, out, _ = check(rows, *frozen, captures=[{"live": rows}], evidence={"listed": ends(*absent)})
+    assert (code, out["quarters"], out["quarters_in_maintenance"], out["contracts_in_maintenance"], out["quarters_missing"]) == (3 if missing else 0, 4, 1, inside, missing)
+    assert out["quarters_unobserved"] == out["quarters_confirmed_unlisted"] == (1 in absent) and len(out["inputs"]["absence"]["sha256"]) == 64
+    assert (out["covers_every_quarter"], out["sample_complete"], out["anomaly_denominator"]) == ((False, False, None) if missing else (True, True, 4 - len(absent)))
+
+
+@frozen_or_not
+def test_a_whole_market_list_without_the_contract_is_not_proof(check, second_quarter_paused, frozen, tmp_path):
+    """同一日历、同一份走到末页而没有见到该合约的目录：没有独立证据不豁免；独立证据查到它不豁免；证实没有才豁免。"""
+    rows, got = but(1), []
+    for evidence in (None, {"listed": ENDS}, {"listed": ends(1)}):
+        for d in ("c", "a"):
+            shutil.rmtree(tmp_path / d, ignore_errors=True)
+        code, out, _ = check(rows, *frozen, captures=[{"live": rows}], evidence=evidence)
+        got.append((code, out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"], out["absence_problems"]))
+    assert got == [(3, 1, 0, 1, None, ["no_evidence"]), (3, 1, 0, 1, None, ["event_exists", "events_disagree_with_markets"]), (0, 1, 1, 0, 3, [])]
+
+
+@frozen_or_not
+def test_the_calendar_alone_never_proves_that_nothing_was_listed(check, second_quarter_paused, frozen, tmp_path):
+    """同一日历，同样少一份，独立证据都说没有：漏读尾页时不完整，走完确无合约才豁免，补页出现异常合约则计入异常。"""
+    rows, odd = but(1), contract(ENDS[1])
+    odd |= {"result": "no" if odd["result"] == "yes" else "yes"}
+    got = []
+    for pages in ([rows, []], [rows], [rows, [odd]]):
+        for d in ("c", "a"):
+            shutil.rmtree(tmp_path / d, ignore_errors=True)
+        with SegmentStore(tmp_path / "c", environment="synthetic") as s:
+            capture(s, *pages, drop=() if got else (3, 4))
+        code, out, _ = check([[]], *frozen, evidence={"listed": ends(1)})
+        got.append((code, out["quarters_in_maintenance"], out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"], out["result_mismatched"]))
+    assert got == [(3, 1, 0, 0, 1, None, 0), (0, 1, 1, 1, 0, 3, 0), (3, 1, 0, 0, 0, 4, 1)]
+
+
+@pytest.mark.parametrize("how", [
+    {"drop": (0,)}, {"drop": (1,)}, {"drop": (2,)}, {"drop": (3,)}, {"min_close_ts": FIRST}, {"series_ticker": "KXBTC"}, {"asked": None}, {"asked": ENDS[1] + 3599}, {"limit": 0}, {"limit": None}, {"limit": True},
+    {"live": [{**contract(ENDS[0]), "ticker": "OTHER-1", "event_ticker": "OTHER-1"}]},
+])  # fmt: skip
+def test_a_capture_that_proves_less_than_the_whole_list_excuses_nothing(check, second_quarter_paused, how):
+    """缺切点、缺一侧、带其他条件、没有请求时刻、收盘未满一小时就已开始、每页条数不为正，或混有别的系列。另一次完整的采集不受影响。"""
+    code, out, _ = check(but(1), captures=[how], evidence={"listed": ends(1)})
+    assert (code, out["quarters_in_maintenance"], out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"]) == (3, 1, 0, 0, 1, None)
+    code, out, _ = check(but(1), captures=[{"run": "whole", "asked": ENDS[1] + 3600}])
+    assert (code, out["quarters_unobserved"]) == (3, 1)
+    code, out, _ = check(but(1), evidence={"listed": ends(1), "run_id": "b"})
+    assert (code, out["quarters_confirmed_unlisted"], out["anomaly_denominator"]) == (0, 1, 3)
+
+
+@frozen_or_not
+@pytest.mark.parametrize("first", [True, False])
+def test_one_capture_that_saw_the_event_outweighs_another_that_did_not(check, second_quarter_paused, frozen, first, tmp_path):
+    """见到它的那次点查没有写明时间，因而不成立；另一次一切正常。仍缺一份，没有分母。"""
+    rows, name = but(1), event_name("KXBTC15M", ENDS[1])
+    with SegmentStore(tmp_path / "a", environment="synthetic") as s:
+        if not first:
+            prove_absent(s, ends(1), run_id="b")
+        s.append({"kind": "rest_page", "path": f"/events/{name}", "params": {}, "run_id": "x", "series": "KXBTC15M", "requested_at_ns": 1, "received_at_ns": 2, "raw": json.dumps({"event": {"event_ticker": name, "series_ticker": "KXBTC15M"}})})
+        if first:
+            prove_absent(s, ends(1), run_id="b")
+    code, out, _ = check(rows, *frozen, "--absence-dir", str(tmp_path / "a"), captures=[{"live": rows}])
+    assert (code, out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"]) == (3, 1, 0, 1, None) and "event_exists" in out["absence_problems"]
+
+
+@frozen_or_not
+def test_a_market_filed_under_the_event_of_a_paused_quarter_is_not_excused(check, second_quarter_paused, frozen):
+    """市场目录里有一份挂在该事件名下，收盘却写在范围之外。"""
+    rows = but(1)
+    stray = {**contract(ENDS[3]), "ticker": "KXBTC15M-STRAY", "event_ticker": event_name("KXBTC15M", ENDS[1]), "close_time": iso(ENDS[3] + 86400)}
+    code, out, _ = check(rows, *frozen, captures=[{"live": [*rows, stray]}], evidence={"listed": ends(1)})
+    assert (code, out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["anomaly_denominator"]) == (3, 0, 0, None)
+
+
+def test_evidence_from_another_environment_is_refused(check, second_quarter_paused, tmp_path):
+    with SegmentStore(tmp_path / "a", environment="demo") as s:
+        prove_absent(s, ends(1))
+    assert check(but(1), "--absence-dir", str(tmp_path / "a"), captures=[{}])[:2] == (1, None)
+
+
+@frozen_or_not
+@pytest.mark.parametrize("change", [{"status": "determined"}, {"result": ""}, {"open_time": "x"}, {"close_time": "x"}, {"close_time": iso(ENDS[1] - 60)}, {"expiration_value": "x"}])
+def test_a_listed_contract_that_cannot_be_used_is_never_excused(check, second_quarter_paused, frozen, change):
+    rows = but(1)
+    code, out, _ = check([*rows, {**contract(ENDS[1]), **change}], *frozen, captures=[{"live": rows}], evidence={"listed": ends(1)})
+    assert (code, out["quarters_confirmed_unlisted"], out["sample_complete"], out["anomaly_denominator"]) == (3, 0, False, None)
+
+
+@frozen_or_not
+def test_maintenance_does_not_hide_a_repeated_contract(check, second_quarter_paused, frozen):
+    rows = but()
+    code, out, _ = check([*rows, {**rows[1], "ticker": "KXBTC15M-AGAIN"}], *frozen, captures=[{}])
+    assert code == 3 and (out["contracts_repeated_or_off_quarter"], out["contracts_in_maintenance"]) == (1, 2)
+
+
+@frozen_or_not
+@pytest.mark.parametrize(("rows", "span"), [(but(1), (ENDS[0], ENDS[1])), ([contract(ENDS[3])], (FIRST, ENDS[2]))])
+def test_a_sample_without_a_single_comparable_contract_is_not_complete(check, monkeypatch, frozen, rows, span):
+    """整个范围都在维护内，也证实了没有挂牌：刻钟齐了，但一份也没有比过。"""
+    pause(monkeypatch, *span)
+    quiet, listed = range(span[0] + QUARTER, span[1] + 1, QUARTER), {FIRST, *(ENDS if len(rows) > 1 else ENDS[3:])} - {ENDS[1]}
+    code, out, _ = check([rows], *frozen, first=span[0], last=span[1], captures=[{"live": rows}], evidence={"listed": listed, "quiet": quiet})
+    assert (code, out["contracts"], out["compared"], out["covers_every_quarter"], out["sample_complete"], out["anomaly_denominator"], out["agrees_with_every_contract"]) == (3, 0, 0, True, False, None, False)
+
+
+@frozen_or_not
+def test_a_single_comparable_contract_is_a_sample(check, second_quarter_paused, frozen):
+    rows = but(1)
+    code, out, _ = check(rows, *frozen, last=ENDS[1], captures=[{"live": rows}], evidence={"listed": ends(1)})
+    assert (out["quarters"], out["compared"], out["sample_complete"]) == (2, 1, True)
+    assert (code, out["verdict"], out["anomaly_denominator"]) == ((0, "holdout", 1) if frozen else (3, "ambiguous", None))  # 一份分不出口径
+
+
+@pytest.mark.parametrize("partly", [(-1, 0), (0, 1)])
+def test_a_quarter_only_partly_inside_maintenance_is_still_due(check, monkeypatch, partly):
+    a, b = partly
+    pause(monkeypatch, ENDS[0] + (b and 1), ENDS[1] + a)
+    code, out, _ = check([contract(s) for n, s in enumerate(ENDS) if n != 1])
+    assert (code, out["quarters_in_maintenance"], out["quarters_missing"]) == (3, 0, 1)
 
 
 def test_the_input_version_changes_with_the_content(check):
