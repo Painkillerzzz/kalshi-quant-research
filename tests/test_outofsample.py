@@ -99,7 +99,7 @@ class Listing:
     def roster_as_of(self, environment, series, t, *, max_listing_age_ns):
         self.ages.add(max_listing_age_ns)
         found = {m.ticker: member(m.ticker, c.event_ticker, m.close_time_ns) for c in self.cases if (c.series_ticker, c.decision_time_ns) == (series, t) for m in c.markets}
-        return self.edit(t, CatalogRoster(environment, series, t, tuple(found.values()), (), True, None, None, 0, None, 1, (), ("list-1",)))
+        return self.edit(t, CatalogRoster(environment, series, t, tuple(found.values()), (), complete=True, reason=None, detail=None, listed_at_ns=0, close_from_ns=None, pages=1, missing=(), unresolved=(), last_failure=None, evidence_ids=("list-1",)))
 
 
 def member(ticker, event, close, reason=None):
