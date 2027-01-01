@@ -449,8 +449,8 @@ def _by_market(events: Iterable[Event], stress_ns: int) -> dict[str, _Market]:
     return {t: _Market(r, stress_ns) for t, r in rows.items()}
 
 
-def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
-    """当时可用于平仓的对侧各档，以及依据。"""
+def _shown(market: _Market | None, at: int, max_age: int) -> tuple[Event | None, dict]:
+    """当时本方看得到、没有过期且市场仍开放的盘口，以及依据。"""
     shown, status = market.at(at) if market else (None, Kind.MARKET_OPEN)
     if shown is None:
         return None, {"basis": "no_quote"}
@@ -464,8 +464,24 @@ def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tupl
         return None, {"basis": e.cause}
     if at - shown.available_at_ns > max_age:
         return None, {"basis": "quote_stale"}
-    levels = shown.payload.bids if position > 0 else shown.payload.asks
-    return levels, {"basis": "quote", "evidence_id": shown.evidence_id, "available_at_ns": shown.available_at_ns, "tier": str(shown.tier)}
+    return shown, {"basis": "quote", "evidence_id": shown.evidence_id, "available_at_ns": shown.available_at_ns, "tier": str(shown.tier)}
+
+
+def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
+    """当时可用于平仓的对侧各档，以及依据。"""
+    shown, basis = _shown(market, at, max_age)
+    return None if shown is None else shown.payload.bids if position > 0 else shown.payload.asks, basis
+
+
+def visible_mids(source: Source, wanted: Iterable[tuple[str, int]], max_age_ns: int) -> dict[tuple[str, int], tuple[int | None, dict]]:
+    """(市场, 时刻) → (最优买卖价之和，即中价 e4 的两倍；依据)。口径与估值相同，任一侧没有报价即没有中价。"""
+    markets, out = _by_market(source.events, source.config.latency.feed_stress_ns), {}
+    for ticker, at in wanted:
+        shown, basis = _shown(markets.get(ticker), at, max_age_ns)
+        if shown is not None and not (shown.payload.bids and shown.payload.asks):
+            shown, basis = None, basis | {"basis": "one_sided"}
+        out[ticker, at] = None if shown is None else shown.payload.bids[0][0] + shown.payload.asks[0][0], basis
+    return out
 
 
 # 持仓与订单

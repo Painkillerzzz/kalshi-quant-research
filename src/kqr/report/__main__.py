@@ -12,7 +12,7 @@ from pathlib import Path
 
 from kqr.report import demo, pages
 from kqr.report.html import PAGES
-from kqr.report.inputs import ENVIRONMENTS, InputRejected, check_quality, check_section
+from kqr.report.inputs import ENVIRONMENTS, VERSION, InputRejected, check_quality, check_section
 
 TITLES = dict(PAGES)
 
@@ -20,6 +20,9 @@ TITLES = dict(PAGES)
 def render(quality=None, quality_environment=None, sections=None) -> dict[str, str]:
     sections = sections or {}
     out = pages.collection(check_quality(quality), quality_environment) if quality is not None else pages.empty("index", TITLES["index"])
+    for name, s in sections.items():
+        if isinstance(s, dict) and s.get("schema_version") == VERSION and s.get("source") is not None:
+            raise InputRejected(f"{name} 是转换后的副本，来源无从核对；请直接给出原件，由看板转换并记下摘要")
     for name, page in (("replay", pages.replay), ("model", pages.model), ("account", pages.account)):
         out |= page(check_section(name, sections[name])) if name in sections else pages.empty(name, TITLES[name])
     return out

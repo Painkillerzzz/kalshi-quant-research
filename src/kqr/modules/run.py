@@ -194,7 +194,7 @@ class _Step:
             e = write(EXPIRED, "deadline_passed", max(begun, deadline))
         elif (blocked := self.blocked(leaf, inputs)) is not None:
             e = write(*blocked)
-        elif (hit := self.lookup(key)) is not None:
+        elif (hit := self.lookup(key, leaf)) is not None:
             row["shared_from"], e = hit
             if e.available_at_ns > deadline:
                 e = self.envelope(leaf, inputs, subject, EXPIRED, "deadline", start, deadline)
@@ -325,10 +325,14 @@ class _Step:
         egress = self.run.permissions.egress.get(spec.provider, ()) if spec.provider else ()
         return digest([spec.sha256, self.s._code, seen, subject.sha256, self.run.snapshot_id, egress, self.run.permissions.order_environment, seed, n.replica, self.run.mode, self.run.exploratory, self.run.decision_index, above, n.timeout_ns, n.duration_ns, n.limits, n.min_valid])
 
-    def lookup(self, key: str | None) -> tuple[str, Envelope] | None:
+    def across_runs(self, leaf: Leaf) -> bool:
+        """模块可以声明结果还取决于键里没有的条件（如本次的封存文件与准入名单），这样的结果不跨运行共用。"""
+        return self.s._cache is not None and getattr(self.s._modules[leaf.path], "reusable", True)
+
+    def lookup(self, key: str | None, leaf: Leaf) -> tuple[str, Envelope] | None:
         if key in self.shared:
             return self.shared[key]
-        if key is not None and self.s._cache is not None and key in self.s._cache:
+        if key is not None and self.across_runs(leaf) and key in self.s._cache:
             e = self.s._cache[key]
             if self.run.exploratory or not e.exploratory:  # 缓存由调用方持有，命中时再核对资格，不合即当作没有
                 return CACHED, e
@@ -338,7 +342,7 @@ class _Step:
         if key is None:
             return
         self.shared[key] = leaf.path, e
-        if self.s._cache is not None and e.status in (OK, ABSTAINED):  # 失败只在本次运行内共享，下次可以重试
+        if self.across_runs(leaf) and e.status in (OK, ABSTAINED):  # 失败只在本次运行内共享，下次可以重试
             self.s._cache[key] = e
 
 

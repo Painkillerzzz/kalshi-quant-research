@@ -1,4 +1,4 @@
-# 报告输入格式 `report-input/3`
+# 报告输入格式 `report-input/4`
 
 看板与归因报告只读四份 JSON。格式由 [`src/kqr/report/inputs.py`](../src/kqr/report/inputs.py) 核对，字段集合须完全一致，可空字段显式写 `null`，不符即拒绝。缺一份时该页写“没有输入”，不显示零。
 
@@ -11,7 +11,7 @@
 
 ## 版本
 
-现行版本为 `report-input/3`，仍可读取 `/1` 与 `/2`，其他版本一律拒绝。旧文件先按旧格式核对，再转成新版副本，原对象不改，页面注明“由 report-input/1 转换”等来源。各版的词汇不得混用。
+现行版本为 `report-input/4`，仍可读取 `/1` 至 `/3`，其他版本一律拒绝。旧文件先按旧格式核对，再转成新版副本，原对象不改，页面注明由哪一版转换与原件摘要。各版的词汇不得混用。
 
 | 项 | `/1` | `/2` |
 |---|---|---|
@@ -24,6 +24,15 @@
 | `converted_from` | 无 | 由旧版转来时写最初的版号，否则为 `null` |
 
 `/3` 比 `/2` 多两处：订单状态 `disputed`，以及 `orders.closure`（旧版转换后为 `null`）。漏斗与订单一样，有 `reason_source` 必有 `reason`。
+
+`/4` 比 `/3` 多：
+
+- `source`：转换所据的原件，写实际读到的 `schema_version` 与内容摘要 `sha256`（按 [data-contracts.md](data-contracts.md) 的规范 JSON 计算，不是文件字节）。原生文件与 `converted_from` 同为 `null`，只有一个为空即拒绝。`converted_from` 早于 `source.schema_version` 的，是那份文件自称的来源，页面写“未核对”。
+- `account.market_environment`：行情环境，可以与账户环境 `environment` 不同，例如合成行情配 `replay` 账户。行情是合成的，账户页一律显示合成数据横幅；为 `null` 而账户不是 `synthetic` 的，显示“行情环境未注明”，旧版转换后即如此。`synthetic`、`demo`、`prod` 账户只能配同名行情。
+- 漏斗的 `reason_source` 可写 `replay_trace`，用于 `not_arrived` 与 `still_open`，由回放记录推出。
+- 原生文件中，订单的 `unfilled_reason` 与漏斗 `partially_filled`、`unfilled` 的 `reason` 必须注明来源。因此抹去转换标记不能使来源未注明的原因显得已核对。
+
+转换只在读取时进行，生成页面只收原件，不收转换后的副本：副本里的摘要可以自行填写，没有原件就无从核对。摘要说明读到的是哪一份，不证明那份文件本身可信。
 
 ## 共同字段
 
@@ -43,7 +52,7 @@
 - `orders.qty_e2` 是批准量，缩量后的即缩量后的数；未获批准的才写原委托量。没有 `closure` 时仍核对成交：`rejected` 与 `fok_unfilled` 必须零成交，来源为 `venue_report` 的撤销、过期、余量作废须少于批准量。由旧版转来而没有注明来源的只标未核实，不拒绝。
 - `orders.grade` 是撮合给出的证据等级，没有到达交易所的订单写 `null`，`unfilled_model_e2` 是未成交量中被折扣、参与率或此前消耗挡住的部分，`maker_unmodeled` 表示挂单期间可能已成交而未计，此时损益不可认证。
 - `fills` 的费用分三项：`trade_fee_e6`、`rounding_e6`（舍入）、`rebate_e6`（返还），净费用为前两项减返还，与账本 `FillPosting` 相同。对账逐笔比较；`level_yes_price_e4` 是所吃的公开价位，只有恶化情景下才与成交价不同。
-- `certification_issues` 取自账本的 `certification_issues()`；行情为合成而账户环境不是 `synthetic` 时另加一条说明，不为空时页面写明不作收益结论。
+- `certification_issues` 原样取自账本的 `certification_issues()`，不为空时页面写明不作收益结论。
 - `scenario` 是本次运行的情景，名称与实验登记、撮合相同：`base`、`latency_x2`、`visible_size_half`、`worse_one_tick`、`joint`。`scenario_results` 汇总各情景、各等级的净损益。B 级只给五个标准情景的区间，缺一个就不给。
 - `settlements` 的更正写成新记录，用 `supersedes` 指向被取代的一条，公布时刻可与原来相同，不得更早。
 - `positions` 与 `equity` 的估值给上下界，用可执行深度，不用中价。

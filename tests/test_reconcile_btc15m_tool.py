@@ -116,7 +116,10 @@ def test_the_convention_used_is_found_and_no_value_is_printed(check):
     assert out["agrees_with_every_contract"] and out["covers_every_quarter"] and (out["verdict"], out["anomalous_contracts"], out["anomaly_denominator"]) == ("unique", 0, 4) and out["sample_complete"] and len(out["candidates"]) == 18
     assert out["candidates"][TRUTH] == {"matched": 4, "mismatched": 0, "unresolved": {}, "target_mismatched": 0, "target_unresolved": 0}
     values = {v for e in (*ENDS, FIRST) for v in (average(e), average(e).split(".")[0])}
-    assert not [v for v in values if v in text]
+    hashes = [v["sha256"] for v in out["inputs"].values() if v]  # 摘要每次不同，其中可能碰巧出现同样的五位数字
+    for h in hashes:
+        text = text.replace(h, "")
+    assert hashes and not [v for v in values if v in text]
 
 
 def test_a_frozen_convention_is_judged_alone(check):

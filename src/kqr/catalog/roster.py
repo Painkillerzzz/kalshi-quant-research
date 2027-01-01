@@ -120,7 +120,7 @@ class Sightings:
         if following and following in {cursor, *(p["cursor"] for p in chain)}:
             return self._fail(rec, entity, "cursor_repeated")
         start = now if asked is None else min(asked, now)
-        chain = [*chain, {"cursor": cursor, "next": following, "ref": rec["raw_ref"], "seq": rec["ingest_seq"], "rows": [[r.get(k) for k in SHAPE] for r in rows], "tickers": tickers, "received": now, "at": start}]
+        chain = [*chain, {"cursor": cursor, "next": following, "ref": rec["raw_ref"], "seq": rec["ingest_seq"], "by": rec.get("recorder_instance_id"), "rows": [[r.get(k) for k in SHAPE] for r in rows], "tickers": tickers, "received": now, "at": start}]
         at = chain[0]["at"]
         if following:
             self._open[key] = chain
@@ -128,7 +128,8 @@ class Sightings:
             self._fail(rec, entity, "floor_after_request")
         else:
             refs, listed = tuple(p["ref"] for p in chain), frozenset(seen.union(tickers))
-            self._kept[*entity, rec.get("recorder_instance_id"), tuple(p["seq"] for p in chain)] = refs, listed, _shape([r for p in chain for r in p["rows"]])
+            if len({p["by"] for p in chain}) == 1:  # 采集序号只在一个进程内有意义；由两个进程接续走完的，不为任何一方的留痕作凭据
+                self._kept[*entity, chain[0]["by"], tuple(p["seq"] for p in chain)] = refs, listed, _shape([r for p in chain for r in p["rows"]])
             self._whole(rec, entity, at, floor, len(chain), refs, listed)
 
     def event_record(self, rec: dict) -> None:
