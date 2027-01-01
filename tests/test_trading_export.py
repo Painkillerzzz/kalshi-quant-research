@@ -703,7 +703,7 @@ def test_booked_facts_must_come_from_delivered_reports():
         ([*facts[:at], (cheaper, when), *facts[at + 1:]], "回报"),
         ([*facts[:at], (fill, when - 1), *facts[at + 1:]], "回报"),
         ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "不在该时刻送达"),
-        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "批准"),
+        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "没有对应的决策"),
     ):  # fmt: skip
         with pytest.raises(ValueError, match=match):
             rebuilt(w, new)
@@ -1174,6 +1174,82 @@ def test_fee_use_belongs_to_the_callback_that_produced_it(moves):
     assert kinds == ["decision", "gate", "evidence", "arrival", "accepted", "fill", "evidence", "closed"]
     with pytest.raises(ValueError, match="费率依据|没有紧跟决策"):
         refiled(w, lambda trace: regroup(trace, *moves))
+
+
+def decided(trace, at):
+    return next(t for t in trace if t["type"] == "decision" and t["at_ns"] == at)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda i: {"environment": ENV, "intent_id": "a", "evidence_id": "s"},  # 策略只要求撤单，实际却新开仓
+    lambda i: i | {"outcome_side": "no"}, lambda i: i | {"limit_yes_e4": 5900}, lambda i: i | {"count_e2": 200}, lambda i: i | {"count_e2": 50},
+    lambda i: i | {"tif": "fok"}, lambda i: i | {"strategy_id": "T"}, lambda i: i | {"subaccount": False}, lambda i: i | {"intent_id": "b"},
+])  # fmt: skip
+def test_a_reserve_needs_the_very_intent_the_strategy_gave(edit):
+    """G3-FEE-06：标识相同不够，类型与原始内容（含缩量前的数量）须与决策逐字相同。"""
+    def change(trace):
+        t = decided(trace, 2 * H)
+        t["intents"] = [edit(i) for i in t["intents"]]
+    with pytest.raises(ValueError, match="没有对应的决策与风控结果"):
+        refiled(held(), change)
+
+
+@pytest.mark.parametrize("keep", ["first", "second"])
+def test_a_repeated_callback_leaves_the_reserve_without_a_unique_owner(keep):
+    """同刻重复的决策与风控结果，不论请求留在哪一份，依据移到后一份即拒绝。"""
+    def repeat(trace):
+        i = trace.index(decided(trace, 2 * H))
+        decision, gate, note = trace[i : i + 3]
+        assert (gate["type"], note["type"]) == ("gate", "evidence")
+        empty = gate | {"submissions": []}
+        pair = (gate, empty) if keep == "first" else (empty, gate)
+        return [*trace[:i], decision, pair[0], decision, pair[1], note, *trace[i + 3 :]]
+    with pytest.raises(ValueError, match="不止一次"):
+        refiled(held(), repeat)
+
+
+def batch(cash=1000 * USD):
+    """同一决策：新单 a、b，并撤掉 a。"""
+    w = World(cash=cash, latency=(1, 2, 3), gtc="rest")
+    w.show(H)
+    w.order("a", 2 * H, limit=4900, tif="gtc", until=D)
+    w.plan[2 * H].append(CancelRequested(ENV, "a", "s"))
+    w.order("b", 2 * H)
+    return w
+
+
+def test_a_batch_may_hold_orders_and_a_cancel_of_the_same_name():
+    w = batch()
+    assert [s["request_id"] for s in next(t for t in w.go()[0].trace if t["type"] == "gate")["submissions"]] == ["a", "cancel:a", "b"]
+    run = w.export()
+    assert [(o.requested_e2, o.filled_e2) for o in run.orders] == [(100, 0), (100, 100)] and run.issues == ()
+
+
+@pytest.mark.parametrize("edit", [
+    lambda i: i[:1] + i[2:],  # 决策里没有撤单
+    lambda i: [i[0], i[1] | {"evidence_id": "other"}, i[2]],
+    lambda i: [i[0], i[1] | {"intent_id": "b"}, i[2]],
+])  # fmt: skip
+def test_a_strategy_cancel_needs_the_cancel_the_strategy_gave(edit):
+    def change(trace):
+        t = decided(trace, 2 * H)
+        t["intents"] = edit(t["intents"])
+    with pytest.raises(ValueError, match="撤单不在该次决策中"):
+        refiled(batch(), change)
+
+
+def test_an_empty_decision_has_no_gate():
+    """G5-EVAL-105-02：账户自行撤单改挂到空决策之后的风控结果，会绕开次数上限。引擎在空决策后从不询问账户。"""
+    w = guarded(5 * H, latency=(1, 2, 3))
+    w.export()
+
+    def move(trace):
+        i = next(i for i, t in enumerate(trace) if t["type"] == "guard")
+        assert trace[i + 1]["type"] == "decision" and not trace[i + 1]["intents"]
+        gate = {"type": "gate", "at_ns": trace[i]["at_ns"], "submissions": trace[i]["submissions"], "rejections": []}
+        return [*trace[:i], trace[i + 1], gate, *trace[i + 2 :]]
+    with pytest.raises(ValueError, match="空决策"):
+        refiled(w, move)
 
 
 def test_a_group_of_rows_cannot_be_split_or_reordered():

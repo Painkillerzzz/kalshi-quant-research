@@ -11,7 +11,7 @@
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import accumulate
 
 from kqr.book.types import Book as Shown
@@ -149,7 +149,7 @@ def export_run(
                         _same_rate(fee_rates, terms)
                 # 冻结与缩量取决于预留时的费率，须与决策时已公布的逐段相同，成交时才公布的不算
                 known = fees_known("reserve", i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)
-                uses(callbacks.reserving(at, i.intent_id), "reserve", fact.evidence_id, i.intent_id, known)
+                uses(callbacks.reserving(at, i), "reserve", fact.evidence_id, i.intent_id, known)
                 if tuple(x.terms for x in known) != tuple(sorted(fact.fees, key=lambda t: t.effective_from_ns)):
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
         elif isinstance(fact, FillBooking) and result.status != "applied":
@@ -199,6 +199,8 @@ def export_run(
 
 # 重跑交易所线
 
+CANCEL = {f.name for f in fields(CancelRequested)}
+
 
 class _Callbacks:
     """按运行记录还原账户的各次回调，由账本事实反推每条依据是在哪一次里产生的。一次决策或送达在记录中只有一条。"""
@@ -206,15 +208,24 @@ class _Callbacks:
     def __init__(self, trace: Sequence[dict]):
         if any(type(t["seq"]) is not int or t["seq"] != n or type(t["at_ns"]) is not int for n, t in enumerate(trace)):
             raise ValueError("记录的序号或时刻不合法")
-        self._gates: dict[tuple[int, str], int] = {}
+        self._gates: dict[tuple[int, str], int] = {}  # (时刻, 意图全文) → 风控结果的序号
         self._reports: dict[str, list[tuple[int, int]]] = defaultdict(list)  # 回报内容 → (时刻, 序号)
         self._identified: dict[int, list[int]] = defaultdict(list)  # 时刻 → 各委托首个回报的序号
+        decisions = [t["at_ns"] for t in trace if t["type"] == "decision"]
+        if any(a >= b for a, b in zip(decisions, decisions[1:])):
+            raise ValueError("同一时刻的决策不止一次，或先后颠倒，预留无从归属")
         known = set()
         for before, t in zip((None, *trace), trace):
             if t["type"] == "gate":
                 if before is None or (before["type"], before["at_ns"]) != ("decision", t["at_ns"]):
                     raise ValueError("风控结果没有紧跟决策")
-                self._gates |= {(t["at_ns"], i["intent_id"]): t["seq"] for i in before["intents"]}
+                if not before["intents"]:
+                    raise ValueError("空决策之后不应有风控结果")
+                given = Counter(digest(i) for i in before["intents"])
+                self._gates |= {(t["at_ns"], key): t["seq"] for key in given}
+                # 新单的内容经预留核对；撤单没有预留，在此逐笔对应决策
+                if Counter(digest(s["body"]) for s in t["submissions"] if s["body"].keys() == CANCEL) - given:
+                    raise ValueError("发出的撤单不在该次决策中")
             elif t["type"] == "report":
                 body = t["report"]["body"]
                 self._reports[digest(body)].append((t["at_ns"], t["seq"]))
@@ -222,10 +233,11 @@ class _Callbacks:
                     known.add(body["intent_id"])
                     self._identified[t["at_ns"]].append(t["seq"])
 
-    def reserving(self, at: int, intent_id: str) -> int:
-        if (at, intent_id) not in self._gates:
-            raise ValueError(f"{intent_id} 的预留没有对应的决策与风控结果")
-        return self._gates[at, intent_id]
+    def reserving(self, at: int, intent: Intent) -> int:
+        """按意图全文对应，标识相同的撤单或改动过的新单都不算。预留保留缩量前的原始意图，批准后的数量另与发出的请求核对。"""
+        if (key := (at, digest(plain(intent)))) not in self._gates:
+            raise ValueError(f"{intent.intent_id} 的预留没有对应的决策与风控结果")
+        return self._gates[key]
 
     def delivering(self, at: int, fill: Fill, retried: bool) -> int:
         """成交在哪条回报的回调里入账：平常就是送达它的那条；送达时没能入账的，在此后首次认出另一张委托时重试。"""
@@ -247,8 +259,10 @@ class _Exchange(_Run):
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
-        index, canceling = None, {(at, b.intent_id) for (at, _), b in bodies.items() if isinstance(b, CancelRequested)}
-        requested = {name: min(at for at, n in canceling if n == name) for _, name in canceling}  # 委托 → 账本首次记下撤单请求的时刻
+        index, requested = None, {}  # 委托 → 账本首次记下撤单请求的时刻
+        for (at, _), b in bodies.items():
+            if isinstance(b, CancelRequested):
+                requested[b.intent_id] = min(at, requested.get(b.intent_id, at))
         for n, t in enumerate(source.result.trace):
             if t["type"] == "decision":
                 index = t["index"]
