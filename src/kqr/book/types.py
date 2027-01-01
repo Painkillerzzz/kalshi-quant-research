@@ -3,8 +3,9 @@
 三个入口的答案可以不同，不得混用：
 - as_of              策略线。只由当时已收到的内容决定，事后才发现的错误不改写它。
 - exchange_changes   交易所线，供撮合。按来源时间给出每次变化；断档、不一致与未经证明的尾段记为失效，一律不成交。
-- certified_as_of    按可见时刻查询，另要求所用的那份簿事后仍判定有效，供离线认证，不供决策与撮合：
-                     它看到的是我方已收到的簿，交易所此时可能已经变化。
+                     本机收到得晚而序号连续的变化仍在其中：它描述交易所当时的深度，不说明我方何时看到。
+- certified_as_of    按可见时刻查询，另要求所用的那份簿事后仍判定有效且收到及时，供离线认证，不供决策与撮合：
+                     它看到的是我方已收到的簿，交易所此时可能已经变化。收到偏晚只能事后得知，因此不改写 as_of。
 """
 
 from collections.abc import Iterable, Iterator
@@ -43,6 +44,15 @@ class PublicTrade:
     trade_time_ms: int  # 来源声明的成交时间。同一毫秒内与盘口变化的先后不可知
     available_at_ns: int
     evidence_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class TradeCoverage:
+    """一路逐笔订阅的连续证明：成交时刻落在 [since_ns, proved_ns) 的非大宗逐笔都已收到，且没有争议。其后的静默不算已证明。"""
+
+    since_ns: int
+    proved_ns: int
+    lane: str  # 哪一路订阅。各路不拼接
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +116,17 @@ class BookView(Protocol):
 
     def trades_as_of(self, market: str, decision_time_ns: int, *, since_ns: int | None = None) -> tuple[PublicTrade, ...]:
         """可见时刻在 [since_ns, decision_time_ns] 内、截至决策时刻没有争议的逐笔，按可见先后排列。"""
+        ...
+
+    def trade_coverage_as_of(self, market: str, decision_time_ns: int) -> "Answer":
+        """当时已知的逐笔连续证明，value 为 TradeCoverage，取 proved_ns 最晚的一路。没有证明时 reason 为 not_yet_available，detail 给出原因。
+
+        成交时刻在 [since_ns, proved_ns) 内的非大宗逐笔，trades_as_of 在同一决策时刻已全部给出；其外一律不能当作没有成交。
+        """
+        ...
+
+    def trade_coverages_as_of(self, market: str, decision_time_ns: int) -> "dict[str, Answer]":
+        """同上，逐路给出，键为各路名称。"""
         ...
 
 
