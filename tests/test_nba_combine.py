@@ -10,7 +10,7 @@ from kqr.core.canonical import utc_ns
 from kqr.core.visibility import Answer
 from kqr.ledger.book import PRECISIONS_E6, Book
 from kqr.ledger.types import FeeTerms, Intent, MarketRef
-from kqr.nba.combine import Candidate, Config, Holding, Leg, Stake, hold_e6, plan, stress
+from kqr.nba.combine import ALLOCATORS, Candidate, Config, Holding, Leg, Stake, hold_e6, plan, stress
 from kqr.nba.fixtures import EntryPolicy, Game, Quote
 from kqr.nba.forecasts import COLUMNS, ForecastTable, GameForecast, WinProbability, both_sides, market_mid, rating
 from kqr.nba.strategy import Execution
@@ -204,6 +204,37 @@ def test_精度步长现金不合法_规划入口拒绝(bad, budget):
             Execution(**{"step_e2": 100, "precision_e6": 100} | bad)
         with pytest.raises(ValueError):
             hold_e6(RATE, "yes", 5000, 100, **{"step_e2": 100, "precision_e6": 100} | bad)
+
+
+def explored(c):
+    return replace(c, forecast=replace(c.forecast, exploratory=True))
+
+
+@pytest.mark.parametrize("allocator", ALLOCATORS)
+@pytest.mark.parametrize("slate", [[explored(cand("AAABBB"))], [cand("AAABBB"), explored(cand("CCCDDD"))], [explored(cand("AAABBB")), cand("CCCDDD")], [cand("AAABBB"), explored(cand("CCCDDD", "0.50"))]], ids=["单场", "可信在前", "可信在后", "未证实的一场没有优势"])
+@pytest.mark.parametrize("flip", [1, -1])
+def test_探索概率带预算即拒绝_不带预算只有归一化分析(allocator, slate, flip):
+    slate, cfg = slate[::flip], replace(CFG, allocator=allocator)
+    for budget in (CFG.budget_e6, 1, 0):
+        with pytest.raises(ValueError, match="首次可用"):
+            plan(iter(slate), {}, [], replace(cfg, budget_e6=budget), **KW)
+    free, plain = (plan(x, {}, [], replace(cfg, budget_e6=None), **KW) for x in (slate, [replace(c, forecast=replace(c.forecast, exploratory=False)) for c in slate]))
+    assert free.exploratory and not plain.exploratory and free == replace(plain, exploratory=True) and free.orders == ()
+    assert any(r.target_e6 for r in free.rows) == (allocator != "flat")
+    paid = plan([replace(c, forecast=replace(c.forecast, exploratory=False)) for c in slate], {}, [], cfg, **KW)  # 有证据的同一批照常
+    assert bool(paid.orders) == (allocator != "flat") and not paid.exploratory
+
+
+def test_补上首次可用证据后_之前不可用_之后恢复带预算的规划():
+    c, seen = cand("AAABBB"), T0 + MIN
+    row = {"available_at": "2030-01-04T12:01:00Z"}
+    assumed = ForecastTable(csv(row | {"available_ref": ""}), exploratory=True).forecast(c.game, seen, max_age_ns=None).value
+    with pytest.raises(ValueError, match="首次可用"):
+        plan([replace(c, forecast=assumed)], {}, [], CFG, **KW)
+    for exploratory in (False, True):  # 允许探索的表里，有证据的行仍算有证据
+        proven = ForecastTable(csv(row), exploratory=exploratory)
+        assert not proven.forecast(c.game, seen - 1, max_age_ns=None).ok
+        assert plan([replace(c, forecast=proven.forecast(c.game, seen, max_age_ns=None).value)], {}, [], replace(CFG, min_edge_e4=10), **KW).orders
 
 
 def test_档位费率与持仓成本不合法即拒绝():
