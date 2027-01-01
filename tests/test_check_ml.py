@@ -1,4 +1,4 @@
-"""tools/check_ml.sh 何时可以不检查。只测装依赖之前的判断，完整运行由 ml-checks 在有模型接入时执行。"""
+"""tools/check_ml.sh 缺材料时必须失败。只测装依赖之前的判断，完整运行由 ml-checks 与 merge-check 执行。"""
 
 import shutil
 import subprocess
@@ -24,9 +24,9 @@ def run(root, parts):
     return subprocess.run(["bash", str(root / "tools" / "check_ml.sh"), str(python)], capture_output=True, text=True, timeout=30)
 
 
-def test_nothing_integrated_yet_ends_without_checking(tmp_path):
+def test_everything_removed_fails(tmp_path):
     r = run(tmp_path, ())
-    assert r.returncode == 0 and "尚未合入" in r.stdout and "reached" not in r.stdout
+    assert r.returncode == 1 and r.stderr.split("缺:")[1].split() == list(PARTS) and "reached" not in r.stdout
 
 
 @pytest.mark.parametrize("lost", PARTS)
