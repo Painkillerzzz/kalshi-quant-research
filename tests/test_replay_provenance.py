@@ -24,6 +24,7 @@ from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, valid_runs, verify_book_events
 from kqr.replay.provenance import require_sample as strict_sample
 from kqr.replay.timeline import book_events
+from kqr.research.sample import trade_reads
 from kqr.sim.contracts import Edge, ExchangeRules, VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
@@ -1137,3 +1138,34 @@ def test_a_malformed_read_record_is_refused(store):  # noqa: F811
     for runs in ([[0, 4]], [[1, 1]], [[-1, 2]], [[0, 2], [1, 3]], [[2, 3], [0, 1]], [[0]], [[0, True]], [[0.0, 1]]):
         with pytest.raises(Unverified, match="读取记录"):
             valid_runs(r, resealed(record, policy_reads={M1: runs}), [M1])
+        with pytest.raises(Unverified, match="读取记录"):
+            valid_runs(r, resealed(record, policy_trades={M1: [[*x, None] for x in runs]}), [M1])
+    for back in ("1", 1.0, True):
+        with pytest.raises(Unverified, match="读取记录"):
+            valid_runs(r, resealed(record, policy_trades={M1: [[0, 1, back]]}), [M1])
+
+
+def test_trade_reads_are_proven_only_where_the_tape_was_continuous(store):  # noqa: F811
+    t = Books().open(10, markets=(M1,))
+    t.snap(10, 1, M1)
+    for n, at in enumerate((20, 30, 40), 2):
+        t.trade(at, f"t{n}", n)
+    books = store(t)
+    plan = {0: [], 1: [None], 2: [5 * S, None, 2 * S], 3: [2 * S, 5 * S], 4: [5 * S], 5: [40 * S]}  # 各次决策的回看时长
+
+    class Look(NeverTrade):
+        def decide(self, clock, state, account, params):
+            for back in plan[clock.decision_index]:
+                state.trades(M1, since_ns=None if back is None else clock.now_ns - back)
+            return super().decide(clock, state, account, params)
+
+    def go(at, stress=0):
+        return replay_from_books(settings(at, end_ns=at + 6 * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress)), books.root, sha(books), [M1], 90 * S, [], {}, Look(), StubVenue(), StubAccount())
+
+    r, record = go(41 * S)
+    assert record["policy_trades"] == {M1: [[1, 3, None], [3, 5, 5 * S], [5, 6, 40 * S]]}
+    proofs = [books.trade_coverage_as_of(M1, (41 + i) * S) for i in range(6)]
+    assert all(p.ok for p in proofs)
+    want = {"trade_reads": 5, "trade_reads:proven": 4, "trade_reads:unbounded": 2, "trade_reads:tail_max_ns": 45 * S - proofs[4].value.proved_ns}
+    assert trade_reads(r, record, books) == want  # 最后一次回看早于证明的起点
+    assert trade_reads(*go(41 * S, 40 * S), books)["trade_reads:proven"] == 0  # 延迟压力下当时还没有证明

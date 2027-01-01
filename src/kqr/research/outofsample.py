@@ -25,7 +25,7 @@ from kqr.research.experiment import BASE, BOOK_COVERAGE, COUNTED, COVERAGE, RELA
 from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
-from kqr.research.sample import SampleRule, measure
+from kqr.research.sample import SampleRule, measure, trade_reads
 from kqr.research.settlements import Settlements, reconcile
 from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
@@ -266,6 +266,7 @@ class OutOfSample:
         if p.sample:  # 对照同样核对，两者的盘口须同样可信
             sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books, done.source.venue, run.venue_coverage)
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
+            found |= {k: str(v) for k, v in trade_reads(result, done.record, self._books).items()}
             evidence |= proof
         if self._labels is not None:
             targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None} if known else ()

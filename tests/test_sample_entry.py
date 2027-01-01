@@ -194,7 +194,7 @@ def test_a_sample_is_taken_from_the_registered_books(registry, store):
     out = go(desk(registry, Lab(store(tape())), e=e))
     m = out[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "22", "0")
-    assert (m["book_coverage:orders"], m["book_coverage:orders_invalid"]) == ("2", "0")
+    assert (m["book_coverage:orders"], m["book_coverage:orders_invalid"], m["trade_reads"]) == ("2", "0", "0")
     assert float(m["book_coverage"]) == pytest.approx(11 / 12) and not rejected(e, out)
     assert out[0].report.daily_net_e6 == (500_000, 500_000)
     found = registry._bodies("finish")[0]["evidence"]
