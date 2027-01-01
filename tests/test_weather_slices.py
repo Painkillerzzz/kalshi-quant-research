@@ -1,0 +1,280 @@
+"""天气线写入共享数据入口：样本键、特征、序列、标签与清单。全部为合成数据。"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from kqr.catalog.settlements import Settlement
+from kqr.data.hindsight import history, known_by
+from kqr.data.manifest import License
+from kqr.data.store import Dataset
+from kqr.data.vault import Vault
+from kqr.data.view import build, build_slice
+from kqr.ingest.segments import SegmentStore
+from kqr.models.weather_high.day import STATIONS, climate_day
+from kqr.weather import config, dataset, labels, slices, sources, synthetic
+from kqr.weather.__main__ import main
+
+CASES, H = synthetic.CASES, 3600 * 10**9
+
+
+class World:
+    def __init__(self, root, approvals=None, **changes):
+        self.s = config.parse({**synthetic.config(), **changes})
+        self.src = sources.load(root / "weather", [root / "catalog"], self.s, synthetic.approvals() if approvals is None else approvals)
+        self.samples = dataset.collect(self.s, self.src)
+        self.universe = slices.universe(self.s, self.src, self.samples)
+        self.extractor = slices.WeatherExtractor(self.s)
+
+    def slices(self, snapshot="snapshot"):
+        return {key(x.sample): x for x in build(self.universe, lambda: (self.extractor, slices.tables(self.src)), snapshot)}
+
+
+def key(sample):
+    _, station, day = sample.entity
+    hour = (sample.decision_time_ns - climate_day(STATIONS[station], date.fromisoformat(day))[0]) // H
+    return station, day, hour
+
+
+@pytest.fixture(scope="module")
+def root(tmp_path_factory):
+    out = tmp_path_factory.mktemp("slices") / "raw"
+    synthetic.write(out)
+    return out
+
+
+@pytest.fixture(scope="module")
+def world(root):
+    return World(root)
+
+
+@pytest.fixture(scope="module")
+def built(world):
+    return world.slices()
+
+
+def value(piece, name):
+    return next(v for v in piece.values if v.name == name)
+
+
+def sequence(piece, name):
+    return next(q for q in piece.sequences if q.name == name)
+
+
+def test_every_forward_decision_is_listed(world):
+    """两站、十七天、五个时刻，含缺预报与未结算的。"""
+    assert len(world.universe) == 2 * 17 * 5 == len({r.sample.sample_id for r in world.universe}) and all(r.selected for r in world.universe)
+    assert {r.group_id for r in world.universe} == {f"{r.sample.entity[1]}/{r.sample.entity[2]}" for r in world.universe}
+
+
+def test_model_inputs_equal_those_of_the_study(world, built):
+    for x in world.samples:
+        if x.layer != dataset.FORWARD:
+            continue
+        piece = built[x.place.station, x.day.isoformat(), x.hour]
+        for name in ("floor", "rest_f", "error_f", "lead_h"):
+            assert value(piece, name).value == getattr(x.f, name, None), (x.sample_id, name)
+        assert {m.ticker for m in piece.terms} == {m.ticker for m in x.request.markets}
+
+
+def test_missing_inputs_keep_their_own_reason(built):
+    day = CASES["backfilled_run"].isoformat()
+    lost = [v for (_, d, _), p in built.items() if d == day for v in p.values if v.name == "rest_f" and v.value is None and v.reason != "not_applicable"]
+    assert lost and {(v.reason, v.quality_flags) for v in lost} == {("stale", ("run_too_old",))} and all(v.stamp for v in lost)
+    before = built["KNYC", "2030-03-04", -6]
+    assert value(before, "floor").reason == value(before, "error_f").reason == "not_applicable" and value(before, "rest_f").value is not None
+
+
+def test_sequences_hold_only_what_was_visible(world, built):
+    day = CASES["revised_reading"]
+    at = climate_day(STATIONS["KNYC"], day)[0] + 10 * H + 51 * 60 * 10**9
+    first = next(s for s in sequence(built["KNYC", day.isoformat(), 18], "observations").steps if s.at_ns == at)
+    later = [s for (st, _, _), p in built.items() if st == "KNYC" for s in sequence(p, "observations").steps if s.at_ns == at]
+    assert {s.values for s in later} == {first.values}  # 修订晚三十小时，回看范围内的样本都没见到
+    for p in built.values():
+        for q in p.sequences:
+            assert all(s.stamp.visible_at_ns <= p.sample.decision_time_ns for s in q.steps)
+
+
+def test_an_incomplete_run_never_appears(built):
+    day = CASES["missing_hour"]
+    init = climate_day(STATIONS["KNYC"], day)[0] - 5 * H
+    assert all(s.at_ns != init for p in built.values() for s in sequence(p, "forecast_runs").steps)
+    curve = sequence(built["KNYC", "2030-03-04", 6], "forecast_runs").steps[-1]
+    assert len(curve.values) == 49 and None not in curve.values
+
+
+@pytest.mark.parametrize("until", ["2030-03-05T13:00:00Z", "2030-03-09T13:00:00Z"])
+def test_later_records_change_neither_keys_nor_content(root, built, until):
+    early = World(root, data_until=until).slices("another")
+    assert early and all(p.content_sha256() == built[k].content_sha256() and p.sample == built[k].sample for k, p in early.items())
+
+
+def test_point_lookup_equals_the_batch(world, built):
+    row = next(r for r in world.universe if key(r.sample) == ("KMDW", "2030-03-10", 12))
+    assert build_slice(row, world.extractor, slices.tables(world.src), "snapshot") == built["KMDW", "2030-03-10", 12]
+
+
+def test_a_slice_becomes_a_prediction_request(world, built):
+    row = next(r for r in world.universe if key(r.sample) == ("KNYC", "2030-03-04", 12))
+    request = built["KNYC", "2030-03-04", 12].request(row, world.extractor.features)
+    assert request.tickers == frozenset(row.tickers) and request.feature("rest_f").value is not None and not request.exploratory
+
+
+def test_unmapped_contracts_stay_in_the_denominator(root):
+    w = World(root, approvals=())
+    assert len(w.universe) == 170 and {r.excluded for r in w.universe} == {"contract_needs_mapping"} and all(len(r.tickers) == 6 for r in w.universe) and not w.slices()
+
+
+def test_another_product_is_another_feature_version(world):
+    other = config.parse({**synthetic.config(), "forecast_version": "next"})
+    assert slices.feature_set(other).feature_version != world.extractor.features.feature_version
+
+
+# ---- 标签 ----
+
+
+def test_targets_come_from_the_exchange_and_are_never_guessed(world):
+    made, targets = labels.rows(world.s, world.src, world.samples)
+    found = {r.entity[1:]: r for r in targets}
+    assert found["KNYC", CASES["proxy_differs"].isoformat()].value_raw == str(synthetic.final_f("KNYC", CASES["proxy_differs"]))
+    assert ("KNYC", CASES["abnormal"].isoformat()) not in found and ("KNYC", "2030-03-12") not in found
+    scalar = [r for r in made if r.result == "scalar"]
+    assert len(scalar) == 6 and {r.yes_value_e4 for r in scalar} == {5000}
+
+
+def test_later_observations_of_a_settlement(tmp_path):
+    """先公布结果，一小时后补最终值，再一小时更正为别的温度。结果可知时刻不后移；补齐是同一修订，更正是新修订。"""
+    raw, day, records = tmp_path / "raw", date(2030, 3, 4), [r for s in synthetic.PLACES for r in synthetic._catalog(s)]
+    synthetic._write(raw / "weather", "weather", [(1, {"kind": "schedule_event", "source": "weather", "job": "x", "event": "failed", "reason": ""})])
+    event = sources.event_ticker("SYNHIGHNY", day)
+    n, (paid, final) = next((i, r) for i, r in enumerate(records) if r[1].get("path") == "/markets" and event in r[1]["raw"] and '"finalized"' in r[1]["raw"])
+    page, right = json.loads(final["raw"]), synthetic.final_f("KNYC", day)
+
+    def version(hours, **edit):
+        rows = [{**m, "updated_time": synthetic._iso(paid + hours * H), **edit} for m in page["markets"]]
+        return paid + hours * H, {**final, "raw": json.dumps({**page, "markets": rows})}
+
+    # 更正只改一个普通分桶内的度数，各桶结果不变
+    yes = next(m for m in page["markets"] if m["result"] == "yes")
+    other = next(t for t in (right - 1, right + 1) if yes.get("floor_strike", -999) <= t <= yes.get("cap_strike", 999))
+    records[n : n + 1] = [version(0, expiration_value=""), version(1), version(2, expiration_value=str(other))]
+    synthetic._write(raw / "catalog", "catalog", records)
+    w = World(raw)
+    made, targets = labels.rows(w.s, w.src, w.samples)
+    mine = [r for r in made if r.ticker == yes["ticker"]]
+    assert [(r.revision, r.observation, r.final_value_raw, r.available_at_ns) for r in mine] == [(0, 0, None, paid), (0, 1, str(right), paid + H), (1, 0, str(other), paid + 2 * H)]
+    assert known_by(mine, paid).result == "yes" and known_by(mine, w.s.data_until_ns).final_value_raw == str(other)
+    assert [(r.revision, r.value_raw, r.available_at_ns) for r in targets if r.entity[1:] == ("KNYC", day.isoformat())] == [(0, str(right), paid + H), (1, str(other), paid + 2 * H)]
+
+
+def test_settlement_times_keep_their_precision():
+    """帧只到秒，目录页补足同一秒之内的精度：同一修订的下一次观测，可知时刻各自保留。"""
+    base = Settlement("synthetic", "T", "E", 0, "yes", 10_000, "50", None, 7 * 10**9, "a", 10 * 10**9, "V1", settled_at_coarse=True)
+    exact = replace(base, settled_at_ns=7 * 10**9 + 5, settled_at_coarse=False, evidence_id="b", available_at_ns=20 * 10**9)
+    event = SimpleNamespace(environment="synthetic", event_ticker="E", regime="W3")
+    made = history(labels._versions(event, [base, exact]))
+    assert [(r.revision, r.observation, r.settled_at_ns, r.settled_at_coarse) for r in made] == [(0, 0, 7 * 10**9, True), (0, 1, 7 * 10**9 + 5, False)]
+    assert history(labels._versions(event, [base, replace(exact, settled_at_ns=7 * 10**9)]))[1].settled_at_coarse is False
+
+
+def test_written_labels_carry_the_settlement_time(world):
+    made, _ = labels.rows(world.s, world.src, world.samples)
+    assert made and all(r.settled_at_ns is not None and r.settled_at_ns < r.available_at_ns for r in made if r.result)
+
+
+# ---- 命令 ----
+
+
+@pytest.fixture(scope="module")
+def written(root, tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    args = ["slices", "--weather-dir", str(root / "weather"), "--catalog-dir", str(root / "catalog"), "--config", str(out / "study.json"), "--commit", "synthetic"]
+    (out / "study.json").write_text(json.dumps(synthetic.config()))
+    assert main([*args, "--out", str(out / "a")]) == 0 and main([*args, "--out", str(out / "b")]) == 0
+    return out, args
+
+
+def test_written_data_reads_back(written, world, built):
+    data = Dataset(written[0] / "a/dataset")
+    back = {key(p.sample): p for p in data.slices()}
+    assert back.keys() == built.keys() and all(p.content_sha256() == built[k].content_sha256() for k, p in back.items())
+    vault = Vault(written[0] / "a/labels", data.universe())
+    ids = [r.sample.sample_id for r in world.universe if r.sample.entity[2] == "2030-03-04"]
+    assert all(vault.known_at(ids).values()) and len(vault.targets(ids, labels.TARGET, world.s.data_until_ns)) == len(ids)
+
+
+def test_rebuilding_gives_the_same_snapshot(written):
+    a, b = (json.loads((written[0] / x / "dataset/manifest.json").read_text()) for x in "ab")
+    assert a == b
+
+
+def test_growth_after_the_cutoff_keeps_the_snapshot(written, root, tmp_path):
+    shutil.copytree(root, tmp_path / "raw")
+    with SegmentStore(tmp_path / "raw/weather", environment="synthetic") as s:
+        s.append({"kind": "schedule_event", "source": "weather", "job": "x", "event": "failed", "reason": "", "received_at_ns": climate_day(STATIONS["KNYC"], date(2030, 4, 1))[0]})
+    args = [x.replace(str(root), str(tmp_path / "raw")) for x in written[1]]
+    assert main([*args, "--out", str(tmp_path / "c")]) == 0
+    a, c = (json.loads((p / "dataset/manifest.json").read_text()) for p in (written[0] / "a", tmp_path / "c"))
+    assert a["snapshot_id"] == c["snapshot_id"] and a["content_sha256"] == c["content_sha256"]
+
+
+def test_any_input_record_is_part_of_the_snapshot(root, world):
+    early = World(root, data_until="2030-03-12T00:00:00Z")
+    one, two = (slices.manifest(w.s, w.src, w.universe, "c", {}) for w in (world, early))
+    assert dict(one.inputs)["weather"] != dict(two.inputs)["weather"] and one.cutoff_ns > two.cutoff_ns
+
+
+def test_unregistered_licences_are_unknown(world):
+    m = slices.manifest(world.s, world.src, world.universe, "c", {"forecast": License(local_use="allowed", basis="x")})
+    assert m.source("forecast").license.allows("local_use") and not m.source("observation").license.allows("local_use") and not m.source("contract").license.allows("training")
+
+
+def test_real_data_is_not_written_without_a_registered_permission(tmp_path, monkeypatch, capsys):
+    """以合成内容冒充正式环境：登记缺失、缺一个来源、途中撤回，都返回 2 且不留下任何产出；全部准许才写出。"""
+    monkeypatch.setattr(synthetic, "ENV", "prod")
+    monkeypatch.setattr("kqr.weather.__main__._ended", lambda s: None)
+    synthetic.write(tmp_path / "raw")
+    (tmp_path / "study.json").write_text(json.dumps({**synthetic.config(), "last_day": "2030-02-26", "data_until": "2030-02-28T00:00:00Z"}))
+    args = ["slices", "--weather-dir", str(tmp_path / "raw/weather"), "--catalog-dir", str(tmp_path / "raw/catalog"), "--config", str(tmp_path / "study.json"), "--commit", "0" * 40, "--out", str(tmp_path / "x")]
+    full, given = {n: {"local_use": "allowed", "store": "allowed", "basis": "测试"} for n in slices.SOURCES}, tmp_path / "licenses.json"
+    assert main(args) == 2 and not (tmp_path / "x").exists()
+    given.write_text(json.dumps({k: v for k, v in full.items() if k != "observation"}))
+    assert main([*args, "--licenses", str(given)]) == 2 and not (tmp_path / "x").exists() and "observation" in capsys.readouterr().err
+    given.write_text(json.dumps(full))
+    rows = labels.rows
+
+    def withdrawn(*a):
+        given.write_text("{}")
+        return rows(*a)
+
+    monkeypatch.setattr(labels, "rows", withdrawn)
+    assert main([*args, "--licenses", str(given)]) == 2 and not (tmp_path / "x").exists()
+    monkeypatch.setattr(labels, "rows", rows)
+    given.write_text(json.dumps(full))
+    assert main([*args, "--licenses", str(given)]) == 3  # 正式规则映射未获批准，只有全集，没有特征
+    assert json.loads((tmp_path / "x/dataset/manifest.json").read_text())["manifest"]["universe_sources"] == ["contract"]
+
+
+def test_exit_codes(written, root, tmp_path):
+    out, args = written
+    assert main([*args, "--out", str(out / "a")]) == 2
+    empty = {**synthetic.config(), "data_until": "2030-02-20T00:00:00Z"}
+    (tmp_path / "study.json").write_text(json.dumps(empty))
+    args = [str(tmp_path / "study.json") if x.endswith("study.json") else x for x in args]
+    assert main([*args, "--out", str(tmp_path / "x")]) == 3 and not (tmp_path / "x").exists()
+
+
+def test_features_never_load_labels_and_the_other_commands_need_no_parquet():
+    code = "import sys; import {}; print(sorted({{'kqr.data.hindsight', 'kqr.data.vault', 'kqr.weather.labels', 'pyarrow'}} & sys.modules.keys()))"
+    for name in ("kqr.weather.slices", "kqr.weather.__main__"):
+        done = subprocess.run([sys.executable, "-c", code.format(name)], capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": str(Path(slices.__file__).parents[2])})
+        assert done.stdout.strip() == "[]", name
