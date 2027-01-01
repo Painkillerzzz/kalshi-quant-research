@@ -73,7 +73,7 @@ class Kind(StrEnum):
     MARKET_OPEN = "market_open"
     MARKET_HALT = "market_halt"
     MARKET_CLOSE = "market_close"
-    MARKET_RULES = "market_rules"  # 该市场的规则（如收盘时刻）自此改变；内容由撮合按时刻查询，事件只负责叫醒它
+    MARKET_RULES = "market_rules"  # 该市场的规则（如收盘时刻）自此改变；内容由撮合按时刻查询，事件只负责叫醒它，所以事件的最早时刻不得早于规则改变
     # 三个结算时刻分开；这四类只交给账户，不进入策略的可见状态
     RESULT = "result"
     FUNDS_AVAILABLE = "funds_available"
