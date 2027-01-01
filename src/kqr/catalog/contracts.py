@@ -19,9 +19,6 @@ from kqr.core.visibility import Answer, Fact, FactTable, _instant
 SERIES_PAGE = re.compile(r"/series/(?!fee_changes$)([A-Za-z0-9_.-]+)")
 STRIKES = {"greater": (True, False), "greater_or_equal": (True, False), "less": (False, True), "less_or_equal": (False, True), "between": (True, True)}
 TIMES = ("open_time", "close_time", "latest_expiration_time")
-FIELDS = (*TIMES, "can_close_early", "price_ranges", "strike_type", "floor_strike", "cap_strike", "event_ticker", "market_type", "exchange_index", "settlement_timer_seconds",
-          "rules_primary", "rules_secondary", "early_close_condition")  # 列入时间线的来源字段  # fmt: skip
-NEEDED = {"can_close_early": bool, "event_ticker": str, "market_type": str, "exchange_index": int, "settlement_timer_seconds": int}
 COUNT_STEP_E2 = 1  # 协议数量精度为 0.01 张，来源没有逐市场字段
 
 
@@ -52,6 +49,7 @@ class _Claim:
     fields: dict | None
     known_at_ns: int
     evidence_id: str
+    against: tuple[str, ...] = ()  # 争议的另一方
 
 
 @dataclass
@@ -276,7 +274,7 @@ class ContractTable:
     def _void(self, rec: dict, env: str, ticker: str, first_ref: str, span: tuple[int, int] | None) -> None:
         """双方都不作证，改记一段各字段都未知的争议。"""
         self._claims.get((env, ticker), {}).pop(first_ref, None)
-        self._claim(env, ticker, _Claim(span, None, rec["received_at_ns"], rec["raw_ref"]))
+        self._claim(env, ticker, _Claim(span, None, rec["received_at_ns"], rec["raw_ref"], (first_ref,)))
 
     def _distrust(self, rec: dict, env: str, ticker: str, first_ref: str, until: int) -> None:
         """双方都不能作证。从看到矛盾起停用；尚无目录页时先记下，免得随后到达的旧页被当真。"""
@@ -398,45 +396,38 @@ def _precision(text: str) -> int:
     return 10 ** (9 - len(m[1])) if m else 10**9
 
 
-def _value(name: str, raw) -> tuple[object, str | None]:
-    """（规范化的值, 原因）。写法不同而含义相同的算同一个值；读不出的不沿用旧值。"""
-    try:
-        if name in TIMES:
-            return utc_ns(raw), None
-        if name == "price_ranges":
-            return _grid(raw), None
-        if type(raw) is not NEEDED.get(name, type(raw)) or raw == "" and name in NEEDED or name == "strike_type" and raw and raw not in STRIKES:
-            return None, "unsupported"
-        return (plain(raw) if name in ("floor_strike", "cap_strike") else raw), None
-    except (DefinitionInvalid, TypeError, ValueError):
-        return None, "unsupported"
-
-
 def _timeline(name: str, claims: tuple[_Claim, ...]) -> list[RuleChange]:
     """先把时刻范围相交的证据并成一组：组内取值不一则先后不可证，记为争议。再把相邻同值的组并成一段。"""
     said = sorted(((c, _value(name, c.fields[name]) if c.fields is not None else (None, "conflict")) for c in claims if c.fields is None or name in c.fields),
                   key=lambda x: (x[0].span or (0, 0), x[0].known_at_ns, x[0].evidence_id))  # fmt: skip
-    groups: list[list] = []  # [范围终点, 最晚起点, 取值, 首个证据]
+    groups: list[list] = []  # [范围终点, 最晚起点, 取值, 首个证据, 全部证据]
     for c, value in said:
         if c.span is None:
             continue
         if groups and c.span[0] < groups[-1][0]:
             g = groups[-1]
+            g[4] += [*c.against, c.evidence_id]
             g[:3] = max(g[0], c.span[1]), c.span[0], value if _same(value, g[2]) else (None, "conflict")
         else:
-            groups.append([c.span[1], c.span[0], value, c])
+            groups.append([c.span[1], c.span[0], value, c, [*c.against, c.evidence_id]])
     out, last, label = [], None, f"{name}_ns" if name in TIMES else name  # 与 ContractDefinition 同名
     undated = [(c, v) for c, v in said if c.span is None]
-    if odd := next((c for c, v in undated if v[1] == "conflict" or not all(_same(v, g[2]) for g in groups) or not groups), None):
-        out.append(RuleChange(label, None, "undated", None, None, None, odd.known_at_ns, odd.evidence_id))
+    if odd := [c for c, v in undated if v[1] == "conflict" or not all(_same(v, g[2]) for g in groups) or not groups]:
+        out.append(RuleChange(label, None, "undated", None, None, None, odd[0].known_at_ns, odd[0].evidence_id, _others(odd[0], [r for c in odd for r in (*c.against, c.evidence_id)])))
     for g in groups:
         (value, reason), first = g[2], g[3]
         if last is None or not _same(g[2], last[2]):
             after = last[1] if last and last[2][1] != "conflict" else None
             placed = reason != "conflict"
-            out.append(RuleChange(label, value, reason, after, first.span[0] if placed else None, first.span[1] - first.span[0] if placed else None, first.known_at_ns, first.evidence_id))
+            out.append(RuleChange(label, value, reason, after, first.span[0] if placed else None, first.span[1] - first.span[0] if placed else None, first.known_at_ns, first.evidence_id, () if placed else _others(first, g[4])))
+        elif reason == "conflict":
+            out[-1] = replace(out[-1], related_evidence=(*out[-1].related_evidence, *g[4]))
         last = g
     return out
+
+
+def _others(first: _Claim, refs: list[str]) -> tuple[str, ...]:
+    return tuple(r for r in dict.fromkeys(refs) if r != first.evidence_id)
 
 
 def _same(a: tuple, b: tuple) -> bool:
@@ -471,6 +462,53 @@ def _grid(ranges) -> tuple[PriceRange, ...]:
     if not out or edges[-1] != 10_000 or any(r.start_e4 != a or r.step_e4 <= 0 or r.end_e4 <= a or (r.end_e4 - a) % r.step_e4 for r, a in zip(out, edges)):
         raise DefinitionInvalid("价格网格不连续或不整除")
     return out
+
+
+def _need(ok):
+    """必需字段：缺失、为 null 或不合规都读不出。"""
+
+    def read(raw):
+        if not ok(raw):
+            raise DefinitionInvalid("取值不合规")
+        return raw
+
+    return read
+
+
+def _may_omit(read):
+    """官方接口把空值省去不写（x-omitempty）的字段：缺失与 null 都是合法空值。"""
+    return lambda raw: None if raw is None else read(raw)
+
+
+def _optional_text(raw) -> str | None:
+    return _need(lambda v: type(v) is str)(raw) or None
+
+
+_COUNT = _need(lambda v: type(v) is int and v >= 0)
+# 列入时间线的来源字段 → 读法。写法不同而含义相同的得到同一个值；不合规的报错，由调用方记为 unsupported
+FIELDS = {
+    **dict.fromkeys(TIMES, utc_ns),
+    "price_ranges": _grid,
+    "can_close_early": _need(lambda v: type(v) is bool),
+    "strike_type": _may_omit(lambda v: _need(lambda x: x is None or x in STRIKES)(_optional_text(v))),
+    "floor_strike": plain,
+    "cap_strike": plain,
+    "event_ticker": _need(lambda v: type(v) is str and v != ""),
+    "market_type": _need(lambda v: type(v) is str and v in ("binary", "scalar")),
+    "exchange_index": _COUNT,
+    "settlement_timer_seconds": _COUNT,
+    "rules_primary": _need(lambda v: type(v) is str and v != ""),
+    "rules_secondary": _need(lambda v: type(v) is str),
+    "early_close_condition": _may_omit(_optional_text),
+}
+
+
+def _value(name: str, raw) -> tuple[object, str | None]:
+    """（规范化的值, 原因）。读不出的不沿用旧值，也不冒充空值。"""
+    try:
+        return FIELDS[name](raw), None
+    except (DefinitionInvalid, TypeError, ValueError):
+        return None, "unsupported"
 
 
 def _agree(a: Approval, t: Template) -> None:

@@ -159,7 +159,9 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 - 迟到而未用于当前定义的帧与目录页同样列入，来源不同的字段互不影响。
 - `conflict`：两个不同取值的时刻范围相交，先后不可证；或同一帧键、同一更新时刻的目录页内容不同，双方作废，该市场各字段从较早一方起都未知。直到下一段的 `by_ns` 都不得沿用旧值。
 - `undated`：出现过没有来源时刻的不同取值，不以收到时刻代替；该字段不可认证。
-- `unsupported`：来源给出的值读不出或类型不符。
+- `unsupported`：来源给出的值读不出或类型不符，包括必需字段缺失或为 `null`。各字段的读法逐一列在 `contracts.py` 的 `FIELDS`。
+- `value` 与 `reason` 同为空是合法空值，只见于 `strike_type`、`floor_strike`、`cap_strike`、`early_close_condition`：官方接口把它们的空值省去不写，缺字段与 `null` 同义。
+- `conflict` 的 `evidence_id` 与 `related_evidence` 合起来是所涉的全部证据。
 - 帧的发出时刻与变更在交易所真正生效之间的间隔没有实测。
 
 ## 7. 费率版本
