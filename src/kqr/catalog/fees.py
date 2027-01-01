@@ -141,7 +141,7 @@ class FeeTable:
         self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
         self._paged: dict[tuple, tuple[int, str]] = {}  # (环境, 层, 事件) → 最近一次事件页的（收到时刻, 证据）
         self._latest: dict[tuple, list[_Glimpse]] = {}  # (环境, 事件) → 不能证明已被取代的全部证据。彼此先后不明
-        self._pages: dict[tuple, list[tuple[int, _Statement]]] = {}  # (环境, 层, 系列) → 各系列页的（请求时刻, 内容）
+        self._pages: dict[tuple, list[tuple[int | None, _Statement]]] = {}  # (环境, 层, 系列) → 各系列页的（请求时刻, 内容）
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
         self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
         rows, frames = [], {}
@@ -204,11 +204,10 @@ class FeeTable:
             fee = _fee(series, "fee_type", "fee_multiplier", nullable=False)
             key, page = (env, "series", ticker), _Statement(now, fee, now, ref)
             pages = self._pages.setdefault(key, [])
-            begun = now - CLOCK_GRACE_NS if asked is None else asked  # 没有请求时刻的，按最早可能算
-            if self._shows_new(key, begun, page, pages[-1][1].since_ns if pages else None):
+            if self._shows_new(key, asked, page, pages[-1][1].since_ns if pages else None):
                 self._seen.setdefault(key, []).append(page)
                 self._record(*key, now)
-            pages.append((begun, page))
+            pages.append((asked, page))
             self._mark(env, "series_page", ticker, now)
 
     def _push(self, rec: dict, msg: dict) -> None:
@@ -379,17 +378,18 @@ class FeeTable:
         """系列排期一有变动，就从头重放全部系列页，结果只取决于收到了什么，与排期先到后到无关。"""
         self._seen[key] = seen = []
         pages = self._pages.get(key, [])
-        for n, (begun, page) in enumerate(pages):
-            if self._shows_new(key, begun, page, pages[n - 1][1].since_ns if n else None):
+        for n, (asked, page) in enumerate(pages):
+            if self._shows_new(key, asked, page, pages[n - 1][1].since_ns if n else None):
                 seen.append(page)
 
-    def _shows_new(self, key: tuple, begun: int, page: _Statement, last: int | None) -> bool:
-        """系列页是否证明了新的取值。分不清先后的不采用，等下一轮。last 为前一页的收到时刻。"""
+    def _shows_new(self, key: tuple, asked: int | None, page: _Statement, last: int | None) -> bool:
+        """系列页是否证明了新的取值。分不清先后的不采用，等下一轮。last 为前一页的收到时刻。没有请求时刻的按最早可能算，与前一页则按收到次序。"""
         known, now = self._current(key), page.since_ns
         if known and _at(known, now)[0] == page.fee:
             return False
-        if last is not None and begun < last:  # 两次请求重叠
+        if last is not None and asked is not None and asked < last:  # 两次请求重叠
             return False
+        begun = now - CLOCK_GRACE_NS if asked is None else asked
         if any(begun - CLOCK_GRACE_NS <= s.since_ns <= now and _at(known, s.since_ns - 1)[0] == page.fee for s in known):  # 变更刚生效，页面仍是旧值。按请求时刻，返回得慢不影响
             return False
         return not any(begun <= s.since_ns <= now for s in self._scheduled(key))  # 在途期间有排期到期
