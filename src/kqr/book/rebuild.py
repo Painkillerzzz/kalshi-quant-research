@@ -12,7 +12,7 @@ from dataclasses import replace
 from kqr.core.canonical import digest, fixed, loads
 from kqr.standard.continuity import LATE_MS, Continuity, _frame_key, judge_frames, ordered, whole
 from kqr.standard.quality import _overlay, _replay, _same_subscription, _survey, interruptions, timely
-from kqr.standard.relay import RELAYED, Determinations
+from kqr.standard.relay import RELAYED, Determinations, frame_key
 from kqr.standard.trades import _from_record, merge_trades
 
 Row = tuple[str, dict]  # (表名, 行)
@@ -301,10 +301,11 @@ def book_rows(source) -> Iterator[Row]:
             except ValueError:
                 continue
             if gone := [m for state, m in facts.read(rec, msg) if state == "withdrawn"]:  # 不等录制端的撤回：它可能没来得及写下
-                yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "sequence_conflict", "origin": "book"}
+                key = frame_key(msg)
+                yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "unnumbered_determination" if key[0] is None else "sequence_conflict", "origin": "book"}
                 for x in lanes.values():
                     for m in gone:
-                        x.withdraw(m, (c, msg["sid"], msg["seq"]), rec)
+                        x.withdraw(m, (c, *key), rec)
                     yield from states(x, rec, None)
             continue
         if rec["kind"] == "ws_event" and rec.get("event") == RELAYED and rec["state"] == "said" and not facts.proves(rec):

@@ -277,6 +277,84 @@ def test_a_sound_relay_and_recordings_without_relays_report_nothing(tmp_path):
     assert "unproven_relays" not in report and set(last_states(tables).values()) == SHUT
 
 
+GONE = object()
+BAD_KEYS = [(part, value) for part in ("sid", "seq") for value in (GONE, None, 0, -1, True, "7")]
+
+
+def unnumbered(part, value, event="determined"):
+    msg = {**json.loads(life(M, 7, event)), part: value}
+    return json.dumps({k: v for k, v in msg.items() if v is not GONE})
+
+
+@pytest.mark.parametrize("backup", [False, True], ids=["没有另一份", "另一份有效"])
+@pytest.mark.parametrize("route", ["转记", "各路直收"])
+@pytest.mark.parametrize("event", ["determined", "settled"])
+@pytest.mark.parametrize(("part", "value"), BAD_KEYS, ids=lambda x: "缺" if x is GONE else repr(x))
+def test_g1_life_151_03_a_determination_without_a_valid_key_never_proves_a_close(tmp_path, part, value, event, route, backup):
+    """两路都已收到空簿。转记与原帧一起缺键也不算；之后另一份有效的判定只从获知时起生效。"""
+    tape, raw = started(), unnumbered(part, value, event)
+    if route == "转记":
+        at, told = tape.frame(4, "f1", raw), value if type(value) is int else None
+        for c in ("c1", "c2"):
+            tape.relay(5, at, conn=c, **{part: told})
+    else:
+        for c in ("c1", "c2"):
+            tape.frame(5, c, raw)
+    for c in ("c1", "c2"):
+        tape.frame(6, c, book(6, 2, []))
+    before = len(tape.rows)
+    if backup:
+        proof = tape.frame(9, "f2", life(M, 3))
+        for c in ("c1", "c2"):
+            tape.relay(9, proof, conn=c, connection_instance_id="f2", seq=3)
+    report, tables, rows = rebuilt(tmp_path, tape)
+    shut = [(s["start_ns"] // 10**9, s["cause"]) for s in report["markets"][M]["intervals"] if s["state"] == "not_open"]
+    assert shut == ([(9, "book_closed")] if backup else [])
+    assert set(last_states(tables).values()) == (SHUT if backup else OPEN)
+    early = list(book_rows(timeline(rows[:before], [])))
+    assert tables[: len(early)] == early and set(last_states(early).values()) == OPEN
+    assert set(report.get("unproven_relays", {}).values()) == ({"origin_unnumbered"} if route == "转记" else set())
+    why = [r["reason"] for t, r in tables if t == "quarantine"]
+    plain = value in (GONE, None) or type(value) is int
+    assert sorted(why) == (["relay_unproven"] * 2 + ["unnumbered_determination"] if route == "转记" else ["unnumbered_determination" if plain else "unreadable_frame"] * 2)
+
+
+@pytest.mark.parametrize("first", ["有效在前", "缺键在前"])
+def test_g1_life_151_03_a_bad_frame_does_not_void_a_valid_determination(tmp_path, first):
+    tape = started()
+    steps = [life(M, 7), unnumbered("seq", GONE)]
+    for raw in steps if first == "有效在前" else steps[::-1]:
+        for c in ("c1", "c2"):
+            tape.frame(5, c, raw)
+    for c in ("c1", "c2"):
+        tape.frame(6, c, book(6, 2, []))
+    report, tables, _ = rebuilt(tmp_path, tape)
+    assert report["markets"][M]["intervals"][-1]["cause"] == "book_closed" and set(last_states(tables).values()) == SHUT
+
+
+@pytest.mark.parametrize(("part", "value"), [*BAD_KEYS, ("sid", [1])], ids=lambda x: "缺" if x is GONE else repr(x))
+def test_g1_life_151_03_the_recorder_never_vouches_for_an_unnumbered_determination(tmp_path, keys, part, value):  # noqa: F811
+    """录制端记为 withdrawn，盘口不记收盘；随后有效的判定照常生效。"""
+    ex = Exchange()
+    ex.list(("SYNB-1", [M], -60, 600))
+
+    async def steps(live):
+        await until(lambda: len(ex.feeds) == 1 and [r.covers(M) for r in live._recorders.values()] == [True])
+        (lane,) = live._recorders.values()
+        await ex.books[0].send(empty(M, 10**6))
+        await until(lambda: lane.state.markets[M].empty_since is not None)
+        await ex.feeds[0].send(unnumbered(part, value))
+        await until(lambda: lane.state.markets[M].uncertain)
+        assert closed(live, M) == [False] and not lane.state.markets[M].determined_by
+        await ex.feeds[0].send(life(M, 8))
+        await until(lambda: closed(live, M) == [True])
+
+    root = live_run(tmp_path, keys, ex, steps, copies=1)
+    told = of(root, "ws_event", "lifecycle_relayed")
+    assert [(r["state"], r["origin"]["sid"], r["origin"]["seq"]) for r in told] == [("withdrawn", None, None), ("said", 2, 8)]
+    assert len(of(root, "ws_open")) == 1
+
+
 @pytest.mark.parametrize("answer", ["拒绝", "不答", "断开"])
 def test_a_failing_feed_leaves_the_books_alone(tmp_path, keys, answer, capsys):  # noqa: F811
     ex = Exchange()

@@ -26,7 +26,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
 from kqr.standard.continuity import Continuity, loads, whole
-from kqr.standard.relay import LIFECYCLE, RELAYED, Determinations
+from kqr.standard.relay import LIFECYCLE, RELAYED, Determinations, frame_key
 
 
 class _NoRedirect(connect):
@@ -485,8 +485,9 @@ class LifecycleFeed(Recorder):
             raise _EndSession(f"subscribe_rejected_{code if whole(code) else 'unreadable'}", stop=not self._recovered and whole(code) and code not in TRANSIENT)
 
     def _heard(self, msg: dict, rec: dict) -> None:
+        sid, seq = frame_key(msg)
         for state, market in self._facts.read(rec, msg):
-            origin = {"connection_instance_id": rec["connection_instance_id"], "sid": msg.get("sid"), "seq": msg.get("seq"), "ingest_seq": rec["ingest_seq"]}
+            origin = {"connection_instance_id": rec["connection_instance_id"], "sid": sid, "seq": seq, "ingest_seq": rec["ingest_seq"]}
             self._tell({"market_ticker": market, "state": state, "origin": origin})
 
 

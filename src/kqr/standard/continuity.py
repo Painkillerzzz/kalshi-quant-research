@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from kqr.core.canonical import fixed, loads
-from kqr.standard.relay import DETERMINATIONS, LIFECYCLE, RELAYED, Audit, pointed
+from kqr.standard.relay import DETERMINATIONS, LIFECYCLE, RELAYED, Audit, frame_key, pointed
 
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
@@ -524,10 +524,19 @@ class Continuity:
     def _lifecycle(self, rec: dict, msg: dict, body: dict) -> None:
         name = body.get("market_ticker")
         m = self.markets.get(name) if isinstance(name, str) else None
-        if not all(x is None or whole(x) for x in (msg.get("sid"), msg.get("seq"))):
-            return self._isolate(rec, "unreadable_frame")
-        if m and body.get("event_type") in DETERMINATIONS:
-            self._determined(m, (self.current, msg.get("sid"), msg.get("seq")), rec)
+        key, readable = frame_key(msg), all(x is None or whole(x) for x in (msg.get("sid"), msg.get("seq")))
+        if not readable:
+            self._isolate(rec, "unreadable_frame")
+        if body.get("event_type") not in DETERMINATIONS:
+            return
+        if key[0] is not None:
+            if m:
+                self._determined(m, (self.current, *key), rec)
+            return
+        if readable:
+            self._isolate(rec, "unnumbered_determination")
+        if m:  # 无法判重，不能证明收盘；别的有效判定不受影响
+            self._doubt(name, (self.current, *key), rec)
 
     def _determined(self, m: _Market, key: tuple, rec: dict) -> None:
         m.determined_by.add(key)
@@ -542,7 +551,7 @@ class Continuity:
         """
         name = rec["market_ticker"]
         key = pointed(rec["origin"], name)[:3]
-        unproven = rec["state"] == "unproven" or rec["state"] == "said" and self.conflicted is not None and rec["raw_ref"] in self.conflicted
+        unproven = rec["state"] == "unproven" or rec["state"] == "said" and (frame_key(rec["origin"])[0] is None or self.conflicted is not None and rec["raw_ref"] in self.conflicted)
         if unproven:
             self._isolate(rec, "relay_unproven")
         if unproven or rec["state"] == "withdrawn":

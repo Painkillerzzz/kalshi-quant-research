@@ -12,19 +12,24 @@ DETERMINATIONS = ("determined", "settled")  # 说明市场已有结论的生命�
 RELAYED = "lifecycle_relayed"
 
 
-def _whole(x) -> bool:
-    return type(x) is int
+def frame_key(msg: dict) -> tuple[int | None, int | None]:
+    """帧的 (sid, seq)。官方规定两者都是不小于 1 的整数，缺一、越界或类型不对即为 (None, None)。布尔值不算整数。"""
+    key = msg.get("sid"), msg.get("seq")
+    return key if all(type(x) is int and x >= 1 for x in key) else (None, None)
 
 
 def claim(rec: dict, msg: object) -> tuple | None:
-    """一条原帧所作的判定：(连接, sid, seq, 市场)。不是判定，或键的形状不合格，为空。sid 与 seq 可以没有。"""
+    """一条原帧所作的判定：(连接, sid, seq, 市场)。不是判定为空。
+
+    没有合格的键时 sid 与 seq 为空：无法判重，也就无从得知有没有矛盾，这种判定一律不能证明收盘。录制、当时的盘口与事后重算都用这一条。
+    """
     body = msg.get("msg") if isinstance(msg, dict) and msg.get("type") == LIFECYCLE else None
     if not isinstance(body, dict) or body.get("event_type") not in DETERMINATIONS:
         return None
-    market, sid, seq = body.get("market_ticker"), msg.get("sid"), msg.get("seq")
-    if not isinstance(market, str) or not market.strip() or not all(x is None or _whole(x) for x in (sid, seq)):
+    market = body.get("market_ticker")
+    if not isinstance(market, str) or not market.strip():
         return None
-    return rec["connection_instance_id"], sid, seq, market
+    return rec["connection_instance_id"], *frame_key(msg), market
 
 
 def claim_in(rec: dict) -> tuple | None:
@@ -48,6 +53,7 @@ class Determinations:
     同一 (连接, sid) 的序号递增，超过此前最大值的帧不可能与更早的同键，因此不必记住全部的键，只记住有用的判定与最大序号。
     序号没有增长的帧，不论什么消息类型：与记住的判定逐字相同是重送，不起作用；内容不同则双方都不能作证；
     记不得同键的前一帧时无从核对，这一帧也不能作证。因此没有会因容量而失效的缓存。
+    没有合格键的判定同样不能作证，也不影响别的判定。
     """
 
     def __init__(self, keep: Callable[[str], bool] = lambda market: True):
@@ -60,21 +66,22 @@ class Determinations:
         """[(said 或 withdrawn, 市场)]"""
         if not isinstance(msg, dict):
             return []
-        said, sid, seq = claim(rec, msg), msg.get("sid"), msg.get("seq")
+        said, (sid, seq) = claim(rec, msg), frame_key(msg)
         market = said[3] if said and self._keep(said[3]) else None
-        if _whole(sid) and _whole(seq):
-            stream = rec["connection_instance_id"], sid
-            key = *stream, seq
-            if stream in self._highest and seq <= self._highest[stream]:
-                first = self._kept.get(key)
-                if first and first[0] == rec["raw_sha256"]:
-                    return []
-                if first:
-                    self._standing.pop(first[2], None)
-                return [("withdrawn", m) for m in sorted({market, first[1] if first else None} - {None})]
-            self._highest[stream] = seq
-            if market:
-                self._kept[key] = rec["raw_sha256"], market, rec["ingest_seq"]
+        if sid is None:
+            return [("withdrawn", market)] if market else []
+        stream = rec["connection_instance_id"], sid
+        key = *stream, seq
+        if stream in self._highest and seq <= self._highest[stream]:
+            first = self._kept.get(key)
+            if first and first[0] == rec["raw_sha256"]:
+                return []
+            if first:
+                self._standing.pop(first[2], None)
+            return [("withdrawn", m) for m in sorted({market, first[1] if first else None} - {None})]
+        self._highest[stream] = seq
+        if market:
+            self._kept[key] = rec["raw_sha256"], market, rec["ingest_seq"]
         if market is None:
             return []
         self._standing[rec["ingest_seq"]] = said
@@ -114,6 +121,8 @@ class Audit:
             said, ref = self._claims.get(at, (None, None))
             if said is None or at >= r["ingest_seq"]:
                 out[r["raw_ref"]] = "origin_missing"
+            elif said[1] is None:
+                out[r["raw_ref"]] = "origin_unnumbered"
             elif said != pointed(r["origin"], r["market_ticker"]):
                 out[r["raw_ref"]] = "origin_mismatch"
             elif ref in conflicts:
