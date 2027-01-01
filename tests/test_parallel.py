@@ -37,7 +37,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         put("ws_open", conn, book_command_id=1, subscription={"market_tickers": markets, "use_yes_price": rng.random() < 0.5}, **identity)
         if lane in live:
             old.append(live[lane])
-        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": [], "timed": rng.random() < 0.8}
+        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": [], "timed": rng.random() < 0.6}
         put("ws_frame", conn, raw=json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
         for m in markets:
             book(live[lane], m)
