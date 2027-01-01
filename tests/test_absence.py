@@ -288,3 +288,14 @@ def test_a_throttled_capture_stops_and_proves_nothing(tmp_path, after, monkeypat
     assert code == 1 and len(hits) == (1 if after == "3600" else 5)
     proven, problems = judge(SegmentReader(tmp_path).records())
     assert not proven and problems
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "0"}])
+def test_a_retry_waits_by_backoff_not_by_the_pause(tmp_path, headers, monkeypatch):
+    """两秒的间隔只加在每次查询之前；限流而没有给出等待时间时，首次重试另等 0.25 至 0.5 秒。"""
+    waits, pauses, ex = [], [], Exchange()
+    monkeypatch.setattr(absence, "time", type("T", (), {"sleep": staticmethod(pauses.append)}))
+    real = ReadClient._delay
+    monkeypatch.setattr(ReadClient, "_delay", lambda self, *a: waits.append(real(self, *a)) or 0)
+    code, asked = command(tmp_path, lambda path, params, n: (429, headers, {}) if n == 1 else ex(path, params, n))
+    assert code == 0 and len(waits) == 1 and 0.25 <= waits[0] <= 0.5 and pauses == [2] * (asked - 1)

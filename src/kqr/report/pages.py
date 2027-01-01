@@ -298,7 +298,7 @@ def account(data: dict) -> dict[str, str]:
         series = [(r["at_ns"], r["cash_available_e6"] + r["cash_reserved_e6"], r["equity_low_e6"], r["equity_high_e6"]) for r in ordered]
         listing = table(["时刻", "可用现金", "预留", "权益下界", "权益上界"], [[book.link(("equity", str(r["at_ns"])), when(r["at_ns"])), *(scaled(r[k], 6) for k in ("cash_available_e6", "cash_reserved_e6", "equity_low_e6", "equity_high_e6"))] for r in ordered], (1, 2, 3, 4))
         body += section("权益与现金", equity(series), f"<details><summary>数据表</summary>{listing}</details>")
-    body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
+    body += section("认证条件", table(["未满足的条件"], [[e(x)] for x in data["certification_issues"]]) if data["certification_issues"] else '<p class="note">账本没有列出未满足的条件。</p>', note="主要由账本给出，例如账户舍入精度未核实、费率仅为情景、订单没有终态。")
     mark = {"pass": ("good", "通过"), "fail": ("critical", "未通过")}
     body += section("对账", table(["检查", "结果", "说明"], [[e(c["name"]), f'<span style="color:var(--{mark[c["status"]][0]})">{SEVERITY[mark[c["status"]][0]][1]}</span> {mark[c["status"]][1]}', e(c["detail"])] for c in a["checks"]]))
     return _finish(book, title, data["environment"], _run(data), body)
