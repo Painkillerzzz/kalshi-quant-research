@@ -1,13 +1,16 @@
 # 共享数据入口
 
-行情、天气与赛事三个数据域用同一组类型给出样本、特征、预测与标签。统计模型、表格模型、深度模型和只读工具读同一份切片，任何一方都不必经过其他几方。类型只用标准库，不依赖模型框架、大模型 SDK、网络或密钥。
+行情、天气与赛事三个数据域用同一组类型给出样本、特征、预测与标签。统计模型、表格模型、深度模型和只读工具读同一份切片，任何一方都不必经过其他几方。类型只用标准库，读写另需 `pyarrow`，都不依赖模型框架、大模型 SDK、网络或密钥。
 
-现状：本文对应的是类型与接口，读写实现与三个域的样本另行提交。全部只用合成数据验证，不声明阶段验收。
+现状：全部只用合成数据验证，不声明阶段验收。各域正式的特征构建由相应研究线提供，`kqr.data.synthetic` 只演示形状与常见缺失。
 
 | 内容 | 位置 | 谁可以读 |
 |---|---|---|
 | 样本键、样本全集、特征清单、决策切片、预测记录、读取接口 | [`kqr.data.types`](../src/kqr/data/types.py) | 全部 |
 | 来源的许可与实有量、快照标识 | [`kqr.data.manifest`](../src/kqr/data/manifest.py) | 全部 |
+| 决策视图与切片构建 | [`kqr.data.view`](../src/kqr/data/view.py) | 全部 |
+| 数据集读写（Parquet） | [`kqr.data.store`](../src/kqr/data/store.py) | 全部 |
+| 标签的存取 | [`kqr.data.vault`](../src/kqr/data/vault.py) | 只限切分、训练与评分 |
 | 结算标签、数值目标、事后质量认证 | [`kqr.data.hindsight`](../src/kqr/data/hindsight.py) | 只限切分、训练与评分 |
 
 ## 1. 样本键
@@ -98,3 +101,60 @@
 ## 7. 许可
 
 六种用途（采集、留存、本地使用、训练、发往外部模型、再分发）分别登记，未知按不准许处理，准许一种不推出另一种。特征清单逐项写明来源，由此查得一列能否用于某种用途。汇总、脱敏或改写不改变来源的限制。
+
+`Dataset(root, use=用途, licenses=现行登记)` 在每次读取时按用途重新核对所取各列的来源，不准许即报错；`allowed()` 列出可读的列。不给 `licenses` 时用写入当时的登记，许可之后可能变化，正式使用须给出。
+
+## 8. 接入一个数据域
+
+研究线只写两样东西：样本全集的列法，和一个 `Extractor`（特征清单加 `extract(row, view)`）。取数只经 `DecisionView`，它已绑定决策时刻，问不到更晚的内容。批量构建、逐时点查询与回放用同一段代码，因此同样的可见输入给出同样的切片。
+
+```python
+slices = build(universe, open_inputs, manifest.snapshot_id, jobs=4)
+write(root, manifest, extractor.features, universe, slices)
+Dataset(root).get(sample_id)
+```
+
+- `open_inputs` 返回特征构建与各类数据源，每个进程各打开一次。数据源按实体第二项分派，满足 `FactTable` 的两个查询即可。
+- 没有可见时间证据的历史回补用 `Assumed` 包装，假定延迟写进清单的 `config`，特征清单相应各列登记为 V3，切片标为 `exploratory`。
+- `stamp_of` 由查询答案得到证据标记，`merged` 合并多项证据。
+
+## 9. 存储
+
+```text
+dataset/manifest.json                          清单、特征清单、各文件摘要、内容摘要
+dataset/universe/part-0.parquet                样本全集
+dataset/features/from=<起点>/part-0.parquet    每样本一行，每项特征一列取值、一列出处（列名加 #）
+dataset/sequences/<序列>/from=<起点>/…         每样本一行，每个通道一列取值、一列缺失原因（列名加 #）
+labels/                                        标签与数值目标，另行授权
+```
+
+- 默认按 UTC 日分区。写完才改名到位，不覆盖已有目录；打开时核对全部文件摘要。
+- 训练侧可以直接读取值列。序列的取值列长度为步数乘各轴长度之积，重排为 `[步, *axes]` 即可。
+- 多个进程同时写同一目录时恰有一份写成，其余报已存在。
+- `write_predictions` 写出预测表，逐行对照完整切片核对归属，一行不符则整份不写。
+- `slices` 逐批读取，可按时间、实体、样本键、列与确定性分片筛选。
+
+### 事后质量认证
+
+`kqr.data.audit.audit` 重走一遍特征构建，核对每个样本实际查过的每个盘口时刻（含回看的各步），写成 `AuditRow`；`audited` 汇总。
+
+- 当时所用的那一路须事后仍有效。另一路有效不能替它作证，记为 `used_lane_not_certified`。
+- 录制时钟回拨、收到偏晚、接收停顿的时段一律不算有效，判定口径见 [数据契约](data-contracts.md)。
+- 认证不改写切片，不作特征，不剔除样本。分母是样本全集，没有认证的单列。
+
+## 10. 命令
+
+```text
+python -m kqr.data synthetic btc15m --out <目录>    另有 weather_high、nba_game
+python -m kqr.data report <目录>/dataset
+python -m kqr.data compare <甲>/dataset <乙>/dataset   内容不同时退出码为 1
+```
+
+断网、没有密钥、没有安装大模型 SDK 与训练框架时可用，由测试核对。
+
+## 11. 已知限制
+
+- `audits` 目前只认证盘口。指数、天气与合约等来源没有认证行，同一台机器的时钟回拨也影响它们的可见时刻，汇总时按未认证处理。
+- 逐笔没有独立的完整性证明，一律记为 `unproven`。
+- 许可核对在 `Dataset` 里，直接读 Parquet 文件会绕过它；合约条款随切片一并给出，没有单独按用途核对。
+- 全集整份读入内存。
