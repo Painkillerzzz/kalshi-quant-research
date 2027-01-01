@@ -379,11 +379,12 @@ def test_a_weather_part_is_refused_under_another_reading_scope(root, changes):
 # ---- 命令 ----
 
 
-def test_the_code_digest_covers_every_module_the_command_loads():
-    code = "import sys, kqr.weather.__main__, kqr.weather.output as o; print(*[m.__file__ for n, m in sys.modules.items() if n.startswith('kqr') and getattr(m, '__file__', None)], sep='\\n')"
+@pytest.mark.parametrize("modules,parts", [("__main__", output.CODE), ("slices", output.SHARED)])
+def test_the_code_digest_covers_every_module_the_command_loads(modules, parts):
+    code = f"import sys, kqr.weather.{modules}; print(*[m.__file__ for n, m in sys.modules.items() if n.startswith('kqr') and getattr(m, '__file__', None)], sep='\\n')"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}).stdout.split()
     packages = {p for p in loaded if p.endswith("__init__.py") and not Path(p).read_text().strip()}  # 空的包文件不影响结果
-    assert set(loaded) - packages <= {str(p) for p in output.sources()}
+    assert set(loaded) - packages <= {str(p) for p in output.sources(parts)}
 
 
 @pytest.mark.parametrize("name", ["standard/relay.py", "catalog/settlements.py", "models/weather_high/model.py"])
@@ -421,19 +422,49 @@ def test_rebuilding_gives_the_same_bytes_and_later_records_leave_the_tables_alon
     with SegmentStore(made / "grown" / "weather", environment="synthetic") as s:
         s.append({"kind": "schedule_event", "source": "weather", "job": "x", "event": "failed", "reason": "", "received_at_ns": climate_day(STATIONS["KNYC"], date(2030, 4, 1))[0]})
     assert build(made, "c", raw="grown") == 0
-    a, c = (json.loads((made / x / "manifest.json").read_text()) for x in "ac")
-    assert a["tables"] == c["tables"] and a["inputs"] != c["inputs"] and a["code_sha256"] == c["code_sha256"]
+    a, c = (json.loads((made / x / "evaluation/manifest.json").read_text()) for x in "ac")
+    assert a["tables"] == c["tables"] and a["inputs"] != c["inputs"] and content(made / "a/prediction") == content(made / "c/prediction")
 
 
 def test_labels_are_kept_apart_and_tampering_is_noticed(made, tmp_path):
-    shutil.copytree(made / "a", tmp_path / "d")
+    """预测目录单独交出即可读；标签与覆盖报告只能连同配套的评估目录读取。"""
+    shutil.copytree(made / "a/prediction", tmp_path / "d")
     data = output.Dataset(tmp_path / "d")
-    with pytest.raises(sources.InputRejected):
-        data.table("labels")
-    assert len(data.labels()) == 34 and not {"final_value", "result", "final_f"} & {k for t in ("universe", "features", "predictions", "traces") for r in data.table(t) for k in r}
+    for name in ("labels", "coverage"):
+        with pytest.raises(sources.InputRejected):
+            data.table(name)
+    graded = output.Evaluation(made / "a/evaluation", data)
+    assert len(graded.labels()) == 34 and graded.coverage()["gaps"] and not {"final_value", "result", "final_f"} & {k for t in ("universe", "features", "predictions", "traces") for r in data.table(t) for k in r}
     (tmp_path / "d" / "features.jsonl").write_text("")
     with pytest.raises(sources.InputRejected):
         data.table("features")
+    (tmp_path / "d" / "manifest.json").write_text(json.dumps(data.manifest))
+    with pytest.raises(sources.InputRejected, match="不是同一次生成"):
+        output.Evaluation(made / "a/evaluation", output.Dataset(tmp_path / "d"))
+
+
+def test_what_is_learned_after_the_last_decision_reaches_only_the_evaluation_side(root, tmp_path):
+    """最后一次决策之后才到的结算更正与补列市场：预测目录逐字节不变，决策侧的输入标识也不变，评估目录能指出差别。"""
+    first, _ = grow(root, tmp_path / "base", listed=(5, 5, 5), settled=(5, 5), first_day="2030-02-27", last_day="2030-03-03")
+    after, rows = sources.last_decision(first) + H, synthetic.markets("KNYC", GROWN, 0)
+    page = lambda m: {**synthetic._page("/markets", {"markets": [{**m, "updated_time": synthetic._iso(after)}], "cursor": ""}, series_ticker="SYNHIGHNY"), "received_at_ns": after}  # noqa: E731
+    paid = lambda value: page({**rows[2], "status": "finalized", "result": "scalar", "settlement_value_dollars": value, "expiration_value": ""})  # noqa: E731
+    sides = {}
+    for name, extra in (("none", []), ("fine", [paid("0.333333")]), ("scalar", [paid("0.5000")]), ("listed", [page(rows[5])])):
+        shutil.copytree(tmp_path / "base", tmp_path / name / "catalog")
+        if extra:
+            with SegmentStore(tmp_path / name / "catalog", environment="synthetic") as store:
+                for r in extra:
+                    store.append(r)
+        src = load(root / "weather", tmp_path / name / "catalog", first)
+        output.write(tmp_path / name / "out", first, src.inputs, dataset.build(first, src))
+        data = output.Dataset(tmp_path / name / "out/prediction")
+        sides[name] = content(data.root), (src.digests, src.latest_ns), output.Evaluation(tmp_path / name / "out/evaluation", data)
+    gaps = {k: v[2].coverage()["gaps"] for k, v in sides.items()}
+    assert all(v[:2] == sides["none"][:2] for v in sides.values())
+    assert [[g["reason"] for g in gaps[k]["training"]] for k in sides] == [[], ["label_invalid"], ["abnormal_differs"], []]
+    assert [len(gaps[k]["markets"]) for k in sides] == [0, 0, 0, 5]
+    assert sides["fine"][2].labels() != sides["none"][2].labels() != sides["scalar"][2].labels()
 
 
 def test_trace_command_prints_every_step(made, capsys):
@@ -465,7 +496,7 @@ def test_bad_input_leaves_no_output(made, tmp_path, capsys):
 def test_an_empty_result_is_reported_as_insufficient_evidence(made):
     study = {**synthetic.config(), "first_day": "2030-03-20", "last_day": "2030-03-20", "data_until": "2030-03-22T00:00:00Z"}
     assert build(made, "empty", study) == 3
-    assert json.loads((made / "empty" / "manifest.json").read_text())["data_state"]["usable_for_prediction"] == {"forward": 0}
+    assert json.loads((made / "empty/evaluation/manifest.json").read_text())["data_state"]["usable_for_prediction"] == {"forward": 0}
 
 
 def test_real_output_never_lands_in_a_git_tree_or_a_data_directory(tmp_path):

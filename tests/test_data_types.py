@@ -721,3 +721,16 @@ def test_snapshot_id_follows_inputs_and_not_their_order():
     assert replace(m, inputs=m.inputs[::-1], sources=m.sources[::-1]).snapshot_id == m.snapshot_id
     assert replace(m, inputs=m.inputs[:1]).snapshot_id != m.snapshot_id
     assert replace(m, commit="1" * 40).snapshot_id != m.snapshot_id
+
+
+def test_a_stopped_target_is_its_own_revision_and_says_why():
+    """停用与恢复各立一版：停用期间取值为空，恢复同值也能与停用之前分开。"""
+    first = TargetRow("synthetic", ("station_day", "KNYC", "2030-01-07"), "daily_high", 0, "71", "degF", ("a",), "V1", T)
+    stopped = replace(first, revision=1, value_raw=None, reason="label_withdrawn", evidence_ids=("b",), available_at_ns=T + 1)
+    back = replace(first, revision=2, evidence_ids=("c",), available_at_ns=T + 2)
+    assert [known_by([back, first, stopped], T + n) for n in (-1, 0, 1, 2)] == [None, first, stopped, back]
+    for bad in ({"value_raw": None}, {"reason": "x"}, {"value_raw": None, "reason": " "}):
+        with pytest.raises(ValueError):
+            replace(first, **bad)
+    with pytest.raises(ValueError, match="另立修订"):
+        history([first, replace(stopped, revision=0, observation=1)])

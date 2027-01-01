@@ -445,17 +445,24 @@ def _markets(src: Sources, samples: list[Sample], predictions: list[dict]) -> tu
     return [{"layer": k[0], "station": k[1], **{n: row[n] for n in names}} for k, row in sorted(groups.items())], gaps
 
 
+def _period(s: Study) -> tuple[int, int]:
+    bounds = [climate_day(STATIONS[p.station], d) for p in s.places for d in (s.first_day, s.last_day)]
+    return min(b for b, _ in bounds), min(max(e for _, e in bounds), s.data_until_ns)
+
+
+def recorded(s: Study, src: Sources) -> dict:
+    """外部数据的应有与实有。"""
+    judged = [(b.plan.batch, b) for run in sorted(src.batches) for b in src.batches[run]]
+    return weather_coverage(lambda: src.texts, judged, {"environment": s.environment, "config": s.raw["capture"]}, *_period(s))
+
+
 def _coverage(s: Study, src: Sources, samples: list[Sample], out: dict, fits: list[dict], isolated: list[dict]) -> dict:
     """应有多少由配置决定。放弃、缺合约、未结算都留在分母。"""
-    bounds = [climate_day(STATIONS[p.station], d) for p in s.places for d in (s.first_day, s.last_day)]
-    start, end = min(b for b, _ in bounds), min(max(e for _, e in bounds), s.data_until_ns)
-    judged = [(b.plan.batch, b) for run in sorted(src.batches) for b in src.batches[run]]
-    wanted = {"environment": s.environment, "config": s.raw["capture"]}
-    recorded = weather_coverage(lambda: src.texts, judged, wanted, start, end)
+    (start, end), found = _period(s), recorded(s, src)
     markets, partial = _markets(src, samples, out["predictions"])
     layer = {x["sample_id"]: x for x in out["universe"]}
     count = lambda rows: [dict(zip(("layer", "station", "model", "status", "reason", "samples"), (*k, n))) for k, n in sorted(Counter(rows).items(), key=lambda kv: str(kv[0]))]  # noqa: E731
-    bad = [b for b in recorded["batches"] if b["status"] != "usable"]
+    bad = [b for b in found["batches"] if b["status"] != "usable"]
     return {
         "start_ns": start, "end_ns": end,
         "predictions": count((layer[r["sample_id"]]["layer"], layer[r["sample_id"]]["station"], r["model"], r["status"], r["reason"]) for r in out["predictions"]),
@@ -463,14 +470,14 @@ def _coverage(s: Study, src: Sources, samples: list[Sample], out: dict, fits: li
         "training": fits,
         "gaps": {
             "batches": [{"run_id": b["batch"][4], "status": b["status"], "missing": b["missing"]} for b in bad],
-            "batches_expected": len(recorded["batches"]),
-            "observations": [{"station": o["station"], "slots": o["slots"], "without_temperature": o["slots"] - o["with_temperature"]} for o in recorded["observations"]],
-            "climate": [{"location": c["location"], "slots": c["slots"], "unanswered": c["slots"] - c["answered"], "products_missing": sum(p["status"] != "received" for p in c["products"])} for c in recorded["climate"]],
+            "batches_expected": len(found["batches"]),
+            "observations": [{"station": o["station"], "slots": o["slots"], "without_temperature": o["slots"] - o["with_temperature"]} for o in found["observations"]],
+            "climate": [{"location": c["location"], "slots": c["slots"], "unanswered": c["slots"] - c["answered"], "products_missing": sum(p["status"] != "received" for p in c["products"])} for c in found["climate"]],
             "labels": [{"group_id": r["group_id"], "reason": r["missing"]} for r in out["labels"] if r["missing"]],
             "training": isolated,
             "markets": partial,
             "contracts": [{"sample_id": r["sample_id"], "reason": r["contract_problem"]} for r in out["universe"] if r["contract_problem"]],
             "forecast_audit": [{"run_id": a["subject"][4] if isinstance(a["subject"], tuple) else a["subject"], "kind": a["kind"], "reason": a["reason"], "detail": a["detail"]} for a in src.weather.audit],
         },
-        "recorded": recorded,
+        "recorded": found,
     }  # fmt: skip

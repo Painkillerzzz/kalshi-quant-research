@@ -39,6 +39,9 @@ class Sources:
     listed: dict[str, dict[str, int]]  # 事件 → 市场 → 首次在目录页看到的时刻
     texts: list[dict]
     inputs: list[dict]
+    digests: tuple[tuple[str, str], ...]  # 最后一次决策及之前收到的记录的摘要。其后的结算与补列不影响决策侧内容，也不进入它的标识
+    latest_ns: int  # 其中最晚的收到时刻
+    approvals_sha256: str
 
 
 def _received(r: dict) -> int | None:
@@ -88,6 +91,7 @@ class WeatherPart:
     batches: dict[str, list[Batch]]
     texts: list[dict]
     inputs: list[dict]
+    marks: list[tuple[int, str]]  # 各条记录的（收到时刻, 摘要）
 
 
 def scope(s: Study) -> tuple:
@@ -122,15 +126,31 @@ def load_weather(weather_dir: Path, s: Study) -> WeatherPart:
     keys = sorted({p.batch for p in plans.values() if p.batch[1:4] == ("noaa_gfs", "gfs_0p25", horizon)})
     spots = {p.station: SPOTS[p.station] for p in s.places}
     texts = [r for r in rows if r["kind"] in ("external_text", "schedule_event")]
-    return WeatherPart(scope(s), WeatherFacts(rows, blob, spots, horizon=horizon), {k[4]: assess(batches[k], k) for k in keys}, texts, inputs)
+    return WeatherPart(scope(s), WeatherFacts(rows, blob, spots, horizon=horizon), {k[4]: assess(batches[k], k) for k in keys}, texts, inputs, _marks(rows))
 
 
 def with_catalog(part: WeatherPart, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
     if part.scope != scope(s):
         raise InputRejected("气象数据按另一份读取范围读入，不能用于本配置")
-    inputs = list(part.inputs)
+    inputs, approvals = list(part.inputs), tuple(approvals)
     catalog = [r for i, d in enumerate(catalog_dirs) for r in _read(d, f"catalog-{i}", s, inputs) if _catalog(r)]
-    return Sources(part.weather, ContractTable(catalog, approvals), SettlementTable(catalog), part.batches, _listed(catalog, s), part.texts, inputs)
+    last = last_decision(s)
+    seen = [(n, [x for x in marks if x[0] <= last]) for n, marks in (("weather", part.marks), ("catalog", _marks(catalog)))]
+    return Sources(
+        part.weather, ContractTable(catalog, approvals), SettlementTable(catalog), part.batches, _listed(catalog, s), part.texts, inputs,
+        tuple((n, digest(sorted(sha for _, sha in m))) for n, m in seen), max((at for _, m in seen for at, _ in m), default=0), digest([repr(a) for a in approvals]),
+    )  # fmt: skip
+
+
+def last_decision(s: Study) -> int:
+    """截止之前最后一次应有的决策。一次也没有时为 0。"""
+    times = (climate_day(STATIONS[p.station], day)[0] + h * H for p in s.places for day in s.days for h in s.decision_hours)
+    return max((t for t in times if t < s.data_until_ns), default=0)
+
+
+def _marks(rows: list[dict]) -> list[tuple[int, str]]:
+    """摘要取每条记录的全部字段。没有收到时刻的记录总是计入。"""
+    return [(_received(r) or 0, digest(r)) for r in rows]
 
 
 def event_ticker(series: str, day: date) -> str:
