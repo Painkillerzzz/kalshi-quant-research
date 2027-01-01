@@ -4,6 +4,7 @@
 """
 
 import json
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -25,7 +26,7 @@ from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig
 from kqr.replay.provenance import Unverified, replay_from_books
 from kqr.replay.timeline import book_events
-from kqr.research.experiment import Experiment, evidence_names
+from kqr.research.experiment import Experiment, evidence_names, missing_evidence, required_scenarios
 from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
@@ -173,6 +174,58 @@ def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):
     with pytest.raises(Unverified, match="没有盘口窗口：N7"):  # 缺数据的市场也有空窗口，不给窗口即隐瞒
         go(desk(registry, Lab(books), ("M", "N"), e=e))
     assert "N7" in registry._bodies("finish")[-1]["failure"]
+
+
+@pytest.mark.parametrize("joint, valid", [(False, "44"), (True, "0")])
+def test_a_leg_of_unknown_event_leaves_no_event_proven_complete(registry, store, joint, valid):
+    """G5-EVAL-150-01：X 归属不明，可能是任何一个事件缺的那条腿。要求各腿共同有效时，当时的事件都不算有效。"""
+    def edit(t, r):
+        d = t // D
+        return replace(r, members=tuple(member(f"{n}{d}", event and f"{event}{d}", d * D + 12 * H, None if event else "conflict") for n, event in (("M", "EV-M"), ("N", "EV-N"), ("X", None))))
+    books = store(tape(("M", "N")))
+    m = go(desk(registry, Lab(books, ("M", "N")), listing=Listing(edit), sample=books.rule(joint=joint)))[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:unusable"], m["book_coverage:valid"]) == ("72", "24", valid)
+
+
+class Shrinking(Listing):
+    """第 `after` 次问到同一时刻起，不再提市场 N。"""
+
+    def __init__(self, after):
+        full, short = catalog(("M", "N")), catalog(("M",))
+        self.asked = Counter()
+        super().__init__(lambda t, r: (full if self.asked[t] <= after else short).edit(t, r))
+
+    def roster_as_of(self, environment, series, t, **kw):
+        self.asked[t] += 1
+        return super().roster_as_of(environment, series, t, **kw)
+
+
+@pytest.mark.parametrize("after", [1, 2, 3], ids=["只有对照见到", "压力情景漏掉", "较后的情景漏掉"])
+def test_every_role_and_scenario_shares_one_frozen_roster(registry, store, tmp_path, after):
+    """G5-EVAL-150-02：N 全程没有盘口，两者都有窗口。目录前后回答不同，也不能把 22/48 变成 22/24 而跨过门槛。"""
+    books, e = store(tape(("M", "N"), skip=lambda n, d: n == "N")), gated()
+    listing = Shrinking(after)
+    d = desk(registry, Lab(books, ("M", "N")), e=e, listing=listing)
+    out = go(d)
+    assert {(o.metrics["book_coverage:total"], o.metrics["book_coverage:valid"]) for o in out} == {("48", "22")} and rejected(e, out)
+    for fold in (0, 1):
+        found = [r["evidence"] for r in registry._bodies("finish") if r["fold"] == fold]
+        assert len({x[k] for x in found for k in ("book_roster", "no_trade:book_roster")}) == 1
+    verdict = d.blind({"size": "100"}, seed=1, code_commit="c" * 40)
+    assert verdict.outcome == "rejected" and "book_coverage@base" in verdict.failed
+    (sealed,) = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "sealed").iterdir()]
+    assert len({x[k] for x in sealed["evidence"].values() for k in ("book_roster", "no_trade:book_roster")}) == 1
+    assert set(listing.asked.values()) == {1}
+
+
+def test_the_sample_evidence_is_required_of_every_scenario_and_the_control():
+    """G5-EVAL-150-02：收样时，每个必跑情景与对照的两项摘要缺一项都不完整。"""
+    e = gated()
+    for s in required_scenarios(e):
+        full = dict.fromkeys(evidence_names(e, s), "a" * 64)
+        for name in ("book_record", "book_roster", "no_trade:book_record", "no_trade:book_roster"):
+            assert missing_evidence(e, s, {k: v for k, v in full.items() if k != name}) == (name,)
+    assert not [n for n in evidence_names(experiment(), "base") if "book" in n]
 
 
 def test_legs_valid_at_different_times_do_not_count_as_joint(registry, store):

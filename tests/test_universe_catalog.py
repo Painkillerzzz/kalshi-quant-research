@@ -1,11 +1,14 @@
 """预测全集与真实目录表核对：目录由合成的接口页重建，不用替身。"""
 
+from dataclasses import replace
+
 import pytest
 from test_contracts import ENV, T0, S, Tape, table
 from test_roster import listing, minute, owned, page, row
 
+from kqr.catalog.types import CatalogMember
 from kqr.models.interface import MarketTerms
-from kqr.research.universe import Case, recover, roster
+from kqr.research.universe import Case, Roster, recover, roster
 
 TIMES = range(T0 + 10 * S, T0 + 40 * S, 10 * S)
 
@@ -60,14 +63,39 @@ def test_a_listing_whose_first_page_points_further_is_never_complete():
         check(t, 1)
 
 
-def test_a_market_of_unknown_event_blocks_every_event_it_may_belong_to():
-    """市场 B 在两页同版本的目录里分属两个事件，分不清先后。它计入分母，当时的事件都不能说市场已列全。"""
+@pytest.mark.parametrize("put", [None, "SYNBTC-E3", "SYNBTC-E4", "SYNBTC-X"], ids=["省略", "归A", "归B", "单列"])
+def test_a_market_of_unknown_event_blocks_every_event_it_may_belong_to(put):
+    """G5-EVAL-150-01：市场 X 在两页同版本的目录里分属两个事件，分不清先后。无论接入方怎样列它，当时的事件都不能说市场已列全，它只计一次。"""
     t = Tape()
-    t.events(0, ("SYNBTC-E1", "SYNBTC"), ("SYNBTC-E2", "SYNBTC"))
-    for at, event in ((1, "SYNBTC-E1"), (2, "SYNBTC-E2")):
-        listing(t, minute(at), [row(3), owned(event, "13:00:00")])
-    times = range(T0 + minute(5) * S, T0 + minute(7) * S, 60 * S)
-    (m,) = [x for x in table(t.rows).roster_as_of(ENV, "SYNBTC", times[0], max_listing_age_ns=3600 * S).members if x.event_ticker is None]
-    roll = check(t, 3, age=3600 * S, times=times)
-    assert roll.unusable == tuple((m.ticker, None, at, "conflict") for at in times)
-    assert roll.blocked == tuple(("SYNBTC-E3", at) for at in times)
+    t.events(0, *((f"SYNBTC-E{n}", "SYNBTC") for n in (1, 2, 3, 4)))
+    listing(t, 0, [row(3), row(4)])
+    for at, event in ((3, "SYNBTC-E1"), (4, "SYNBTC-E2")):
+        listing(t, minute(at), [row(3), row(4), owned(event, "13:00:00")])
+    times = range(T0 + minute(2) * S, T0 + minute(7) * S, 60 * S)
+    known = roster(table(t.rows), ENV, ["SYNBTC"], times, 3600 * S)
+    close = {(m.ticker, at): m.close_time_ns for at in times for m in known.members["SYNBTC", at]}
+    (x,) = [m.ticker for m in known.members["SYNBTC", times[-1]] if m.event_ticker is None]
+    since = [at for at in times if any(m.ticker == x and m.event_ticker is None for m in known.members["SYNBTC", at])]
+    assert since and since[0] > times[0]  # 归属起初还没有冲突
+    terms = lambda k: MarketTerms(k, "sha", "greater", "1", None, "x", close[k, at] or times[-1] + 3600 * S, "def", "V1", T0)  # noqa: E731
+    cases = []
+    for at in times:
+        legs = {f"SYNBTC-E{n}": [terms(f"SYNBTC-E{n}-T")] for n in (3, 4)}
+        if at in since and put:
+            legs.setdefault(put, []).append(terms(x))
+        elif at not in since and any(m.ticker == x for m in known.members["SYNBTC", at]):
+            legs["SYNBTC-E1"] = [terms(x)]
+        cases += [Case("SYNBTC", k, tuple(v), at, k, ()) for k, v in legs.items()]
+    roll = recover(tuple(cases), known)
+    wanted = {("SYNBTC-E3", at) for at in since} | {("SYNBTC-E4", at) for at in since} | ({("SYNBTC-X", at) for at in since} if put == "SYNBTC-X" else set())
+    assert set(roll.blocked) == wanted  # 更早的时刻不受影响
+    assert roll.unusable == (() if put else tuple((x, None, at, "conflict") for at in since))
+
+
+@pytest.mark.parametrize("close, blocked", [(None, True), (T0 + 1, False)], ids=["收盘不明", "已收盘"])
+def test_an_unknown_market_blocks_only_its_own_series_while_it_may_be_open(close, blocked):
+    times = range(T0 + S, T0 + 2 * S, S)
+    whole = CatalogMember("A-T", "A", T0 + 60 * S, 0, "e", None, None)
+    members = {("SYNA", times[0]): (whole, CatalogMember("X", None, close, 0, "e", "conflict", None)), ("SYNB", times[0]): (replace(whole, ticker="B-T", event_ticker="B"),)}
+    cases = tuple(Case(f"SYN{n}", n, (MarketTerms(f"{n}-T", "sha", "greater", "1", None, "x", T0 + 60 * S, "def", "V1", T0),), times[0], n, ()) for n in "AB")
+    assert recover(cases, Roster(members, (), ())).blocked == ((("A", times[0]),) if blocked else ())
