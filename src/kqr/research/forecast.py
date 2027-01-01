@@ -9,6 +9,7 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 
 from kqr.models.interface import Abstention, Prediction, TrainingExample
 from kqr.research.experiment import Resampling
@@ -85,6 +86,44 @@ def score(pairs: Iterable[tuple[TrainingExample, Prediction | Abstention]]) -> S
 
 
 @dataclass(frozen=True)
+class EventRow:
+    """一个事件一次决策的整组分布。类别是“哪些市场为 YES”，分桶之间的空隙即没有市场为 YES，也是一类。"""
+
+    event_ticker: str
+    group_id: str
+    decision_time_ns: int
+    assigned: float  # 赋予实际类别的概率，以正常结算为条件
+    brier: float  # 各类别概率与结果之差的平方和，取值 0 至 2
+
+    @property
+    def log_loss(self) -> float:
+        return -math.log(max(self.assigned, CLIP))
+
+
+def score_events(pairs: Iterable[tuple[TrainingExample, Prediction | Abstention]]) -> tuple[EventRow, ...]:
+    """整组打分。放弃、任一市场异常结算、或异常概率为一的事件不打分，由调用方计入分母。"""
+    rows, seen = [], set()
+    for example, answer in pairs:
+        r = example.request
+        answer.check(r)
+        if (key := (r.event_ticker, r.decision_time_ns)) in seen:
+            raise ValueError(f"{r.event_ticker} 的同一次决策重复打分")
+        seen.add(key)
+        if isinstance(answer, Abstention) or answer.p_abnormal == 1 or any(x.result == "scalar" for x in example.labels):
+            continue
+        classes: dict[frozenset[str], list[float]] = {}
+        for s in answer.states:
+            if not s.abnormal:
+                classes.setdefault(frozenset(s.yes_markets), []).append(s.probability)
+        normal = math.fsum(p for ps in classes.values() for p in ps)
+        share = {c: min(1.0, math.fsum(ps) / normal) for c, ps in classes.items()}
+        actual = frozenset(x.ticker for x in example.labels if x.result == "yes")
+        hit = share.get(actual, 0.0)  # 模型没有列出的结果即概率为零
+        rows.append(EventRow(r.event_ticker, example.group_id, r.decision_time_ns, hit, math.fsum(p * p for c, p in share.items() if c != actual) + (1 - hit) ** 2))
+    return tuple(sorted(rows, key=lambda x: (x.decision_time_ns, x.event_ticker)))
+
+
+@dataclass(frozen=True)
 class Bin:
     low: float
     high: float
@@ -116,13 +155,13 @@ class ForecastReport:
     strata: Mapping[str, Stratum]  # 分层只供诊断，不作多重校正
 
 
-def evaluate(scores: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1, remaining_edges_ns: Sequence[int] = ()) -> ForecastReport:
+def evaluate(scores: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1, remaining_edges_ns: Sequence[int] = (), days: Mapping[str, int] | None = None) -> ForecastReport:
     rows = scores.rows
     strata: dict[str, list[Row]] = {}
     for r in rows:
         for name in (*([_remaining(r.remaining_ns, remaining_edges_ns)] if remaining_edges_ns else []), *r.labels):
             strata.setdefault(name, []).append(r)
-    daily = _Days(rows, resampling, alpha, attempts)
+    daily = Days(rows, resampling, alpha, attempts, days)
     return ForecastReport(
         n=len(rows), groups=len({r.group_id for r in rows}), days=daily.count,
         coverage=len(rows) / scores.total if scores.total else 0.0, skipped=scores.skipped, exploratory=scores.exploratory,
@@ -144,7 +183,7 @@ class Comparison:
     log_loss_diff: Interval
 
 
-def compare(model: ScoreSet, baseline: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1, exploratory: bool = False) -> Comparison:
+def compare(model: ScoreSet, baseline: ScoreSet, resampling: Resampling, *, alpha: float, attempts: int = 1, exploratory: bool = False, days: Mapping[str, int] | None = None) -> Comparison:
     """任一方含未证实的输入或标签时，须显式声明探索，否则拒绝比较。"""
     if model.environment != baseline.environment:
         raise ValueError("双方来自不同环境")
@@ -154,19 +193,42 @@ def compare(model: ScoreSet, baseline: ScoreSet, resampling: Resampling, *, alph
     keys = [k for k in a if k in b]
     if any((a[k].outcome, a[k].group_id) != (b[k].outcome, b[k].group_id) for k in keys):
         raise ValueError("双方的结果或分组不一致，不是同一批样本")
-    daily = _Days([a[k] for k in keys], resampling, alpha, attempts)
+    daily = Days([a[k] for k in keys], resampling, alpha, attempts, days)
     return Comparison(
         n=len(keys), only_model=len(a) - len(keys), only_baseline=len(b) - len(keys), exploratory=model.exploratory or baseline.exploratory,
         brier_diff=daily.interval([a[k].brier - b[k].brier for k in keys]), log_loss_diff=daily.interval([a[k].log_loss - b[k].log_loss for k in keys]),
     )  # fmt: skip
 
 
-class _Days:
-    def __init__(self, rows: Sequence[Row], resampling: Resampling, alpha: float, attempts: int):
-        first: dict[str, int] = {}
-        for r in rows:
-            first[r.group_id] = min(r.decision_time_ns, first.get(r.group_id, r.decision_time_ns))
-        self._day = [(first[r.group_id] - resampling.day_offset_ns) // DAY for r in rows]
+def group_days(rows: Iterable, resampling: Resampling, named: Mapping[str, str] | None = None) -> dict[str, int]:
+    """各组归入哪一天：点名的用给定日期（例如气候日），否则取组内最早决策所在的日。两种不得混用。"""
+    first: dict[str, int] = {}
+    for r in rows:
+        first[r.group_id] = min(r.decision_time_ns, first.get(r.group_id, r.decision_time_ns))
+    if not named:
+        return {g: (t - resampling.day_offset_ns) // DAY for g, t in first.items()}
+    if absent := first.keys() - named.keys():
+        raise ValueError(f"部分分组没有给出重采样日，例如 {min(absent)}")
+    return {g: date.fromisoformat(named[g]).toordinal() for g in first}
+
+
+def named_days(rows: Iterable) -> dict[str, str]:
+    """样本自带的重采样日。同组须相同，全部给出或全部不给。"""
+    rows, out = list(rows), {}
+    if len({r.resample_day is None for r in rows}) > 1:
+        raise ValueError("重采样日须全部给出或全部不给")
+    for r in rows:
+        if r.resample_day is not None and out.setdefault(r.group_id, r.resample_day) != r.resample_day:
+            raise ValueError(f"分组 {r.group_id} 的重采样日前后不一")
+    return out
+
+
+class Days:
+    """`days` 为 分组 → 日，由样本全集事先定好；不给时按这些行里各组最早的决策归日，此时放弃早先的决策会挪动日期。"""
+
+    def __init__(self, rows: Sequence[Row], resampling: Resampling, alpha: float, attempts: int, days: Mapping[str, int] | None = None):
+        days = group_days(rows, resampling) if days is None else days
+        self._day = [days[r.group_id] for r in rows]
         self._order = {d: i for i, d in enumerate(sorted(set(self._day)))}
         self._rs, self._alpha, self._attempts = resampling, alpha, attempts
 
