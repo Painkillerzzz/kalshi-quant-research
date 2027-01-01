@@ -132,9 +132,12 @@ class Book:
         return section("指标的算法与来源", *out) + section("记录", *rows, note="时间为 UTC 纳秒，金额 _e6、价格 _e4、数量 _e2，均为输入原值。")
 
 
-def document(page: str, title: str, environment: str | None, body: str, subtitle: str = "") -> str:
+def document(page: str, title: str, environment: str | None, body: str, subtitle: str = "", market: str | None = "same") -> str:
+    """market 为行情环境：空为未注明，"same" 为与 environment 相同或不适用。账户不是合成而行情是合成的，两条横幅都写。"""
     nav = "".join(f'<a href="{p}.html"{" class=on" if p == page else ""}>{t}</a>' for p, t in PAGES)
-    warn = f'<div class="banner">{BANNERS[environment]}</div>' if environment in BANNERS else ""
+    marks = ["synthetic"] if market == "synthetic" != environment else []
+    lines = [BANNERS[x] for x in (*marks, environment) if x in BANNERS] + (["行情环境未注明：不能排除输入是合成数据。"] if market is None and environment != "synthetic" else [])
+    warn = "".join(f'<div class="banner">{x}</div>' for x in lines)
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
