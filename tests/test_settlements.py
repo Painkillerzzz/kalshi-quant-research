@@ -439,6 +439,62 @@ def test_same_instant_contradictions_without_an_order_stop_until_a_newer_page(se
     assert known(tape, 40)[:2] == (2, "no")
 
 
+def created(tape, t, seq, **kw):
+    """同一频道里的事件创建帧。"""
+    raw = json.dumps({"type": "event_lifecycle", "sid": 1, "seq": seq, "sending_ts_ms": (T0 // S + t) * 1000, "msg": {"event_ticker": "SYN-F", "series_ticker": "SYN"}} | kw)
+    return tape._add(t, raw, kind="ws_frame", connection_instance_id="c1")
+
+
+def dispute(tape, t):
+    d = SettlementTable(tape.rows).disputed_at("synthetic", "SYN-E-1", T0 + t * S)
+    return d and (d.evidence_ids, (d.available_at_ns - T0) // S)
+
+
+@pytest.mark.parametrize("event_first", [True, False], ids=["事件帧在先", "结果帧在先"])
+def test_an_event_frame_with_the_same_key_discredits_the_result(event_first):
+    tape = Tape()
+    steps = [lambda t: created(tape, t, 7), lambda t: tape.determined(t, seq=7)]
+    refs = tuple(step(t) for step, t in zip(steps if event_first else steps[::-1], (21, 30), strict=True))
+    tape.frame(35, "settled", 8, settled_ts=T0 // S + 33)
+    tape.page(40, updated=25)
+    tape.page(50, updated=45)
+    assert [(known(tape, t) or (0, None))[1] for t in (29, 30, 49, 50)] == [None if event_first else "yes", None if event_first else "conflict", None if event_first else "conflict", "yes"]
+    assert [dispute(tape, t) for t in (29, 30, 49, 50)] == [None, (refs, 30), (refs, 30), None]
+
+
+@pytest.mark.parametrize("other", [{"sid": 2}, {"seq": 8}, {"seq": None}, {"sid": "1"}, {"conn": "c2"}])
+def test_event_frames_of_another_subscription_or_without_a_key_discredit_nothing(other):
+    tape = Tape()
+    tape.determined(21, seq=7)
+    conn = {**other}.pop("conn", None)
+    created(tape, 30, **{"seq": 7} | {k: v for k, v in other.items() if k != "conn"})
+    if conn:
+        tape.rows[-1]["connection_instance_id"] = conn
+    assert known(tape, 40)[1] == "yes" and dispute(tape, 40) is None
+
+
+def test_redelivering_an_event_frame_is_not_a_conflict_and_a_third_side_adds_its_evidence():
+    tape = Tape()
+    a = created(tape, 21, 7)
+    redeliver(tape, 0, 22)
+    assert SettlementTable(tape.rows).audit == ()
+    b = tape.determined(30, seq=7)
+    c = tape.determined(31, seq=7, result="no", value="0.0000")
+    assert dispute(tape, 30) == ((a, b), 30) and dispute(tape, 31) == ((a, b, c), 30)
+
+
+def test_a_collision_that_says_nothing_about_settlement_is_not_reported_as_one():
+    tape = Tape()
+    tape.frame(21, "deactivated", 7)
+    created(tape, 22, 7)
+    assert dispute(tape, 30) is None and known(tape, 30) is None
+    tape = Tape()
+    a, b = tape.page(10), None
+    tape.frame(21, "deactivated", 7, sent=60)
+    b = created(tape, 22, 7)
+    assert known(tape, 22)[1] == "conflict" and dispute(tape, 22)[0][-1] == b and a not in dispute(tape, 22)[0]
+
+
 def test_same_instant_settlement_times_without_an_order_stop_too():
     tape = Tape()
     tape.determined(21, 1)
@@ -577,59 +633,3 @@ def test_the_mark_and_revisions_do_not_depend_on_input_order():
     for seed in range(5):
         random.Random(seed).shuffle(tape.rows)
         assert coarse(tape) == want
-
-
-def created(tape, t, seq, **kw):
-    """同一频道里的事件创建帧。"""
-    raw = json.dumps({"type": "event_lifecycle", "sid": 1, "seq": seq, "sending_ts_ms": (T0 // S + t) * 1000, "msg": {"event_ticker": "SYN-F", "series_ticker": "SYN"}} | kw)
-    return tape._add(t, raw, kind="ws_frame", connection_instance_id="c1")
-
-
-def dispute(tape, t):
-    d = SettlementTable(tape.rows).disputed_at("synthetic", "SYN-E-1", T0 + t * S)
-    return d and (d.evidence_ids, (d.available_at_ns - T0) // S)
-
-
-@pytest.mark.parametrize("event_first", [True, False], ids=["事件帧在先", "结果帧在先"])
-def test_an_event_frame_with_the_same_key_discredits_the_result(event_first):
-    tape = Tape()
-    steps = [lambda t: created(tape, t, 7), lambda t: tape.determined(t, seq=7)]
-    refs = tuple(step(t) for step, t in zip(steps if event_first else steps[::-1], (21, 30), strict=True))
-    tape.frame(35, "settled", 8, settled_ts=T0 // S + 33)
-    tape.page(40, updated=25)
-    tape.page(50, updated=45)
-    assert [(known(tape, t) or (0, None))[1] for t in (29, 30, 49, 50)] == [None if event_first else "yes", None if event_first else "conflict", None if event_first else "conflict", "yes"]
-    assert [dispute(tape, t) for t in (29, 30, 49, 50)] == [None, (refs, 30), (refs, 30), None]
-
-
-@pytest.mark.parametrize("other", [{"sid": 2}, {"seq": 8}, {"seq": None}, {"sid": "1"}, {"conn": "c2"}])
-def test_event_frames_of_another_subscription_or_without_a_key_discredit_nothing(other):
-    tape = Tape()
-    tape.determined(21, seq=7)
-    conn = {**other}.pop("conn", None)
-    created(tape, 30, **{"seq": 7} | {k: v for k, v in other.items() if k != "conn"})
-    if conn:
-        tape.rows[-1]["connection_instance_id"] = conn
-    assert known(tape, 40)[1] == "yes" and dispute(tape, 40) is None
-
-
-def test_redelivering_an_event_frame_is_not_a_conflict_and_a_third_side_adds_its_evidence():
-    tape = Tape()
-    a = created(tape, 21, 7)
-    redeliver(tape, 0, 22)
-    assert SettlementTable(tape.rows).audit == ()
-    b = tape.determined(30, seq=7)
-    c = tape.determined(31, seq=7, result="no", value="0.0000")
-    assert dispute(tape, 30) == ((a, b), 30) and dispute(tape, 31) == ((a, b, c), 30)
-
-
-def test_a_collision_that_says_nothing_about_settlement_is_not_reported_as_one():
-    tape = Tape()
-    tape.frame(21, "deactivated", 7)
-    created(tape, 22, 7)
-    assert dispute(tape, 30) is None and known(tape, 30) is None
-    tape = Tape()
-    a, b = tape.page(10), None
-    tape.frame(21, "deactivated", 7, sent=60)
-    b = created(tape, 22, 7)
-    assert known(tape, 22)[1] == "conflict" and dispute(tape, 22)[0][-1] == b and a not in dispute(tape, 22)[0]
