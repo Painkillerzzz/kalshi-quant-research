@@ -7,6 +7,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
+from types import MappingProxyType
 
 from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, Answer, Challenge, Egress, Halt, Member, Message, Peer, Reply, Statement, Task, Turn, digest
 from kqr.core.strict import strict
@@ -78,6 +79,10 @@ class Seen:
 
 @dataclass(frozen=True)
 class Phase:
+    """一个阶段的封存结果，连同它所回答的任务与作答的成员配置。换了任一项就不能接着用。"""
+
+    task_digest: str
+    members_digest: str
     kind: str
     round: int
     replica: int
@@ -88,6 +93,9 @@ class Phase:
     seen: Mapping[str, Seen] = field(default_factory=dict)
     messages: tuple[Message, ...] = ()
     rejected: tuple[Rejected, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "seen", MappingProxyType(dict(self.seen)))
 
 
 @dataclass(frozen=True)
@@ -154,15 +162,21 @@ class Council:
         """一轮独立作答，互不可见。"""
         roster = _ordered(roster)
         start = task.request.decision_time_ns
-        base = Seen(frozenset(task.sources.values()), task.request.evidence_ids)
         turns = [Turn(task, m, ANSWER, 0, replica, start, min(start + timeout_ns, task.deadline_ns)) for m in roster]
-        return self._phase(turns, {m.member_id: base for m in roster})
+        return self._phase(turns, {m.member_id: _given(task) for m in roster})
 
     def debate(self, task: Task, roster: Sequence[Member], initial: Phase, plan: DebatePlan) -> Debate:
-        """从已封存的首轮开始。首轮结果原样保留，不受后续影响。"""
+        """从已封存的首轮开始。首轮结果原样保留，不受后续影响。
+
+        首轮须出自同一任务与同样配置的成员，否则在提前停止、预留预算、转发与调用之前拒绝。
+        """
         roster = _ordered(roster)
         if initial.kind != ANSWER or [a.member_id for a in initial.answers] != [m.member_id for m in roster]:
             raise ValueError("首轮与成员名单不符")
+        if initial.task_digest != task.digest:
+            raise ValueError("首轮出自另一个任务")
+        if initial.members_digest != digest(roster):
+            raise ValueError("首轮的成员配置与本次不同")
         last, phases, box = initial, [], Mailbox(task, roster, self._egress)
         for n in range(1, plan.rounds + 1):
             if _agreed(last, plan.stop_spread):
@@ -189,11 +203,13 @@ class Council:
         """公布上一阶段的结果，再让各成员作答。质疑阶段公布观点，修订阶段公布质疑。"""
         opens, sent, refused = last.closes_at_ns, len(box.messages), len(box.rejected)
         deadline = min(opens + timeout_ns, task.deadline_ns)
+        given = _given(task)  # 当前任务自身的来源每轮都计入，不只依赖上一阶段的记录
+        had = {k: Seen(v.sources | given.sources, v.evidence | given.evidence) for k, v in last.seen.items()}
         for a in last.answers:
             bodies = [(m.member_id, a.statement) for m in roster if m.member_id != a.member_id] if kind == CHALLENGE else [(c.target, c) for c in a.challenges]
             for to, body in bodies:
                 if body is not None:
-                    box.deliver(box.write(a.member_id, to, n, body, last.seen[a.member_id].sources, sent_at_ns=opens, deadline_ns=deadline), opens)
+                    box.deliver(box.write(a.member_id, to, n, body, had[a.member_id].sources, sent_at_ns=opens, deadline_ns=deadline), opens)
         new = tuple(box.messages[sent:])
         turns, seen, aliases = [], {}, {}
         for m in roster:
@@ -205,7 +221,7 @@ class Council:
             aliases[me] = {alias: p for p, alias in names.items()}
             peers = tuple(Peer(alias, said.get(p), (replace(against[p], target="you"),) if p in against else ()) for p, alias in names.items() if p in said or p in against)
             turns.append(Turn(task, m, kind, n, last.replica, opens, deadline, own[me], peers))
-            before = last.seen[me]
+            before = had[me]
             seen[me] = Seen(before.sources | {s for x in inbox for s in x.sources}, before.evidence | {e for x in inbox for e in x.body.evidence_ids})
         return replace(self._phase(turns, seen, aliases, paid=True), messages=new, rejected=tuple(box.rejected[refused:]))
 
@@ -234,7 +250,7 @@ class Council:
         first, called = turns[0], [a for a in answers if a.member_id in results]
         on_time = [a.finished_at_ns for a in called if a.finished_at_ns is not None]
         closes = first.opens_at_ns if not called else max(on_time) if len(on_time) == len(called) else first.deadline_ns
-        return Phase(first.phase, first.round, first.replica, first.opens_at_ns, closes, tuple(answers), tuple(calls), seen)
+        return Phase(first.task.digest, digest([t.member for t in turns]), first.phase, first.round, first.replica, first.opens_at_ns, closes, tuple(answers), tuple(calls), seen)
 
     def _call(self, turn: Turn) -> Reply | str:
         try:
@@ -306,6 +322,11 @@ def _delivered(phase: Phase) -> dict[str, dict[str, Statement]]:
     for m in phase.messages:
         out.setdefault(m.recipient, {})[m.sender] = m.body
     return out
+
+
+def _given(task: Task) -> Seen:
+    """任务本身交给每位成员的来源与证据。"""
+    return Seen(frozenset(task.sources.values()), task.request.evidence_ids)
 
 
 def _ordered(roster: Sequence[Member]) -> list[Member]:

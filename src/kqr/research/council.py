@@ -10,7 +10,7 @@
 import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import MISSING, dataclass, field, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
@@ -210,7 +210,7 @@ def _record(design, arm, rule, task, members, answers, phases, at, failed) -> Re
 
 
 def _only(phase: Phase, member_id: str) -> Phase:
-    return Phase(phase.kind, phase.round, phase.replica, phase.opens_at_ns, phase.closes_at_ns, (), tuple(c for c in phase.calls if c.member_id == member_id))
+    return replace(phase, answers=(), calls=tuple(c for c in phase.calls if c.member_id == member_id))
 
 
 def _averaged(task: Task, member_id: str, phases: Sequence[Phase]) -> Answer:

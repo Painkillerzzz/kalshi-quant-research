@@ -138,6 +138,73 @@ def test_debate_revises_from_sealed_answers():
     assert all(p.challenges[0].point == "依据不足" for p in final.peers)
 
 
+class Untouched:
+    """辩论若在核对前动了预算、外发许可或成员，立即失败。"""
+
+    def reserve(self, *_):
+        raise AssertionError("核对前动用了预算")
+
+    def denied(self, *_):
+        raise AssertionError("核对前查询了外发许可")
+
+    def act(self, _):
+        raise AssertionError("核对前调用了成员")
+
+
+def refused(first, t, roster, match, plan=PLAN):
+    c = Council(dict.fromkeys("abc", Untouched()), Untouched(), Untouched())
+    with pytest.raises(ValueError, match=match):
+        c.debate(t, roster, first, plan)
+
+
+AGREED = replace(PLAN, stop_spread=0.5)  # 首轮一致即停，不经派发就会返回结果
+
+
+@pytest.mark.parametrize("plan", [PLAN, AGREED])
+@pytest.mark.parametrize("other", [
+    lambda t: replace(t, sources=dict.fromkeys(t.sources, "licensed")),  # 状态表与成员都相同，只有来源不同
+    lambda t: replace(t, task_id="other"),
+    lambda t: replace(t, snapshot_id="other"),
+    lambda t: replace(t, rules_version="other"),
+    lambda t: replace(t, deadline_ns=t.deadline_ns - 1),
+    lambda t: task("s2"),
+])
+def test_first_round_of_another_task_is_refused_before_anything_happens(other, plan):
+    """G5-AGENTS-118-01：首轮只能用于它所回答的那个任务。"""
+    _, first = ask({x: Scripted(0.6) for x in "abc"})
+    refused(first, other(task()), ABC, "任务", plan)
+
+
+@pytest.mark.parametrize("plan", [PLAN, AGREED])
+@pytest.mark.parametrize("change", [
+    {"model_version": "v9"}, {"model_id": "other"}, {"provider": "other"}, {"tools": ("book",)},
+    {"prompt_version": "p9"}, {"params": {"effort": "high"}}, {"knowledge_cutoff_ns": 1},
+])
+def test_first_round_of_a_reconfigured_member_is_refused(change, plan):
+    _, first = ask({x: Scripted(0.6) for x in "abc"})
+    refused(first, task(), (replace(ABC[0], **change), *ABC[1:]), "成员", plan)
+
+
+def test_equal_task_and_members_built_again_continue_the_same_debate():
+    def run(t, roster):
+        c, first = ask({x: Scripted(0.6, 0.7) for x in "abc"})
+        return c.debate(t, roster, first, PLAN)
+
+    assert run(task(), ABC) == run(task(), tuple(member(x) for x in "cba"))
+
+
+def test_sealed_sources_cannot_be_changed_and_each_round_adds_those_of_the_task():
+    agents = {x: Scripted(0.6) for x in "abc"}
+    c, first = ask(agents)
+    with pytest.raises(TypeError):
+        first.seen["a"] = first.seen["b"]
+    # 即使首轮带来的来源有缺，后续各轮仍按当前任务自身的来源核对
+    bare = replace(first, seen={k: replace(v, sources=frozenset()) for k, v in first.seen.items()})
+    d = c.debate(task(), ABC, bare, PLAN)
+    assert all(v.sources == {"synthetic"} for p in d.phases for v in p.seen.values())
+    assert {m.sources for p in d.phases for m in p.messages} == {("synthetic",)}
+
+
 def test_peers_are_anonymous_and_order_is_stable():
     agents = {x: Scripted(0.6, 0.6) for x in "abc"}
     _, d = debate(agents)
