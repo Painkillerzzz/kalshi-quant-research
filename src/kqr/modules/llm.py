@@ -11,8 +11,8 @@ from collections.abc import Mapping
 
 from kqr.llm.gate import Gate
 from kqr.llm.policy import AGENT
-from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, Text
-from kqr.models.interface import PredictionRequest
+from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, RecordFault, Text
+from kqr.models.render import meaning, render
 from kqr.modules.types import Amount, Choice, Context, Distribution, Frozen, Halt, ModuleSpec, Port, Received, Result, Subject, _need, digest
 
 VERSION = "1"
@@ -32,6 +32,7 @@ class LlmModule:
         _need(REQUIRED <= set(params) <= REQUIRED | set(OPTIONAL), f"参数须为 {sorted(REQUIRED)}，可选 {sorted(OPTIONAL)}")
         _need(params["output"] in ("distribution", "choice"), "输出只能是 distribution 或 choice")
         self._gate, self._params = gate, OPTIONAL | dict(params)
+        _need(all(self._params[k].isascii() and self._params[k].isdigit() and int(self._params[k]) > 0 for k in OPTIONAL), f"{sorted(OPTIONAL)} 须为正整数")
         rules = digest([gate.policy.digest(), gate.policy.mode, gate.policy.llm_enabled])  # 权限或执行方式不同，结果不得互相复用
         self.spec = ModuleSpec("llm", VERSION, params, (Port("request", "features"),), params["output"], capabilities=("external",), provider=params["provider"], artifact_sha256=rules, frozen=frozen)
 
@@ -45,16 +46,20 @@ class LlmModule:
         if p["prompt_source"] not in sources:  # 模块不能自报来源，只有写进输入，下游才会继承
             return Result.failed("denied:prompt_source_not_in_inputs")
         vote = p["output"] == "choice"
-        question = Question(subject.event_ticker, _meaning(subject), subject.rules_sha256, min(m.close_time_ns for m in features.markets), tuple(s.name for s in subject.states))
-        ask = Text(_render(features, question), sources, tuple(sorted(features.evidence_ids)))
-        result = self._gate.predict(GenerationRequest(
+        question = Question(subject.event_ticker, meaning(subject.states), subject.rules_sha256, min(m.close_time_ns for m in features.markets), tuple(s.name for s in subject.states))
+        ask = Text(render(features, question.event, question.direction), sources, tuple(sorted(features.evidence_ids)))
+        request = GenerationRequest(
             f"{ctx.run_id}/{ctx.node}/{subject.sha256}", ctx.node, subject.sample_id, subject.environment, subject.decision_time_ns, ctx.started_at_ns, ctx.deadline_ns,
             ModelRef(p["provider"], p["model_id"]), (Message("user", (ask,)),), p["prompt_version"], ctx.snapshot_id, self._gate.policy.digest(),
             system=Text(p["prompt"], (p["prompt_source"],)), question=None if vote else question, response_schema=_ballot(question) if vote else None,
             limits=Limits(int(p["max_output_tokens"]), int(p["timeout_ns"]), int(p["max_attempts"]), max_cost_microusd=ctx.limits.cost_micro_usd,
                           max_requests=ctx.limits.calls, max_tokens=ctx.limits.tokens),
             exploratory=ctx.mode == "offline",
-        ))  # fmt: skip
+        )  # fmt: skip
+        try:
+            result = self._gate.predict(request)
+        except RecordFault as e:
+            raise Halt(f"{ctx.node}：{e}") from e
         if result.status == "replay_missing":
             raise Halt(f"{ctx.node} 没有封存记录：{result.reason}")
         known = {"used": _used(result), "elapsed_ns": max(0, result.available_at_ns - ctx.started_at_ns)}
@@ -96,14 +101,3 @@ def _ballot(question: Question) -> str:
         "rationale": {"type": "string", "maxLength": 1000, "description": "简短、可核查的结论依据，不要写推理过程"},
     }
     return json.dumps({"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}, ensure_ascii=False)
-
-
-def _meaning(subject: Subject) -> str:
-    return "；".join(f"{s.name}：" + ("异常结算" if s.abnormal else f"结算为 YES 的市场 {list(s.yes_markets)}") for s in subject.states)
-
-
-def _render(features: PredictionRequest, question: Question) -> str:
-    """只写决策时可见的内容。缺失照写原因，不补值。"""
-    rows = [{"name": f.name, "evidence_ids": f.evidence_ids} | ({"missing": f.reason} if f.value is None else {"value": f.value}) for f in features.features]
-    terms = [{"market": m.ticker, "strike_type": m.strike_type, "floor": m.floor_strike_raw, "cap": m.cap_strike_raw, "unit": m.strike_unit, "evidence_id": m.evidence_id} for m in features.markets]
-    return json.dumps({"event": question.event, "states": question.direction, "markets": terms, "features": rows, "decision_time_ns": features.decision_time_ns}, ensure_ascii=False)

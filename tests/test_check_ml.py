@@ -74,11 +74,21 @@ def test_the_list_may_be_reordered_and_extended(tmp_path):
     assert run(tmp_path / "b", [*PARTS, "tests/test_learn_new.py"], groups).returncode == 7
 
 
+PATHS = (SCRIPT.parents[1] / ".github" / "workflows" / "ml-checks.yml").read_text().split("paths: &paths")[1].split("push:")[0]
+LISTED = {line.strip("- ") for line in PATHS.splitlines()}
+
+
 def test_a_change_to_any_tool_it_runs_triggers_the_workflow():
     """G0-CI-154-01：只改报告器时也要真正断网跑一遍。"""
-    paths = (SCRIPT.parents[1] / ".github" / "workflows" / "ml-checks.yml").read_text().split("paths: &paths")[1].split("push:")[0]
-    listed = {line.strip("- ") for line in paths.splitlines()}
-    assert {"tools/check_ml.sh", *re.findall(r"tools/\w+\.\w+", SCRIPT.read_text())} <= listed
+    assert {"tools/check_ml.sh", *re.findall(r"tools/\w+\.\w+", SCRIPT.read_text())} <= LISTED
+
+
+def test_a_change_to_a_sample_the_model_tests_read_triggers_the_workflow():
+    """模型用例直接读取 research/ 下的合成样本，只改样本时也要跑。"""
+    assert "research/examples/**" in LISTED
+    for p in (SCRIPT.parents[1] / "tests").glob("test_learn_*.py"):
+        for used in re.findall(r"research/[\w./-]+", p.read_text(encoding="utf-8")):
+            assert used.startswith("research/examples/"), f"{p.name} 读取 {used}，请加入 ml-checks.yml 的 paths"
 
 
 CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只剩跳过": 1, "有一项跳过": 1, "有一项失败": 1, "多出未登记的组": 1}
