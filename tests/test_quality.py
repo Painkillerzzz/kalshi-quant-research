@@ -1223,7 +1223,7 @@ def test_g1_write_03_continuous_but_late_is_not_valid():
     tape.late(30, 6, 26)  # 晚 4 秒，在门槛之内
     spans, m = timely(tape, 30)
     assert spans == [(0, 12, None), (12, 20, "received_late"), (20, 30, None)]
-    assert m["receive_delay"] == [{"hour_ns": 0, "deltas": 4, "untimed": 0, "over_1s": 2, "over_5s": 2, "over_15s": 0, "max_ms": 8000}]  # 恰在报告结束时收到的不计入本报告
+    assert m["receive_delay"] == [{"subscription_id": "x", "hour_ns": 0, "deltas": 4, "untimed": 0, "p50_ms": 500, "p95_ms": 8000, "p99_ms": 8000, "max_ms": 8000, "over_5s": 2}]  # 恰在报告结束时收到的不计入本报告
 
 
 def test_late_periods_join_and_never_start_before_the_connection():
@@ -1246,7 +1246,7 @@ def test_another_timely_copy_covers_a_late_one():
     rows = sorted(tape.rows + other.rows, key=lambda r: r["received_at_ns"])
     tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
     spans, m = timely(tape, 20.5)
-    assert [c for *_, c in spans] == [None] * len(spans) and m["receive_delay"][0]["deltas"] == 3 and m["receive_delay"][0]["over_5s"] == 1
+    assert [c for *_, c in spans] == [None] * len(spans) and [(x["subscription_id"], x["deltas"], x["over_5s"]) for x in m["receive_delay"]] == [("x", 1, 1), ("y", 2, 0)]
 
 
 def test_deltas_without_an_exchange_time_are_counted_not_judged():
@@ -1265,37 +1265,85 @@ def test_a_recorded_stall_counts_even_when_the_market_is_quiet(lasted, expected)
     assert timely(tape, 40)[0] == expected
 
 
-def test_a_pause_counts_and_a_backlog_that_caught_up_does_not():
+def test_a_backlog_that_caught_up_does_not_count():
     tape = begun()
     tape.note(10, "write_backlog", state="started", late_ms=5000)
-    tape.note(12, "receive_paused", state="started")
-    tape.note(18, "receive_paused", state="ended", lasted_ms=6000)
     tape.note(25, "write_backlog", state="ended", late_ms=20000)
     tape.snap(40, 2, "SYN-M1")
-    assert timely(tape, 40)[0] == [(0, 12, None), (12, 18, "receive_paused"), (18, 40, None)]
+    assert timely(tape, 40)[0] == [(0, 40, None)]
 
 
-@pytest.mark.parametrize("event,start", [("write_backlog", 15), ("receive_paused", 20)])
-def test_a_killed_recorder_with_an_open_alarm_is_not_certified_until_a_new_snapshot(event, start):
+def paused(tape, t, state, conn="c1"):
+    return tape.add(t, "ws_event", conn, event="receive_paused", state=state)
+
+
+def test_every_pause_counts_for_the_connection_that_paused():
+    """停读再短也不算有效，只影响停读的那一路；另一路没有停的，采用另一路。"""
     tape = begun()
-    tape.note(20, event, state="started", **({"late_ms": 5000} if event == "write_backlog" else {}))
+    for a, b in ((10, 10.15), (12, 18)):
+        paused(tape, a, "started")
+        paused(tape, b, "ended")
+    tape.snap(40, 2, "SYN-M1")
+    alone, _ = timely(tape, 40)
+    assert alone == [(0, 10, None), (10, 10.15, "receive_paused"), (10.15, 12, None), (12, 18, "receive_paused"), (18, 40, None)]
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 15 * 10**9, "markets": {"SYN-M1": [[0, 15 * 10**9]]}})
+    assert r["receive_pauses"] == [{"subscription_id": "x", "markets": ["SYN-M1"], "pauses": 2, "paused_ns": 3_150_000_000, "longest_ns": 3 * 10**9}]
+    other = begun("c2", lane="y")
+    other.snap(40, 2, "SYN-M1", "c2")
+    rows = sorted(tape.rows + other.rows, key=lambda r: r["received_at_ns"])
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    assert {c for *_, c in timely(tape, 40)[0]} == {None}
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_pause_without_an_end_lasts_until_the_connection_is_gone(closed):
+    """停读中断开、取消或进程中断：没有终点，到该连接结束；新连接取得快照后照常有效。"""
+    tape = begun()
+    paused(tape, 20, "started")
+    tape.late(25, 2, 24.9)
+    if closed:
+        tape.add(30, "ws_close", "c1", reason="cancelled")
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
+    spans, _ = timely(tape, 80)
+    assert spans[:2] == [(0, 20, None), (20, 25, "receive_paused")] and spans[-2:] == [(60, 70, "awaiting_snapshot"), (70, 80, None)]
+    assert not any(c is None for a, _, c in spans if 20 <= a < 70)
+
+
+def test_a_killed_recorder_with_an_open_backlog_is_not_certified_until_a_new_snapshot():
+    tape = begun()
+    tape.note(20, "write_backlog", state="started", late_ms=5000)
     tape.late(25, 2, 24.9)  # 已落盘的一部分；其后的队列随进程丢失
     tape.open(60, "c2")
     tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
     for r in tape.rows:
         r["recorder_instance_id"] = "r2" if r["received_at_ns"] >= 60 * 10**9 else "r1"
-    tape.snap(70, 1, "SYN-M1", "c2")
-    tape.rows[-1]["recorder_instance_id"] = "r2"
-    tape.late(80, 2, 79.9, "c2")
-    cause = {"write_backlog": "write_backlog_open", "receive_paused": "receive_paused"}[event]
-    assert timely(tape, 80)[0] == [(0, start, None), (start, 25, cause), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot"), (70, 80, None)]
+    assert timely(tape, 80)[0] == [(0, 15, None), (15, 25, "write_backlog_open"), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot"), (70, 80, None)]
 
 
-def test_an_alarm_still_open_at_the_end_of_the_report_reaches_the_end():
+def test_alarms_still_open_at_the_end_of_the_report_reach_the_end():
+    for add, cause in ((lambda t: paused(t, 20, "started"), "receive_paused"), (lambda t: t.note(20, "write_backlog", state="started", late_ms=0), "write_backlog_open")):
+        tape = begun()
+        add(tape)
+        tape.snap(40, 2, "SYN-M1")
+        assert timely(tape, 40)[0] == [(0, 20, None), (20, 40, cause)]
+
+
+def test_delay_percentiles_are_observed_values_per_subscription_and_hour():
     tape = begun()
-    tape.note(20, "receive_paused", state="started")
-    tape.snap(40, 2, "SYN-M1")
-    assert timely(tape, 40)[0] == [(0, 20, None), (20, 40, "receive_paused")]
+    for i in range(100):
+        tape.late(10 + i, 2 + i, 10 + i - (i + 1) / 100)  # 晚 10 至 1000 毫秒，各一条
+    tape.late(3600, 102, 3593)
+    tape.delta(3601, 103, "SYN-M1")
+    _, m = timely(tape, 3602)
+    assert m["receive_delay"] == [
+        {"subscription_id": "x", "hour_ns": 0, "deltas": 100, "untimed": 0, "p50_ms": 500, "p95_ms": 950, "p99_ms": 990, "max_ms": 1000, "over_5s": 0},
+        {"subscription_id": "x", "hour_ns": 3600 * 10**9, "deltas": 2, "untimed": 1, "p50_ms": 7000, "p95_ms": 7000, "p99_ms": 7000, "max_ms": 7000, "over_5s": 1},
+    ]
 
 
 def test_lost_tail_without_any_alarm_stays_a_gap():

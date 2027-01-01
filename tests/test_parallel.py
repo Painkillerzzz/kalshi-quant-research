@@ -78,9 +78,11 @@ def tape(rng: random.Random, n: int) -> list[dict]:
             put("ws_event", c["conn"], event="snapshot_check", markets=c["markets"])
         elif x < 0.905:
             put("storage_event", event="receive_stalled", lasted_ms=rng.choice([2000, 7000]))
-        elif x < 0.915:
-            put("storage_event", event=rng.choice(["receive_paused", "write_backlog"]), state=rng.choice(["started", "ended"]), late_ms=5000)
-        elif x < 0.92:
+        elif x < 0.91:
+            put("storage_event", event="write_backlog", state=rng.choice(["started", "ended"]), late_ms=5000)
+        elif x < 0.93:
+            put("ws_event", c["conn"], event="receive_paused", state=rng.choice(["started", "ended"]))
+        elif x < 0.935:
             put("ws_frame", raw='{"type":"ok"}')
         elif x < 0.95:
             put("rest_page", path=f"/markets/{m}/orderbook", raw=json.dumps({"orderbook_fp": {"yes_dollars": [["0.4000", "5.00"]], "no_dollars": []}}), requested_at_ns=max(0, at - S))
@@ -153,7 +155,7 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
 
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
-    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0}
+    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0}
     for seed in range(40):
         rows = [{**r, "ingest_seq": i, "raw_ref": str(i), "raw_sha256": r.get("raw"), "environment": "synthetic"} for i, r in enumerate(tape(random.Random(seed), 160))]
         v = judge_frames(ordered(rows))
@@ -162,9 +164,11 @@ def test_the_generated_tapes_reach_every_difficult_case():
         reached["冲突"] += bool(v.conflicts)
         reached["迟到"] += any(c["late_frames"] for c in connections)
         end = rows[-1]["received_at_ns"] + 1
-        reached["收到偏晚"] += "received_late" in quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
+        lost = quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
+        reached["收到偏晚"] += "received_late" in lost
+        reached["停读"] += "receive_paused" in lost
         reached["取代"] += any(c["superseded_by"] for c in connections)
-    assert min(reached.values()) >= 30, reached
+    assert reached.pop("停读") >= 10 and min(reached.values()) >= 30, reached
 
 
 def test_supersession_is_seen_from_a_segment_without_own_records(tmp_path, pools):

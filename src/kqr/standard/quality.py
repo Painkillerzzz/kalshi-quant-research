@@ -63,8 +63,8 @@ def _joined(spans: list[dict]) -> list[dict]:
     return out
 
 
-def _stale(spans: list[dict], late: list[list]) -> list[dict]:
-    """有效区间中，变化已经发生而迟迟没有收到的部分改记缺口。两者都按时间排列，一遍走完。"""
+def _stale(spans: list[dict], late: list[list], cause: str) -> list[dict]:
+    """有效区间中，没有及时收到的部分改记缺口。两者都按时间排列，一遍走完。"""
     out, i = [], 0
     for s in spans:
         if s["state"] != "valid":
@@ -78,7 +78,7 @@ def _stale(spans: list[dict], late: list[list]) -> list[dict]:
             a, b = max(at, late[k][0]), min(end, late[k][1])
             if at < a:
                 out.append({**s, "start_ns": at, "end_ns": a})
-            out.append({**s, "start_ns": a, "end_ns": b, "state": "gap", "cause": "received_late", "evidence_ref": late[k][2]})
+            out.append({**s, "start_ns": a, "end_ns": b, "state": "gap", "cause": cause, "evidence_ref": late[k][2]})
             at, k = b, k + 1
         if at < end:
             out.append({**s, "start_ns": at})
@@ -86,16 +86,16 @@ def _stale(spans: list[dict], late: list[list]) -> list[dict]:
 
 
 def interruptions(others, end: int) -> list[tuple]:
-    """录制进程自己记下的接收停顿、暂停读取与没有结束的积压：(原因, 起, 止, 证据)。对同一进程的各路都成立。
+    """录制进程自己记下的接收循环停顿，与没有结束的写盘积压：(原因, 起, 止, 证据)。对同一进程的各路都成立。
 
-    停顿不超过迟到门槛的不算。暂停或积压没有等到结束的，说明进程中断，一直算到下一个录制进程开始写入；其后各路本来就要等新快照。
+    停顿不超过迟到门槛的不算。积压最终追上的，收到时刻仍然准确；没有等到结束的，说明进程在积压中中断，
+    自最早一条未落盘的记录起，到下一个录制进程开始写入为止，其后各路本来就要等新快照。
     """
-    out, pending = [], {}  # (录制实例, 事件) → (起, 证据)
-    causes = {"receive_paused": "receive_paused", "write_backlog": "write_backlog_open"}
+    out, pending = [], {}  # 录制实例 → (起, 证据)
 
     def unfinished(until, *still):
-        for key in [k for k in pending if k[0] not in still]:
-            out.append((causes[key[1]], pending[key][0], until, pending.pop(key)[1]))
+        for k in [k for k in pending if k not in still]:
+            out.append(("write_backlog_open", pending[k][0], until, pending.pop(k)[1]))
 
     for r in others:
         at = r.get("received_at_ns")
@@ -103,19 +103,33 @@ def interruptions(others, end: int) -> list[tuple]:
             continue
         instance = r.get("recorder_instance_id")
         unfinished(at, instance)
-        if r["kind"] != "storage_event" or r.get("event") not in (*causes, "receive_stalled"):
+        if r["kind"] != "storage_event":
             continue
-        event, ms = r["event"], r.get("lasted_ms") or r.get("late_ms") or 0
-        if event == "receive_stalled":
-            if ms * 10**6 >= LATE_NS:
-                out.append((event, at - ms * 10**6 - 250 * 10**6, at, r["raw_ref"]))  # 按节拍测得，至多少计 0.25 秒
-        elif r.get("state") == "started":
-            pending[instance, event] = at - (r.get("late_ms") or 0) * 10**6, r["raw_ref"]
-        elif found := pending.pop((instance, event), None):
-            if event == "receive_paused":  # 积压而最终追上的，收到时刻仍然准确
-                out.append((event, found[0], at, found[1]))
+        if r["event"] == "receive_stalled":
+            if r["lasted_ms"] * 10**6 >= LATE_NS:
+                out.append(("receive_stalled", at - r["lasted_ms"] * 10**6 - 250 * 10**6, at, r["raw_ref"]))  # 按节拍测得，至多少计 0.25 秒
+        elif r["event"] == "write_backlog":
+            if r["state"] == "started":
+                pending[instance] = at - r["late_ms"] * 10**6, r["raw_ref"]
+            else:
+                pending.pop(instance, None)
     unfinished(end)
     return [x for x in out if x[1] < x[2]]
+
+
+def _percentiles(seen: dict) -> dict:
+    """{晚到的毫秒数: 增量数} → 分位数，按最近秩取实际出现过的值。没有交易所时刻的单独计数。"""
+    timed = sorted((ms, n) for ms, n in seen.items() if ms is not None)
+    total = sum(n for _, n in timed)
+    out = {"deltas": total + seen.get(None, 0), "untimed": seen.get(None, 0), "p50_ms": None, "p95_ms": None, "p99_ms": None, "max_ms": timed[-1][0] if timed else None}
+    for q in (50, 95, 99):
+        count = 0
+        for ms, n in timed:
+            count += n
+            if count * 100 >= total * q:
+                out[f"p{q}_ms"] = ms
+                break
+    return out | {"over_5s": sum(n for ms, n in timed if ms * 10**6 > LATE_NS)}
 
 
 def _same_subscription(a: dict, b: dict) -> bool:
@@ -171,7 +185,8 @@ def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dic
 class _Lane:
     """一个逻辑订阅的重算。各路状态互不相通，因此可以在同一遍读取中一起推进。"""
 
-    def __init__(self, markets: frozenset, planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int):
+    def __init__(self, name: str | None, markets: frozenset, planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int):
+        self.name = name  # 逻辑订阅标识
         self.wanted = [m for m in sorted(markets) if m in planned]
         self.state = Continuity(sorted(markets), start, verdicts.conflicts, end)
         self.probe = SpotProbe({m: spots[m] for m in self.wanted if m in spots})
@@ -191,7 +206,7 @@ def _replay(source, connections: list[dict], planned, spots: dict, verdicts: Fra
     for c in connections:
         key = c["id"], c["markets"]
         if key not in lanes:
-            lanes[key] = _Lane(c["markets"], planned, spots, verdicts, start, end)
+            lanes[key] = _Lane(c["id"], c["markets"], planned, spots, verdicts, start, end)
         members[c["connection"]] = lanes[key]
     for c in connections:
         if (new := c["superseded_by"]) and members[new] is not members[c["connection"]]:
@@ -231,7 +246,8 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     source, start, end = ordered(records), plan["start_ns"], plan["end_ns"]
     if not start < end:
         raise ValueError("报告时段为空")
-    layers, delays = {m: [] for m in plan["markets"]}, {m: {} for m in plan["markets"]}
+    layers, delays = {m: [] for m in plan["markets"]}, {m: [] for m in plan["markets"]}
+    pauses = []
     verdicts = verdicts or judge_frames(source)
     connections, windows = scan.survey(damages) if scan else _survey(source, damages, start, end)
     anomalies = _by_hour(verdicts.anomalies, start, end)
@@ -257,11 +273,10 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
             for k in checks[m]:
                 checks[m][k] += c.checks[m][k]
         for m in wanted:
-            layers[m].append(_stale(spans[m], c.markets[m].late))
-            for hour, n in c.markets[m].delays.items():
-                total = delays[m].setdefault(hour, dict.fromkeys(n, 0))
-                for k, v in n.items():
-                    total[k] = max(total[k], v) if k == "max_ms" else total[k] + v
+            layers[m].append(_stale(_stale(spans[m], c.paused, "receive_paused"), c.markets[m].late, "received_late"))
+            delays[m] += [{"subscription_id": lane.name, "hour_ns": h, **_percentiles(seen)} for h, seen in c.markets[m].delays.items()]
+        if stops := [(max(a, start), min(b, end)) for a, b, _ in c.paused if a < end and b > start]:
+            pauses.append({"subscription_id": lane.name, "markets": wanted, "pauses": len(stops), "paused_ns": sum(b - a for a, b in stops), "longest_ns": max(b - a for a, b in stops)})
 
     halts = interruptions((others or source)(), end)
     result, totals = {}, dict.fromkeys(STATES, 0)
@@ -299,7 +314,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
             rest[verdict] += 1
             if verdict == "differed":
                 differences.append({"market": m, "source": "rest", "evidence_ref": s["ref"], "at_ns": s["at"], "levels": levels})
-        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "frame_anomalies": anomalies.get(m, []), "receive_delay": [{"hour_ns": h, **n} for h, n in sorted(delays[m].items())], "intervals": spans}
+        result[m] = {**_summary(time, lost), "snapshot_checks": {"stream": checks[m], "rest": rest}, "frame_anomalies": anomalies.get(m, []), "receive_delay": sorted(delays[m], key=lambda x: (x["hour_ns"], x["subscription_id"] or "")), "intervals": spans}
     lost = {}
     for r in result.values():
         for k, v in r["lost_ns"].items():
@@ -309,7 +324,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "other_frame_anomalies": {m: v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "receive_pauses": sorted(pauses, key=lambda x: (x["subscription_id"] or "", x["markets"])), "other_frame_anomalies": {m: v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

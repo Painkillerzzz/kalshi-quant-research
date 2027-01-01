@@ -16,7 +16,6 @@ CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅�
 SEEN_LIMIT = 200_000
 HOUR_NS = 3600 * 10**9
 LATE_NS = 5 * 10**9  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见
-DELAYS_S = (1, 5, 15)
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
 
 
@@ -39,7 +38,7 @@ def whole(x) -> bool:
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
-    delays: dict = field(default_factory=dict)  # 小时 → 增量数、无时刻的增量数、各档超时数、最长毫秒数
+    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
@@ -119,6 +118,8 @@ class Continuity:
         self.start_ns = start_ns
         self.current: str | None = None
         self.opened_ns = start_ns
+        self.pausing: tuple | None = None  # 录制端停读的起点与证据，尚无终点
+        self.paused: list = []  # [起, 止, 证据]，互不相交
         self.sid: int | None = None
         self.last_seq: int | None = None
         # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
@@ -139,6 +140,8 @@ class Continuity:
 
     def feed(self, rec: dict) -> None:
         kind = rec["kind"]
+        if kind in ("ws_open", "ws_superseded"):
+            self._resumed(rec["received_at_ns"])
         if kind == "ws_open":
             self._opened(rec)
         elif kind == "ws_superseded":  # 重算时由后继连接的打开推出，不是段内记录
@@ -149,10 +152,15 @@ class Continuity:
             if kind == "ws_frame":
                 self._isolate(rec, "late_from_closed_connection")
         elif kind == "ws_close":
+            self._resumed(rec["received_at_ns"])
             self._break("connection_closed")
             self.current = None
         elif kind == "ws_event":
-            if rec.get("event") == "snapshot_check" and self._counted(rec):
+            if rec.get("event") == "receive_paused" and self.end_ns is not None:
+                self._resumed(rec["received_at_ns"])
+                if rec["state"] == "started":
+                    self.pausing = rec["received_at_ns"], rec["raw_ref"]
+            elif rec.get("event") == "snapshot_check" and self._counted(rec):
                 for name in rec["markets"]:
                     if name in self.checks:
                         self.checks[name]["requested"] += 1
@@ -162,6 +170,7 @@ class Continuity:
     def finish(self, end_ns: int) -> list[dict]:
         """产出互斥且完备的区间。最后一个连续帧之后没有证据，记为缺口。"""
         out = []
+        self._resumed(end_ns)
         for name, m in self.markets.items():
             if m.emptied:  # 始终没有说明：上一份快照至清空之间同样无法证实
                 m.revoke(m.emptied.since, m.emptied.at, "empty_unexplained", m.emptied.ref)
@@ -353,18 +362,14 @@ class Continuity:
             self.need_snapshot = True
 
     def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> None:
-        """增量的交易所时刻与收到时刻之差，含网络与两端时钟差。起点不早于本连接打开：更早的变化已含在快照里。"""
+        """增量的交易所时刻与收到时刻之差，含网络与两端时钟差。起点不早于本连接打开：更早的变化已含在快照里。在线录制不累计。"""
+        if self.end_ns is None:
+            return
         at = rec["received_at_ns"]
         if self._counted(rec):
-            n = m.delays.setdefault(at // HOUR_NS * HOUR_NS, {"deltas": 0, "untimed": 0, **{f"over_{s}s": 0 for s in DELAYS_S}, "max_ms": 0})
-            n["deltas"] += 1
-            if not whole(ts_ms):
-                n["untimed"] += 1
-            else:
-                ms = at // 10**6 - ts_ms
-                n["max_ms"] = max(n["max_ms"], ms)
-                for s in DELAYS_S:
-                    n[f"over_{s}s"] += ms > s * 1000
+            ms = at // 10**6 - ts_ms if whole(ts_ms) else None
+            seen = m.delays.setdefault(at // HOUR_NS * HOUR_NS, {})
+            seen[ms] = seen.get(ms, 0) + 1
         if whole(ts_ms) and at - ts_ms * 10**6 > LATE_NS:
             start, ref = max(ts_ms * 10**6, self.opened_ns), rec["raw_ref"]
             while m.late and start <= m.late[-1][1]:  # 收到时刻递增，因此只会与末尾几段相接
@@ -372,6 +377,12 @@ class Continuity:
                 start = min(start, a)
             if start < at:
                 m.late.append([start, at, ref])
+
+    def _resumed(self, at: int) -> None:
+        """停读到此为止：已读完积下的内容，或连接已经结束。"""
+        if self.pausing and self.pausing[0] < at:
+            self.paused.append([self.pausing[0], at, self.pausing[1]])
+        self.pausing = None
 
     def _check(self, m: _Market, name: str, book: dict, rec: dict) -> None:
         """把按序处理到该快照之前的本地簿，与快照给出的新基准比较。
