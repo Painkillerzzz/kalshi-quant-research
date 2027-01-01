@@ -119,10 +119,10 @@ class World:
     def venue(self):
         return SimVenue(data_environment=ENV, rules=lambda t, at: RULES, grade=self.grade, **self.settings)
 
-    def event(self, at, kind, payload=None, ticker="A", seen=None, tier=Tier.V1, stream="s"):
+    def event(self, at, kind, payload=None, ticker="A", seen=None, tier=Tier.V1, stream="s", evidence=None):
         self.n += 1
         available = at if seen is None and tier is not Tier.V3 else seen
-        self.events.append(Event(f"{stream}-{ticker}", self.n, kind, (ENV, ticker), at, 1, available, tier, f"q{self.n}", payload))
+        self.events.append(Event(f"{stream}-{ticker}", self.n, kind, (ENV, ticker), at, 1, available, tier, evidence or f"q{self.n}", payload))
 
     def show(self, at, asks=ASKS, bids=(), **kw):
         self.event(at, Kind.BOOK, Quotes(bids, asks, 0, at, at, "snap", "lane"), **kw)
@@ -132,7 +132,7 @@ class World:
         self.plan.setdefault(at, []).append(intent)
 
     def settle(self, at, value, ticker="A", revision=0, pay=True, seen=None):
-        self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, seen, stream="life")
+        self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, seen, stream="life", evidence="ev-r")
         if pay:
             self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, seen, stream="life")
 
