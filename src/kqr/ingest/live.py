@@ -111,7 +111,8 @@ class Live:
         self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
-        self._skipping: set[str] = set()  # 因待写内容过多而没有采用最近一次目录的系列
+        self._torn: dict[str, frozenset] = {}  # 系列 → 最近一次目录中时间或归组自相矛盾的市场
+        self._skipping: dict[str, dict] = {}  # 正在跳过的系列 → 其间失败的次数与最后原因
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
         self._resuming = resuming  # 刚从写满中恢复：存储已恢复，等首路收到快照后再报告行情恢复
@@ -206,8 +207,10 @@ class Live:
         """取目录并据此增减各路。任何一次坏目录（失败、截断、空页、骤减）都不影响仍应录制的各路。
 
         每个市场以最近一次目录给出的时间为准，录到收盘后的保留期结束；从目录中消失不算收盘。
-        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内。
+        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内；
+        其间查询失败同样算跳过。直到有一次完整取回、留存并采用，跳过才结束。
         """
+        asked = time.time_ns()
         try:
             pages = await asyncio.to_thread(self._list, series)
             rows = [r for p in pages for r in market_rows(p.response.text)[0]]
@@ -215,32 +218,57 @@ class Live:
             terms = digest(sorted(([r["ticker"], source_definition(r)] for r in rows), key=lambda x: x[0]))
         except Exception as e:  # 只含网络与解析；落盘在下面，其错误照常终止录制
             now = time.monotonic()
+            reason = str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__
+            if self.store.full:  # 逐次写入会加重积压，只记开始，其后的次数在结束时给出
+                self._skip(series, asked, reason)
+            else:
+                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "raw_kept": False, "requested_at_ns": asked, "received_at_ns": time.time_ns()})
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
                 self._failing[series] = now
-                _notice("discovery_failed", series, str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__)
+                _notice("discovery_failed", series, reason)
         else:
             skipping = self.store.full
-            if skipping != (series in self._skipping):
-                (self._skipping.add if skipping else self._skipping.discard)(series)
-                self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started" if skipping else "ended", "series": series, "since_ns": pages[0].response.received_at_ns if skipping else None, "received_at_ns": time.time_ns()})
+            if skipping:
+                self._skip(series, asked, None)
             if self._failing.pop(series, None) is not None:
                 _notice("discovery_recovered", series, "目录查询已恢复")
             # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
-            last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
-            if not skipping and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
-                for p in pages:
-                    r = p.response
-                    self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
-                self._shape[series] = shape, terms, time.monotonic()
+            last_shape, last_terms, at, kept = self._shape.get(series, (None, None, 0.0, []))
+            changed = shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S
+            if changed and not skipping:
+                kept, last_terms = [], terms
+                for r in (p.response for p in pages):
+                    kept.append(self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text})["ingest_seq"])
+                self._shape[series] = shape, terms, time.monotonic(), kept
             if not skipping:
+                # 每次完整取回都在末尾留一条：没有另存时，分得清“没有变化”与“没有查到”；另存时，证明各页已写全，写到一半中断的没有这一条
+                facts = {}
+                for r in rows:  # 翻页期间目录变动，同一市场可能列出两次
+                    facts.setdefault(r["ticker"], set()).add(digest([r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"], source_definition(r)]))
+                self.store.append({
+                    "kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_checked", "series": series, "saved": changed, "pages": len(pages), "rows": len(rows), "markets": len(facts), "conflicts": sorted(m for m, f in facts.items() if len(f) > 1), "min_close_ts": pages[0].response.params["min_close_ts"],
+                    "requested_at_ns": pages[0].response.requested_at_ns, "received_at_ns": pages[-1].response.received_at_ns,
+                    "markets_sha256": digest([list(x) for x in shape]), "terms_sha256": terms, "kept_terms_sha256": last_terms, "kept_ingest_seqs": kept,
+                })  # fmt: skip
                 self._merge(series, rows)
+                if series in self._skipping:
+                    self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "ended", "series": series, **self._skipping.pop(series), "received_at_ns": time.time_ns()})
         now = self.public.clock()
         known = self._known.get(series, {})
         for m in [m for m, r in known.items() if now >= utc_ns(r["close_time"]) + self.config.linger_s * NS]:
             del known[m]
         await self._reconcile(series, due(list(known.values()), now, self.config))
+
+    def _skip(self, series: str, asked: int, failed: str | None) -> None:
+        """待写内容过多，这一次查询不留存也不采用。首次写入段内，failed 为查询本身失败的原因。"""
+        if series not in self._skipping:
+            self._skipping[series] = {"failures": 0, "last_reason": None}
+            self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started", "series": series, "since_ns": asked, "reason": failed, "raw_kept": False, "received_at_ns": time.time_ns()})
+        if failed:
+            self._skipping[series]["failures"] += 1
+            self._skipping[series]["last_reason"] = failed
 
     def _merge(self, series: str, rows: list[dict]) -> None:
         known = self._known.setdefault(series, {})
@@ -251,7 +279,23 @@ class Live:
         if absent - self._absent.get(series, frozenset()):
             _notice("discovery_shrunk", series, f"目录少了 {len(absent)} 个尚未收盘的市场，继续录制到其原定收盘")
         self._absent[series] = absent
-        known |= {r["ticker"]: {k: r[k] for k in ("ticker", "event_ticker", "open_time", "close_time")} for r in rows}
+        by_market: dict[str, list[dict]] = {}
+        for r in rows:
+            by_market.setdefault(r["ticker"], []).append({k: r[k] for k in ("ticker", "event_ticker", "open_time", "close_time")})
+        torn = set()
+        for m, versions in by_market.items():
+            if any(v != versions[0] for v in versions):
+                # 翻页期间变动，同一市场列出两种时间或归组，说不清哪个是现在的。取最早开盘与最晚收盘，宁可多录，与先后次序无关；
+                # 其中也计入此前采用的一份，因此不会据此提前停录。下一次没有冲突的目录照常取代它
+                torn.add(m)
+                versions = versions + ([known[m]] if m in known else [])
+                event = known[m]["event_ticker"] if m in known else min(v["event_ticker"] for v in versions)
+                known[m] = {"ticker": m, "event_ticker": event, "open_time": min((v["open_time"] for v in versions), key=utc_ns), "close_time": max((v["close_time"] for v in versions), key=utc_ns)}
+            else:
+                known[m] = versions[0]
+        if torn - self._torn.get(series, frozenset()):
+            _notice("discovery_conflict", series, f"目录把 {len(torn)} 个市场列出两次而时间或归组不同，按最早开盘与最晚收盘录制，等下一次目录确认")
+        self._torn[series] = frozenset(torn)
 
     async def _reconcile(self, series: str, wanted: dict[str, list[str]]) -> None:
         now = asyncio.get_running_loop().time
@@ -269,8 +313,11 @@ class Live:
                 new = [m for m in markets if m not in held]
                 if not new:
                     continue
-                # 事件中途新增市场时另开一路，不为它打断已在录制的各路
-                name = f"{event}#{copy}" if len(new) == len(markets) else f"{event}+{new[0]}#{copy}"
+                # 事件中途新增市场时另开一路，不为它打断已在录制的各路。市场可能换组：原先那一路仍在录别的事件的市场时，也不能顶掉它。
+                # 后一种名字不会与在录的重复：每路都录着自己名字里的市场，而 new 里的都没有人在录
+                name = f"{event}#{copy}"
+                if len(new) < len(markets) or name in self.lanes:
+                    name = f"{event}+{new[0]}#{copy}"
                 if self._resting.get(name, 0) > now():
                     continue
                 self.lanes[name] = (series, new, asyncio.create_task(self._lane(name, new)))
@@ -286,7 +333,8 @@ class Live:
                 self._resting[name] = asyncio.get_running_loop().time() + self.config.retry_stopped_s
                 _announce(name, e)
             finally:
-                self._recorders.pop(name, None)
+                if self._recorders.get(name) is recorder:
+                    del self._recorders[name]
 
         await self._vital(record())
 

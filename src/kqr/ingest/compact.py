@@ -18,7 +18,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 from kqr.ingest.evidence import SHA
-from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, clear_leftovers, load_segment, lock_file, mark, pack, private, read_regular, restores
+from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, clear_leftovers, listing, load_segment, lock_file, mark, pack, private, read_regular, restores
 
 EVERY_S = 10.0
 
@@ -93,13 +93,13 @@ def compact_segment(root: Path, name: str) -> int | None:
 
 
 def compact(root: Path, reported: set[str], kept: set[str] | None = None) -> tuple[int, int]:
-    """压缩现有的全部原文段，先旧后新。单段失败只报告一次，不影响其余。返回 (段数, 省下的字节)。
+    """压缩现有的全部原文段，先旧后新。单段失败只报告一次，不影响其余；目录列不出则报错退出，由录制端按已有的间隔重新启动。返回 (段数, 省下的字节)。
 
     kept 收集压缩后不更小的段，再次调用时跳过。
     """
     done = saved = 0
     kept = set() if kept is None else kept
-    waiting = [(p.lstat().st_mtime_ns, p.name.removesuffix(PLAIN)) for p in (root / "sealed").glob(f"*{PLAIN}")]
+    waiting = [(p.lstat().st_mtime_ns, p.name.removesuffix(PLAIN)) for p in listing(root / "sealed", PLAIN)]
     for _, name in sorted(waiting):
         if name in kept or name == MARKER_NAME:
             continue
@@ -119,7 +119,7 @@ def compact(root: Path, reported: set[str], kept: set[str] | None = None) -> tup
 def undo(root: Path) -> int:
     """把压缩段逐个换回原文，全部完成后撤去标记。返回段数。中断后重跑即可继续。"""
     sealed, done = root / "sealed", 0
-    for packed in sorted(sealed.glob(f"*{PACKED}")):
+    for packed in listing(sealed, PACKED):
         name = packed.name.removesuffix(PACKED)
         _owned(packed, stat.S_ISREG)
         plain = sealed / f"{name}{PLAIN}"

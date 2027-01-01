@@ -281,7 +281,7 @@ def swap_scenario(setup, parts):
 
 
 @pytest.mark.parametrize("roles", [(NO_TRADE,), (CANDIDATE,), (NO_TRADE, CANDIDATE)])
-@pytest.mark.parametrize("swap, match", [(swap_inputs, "inputs"), (swap_cash, "期初资金"), (swap_fees, "fees"), (swap_scenario, "fees")])
+@pytest.mark.parametrize("swap, match", [(swap_inputs, "inputs"), (swap_cash, "期初资金"), (swap_fees, "fees"), (swap_scenario, "费率表")])
 def test_a_replaced_field_in_the_setup_is_still_caught(registry, roles, swap, match):
     """G5-EVAL-17：接入方整体替换字段并相应改动自己的运行，对照与候选互相一致也不行。"""
     lab = Lab(change=lambda s, p: swap(s, p) if s.role in roles else None)

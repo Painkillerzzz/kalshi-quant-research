@@ -3,18 +3,24 @@
 import copy
 import json
 import random
+import shutil
+import subprocess
+import sys
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import replace
 from itertools import islice
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
 from helpers import Tape
 from replay_stubs import StubAccount, StubVenue, buy, visible_books
 
+import kqr
 from kqr.book.build import main, write_books
 from kqr.book.rebuild import rebuild_rows
+from kqr.book.rules import BUILDER_SHA256, builder_files, builder_sha256
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
@@ -23,11 +29,13 @@ from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
 M1, M2 = "SYN-M1", "SYN-M2"
 S = 10**9
 LEVELS = {"yes": [["0.4000", "10.00"]], "no": [["0.5000", "5.00"]]}
+EVIDENCE = "e" * 64  # 合成输入的证据摘要
 
 
 class Books(Tape):
@@ -63,7 +71,7 @@ def store(tmp_path):
 
     def make(tape, damages=(), rows=None):
         out = tmp_path / str(next(n))
-        write_books(tape.rows if rows is None else rows, out, damages)
+        write_books(tape.rows if rows is None else rows, out, damages, {"evidence_sha256": EVIDENCE})
         return BookStore(out)
 
     return make
@@ -1064,3 +1072,540 @@ def test_store_of_the_previous_version_must_be_rebuilt(tmp_path, missing):
     (tmp_path / "o" / "manifest.json").write_text(json.dumps(old | {"books_sha256": digest(old)}))
     with pytest.raises(StoreInvalid, match="重建"):
         BookStore(tmp_path / "o")
+
+
+# ---- 收到不及时的时段：认证、选路、交易所线与策略各如何对待（G1-WRITE-03）----
+
+
+def note(t, at, event, **x):
+    rec = t.add(at, "storage_event", None, event=event, recorder_instance_id="r1", **x)
+    rec["source"] = "recorder"
+
+
+def faulty(fault, conn="c1", sub="a", t=None):
+    """0 秒建簿，12 至 20 秒没有及时收到，30 秒起连续。"""
+    t = t or Books()
+    t.open(0, conn, markets=(M1,), sub=sub)
+    t.snap(0, 1, conn=conn)
+    seq = 2
+    if fault == "received_late":
+        t.delta(20, 2, conn=conn, ts_ms=12_000)
+        seq = 3
+    elif fault == "receive_paused":
+        t.add(12, "ws_event", conn, event="receive_paused", state="started")
+        t.add(20, "ws_event", conn, event="receive_paused", state="ended")
+    elif fault == "receive_stalled":
+        note(t, 20, "receive_stalled", lasted_ms=7750)
+    elif fault == "write_backlog_open":
+        note(t, 20, "write_backlog", state="started", late_ms=8000)
+    t.delta(30, seq, conn=conn)
+    t.delta(40, seq + 1, conn=conn)
+    return t
+
+
+def in_order(t):
+    rows = sorted(t.rows, key=lambda r: r["received_at_ns"])
+    return [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+
+
+def reported(rows, end, markets=(M1,)):
+    return quality_report(rows, {"start_ns": 0, "end_ns": end * S, "markets": {m: [[0, end * S]] for m in markets}})["markets"]
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused", "receive_stalled", "write_backlog_open"])
+def test_g1_write_03_certificates_refuse_what_the_report_refuses(store, fault):
+    rows = in_order(faulty(fault))
+    s = store(None, rows=rows)
+    gap = ("invalid_book", fault)
+    assert s.certified_as_of(M1, 11 * S).ok and why(s.certified_as_of(M1, 15 * S)) == gap
+    for at, ok in ((12 * S - 1, True), (12 * S, False), (20 * S - 1, False), (20 * S + TIES, fault != "write_backlog_open"), (35 * S, fault != "write_backlog_open")):
+        assert s.certified_as_of(M1, at).ok is ok
+    spans = [(x["start_ns"], x["state"], x["cause"]) for x in reported(rows, 40)[M1]["intervals"]]
+    assert spans == [(0, "valid", None), (12 * S, "gap", fault)] + ([] if fault == "write_backlog_open" else [(20 * S, "valid", None)])
+    # 策略当时并不知道，照常看到过时的簿；交易所当时的深度仍然可知，晚到的变化按来源时间入线、按收到时刻得知
+    assert ask(s, 15).value.bids == ((4000, 1000),)
+    line = path(s)
+    assert not [x for x in line if isinstance(x[0], str) and x[0] != "unproven_tail"]
+    if fault == "received_late":
+        assert line[1] == (((4000, 1100),), 12 * S, 20 * S)
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused"])
+def test_g1_write_03_certificates_fall_back_to_the_timely_lane(store, fault):
+    t = faulty(fault)
+    faulty(None, "c2", "b", t)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    lanes = {at: s.certified_as_of(M1, at * S).value.lane[0] for at in (11, 15, 25)}
+    assert lanes == {11: "a", 15: "b", 25: "a"} and ask(s, 15).value.lane[0] == "a"
+    assert {x["state"] for x in reported(rows, 40)[M1]["intervals"]} == {"valid"}
+
+
+def states(intervals):
+    """[(起, 状态, 原因)]，相邻同状态同原因的合并；起点取整到毫秒，以略去为排序而推迟的纳秒。"""
+    out = []
+    for x in sorted(intervals, key=lambda x: x["start_ns"]):
+        row = round(x["start_ns"] / 1e6), x["state"], x["cause"]
+        if round(x["end_ns"] / 1e6) > row[0] and (not out or out[-1][1:] != row[1:]):
+            out.append(row)
+    return out
+
+
+@pytest.mark.parametrize("extra,late", [(0, False), (1, True)])
+@pytest.mark.parametrize("crowd", [1, 50])
+def test_g1_write_03_ordering_never_makes_a_delta_late(store, extra, late, crowd):
+    """同一纳秒先收到若干条无关记录，再收到恰好晚 5 秒的增量：排序推迟的纳秒不计入延迟；真实多 1 纳秒则两侧都降级。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    at = 17 * S + extra
+    for _ in range(crowd):
+        note(t, 17, "heartbeat")
+        t.rows[-1]["received_at_ns"] = at
+    t.delta(17, 2, ts_ms=12_000)
+    t.rows[-1]["received_at_ns"] = at
+    t.delta(30, 3)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    assert s.certified_as_of(M1, 15 * S).ok is not late
+    (report,) = reported(rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+    assert report["receive_delay"][0]["over_5s"] == late
+
+
+def test_g1_write_03_a_clock_set_back_is_refused_by_both(store):
+    """20 秒后回拨到 17 秒：两侧同样从 12 秒起不可用，到读数追上为止。策略线的时刻仍严格递增。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(20, 2)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(18, 4, ts_ms=18_000)
+    t.delta(30, 5)
+    s = store(t)
+    assert {why(s.certified_as_of(M1, at * S)) for at in (13, 16, 19)} == {("invalid_book", "clock_went_back")}
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok
+    (report,) = reported(t.rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "clock_went_back"), (20_000, "valid", None)]
+    times = [r["available_at_ns"] for r in s.table("book_deltas")]
+    assert times == sorted(set(times))
+
+
+def test_g1_write_14_certificates_need_a_known_time(store):
+    """20 秒收到没有时刻的变化：上一次变化之后都不能证明及时，认证与报告一致；另一路能证明的用另一路。策略当时照常看到。"""
+    def lane(t, conn, sub, **x):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(12, 2, conn=conn)
+        t.delta(20, 3, conn=conn, **x)
+        t.delta(30, 4, conn=conn)
+        return t
+
+    rows = in_order(lane(Books(), "c1", "a", ts_ms=None))
+    s = store(None, rows=rows)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "received_untimed")
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok and ask(s, 15).ok
+    assert states(reported(rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "received_untimed"), (20_000, "valid", None)]
+    both = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b")
+    assert store(None, rows=in_order(both)).certified_as_of(M1, 15 * S).value.lane[0] == "b"
+    neither = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b", ts_ms=None)
+    assert not store(None, rows=in_order(neither)).certified_as_of(M1, 15 * S).ok
+
+
+@pytest.mark.parametrize("before", [0, 1, 50])
+@pytest.mark.parametrize("over", [0, 1])
+def test_g1_write_14_records_in_the_same_nanosecond_do_not_shift_the_opening(store, before, over):
+    """开连接之前同一纳秒有若干条记录，盘口库里开连接的可见时刻被推后；是否超过 5 秒仍按原读数，两边结论相同。"""
+    t = Books()
+    for i in range(before):
+        note(t, 10, "compactor_restarted")
+    t.open(10, markets=(M1,))
+    t.snap(11, 1)
+    t.delta(15, 2, ts_ms=None)
+    t.rows[-1]["received_at_ns"] += over
+    rest = t.add(12.1, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=12 * S, raw=json.dumps({"orderbook_fp": {"yes_dollars": LEVELS["yes"], "no_dollars": LEVELS["no"]}}))
+    t.delta(20, 3)
+    t.delta(21, 4)
+    s, seen = store(None, rows=in_order(t)), reported(in_order(t), 21)[M1]
+    gap = any(a["start_ns"] <= 12 * S < a["end_ns"] and a["cause"] == "received_untimed" for a in seen["intervals"])
+    assert gap is bool(over) and s.certified_as_of(M1, 12 * S).ok is not gap and s.certified_as_of(M1, 16 * S).ok
+    assert ask(s, 12).ok  # 当时并不知道
+    assert seen["snapshot_checks"]["rest"]["incomparable"] == 1 and rest  # 窗口起点 10 秒时还没有快照
+
+
+@pytest.mark.parametrize("source", ["倒置的抽检", "抽检失败"])
+def test_g1_write_13_ordered_readings_reveal_a_setback_to_both(store, source):
+    def lane(t, conn, sub):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(10, 2, conn=conn)
+
+    t = Books()
+    lane(t, "c1", "a")
+    lane(t, "c2", "b")
+    t.rows = in_order(t)
+    if source == "倒置的抽检":
+        t.add(17, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=20 * S, raw="{}")
+        t.delta(17.1, 3, ts_ms=13_000)
+    else:
+        t.delta(20, 3)
+        t.add(17, "rest_event", None, event="spot_check_failed", reason="x")
+    t.delta(30, 4)
+    t.delta(30, 3, conn="c2")
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
+def test_g1_write_16_between_two_setbacks_is_still_certified(store):
+    from test_quality import two_setbacks
+
+    rows = two_setbacks()
+    s = store(None, rows=rows)
+    assert [s.certified_as_of(M1, t * S).ok for t in (15, 21, 23, 25, 35)] == [True, False, True, False, True]
+    assert states(reported(rows, 40)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 40 * S)
+
+
+def test_g1_write_13_an_alarm_reveals_a_setback_to_both(store):
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(10, 2)
+    note(t, 20, "receive_stalled", lasted_ms=2000)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(30, 4)
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
+def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
+    """随机的两路记录：任一时刻报告认为有效，当且仅当有一路的认证有效。"""
+    rng = random.Random(7)
+    seen = Counter()
+    for _ in range(12):
+        t = Books()
+        for conn, sub in (("c1", "a"), ("c2", "b")):
+            t.open(0, conn, markets=(M1,), sub=sub)
+            t.snap(0, 1, conn=conn)
+            at, seq = 0.0, 1
+            while at < 60:
+                at += rng.choice((rng.uniform(0.5, 6), 1.0))  # 两路常在同一刻收到
+                at = round(at, rng.choice((0, 3)))
+                kind = rng.random()
+                if kind < 0.15:
+                    t.add(at, "ws_event", conn, event="receive_paused", state="started")
+                    at += rng.uniform(0.1, 8)
+                    t.add(at, "ws_event", conn, event="receive_paused", state="ended")
+                elif kind < 0.2:
+                    at += 9
+                    note(t, at, "receive_stalled", lasted_ms=rng.choice((3000, 7000)))
+                else:
+                    seq += 2 if kind < 0.27 else 1
+                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 5, 7))) * 1000) if rng.random() < 0.9 else None)
+                    if kind < 0.27:
+                        seq += 1
+                        t.snap(at + 0.2, seq, conn=conn)
+        rows = in_order(t)
+        s, spans = store(None, rows=rows), reported(rows, 60)[M1]["intervals"]
+        certified = [r for r in s.table("certified_intervals")]
+        for x in spans:
+            for at in {x["start_ns"] + 2000, (x["start_ns"] + x["end_ns"]) // 2}:
+                if x["start_ns"] + 2000 <= at < x["end_ns"] - 2000:
+                    own = {r["state"] for r in certified if r["start_ns"] <= at < r["end_ns"]}
+                    assert (x["state"] == "valid") == ("valid" in own), (at, x, own)
+                    seen[x["cause"]] += 1
+    assert {"received_late", "receive_paused", "receive_stalled", "received_untimed", None} <= set(seen)
+
+
+# ---- 构建规则的摘要：同一版本、摘要自洽但由旧逻辑生成的库一律拒绝（G1-WRITE-17）----
+
+
+def restated(root, **changes):
+    """改写清单并重算摘要。值为 None 的字段去掉。"""
+    m = json.loads((root / "manifest.json").read_text())
+    m = {k: v for k, v in {**m, **changes}.items() if k != "books_sha256" and v is not None}
+    (root / "manifest.json").write_text(json.dumps(m | {"books_sha256": digest(m)}))
+
+
+@pytest.mark.parametrize("told", [None, "0" * 64])
+def test_g1_write_17_tables_built_by_other_logic_are_refused(store, told):
+    s = store(faulty("received_late"))
+    BookStore(s.root)
+    restated(s.root, builder_sha256=told)
+    with pytest.raises(StoreInvalid, match="原始段重建"):
+        BookStore(s.root)
+
+
+def test_g1_write_17_a_build_by_changed_rules_is_refused(tmp_path, monkeypatch):
+    """构建规则的任一文件改动后，先前构建的库即不再接受；只改查询、回放等其他代码不受影响。"""
+    source = Path(kqr.__file__).parent
+    shutil.copytree(source, tmp_path / "kqr")
+    assert builder_sha256(tmp_path) == BUILDER_SHA256
+    for name, same in (("book/store.py", True), ("replay/engine.py", True), ("standard/quality.py", False)):
+        with open(tmp_path / "kqr" / name, "a") as f:
+            f.write("# x\n")
+        assert (builder_sha256(tmp_path) == BUILDER_SHA256) is same, name
+    monkeypatch.setattr("kqr.book.build.BUILDER_SHA256", builder_sha256(tmp_path))
+    write_books(faulty(None).rows, tmp_path / "o")
+    with pytest.raises(StoreInvalid, match="原始段重建"):
+        BookStore(tmp_path / "o")
+
+
+def test_g1_write_17_the_rules_cover_every_module_a_build_loads():
+    """实际载入的每个 kqr 模块都在摘要范围内；唯一例外及其带入的模块只提供输出目录检查。"""
+    root = Path(kqr.__file__).parent.parent
+    run = "import sys, types; sys.modules['kqr.build'] = m = types.ModuleType('kqr.build'); m._safe_output = None; import kqr.book.build; print(*[x for x in sys.modules if x.split('.')[0] == 'kqr'])"
+    loaded = subprocess.run([sys.executable, "-B", "-c", run], env={"PYTHONPATH": str(root)}, capture_output=True, text=True, check=True).stdout.split()
+    assert set(loaded) - {"kqr.build"} == set(builder_files(root))
+
+
+def test_rules_follow_relative_and_local_imports(tmp_path):
+    for name, text in {"__init__": "", "a": "def f():\n    from . import b\n", "b": "from .p.c import x\nimport json\n", "p/__init__": "from ..d import y\n", "p/c": "x = 1\n", "d": "y = 1\n", "e": ""}.items():
+        path = tmp_path / "kqr" / f"{name}.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    assert set(builder_files(tmp_path, "kqr.a")) == {"kqr", "kqr.a", "kqr.b", "kqr.p", "kqr.p.c", "kqr.d"}
+
+
+# ---- 逐笔订阅自己的连续证明 ----
+
+
+def cover(s, at, m=M1):
+    """(起, 止, 哪一路) 以秒计；不成立时为原因。"""
+    a = s.trade_coverage_as_of(m, int(at * S) + TIES)
+    return (a.value.since_ns / S, a.value.proved_ns / S, a.value.lane.split("|")[0]) if a.ok else (a.reason, a.detail)
+
+
+def test_trade_coverage_ends_at_the_last_trade_whatever_else_arrives(store):
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.trade(10, "a", 7)  # 首条序号不必为 1，从它起算
+    t.trade(11, "b", 8)
+    t.trade(40, "c", 9, m=M2)  # 同一订阅的其他市场也推进证明
+    t.delta(90, 2)
+    s = store(t)
+    assert cover(s, 5) == ("not_yet_available", "awaiting_trade") and cover(s, 10)[0] == cover(s, 11)[0] == "not_yet_available"
+    assert cover(s, 39) == ("not_yet_available", "awaiting_trade")
+    assert cover(s, 40) == cover(s, 200) == (11.0, 39.0, "a")  # 两端各让出 1 秒乱序余量；盘口帧与静默不推进
+    assert cover(s, 40, M2) == (11.0, 39.0, "a") and s.trade_coverage_as_of("SYN-M9", 50 * S).reason == "not_yet_available"
+    a = s.trade_coverage_as_of(M1, 200 * S)
+    assert (a.available_at_ns // S, a.evidence_id, a.tier) == (40, t.rows[5]["raw_ref"], "V1")
+
+
+@pytest.mark.parametrize("fault", ["断号", "重号", "没有序号", "断连", "内容不合法", "退订", "换了标识"])
+def test_trade_coverage_restarts_after_any_break(store, fault):
+    t = Books().open(0)
+    for i, at in enumerate((1, 5, 10), 1):
+        t.trade(at, f"a{i}", i)
+    seq, sid, conn = 4, 2, "c1"
+    if fault == "断号":
+        seq = 5
+    elif fault == "重号":
+        t.trade(20, "x", 3)
+    elif fault == "没有序号":
+        t.trade(20, "x", None)
+    elif fault == "断连":
+        t.add(20, "ws_close", "c1", reason="closed")
+        t.open(21, conn := "c2")
+        seq = 1
+    elif fault == "内容不合法":
+        t.trade(20, "x", 4, price="bad")
+        seq = 5
+    elif fault == "退订":
+        t.frame(20, {"type": "unsubscribed", "sid": 2, "seq": 4})
+        seq = 5
+    else:
+        sid, seq = 3, 1
+    for i, at in enumerate((30, 50)):
+        t.trade(at, f"b{i}", seq + i, conn=conn)
+        t.rows[-1]["raw"] = t.rows[-1]["raw"].replace('"sid": 2', f'"sid": {sid}')
+    s = store(t)
+    assert cover(s, 10) == (2.0, 9.0, "a") and cover(s, 30)[0] == "not_yet_available" and cover(s, 50) == (31.0, 49.0, "a")
+    causes = {"断号": "sequence_gap", "重号": "sequence_conflict", "没有序号": "missing_seq", "断连": "awaiting_trade", "内容不合法": "invalid_trade", "退订": "unsubscribed", "换了标识": "subscription_changed"}
+    assert cover(s, 30)[1] == causes[fault] and (fault != "断连" or cover(s, 20.5)[1] == "connection_closed")
+
+
+@pytest.mark.parametrize("heard", [False, True])
+def test_trade_coverage_ends_when_its_channel_degrades(store, heard):
+    """G2-TRD-136-01：证明建立之后频道降级即作废；恢复之前收到的逐笔不算，恢复后从新的首条起算。其他频道降级无关。"""
+    event = lambda at, name, channel="trade": t.add(at, "ws_event", "c1", event=name, channel=channel, reason="x")  # noqa: E731
+    t = Books().open(0)
+    for i, at in enumerate((1, 5, 10), 1):
+        t.trade(at, f"a{i}", i)
+    event(12, "channel_degraded", "market_lifecycle_v2")
+    event(20, "channel_degraded")
+    if heard:
+        t.trade(22, "h1", 4)
+        t.trade(28, "h2", 5)
+    event(30, "channel_recovered", "market_lifecycle_v2")
+    event(31, "channel_recovered")
+    for i, at in enumerate((40, 50), 6 if heard else 4):  # 序号即使与降级前相接，也不接续
+        t.trade(at, f"b{i}", i)
+    s = store(t)
+    assert cover(s, 15) == (2.0, 9.0, "a")
+    assert {cover(s, at) for at in (20, 25, 29, 30)} == {("not_yet_available", "channel_degraded")}
+    assert cover(s, 35) == cover(s, 40) == ("not_yet_available", "awaiting_trade") and cover(s, 50) == (41.0, 49.0, "a")
+
+
+def test_trade_coverage_ignores_an_identical_redelivery_and_other_channels(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(9, "b", 2)
+    t.rows.append({**t.rows[-1], "ingest_seq": len(t.rows), "raw_ref": "again", "received_at_ns": 10 * S})
+    t.frame(11, {"type": "ok", "id": 5, "sid": 1, "seq": 9, "msg": {}})
+    t.frame(12, {"type": "ok", "id": 6, "sid": 2, "seq": 3, "msg": {}})  # 占用逐笔序号的回复
+    t.trade(20, "c", 4)
+    assert cover(store(t), 20) == (2.0, 19.0, "a")
+
+
+def test_trade_coverage_gives_way_to_the_disorder_it_has_seen(store):
+    """成交时刻的乱序超过 1 秒时，两端都让出实际见过的最大乱序；大宗补报不算乱序，远在未来的时刻不推进。"""
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(20, "b", 2)
+    t.trade(21, "c", 3, ts_ms=17_000)
+    t.trade(22, "d", 4, ts_ms=1_000, is_block_trade=True)
+    t.trade(23, "e", 5, ts_ms=900_000)
+    s = store(t)
+    assert cover(s, 20) == (2.0, 19.0, "a") and cover(s, 21) == cover(s, 23) == (4.001, 16.999, "a")
+
+
+def test_trade_coverage_starts_after_a_disputed_trade(store):
+    """争议成交不计入 trades_as_of，含它的时段因此不能算收全。得知争议之前照当时所知回答。"""
+    t = Books().open(0).open(0, "c2", sub="b")
+    for conn in ("c1", "c2"):
+        t.trade(1, "a", 1, conn=conn)
+        t.trade(5, "x", 2, conn=conn, count="2.00" if conn == "c1" else "9.00")
+    t.trade(9, "b", 3)
+    t.trade(9, "b", 3, conn="c2")
+    t.rows[5], t.rows[6] = t.rows[5], t.rows[6]
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    assert cover(s, 9) == (5.001, 8.0, "a")
+    assert cover(s, 9, M2) == (2.0, 8.0, "a")
+
+
+def test_trd_136_03_reused_sequence_numbers_never_rebuild_a_proof_over_withdrawn_trades(store):
+    """同一连接把一段序号重新用了一遍：相互矛盾的帧已从逐笔中撤回，证明也不得由它们建立或延伸。"""
+    t = Books().open(0)
+    for i, (at, seq) in enumerate(((1, 1), (5, 2), (10, 3), (20, 1), (30, 2), (35, 3), (40, 4), (50, 5))):
+        t.trade(at, f"t{i}", seq)
+    s = store(t)
+    assert cover(s, 10) == cover(s, 15) == (2.0, 9.0, "a")  # 得知冲突之前的答案不变
+    assert {cover(s, at) for at in (20, 30, 35, 40)} == {("not_yet_available", "sequence_conflict")}
+    assert [x.trade_id for x in s.trades_as_of(M1, 40 * S + TIES)] == ["t6"]  # 35 秒那笔已撤回
+    assert cover(s, 50) == (41.0, 49.0, "a")  # 序号超过此前见过的最大值，才是没有争议的新段
+
+
+def test_trade_coverage_counts_sequence_numbers_used_while_the_channel_was_down(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.add(5, "ws_event", "c1", event="channel_degraded", channel="trade", reason="x")
+    t.trade(6, "b", 2)
+    t.trade(7, "c", 3)
+    t.add(8, "ws_event", "c1", event="channel_recovered", channel="trade", reason="x")
+    for at, name, seq in ((10, "d", 2), (20, "e", 3), (30, "f", 4), (40, "g", 5)):
+        t.trade(at, name, seq)
+    s = store(t)
+    assert cover(s, 20)[0] == cover(s, 30)[0] == "not_yet_available" and cover(s, 40) == (31.0, 39.0, "a")
+
+
+def test_trade_coverage_ignores_an_identical_redelivery_of_any_earlier_frame(store):
+    t = Books().open(0)
+    for at, seq in ((1, 1), (5, 2), (9, 3)):
+        t.trade(at, f"t{seq}", seq)
+    t.rows.append({**t.rows[-3], "ingest_seq": len(t.rows), "raw_ref": "again", "received_at_ns": 10 * S})
+    t.trade(20, "t4", 4)
+    s = store(t)
+    assert cover(s, 10) == (2.0, 8.0, "a") and cover(s, 20) == (2.0, 19.0, "a")
+
+
+def test_trade_coverage_never_spans_a_withdrawn_trade_dated_inside_a_later_proof(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(10, "b", 2)
+    t.trade(20, "x", 2, ts_ms=23_000)  # 与上一条冲突，成交时刻略超前
+    t.trade(21, "c", 3)
+    t.trade(40, "d", 4)
+    a = store(t).trade_coverage_as_of(M1, 40 * S + TIES)
+    assert (a.value.since_ns, a.value.proved_ns) == (23_001 * 10**6, 39 * S)
+
+
+def test_trd_136_04_a_dispute_dates_the_shortened_proof_by_when_it_was_learned(store):
+    t = Books().open(0).open(0, "c2", sub="b")
+    for at, name, seq in ((1, "a", 1), (5, "x", 2), (10, "b", 3)):
+        t.trade(at, name, seq)
+    old, proof = t.rows[-2]["raw_ref"], t.rows[-1]["raw_ref"]
+    t.trade(12, "x", 1, conn="c2", count="9.00", ts_ms=5000)
+    new, s = t.rows[-1]["raw_ref"], store(t)
+    for at, since, known, related in ((10, 2000, 10, ()), (11, 2000, 10, ()), (12, 5001, 12, (old, new)), (30, 5001, 12, (old, new))):
+        (a, *_) = s.trade_coverages_as_of(M1, at * S + TIES).values()
+        assert (a.value.since_ns // 10**6, a.value.proved_ns // S, a.available_at_ns // S, a.evidence_id, a.related_evidence) == (since, 9, known, proof, related)
+
+
+def test_trade_coverage_never_spans_a_trade_left_out_however_frames_collide(store):
+    """随机重用序号、原样重发、同编号不同内容：凡收到过而成交时刻落在证明之内的，同一时刻都查得到；答案在其标注的可见时刻就已成立。"""
+    rng, proven, shortened = random.Random(11), 0, 0
+    for _ in range(40):
+        t, at, seqs, got = Books().open(0).open(0, "c2", sub="b"), 1.0, {"c1": 0, "c2": 0}, []
+        for i in range(50):
+            at = round(at + rng.uniform(0.1, 1.5), 3)
+            for conn in seqs:
+                x = rng.random()
+                if x < 0.03 and seqs[conn] > 3:
+                    seqs[conn] -= rng.randrange(1, 4)  # 之后的序号与先前的相撞
+                elif x < 0.06 and (mine := [r for r in t.rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == conn and '"trade"' in r["raw"]]):
+                    t.rows.append({**rng.choice(mine), "ingest_seq": len(t.rows), "raw_ref": f"again{len(t.rows)}", "received_at_ns": int(at * S)})
+                    continue
+                seqs[conn] += 1
+                made = int((at - rng.choice((0.01, 0.3, 0.9))) * 1000)
+                t.trade(at, f"t{i}" if rng.random() < 0.95 else f"{conn}-{i}", seqs[conn], conn=conn, ts_ms=made if rng.random() < 0.05 else int(at * 1000), count=rng.choice(["2.00"] * 30 + ["3.00"]))
+                got.append((t.rows[-1]["received_at_ns"], json.loads(t.rows[-1]["raw"])["msg"]))
+        s = store(t)
+        for k in rng.sample(range(len(t.rows)), 20):
+            asked = t.rows[k]["received_at_ns"] + TIES
+            seen = {x.trade_id for x in s.trades_as_of(M1, asked)}
+            for lane, a in s.trade_coverages_as_of(M1, asked).items():
+                if a.ok:
+                    proven += 1
+                    shortened += bool(a.related_evidence)
+                    assert {m["trade_id"] for when, m in got if when <= asked and a.value.since_ns <= m["ts_ms"] * 10**6 < a.value.proved_ns} <= seen
+                    assert s.trade_coverages_as_of(M1, a.available_at_ns)[lane] == a and a.available_at_ns <= asked
+    assert proven > 200 and shortened > 20
+
+
+def test_trade_coverage_takes_the_lane_proven_furthest_and_lists_all(store):
+    t = Books().open(0).open(0, "c2", sub="b")
+    for at, conn, seq in ((1, "c1", 1), (1, "c2", 1), (9, "c1", 2), (15, "c2", 2)):
+        t.trade(at, f"{conn}{seq}", seq, conn=conn)
+    s = store(t)
+    assert cover(s, 9) == (2.0, 8.0, "a") and cover(s, 15) == (2.0, 14.0, "b")
+    every = s.trade_coverages_as_of(M1, 15 * S + TIES)
+    assert [(k.split("|")[0], a.value.proved_ns // S) for k, a in every.items()] == [("a", 8), ("b", 14)]
+
+
+def test_trade_coverage_keeps_its_promise_on_random_records(store):
+    """承诺：成交时刻落在 [起, 止) 的非大宗逐笔，到那时都已可见。答案也不随之后的记录改变。"""
+    rng, proven = random.Random(5), 0
+    for _ in range(25):
+        t, sent, seqs, at = Books().open(0).open(0, "c2", sub="b"), [], {"c1": 0, "c2": 0}, 1.0
+        for i in range(60):
+            at = round(at + rng.uniform(0.05, 1.5), 3)
+            made = round(at - rng.choice((0.01, 0.05, 0.3, 0.9)), 3)  # 乱序不足 1 秒
+            sent.append((int(made * 1000), f"t{i}", m := rng.choice((M1, M2)), at))
+            for conn in seqs:
+                seqs[conn] += 1
+                if rng.random() > 0.06:  # 两路各自漏收
+                    t.trade(at, f"t{i}", seqs[conn], m=m, conn=conn, ts_ms=int(made * 1000))
+        s, cut = store(t), None
+        for k in rng.sample(range(len(t.rows)), 15):
+            asked = t.rows[k]["received_at_ns"] + TIES
+            for m in (M1, M2):
+                seen = {x.trade_id for x in s.trades_as_of(m, asked)}
+                for a in s.trade_coverages_as_of(m, asked).values():
+                    if a.ok:
+                        proven += 1
+                        due = {i for ms, i, where, _ in sent if where == m and a.value.since_ns <= ms * 10**6 < a.value.proved_ns}
+                        assert due <= seen and a.available_at_ns <= asked
+            cut = asked
+        past = store(None, rows=[r for r in t.rows if r["received_at_ns"] + TIES <= cut])
+        assert all(past.trade_coverages_as_of(m, cut) == s.trade_coverages_as_of(m, cut) for m in (M1, M2))
+    assert proven > 200
