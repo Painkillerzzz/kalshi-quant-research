@@ -708,6 +708,8 @@ def outage(tmp_path, keys, monkeypatch, *, error, free, pauses, log_fails=False,
         try:
             await asyncio.wait([task, waiting := asyncio.ensure_future(until(done))], return_when=asyncio.FIRST_COMPLETED)
             if state["runs"] <= times:
+                began = time.monotonic()
+                await until(lambda: live.store.pending()[0] < time.monotonic() - began)  # 先让此刻已收到的落盘，再开始报错
                 state["full"] = True
                 await asyncio.wait_for(task, 5)
         finally:

@@ -426,6 +426,8 @@ def test_without_a_reply_the_pause_never_ends_and_is_asked_again(tmp_path):
             ws.queue.put_nowait("不是 JSON")
             for other in (command + 1000, str(command), True, None):
                 ws.put({"id": other, "type": "ok", "msg": []})
+            for odd in ({}, {"type": "ok"}, {"type": "ok", "msg": {}}, {"type": "subscribed", "msg": []}, {"type": "error", "msg": {}}, {"type": "error", "msg": {"code": "1"}}):
+                ws.put({"id": command, **odd})  # 命令相符而形状不符
         elif len(asked) == 3:
             ws.put({"id": command, "type": "ok", "msg": []})
 
