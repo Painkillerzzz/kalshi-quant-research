@@ -1,7 +1,6 @@
 """并行测试入口：任何一个文件失败、没有用例或放错位置，整体都不能算通过。"""
 
 import importlib.util
-import json
 import shutil
 import subprocess
 import sys
@@ -149,79 +148,3 @@ FULL = [["a", w, "passed"] for w in ("setup", "call", "teardown")], [["b", w, "p
 def test_parts_pass_only_if_they_add_up_to_the_whole_file(second, problem):
     _, note, _, ok = load().merge([(1.0, 0, {"collected": ["a", "b"], "reports": FULL[0]}, ""), second])
     assert ok is (problem is None) and (problem or "执行 2") in note
-
-
-# ---- 分到多台机器 ----
-
-
-@pytest.fixture
-def machines(tmp_path):
-    """三个文件，其中一个分两份；返回运行工具的函数，记录都放在 out。"""
-    (tmp_path / "tools").mkdir()
-    (tmp_path / "tests").mkdir()
-    shutil.copy(TOOL, tmp_path / "tools")
-    (tmp_path / "tools/test_seconds.json").write_text('{"test_a.py": 70, "test_b.py": 30, "test_c.py": 1}')
-    (tmp_path / "tests/test_a.py").write_text("import pytest\n@pytest.mark.parametrize('n', range(5))\ndef test_n(n):\n    pass\n")
-    for n in "bc":
-        (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
-
-    def go(*args):
-        r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), *args, "--out", str(tmp_path / "out")], capture_output=True, text=True)
-        return r.returncode, r.stdout + r.stderr
-
-    return go
-
-
-def test_two_machines_together_run_every_case_once(machines, tmp_path):
-    assert [machines("2", "--shard", k, "2")[0] for k in "12"] == [0, 0]
-    runs = [json.loads((tmp_path / f"out/shard-{k}.json").read_text())["runs"] for k in "12"]
-    assert all(runs) and sorted(r[:3] for x in runs for r in x) == [["test_a.py", 0, 2], ["test_a.py", 1, 2], ["test_b.py", 0, 1], ["test_c.py", 0, 1]]
-    code, text = machines("--merge", "2")
-    assert code == 0 and "3 个文件，收集 7 项，执行 7 项，跳过 0 项" in text and "全部通过" in text, text
-
-
-def edit(change):
-    """改动第 2 台的记录。"""
-
-    def apply(root):
-        p = root / "out/shard-2.json"
-        kept = json.loads(p.read_text())
-        change(kept)
-        p.write_text(json.dumps(kept))
-
-    return apply
-
-
-@pytest.mark.parametrize(("spoil", "why"), [
-    (lambda root: (root / "out/shard-2.json").unlink(), "缺第 2 台的记录"),
-    (lambda root: shutil.rmtree(root / "out"), "缺第 1 台的记录"),
-    (lambda root: (root / "out/shard-2.json").write_text("{"), "读不出"),
-    (lambda root: shutil.copy(root / "out/shard-1.json", root / "out/shard-2.json"), "缺第 2 台的记录"),
-    (lambda root: shutil.copy(root / "out/shard-1.json", root / "out/shard-1b.json"), "第 1 台有 2 份记录"),
-    (lambda root: (root / "tests/test_c.py").write_text(GOOD + "\n"), "第 1 台测的不是同一版本"),
-    (edit(lambda k: k.update(shards=3)), "第 2 台按 3 台划分"),
-    (edit(lambda k: k["runs"].pop()), "各份不齐或有重复"),
-    (edit(lambda k: k["runs"].append(k["runs"][0])), "各份不齐或有重复"),
-    (edit(lambda k: k["runs"].append(["test_z.py", 0, 1, 1.0, 0, None])), "不在清单里 test_z.py"),
-    (edit(lambda k: k["runs"][0].__setitem__(4, 1)), "退出码 1"),
-    (edit(lambda k: k["runs"][0].__setitem__(5, None)), "没有结束记录"),
-    (edit(lambda k: k["runs"][0][5]["reports"].pop()), "没有跑完"),
-], ids=["one_missing", "none", "unreadable", "same_twice", "extra_copy", "other_version", "other_split", "part_missing", "part_twice", "stranger", "bad_exit", "no_record", "cut_short"])  # fmt: skip
-def test_incomplete_or_inconsistent_machines_never_pass(machines, tmp_path, spoil, why):
-    assert [machines("2", "--shard", k, "2")[0] for k in "12"] == [0, 0]
-    spoil(tmp_path)
-    code, text = machines("--merge", "2")
-    assert code == 1 and why in text and "全部通过" not in text and "Traceback" not in text, text
-
-
-@pytest.mark.parametrize("bad", ["def test_bad():\n    assert False\n", "x = 1\n", "import os\ndef test_early():\n    os._exit(0)\n"], ids=["fails", "no_cases", "early_zero_exit"])
-def test_a_machine_with_a_failure_fails_itself_and_the_whole(machines, tmp_path, bad):
-    (tmp_path / "tests/test_b.py").write_text(bad)
-    assert sorted(machines("2", "--shard", k, "2")[0] for k in "12") == [0, 1]
-    code, text = machines("--merge", "2")
-    assert code == 1 and "失败：['test_b.py']" in text, text
-
-
-@pytest.mark.parametrize("args", [["--shard", "1", "2"], ["--merge", "2"], ["--shard", "3", "2", "--out", "x"], ["--shard", "0", "2", "--out", "x"], ["--merge", "0", "--out", "x"], ["--out", "x"], ["--shard", "1", "2", "--merge", "2", "--out", "x"]])
-def test_bad_machine_arguments_are_refused(args):
-    assert subprocess.run([sys.executable, str(TOOL), *args], capture_output=True).returncode == 2

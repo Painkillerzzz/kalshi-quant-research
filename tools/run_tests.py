@@ -10,14 +10,9 @@ pytest 会话被提前结束时，没跑的用例会缺结果。
 
 预计超过 PART_SECONDS 的文件分几份跑，每份一个进程：各自收集整个文件，再按次序轮流取用例，用例编号不变。各份收集到的
 必须相同，合起来仍按整个文件逐项核对，漏跑或重跑都算失败。
-
-分到 N 台机器：第 K 台跑 --shard K N --out 目录，留下记录；收齐后用 --merge N --out 目录 汇总。各台须测同一版本，合起来须是
-每个文件的每一份恰好一次，再照上面逐项核对，否则不通过。
 """
 
-import argparse
 import compileall
-import hashlib
 import json
 import math
 import os
@@ -122,117 +117,35 @@ def estimator(sizes: dict[str, int], known: dict[str, float]) -> Callable[[str],
     return lambda n: seconds if math.isfinite(seconds := guess(n)) else 0.0
 
 
-def digest() -> str:
-    """被测内容的摘要：各台与汇总须一致，否则不是对同一版本的检查。"""
-    h = hashlib.sha256()
-    for p in sorted(p for d in ("src", "tests", "tools") for p in (ROOT / d).rglob("*") if p.is_file() and "__pycache__" not in p.parts):
-        data = p.read_bytes()
-        h.update(f"{p.relative_to(ROOT).as_posix()}\0{len(data)}\0".encode() + data)
-    return h.hexdigest()
-
-
-def assign(units: list, cost: Callable[[tuple], float], shard: int, shards: int) -> list:
-    """从长到短依次交给当前预计累计最短的一台，返回第 shard 台的。各台算法相同，每份恰好归一台。"""
-    load, mine = [0.0] * shards, []
-    for u in sorted(units, key=lambda u: (-cost(u), u)):
-        k = load.index(min(load))
-        load[k] += cost(u)
-        if k == shard - 1:
-            mine.append(u)
-    return mine
-
-
-def gather(names: list[str], shards: int, out: Path) -> tuple[dict[str, list], list[str]]:
-    """读各台的记录，返回（各文件按份排好的结果，问题）。names 是本地检出实有的测试文件。"""
-    problems, seen, runs, version = [], Counter(), {}, digest()
-    for p in sorted(out.rglob("shard-*.json")):
-        try:
-            kept = json.loads(p.read_text())
-        except ValueError:
-            problems.append(f"读不出 {p.name}")
-            continue
-        k = kept["shard"]
-        seen[k] += 1
-        if kept["shards"] != shards:
-            problems.append(f"第 {k} 台按 {kept['shards']} 台划分，应为 {shards}")
-        if kept["digest"] != version:
-            problems.append(f"第 {k} 台测的不是同一版本")
-        for name, part, parts, *result in kept["runs"]:
-            runs.setdefault(name, []).append((part, parts, (*result, "")))
-        print(f"第 {k} 台：{len(kept['runs'])} 份，{kept['ended_at'] - kept['began_at']:.0f} 秒，{time.strftime('%H:%M:%S', time.gmtime(kept['began_at']))} UTC 开始")
-    problems += [f"缺第 {k} 台的记录" for k in range(1, shards + 1) if not seen[k]]
-    problems += [f"第 {k} 台有 {n} 份记录" for k, n in sorted(seen.items()) if n > 1]
-    problems += [f"不在清单里 {n}" for n in sorted(runs.keys() - set(names))]
-    for n in names:
-        got = sorted(runs.get(n, []), key=lambda x: x[:2])
-        if not got or [x[:2] for x in got] != [(k, got[0][1]) for k in range(got[0][1])]:
-            problems.append(f"{n} 各份不齐或有重复：{[x[:2] for x in got]}")
-    return {n: [x[2] for x in sorted(runs[n], key=lambda x: x[:2])] for n in names if n in runs}, problems
-
-
-def finish(files: int, took: list, total: Counter, failed: list, problems: list, how: str) -> int:
-    print(f"{files} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{how}。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
-    for p in problems:
-        print(f"未通过：{p}")
-    print(f"失败：{sorted(failed)}" if failed else "" if problems else "全部通过")
-    return 1 if failed or problems else 0
-
-
 def main() -> int:
-    args = argparse.ArgumentParser(description=__doc__.partition("。")[0])
-    args.add_argument("workers", type=int, nargs="?", default=max(5, os.cpu_count() or 1))
-    args.add_argument("--shard", type=int, nargs=2, metavar=("K", "N"), help="只跑分给第 K 台的，共 N 台")
-    args.add_argument("--merge", type=int, metavar="N", help="不跑测试，汇总 N 台的记录")
-    args.add_argument("--out", type=Path, help="各台记录的目录")
-    a = args.parse_args()
-    shard, shards = a.shard or (1, 1)
-    if (a.out is None) != (a.shard is None and a.merge is None) or a.shard and a.merge is not None or not 1 <= shard <= shards or a.merge is not None and a.merge < 1:
-        args.error("分台参数不合格")
-    workers, began = a.workers, time.time()
+    workers = int(sys.argv[1]) if len(sys.argv) > 1 else max(5, os.cpu_count() or 1)
     found = list((ROOT / "tests").glob("test_*.py"))
     nested = [p for p in (ROOT / "tests").rglob("*test*.py") if p.name.startswith("test_") and p.parent != ROOT / "tests" or p.name.endswith("_test.py")]
     if not found or nested:
         print(f"测试文件须直接放在 tests/ 下并以 test_ 开头：{[str(p) for p in nested]}")
         return 1
-    failed, took, total = [], [], Counter()
-
-    def settle(name: str, results: list) -> None:
-        seconds, output, counts, ok = merge(results)
-        took.append((seconds, name))
-        print(f"== {name} {seconds:.1f} 秒，{output}", flush=True)
-        total.update(counts)
-        if not ok:
-            failed.append(name)
-
-    if a.merge:
-        done, problems = gather(sorted(p.name for p in found), a.merge, a.out)
-        for name, results in done.items():
-            settle(name, results)
-        return finish(len(found), took, total, failed, problems, f"{a.merge} 台机器")
     compileall.compile_dir(ROOT / "src", quiet=2)  # 各进程都以 -B 运行，不先编译就要各自重复编译一遍
     cost = estimator({p.name: p.stat().st_size for p in found}, known := expected_seconds())
     timed = bool(known.keys() & {p.name for p in found})  # 全无历史时预计值不是秒，不拆
     parts = {p: min(workers, max(1, math.ceil(cost(p.name) / PART_SECONDS))) if timed and p.name not in WHOLE else 1 for p in found}
-    todo = assign([(p, n) for p in found for n in range(parts[p])], lambda u: cost(u[0].name) / parts[u[0]], shard, shards)  # 长的先跑，少等尾巴；次序确定
-    todo.sort(key=lambda u: u[0].name in known)  # 没有历史的估不准，最先跑
-    done, runs = {p: {} for p in found}, []
+    todo = sorted(((p, n) for p in found for n in range(parts[p])), key=lambda x: (x[0].name in known, -cost(x[0].name) / parts[x[0]], x[0].name, x[1]))  # 没有历史的估不准，最先跑；其余长的先跑，少等尾巴；次序确定
+    failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
         jobs = {pool.submit(run, p, Path(results), n, parts[p]): (p, n) for p, n in todo}
         for job in as_completed(jobs):
             path, n = jobs[job]
-            seconds, code, record, output = done[path][n] = job.result()
-            runs.append([path.name, n, parts[path], seconds, code, record])
-            if a.shard:
-                print(f"== {path.name} 第 {n + 1}/{parts[path]} 份 {seconds:.1f} 秒，退出码 {code}{'' if record else '，没有结束记录'}\n{output}", flush=True)
-            elif len(done[path]) == parts[path]:
-                settle(path.name, [done[path][k] for k in range(parts[path])])
-    if not a.shard:
-        return finish(len(found), took, total, failed, [], f"{workers} 路并行")
-    a.out.mkdir(parents=True, exist_ok=True)
-    (a.out / f"shard-{shard}.json").write_text(json.dumps({"shard": shard, "shards": shards, "digest": digest(), "began_at": began, "ended_at": time.time(), "runs": runs}))
-    bad = sorted({r[0] for r in runs if r[4] or r[5] is None})
-    print(f"第 {shard}/{shards} 台：{len(runs)} 份，{time.time() - began:.0f} 秒，{workers} 路并行。" + (f"失败：{bad}" if bad else "本台各份都正常结束，是否通过以汇总为准"))
-    return 1 if bad else 0
+            done[path][n] = job.result()
+            if len(done[path]) < parts[path]:
+                continue
+            seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
+            took.append((seconds, path.name))
+            print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
+            total += counts
+            if not ok:
+                failed.append(path.name)
+    print(f"{len(found)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
+    print(f"失败：{sorted(failed)}" if failed else "全部通过")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
