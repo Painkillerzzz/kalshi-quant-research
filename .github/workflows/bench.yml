@@ -1,0 +1,37 @@
+name: issue-145-bench
+# 临时工作流（issue #145），测完即删。每台机器依次跑全部配置，各台次序不同。
+on:
+  push:
+    branches: [claude/project-thread-kzhgdj]
+permissions:
+  contents: read
+env:
+  BASE: 4452d3342797f83adeb98a6d1c69b56836a915e9
+  P0: ebd2560aa25071e6687d658075f302aeafb9f327
+  OPT: 2dc10aaa3de33c47a85719d55d755059878dc405
+jobs:
+  bench:
+    name: "${{ matrix.name }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos-1, os: macos-latest, run: "base3:base:3 p03:p0:3 size3:size:3 opt3:opt:3 opt4:opt:4 opt5:opt:5"}
+          - {name: macos-2, os: macos-latest, run: "opt5:opt:5 opt4:opt:4 opt3:opt:3 size3:size:3 p03:p0:3 base3:base:3"}
+          - {name: macos-3, os: macos-latest, run: "opt4:opt:4 p03:p0:3 opt5:opt:5 base3:base:3 opt3:opt:3 size3:size:3"}
+          - {name: ubuntu-1, os: ubuntu-latest, run: "base4:base:4 p04:p0:4 opt4:opt:4"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          for k in base:$BASE p0:$P0 opt:$OPT size:$OPT; do git worktree add -q --detach ../w/${k%%:*} ${k#*:}; done
+          rm ../w/size/tools/test_seconds.json  # 没有历史即退回按文件大小调度
+          git diff --exit-code $BASE $OPT -- requirements*.txt pyproject.toml src
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: |
+          echo "[env] $ImageOS $ImageVersion $(uname -m) $(.venv/bin/python -V) 处理器 $(.venv/bin/python -c 'import os; print(os.cpu_count())')"
+          .venv/bin/python -B .github/probe/bench.py $(for s in ${{ matrix.run }}; do IFS=: read -r a b c <<< "$s"; echo "$a:$PWD/../w/$b:$c"; done)
