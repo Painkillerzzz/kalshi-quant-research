@@ -30,10 +30,10 @@ python -m kqr.weather trace --dataset /tmp/dataset --sample synthetic/KNYC/2030-
 | `features.jsonl` | 已观测最高、剩余时段预报最高、当前误差、提前期，逐项附证据与可见时刻 | `sample_id` |
 | `predictions.jsonl` | 每种模型的各桶、桶间空隙、异常支付概率与逐度分布，或放弃原因 | `sample_id`、`model` |
 | `traces.jsonl` | 一个决策的全过程 | `sample_id` |
-| `coverage.json` | 缺失批次、观测与日报轮询、未结算、缺合约 | |
+| `coverage.json` | 缺失批次、观测与日报轮询、未结算、缺合约；每次决策应有与当时列出的市场数；每次拟合对此前站日的取舍 | |
 | `labels/labels.jsonl` | 交易所最终值与各桶结果，以及观测、日报代理与它的差 | `group_id` |
 
-应有的决策由配置列出，与收到什么无关。同一站日的全部分桶、各决策时刻同组。标签单独成目录，预测一侧的读取函数不提供它。样本标识暂用本线的文字键，共享数据入口合入后改用其 `sample_id`。
+应有的决策由配置列出，与收到什么无关。`markets_listed` 是决策时已列出的市场数；截止前才补列的市场只在 `coverage.json` 的 `markets` 与 `gaps.markets` 计入应有数，不写回样本。同一站日的全部分桶、各决策时刻同组。标签单独成目录，预测一侧的读取函数不提供它。样本标识暂用本线的文字键，共享数据入口合入后改用其 `sample_id`。
 
 ## 追溯记录
 
@@ -48,7 +48,7 @@ python -m kqr.weather trace --dataset /tmp/dataset --sample synthetic/KNYC/2030-
 
 ## 模型
 
-`empirical`、`rolling`、`nowcast` 沿用原有实现，在每个站日的首个决策时刻拟合，只用那一刻之前已公布的标签。同一站日的各次决策可能看到不同的市场，标签按各自请求的合约逐一判定：当时所见的市场都已有结果即可学习，其余市场不必等齐。各市场的结算互相矛盾时整个站日不用于训练，仍留在全集，原因列在 `coverage.json` 的 `gaps.training`。`simple` 是无需历史的对照：预报值加固定宽度的正态误差，与已观测最高取大者；宽度取参数 `prior_sd_f`，不是估计值，因此不给置信区间。
+`empirical`、`rolling`、`nowcast` 沿用原有实现，在每个站日的首个决策时刻拟合，只用那一刻之前已公布的标签。同一站日的各次决策可能看到不同的市场，标签按各自请求的合约逐一判定：当时所见的市场都已有结果即可学习，其余市场不必等齐。各市场的结算互相矛盾时整个站日不用于训练，仍留在全集，原因、牵涉的决策数与逐市场证据列在 `coverage.json` 的 `gaps.training`，标签行的 `training_excluded` 也写明，与没有标签的 `missing` 分开。`training` 逐次列出每次拟合之前应有多少站日，用上、部分用上、尚无标签、互相矛盾、没有合约的各多少。`simple` 是无需历史的对照：预报值加固定宽度的正态误差，与已观测最高取大者；宽度取参数 `prior_sd_f`，不是估计值，因此不给置信区间。
 
 ## V3 探索
 

@@ -252,7 +252,26 @@ def test_a_partly_settled_day_teaches_only_what_is_proven(root, tmp_path):
     s, src = grow(root, tmp_path / "catalog")
     assert lessons(s, src, 2) == [(-6, 2), (6, 2)]
     assert lessons(s, src, 3) == [(-6, 2), (6, 2), (12, 4), (15, 6), (18, 6)]
-    assert dataset.build(s, src)["coverage"]["gaps"]["training"] == []
+    c = dataset.build(s, src)["coverage"]
+    assert c["gaps"]["training"] == []
+    fits = {r["day"]: r for r in c["training"] if (r["station"], r["layer"]) == ("KNYC", "forward")}
+    counts = lambda day: [fits[day][k] for k in ("days", "used", "partly_used", "unlabelled", "without_contract")]  # noqa: E731
+    assert counts("2030-03-04") == [6 + 2, 6, 1, 1, 0] and counts("2030-03-05") == [9, 8, 0, 1, 0]  # 前一日总是尚未结算
+    assert all(r["days"] == r["used"] + r["partly_used"] + r["unlabelled"] + r["without_contract"] + len(r["contradictory"]) for r in c["training"])
+
+
+def test_markets_missing_at_a_decision_stay_in_the_denominator(root, built, tmp_path):
+    """早时刻少看到的市场计入应有数；样本行只写当时所见，不被后来的目录改写。"""
+    s, src = grow(root, tmp_path / "catalog", settled=(6, 6))
+    made = dataset.build(s, src)
+    row = lambda tables, station: next(r for r in tables["coverage"]["markets"] if (r["layer"], r["station"]) == ("forward", station))  # noqa: E731
+    now, before = row(made, "KNYC"), row(built, "KNYC")
+    assert before["fully_listed"] == before["decisions"] == 85 and before["markets_expected"] == before["markets_listed"] == 85 * 6
+    assert (now["decisions"], now["partly_listed"], now["markets_expected"], now["markets_listed"]) == (85, 3, 85 * 6, 85 * 6 - 4 - 4 - 2)
+    assert before["markets_predicted"] - now["markets_predicted"] == 3 * 6 and row(made, "KMDW") == row(built, "KMDW")
+    gaps = made["coverage"]["gaps"]["markets"]
+    assert [(g["sample_id"].split("/")[3], g["listed"], g["expected"], len(g["listed_later"])) for g in gaps] == [("-06h", 2, 6, 4), ("+06h", 2, 6, 4), ("+12h", 4, 6, 2)]
+    assert [find(made, "universe", GROWN, h)["markets_listed"] for h in (-6, 6, 12, 15)] == [2, 2, 4, 6]
 
 
 def test_markets_listed_later_change_no_earlier_row(root, tmp_path):
@@ -277,7 +296,12 @@ def test_a_day_whose_settlements_contradict_is_left_out_of_training(root, tmp_pa
     s, src = grow(root, tmp_path / "catalog", change=change)
     assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
     made = dataset.build(s, src)
-    assert made["coverage"]["gaps"]["training"] == [{"group_id": f"KNYC/{GROWN}", "reason": reason}]
+    (gap,) = made["coverage"]["gaps"]["training"]
+    assert (gap["group_id"], gap["reason"], gap["samples"]) == (f"KNYC/{GROWN}", reason, 5)
+    assert len(gap["evidence"]) == 6 and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"]) and len({(e["result"] == "scalar", e["final_value"]) for e in gap["evidence"]}) == 2
+    assert label(made, GROWN)["training_excluded"] == reason and label(made, date(2030, 3, 12))["training_excluded"] is None and label(made, date(2030, 3, 12))["missing"] == "label_incomplete"
+    later = next(r for r in made["coverage"]["training"] if (r["station"], r["layer"], r["day"]) == ("KNYC", "forward", "2030-03-06"))
+    assert later["contradictory"] == [{"group_id": f"KNYC/{GROWN}", "reason": reason}]
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
 
 
