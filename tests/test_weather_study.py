@@ -187,6 +187,100 @@ def test_the_same_group_covers_every_bucket_of_a_station_day(built):
     assert len(rows) == 5 and {len(r["markets"]) for r in rows} == {6} and len({r["event_ticker"] for r in rows}) == 1
 
 
+# ---- 同一站日的市场逐次列出、逐次结算 ----
+
+GROWN = date(2030, 3, 2)
+
+
+def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m):
+    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚三十小时。change 可改动第二次公布的结算。"""
+    start, _ = climate_day(STATIONS["KNYC"], GROWN)
+    event = sources.event_ticker("SYNHIGHNY", GROWN)
+
+    def rows():
+        for station in synthetic.PLACES:
+            for at, r in synthetic._catalog(station):
+                found = json.loads(r["raw"]).get("markets") if r.get("path") == "/markets" else None
+                if not found or found[0]["event_ticker"] != event:
+                    yield at, r
+                    continue
+                page = lambda ms: synthetic._page("/markets", {"markets": ms, "cursor": ""}, series_ticker="SYNHIGHNY")  # noqa: E731
+                if at < start:
+                    for n, when in zip(listed, (at, start + 8 * H, start + 13 * H), strict=True):
+                        yield when, page(found[:n])
+                else:
+                    first, last = settled
+                    yield at, page(found[:first])
+                    yield at + 30 * H, page([change(i, m) for i, m in enumerate(found[first:last])])
+
+    synthetic._write(out, "catalog", list(rows()))
+    s = config.parse(synthetic.config())
+    return s, sources.load(root / "weather", [out], s, synthetic.approvals())
+
+
+def lessons(s, src, after):
+    """此后第几日首个决策拟合时，从该站日学到的各样本的决策时刻与市场数。"""
+    start, _ = climate_day(STATIONS["KNYC"], GROWN)
+    past = [x for x in dataset.collect(s, src) if x.layer == "forward" and x.place.station == "KNYC" and x.day == GROWN]
+    found = dataset._examples(s, src, past, start + after * 24 * H - 6 * H)
+    assert all(sorted(x.request.tickers) == sorted(y.ticker for y in x.labels) for x in found)
+    return [((x.request.decision_time_ns - start) // H, len(x.labels)) for x in found]
+
+
+def scores(tables, *stations):
+    """与证据编号无关的预测内容。"""
+    names = ("status", "reason", "fit_ns", "training_samples", "buckets", "p_abnormal", "degrees_f")
+    return {(r["sample_id"], r["model"]): [r[n] for n in names] for r in tables["predictions"] if r["sample_id"].split("/")[1] in stations}
+
+
+def test_markets_added_during_the_day_are_paired_with_the_labels_of_their_own_request(root, built, tmp_path):
+    """首次决策看到两个市场，其后四个、六个。全部结算后，各样本都按自己当时的市场取标签。"""
+    s, src = grow(root, tmp_path / "catalog", settled=(6, 6))
+    assert lessons(s, src, 2) == [(-6, 2), (6, 2), (12, 4), (15, 6), (18, 6)]
+    made = dataset.build(s, src)
+    sizes = [len(find(made, "universe", GROWN, h)["markets"]) for h in (-6, 6, 12, 15, 18)]
+    assert sizes == [2, 2, 4, 6, 6] and len(made["universe"]) == len(built["universe"])
+    early = [r for r in made["predictions"] if r["sample_id"].startswith(f"synthetic/KNYC/{GROWN}/+06h")]
+    assert {r["reason"] for r in early} == {"buckets_not_a_partition"}
+    assert scores(made, "KMDW") == scores(built, "KMDW")
+    later = {k: v for k, v in scores(made, "KNYC").items() if str(GROWN) not in k[0]}
+    assert later == {k: v for k, v in scores(built, "KNYC").items() if str(GROWN) not in k[0]}
+
+
+def test_a_partly_settled_day_teaches_only_what_is_proven(root, tmp_path):
+    """第二批结算公布前，只有看到头两个市场的样本有完整标签；公布后其余样本补上。"""
+    s, src = grow(root, tmp_path / "catalog")
+    assert lessons(s, src, 2) == [(-6, 2), (6, 2)]
+    assert lessons(s, src, 3) == [(-6, 2), (6, 2), (12, 4), (15, 6), (18, 6)]
+    assert dataset.build(s, src)["coverage"]["gaps"]["training"] == []
+
+
+def test_markets_listed_later_change_no_earlier_row(root, tmp_path):
+    s, src = grow(root, tmp_path / "catalog")
+    whole = dataset.build(s, src)
+    for hour in (7, 12 + 24, 60):
+        until = datetime.fromtimestamp((climate_day(STATIONS["KNYC"], GROWN)[0] + hour * H) // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cut = config.parse({**synthetic.config(), "data_until": until})
+        part = dataset.build(cut, sources.load(root / "weather", [tmp_path / "catalog"], cut, synthetic.approvals()))
+        for name in ("universe", "features", "predictions", "traces"):
+            every = {(r["sample_id"], r.get("model")): r for r in whole[name]}
+            rows = [r for r in part[name] if r["sample_id"].endswith("/forward")]
+            assert rows and all(every[r["sample_id"], r.get("model")] == r for r in rows), (hour, name)
+
+
+@pytest.mark.parametrize("change,reason", [
+    (lambda i, m: {**m, "result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}, "abnormal_differs"),
+    (lambda i, m: {**m, "expiration_value": "-40"}, "final_value_differs"),
+])  # fmt: skip
+def test_a_day_whose_settlements_contradict_is_left_out_of_training(root, tmp_path, change, reason):
+    """两批结算互相矛盾时整个站日不用于训练，仍留在样本全集，并列出原因。"""
+    s, src = grow(root, tmp_path / "catalog", change=change)
+    assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
+    made = dataset.build(s, src)
+    assert made["coverage"]["gaps"]["training"] == [{"group_id": f"KNYC/{GROWN}", "reason": reason}]
+    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
+
+
 # ---- 命令 ----
 
 

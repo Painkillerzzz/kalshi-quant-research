@@ -67,7 +67,7 @@ class _WithBackfill:
 
 def build(s: Study, src: Sources) -> dict[str, list[dict] | dict]:
     """返回各表。labels 只供评估，写出时与预测输入分开存放。"""
-    samples = [x for p in s.places for day in s.days for x in _station_day(s, src, p, day)]
+    samples = collect(s, src)
     predictions = _predict(s, src, samples)
     out = {
         "universe": [_universe(s, x, predictions[x.sample_id]) for x in samples],
@@ -76,10 +76,14 @@ def build(s: Study, src: Sources) -> dict[str, list[dict] | dict]:
         "traces": [_trace(s, src, x, predictions[x.sample_id]) for x in samples],
         "labels": [_label(s, src, p, day) for p in s.places for day in s.days],
     }
-    return {**out, "coverage": _coverage(s, src, out)}
+    return {**out, "coverage": _coverage(s, src, samples, out)}
 
 
 # ---- 样本 ----
+
+
+def collect(s: Study, src: Sources) -> list[Sample]:
+    return [x for p in s.places for day in s.days for x in _station_day(s, src, p, day)]
 
 
 def _station_day(s: Study, src: Sources, p: Place, day: date) -> list[Sample]:
@@ -142,18 +146,45 @@ def _predict(s: Study, src: Sources, samples: list[Sample]) -> dict[str, list[di
 
 
 def _examples(s: Study, src: Sources, past: list[Sample], fit: int) -> list[api.TrainingExample]:
-    out, known = [], {}
+    """拟合时刻之前已公布结果的样本，连同那时可知的数值目标。
+
+    同一站日的各次决策可能看到不同的市场或定义版本，标签因此按各自请求的合约逐一判定，不互相套用。
+    只看到部分市场的样本，这些市场都已有结果即可学习；各市场的结算互相矛盾时，整个站日都不用。
+    """
+    days: dict[date, list[Sample]] = {}
     for x in past:
-        if (fit - x.decision_ns) > (int(s.params["window_days"]) + 2) * 24 * H:
+        if (fit - x.decision_ns) <= (int(s.params["window_days"]) + 2) * 24 * H:
+            days.setdefault(x.day, []).append(x)
+    out = []
+    for day, rows in days.items():
+        if _contradiction(s, src, rows, fit):
             continue
-        if x.day not in known:
-            found = facts.label(x.event, [src.settlements.known_at(s.environment, m.ticker, fit) for m in x.event.markets])
-            known[x.day] = None if isinstance(found, core.Absent) or found.day.known_at_ns >= fit else (found, _readings(s, src, x.station, x.day, fit))
-        if known[x.day]:
-            found, seen = known[x.day]
-            goals = () if isinstance(x.f, core.Absent) else adapter.targets(x.station, x.f, seen, found.day)
-            out.append(api.TrainingExample(x.request, found.markets, adapter.group_id(x.station, x.day), goals))
+        found = {e: y for e, y in _settled(s, src, rows, fit).items() if y.day.known_at_ns < fit}
+        seen = _readings(s, src, rows[0].station, day, fit)
+        for x in rows:
+            if y := found.get(x.event):
+                goals = () if isinstance(x.f, core.Absent) else adapter.targets(x.station, x.f, seen, y.day)
+                out.append(api.TrainingExample(x.request, y.markets, adapter.group_id(x.station, x.day), goals))
     return out
+
+
+def _settled(s: Study, src: Sources, rows: list[Sample], at: int) -> dict[facts.Event, facts.Labels]:
+    """一个站日的各次决策所见的每组合约，及其届时已知的结果。"""
+    found = {e: facts.label(e, [src.settlements.known_at(s.environment, m.ticker, at) for m in e.markets]) for e in dict.fromkeys(x.event for x in rows if x.event)}
+    return {e: y for e, y in found.items() if not isinstance(y, core.Absent)}
+
+
+def _contradiction(s: Study, src: Sources, rows: list[Sample], at: int) -> str | None:
+    """同一站日已公布的结算是否互相矛盾。尚未公布的不算。"""
+    tickers = sorted({m.ticker for x in rows if x.event for m in x.event.markets})
+    known = [y for t in tickers if (y := src.settlements.known_at(s.environment, t, at))]
+    if bad := next((y.reason for y in known if y.reason), None):
+        return f"label_{bad}"
+    if len({y.final_value for y in known if y.final_value}) > 1:
+        return "final_value_differs"
+    if len({y.day.scalar for y in _settled(s, src, rows, at).values()}) > 1:
+        return "abnormal_differs"  # 有的决策所见的市场全部正常结算，另一些含异常支付
+    return None
 
 
 def _readings(s: Study, src: Sources, station: Station, day: date, at: int) -> list[Obs]:
@@ -326,7 +357,15 @@ def _label(s: Study, src: Sources, p: Place, day: date) -> dict:
 # ---- 覆盖与缺口 ----
 
 
-def _coverage(s: Study, src: Sources, out: dict) -> dict:
+def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
+    """截止时刻看来结算互相矛盾、不用于训练的站日。样本全集不受影响。"""
+    days: dict[str, list[Sample]] = {}
+    for x in samples:
+        days.setdefault(adapter.group_id(x.station, x.day), []).append(x)
+    return [{"group_id": k, "reason": why} for k, rows in days.items() if (why := _contradiction(s, src, rows, s.data_until_ns - 1))]
+
+
+def _coverage(s: Study, src: Sources, samples: list[Sample], out: dict) -> dict:
     """应有多少由配置决定。放弃、缺合约、未结算都留在分母。"""
     bounds = [climate_day(STATIONS[p.station], d) for p in s.places for d in (s.first_day, s.last_day)]
     start, end = min(b for b, _ in bounds), min(max(e for _, e in bounds), s.data_until_ns)
@@ -345,6 +384,7 @@ def _coverage(s: Study, src: Sources, out: dict) -> dict:
             "observations": [{"station": o["station"], "slots": o["slots"], "without_temperature": o["slots"] - o["with_temperature"]} for o in recorded["observations"]],
             "climate": [{"location": c["location"], "slots": c["slots"], "unanswered": c["slots"] - c["answered"], "products_missing": sum(p["status"] != "received" for p in c["products"])} for c in recorded["climate"]],
             "labels": [{"group_id": r["group_id"], "reason": r["missing"]} for r in out["labels"] if r["missing"]],
+            "training": _isolated(s, src, samples),
             "contracts": [{"sample_id": r["sample_id"], "reason": r["contract_problem"]} for r in out["universe"] if r["contract_problem"]],
             "forecast_audit": [{"run_id": a["subject"][4] if isinstance(a["subject"], tuple) else a["subject"], "kind": a["kind"], "reason": a["reason"], "detail": a["detail"]} for a in src.weather.audit],
         },
