@@ -31,11 +31,12 @@ from kqr.replay.api import (
     Venue,
     frozen,
 )  # fmt: skip
-from kqr.replay.record import Tally, lines, plain
+from kqr.replay.record import Tally, lines, lines_sha256, plain
 from kqr.replay.timeline import ExchangeLine, Feed, account_line, by_stream
 
 MARKET, TIMER, ARRIVAL, DELIVERY, DECISION = range(5)
 SCHEMA = "replay-manifest/2"
+STRATEGY_ERROR = "strategy_error:"  # 只由调度器写入，收样检查据此判断策略是否出过错
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
@@ -133,7 +134,8 @@ class ReplayResult:
         directory.mkdir(parents=True)
         summary = {"manifest_sha256": self.manifest_sha256, "trace_sha256": self.trace_sha256, "outcome_sha256": self.outcome_sha256, "stats": self.stats}
         (directory / "manifest.json").write_text(lines([self.manifest]), encoding="utf-8")
-        (directory / "trace.jsonl").write_text(lines(self.trace), encoding="utf-8")
+        with (directory / "trace.jsonl").open("w", encoding="utf-8") as f:
+            f.writelines(lines([t]) for t in self.trace)
         (directory / "result.json").write_text(lines([summary]), encoding="utf-8")
 
 
@@ -316,8 +318,10 @@ class _Run:
             d = self.strategy.decide(Clock(at_ns, index, self.seeded("decision", index)), state, account, self.c.params)
             if not isinstance(d, Decision):
                 raise TypeError("策略没有返回 Decision")
+            if d.reason is not None and d.reason.startswith(STRATEGY_ERROR):
+                raise ValueError(f"放弃原因不得以 {STRATEGY_ERROR} 开头，该前缀只表示策略出错")
         except Exception as e:  # noqa: BLE001 策略异常按放弃处理，不中断运行
-            d = Decision.abstain(f"strategy_error:{type(e).__name__}")
+            d = Decision.abstain(STRATEGY_ERROR + type(e).__name__)
             self.stats["strategy_errors"] += 1
         if not d.intents:
             self.log(at_ns, "decision", index=index, reason=d.reason, intents=[])
@@ -387,8 +391,8 @@ def replay(config: ReplayConfig, events: Iterable[Event], sources: Mapping[str, 
         "event_count": sum(t["count"] for t in streams.values()),
         "stream_order": stream_order(streams, config.tie_policy),
     }
-    outcome = [{k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "guard", "report")]
-    return ReplayResult(manifest, sha256(lines([manifest])), tuple(run.trace), sha256(lines(run.trace)), sha256(lines(outcome)), dict(sorted(run.stats.items())))
+    outcome = ({k: v for k, v in t.items() if k != "seq"} for t in run.trace if t["type"] in ("decision", "gate", "guard", "report"))
+    return ReplayResult(manifest, lines_sha256([manifest]), tuple(run.trace), lines_sha256(run.trace), lines_sha256(outcome), dict(sorted(run.stats.items())))
 
 
 @dataclass(frozen=True)
