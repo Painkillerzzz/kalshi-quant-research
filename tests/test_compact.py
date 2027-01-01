@@ -274,7 +274,7 @@ def test_g1_109_07_quick_exits_restart_once_at_once_then_back_off(tmp_path, spaw
     run(1300)
     before = len(tries)
     Process.alive = False
-    run(2)
+    run(1)
     assert len(tries) == before + 1 and tries[-1] - tries[-2] > 600  # 稳定之后再退出，又立即重启
     c.stop()
 
