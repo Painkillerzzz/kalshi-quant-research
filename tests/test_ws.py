@@ -14,6 +14,7 @@ from kqr.core.canonical import sha256
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
+from kqr.standard import continuity
 from kqr.standard.continuity import Continuity, judge_frames, ordered, rebuild
 from kqr.standard.trades import merge_trades
 
@@ -795,3 +796,58 @@ def test_trd_136_01_trades_on_both_sides_of_a_degraded_channel_are_never_joined(
     assert ends(ask(at[3])) == (-89, -71)  # 降级之前的答案不变
     assert ask(down + 1000).detail == "channel_degraded" and not ask(at[4]).ok
     assert ends(ask(at[5])) == (-59, -51)
+
+
+@pytest.mark.parametrize("late", ["same", "other"])
+@pytest.mark.parametrize("sid", [9, 1])
+def test_a_frame_older_than_the_cache_is_not_trusted(monkeypatch, sid, late):
+    """在线缓存只留最近的键。已经忘记的旧键再次出现时无从核对，不论内容是否相同，都不得证明收盘，也不得推进盘口。"""
+    monkeypatch.setattr(continuity, "SEEN_LIMIT", 4)
+    tape = healthy()  # 盘口订阅为 1，序号 1 至 3
+    for s in range(1, 9):
+        tape.frame(4, life(s, "metadata_updated")) if sid == 9 else tape.delta(4, 2 + s, M2)
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    assert len(live.seen) == 4 and not live.quarantine
+    before = len(tape.rows)
+    tape.frame(5, life(1, "metadata_updated" if late == "same" else "determined", sid=sid))
+    for r in tape.rows[before:]:
+        live.feed(r)
+    assert [q["reason"] for q in live.quarantine] == ["sequence_conflict"] and not live.markets[M1].determined_by
+    assert (live.markets[M1].book is None) == (sid == 1)
+
+
+def test_a_determination_outlives_the_cache_and_can_still_be_contradicted(monkeypatch):
+    monkeypatch.setattr(continuity, "SEEN_LIMIT", 4)
+    tape = healthy()
+    tape.frame(4, life(1))
+    for s in range(2, 12):
+        tape.frame(5, life(s, "metadata_updated"))
+    tape.frame(6, life(1))  # 逐字重送，不起作用
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    assert live.markets[M1].determined_by and not live.quarantine
+    before = len(tape.rows)
+    tape.frame(7, life(1, "metadata_updated"))
+    for r in tape.rows[before:]:
+        live.feed(r)
+    assert not live.markets[M1].determined_by and live.markets[M1].uncertain and len(live.quarantine) == 1
+
+
+def test_a_long_lived_connection_keeps_a_small_cache():
+    """各路各有一份缓存，整天不断的连接都会写满，数十路同录时合计占用由此决定。"""
+    live = Continuity([M1, M2], 0)
+    for r in healthy().rows:
+        live.feed(r)
+    tracemalloc.start()
+    try:
+        for seq in range(3, 50_000):
+            tape = Tape()
+            tape.delta(4, seq, M1)
+            live.feed(tape.rows[0])
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert live.last_seq == 49_999 and held < 12e6
