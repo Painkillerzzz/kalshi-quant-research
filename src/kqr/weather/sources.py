@@ -76,6 +76,20 @@ def _catalog(r: dict) -> bool:
 
 
 def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
+    return with_catalog(load_weather(weather_dir, s), catalog_dirs, s, approvals)
+
+
+@dataclass(frozen=True)
+class WeatherPart:
+    """气象目录读出的各张表。建成后只读，可配不同的合约目录。"""
+
+    weather: WeatherFacts
+    batches: dict[str, list[Batch]]
+    texts: list[dict]
+    inputs: list[dict]
+
+
+def load_weather(weather_dir: Path, s: Study) -> WeatherPart:
     inputs, days = [], [climate_day(STATIONS[p.station], s.first_day)[0] for p in s.places]
     first, horizon = min(days) + min(s.decision_hours) * H - LOOKBACK, gfs.horizon(s.capture.hours, s.capture.fields)
     plans, rows = {}, []
@@ -101,11 +115,14 @@ def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: I
         batches.setdefault(plans[r["plan_id"]].batch, []).append(r)
     keys = sorted({p.batch for p in plans.values() if p.batch[1:4] == ("noaa_gfs", "gfs_0p25", horizon)})
     spots = {p.station: SPOTS[p.station] for p in s.places}
+    texts = [r for r in rows if r["kind"] in ("external_text", "schedule_event")]
+    return WeatherPart(WeatherFacts(rows, blob, spots, horizon=horizon), {k[4]: assess(batches[k], k) for k in keys}, texts, inputs)
+
+
+def with_catalog(part: WeatherPart, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
+    inputs = list(part.inputs)
     catalog = [r for i, d in enumerate(catalog_dirs) for r in _read(d, f"catalog-{i}", s, inputs) if _catalog(r)]
-    return Sources(
-        WeatherFacts(rows, blob, spots, horizon=horizon), ContractTable(catalog, approvals), SettlementTable(catalog), {k[4]: assess(batches[k], k) for k in keys},
-        _listed(catalog, s), [r for r in rows if r["kind"] in ("external_text", "schedule_event")], inputs,
-    )  # fmt: skip
+    return Sources(part.weather, ContractTable(catalog, approvals), SettlementTable(catalog), part.batches, _listed(catalog, s), part.texts, inputs)
 
 
 def event_ticker(series: str, day: date) -> str:

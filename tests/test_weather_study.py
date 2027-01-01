@@ -32,6 +32,18 @@ def root(tmp_path_factory):
     return out
 
 
+_parts = {}
+
+
+def load(weather, catalog, s):
+    """同一气象目录、同样的读取范围只读一次，各例另配自己的合约目录。表建成后只读，由 test_cases_sharing_one_weather_part_are_as_if_loaded_alone 核对。"""
+    key = weather, s.first_day, s.data_until_ns, s.decision_hours
+    if key not in _parts:
+        _parts.clear()  # 只留最近一份
+        _parts[key] = sources.load_weather(weather, s)
+    return sources.with_catalog(_parts[key], [catalog], s, synthetic.approvals())
+
+
 def rebuild(root, approvals=None, **changes):
     s = config.parse({**synthetic.config(), **changes})
     src = sources.load(root / "weather", [root / "catalog"], s, synthetic.approvals() if approvals is None else approvals)
@@ -218,7 +230,7 @@ def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, ear
 
     synthetic._write(out, "catalog", [*rows(), *extra])
     s = config.parse({**synthetic.config(), **changes})
-    return s, sources.load(root / "weather", [out], s, synthetic.approvals())
+    return s, load(root / "weather", out, s)
 
 
 def lessons(s, src, after):
@@ -342,6 +354,15 @@ def test_a_scalar_result_taints_the_earlier_subset_before_every_market_is_settle
     """晚列的市场只公布了一个异常支付、其余仍无结果时，正常结算的子集已不可信。"""
     s, src = grow(root, tmp_path / "catalog", settled=(2, 3), change=lambda i, m: {**m, "result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""})
     assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
+
+
+def test_cases_sharing_one_weather_part_are_as_if_loaded_alone(root, tmp_path):
+    """共用的气象表先后配两个目录、建两次，与各自单独读入的结果逐行相同。"""
+    for name, settled in (("a", (2, 6)), ("b", (6, 6))):
+        s, src = grow(root, tmp_path / name, settled=settled, first_day="2030-03-01", last_day="2030-03-05")
+        alone = sources.load(root / "weather", [tmp_path / name], s, synthetic.approvals())
+        assert src.inputs == alone.inputs and src.weather is not alone.weather
+        assert dataset.build(s, src) == dataset.build(s, alone) == dataset.build(s, src)
 
 
 # ---- 命令 ----

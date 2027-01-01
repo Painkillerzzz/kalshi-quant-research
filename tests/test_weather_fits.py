@@ -4,9 +4,10 @@ import json
 import re
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from functools import cache
 
 import pytest
-from test_weather_study import GROWN, H, built, grow, label, root, scores  # noqa: F401
+from test_weather_study import GROWN, H, built, grow, label, load, root, scores  # noqa: F401
 
 from kqr.catalog.rules import settles_yes
 from kqr.core.canonical import sha256
@@ -95,7 +96,7 @@ def outcome(made):
     return scores(made, "KNYC", "KMDW"), made["coverage"]["training"], made["coverage"]["markets"], gaps, labels
 
 
-SHORT = {"last_day": "2030-03-06"}
+SHORT = {"first_day": "2030-02-27", "last_day": "2030-03-06"}
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
@@ -134,7 +135,7 @@ def test_a_series_proven_only_by_an_event_frame_is_read(root, built, tmp_path, e
         alone = r.get("path") == "/events" and event in r["raw"]
         rows.append(pushed(at, 1, {"event_ticker": event, "series_ticker": "SYNHIGHNY"}, "event_lifecycle", escaped) if alone else (at, r))
     synthetic._write(tmp_path / "catalog", "catalog", rows)
-    made = rebuild_with(root / "weather", tmp_path / "catalog", **SHORT)
+    made = rebuild_with(root / "weather", tmp_path / "catalog", last_day=SHORT["last_day"])
     assert {r["contract_problem"] for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}"} == {None}
     assert one_fit(made, date(2030, 3, 5)) == one_fit(built, date(2030, 3, 5))
 
@@ -223,7 +224,7 @@ def amended(root, out, at, **edit):
 
 def rebuild_with(weather, catalog, **changes):
     s = config.parse({**synthetic.config(), **changes})
-    return dataset.build(s, sources.load(weather, [catalog], s, synthetic.approvals()))
+    return dataset.build(s, load(weather, catalog, s))
 
 
 def one_fit(tables, day, station="KNYC"):
@@ -250,8 +251,14 @@ def test_an_amendment_counts_only_when_received_before_the_fit(root, built, tmp_
     assert event in json.dumps(made["labels"]) and one_fit(made, day, "KMDW") == one_fit(built, day, "KMDW")
 
 
+@cache
+def everything():
+    """全部合成气象记录。编码报文最费时，只生成一次；写出时会改动记录，各例用副本。"""
+    return (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s))))
+
+
 def weather(root, out, keep=lambda at, r: True, extra=(), edit=lambda at, r: (at, r)):
-    synthetic._write(out, "weather", [edit(*x) for x in (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s)))) if keep(*x)] + list(extra))
+    synthetic._write(out, "weather", [edit(at, dict(r)) for at, r in everything() if keep(at, r)] + list(extra))
     return rebuild_with(out, root / "catalog")
 
 
