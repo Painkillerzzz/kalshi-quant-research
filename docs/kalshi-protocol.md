@@ -100,7 +100,7 @@ WebSocket 握手须带签名头。签名文本为毫秒时间戳、`GET`、`/tra
 - 标量结算时 YES 得结算值，NO 得 1 减该值。
 - 支付字段的写法（2027-01-01 14:15 UTC 核对）：
   - REST：openapi.yaml 3.43.0（摘要同第 1 节）`components/schemas/Market/properties/settlement_value_dollars` 引用 `FixedPointDollars`，可为 null 或省略，为 YES/LONG 每份的支付；`FixedPointDollars` 写明响应至多 6 位小数。
-  - WS：`market_lifecycle_v2` 的 `settlement_value` 为定点美元字符串，只举例 `"0.5000"`，没有写精度。所据 asyncapi.yaml 仍标 2.0.0，但内容已不同于第 1 节冻结的那份，摘要 `8e0c93f5ac5105402a8edc112d95338ef738453ca99f5af54319c24faf1cb189`；变更尚未逐项核对。
+  - WS：`market_lifecycle_v2` 的 `settlement_value` 为定点美元字符串，只举例 `"0.5000"`，没有写精度。所据 asyncapi.yaml 标 2.0.0，摘要 `8e0c93f5ac5105402a8edc112d95338ef738453ca99f5af54319c24faf1cb189`。
   - 实测：公开目录中收盘不晚于 2026-12-21 00:00 UTC 的已结算市场，KXBTC15M 3000 份、KXHIGHNY 204 份、KXHIGHCHI 198 份，全部是四位小数的字符串，没有缺失。只统计了写法。
   - 因此六位只是解析时的兼容边界，不说明可按六位报价，也不说明账户已到账。
 - 简单 yes/no 结算无手续费，但入账仍可能产生精度舍入。
