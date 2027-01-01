@@ -18,11 +18,13 @@ from kqr.book.build import write_books
 from kqr.book.origin import Origin
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.build import build
-from kqr.core.canonical import digest
+from kqr.core.canonical import digest, is_sha256
+from kqr.data.hindsight import LabelRow
+from kqr.data.vault import Vault, write_labels
 from kqr.ingest.segments import SegmentStore
 from kqr.ledger.fees import terms_from_version
-from kqr.ledger.types import CancelRequested
-from kqr.replay.api import Decision
+from kqr.ledger.types import CancelRequested, Determination
+from kqr.replay.api import Decision, Event, Kind, Tier
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig
 from kqr.replay.provenance import Unverified, replay_from_books
@@ -32,6 +34,7 @@ from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.sample import SampleRule
+from kqr.research.settlements import SettlementMismatch, reconcile
 from kqr.research.verdict import judge
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
@@ -141,11 +144,29 @@ def registry(tmp_path):
         yield r
 
 
-def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, **kw):
+class Settled:
+    """标签库。每天 12 时公布 YES；`edit` 改写各行，`asked` 留下每次索取的截止时刻。"""
+
+    def __init__(self, edit=lambda rows: rows):
+        self.edit, self.asked = edit, []
+
+    def settlements(self, environment, tickers, known_by_ns):
+        self.asked.append(known_by_ns)
+        rows = self.edit([label(d) for d in range(30)])
+        return {t: found for t in tickers if (found := tuple(r for r in rows if r.ticker == t and r.available_at_ns <= known_by_ns))}
+
+
+def label(day, value=10_000, revision=0, at=None, evidence="ev-r", **kw):
+    at = day * D + 12 * H if at is None else at
+    result = {10_000: "yes", 0: "no", None: None}.get(value, "scalar")
+    return LabelRow(ENV, f"EV-M{day}", f"M{day}", revision, "synthetic", result, value, None, None, (evidence,), "V1", at, **kw)
+
+
+def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, labels=None, **kw):
     e = e or gated()
     registry.register(e)
     protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": lab.books.rule()} | kw))
-    return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names), origin=origin or (protocol.sample and lab.books.origin))
+    return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names), origin=origin or (protocol.sample and lab.books.origin), labels=labels or (protocol.sample and Settled()))
 
 
 def rejected(e, out):
@@ -224,7 +245,7 @@ def test_the_sample_evidence_is_required_of_every_scenario_and_the_control():
     e = gated()
     for s in required_scenarios(e):
         full = dict.fromkeys(evidence_names(e, s), "a" * 64)
-        for name in ("book_record", "book_roster", "no_trade:book_record", "no_trade:book_roster"):
+        for name in ("book_record", "book_roster", "settlements", "no_trade:book_record", "no_trade:book_roster", "no_trade:settlements"):
             assert missing_evidence(e, s, {k: v for k, v in full.items() if k != name}) == (name,)
     assert not [n for n in evidence_names(experiment(), "base") if "book" in n]
 
@@ -478,6 +499,85 @@ def covered(metric, good, total, threshold, op, shown):
 def test_coverage_is_judged_on_the_counts_not_the_rounded_text(metric, good, total, threshold, op, shown, hit):
     """G5-EVAL-150-05。"""
     assert covered(metric, good, total, threshold, op, shown) is hit
+
+
+def only(day, *rows):
+    return lambda every: [r for r in every if r.ticker != f"M{day}"] + list(rows)
+
+
+@pytest.mark.parametrize("edit", [
+    only(7, label(7, 0)),  # 结果相反
+    only(7, label(7, 4000)),  # 支付不同
+    only(7, label(7, at=7 * D + 12 * H + 1)),  # 可知时刻相差 1 ns
+    only(7, label(7, evidence="other")),  # 证据不是同一份
+    only(7),  # 标签库没有，回放却有
+    only(7, label(7), label(7, 0, 1, 7 * D + 13 * H)),  # 段内已有更正，回放漏掉
+    only(7, label(7), label(7, None, 1, 7 * D + 13 * H, reason="withdrawn")),  # 段内已撤回
+])  # fmt: skip
+def test_replayed_settlements_must_be_those_of_the_vault(registry, store, edit):
+    """盈亏与评分都由回放中的结算得出。接入方给出自洽但不同的结算，逐笔对账发现不了。"""
+    with pytest.raises(SettlementMismatch, match="M7"):
+        go(desk(registry, Lab(store(tape())), labels=Settled(edit)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+def test_a_settlement_left_out_of_the_replay_is_found(registry, store):
+    def drop(setup, parts):
+        w = parts["world"]
+        w.events = [x for x in w.events if x.entity[1] != "M7" or x.kind not in (Kind.RESULT, Kind.FUNDS_AVAILABLE)]
+    with pytest.raises(SettlementMismatch, match="M7"):
+        go(desk(registry, Lab(store(tape()), change=drop)))
+
+
+def test_markets_settled_before_the_window_need_not_be_replayed(registry, store):
+    """目录一直列着早已结算的市场，预热事件也可能提到它，都与本段无关。"""
+    def edit(t, r):
+        return replace(r, members=(*r.members, member("M1", "EV-M1", D + 12 * H)))
+    daily = catalog()
+    def warm(setup, parts):
+        parts["world"].event(2 * D, Kind.MARKET_CLOSE, None, "M2", stream="old")
+    go(desk(registry, Lab(store(tape()), change=warm), listing=Listing(lambda t, r: edit(t, daily.edit(t, r)))))
+
+
+def test_one_revision_replayed_with_two_payouts_is_refused():
+    at = 7 * D + 12 * H
+    told = [Event("life", n, Kind.RESULT, (ENV, "M7"), at, 1, at, Tier.V1, "ev-r", Determination(ENV, "M7", 0, value, at, "ev-r")) for n, value in enumerate((10_000, 0))]
+    assert is_sha256(reconcile(told[:1] * 2, Settled(), ENV, ["M7"], 7 * D, 8 * D))
+    with pytest.raises(SettlementMismatch, match="M7"):
+        reconcile(told, Settled(), ENV, ["M7"], 7 * D, 8 * D)
+
+
+def test_a_correction_known_to_both_is_accepted_and_later_ones_are_not_opened(registry, store):
+    def correct(setup, parts):
+        if setup.start_ns <= 7 * D < setup.end_ns:
+            parts["world"].settle(7 * D + 13 * H, 0, "M7", revision=1)
+    labels = Settled(only(7, label(7), label(7, 0, 1, 7 * D + 13 * H), label(7, 10_000, 2, 20 * D)))  # 第二次更正在本段之后
+    d = desk(registry, Lab(store(tape()), change=correct), labels=labels)
+    go(d)
+    assert set(labels.asked) == {f.end_ns - 1 for f in (x.test for x in d._folds)}  # 不问本段终点及以后，封存的盲测段因此没有打开
+
+
+def test_a_vault_answer_from_after_the_window_is_refused(registry, store):
+    class Leaky(Settled):
+        def settlements(self, environment, tickers, known_by_ns):
+            return super().settlements(environment, tickers, 100 * D)
+    with pytest.raises(SettlementMismatch, match="截止"):
+        go(desk(registry, Lab(store(tape())), labels=Leaky(only(7, label(7), label(7, 0, 1, 20 * D)))))
+
+
+def test_a_sample_needs_the_label_vault(registry, store):
+    lab = Lab(store(tape()))
+    d = desk(registry, lab)
+    with pytest.raises(ValueError, match="标签库"):
+        OutOfSample(registry, gated().experiment_id, lab, fees=Fees(FREE), inputs=d._inputs, protocol=d._protocol, catalog=d._catalog, origin=lab.books.origin)
+
+
+def test_the_vault_answers_by_market_with_every_row_known_by_then(tmp_path):
+    rows = [label(7), label(7, 0, 1, 7 * D + 13 * H), label(8)]
+    write_labels(tmp_path / "v", rows)
+    v = Vault(tmp_path / "v", ())
+    assert v.settlements(ENV, ["M7", "M8", "M9"], 7 * D + 13 * H) == {"M7": tuple(rows[:2])}
+    assert v.settlements(ENV, ["M7"], 7 * D + 13 * H - 1) == {"M7": (rows[0],)} and v.settlements("production", ["M7"], 99 * D) == {}
 
 
 def test_the_rule_and_the_origin_come_together(registry, store):

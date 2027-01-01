@@ -26,6 +26,7 @@ from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
 from kqr.research.sample import SampleRule, measure
+from kqr.research.settlements import Settlements, reconcile
 from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
 from kqr.research.stress import Stress
@@ -124,7 +125,7 @@ class _Cell:
 
 
 class OutOfSample:
-    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None, origin: Origin | None = None):
+    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None, origin: Origin | None = None, labels: Settlements | None = None):
         e = registry.experiment(experiment_id)
         if e.kind != "trading":
             raise ValueError("只有交易实验经此运行")
@@ -147,10 +148,13 @@ class OutOfSample:
             raise ValueError("收样须给出时点目录、目录的龄期上限，并在输入里登记标准层的摘要（book）")
         if (protocol.sample is None) != (origin is None):
             raise ValueError("收样口径与盘口库的来源（origin）须一并给出")
+        if protocol.sample and labels is None:
+            raise ValueError("收样须给出标签库（labels），以便逐份核对回放中的结算")
         rule = protocol.sample
         self._books = origin and origin.verified(books_sha256=inputs["book"], evidence_sha256=rule.evidence_sha256, quality_sha256=rule.quality_sha256)
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol, self._catalog = fees, dict(inputs), protocol, catalog
+        self._labels = labels
         names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
         self._rosters: dict[tuple[int, int], Roster] = {}
         self._scenarios = {name: Stress.parse(name) for name in names}
@@ -262,6 +266,9 @@ class OutOfSample:
             sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books)
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
             evidence |= proof
+        if self._labels is not None:
+            targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None} if known else ()
+            evidence["settlements"] = reconcile(done.source.events, self._labels, setup.environment, targets, setup.start_ns, setup.end_ns)
         if role == CANDIDATE:
             scored, cited = self._forecasts(setup, done, roll, attempts)
             found |= scored
