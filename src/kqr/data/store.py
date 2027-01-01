@@ -1,6 +1,6 @@
 """数据集的写入与读取：样本全集、特征宽表、各序列分表，按 UTC 日分区的 Parquet。实现 types.DataAccess。
 
-目录里没有标签，标签由 vault 另存。写完才改名到位，已存在的目录不覆盖；打开时核对清单与每个文件的摘要。
+目录里没有标签，标签由 vault 另存。写完才改名到位，已存在的目录不覆盖；打开时核对清单与每个文件的摘要，读取每个分区时再核对一次，用的就是核对过的字节。
 特征表的列：样本标识各列，每项特征一列取值（列名即特征名）与一列出处（列名加 #，为结构）。
 存储自用的列以 # 开头，例如 #sample_id。特征与通道的名称不得含 #，所以不会与它们相冲。
 序列表每个样本一行：#steps 为各步的时刻与出处，每个通道一列取值，长度为 步数 × 各轴长度之积，次序与 Step.values 相同；列名加 # 为缺失原因。
@@ -309,8 +309,19 @@ class Dataset:
                 raise ValueError("读取非合成数据须给出现行许可登记 licenses")
             licenses = partial(dict, stated)
         self._licenses = licenses
-        rows = pq.read_table(self.root / "universe/part-0.parquet").to_pylist()
+        rows = pq.read_table(self._verified("universe")).to_pylist()
         self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
+
+    def _verified(self, folder: str) -> pa.BufferReader:
+        """一个文件的内容，摘要与清单不符即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
+        name = f"{folder}/part-0.parquet"
+        try:
+            raw = (self.root / name).read_bytes()
+        except OSError as e:
+            raise DatasetInvalid(f"文件与清单不符: {name}: {type(e).__name__}") from None
+        if hashlib.sha256(raw).hexdigest() != self.manifest["files"].get(name):
+            raise DatasetInvalid(f"文件与清单不符: {name}")
+        return pa.BufferReader(raw)
 
     def _refused(self, names: Iterable[str]) -> tuple[list[str], dict[str, list[str]]]:
         """按此刻的登记，不准许本次用途的来源：合约条款的，以及所列特征与序列各自的。"""
@@ -393,8 +404,8 @@ class Dataset:
     def _tables(self, where: str, wanted: set[str], features: list[FeatureSpec], sequences: list[SequenceSpec]) -> Iterator[pa.Table]:
         """一个分区按列的内容，每个序列收成一列。"""
         head = ["#sample_id", "#group_id", "#decision_time_ns", "#exploratory"]
-        main = _batches(self.root / "features" / where, [*head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
-        others = [_batches(self.root / _folder(q) / where, None, wanted) for q in sequences]
+        main = _batches(self._verified(f"features/{where}"), [*head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_batches(self._verified(f"{_folder(q)}/{where}"), None, wanted) for q in sequences]
         for t, *qs in zip(main, *others, strict=True):
             if any(not q["#sample_id"].equals(t["#sample_id"]) for q in qs):
                 raise DatasetInvalid("特征与序列的样本次序不同")
@@ -407,8 +418,8 @@ class Dataset:
     def _part(self, where: str, wanted: set[str], names: set[str]) -> Iterator[Slice]:
         features, sequences = self._chosen(names)
         head = ["sample", "group_id", "exploratory", "terms"]
-        rows = _rows(self.root / "features" / where, ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
-        others = [_rows(self.root / _folder(q) / where, None, wanted) for q in sequences]
+        rows = _rows(self._verified(f"features/{where}"), ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_rows(self._verified(f"{_folder(q)}/{where}"), None, wanted) for q in sequences]
         for r, *qs in zip(rows, *others, strict=True):
             if any(q["#sample_id"] != r["#sample_id"] for q in qs):
                 raise DatasetInvalid("特征与序列的样本次序不同")
@@ -417,15 +428,15 @@ class Dataset:
                         tuple(_sequence(q, x) for q, x in zip(sequences, qs, strict=True)), h.exploratory)  # fmt: skip
 
 
-def _batches(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[pa.RecordBatch]:
+def _batches(file: pa.BufferReader, names: list[str] | None, wanted: set[str]) -> Iterator[pa.RecordBatch]:
     keys = pa.array(sorted(wanted), T)
-    with pq.ParquetFile(folder / "part-0.parquet") as f:
+    with pq.ParquetFile(file) as f:
         for batch in f.iter_batches(BATCH, columns=names):
             yield batch.filter(pc.is_in(batch["#sample_id"], value_set=keys))
 
 
-def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
-    for batch in _batches(folder, names, wanted):
+def _rows(file: pa.BufferReader, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
+    for batch in _batches(file, names, wanted):
         yield from batch.to_pylist()
 
 
