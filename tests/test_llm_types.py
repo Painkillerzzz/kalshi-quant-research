@@ -129,6 +129,31 @@ def test_native_state_never_shows_up_in_printed_or_logged_records():
     assert "SECRET-THOUGHT" not in repr(r) + str(r.record())
 
 
+@pytest.mark.parametrize("provider", ["fixture", "anthropic"])
+def test_restored_records_cannot_smuggle_native_output(provider):
+    hidden = {"native": {"kind": "Native", "provider": provider, "payload": "[]"}}
+    asked = result(status="tool_calls", tool_calls=(ToolCall("c", "n", "{}"),), native=Native("fixture", "[]"))
+    assert restored(asked) == asked and restored(asked).native is None
+    for r in (asked, result(), result(status="denied", reason="x", attempts=0)):
+        for extra in (hidden, {"native": None}, {"未知字段": 1}):
+            with pytest.raises(ValueError, match="字段"):
+                restored(r, **extra)
+    for kw in ({}, {"status": "denied", "reason": "x", "attempts": 0}, {"status": "refused", "reason": "x"}):
+        with pytest.raises(ValueError, match="原生"):  # 只在工具循环内交接
+            result(**kw, native=Native("fixture", "[]"))
+
+
+def test_late_tool_request_is_not_dispatched_whether_first_or_reused():
+    asked = {"status": "tool_calls", "tool_calls": (ToolCall("c", "n", "{}"),)}
+    with pytest.raises(ValueError, match="截止"):
+        result(**asked, completed_at_ns=T + 101)
+    r = result(**asked, completed_at_ns=T + 100)
+    with pytest.raises(ValueError, match="截止"):
+        restored(r, completed_at_ns=T + 101, available_at_ns=T + 101).check(request())
+    used = r.reuse(request(issued_at_ns=T + 1))
+    assert (used.status, used.tool_calls) == ("late", ())
+
+
 def test_tool_calls_are_an_intermediate_state_not_a_prediction():
     with pytest.raises(ValueError, match="工具"):
         result(tool_calls=(ToolCall("c", "n", "{}"),))
@@ -416,7 +441,40 @@ def test_sum_tolerance_matches_the_model_interface():
     Forecast("q", probabilities=(0.1, 0.2, 0.7))
 
 
-def test_types_do_not_import_vendor_or_network_code():
-    tree = ast.parse(Path(types.__file__).read_text(encoding="utf-8"))
-    roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
-    assert roots <= {"__future__", "collections", "dataclasses", "functools", "json", "math", "typing", "kqr"}
+def looped(*results, issued=T + 20, **kw):
+    """宿主执行工具之后最后一次发送的请求。"""
+    first = request()
+    turn = Message("assistant", tuple(ToolCall(r.call_id, r.name, "{}") for r in results))
+    return dataclasses.replace(first, messages=(*first.messages, turn, Message("tool", results)), issued_at_ns=issued, **kw)
+
+
+def test_tool_evidence_counts_only_when_the_host_ran_the_tool():
+    last = looped(ToolResult("c1", "book", "{}", ("kalshi_book",), ("E2",)))
+    told = Forecast(BINARY.digest(), probabilities=(0.6, 0.4), evidence_ids=("E2",))
+    r = dataclasses.replace(result(last, forecast=told, started_at_ns=T + 20, completed_at_ns=T + 30), tool_evidence=(("E2", "kalshi_book"),))
+    r.check(request(), last)
+    assert r.sources == ("kalshi_book", "synthetic")
+    with pytest.raises(ValueError, match="不属于|工具证据"):
+        r.check(request())
+    with pytest.raises(ValueError, match="工具证据"):
+        dataclasses.replace(r, tool_evidence=(("E2", "synthetic"),)).check(request(), last)
+
+
+@pytest.mark.parametrize("change", [{"permission_digest": "x"}, {"sample_id": "x"}, {"require_evidence": False}, {"deadline_ns": T + 200}, {"issued": T - 1, "decision_time_ns": T - 1}])
+def test_last_request_may_only_continue_the_conversation(change):
+    last = looped(ToolResult("c1", "book", "{}", ("s",)), **change)
+    assert not last.extends(request())
+    with pytest.raises(ValueError, match="延续"):
+        result(request()).check(request(), last)
+    assert not dataclasses.replace(request(), messages=(*request().messages, Message("user", (Text("夹带", ("x",), ("E3",)),)))).extends(request())
+
+
+def test_no_vendor_sdk_network_account_or_label_imports():
+    """整个包只用标准库里与网络无关的部分，也不导入账户、下单与标签模块。"""
+    names = set()
+    for path in Path(types.__file__).parent.rglob("*.py"):
+        for n in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names |= {n.module} if isinstance(n, ast.ImportFrom) else {a.name for a in n.names} if isinstance(n, ast.Import) else set()
+    allowed = {"__future__", "collections", "concurrent", "dataclasses", "functools", "hashlib", "json", "math", "sys", "threading", "types", "typing", "kqr"}
+    assert {n.split(".")[0] for n in names} <= allowed
+    assert {".".join(n.split(".")[:2]) for n in names if n.startswith("kqr")} <= {"kqr.core", "kqr.llm"}
