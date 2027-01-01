@@ -581,8 +581,8 @@ def stamp(offset):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + offset))
 
 
-def offline(tmp_path, steps):
-    """不联网、不建连，只推进目录查询。listing 为各系列的结果：各页，或要抛出的异常。"""
+def offline(tmp_path, steps, lane=None):
+    """不联网、不建连，只推进目录查询。给出 lane 时照常增减各路，以它代替真实连接。listing 为各系列的结果：各页，或要抛出的异常。"""
 
     async def go():
         with SegmentStore(tmp_path / "d", environment="synthetic") as s:
@@ -598,8 +598,17 @@ def offline(tmp_path, steps):
             async def unchanged(*_):
                 pass
 
-            live._list, live._reconcile = answer, unchanged
-            await steps(live, store, listing)
+            live._list = answer
+            if lane:
+                live._lane = lane
+            else:
+                live._reconcile = unchanged
+            try:
+                await steps(live, store, listing)
+            finally:
+                for _, _, task in live.lanes.values():
+                    task.cancel()
+                await asyncio.gather(*(task for _, _, task in live.lanes.values()), return_exceptions=True)
 
     asyncio.run(go())
     rows = list(SegmentReader(tmp_path / "d").records())
@@ -688,6 +697,122 @@ def test_g1_disc_03_repeated_markets_are_counted_once_and_conflicts_listed(tmp_p
     (check,) = events("discovery_checked")
     assert (check["rows"], check["markets"], check["conflicts"]) == (4, 3, conflicts)
     assert len([r for r in rows if r["kind"] == "rest_page"]) == 2
+
+
+def relist(pages, page, market, **change):
+    """改动某一页中一个市场的字段。"""
+    body = json.loads(pages[page].response.text)
+    next(r for r in body["markets"] if r["ticker"] == market).update(change)
+    pages[page].response.text = json.dumps(body)
+
+
+@pytest.mark.parametrize("odd", [0, 1])
+@pytest.mark.parametrize("change", [{"close_time": -60}, {"open_time": 300}, {"event_ticker": "SYNB-2"}])
+def test_g1_disc_04_a_conflicting_listing_never_ends_a_recording(tmp_path, capsys, odd, change):
+    """同一市场列出两次而时间或归组不同：两种次序都不取消在录的各路，也不重开；下一次目录没有冲突时才据以缩减。"""
+    change = {k: v if isinstance(v, str) else stamp(v) for k, v in change.items()}
+    cancelled = []
+
+    async def lane(name, markets):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(name)
+            raise
+
+    async def steps(live, store, listing):
+        listing["SYNB"] = directory({"B": "甲"})
+        await live._refresh("SYNB")
+        before = {n: x[2] for n, x in live.lanes.items()}
+        assert set(before) == {"SYNB-1#a", "SYNB-1#b"} and live._wanted["SYNB"] == {"B"}
+        listing["SYNB"] = directory({"A": "甲", "B": "甲"}, {"B": "甲", "C": "甲"})
+        relist(listing["SYNB"], odd, "B", **change)
+        for _ in range(2):  # 连续冲突也一样
+            await live._refresh("SYNB")
+            assert "B" in live._wanted["SYNB"] and not cancelled and all(live.lanes[n][2] is t and not t.done() for n, t in before.items())
+            assert sorted(m for n, (_, ms, _) in live.lanes.items() if n.endswith("#a") for m in ms) == ["A", "B", "C"]
+        listing["SYNB"] = directory({"A": "甲", "B": "甲", "C": "甲"})
+        relist(listing["SYNB"], 0, "B", close_time=stamp(-60))
+        await live._refresh("SYNB")
+        assert live._wanted["SYNB"] == {"A", "C"} and sorted(cancelled) == ["SYNB-1#a", "SYNB-1#b"]
+
+    events, _ = offline(tmp_path, steps, lane)
+    assert [r["conflicts"] for r in events("discovery_checked")] == [[], ["B"], ["B"], []]
+    assert capsys.readouterr().err.count("discovery_conflict") == 1
+
+
+@pytest.mark.parametrize("odd", [0, 1])
+def test_g1_disc_04_a_new_market_with_a_conflict_is_recorded(tmp_path, capsys, odd):
+    """首次见到就有冲突：只要有一种说法在交易时段内就录。"""
+
+    async def lane(name, markets):
+        await asyncio.sleep(3600)
+
+    async def steps(live, store, listing):
+        listing["SYNB"] = directory({"A": "甲", "B": "甲"}, {"B": "甲", "C": "甲"})
+        relist(listing["SYNB"], odd, "B", close_time=stamp(-60), event_ticker="SYNB-2")
+        await live._refresh("SYNB")
+        assert live._wanted["SYNB"] == {"A", "B", "C"}
+
+    offline(tmp_path, steps, lane)
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["先处理旧组", "先处理新组"])
+@pytest.mark.parametrize("torn", [True, False], ids=["首次即冲突", "归组直接改变"])
+def test_g1_disc_127_01_a_regrouped_market_never_loses_its_recorder(tmp_path, capsys, monkeypatch, swap, torn):
+    """B 先归 SYNB-1，下一轮归 SYNB-2，同时 A 新归 SYNB-1：旧路仍在录 B，新路不得顶掉它。每份副本对 A、B 各一条；一路退出只清理自身；最终全部收齐。"""
+    import kqr.ingest.live as mod
+
+    made = []
+
+    class Fake:
+        def __init__(self, store, markets, *, client, subscription_id, **_):
+            self.name, self.markets, self.stop, self.ended = subscription_id, markets, asyncio.Event(), False
+            made.append(self)
+
+        async def run(self):
+            try:
+                await self.stop.wait()
+                raise CaptureStopped("停采")
+            finally:
+                await asyncio.sleep(0)  # 退出要几步才完成
+                self.ended = True
+
+    monkeypatch.setattr(mod, "Recorder", Fake)
+
+    def one_each(live, markets):
+        on = [x for x in made if not x.ended]
+        assert sorted((m, x.name[-1]) for x in on for m in x.markets) == [(m, c) for m in markets for c in "ab"]
+        assert {n: id(x) for n, x in live._recorders.items()} == {x.name: id(x) for x in on}  # 每一路都有人监管
+        assert len({t for *_, t in live.lanes.values()}) == len(live.lanes) == len(on) and not any(t.done() for *_, t in live.lanes.values())
+        return on
+
+    async def steps(live, store, listing):
+        del live._lane  # 用真实的一路，只换掉其中的连接
+        listing["SYNB"] = directory({"B": "甲"}, {"B": "甲"} if torn else {})
+        if torn:
+            relist(listing["SYNB"], 1, "B", event_ticker="SYNB-2")
+        await live._refresh("SYNB")
+        old = one_each(live, ["B"])
+        order = {"A": "甲", "B": "甲"}
+        listing["SYNB"] = directory(dict(reversed(order.items())) if swap else order)
+        relist(listing["SYNB"], 0, "B", event_ticker="SYNB-2")
+        for _ in range(3):  # 重复刷新不增长
+            live._wanted.clear()
+            await live._refresh("SYNB")
+            on = one_each(live, ["A", "B"])
+            assert len(made) == 4 and all(x in on for x in old)
+        first = next(x for x in old if x.name.endswith("#a"))
+        first.stop.set()
+        while not first.ended or first.name in live._recorders:
+            await asyncio.sleep(0)
+        assert len(live._recorders) == 3 and first.name not in live._recorders
+        await live._refresh("SYNB")
+        one_each(live, ["A", "B"])
+        steps.tasks = [t for *_, t in live.lanes.values()]
+
+    offline(tmp_path, steps, lane=True)
+    assert all(x.ended for x in made) and len(made) == 5 and all(t.done() for t in steps.tasks)
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
