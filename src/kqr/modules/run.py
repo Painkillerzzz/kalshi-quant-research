@@ -68,6 +68,11 @@ class _Watched:
         self._note("trades", [["trades", market, since_ns], ids, None], ids)
         return rows
 
+    def trade_coverage(self, market):
+        a = self._state.trade_coverage(market)
+        self._note("trades", [["trade_coverage", market], a.evidence_id, a.reason], (a.evidence_id, *a.related_evidence))
+        return a
+
     def _note(self, kind: str, row: list, ids) -> None:
         self.reads.append(row)
         self.evidence |= {i for i in ids if i}
