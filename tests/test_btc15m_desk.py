@@ -228,22 +228,31 @@ def outside_tests(root, w):
     return [r for r in w.results if not any(t.start_ns < r.close_ns <= t.end_ns for t in tests)]
 
 
-def test_results_outside_the_test_segments_are_never_opened(done, tmp_path, monkeypatch):
-    """BTC-153-04：把测试段以外（含整个盲测段）的结算换成一碰即失败的记录，开发端照常完成，全部输出与原来逐项相同。"""
-    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
-    root, _, _ = done
+@pytest.fixture(scope="module")
+def again(done, tmp_path_factory):
+    """同一份样本再跑一次，只改两处：测试段以外（含整个盲测段）的结算一碰即失败，运行的代码版本记作 B。"""
     w = synthetic.world(**WORLD)
-    shut = {r.ticker for r in outside_tests(root, w)}
-    assert len([r for r in w.results if r.ticker in shut and r.result and r.close_ns > w.plan[-8].close_ns - 1]) == 4  # 盲测两天各两份正常结算
+    shut = {r.ticker for r in outside_tests(done[0], w)}
+    assert len([r for r in w.results if r.ticker in shut and r.result and r.close_ns >= w.plan[-8].close_ns]) == 4  # 盲测两天各两份正常结算
     sealed = replace(w, results=tuple(Sealed(*vars(r).values()) if r.ticker in shut else r for r in w.results))
-    develop.run(root / "data", tmp_path / "out", world=sealed)
+    out = tmp_path_factory.mktemp("again") / "out"
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+        m.setattr(develop, "code_version", lambda: "B")
+        return out, develop.run(done[0] / "data", out, world=sealed)
+
+
+def test_results_outside_the_test_segments_are_never_opened(done, again):
+    """BTC-153-04：开发端照常完成，除代码版本与登记库末行外，全部输出与原来逐项相同。"""
+    old, new = done[0] / "out/scorer", again[0] / "scorer"
     for name in ("predictions.parquet", "settlements.json"):
-        assert (tmp_path / "out/scorer" / name).read_bytes() == (root / "out/scorer" / name).read_bytes()
-    a, b = ([json.loads((p / "scorer" / n).read_text()) for n in ("report.json", "execution.json")] for p in (tmp_path / "out", root / "out"))
-    for x in (*a, *b):
-        x.pop("registry_head", None)  # 登记时刻不同
-        x.pop("devset_report_sha256", None)  # 原文含登记库末行
-    assert a == b
+        assert (new / name).read_bytes() == (old / name).read_bytes()
+    for name in ("report.json", "execution.json"):
+        a, b = (json.loads((p / name).read_text()) for p in (new, old))
+        for x in (a, b):
+            for k in ("registry_head", "code_commit", "devset_report_sha256"):  # 最后一项的原文含前两项
+                x.pop(k, None)
+        assert a == b
 
 
 def reconciled(root, out, w, labels=None):
@@ -280,10 +289,11 @@ def test_what_may_be_opened_turns_exactly_at_the_cutoffs(done, tmp_path, edge, o
     one = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
     w = changed(w, one, known_at_ns=at)
     (one,) = (r for r in w.results if r.ticker == one.ticker)
-    assert {r["ticker"]: r["status"] for r in reconciled(done[0], tmp_path / "same", w)}[one.ticker] == status
+    same = reconciled(done[0], tmp_path / "same", w)
+    assert {r["ticker"]: r["status"] for r in same}[one.ticker] == status
     bad = changed(w, one, value_e2=one.value_e2 + 1)
     if status == "not_opened":
-        assert reconciled(done[0], tmp_path / "bad", bad, labels=w) == reconciled(done[0], tmp_path / "again", w)
+        assert reconciled(done[0], tmp_path / "bad", bad, labels=w) == same
     else:
         with pytest.raises(ValueError, match=f"{one.ticker}.*结算不一致"):
             reconciled(done[0], tmp_path / "bad", bad, labels=w)
@@ -331,18 +341,16 @@ def test_a_signal_the_replay_never_reached_is_an_error():
         desk._funnel({0: (signal(0.5),)}, {}, [])
 
 
-def test_runs_are_recorded_under_the_running_code_not_the_code_that_built_the_data(done, tmp_path, monkeypatch):
+def test_runs_are_recorded_under_the_running_code_not_the_code_that_built_the_data(done, again):
     """BTC-153-03：甲版本构建样本，乙版本直接比较。登记、交付与报告都记乙，样本来源仍记甲。"""
-    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
-    monkeypatch.setattr(develop, "code_version", lambda: "B")
-    report = develop.run(done[0] / "data", tmp_path / "out", world=synthetic.world(**WORLD))
-    own = tmp_path / "out/scorer"
+    out, report = again
+    own = out / "scorer"
     x, built = json.loads((own / "execution.json").read_text()), Dataset(done[0] / "data/dataset").manifest["manifest"]["commit"]
     assert built != "B" and {(r["code_commit"], r["dataset_commit"]) for r in (report, x)} == {("B", built)}
     with Registry(own / "registry.sqlite", sealed=own / "sealed") as registry:
         assert {r["code_commit"] for r in registry._bodies("finish")} == {"B"}
         (batch,) = registry._bodies("dev_finish")
-    assert {json.loads(p.read_text())["code_commit"] for p in (tmp_path / "out").rglob("devset-manifest.json")} == {"B"}
+    assert {json.loads(p.read_text())["code_commit"] for p in out.rglob("devset-manifest.json")} == {"B"}
     assert batch["report_sha256"] == sha256((own / "devset-report.json").read_bytes()) == report["devset_report_sha256"]  # 登记的是增补之前的原报告
     assert json.loads((own / "devset-report.json").read_text()).items() <= report.items()
 
