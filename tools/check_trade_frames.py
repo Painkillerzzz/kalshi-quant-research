@@ -24,6 +24,7 @@ LAGS = ((0, "in_order"), (100, "within_100ms"), (1000, "within_1s"), (5000, "wit
 def examine(records) -> dict:
     count, causes, disorder, worst = Counter(), Counter(), Counter(), 0
     lanes, latest, proofs, markets = {}, {}, {}, {}  # 连接 → 路；订阅 → 已见最晚成交时刻；路 → 当前证明；订阅 → 见过的市场
+    covers, promised, heard = {}, {}, set()  # 路 → 市场；路 → 说过收全的各段，证明作废后仍算数；已见过的成交编号，只留散列
     edges, spans, proven, rows = [None, None], {}, Counter(), ListDigest()
 
     def watched():
@@ -34,15 +35,19 @@ def examine(records) -> dict:
                 edges[:] = [at if edges[0] is None else min(edges[0], at), at if edges[1] is None else max(edges[1], at)]
             conn = r.get("connection_instance_id")
             if r["kind"] == "ws_open":
-                lanes[conn] = lane_name(r.get("subscription_id"), frozenset(r["subscription"]["market_tickers"]))
+                names = frozenset(r["subscription"]["market_tickers"])
+                lanes[conn] = lane_name(r.get("subscription_id"), names)
+                covers[lanes[conn]] = names
                 count["connections"] += 1
             try:
                 trades = list(_from_record(r)) if r["kind"] == "ws_frame" else []
             except BAD_TRADE:
                 count["invalid_trades"] += 1
                 trades = []
-            for _, t in trades:
+            for trade_id, t in trades:
                 count["trade_frames"] += 1
+                fresh = hash(trade_id) not in heard  # 重发与另一路的同一笔不是新成交
+                heard.add(hash(trade_id))
                 sub, ms = (conn, json.loads(r["raw"]).get("sid")), t["trade_time_ms"]
                 markets.setdefault(sub, set()).add(t["ticker"])
                 if t["is_block_trade"]:
@@ -51,8 +56,8 @@ def examine(records) -> dict:
                 back = latest.get(sub, ms) - ms
                 worst, latest[sub] = max(worst, back), max(latest.get(sub, ms), ms)
                 disorder[next((n for limit, n in LAGS if back <= limit), "later")] += 1
-                since, proved = proofs.get(lanes.get(conn), (None, None))
-                count["promises_broken"] += since is not None and since <= ms < proved  # 已说收全，却又来了一条
+                # 任何一路说过收全，却又来了一笔从未见过的。每笔至多计一次
+                count["promises_broken"] += fresh and any(a <= ms < b for lane, old in promised.items() if t["ticker"] in covers[lane] for a, b in old)
             yield r
 
     def close(lane):
@@ -70,7 +75,10 @@ def examine(records) -> dict:
             close(lane)
             causes[row["cause"]] += 1
         else:
-            proofs[lane] = row["since_ms"], row["proved_ms"]
+            a, b = proofs[lane] = row["since_ms"], row["proved_ms"]
+            apart = [x for x in promised.get(lane, []) if x[1] < a or b < x[0]]  # 与已有的段相接或重叠就并为一段
+            joined = [x for x in promised.get(lane, []) if x not in apart]
+            promised[lane] = [*apart, (min([a, *(x[0] for x in joined)]), max([b, *(x[1] for x in joined)]))]
     for lane in list(proofs):
         close(lane)
     length = (edges[1] - edges[0]) / 10**6 if edges[0] is not None and edges[1] > edges[0] else 0

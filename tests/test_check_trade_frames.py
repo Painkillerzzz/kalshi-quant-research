@@ -63,6 +63,31 @@ def test_a_late_trade_inside_a_promised_span_is_reported(check):
     assert code == 3 and (out["promises_broken"], out["block_trades"], out["disorder"]["later"], out["worst_disorder_ms"]) == (1, 1, 1, 14_960)
 
 
+def test_trd_136_05_a_promise_stands_after_its_proof_has_ended(check):
+    t = Books().open(T0).open(T0, "c2", sub="b", markets=(M2,))
+    event = lambda at, name: t.add(T0 + at, "ws_event", "c1", event=name, channel="trade", reason="x")  # noqa: E731
+    t.trade(T0 + 1, "a", 1)
+    t.trade(T0 + 20, "b", 2)  # 已承诺 2 至 19 秒
+    event(21, "channel_degraded")
+    event(22, "channel_recovered")
+    t.trade(T0 + 23, "b", 3, ts_ms=(T0 + 10) * 1000)  # 已知的编号，不是新成交
+    t.trade(T0 + 24, "late", 4, ts_ms=(T0 + 15) * 1000)
+    t.trade(T0 + 25, "late", 5, ts_ms=(T0 + 15) * 1000)
+    t.trade(T0 + 60, "c", 6)
+    code, out, _ = check(t)
+    assert code == 3 and out["promises_broken"] == 1
+
+
+def test_a_promise_is_broken_by_what_another_lane_heard_but_only_for_its_own_markets(check):
+    for market, broken in ((M1, 1), (M2, 0)):
+        t = Books().open(T0, markets=(M1,)).open(T0, "c2", sub="b")
+        t.trade(T0 + 1, "a", 1)
+        t.trade(T0 + 20, "b", 2)
+        t.trade(T0 + 21, "missed", 1, conn="c2", m=market, ts_ms=(T0 + 15) * 1000)
+        out = tool.examine(in_order(t))
+        assert out["promises_broken"] == broken
+
+
 def test_a_degraded_channel_or_a_silent_lane_is_not_a_pass(check):
     t = Books().open(T0)
     t.add(T0 + 1, "ws_event", "c1", event="channel_degraded", channel="trade", reason="x")

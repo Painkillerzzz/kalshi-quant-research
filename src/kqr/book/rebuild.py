@@ -160,22 +160,24 @@ class _Tape:
 
     逐笔订阅有自己的序号，只有它的下一帧能证明此前没有漏；盘口帧与心跳都不能代替，静默不算已证明。
     证明的是：成交时刻落在 [since, proved) 的非大宗逐笔都已收到。两端都取自成交时刻，不用本机时钟，因此不受两端时钟偏差影响。
+    与逐笔证据用同一套冲突判定：同一连接上序号没有超过此前最大值的帧，不是原样重发就是与已收到的矛盾或来历不明，不能建立或延伸证明。
     同一订阅内的成交时刻可能先后颠倒，两端各让出 DISORDER_MS 与本段实际见过的最大颠倒中较大的一个。
     """
 
     def __init__(self):
         self.shown, self.down = None, False  # down：频道已降级，恢复之前收到的逐笔不作依据
+        self.high = {}  # 当前连接上各订阅标识见过的最大序号，证明作废也不清
         self._reset("not_connected")
 
     def _reset(self, cause: str) -> None:
-        self.cause, self.sid, self.seq, self.sha = cause, None, None, None
+        self.cause, self.sid, self.seq = cause, None, None
         self.first = self.last = None  # 本段首个与最大的成交时刻，毫秒
         self.margin = DISORDER_MS
 
     def feed(self, rec: dict, lane: _Lane) -> None:
         kind = rec["kind"]
         if kind == "ws_open":
-            self.down = False
+            self.down, self.high = False, {}
             self._reset("awaiting_trade")
         elif lane.current is None:
             if self.cause != "connection_closed":
@@ -186,10 +188,23 @@ class _Tape:
             if rec.get("channel") == "trade" and rec.get("event") in ("channel_degraded", "channel_recovered"):
                 self.down = rec["event"] == "channel_degraded"
                 self._reset("channel_degraded" if self.down else "awaiting_trade")
-        elif kind == "ws_frame" and not self.down:
-            self._frame(rec, lane.message)
+        elif kind == "ws_frame":
+            again = self._again(rec, lane)  # 降级期间用过的序号也要记下
+            if not self.down and again != "same":
+                self._frame(rec, lane.message, again is not None)
 
-    def _frame(self, rec: dict, msg: object) -> None:
+    def _again(self, rec: dict, lane: _Lane) -> str | None:
+        """序号用过与否：same 为原样重发；conflict 为内容不同，或补来的旧序号、久远到已不能比对的。"""
+        msg = lane.message
+        if not isinstance(msg, dict) or not whole(sid := msg.get("sid")) or not whole(seq := msg.get("seq")):
+            return None
+        if sid not in self.high or seq > self.high[sid]:
+            self.high[sid] = seq
+            return None
+        first = lane.seen.get((sid, seq))
+        return "same" if first and first[0] == rec["raw_sha256"] and first[2] != rec["received_at_ns"] else "conflict"
+
+    def _frame(self, rec: dict, msg: object, conflict: bool) -> None:
         if not isinstance(msg, dict):
             return self._reset("unreadable_frame")  # 可能正是一条逐笔
         kind, sid, seq = msg.get("type"), msg.get("sid"), msg.get("seq")
@@ -199,21 +214,19 @@ class _Tape:
             return self._reset("unsubscribed")
         if not whole(sid) or not whole(seq):
             return self._reset("missing_seq")
+        if conflict:
+            return self._reset("sequence_conflict")
         if self.sid not in (None, sid):
             self._reset("subscription_changed")
         if self.seq is not None and seq != self.seq + 1:
-            if seq == self.seq and rec["raw_sha256"] == self.sha:
-                return  # 原样重发
-            self._reset("sequence_gap" if seq > self.seq else "sequence_conflict")
-            if self.cause == "sequence_conflict":
-                return
+            self._reset("sequence_gap")
         if kind not in ("trade", "ok"):
             return self._reset("unreadable_frame")
         try:
             rows = [_trade(trade_id, fact) for trade_id, fact in _from_record(rec)]
         except BAD_TRADE:
             return self._reset("invalid_trade")
-        self.sid, self.seq, self.sha = sid, seq, rec["raw_sha256"]
+        self.sid, self.seq = sid, seq
         for t in rows:
             at = t["trade_time_ms"]
             if t["is_block_trade"] or at * 10**6 - rec["arrived_at_ns"] > LATE_MS * 10**6:

@@ -254,7 +254,7 @@ class BookStore:
 
     def trade_coverages_as_of(self, market: str, decision_time_ns: int) -> dict[str, Answer]:
         _instant(decision_time_ns, "决策时刻")
-        out, doubtful = {}, None
+        out, doubts = {}, None
         for b in self._lanes(market):
             series = self._tape_proofs(b.lane)
             if not (n := series.upto(decision_time_ns)):
@@ -264,10 +264,13 @@ class BookStore:
             if r["cause"] is not None:
                 out[b.lane] = Answer(reason="not_yet_available", detail=r["cause"], **about)
                 continue
-            if doubtful is None:  # 有争议的逐笔不在 trades_as_of 之内，含它的时段不算收全
-                known = self._trades_known(market, decision_time_ns)
-                doubtful = [x["trade_time_ms"] for rows in known if _disputed(rows) for x in rows if x["market"] == market]
-            since = max([r["since_ms"], *(ms + 1 for ms in doubtful if ms < r["proved_ms"])])
+            if doubts is None:
+                doubts = self._trade_doubts(market, decision_time_ns)
+            since, known, refs = r["since_ms"], r["available_at_ns"], ()
+            if inside := [d for d in doubts if since <= d[0] < r["proved_ms"]]:  # 从最晚的一笔之后起算；同一毫秒有几笔的，以最早得知的为准
+                ms, known, refs = max(inside, key=lambda d: (d[0], -d[1]))
+                since, known = ms + 1, max(known, r["available_at_ns"])
+            about |= {"available_at_ns": known, "related_evidence": refs}
             if since < r["proved_ms"]:
                 out[b.lane] = Answer(TradeCoverage(since * 10**6, r["proved_ms"] * 10**6, b.lane), **about)
             else:
@@ -338,6 +341,25 @@ class BookStore:
             if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > at:
                 seen.setdefault(r["trade_id"], []).append(r)
         return seen.values()
+
+    def _trade_doubts(self, market: str, at: int) -> list[tuple[int, int, tuple[str, ...]]]:
+        """截至某时刻不能当作收全的成交：(成交时刻毫秒, 得知之时, 依据)。有争议的不在 trades_as_of 之内，所在的帧已撤回的不可信。
+
+        一经得知便不再解除，即使之后另有一份没有争议的证据，因此标注的得知时刻总能重现同一答案。
+        """
+        groups, out, series = {}, [], self._trade_series(market)
+        for r in series.rows[: series.upto(at)]:
+            groups.setdefault(r["trade_id"], []).append(r)
+        for rows in groups.values():
+            other = next((r for r in rows[1:] if _disputed([rows[0], r])), None)
+            for r in rows:
+                if r["market"] != market:
+                    continue
+                if other:
+                    out.append((r["trade_time_ms"], max(r["available_at_ns"], other["available_at_ns"]), tuple(dict.fromkeys((rows[0]["raw_ref"], other["raw_ref"], r["raw_ref"])))))
+                if r["withdrawn_at_ns"] is not None and r["withdrawn_at_ns"] <= at:
+                    out.append((r["trade_time_ms"], r["withdrawn_at_ns"], (r["raw_ref"],)))
+        return out
 
     def _trade_series(self, market: str) -> _Series:
         if market not in self._trades:

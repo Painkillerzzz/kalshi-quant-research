@@ -1483,6 +1483,95 @@ def test_trade_coverage_starts_after_a_disputed_trade(store):
     assert cover(s, 9, M2) == (2.0, 8.0, "a")
 
 
+def test_trd_136_03_reused_sequence_numbers_never_rebuild_a_proof_over_withdrawn_trades(store):
+    """同一连接把一段序号重新用了一遍：相互矛盾的帧已从逐笔中撤回，证明也不得由它们建立或延伸。"""
+    t = Books().open(0)
+    for i, (at, seq) in enumerate(((1, 1), (5, 2), (10, 3), (20, 1), (30, 2), (35, 3), (40, 4), (50, 5))):
+        t.trade(at, f"t{i}", seq)
+    s = store(t)
+    assert cover(s, 10) == cover(s, 15) == (2.0, 9.0, "a")  # 得知冲突之前的答案不变
+    assert {cover(s, at) for at in (20, 30, 35, 40)} == {("not_yet_available", "sequence_conflict")}
+    assert [x.trade_id for x in s.trades_as_of(M1, 40 * S + TIES)] == ["t6"]  # 35 秒那笔已撤回
+    assert cover(s, 50) == (41.0, 49.0, "a")  # 序号超过此前见过的最大值，才是没有争议的新段
+
+
+def test_trade_coverage_counts_sequence_numbers_used_while_the_channel_was_down(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.add(5, "ws_event", "c1", event="channel_degraded", channel="trade", reason="x")
+    t.trade(6, "b", 2)
+    t.trade(7, "c", 3)
+    t.add(8, "ws_event", "c1", event="channel_recovered", channel="trade", reason="x")
+    for at, name, seq in ((10, "d", 2), (20, "e", 3), (30, "f", 4), (40, "g", 5)):
+        t.trade(at, name, seq)
+    s = store(t)
+    assert cover(s, 20)[0] == cover(s, 30)[0] == "not_yet_available" and cover(s, 40) == (31.0, 39.0, "a")
+
+
+def test_trade_coverage_ignores_an_identical_redelivery_of_any_earlier_frame(store):
+    t = Books().open(0)
+    for at, seq in ((1, 1), (5, 2), (9, 3)):
+        t.trade(at, f"t{seq}", seq)
+    t.rows.append({**t.rows[-3], "ingest_seq": len(t.rows), "raw_ref": "again", "received_at_ns": 10 * S})
+    t.trade(20, "t4", 4)
+    s = store(t)
+    assert cover(s, 10) == (2.0, 8.0, "a") and cover(s, 20) == (2.0, 19.0, "a")
+
+
+def test_trade_coverage_never_spans_a_withdrawn_trade_dated_inside_a_later_proof(store):
+    t = Books().open(0)
+    t.trade(1, "a", 1)
+    t.trade(10, "b", 2)
+    t.trade(20, "x", 2, ts_ms=23_000)  # 与上一条冲突，成交时刻略超前
+    t.trade(21, "c", 3)
+    t.trade(40, "d", 4)
+    a = store(t).trade_coverage_as_of(M1, 40 * S + TIES)
+    assert (a.value.since_ns, a.value.proved_ns) == (23_001 * 10**6, 39 * S)
+
+
+def test_trd_136_04_a_dispute_dates_the_shortened_proof_by_when_it_was_learned(store):
+    t = Books().open(0).open(0, "c2", sub="b")
+    for at, name, seq in ((1, "a", 1), (5, "x", 2), (10, "b", 3)):
+        t.trade(at, name, seq)
+    old, proof = t.rows[-2]["raw_ref"], t.rows[-1]["raw_ref"]
+    t.trade(12, "x", 1, conn="c2", count="9.00", ts_ms=5000)
+    new, s = t.rows[-1]["raw_ref"], store(t)
+    for at, since, known, related in ((10, 2000, 10, ()), (11, 2000, 10, ()), (12, 5001, 12, (old, new)), (30, 5001, 12, (old, new))):
+        (a, *_) = s.trade_coverages_as_of(M1, at * S + TIES).values()
+        assert (a.value.since_ns // 10**6, a.value.proved_ns // S, a.available_at_ns // S, a.evidence_id, a.related_evidence) == (since, 9, known, proof, related)
+
+
+def test_trade_coverage_never_spans_a_trade_left_out_however_frames_collide(store):
+    """随机重用序号、原样重发、同编号不同内容：凡收到过而成交时刻落在证明之内的，同一时刻都查得到；答案在其标注的可见时刻就已成立。"""
+    rng, proven, shortened = random.Random(11), 0, 0
+    for _ in range(40):
+        t, at, seqs, got = Books().open(0).open(0, "c2", sub="b"), 1.0, {"c1": 0, "c2": 0}, []
+        for i in range(50):
+            at = round(at + rng.uniform(0.1, 1.5), 3)
+            for conn in seqs:
+                x = rng.random()
+                if x < 0.03 and seqs[conn] > 3:
+                    seqs[conn] -= rng.randrange(1, 4)  # 之后的序号与先前的相撞
+                elif x < 0.06 and (mine := [r for r in t.rows if r["kind"] == "ws_frame" and r["connection_instance_id"] == conn and '"trade"' in r["raw"]]):
+                    t.rows.append({**rng.choice(mine), "ingest_seq": len(t.rows), "raw_ref": f"again{len(t.rows)}", "received_at_ns": int(at * S)})
+                    continue
+                seqs[conn] += 1
+                made = int((at - rng.choice((0.01, 0.3, 0.9))) * 1000)
+                t.trade(at, f"t{i}" if rng.random() < 0.95 else f"{conn}-{i}", seqs[conn], conn=conn, ts_ms=made if rng.random() < 0.05 else int(at * 1000), count=rng.choice(["2.00"] * 30 + ["3.00"]))
+                got.append((t.rows[-1]["received_at_ns"], json.loads(t.rows[-1]["raw"])["msg"]))
+        s = store(t)
+        for k in rng.sample(range(len(t.rows)), 20):
+            asked = t.rows[k]["received_at_ns"] + TIES
+            seen = {x.trade_id for x in s.trades_as_of(M1, asked)}
+            for lane, a in s.trade_coverages_as_of(M1, asked).items():
+                if a.ok:
+                    proven += 1
+                    shortened += bool(a.related_evidence)
+                    assert {m["trade_id"] for when, m in got if when <= asked and a.value.since_ns <= m["ts_ms"] * 10**6 < a.value.proved_ns} <= seen
+                    assert s.trade_coverages_as_of(M1, a.available_at_ns)[lane] == a and a.available_at_ns <= asked
+    assert proven > 200 and shortened > 20
+
+
 def test_trade_coverage_takes_the_lane_proven_furthest_and_lists_all(store):
     t = Books().open(0).open(0, "c2", sub="b")
     for at, conn, seq in ((1, "c1", 1), (1, "c2", 1), (9, "c1", 2), (15, "c2", 2)):
