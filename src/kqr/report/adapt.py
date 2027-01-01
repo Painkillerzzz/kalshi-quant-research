@@ -194,7 +194,9 @@ class _Requests:
         self.orders: dict[str, str] = {}  # 委托 → 请求编号
         self.arrived: dict[str, tuple] = {}  # 委托 → (内容, 首次到达时刻)
         self.cancels: list[tuple] = []  # 撤单每次到达: (请求编号, 时刻, 委托此前是否已到达)
-        self.unanswered: list[tuple] = []  # 其中还没有拒撤回报的
+        self.in_flight = Counter()  # 请求编号 → 已送出、尚未到达的份数
+        self.unanswered: list[tuple] = []  # 还没有答复的到达，同上；委托只列首次之后的，它们只会得到“重复”
+        self.last_arrival_ns = None
         self.reports: dict[str, dict] = {}
         self.closed: dict[str, tuple] = {}  # 委托 → (终态, 时刻)
 
@@ -221,6 +223,7 @@ class _Requests:
             raise ValueError(f"请求 {name} 的市场或环境不符：账户环境 {body['environment']}，本账户为 {self.account}")
         if ticker != self.sent[self.orders[target]][1]["market"]["ticker"]:
             raise ValueError(f"请求 {name} 的市场或环境不符：{ticker} 不是委托 {target} 的市场")
+        self.in_flight[name] += 1
 
     def arrive(self, t) -> None:
         name = t["request_id"]
@@ -229,11 +232,19 @@ class _Requests:
         entity, body = self.sent[name]
         if t["entity"] != entity:
             raise ValueError(f"请求 {name} 到达与送出的市场或环境不同")
-        if "outcome_side" in body:
-            self.arrived.setdefault(body["intent_id"], (body, t["at_ns"]))
-        else:
-            self.cancels.append((name, t["at_ns"], body["intent_id"] in self.arrived))
-            self.unanswered.append(self.cancels[-1])
+        if not self.in_flight[name]:
+            raise ValueError(f"请求 {name} 的到达次数多于送出次数")
+        if self.last_arrival_ns is not None and t["at_ns"] < self.last_arrival_ns:
+            raise ValueError(f"到达记录的时刻倒退，分不清哪次在先: {t['at_ns']} < {self.last_arrival_ns}")
+        self.in_flight[name] -= 1
+        self.last_arrival_ns = t["at_ns"]
+        arrival, order = (name, t["at_ns"], body["intent_id"] in self.arrived), "outcome_side" in body
+        if order and not arrival[2]:
+            self.arrived[body["intent_id"]] = body, t["at_ns"]  # 交易所只受理首次到达的
+            return
+        self.unanswered.append(arrival)
+        if not order:
+            self.cancels.append(arrival)
 
     def report(self, r) -> None:
         """拒撤回报用撤单的编号，其余都用原委托的编号，撤成的终态也是。"""
@@ -247,12 +258,14 @@ class _Requests:
             raise ValueError(f"回报 {ref} 的委托与它答复的请求不同")
         if r["entity"] != entity or body.get("environment", self.account) != self.account or body.get("ticker", entity[1]) != entity[1]:
             raise ValueError(f"回报 {ref} 与请求 {name} 的市场或环境不同")
-        if kind == "cancel_rejected":
-            arrival = name, at, body["cause"] != "unknown_order"  # 委托此前没到才会答不认识，到过则是已了结
-            if arrival not in self.unanswered:
-                raise ValueError(f"拒撤回报 {ref} 没有对应的到达")
+        if kind in ("cancel_rejected", "duplicate"):
+            arrival = name, at, body["cause"] != "unknown_order"  # 委托此前没到才会答不认识，到过则是已了结或重复
+            if arrival not in self.unanswered or kind == "duplicate" and body["cause"]:  # 内容不同的重复在送出时已拒绝
+                raise ValueError(f"回报 {ref} 没有对应的到达")
             self.unanswered.remove(arrival)
-        elif kind in ("closed", "rejected") and self.closed.setdefault(body["intent_id"], (body, at)) != (body, at):
+        elif kind in ("accepted", "rested", "rejected", "fill") and at != self.arrived.get(body["intent_id"], (None, at))[1]:
+            raise ValueError(f"回报 {ref} 没有对应的到达：{kind} 只在委托首次到达时产生")
+        if kind in ("closed", "rejected") and self.closed.setdefault(body["intent_id"], (body, at)) != (body, at):
             raise ValueError(f"{body['intent_id']} 有两份不同的终态")
 
 

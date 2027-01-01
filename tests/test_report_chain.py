@@ -997,6 +997,77 @@ def test_a_resent_cancel_may_be_refused_once_per_arrival():
     assert "没有对应的到达" in both_pages((r, ledger, venue), lambda t, g, gate: drop(t, "arrival", "stop:1"))
 
 
+def again(trace, kind, request, **change):
+    """在同一请求的第一条到达或回报之后，按时刻插入一份改动过的副本。"""
+    row = copy.deepcopy(next(t for t in trace if t["type"] == kind and (t if kind == "arrival" else t["report"])["request_id"] == request)) | change
+    trace.insert(next((n for n, t in enumerate(trace) if t["at_ns"] > row["at_ns"]), len(trace)), row)
+
+
+@pytest.mark.parametrize("request_id", ["request:i1", "stop:1"])
+@pytest.mark.parametrize("change", [{}, {"at_ns": 2500 * MS}, {"entity": [ENV, "OTHER"]}, {"entity": ["prod", T]}, {"request_id": "ghost"}], ids=["same-time", "later", "ticker", "data", "ghost"])
+def test_one_sending_arrives_at_most_once(two_orders, request_id, change):
+    """G4-REPORT-104-02：多出的到达不得静默忽略，逐字段相同的也不行，因为每次送出只到达一次。"""
+    got = both_pages(two_orders, lambda t, g, gate: again(t, "arrival", request_id, **change))
+    assert {"entity": "市场或环境", "request_id": "没有送出记录"}.get(next(iter(change), None), "到达次数多于送出次数") in (got or "")
+
+
+def test_arrivals_out_of_time_order_are_refused(two_orders):
+    """首次到达按记录次序认定，所以次序与时刻须一致。"""
+
+    def late(t, g, gate):
+        first(t, "arrival", "request:i1")["at_ns"] = 2500 * MS
+
+    assert "时刻倒退" in (both_pages(two_orders, late) or "")
+
+
+def test_an_arrival_cannot_precede_its_sending(two_orders):
+    def early(t, g, gate):
+        row = next(x for x in t if x["type"] == "arrival" and x["request_id"] == "stop:1")
+        t.remove(row)
+        t.insert(t.index(g[0]), row)
+
+    assert "没有送出记录" in (both_pages(two_orders, early) or "")
+
+
+@pytest.fixture(scope="module")
+def resent():
+    """委托首次即连发两份（同刻到达），下一次决策又重发一份：交易所受理第一份，其余答复重复。"""
+
+    class Resends(Desk):
+        def on_intents(self, intents, now_ns):
+            gate = super().on_intents(intents, now_ns)
+            self.first = getattr(self, "first", gate.submissions[0])
+            return replace(gate, submissions=(*gate.submissions, self.first))
+
+    return run([BOOK], intent("i1"), later={3000 * MS: (intent("i2", decided_at_ns=3000 * MS, valid_until_ns=4000 * MS),)}, account=Resends())
+
+
+def duplicates(trace):
+    return [t["report"] for t in trace if t["type"] == "report" and t["report"]["kind"] == "duplicate"]
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda t, g, gate: None, None),
+    (lambda t, g, gate: t.remove(next(x for x in t if x["type"] == "report" and x["report"]["kind"] == "duplicate")), None),  # 回报还在途
+    (lambda t, g, gate: gate["submissions"].pop(), "到达次数多于送出次数"),
+    (lambda t, g, gate: gate["submissions"][1]["body"].update(count_e2=100), "两份不同的内容"),
+    (lambda t, g, gate: gate["submissions"][1].update(entity=[ENV, "OTHER"]), "两份不同的内容"),
+    (lambda t, g, gate: again(t, "arrival", "request:i1"), "到达次数多于送出次数"),
+    (lambda t, g, gate: duplicates(t)[1].update(occurred_at_ns=duplicates(t)[1]["occurred_at_ns"] + 1), "没有对应的到达"),
+    (lambda t, g, gate: duplicates(t)[1].update(occurred_at_ns=duplicates(t)[0]["occurred_at_ns"]), "没有对应的到达"),
+    (lambda t, g, gate: duplicates(t)[0]["body"].update(cause="content_differs"), "没有对应的到达"),
+    (lambda t, g, gate: first(t, "report", "request:i1").update(occurred_at_ns=duplicates(t)[1]["occurred_at_ns"]), "没有对应的到达"),  # 受理只在首次到达时
+    (lambda t, g, gate: drop(t, "arrival", "request:i1"), "没有对应的到达"),
+], ids=["as-is", "reply-in-flight", "sent-once", "content", "market", "extra", "reply-time", "reply-to-the-other", "reply-cause", "accepted-later", "arrived-once"])  # fmt: skip
+def test_a_resent_order_is_accepted_once_and_then_answered_as_a_duplicate(resent, change, why):
+    r, _, venue = resent
+    at = [t["at_ns"] for t in r.trace if t["type"] == "arrival" and t["request_id"] == "request:i1"]
+    assert len(at) == 3 and at[0] == at[1] < at[2] and len(duplicates(r.trace)) == 2
+    got = both_pages(resent, change)
+    assert got is None if why is None else why in (got or ""), got
+    assert funnel(r, venue.records())["approved", None] == 2  # 重发不重复计数
+
+
 @pytest.mark.parametrize("change", [
     lambda t, g, gate: g[0]["submissions"][0]["body"].update(intent_id="i2"),
     lambda t, g, gate: drop(t, "arrival", "stop:1"),
