@@ -111,6 +111,7 @@ class Live:
         self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
+        self._torn: dict[str, frozenset] = {}  # 系列 → 最近一次目录中时间或归组自相矛盾的市场
         self._skipping: dict[str, dict] = {}  # 正在跳过的系列 → 其间失败的次数与最后原因
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
@@ -278,7 +279,23 @@ class Live:
         if absent - self._absent.get(series, frozenset()):
             _notice("discovery_shrunk", series, f"目录少了 {len(absent)} 个尚未收盘的市场，继续录制到其原定收盘")
         self._absent[series] = absent
-        known |= {r["ticker"]: {k: r[k] for k in ("ticker", "event_ticker", "open_time", "close_time")} for r in rows}
+        by_market: dict[str, list[dict]] = {}
+        for r in rows:
+            by_market.setdefault(r["ticker"], []).append({k: r[k] for k in ("ticker", "event_ticker", "open_time", "close_time")})
+        torn = set()
+        for m, versions in by_market.items():
+            if any(v != versions[0] for v in versions):
+                # 翻页期间变动，同一市场列出两种时间或归组，说不清哪个是现在的。取最早开盘与最晚收盘，宁可多录，与先后次序无关；
+                # 其中也计入此前采用的一份，因此不会据此提前停录。下一次没有冲突的目录照常取代它
+                torn.add(m)
+                versions = versions + ([known[m]] if m in known else [])
+                event = known[m]["event_ticker"] if m in known else min(v["event_ticker"] for v in versions)
+                known[m] = {"ticker": m, "event_ticker": event, "open_time": min((v["open_time"] for v in versions), key=utc_ns), "close_time": max((v["close_time"] for v in versions), key=utc_ns)}
+            else:
+                known[m] = versions[0]
+        if torn - self._torn.get(series, frozenset()):
+            _notice("discovery_conflict", series, f"目录把 {len(torn)} 个市场列出两次而时间或归组不同，按最早开盘与最晚收盘录制，等下一次目录确认")
+        self._torn[series] = frozenset(torn)
 
     async def _reconcile(self, series: str, wanted: dict[str, list[str]]) -> None:
         now = asyncio.get_running_loop().time
