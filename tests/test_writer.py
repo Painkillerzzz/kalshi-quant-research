@@ -297,7 +297,8 @@ def test_every_short_pause_is_recorded_by_the_connection_itself(tmp_path, disk):
         async with recording(q, port, watched=False):
             for _ in range(3):
                 with disk.held():
-                    await until(lambda: len(q._held) == 2)
+                    # 须等写盘真正卡住：上一轮的停读可能还没结束，只看两条都停着会提前计时，少一次长停顿
+                    await until(lambda: disk.waiting.is_set() and len(q._held) == 2)
                     await asyncio.sleep(0.15)
                 await until(lambda: not q._held)
 
@@ -740,6 +741,9 @@ def test_the_manifest_written_while_recording_equals_one_rebuilt_from_the_segmen
     assert manifest() == written
 
 
+OPENED = lambda: 10**18  # noqa: E731  段头时刻固定：真实时钟的末几位偶尔恰为下面要改的数字
+
+
 def alter(path, old, new):
     """磁盘上的字节被改动，长度、行数与格式都不变。"""
     data = path.read_bytes()
@@ -762,7 +766,7 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
     with SegmentStore(root, environment="synthetic") as s:
         s.append({"kind": "note", "raw": "先前", "received_at_ns": 100})
     (good,) = SegmentReader(root).segments
-    with pytest.raises(StoreFailed), SegmentStore(root, environment="synthetic") as s:
+    with pytest.raises(StoreFailed), SegmentStore(root, environment="synthetic", clock=OPENED) as s:
         with BackgroundStore(s, ignore) if background else contextlib.nullcontext(s) as q:
             q.append({"kind": "note", "raw": "aaaa", "received_at_ns": 777000})
             q.append({"kind": "note", "raw": "bbbb", "received_at_ns": 777999})
@@ -822,7 +826,7 @@ def test_g1_109_01_a_directory_that_cannot_be_listed_stops_the_start_and_keeps_t
         s.append({"kind": "note", "raw": "先前", "received_at_ns": 100})
         s.seal({"流": 1})
     monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
-    with pytest.raises(StoreFailed), SegmentStore(made, environment="synthetic") as s:
+    with pytest.raises(StoreFailed), SegmentStore(made, environment="synthetic", clock=OPENED) as s:
         with BackgroundStore(s, ignore) if background else contextlib.nullcontext(s) as q:
             q.append({"kind": "note", "raw": "aaaa", "received_at_ns": 777000})
             q.append({"kind": "note", "raw": "bbbb", "received_at_ns": 777999})
