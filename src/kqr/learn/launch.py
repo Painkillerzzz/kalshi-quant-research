@@ -15,7 +15,7 @@ from kqr.learn.artifact import Artifact, runtime
 from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Outcomes, Predictor, abstain, check, prediction
 from kqr.learn.tabular import TabularPrep
-from kqr.learn.training import Scope, Split, Targets
+from kqr.learn.training import Scope, Split, Targets, for_training
 from kqr.models.interface import Abstention, Label, Prediction
 from kqr.research.devset import Job
 
@@ -81,6 +81,7 @@ class Launcher:
             raise ValueError(f"必需特征不在清单中: {sorted(unknown)}")
 
     def __call__(self, job: Job) -> dict[str, dict[str, Prediction | Abstention]]:
+        for_training(self.access)
         scope = Scope(job.fold.index, job.fold.fit_time_ns, frozenset(job.training))
         samples = self._read(job.training)
         found = {s.sample.sample_id: state_of(self._named(s), job.training[s.sample.sample_id].labels) for s in samples}
@@ -97,7 +98,7 @@ class Launcher:
             given = Predictor(a, run, self.outcomes, lambda s: job.questions[s.sample.sample_id])(asked, mode="out_of_fold")
             made = [abstain(x, reason) if (reason := self._missing(s)) else x for (x, _), s in zip(given, asked, strict=True)]
             if made:
-                check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features)
+                check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features, model=a)
             self.artifacts.setdefault(name, {})[scope.fold] = a
             self._rows.setdefault(name, {})[scope.fold] = made
             out[name] = {x.sample_id: prediction(x, q, a.card()) for x, q in zip(made, requests, strict=True)}

@@ -69,6 +69,7 @@ def test_fitting_reads_only_this_folds_training_and_questions(case):
     asked = []
 
     class Watched:
+        use = "training"
         features, snapshot_id = w.access.features, w.access.snapshot_id
 
         def slices(self, *, sample_ids):
@@ -117,6 +118,16 @@ def test_declared_features_lead_to_abstention_with_the_reason(case):
     assert not any(isinstance(a, Abstention) for a in launcher(w)(job)["model"].values())
     with pytest.raises(ValueError, match="不在清单"):
         Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, required=("typo",))
+
+
+def test_access_opened_for_another_use_is_refused(case):
+    w, _, dev = case
+
+    class Local(demo.Memory):
+        use = "local_use"
+
+    with pytest.raises(PermissionError, match="训练用途"):
+        Launcher(Local(w.access.features, w.access.rows), w.universe, w.states, w.outcomes, {"model": table})(dev.job(0, "test", params={}, seed=1))
 
 
 def test_missing_slices_and_mismatched_artifacts_are_refused(case):
