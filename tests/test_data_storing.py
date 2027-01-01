@@ -3,14 +3,15 @@
 import os
 import shutil
 from dataclasses import replace
+from itertools import product
 
 import pyarrow.parquet as pq
 import pytest
 
 from kqr.data import store
 from kqr.data.__main__ import main
-from kqr.data.manifest import Coverage, License, Source, read_registry
-from kqr.data.store import Dataset, write, write_predictions
+from kqr.data.manifest import Coverage, License, Source, permission, read_registry
+from kqr.data.store import Dataset, DatasetInvalid, write, write_predictions
 from kqr.data.synthetic import manifest, world
 from kqr.data.vault import Vault, write_labels
 from kqr.data.view import build
@@ -360,15 +361,13 @@ def test_leftovers_of_labels_and_predictions_are_named_too(tmp_path, monkeypatch
     m, features, rows, made = real()
     write(tmp_path / "d", m, features, rows, made, licenses=registry)
     (tmp_path / "out").mkdir()
-    calls = []
 
     def now():
-        calls.append(1)
-        if len(calls) < (2 if kind == "labels" else 3):
-            return registry()
-        for f in (tmp_path / "out").rglob("*.parquet*"):
+        """写下暂存之后才撤回。"""
+        found = list((tmp_path / "out").rglob("*.parquet*"))
+        for f in found:
             stuck(monkeypatch, f.name)
-        return {}
+        return {} if found else registry()
 
     with pytest.raises(PermissionError) as e:
         if kind == "labels":
@@ -384,26 +383,33 @@ def test_leftovers_of_labels_and_predictions_are_named_too(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("gone, readable", [("store", {"local_use", "training"}), ("local_use", {"training"}), ("training", {"local_use"})])
 def test_what_each_withdrawal_stops(tmp_path, gone, readable):
-    """只撤一种用途：写出看本地使用与留存，读取只看打开时所写的用途。重新打开与已打开的结果相同。全集与标签不核对，已写的文件也不会被删。"""
+    """只撤一种用途：写出看本地使用与留存，读取切片、全集与标签只看打开时所写的用途。重新打开与已打开的结果相同，已写的文件不会被删。"""
     full = License(store="allowed", local_use="allowed", training="allowed", basis="测试")
     now = dict.fromkeys(registry(), full)
     m, features, rows, made = real()
     write(tmp_path / "d", m, features, rows, made, licenses=lambda: now)
     write_labels(tmp_path / "l", LABELS, sources=("contract",), licenses=lambda: now)
-    vault, files = Vault(tmp_path / "l", rows), sizes(tmp_path)
+    files, asked = sizes(tmp_path), ([rows[0].sample.sample_id], 10**19)
+    vaults = {u: Vault(tmp_path / "l", rows, use=u, licenses=lambda: now) for u in ("local_use", "training")}
+    assert all(v.labels(*asked)[asked[0][0]] for v in vaults.values())
     opened = {u: Dataset(tmp_path / "d", use=u, licenses=lambda: now) for u in ("local_use", "training")}
     held = next(opened["local_use"].slices())
     now.update(dict.fromkeys(now, replace(full, **{gone: "denied"})))
     for use, d in opened.items():
         for x in (d, Dataset(tmp_path / "d", use=use, licenses=lambda: now)):
-            for read in (x.slices, lambda x=x: x.batches(4)):
+            for read in (x.slices, lambda x=x: x.batches(4), x.universe):
                 if use in readable:
                     assert list(read())
                 else:
                     with pytest.raises(PermissionError, match=use):
                         next(read())
-            assert len(list(x.universe())) == len(rows)
-    assert held.values and vault.labels([rows[0].sample.sample_id], 10**19) and sizes(tmp_path) == files
+        for ask in (lambda use=use: vaults[use].labels(*asked), lambda use=use: Vault(tmp_path / "l", rows, use=use, licenses=lambda: now)):
+            if use in readable:
+                assert ask()
+            else:
+                with pytest.raises(PermissionError, match=use):
+                    ask()
+    assert held.values and sizes(tmp_path) == files
     writes = [lambda: write(tmp_path / "e", m, features, rows, made, licenses=lambda: now), lambda: write_labels(tmp_path / "k", LABELS, sources=("contract",), licenses=lambda: now), lambda: write_predictions(tmp_path / "p.parquet", opened["training"], [])]
     for w in writes:
         if gone == "training" and w is not writes[2]:
@@ -459,3 +465,183 @@ def test_a_source_the_manifest_leaves_out_is_refused_whoever_mentions_it(tmp_pat
     with pytest.raises(ValueError, match="universe_sources"):
         write(tmp_path / "d", replace(m, universe_sources=()), features, rows, made, licenses=registry)
     assert nothing(tmp_path)
+
+
+# ---- 全集与标签的读取 ----
+
+
+def test_nothing_is_readable_once_a_source_of_the_universe_is_withdrawn(tmp_path, monkeypatch):
+    """只有全集用到的来源被撤回：列与条款都没有用到它，仍一列也不可读；途中撤回同样停下。"""
+    monkeypatch.setattr("kqr.data.store.BATCH", 2)
+    m, features, rows, made = real((*manifest(W, DOMAIN).sources, Source("schedule", KEEP, Coverage())))
+    now = registry() | {"schedule": KEEP}
+    write(tmp_path / "d", replace(m, universe_sources=("schedule",)), features, rows, made, licenses=lambda: now)
+    d, one = Dataset(tmp_path / "d", licenses=lambda: now), made[0].sample.sample_id
+    assert d.allowed() and d.get(one)
+    under_way = [d.universe(), d.slices(), d.batches(2)]
+    for x in under_way:
+        next(x)
+    for to in (License(local_use="denied"), License(), None):
+        now = changed(now, "schedule", to)
+        assert d.allowed() == frozenset()
+        for ask in (lambda: next(d.universe()), lambda: next(d.slices(columns=())), lambda: next(d.batches(2, columns=["observed_high"])), lambda: d.get(one), lambda: d.get("没有这个样本"), lambda: write_predictions(tmp_path / "p.parquet", d, [])):
+            with pytest.raises(PermissionError, match="schedule"):
+                ask()
+    for x in under_way:
+        with pytest.raises(PermissionError, match="schedule"):
+            list(x)
+
+
+def labelled(tmp_path, now, **kw):
+    if not (tmp_path / "l").exists():
+        write_labels(tmp_path / "l", LABELS, TARGETS, sources=("settlement", "listing"), licenses=lambda: dict.fromkeys(("settlement", "listing"), KEEP))
+    return Vault(tmp_path / "l", real()[2], licenses=lambda: now, **kw)
+
+
+@pytest.mark.parametrize("name", ["settlement", "listing"])
+def test_every_question_to_the_vault_is_refused_once_a_label_source_is_withdrawn(tmp_path, name):
+    full = License(local_use="allowed", training="allowed", basis="测试")
+    now = {"settlement": full, "listing": full}
+    v, ids = labelled(tmp_path, now, use="training"), [r.sample.sample_id for r in real()[2] if r.selected]
+    asks = [lambda: v.known_at(ids), lambda: v.labels(ids, 10**19), lambda: v.targets(ids, TARGETS[0].name, 10**19), lambda scorer=v.scorer(10**19): scorer(ids), lambda: v.settlements(ENV, [r.ticker for r in LABELS], 10**19)]
+    assert {n for n in vars(Vault) if not n.startswith("_")} == {"known_at", "labels", "targets", "scorer", "settlements"}, "新增的取法也须核对许可，并加进这里"
+    assert all(ask() for ask in asks)
+    for to in (replace(full, training="denied"), replace(full, training="unknown"), None):
+        now.pop(name, None) if to is None else now.update({name: to})
+        for ask in asks:
+            with pytest.raises(PermissionError, match=name):
+                ask()
+        with pytest.raises(PermissionError, match=name):
+            labelled(tmp_path, now, use="training")
+        if to:
+            assert labelled(tmp_path, now).labels(ids, 10**19)  # 只按本次用途判断
+
+
+def test_real_labels_cannot_be_opened_without_a_current_registry(tmp_path):
+    labelled(tmp_path, dict.fromkeys(("settlement", "listing"), KEEP))
+    with pytest.raises(ValueError, match="licenses"):
+        Vault(tmp_path / "l", real()[2])
+    with pytest.raises(TypeError, match="licenses"):
+        Vault(tmp_path / "l", real()[2], licenses={})
+    with pytest.raises(ValueError, match="用途"):
+        labelled(tmp_path, {}, use="anything")
+
+
+@pytest.mark.parametrize("name", ["labels.parquet", "targets.parquet", "manifest.json"])
+def test_label_files_that_were_changed_are_refused(tmp_path, name):
+    now = dict.fromkeys(("settlement", "listing"), KEEP)
+    labelled(tmp_path, now)
+    f = tmp_path / "l" / name
+    whole = f.read_bytes()
+    for bad in (whole[:60] + bytes([whole[60] ^ 1]) + whole[61:], None):
+        f.write_bytes(bad) if bad else f.unlink()
+        with pytest.raises(DatasetInvalid):
+            labelled(tmp_path, now)
+        f.write_bytes(whole)
+    assert labelled(tmp_path, now)
+
+
+def test_the_universe_is_not_read_before_its_sources_are_permitted(tmp_path, monkeypatch):
+    """全集的四个来源逐一不准许：各种读法都在解析全集文件之前拒绝。只用于特征的来源不阻断读全集。"""
+    m, features, rows, made = real()
+    names = ("contract", "fixture", "listing", "extra")
+    m = replace(m, sources=(*m.sources, *(Source(s, KEEP, Coverage()) for s in names[1:])), universe_sources=names)
+    full = registry() | dict.fromkeys(names, KEEP)
+    write(tmp_path / "d", m, features, rows, made, licenses=lambda: full)
+    parsed = []
+    monkeypatch.setattr("kqr.data.store.pq.read_table", lambda *a, real=pq.read_table, **kw: parsed.append(1) or real(*a, **kw))
+    for name, to in product(names, (License(local_use="denied"), License(), None)):
+        d = Dataset(tmp_path / "d", licenses=lambda name=name, to=to: changed(full, name, to))
+        for ask in (lambda d=d: next(d.universe()), lambda d=d: next(d.slices()), lambda d=d: next(d.batches(2)), lambda d=d: d.get(made[0].sample.sample_id)):
+            with pytest.raises(PermissionError, match=name):
+                ask()
+    assert not parsed
+    only_features = sorted(set(features.sources) - set(names))
+    assert only_features
+    for name in only_features:
+        d = Dataset(tmp_path / "d", licenses=lambda name=name: changed(full, name, None))
+        assert len(list(d.universe())) == len(rows) and d.allowed() < Dataset(tmp_path / "d", licenses=lambda: full).allowed()
+
+
+def test_a_refused_reader_cannot_tell_which_samples_exist(tmp_path, monkeypatch):
+    """撤回后，条件命中与否、有无样本都一样拒绝；准许恢复后，没有命中的才给出空。"""
+    monkeypatch.setattr("kqr.data.store.BATCH", 2)
+    m, features, rows, made = real((*manifest(W, DOMAIN).sources, Source("schedule", KEEP, Coverage())))
+    full = registry() | {"schedule": KEEP}
+    m, now = replace(m, universe_sources=("schedule",)), full
+    write(tmp_path / "d", m, features, rows, made, licenses=lambda: full)
+    write(tmp_path / "empty", m, features, [], [], licenses=lambda: full)
+    there, t = made[0].sample.entity, made[0].sample.decision_time_ns
+    hits, misses = [{}, {"entities": [there]}], [{"entities": [("没有", "这个实体")]}, {"start_ns": t, "end_ns": t}, {"sample_ids": []}]
+    opened, empty = Dataset(tmp_path / "d", licenses=lambda: now), Dataset(tmp_path / "empty", licenses=lambda: now)
+    used = Dataset(tmp_path / "d", licenses=lambda: now)
+    assert list(used.universe())  # 全集已在内存里
+
+    def asks(d, kw):
+        yield from (lambda f=f: list(f(**kw)) for f in (d.slices, lambda **k: d.batches(2, **k)))
+        if "sample_ids" not in kw:
+            yield lambda: list(d.universe(**kw))
+
+    for to in (License(local_use="denied"), License(), None):
+        now = changed(full, "schedule", to)
+        for ask in [a for d in (opened, used) for kw in (*hits, *misses) for a in asks(d, kw)] + list(asks(empty, {})):
+            with pytest.raises(PermissionError, match="schedule"):
+                ask()
+        for i in (made[0].sample.sample_id, "没有这个样本"):
+            with pytest.raises(PermissionError, match="schedule"):
+                used.get(i)
+            with pytest.raises(PermissionError, match="schedule"):
+                next(used.slices(sample_ids=[i]))
+    now = full
+    assert all(ask() for d in (opened, used) for kw in hits for ask in asks(d, kw))
+    assert not any(ask() for d in (opened, used) for kw in misses for ask in asks(d, kw)) and not any(ask() for ask in asks(empty, {}))
+
+
+@pytest.mark.parametrize("more", [False, True])
+def test_withdrawal_at_the_end_of_a_segment_does_not_show_whether_more_follows(tmp_path, monkeypatch, more):
+    """刚好取完一段时撤回：后面还有没有，都一样拒绝。"""
+    m, features, rows, made = real()
+    now = registry()
+    write(tmp_path / "d", m, features, rows, made, licenses=registry)
+    size = 2
+    monkeypatch.setattr("kqr.data.store.BATCH", size)
+    ids = [s.sample.sample_id for s in made][: size + more]
+    times = sorted(r.sample.decision_time_ns for r in rows)
+    end = times[size] if not more else None
+    d = Dataset(tmp_path / "d", licenses=lambda: now)
+    whole = len(list(d.universe(end_ns=end)))
+    assert (whole > size) if more else (whole == size)
+    for x, n in ((d.universe(end_ns=end), size), (d.slices(sample_ids=ids), size), (d.batches(size, sample_ids=ids), 1)):
+        now = registry()
+        for _ in range(n):
+            next(x)
+        now = {}
+        with pytest.raises(PermissionError):
+            next(x)
+
+
+@pytest.mark.parametrize("to", [License(training="denied"), License(), None])
+@pytest.mark.parametrize("name", ["a", "b"])
+def test_uses_given_as_an_iterator_are_checked_every_time(name, to):
+    full = dict.fromkeys("ab", License(training="allowed", basis="测试"))
+    for uses in (("training",), iter(["training"])):
+        now = changed(full, name, to)
+        check = permission(iter([ENV]), iter("ab"), uses, lambda: now)
+        for _ in range(3):
+            with pytest.raises(PermissionError, match=name):
+                check()
+        now = full
+        check()
+        now = changed(full, name, to)
+        with pytest.raises(PermissionError, match=name):
+            check()
+    for none in ((), iter(())):
+        with pytest.raises(ValueError, match="用途"):
+            permission([ENV], "ab", none, lambda: full)
+
+
+def test_label_sources_given_as_an_iterator_are_all_recorded(tmp_path):
+    now = dict.fromkeys(("settlement", "listing"), KEEP)
+    write_labels(tmp_path / "l", iter(LABELS), iter(TARGETS), sources=iter(now), licenses=lambda: now)
+    with pytest.raises(PermissionError, match="listing"):
+        Vault(tmp_path / "l", real()[2], licenses=lambda: changed(now, "listing", None))

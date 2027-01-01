@@ -717,3 +717,72 @@ def test_stored_slices_make_requests_from_the_universe(stored):
         s = next(stored[d].slices())
         row = rows[s.sample.sample_id]
         assert {m.ticker for m in s.request(row, stored[d].features).markets} == set(row.tickers)
+
+
+# ---- 打开之后文件被改动 ----
+
+
+def flipped(path, at):
+    raw = bytearray(path.read_bytes())
+    raw[at] ^= 1
+    path.write_bytes(raw)
+
+
+READS = {"slices": lambda d: list(d.slices()), "batches": lambda d: list(d.batches(4)), "get": lambda d: [d.get(r.sample.sample_id) for r in d.universe() if r.selected]}
+
+
+@pytest.mark.parametrize("read", READS)
+def test_a_file_changed_after_opening_is_never_read(tmp_path, read):
+    """任一张特征或序列表里翻转一个比特，不论落在何处，都报错而不给出变了的内容；复原后照常可读。"""
+    save(tmp_path / "d", "btc15m")
+    d = Dataset(tmp_path / "d")
+    files = [f for f in sorted((tmp_path / "d").rglob("*.parquet")) if "universe" not in f.parts]
+    assert len({f.parent.parent for f in files}) == 1 + len(d.features.sequences)
+    for f in files:
+        whole = f.read_bytes()
+        for at in random.Random(1).sample(range(len(whole)), 8):
+            flipped(f, at)
+            with pytest.raises(DatasetInvalid, match="不符"):
+                READS[read](d)
+            f.write_bytes(whole)
+        f.unlink()
+        with pytest.raises(DatasetInvalid, match="不符"):
+            READS[read](d)
+        f.write_bytes(whole)
+    assert READS[read](d)
+
+
+def test_a_valid_file_from_another_dataset_is_not_accepted_in_its_place(tmp_path):
+    for name, seed in (("a", 1), ("b", 2)):
+        save(tmp_path / name, "weather_high", world("weather_high", seed=seed))
+    d = Dataset(tmp_path / "a")
+    ours = sorted((tmp_path / "a/features").rglob("*.parquet"))[0]
+    ours.write_bytes(sorted((tmp_path / "b/features").rglob("*.parquet"))[0].read_bytes())
+    with pytest.raises(DatasetInvalid, match="不符"):
+        list(d.slices())
+
+
+def test_what_is_read_is_what_was_checked(tmp_path, monkeypatch):
+    """分区核对之后、读完之前文件被改写：给出的仍是核对过的内容。"""
+    monkeypatch.setattr("kqr.data.store.BATCH", 1)
+    save(tmp_path / "d", "weather_high", partition_ns=10**18)
+    want = contents(Dataset(tmp_path / "d").slices())
+    reading = Dataset(tmp_path / "d").slices()
+    got = contents([next(reading)])
+    for f in (tmp_path / "d").rglob("*.parquet"):
+        f.write_bytes(b"\0" * f.stat().st_size)
+    assert got | contents(reading) == want and len(want) > 3
+
+
+def test_a_process_that_read_a_dataset_ends(tmp_path):
+    """读完即退的短进程都能结束：交给 Arrow 的内存若归 Python 所有，工作线程在解释器关闭后释放它时会卡住。偶发，所以多次。"""
+    save(tmp_path / "d", DOMAINS[0])
+    code = "import sys; from kqr.data.store import Dataset; assert list(Dataset(sys.argv[1]).universe())"
+    for _ in range(4):
+        running = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "d")], env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}) for _ in range(5)]
+        try:
+            assert [p.wait(timeout=30) for p in running] == [0] * 5
+        finally:
+            for p in running:
+                p.kill()
+                p.wait()

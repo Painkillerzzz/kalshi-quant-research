@@ -188,7 +188,7 @@ def _labels(a) -> tuple[dict, bool]:
     made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], universe)
     with _staged(a.out, allow) as tmp:
         wrote = write_labels(tmp, made, sources=sources, licenses=now)
-        report = summary(made, states, universe, Vault(tmp, universe).scorer(2**63 - 1))  # 由写出的文件数出，与评分一方读到的相同
+        report = summary(made, states, universe, Vault(tmp, universe, licenses=now).scorer(2**63 - 1))  # 由写出的文件数出，与评分一方读到的相同
     return {**wrote, **report}, report["samples"]["scorable"] > 0
 
 

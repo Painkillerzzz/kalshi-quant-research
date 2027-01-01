@@ -1,6 +1,6 @@
 """数据集的写入与读取：样本全集、特征宽表、各序列分表，按 UTC 日分区的 Parquet。实现 types.DataAccess。
 
-目录里没有标签，标签由 vault 另存。写完才改名到位，已存在的目录不覆盖；打开时核对清单与每个文件的摘要。
+目录里没有标签，标签由 vault 另存。写完才改名到位，已存在的目录不覆盖；打开时核对清单与每个文件的摘要，读取每个分区时再核对一次，用的就是核对过的字节。
 特征表的列：样本标识各列，每项特征一列取值（列名即特征名）与一列出处（列名加 #，为结构）。
 存储自用的列以 # 开头，例如 #sample_id。特征与通道的名称不得含 #，所以不会与它们相冲。
 序列表每个样本一行：#steps 为各步的时刻与出处，每个通道一列取值，长度为 步数 × 各轴长度之积，次序与 Step.values 相同；列名加 # 为缺失原因。
@@ -18,8 +18,8 @@ import shutil
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from contextlib import suppress
-from functools import partial
-from itertools import islice
+from functools import cached_property, partial
+from itertools import chain, islice
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -309,20 +309,31 @@ class Dataset:
                 raise ValueError("读取非合成数据须给出现行许可登记 licenses")
             licenses = partial(dict, stated)
         self._licenses = licenses
-        rows = pq.read_table(self.root / "universe/part-0.parquet").to_pylist()
-        self._universe = {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
+
+    @cached_property
+    def _universe(self) -> dict[str, UniverseRow]:
+        """样本全集，第一次用到时才解析，此前先核对许可。"""
+        self._permit(())
+        rows = pq.read_table(self._verified("universe")).to_pylist()
+        return {r.sample.sample_id: r for r in (decode(x, UniverseRow) for x in rows)}
+
+    def _verified(self, folder: str) -> pa.BufferReader:
+        """一个文件的内容，摘要与清单不符即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
+        name = f"{folder}/part-0.parquet"
+        return verified(self.root / name, self.manifest["files"].get(name))
 
     def _refused(self, names: Iterable[str]) -> tuple[list[str], dict[str, list[str]]]:
-        """按此刻的登记，不准许本次用途的来源：合约条款的，以及所列特征与序列各自的。"""
+        """按此刻的登记，不准许本次用途的来源：合约条款与样本全集的，以及所列特征与序列各自的。"""
         now = self._licenses()
         bad = lambda sources: sorted({s for s in sources if not now.get(s, License()).allows(self.use)})  # noqa: E731
         sources = {f.name: f.source for f in self.features.features} | {q.name: [s for c in q.channels for s in c.source] for q in self.features.sequences}
-        return bad(self.manifest["manifest"]["terms_sources"]), {n: b for n in sorted(names) if (b := bad(sources[n]))}
+        m = self.manifest["manifest"]
+        return bad([*m["terms_sources"], *m["universe_sources"]]), {n: b for n in sorted(names) if (b := bad(sources[n]))}
 
     def _permit(self, names: Iterable[str]) -> None:
-        terms, refused = self._refused(names)
-        if terms:
-            raise PermissionError(f"合约条款的来源不准许用于 {self.use}: {terms}")
+        common, refused = self._refused(names)
+        if common:
+            raise PermissionError(f"合约条款或样本全集的来源不准许用于 {self.use}: {common}")
         if refused:
             raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
 
@@ -331,12 +342,19 @@ class Dataset:
         return keeping([self.manifest["manifest"]["environment"]], self.manifest["storing_sources"], self._licenses)
 
     def allowed(self) -> frozenset[str]:
-        """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
+        """本次用途此刻可读的特征与序列名。切片都带合约条款，样本又由全集列出，二者的来源有一个不准许时一列也不可读。"""
         names = {x.name for x in (*self.features.features, *self.features.sequences)}
-        terms, refused = self._refused(names)
-        return frozenset() if terms else frozenset(names - refused.keys())
+        common, refused = self._refused(names)
+        return frozenset() if common else frozenset(names - refused.keys())
 
     def universe(self, *, start_ns=None, end_ns=None, entities=None) -> Iterator[UniverseRow]:
+        self._permit(())  # 先核对再筛选，不准许时看不出有没有符合条件的
+        for n, r in enumerate(self._listed(start_ns, end_ns, entities), 1):
+            yield r
+            if n % BATCH == 0:
+                self._permit(())
+
+    def _listed(self, start_ns, end_ns, entities) -> Iterator[UniverseRow]:
         wanted = None if entities is None else {tuple(e) for e in entities}
         for r in self._universe.values():
             t = r.sample.decision_time_ns
@@ -344,6 +362,7 @@ class Dataset:
                 yield r
 
     def get(self, sample_id: str) -> Slice:
+        self._permit(())
         r = self._universe[sample_id]
         if not r.selected:
             raise KeyError(f"样本已放弃: {r.excluded}")
@@ -358,14 +377,15 @@ class Dataset:
                 self._permit(names)
 
     def batches(self, size: int, *, start_ns=None, end_ns=None, entities=None, sample_ids=None, columns=None, shard=(0, 1)) -> Iterator[Batch]:
-        """与 slices 同样的样本、次序与许可核对，按列给出，每批恰为 size 个，末批除外。许可在每批之前核对。"""
+        """与 slices 同样的样本、次序与许可核对，按列给出，每批恰为 size 个，末批除外。许可在每批之前与结束之前核对。"""
         if type(size) is not int or size < 1:
             raise ValueError("每批的样本数须为正整数")
         names, parts = self._plan(start_ns, end_ns, entities, sample_ids, columns, shard)
         features, sequences = self._chosen(names)
-        for t in rebatched((t for part, wanted in parts for t in self._tables(part, wanted, features, sequences)), size):
+        for t in chain(rebatched((t for part, wanted in parts for t in self._tables(part, wanted, features, sequences)), size), [None]):
             self._permit(names)
-            yield batch_of(t, features, sequences)
+            if t is not None:
+                yield batch_of(t, features, sequences)
 
     def _plan(self, start_ns, end_ns, entities, sample_ids, columns, shard) -> tuple[set[str], list[tuple[str, set[str]]]]:
         """核对条件与许可，给出要读的列，以及各分区目录与其中要读的样本。"""
@@ -381,7 +401,7 @@ class Dataset:
         if asked is not None and asked - self._universe.keys():
             raise KeyError(f"没有这些样本: {sorted(asked - self._universe.keys())[:3]}")
         picked: dict[int, set[str]] = {}
-        for r in self.universe(start_ns=start_ns, end_ns=end_ns, entities=entities):
+        for r in self._listed(start_ns, end_ns, entities):
             i = r.sample.sample_id
             if r.selected and (asked is None or i in asked) and shard_of(i, count) == index:
                 picked.setdefault(r.sample.decision_time_ns // self.manifest["partition_ns"], set()).add(i)
@@ -393,8 +413,8 @@ class Dataset:
     def _tables(self, where: str, wanted: set[str], features: list[FeatureSpec], sequences: list[SequenceSpec]) -> Iterator[pa.Table]:
         """一个分区按列的内容，每个序列收成一列。"""
         head = ["#sample_id", "#group_id", "#decision_time_ns", "#exploratory"]
-        main = _batches(self.root / "features" / where, [*head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
-        others = [_batches(self.root / _folder(q) / where, None, wanted) for q in sequences]
+        main = _batches(self._verified(f"features/{where}"), [*head, *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_batches(self._verified(f"{_folder(q)}/{where}"), None, wanted) for q in sequences]
         for t, *qs in zip(main, *others, strict=True):
             if any(not q["#sample_id"].equals(t["#sample_id"]) for q in qs):
                 raise DatasetInvalid("特征与序列的样本次序不同")
@@ -407,8 +427,8 @@ class Dataset:
     def _part(self, where: str, wanted: set[str], names: set[str]) -> Iterator[Slice]:
         features, sequences = self._chosen(names)
         head = ["sample", "group_id", "exploratory", "terms"]
-        rows = _rows(self.root / "features" / where, ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
-        others = [_rows(self.root / _folder(q) / where, None, wanted) for q in sequences]
+        rows = _rows(self._verified(f"features/{where}"), ["#sample_id", *(f"#{k}" for k in head), *(n for f in features for n in (f.name, f"{f.name}#"))], wanted)
+        others = [_rows(self._verified(f"{_folder(q)}/{where}"), None, wanted) for q in sequences]
         for r, *qs in zip(rows, *others, strict=True):
             if any(q["#sample_id"] != r["#sample_id"] for q in qs):
                 raise DatasetInvalid("特征与序列的样本次序不同")
@@ -417,15 +437,15 @@ class Dataset:
                         tuple(_sequence(q, x) for q, x in zip(sequences, qs, strict=True)), h.exploratory)  # fmt: skip
 
 
-def _batches(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[pa.RecordBatch]:
+def _batches(file: pa.BufferReader, names: list[str] | None, wanted: set[str]) -> Iterator[pa.RecordBatch]:
     keys = pa.array(sorted(wanted), T)
-    with pq.ParquetFile(folder / "part-0.parquet") as f:
+    with pq.ParquetFile(file) as f:
         for batch in f.iter_batches(BATCH, columns=names):
             yield batch.filter(pc.is_in(batch["#sample_id"], value_set=keys))
 
 
-def _rows(folder: Path, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
-    for batch in _batches(folder, names, wanted):
+def _rows(file: pa.BufferReader, names: list[str] | None, wanted: set[str]) -> Iterator[dict]:
+    for batch in _batches(file, names, wanted):
         yield from batch.to_pylist()
 
 
@@ -475,7 +495,19 @@ def write_predictions(path: Path, dataset: Dataset, made: Iterable[tuple[Predict
     return write_rows(path, PredictionRow, (p for p, _ in made), lambda r: r.key, permit)
 
 
-def read_rows(path: Path, cls) -> Iterator:
+def verified(path: Path, sha: str | None) -> pa.BufferReader:
+    """文件内容，摘要不是 sha 即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
+    try:
+        with pa.OSFile(str(path)) as f:  # 内存归 Arrow 所有。交给它 Python 的 bytes，工作线程在解释器关闭后释放时会卡住进程
+            raw = f.read_buffer()
+    except OSError as e:
+        raise DatasetInvalid(f"文件与清单不符: {path.name}: {type(e).__name__}") from None
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise DatasetInvalid(f"文件与清单不符: {path}")
+    return pa.BufferReader(raw)
+
+
+def read_rows(path: Path | pa.BufferReader, cls) -> Iterator:
     with pq.ParquetFile(path) as f:
         for batch in f.iter_batches(4096):
             for r in batch.to_pylist():
