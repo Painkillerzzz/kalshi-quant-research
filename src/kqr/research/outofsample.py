@@ -23,6 +23,7 @@ from kqr.replay.record import plain
 from kqr.research.experiment import BASE, BOOK_COVERAGE, COVERAGE, RELATIVE, Trial, number, required_scenarios, rivals
 from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
+from kqr.research.origin import Origin
 from kqr.research.registry import Registry, Scored
 from kqr.research.sample import SampleRule, measure
 from kqr.research.splits import Window, folds
@@ -123,7 +124,7 @@ class _Cell:
 
 
 class OutOfSample:
-    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None):
+    def __init__(self, registry: Registry, experiment_id: str, launch: Callable[[Setup], Completed], *, fees: FeeQuery, inputs: Mapping[str, str], protocol: Protocol, catalog: ContractQuery | None = None, origin: Origin | None = None):
         e = registry.experiment(experiment_id)
         if e.kind != "trading":
             raise ValueError("只有交易实验经此运行")
@@ -142,6 +143,10 @@ class OutOfSample:
             raise ValueError(f"收样口径须与基准情景的 {BOOK_COVERAGE} 门槛一起登记，门槛大于 0 且不超过 1")
         if protocol.sample and (catalog is None or protocol.max_listing_age_ns is None or not is_sha256(inputs.get("book"))):
             raise ValueError("收样须给出时点目录、目录的龄期上限，并在输入里登记标准层的摘要（book）")
+        if (protocol.sample is None) != (origin is None):
+            raise ValueError("收样口径与盘口库的来源（origin）须一并给出")
+        rule = protocol.sample
+        self._books = origin and origin.verified(books_sha256=inputs["book"], evidence_sha256=rule.evidence_sha256, quality_sha256=rule.quality_sha256)
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol, self._catalog = fees, dict(inputs), protocol, catalog
         names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
@@ -251,7 +256,7 @@ class OutOfSample:
         result = done.source.result
         evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if p.sample:  # 对照同样核对，两者的盘口须同样可信
-            sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, setup.inputs["book"])
+            sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books)
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
             evidence |= proof
         if role == CANDIDATE:

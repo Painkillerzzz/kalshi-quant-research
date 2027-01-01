@@ -7,11 +7,17 @@ import json
 from dataclasses import replace
 
 import pytest
-from test_book import EVIDENCE, Books, store  # noqa: F401 夹具
+from test_book import Books
 from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, experiment, go, member
+from test_quality import plan
 from test_trading_export import RULES
 
+from kqr.book.build import main as build_books
+from kqr.book.build import write_books
+from kqr.book.store import BookStore
+from kqr.build import build
 from kqr.core.canonical import digest
+from kqr.ingest.segments import SegmentStore
 from kqr.ledger.fees import terms_from_version
 from kqr.replay.api import Decision
 from kqr.replay.baselines import NeverTrade
@@ -20,6 +26,7 @@ from kqr.replay.provenance import Unverified, replay_from_books
 from kqr.replay.timeline import book_events
 from kqr.research.experiment import Experiment, evidence_names
 from kqr.research.export import Source
+from kqr.research.origin import Origin
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.sample import SampleRule
@@ -93,24 +100,57 @@ def gated(threshold="0.9", **kw):
     return Experiment.from_dict(row | kw)
 
 
+def recorded(root, tape):
+    """封存的原始段与同一批段的质量报告。"""
+    root.mkdir()
+    with SegmentStore(root / "raw", environment="synthetic") as s:
+        for row in tape.rows:
+            s.append({k: v for k, v in row.items() if k not in ("ingest_seq", "raw_ref", "environment")})
+    (root / "quality.json").write_text(json.dumps(build(root / "raw", plan(28 * 86400, markets=("M7",)))), encoding="utf-8")
+    return Origin(root / "raw", root / "quality.json", root / "books")
+
+
+class Stored(BookStore):
+    """由封存的原始段构建的盘口库，附三样来源的位置。"""
+
+    def __init__(self, origin):
+        super().__init__(origin.books)
+        self.origin = origin
+
+    def rule(self, age=AGE, joint=False, **kw):
+        q = json.loads(self.origin.report.read_text(encoding="utf-8"))
+        return SampleRule(**{"max_age_ns": age, "joint": joint, "evidence_sha256": q["evidence_sha256"], "quality_sha256": q["build_sha256"]} | kw)
+
+
+@pytest.fixture
+def store(tmp_path):
+    n = iter(range(100))
+
+    def make(tape):
+        origin = recorded(tmp_path / str(next(n)), tape)
+        assert build_books(["--data-dir", str(origin.data_dir), "--out", str(origin.books)]) == 0
+        return Stored(origin)
+    return make
+
+
 @pytest.fixture
 def registry(tmp_path):
     with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as r:
         yield r
 
 
-def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, **kw):
+def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, **kw):
     e = e or gated()
     registry.register(e)
-    protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": SampleRule(AGE, False, EVIDENCE)} | kw))
-    return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names))
+    protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": lab.books.rule()} | kw))
+    return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names), origin=origin or (protocol.sample and lab.books.origin))
 
 
 def rejected(e, out):
     return "book_coverage@base" in judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed
 
 
-def test_a_sample_is_taken_from_the_registered_books(registry, store):  # noqa: F811
+def test_a_sample_is_taken_from_the_registered_books(registry, store):
     """每天 12 次决策在收盘之前，第一次尚无盘口：11/12。对照与候选同样核对。"""
     e = gated()
     out = go(desk(registry, Lab(store(tape())), e=e))
@@ -122,42 +162,43 @@ def test_a_sample_is_taken_from_the_registered_books(registry, store):  # noqa: 
     assert {"book_record", "book_roster"} <= set(evidence_names(e, "base")) <= set(found) | {"ledger_digest"} and found["no_trade:book_roster"] == found["book_roster"] != found["book_record"]
 
 
-def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):  # noqa: F811
+def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):
     """市场 N 目录里有，全程没有盘口。多腿策略缺一腿即整次无效。"""
     books, e = store(tape(("M", "N"), skip=lambda n, d: n == "N")), gated()
     out = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e))
     m = out[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("48", "22", "2") and rejected(e, out)
-    joint = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e, sample=SampleRule(AGE, True, EVIDENCE)))[0].metrics
+    joint = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e, sample=books.rule(joint=True)))[0].metrics
     assert joint["book_coverage:valid"] == "0" == joint["book_coverage"].rstrip("0").rstrip(".")
     with pytest.raises(Unverified, match="没有盘口窗口：N7"):  # 缺数据的市场也有空窗口，不给窗口即隐瞒
         go(desk(registry, Lab(books), ("M", "N"), e=e))
     assert "N7" in registry._bodies("finish")[-1]["failure"]
 
 
-def test_legs_valid_at_different_times_do_not_count_as_joint(registry, store):  # noqa: F811
+def test_legs_valid_at_different_times_do_not_count_as_joint(registry, store):
     """N 自 6 时才有盘口：单独计 11 + 6 次，共同有效 6 次、两腿各计。"""
     books = store(tape(("M", "N"), at=lambda n, d: 1 if n == "M" else 6))
-    got = [go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), sample=SampleRule(AGE, j, EVIDENCE)))[0].metrics["book_coverage:valid"] for j in (False, True)]
+    got = [go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), sample=books.rule(joint=j)))[0].metrics["book_coverage:valid"] for j in (False, True)]
     assert got == ["34", "24"]
 
 
-def test_a_stale_leg_is_not_valid(registry, store):  # noqa: F811
+def test_a_stale_leg_is_not_valid(registry, store):
     """快照之后没有更新，龄期上限 2 小时：只有 1、2 时有效。"""
     def change(setup, parts):
         parts["age"] = 2 * H
         if setup.role != NO_TRADE:
             parts["strategy"].age = 2 * H
     e = gated()
-    out = go(desk(registry, Lab(store(tape()), change=change), e=e, sample=SampleRule(2 * H, False, EVIDENCE)))
+    books = store(tape())
+    out = go(desk(registry, Lab(books, change=change), e=e, sample=books.rule(2 * H)))
     assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:valid"]) == ("24", "4") and rejected(e, out)
 
 
 @pytest.mark.parametrize("joint, valid", [(False, "22"), (True, "0")])
-def test_a_market_without_a_usable_definition_counts_against_the_sample(registry, store, joint, valid):  # noqa: F811
+def test_a_market_without_a_usable_definition_counts_against_the_sample(registry, store, joint, valid):
     books = store(tape(("M", "N")))
     listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
-    m = go(desk(registry, Lab(books, ("M", "N")), listing=listing, sample=SampleRule(AGE, joint, EVIDENCE)))[0].metrics
+    m = go(desk(registry, Lab(books, ("M", "N")), listing=listing, sample=books.rule(joint=joint)))[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:unusable"], m["book_coverage:valid"]) == ("48", "24", valid)
 
 
@@ -176,43 +217,79 @@ def forged(r):
     (lambda s, p: setattr(p["strategy"], "age", None), "不一致"),
     (lambda s, p: setattr(p["strategy"], "broken", True), "出错"),
 ])  # fmt: skip
-def test_a_run_that_is_not_a_sample_is_a_recorded_failure(registry, store, change, match):  # noqa: F811
+def test_a_run_that_is_not_a_sample_is_a_recorded_failure(registry, store, change, match):
     candidate = lambda s, p: None if s.role == NO_TRADE else change(s, p)  # noqa: E731
     with pytest.raises((Unverified, ValueError), match=match):
         go(desk(registry, Lab(store(tape()), change=candidate)))
     assert [r["status"] for r in registry._bodies("finish")] == ["failed"]
 
 
-def test_the_control_run_must_be_a_sample_too(registry, store):  # noqa: F811
+def test_the_control_run_must_be_a_sample_too(registry, store):
     with pytest.raises(Unverified, match="没有同源记录"):
         go(desk(registry, Lab(store(tape()), change=lambda s, p: p.update(record=lambda r: None) if s.role == NO_TRADE else None)))
 
 
-def test_an_order_in_a_market_that_never_had_a_book_voids_the_run(registry, store):  # noqa: F811
+def test_an_order_in_a_market_that_never_had_a_book_voids_the_run(registry, store):
     with pytest.raises(Unverified, match="不在目标市场之内"):
         go(desk(registry, Lab(store(tape(skip=lambda n, d: d == 8)))))
 
 
-def test_a_catalog_without_open_markets_gives_no_sample(registry, store):  # noqa: F811
+def test_a_catalog_without_open_markets_gives_no_sample(registry, store):
     with pytest.raises(Unverified, match="没有未收盘的市场"):
         go(desk(registry, Lab(store(tape())), listing=Listing()))
 
 
-def test_books_built_from_other_raw_records_are_refused(registry, store):  # noqa: F811
-    with pytest.raises(Unverified, match="输入证据"):
-        go(desk(registry, Lab(store(tape())), sample=SampleRule(AGE, False, "0" * 64)))
-    with pytest.raises(ValueError, match="原始输入"):
-        SampleRule(AGE, False, "e")
+def test_registered_digests_must_all_match_the_stored_evidence(registry, store):
+    books = store(tape())
+    for kw, match in (({"evidence_sha256": "0" * 64}, "输入证据"), ({"quality_sha256": "0" * 64}, "质量报告")):
+        with pytest.raises(Unverified, match=match):
+            desk(registry, Lab(books), sample=books.rule(**kw))
+        with pytest.raises(ValueError, match="摘要"):
+            books.rule(**dict.fromkeys(kw, "e"))
+    assert registry._bodies("begin") == []
 
 
-def test_another_set_of_books_is_refused(registry, store):  # noqa: F811
+def test_books_from_other_records_claiming_the_same_evidence_are_refused(registry, store, tmp_path):
+    """G2-125-02：两份不同的输入声明同一证据。库、摘要与登记都自洽，只有由原始段重建才看得出。"""
+    honest = store(tape())
+    claimed = {k: honest.manifest[k] for k in ("segments", "evidence_sha256")}
+    for n, rows in enumerate((tape(at=lambda name, d: 3).rows, tape(skip=lambda name, d: d == 9).rows)):
+        write_books(rows, tmp_path / f"f{n}", inputs=claimed)
+        fake = Stored(replace(honest.origin, books=tmp_path / f"f{n}"))
+        assert fake.manifest["evidence_sha256"] == honest.manifest["evidence_sha256"]
+        with pytest.raises(Unverified, match="重建的结果不同"):
+            desk(registry, Lab(fake))
+    assert registry._bodies("begin") == []
+
+
+def test_a_report_or_segments_of_another_recording_are_refused(registry, store):
+    a, b = store(tape()), store(tape(at=lambda n, d: 3))
+    for origin in (replace(a.origin, report=b.origin.report), replace(a.origin, data_dir=b.origin.data_dir), replace(a.origin, books=b.origin.books)):
+        with pytest.raises(Unverified):
+            desk(registry, Lab(a), origin=origin)
+    changed = json.loads(a.origin.report.read_text(encoding="utf-8")) | {"damaged": ["x"]}
+    a.origin.report.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(Unverified, match="质量报告"):
+        desk(registry, Lab(a))
+
+
+def test_another_set_of_books_is_refused(registry, store):
     """登记一份标准层，回放用另一份。"""
     a, b = store(tape()), store(tape(at=lambda n, d: 3))
     with pytest.raises(Unverified, match="标准层"):
-        go(desk(registry, Lab(a), inputs={"book": b.manifest["books_sha256"]}))
+        go(desk(registry, Lab(a, change=lambda s, p: p.update(books=b))))
 
 
-def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path):  # noqa: F811
+def test_a_consistent_record_left_by_an_older_rule_is_refused(registry, store):
+    """记录与运行成对、摘要自洽，但覆盖不是现行算法所得：把尚无盘口的第一次也算有效。"""
+    def older(r):
+        body = {k: v for k, v in r.items() if k != "record_sha256"} | {"coverage": {m: [[0, rows[-1][1], True, None, None, None]] for m, rows in r["coverage"].items()}}
+        return body | {"record_sha256": digest(body)}
+    with pytest.raises(Unverified, match="重算的结果不符"):
+        go(desk(registry, Lab(store(tape()), change=lambda s, p: p.update(record=older))))
+
+
+def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path):
     """滚动测试合格而盲测段缺半数盘口：只回否决结论。"""
     lab = Lab(store(tape(at=lambda n, d: 1 if d < 15 else 2)))
     d = desk(registry, lab, e=gated("0.9"))
@@ -225,15 +302,23 @@ def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path)
 @pytest.mark.parametrize("kw", [
     {"sample": None}, {"e": experiment()}, {"e": gated("0")}, {"max_listing_age_ns": None}, {"inputs": {"x": "1"}}, {"inputs": {"book": "1" * 63}},
 ])  # fmt: skip
-def test_the_rule_threshold_catalog_and_books_are_registered_together(registry, store, kw):  # noqa: F811
+def test_the_rule_threshold_catalog_and_books_are_registered_together(registry, store, kw):
     with pytest.raises(ValueError, match="收样"):
         desk(registry, Lab(store(tape())), **kw)
 
 
+def test_the_rule_and_the_origin_come_together(registry, store):
+    lab = Lab(store(tape()))
+    desk(registry, lab)
+    with pytest.raises(ValueError, match="来源"):
+        desk(registry, lab, e=experiment(), sample=None, origin=lab.books.origin)
+
+
 def test_the_rule_is_part_of_the_protocol():
     base = {"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": None, "group_rule": "x"}
-    rules = None, SampleRule(AGE, False, "0" * 64), SampleRule(AGE, False, EVIDENCE), SampleRule(AGE, True, EVIDENCE), SampleRule(AGE + 1, False, EVIDENCE)
-    assert len({Protocol(**base, sample=r).digest for r in rules}) == 5
+    a, b = "a" * 64, "b" * 64
+    rules = None, SampleRule(AGE, False, a, a), SampleRule(AGE, False, b, a), SampleRule(AGE, False, a, b), SampleRule(AGE, True, a, a), SampleRule(AGE + 1, False, a, a)
+    assert len({Protocol(**base, sample=r).digest for r in rules}) == 6
     for bad in (0, -1, 1.5, True):
         with pytest.raises((ValueError, TypeError)):
-            SampleRule(bad, False, EVIDENCE)
+            SampleRule(bad, False, a, a)

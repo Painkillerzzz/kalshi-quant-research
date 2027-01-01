@@ -9,10 +9,12 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
+from kqr.book.store import BookStore
+from kqr.book.types import BookWindow
 from kqr.core.canonical import digest, is_sha256
 from kqr.core.strict import strict
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _intact, require_sample, valid_runs
+from kqr.replay.provenance import Unverified, _coverage, _intact, require_sample, valid_runs, verify_book_events
 from kqr.research.universe import Roster
 
 
@@ -24,25 +26,40 @@ class SampleRule:
     max_age_ns: int  # 策略查询盘口时允许的最大龄期，须与策略实际所用相同
     joint: bool  # 策略须同时持有同一事件的多个市场：一次决策里任一腿无效，该事件的各腿都不算有效
     evidence_sha256: str  # 盘口所出的原始输入，取自同一批原始段质量报告的同名字段
+    quality_sha256: str  # 该质量报告自己的摘要（build_sha256）
 
     def __post_init__(self):
         if self.max_age_ns <= 0:
             raise ValueError("盘口的龄期上限须为正")
         if not is_sha256(self.evidence_sha256):
             raise ValueError("收样须登记原始输入的摘要")
+        if not is_sha256(self.quality_sha256):
+            raise ValueError("收样须登记质量报告的摘要")
 
 
-def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books_sha256: str) -> tuple[dict[str, int], dict[str, str]]:
-    """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。"""
+def recheck(result: ReplayResult, record: Mapping, books: BookStore) -> None:
+    """同源记录由接入方交来，旧算法留下的或改写过的也可以自洽。这里用已核实的库重算撮合事件与逐次覆盖，不符即拒绝。"""
+    m = result.manifest
+    windows = [BookWindow(**w | {"usable": tuple(map(tuple, w["usable"]))}) for w in record["windows"]]
+    verify_book_events(m, books, windows)
+    times = range(m["start_ns"], m["end_ns"], m["step_ns"])
+    for w in windows:
+        if _coverage(books, w, times, m["latency"]["feed_stress_ns"], record["max_age_ns"]) != [list(x) for x in record["coverage"][w.market]]:
+            raise Unverified(f"{w.market} 的覆盖记录与盘口库重算的结果不符，须重跑")
+
+
+def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books: BookStore) -> tuple[dict[str, int], dict[str, str]]:
+    """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。books 为已核实来源的盘口库，同源记录逐项据它重算。"""
     if record is None:
         raise Unverified("没有同源记录，不得收入正式样本")
     total = _intact(result, record)
     if total != len(decisions):
         raise Unverified("同源记录的决策次数与登记的决策表不符")
-    if record["books_sha256"] != books_sha256:
+    if record["books_sha256"] != books.manifest["books_sha256"]:
         raise Unverified("回放所用的标准层不是登记的那一份")
     if type(record["max_age_ns"]) is not int or record["max_age_ns"] != rule.max_age_ns:
         raise Unverified(f"同源记录的龄期上限 {record['max_age_ns']} 与登记的 {rule.max_age_ns} 不符")
+    recheck(result, record, books)
     if not any(known.due(s, t) for s, t in known.members):
         raise Unverified("目录在整个时段里没有未收盘的市场，构不成样本")
     targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None}
