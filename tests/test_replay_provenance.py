@@ -1,15 +1,17 @@
 """回放输入的来源核验。全部为合成数据；底层记录由 test_book 的夹具生成。"""
 
+import json
 import random
 from dataclasses import asdict, replace
 
 import pytest
 from replay_stubs import StubAccount, StubRules, StubVenue, buy
 from test_book import EVIDENCE, M1, M2, S, Books, faulty, in_order, noisy, restated, store  # noqa: F401
-from test_replay_book_chain import SETTLED, quiet_until, recorded, recorded_for
+from test_contracts import Tape, common, table
+from test_replay_book_chain import LEVELS, SETTLED, quiet_until, recorded, recorded_for
 from test_replay_chain import ENV, MS, RULES, LedgerAccount, intent
 from test_replay_chain import TICKER as CHAIN_TICKER
-from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog, lifecycle, settlement_events
+from test_replay_full_chain import APPROVED, ROW, TICKER, BuyWhenDiscovered, catalog, lifecycle, settlement_events
 
 from kqr.book.rules import BUILDER_SHA256
 from kqr.book.store import StoreInvalid
@@ -363,6 +365,87 @@ def test_规则与变更事件同出一源才可收入样本(store):  # noqa: F8
         require_sample(*loose, [TICKER])
     with pytest.raises(Unverified, match=f"规则来源没有覆盖目标市场：{TICKER}"):
         require_sample(*go(bound(source(tickers=("other",)))), [TICKER])
+
+
+OTHER = TICKER + "-X"
+
+
+def unsaid(ticker):
+    """没有来源时刻的收盘改动。"""
+    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": ticker, "event_type": "close_date_updated", "close_ts": 6}})
+    return {"kind": "ws_frame", "environment": ENV, "received_at_ns": 0, "ingest_seq": 10**6, "raw_ref": "unsaid", "raw": raw, "raw_sha256": "x", "connection_instance_id": "c1"}
+
+
+def untraded(store, rows, snap=None, grade=Grade.C, edge=Edge.LATE, extra=()):  # noqa: F811
+    """两市场都有认证完好的盘口，策略始终空仓。1 至 7 秒每秒一次决策。rows 为目录里各市场的字段，缺省 2 秒起有据、5 秒收盘；snap 为各市场首份盘口的时刻。"""
+    tape = Books().open(0.05, markets=(TICKER, OTHER))
+    for n, (at, ticker) in enumerate(sorted((({} if snap is None else snap).get(x, 0.1), x) for x in (TICKER, OTHER))):
+        tape.snap(at, n + 1, ticker, levels=LEVELS)
+    for n, ticker in enumerate((TICKER, OTHER)):
+        quiet_until(tape, 8, n + 3, ticker)
+    books, t = store(tape), Tape()
+    base = {**ROW, "close_time": "1970-01-01T00:00:05Z", "updated_time": STATED}
+    t.markets(0, *(common({**base, "ticker": x}, **{"exchange_index": 0, "updated_time": STATED, **kw}) for x, kw in rows.items()), series="SYNHIGH")
+    source = ExchangeRules(table([*t.rows, *extra], approvals=APPROVED), ENV, [TICKER, OTHER], edge)
+    config = ReplayConfig(ENV, 1000 * MS, 7001 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {}, "test")
+    return replay_from_books(config, books.root, sha(books), [TICKER, OTHER], 8000 * MS, [], {}, NeverTrade(), SimVenue.from_contracts(source, lambda *_: grade), LedgerAccount())
+
+
+AT_8 = "1970-01-01T00:00:08Z"
+NORMAL = [[0, 1, "unknown"], [1, 4, None], [4, 7, "closed"]]
+
+
+@pytest.mark.parametrize("edge", Edge)
+def test_规则与盘口都可用时空仓可以收入样本_分母不变(store, edge):  # noqa: F811
+    r, record = untraded(store, {TICKER: {}, OTHER: {}}, edge=edge)
+    assert record["rule_coverage"] == {TICKER: NORMAL, OTHER: NORMAL}
+    require_sample(r, record, [TICKER, OTHER], joint=True)
+    assert joint_coverage(r, record, [TICKER, OTHER]) == {"decisions": 7, "joint": 3, "runs": [[1, 4]]}
+
+
+@pytest.mark.parametrize("kw, rows", [
+    ({"rows": {OTHER: {}}}, [[0, 7, "unknown"]]),  # 目录里没有这个市场，但它在请求的名单内
+    ({"rows": {TICKER: {}, OTHER: {}}, "extra": [unsaid(TICKER)]}, [[0, 1, "unknown"], [1, 7, "undated"]]),
+    ({"rows": {TICKER: {"price_ranges": None}, OTHER: {}}}, [[0, 1, "unknown"], [1, 7, "unsupported"]]),
+    ({"rows": {TICKER: {"open_time": AT_8, "close_time": "1970-01-01T00:00:09Z"}, OTHER: {}}}, [[0, 1, "unknown"], [1, 7, "not_open"]]),
+    ({"rows": {TICKER: {}, OTHER: {}}, "snap": {TICKER: 5.5}}, NORMAL),  # 规则 2 至 5 秒可用，盘口 5.5 秒起才有，两者错开
+])  # fmt: skip
+def test_没有一次决策时规则与盘口同时可用即不收_不论是否下单(store, kw, rows):  # noqa: F811
+    r, record = untraded(store, **kw)
+    assert TICKER in record["rules"]["markets"] and not any(t["type"] == "arrival" for t in r.trace)
+    assert record["rule_coverage"][TICKER] == rows and any(row[2] for row in record["coverage"][TICKER])
+    require_sample(r, record, [OTHER])
+    for targets in ([TICKER], [TICKER, OTHER]):  # 联合样本只缺一腿也不收
+        for joint in (False, True):
+            with pytest.raises(Unverified, match=f"可用盘口：{TICKER}$"):
+                require_sample(r, record, targets, joint=joint)
+    assert valid_runs(r, record, [TICKER]) == {TICKER: []} and joint_coverage(r, record, [TICKER, OTHER])["decisions"] == 7
+
+
+def test_各腿规则各自可用但不同时_联合样本不收(store):  # noqa: F811
+    r, record = untraded(store, {TICKER: {"close_time": "1970-01-01T00:00:04Z"}, OTHER: {"open_time": "1970-01-01T00:00:04Z", "close_time": AT_8}})
+    assert valid_runs(r, record, [TICKER, OTHER]) == {TICKER: [[1, 3]], OTHER: [[3, 7]]}
+    require_sample(r, record, [TICKER, OTHER])
+    with pytest.raises(Unverified, match="同时有效"):
+        require_sample(r, record, [TICKER, OTHER], joint=True)
+
+
+def test_证据等级不足以撮合时同样不收(store):  # noqa: F811
+    r, record = untraded(store, {TICKER: {}, OTHER: {}}, grade=Grade.A)
+    assert record["rule_coverage"][TICKER] == [[0, 1, "unknown"], [1, 4, "evidence_below_b"], [4, 7, "closed"]]
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(r, record, [TICKER])
+
+
+def test_规则覆盖记录不完整时一律拒绝(store):  # noqa: F811
+    r, record = untraded(store, {TICKER: {}, OTHER: {}})
+    whole = [[0, 7, None]]
+    for rows in ([[0, 6, None]], [[0, 8, None]], [[1, 7, None]], [[0, 3, None], [4, 7, None]], [], [[0, 7]], [[0, 7, ""]], [[0, 7, True]], [[False, 7, None]]):
+        for check in (require_sample, joint_coverage, valid_runs):
+            with pytest.raises(Unverified, match="覆盖记录"):
+                check(r, resealed(record, rule_coverage={TICKER: rows, OTHER: whole}), [OTHER])
+    with pytest.raises(Unverified, match="市场不一致"):
+        require_sample(r, resealed(record, rule_coverage={OTHER: whole}), [OTHER])
 
 
 def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # noqa: F811

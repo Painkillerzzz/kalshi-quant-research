@@ -185,6 +185,15 @@ class SimVenue:
 
     # 查询
 
+    def untradable(self, ticker: str, at_ns: int) -> str | None:
+        """按合约规则与证据等级，此刻到达的任何委托都会被拒的原因，可以成交时为空。盘口、停牌事件与委托本身的问题不在此列。"""
+        rules = self._rules_at(ticker, at_ns)
+        if rules is None:
+            return (self.rule_source and self.rule_source.unusable(ticker, at_ns)) or "unknown"
+        if not rules.open_ns <= at_ns < rules.close_ns:
+            return "not_open" if at_ns < rules.open_ns else "closed"
+        return None if self._grade_at(ticker, at_ns) >= Grade.B else "evidence_below_b"
+
     def record(self, intent_id: str) -> OrderRecord | None:
         """查单，用于丢失回报后的核对与归因。"""
         return self._records.get(intent_id)
