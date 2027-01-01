@@ -1,0 +1,85 @@
+"""封存与离线回放。
+
+每次调用按 turn.digest() 存一份。回放只读记录，没有记录即停下，不会改为在线调用；
+记录里的完成时刻原样返回，缓存命中不会让答案提前可用。
+"""
+
+import json
+from threading import Lock
+
+from kqr.agents.types import Agent, AlreadySealed, Halt, MissingRecord, Reply, Turn, digest, flat
+
+FIELDS = tuple(Reply.__dataclass_fields__)
+
+
+class Tape:
+    def __init__(self):
+        self._rows: dict[str, dict] = {}
+        self._lock = Lock()
+
+    def seal(self, turn: Turn, reply: Reply | None, error: str | None = None) -> None:
+        row = {
+            "turn": turn.digest(), "task_id": turn.task.task_id, "sample_id": turn.task.sample_id, "member_id": turn.member.member_id, "phase": turn.phase, "round": turn.round, "replica": turn.replica,
+            "error": error, "reply": None if reply is None else {k: _plain(getattr(reply, k)) for k in FIELDS},
+        }  # fmt: skip
+        with self._lock:
+            if row["turn"] in self._rows:
+                raise AlreadySealed(f"{turn.task.sample_id}/{turn.member.member_id} 这次调用已封存")
+            self._rows[row["turn"]] = row
+
+    def get(self, turn: Turn) -> dict:
+        try:
+            return self._rows[turn.digest()]
+        except KeyError:
+            raise MissingRecord(f"没有 {turn.task.sample_id}/{turn.member.member_id} 第 {turn.round} 轮 {turn.phase} 的封存记录") from None
+
+    def dumps(self) -> str:
+        """逐行 JSON，附每行摘要。次序固定，与录制先后无关。"""
+        rows = sorted(self._rows.values(), key=lambda r: (r["sample_id"], r["member_id"], r["replica"], r["round"], r["phase"], r["turn"]))
+        return "".join(json.dumps(r | {"sha256": digest(r)}, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
+
+    @classmethod
+    def loads(cls, text: str) -> "Tape":
+        tape = cls()
+        for line in text.splitlines():
+            row = json.loads(line)
+            if row.pop("sha256", None) != digest(row) or row["turn"] in tape._rows:
+                raise ValueError("封存记录被改动或重复")
+            tape._rows[row["turn"]] = row
+        return tape
+
+
+class Recorder:
+    """包在真实或合成的适配器外面，原样转交并封存。是否允许保存由调用方事先核对许可。"""
+
+    def __init__(self, agent: Agent, tape: Tape):
+        self._agent, self._tape = agent, tape
+
+    def act(self, turn: Turn) -> Reply:
+        try:
+            reply = self._agent.act(turn)
+        except Halt:
+            raise
+        except Exception as e:
+            self._tape.seal(turn, None, type(e).__name__)
+            raise
+        self._tape.seal(turn, reply)
+        return reply
+
+
+class Sealed:
+    """离线替身：只从记录作答。"""
+
+    def __init__(self, tape: Tape):
+        self._tape = tape
+
+    def act(self, turn: Turn) -> Reply:
+        row = self._tape.get(turn)
+        if row["reply"] is None:
+            raise type(row["error"], (Exception,), {})("封存的适配器错误")
+        return Reply(**row["reply"])
+
+
+def _plain(value):
+    """映射与序列转为普通类型，数字保持原样以便精确还原。"""
+    return json.loads(json.dumps(value, default=lambda v: dict(v) if hasattr(v, "keys") else flat(v), ensure_ascii=False))

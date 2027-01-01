@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
 
-from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, Answer, Challenge, Egress, Member, Message, MissingRecord, Peer, Reply, Statement, Task, Turn, digest
+from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, Answer, Challenge, Egress, Halt, Member, Message, Peer, Reply, Statement, Task, Turn, digest
 from kqr.core.strict import strict
 
 
@@ -112,7 +112,7 @@ class Mailbox:
         key = digest([t.digest, round, sender, recipient, type(body).__name__])
         return Message(key, t.task_id, t.digest, t.sample_id, t.snapshot_id, round, sender, recipient, sent_at_ns, deadline_ns, tuple(sorted(sources)), body)
 
-    def post(self, m: Message, now_ns: int) -> str | None:
+    def deliver(self, m: Message, now_ns: int) -> str | None:
         """接受则返回空，否则返回拒绝原因并留痕。"""
         reason = self._refusal(m, now_ns)
         if reason:
@@ -193,7 +193,7 @@ class Council:
             bodies = [(m.member_id, a.statement) for m in roster if m.member_id != a.member_id] if kind == CHALLENGE else [(c.target, c) for c in a.challenges]
             for to, body in bodies:
                 if body is not None:
-                    box.post(box.write(a.member_id, to, n, body, last.seen[a.member_id].sources, sent_at_ns=opens, deadline_ns=deadline), opens)
+                    box.deliver(box.write(a.member_id, to, n, body, last.seen[a.member_id].sources, sent_at_ns=opens, deadline_ns=deadline), opens)
         new = tuple(box.messages[sent:])
         turns, seen, aliases = [], {}, {}
         for m in roster:
@@ -239,7 +239,7 @@ class Council:
     def _call(self, turn: Turn) -> Reply | str:
         try:
             reply = self._agents[turn.member.member_id].act(turn)
-        except MissingRecord:
+        except Halt:
             raise
         except Exception as e:  # 一位成员的适配器出错不影响其他成员
             return f"agent_error:{type(e).__name__}"

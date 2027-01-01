@@ -103,7 +103,7 @@ def test_strangers_are_refused():
 def test_single_member():
     p = pool(Rule("single"), task(), ABC[:1], [says("a", 0.8)])
     assert p.answer.p_yes("E-A") == 0.8
-    assert pool(Rule("single"), task(), ABC[:1], [says("a", None, "refused")]).answer.reason == "quorum"
+    assert pool(Rule("single"), task(), ABC[:1], [says("a", None, "refused")]).answer.reason == "refused"
     with pytest.raises(ValueError):
         pool(Rule("single"), task(), ABC, [])
 

@@ -136,7 +136,7 @@ def pool(rule: Rule, task: Task, roster: Sequence[Member], answers: Sequence[Ans
     invalid, counts = dict(sorted(invalid.items())), (len(good), len(roster))
     spread = max(max(p[s.name] for p in good.values()) - min(p[s.name] for p in good.values()) for s in task.states) if good else None
     if len(good) < need:
-        return Pooled(Abstention.answer(task.request, "quorum"), *counts, invalid, spread)
+        return Pooled(Abstention.answer(task.request, next(iter(invalid.values())) if rule.name == SINGLE else "quorum"), *counts, invalid, spread)
     weight = {m: w.by_member[m] if w else 1.0 for m in good}
     total = math.fsum(weight[m] * x for m, p in good.items() for x in p.values())
     states = tuple(State(s.name, math.fsum(weight[m] * p[s.name] for m, p in good.items()) / total, s.yes_markets, s.abnormal) for s in task.states)

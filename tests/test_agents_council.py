@@ -214,16 +214,16 @@ def test_mailbox_refuses_foreign_duplicate_stale_and_unauthorised_messages():
     c, first = ask({x: Scripted(0.6) for x in "abc"}, t)
     box = Mailbox(t, ABC, OPEN)
     m = box.write("a", "b", 1, Statement(choice="yes"), frozenset({"synthetic"}), sent_at_ns=T0 + 5, deadline_ns=T0 + 10)
-    assert box.post(m, T0 + 9) is None
-    assert box.post(m, T0 + 9) == "duplicate"
-    assert box.post(replace(m, body=Statement(choice="no")), T0 + 9) == "duplicate"
+    assert box.deliver(m, T0 + 9) is None
+    assert box.deliver(m, T0 + 9) == "duplicate"
+    assert box.deliver(replace(m, body=Statement(choice="no")), T0 + 9) == "duplicate"
     fresh = Mailbox(t, ABC, OPEN)
-    assert fresh.post(m, T0 + 11) == "expired"
-    assert fresh.post(replace(m, sample_id="s2"), T0 + 9) == "wrong_sample"
-    assert Mailbox(other, ABC, OPEN).post(m, T0 + 9) == "wrong_sample"
-    assert fresh.post(replace(m, sender="z"), T0 + 9) == "unknown_member"
-    assert fresh.post(replace(m, recipient="a"), T0 + 9) == "unknown_member"
-    assert fresh.post(replace(m, sources=()), T0 + 9) == "no_source"
+    assert fresh.deliver(m, T0 + 11) == "expired"
+    assert fresh.deliver(replace(m, sample_id="s2"), T0 + 9) == "wrong_sample"
+    assert Mailbox(other, ABC, OPEN).deliver(m, T0 + 9) == "wrong_sample"
+    assert fresh.deliver(replace(m, sender="z"), T0 + 9) == "unknown_member"
+    assert fresh.deliver(replace(m, recipient="a"), T0 + 9) == "unknown_member"
+    assert fresh.deliver(replace(m, sources=()), T0 + 9) == "no_source"
     assert [r.reason for r in fresh.rejected] == ["expired", "wrong_sample", "unknown_member", "unknown_member", "no_source"]
 
 

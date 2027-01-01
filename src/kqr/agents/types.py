@@ -277,7 +277,15 @@ class Answer:
             raise ValueError("无效的作答不带内容")
 
 
-class MissingRecord(LookupError):
+class Halt(Exception):
+    """须让整次实验停下的错误，不当作一位成员的失败。"""
+
+
+class AlreadySealed(Halt, ValueError):
+    """同一次调用已经封存。重新请求供应商算另一个实验，须另用一份记录。"""
+
+
+class MissingRecord(Halt, LookupError):
     """封存记录里没有这次调用。离线回放到此为止，不改为在线调用。"""
 
 
