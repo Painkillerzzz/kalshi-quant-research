@@ -8,6 +8,7 @@ import numpy as np
 
 from kqr.core.canonical import digest
 from kqr.data.types import Slice
+from kqr.learn.fixed import fixed
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ class Split:
             raise ValueError(f"{len(missing)} 个样本没有分组")
         if self.scope.ids & self.held or {self.groups[i] for i in self.scope.ids} & {self.groups[i] for i in self.held}:
             raise ValueError("训练段与留出段有相同的样本或分组")
+        object.__setattr__(self, "groups", fixed(self.groups))
 
     @classmethod
     def of(cls, allocation, groups: Mapping[str, str], part: str = "test") -> "Split":
@@ -183,11 +185,9 @@ class Targets:
     feature_version: str
 
     def __post_init__(self):
-        """数组取自不可写的内存，原地改动即报错，也不能重新打开写入。"""
+        """原地改动即报错，也不能重新打开写入。"""
         for k in ("y", "weight"):
-            x = getattr(self, k)
-            if x.size:
-                object.__setattr__(self, k, np.frombuffer(x.tobytes(), x.dtype).reshape(x.shape))
+            object.__setattr__(self, k, fixed(getattr(self, k)))
 
     @classmethod
     def of(cls, scope: Scope, values: Mapping[str, int | float], slices: Iterable[Slice]) -> "Targets":

@@ -7,13 +7,13 @@
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from types import MappingProxyType
 
 import numpy as np
 
 from kqr.core.canonical import digest
 from kqr.data.types import DataAccess, FeatureSet, PredictionRow, Slice, UniverseRow
 from kqr.learn.artifact import Artifact, runtime
+from kqr.learn.fixed import fixed
 from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Outcomes, Predictor, abstain, check, prediction
 from kqr.learn.tabular import TabularPrep
@@ -68,18 +68,25 @@ def table(r: Round) -> tuple[Artifact, Run]:
 
 @dataclass(frozen=True)
 class Batch:
-    """一次试验的一折，全部模型都作答并核对完才生成。"""
+    """一次试验的一折，全部模型都作答并核对完才生成。内容只读。"""
 
     split: Split
     artifacts: Mapping[str, Artifact]
     rows: Mapping[str, tuple[PredictionRow, ...]]
 
+    def __post_init__(self):
+        for k in ("artifacts", "rows"):
+            object.__setattr__(self, k, fixed(getattr(self, k)))
+
 
 @dataclass(frozen=True)
 class Results:
-    """同一次试验已完成的各折，可直接交给 predictions.stack。每次读取都是新的容器，改动不影响留存的一份。"""
+    """同一次试验已完成的各折，可直接交给 predictions.stack。folds 及其内容只读；下面几个投影每次新建，改动不影响留存。"""
 
     folds: Mapping[int, Batch]
+
+    def __post_init__(self):
+        object.__setattr__(self, "folds", fixed(self.folds))
 
     @property
     def artifacts(self) -> dict[str, dict[int, Artifact]]:
@@ -139,7 +146,7 @@ class Launcher:
         targets = Targets.of(scope, values, samples)
         if not targets.ids:
             raise ValueError(f"第 {scope.fold} 轮没有可用的训练目标")
-        r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, MappingProxyType(dict(job.params)), job.seed, Tally({}))
+        r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, fixed(job.params), job.seed, Tally({}))
         fitted = {name: self._fit(name, fit, r, intake) for name, fit in self.fits.items()}  # 全部训练完才读取待答样本
         asked = self._read(job.questions, job.groups)
         requests, rows = [job.questions[s.sample.sample_id] for s in asked], [self.universe[s.sample.sample_id] for s in asked]
@@ -226,6 +233,8 @@ class Launcher:
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")
+        if a.seed != r.seed:
+            raise ValueError(f"{name} 的模型登记的种子是 {a.seed}，本次试验是 {r.seed}。派生的子种子写进 config，seed 须照本次试验登记")
         if not a.exploratory and any(s.exploratory for s in r.samples):
             raise ValueError(f"{name} 用了探索性样本训练，须标为探索性")
         used = own.tally.settle()

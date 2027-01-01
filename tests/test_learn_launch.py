@@ -1,6 +1,8 @@
 """开发集每轮的任务直接训练模型并交回评分。三域、表格与深度两条路径，全部为合成数据。"""
 
+import copy
 import json
+import pickle
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
@@ -418,6 +420,94 @@ def test_a_failed_attempt_leaves_nothing_mixed(case):
     assert {a.seed for x in run.results(other).artifacts.values() for a in x.values()} == {2} and run.results(job).rows.keys() == {"model", "fragile"}
     with pytest.raises(ValueError, match="不止一次试验"):
         run.artifacts  # noqa: B018
+
+
+def test_a_model_trained_with_another_seed_is_refused_as_a_whole(case):
+    w, job = first(case)
+    stale = []
+
+    def stuck(r):
+        return table(replace(r, seed=1) if stale else r)
+
+    run = launcher(w, model=table, stuck=stuck)
+    run(job)
+    kept, other = run.results(job), replace(job, seed=2)
+    stale.append(1)
+    for asked in (other, replace(other, questions={})):  # 没有待答样本时也核对
+        with pytest.raises(ValueError, match="种子"):
+            run(asked)
+        with pytest.raises(KeyError):
+            run.results(asked)
+    assert run.results(job).rows == kept.rows
+    versions = lambda: {n: x[0].version for n, x in run.results(job).artifacts.items()}  # noqa: E731
+    before = versions()
+    run(job)  # 种子相同的正常重试
+    assert versions() == before
+    stale.clear()
+    run(replace(other, questions={}))
+    assert run.results(other).rows == {"model": [], "stuck": []}
+
+
+def test_kept_results_are_read_only_from_every_entry(case):
+    w, _, dev = case
+    jobs = [dev.job(a.fold.index, "test", params={}, seed=1) for a in dev.allocations]
+    run = launcher(w)
+    for job in jobs:
+        run(job)
+    ids = [i for job in jobs for i in job.questions]
+
+    def stacked():
+        r = run.results(jobs[0])
+        base = Base(r.rows["model"], [q for job in jobs for q in job.questions.values()], "settlement", w.states, w.outcomes, r.artifacts["model"])
+        x = stack([base], [w.access.get(i) for i in ids], universe=[w.universe[i] for i in ids], features=w.access.features, splits=r.splits())
+        return [a.version for a in r.artifacts["model"].values()], [s.groups for s in r.splits()], r.rows, x.tolist()
+
+    before, got = stacked(), run.results(jobs[0])
+    batch, split, a = got.folds[0], got.splits()[0], got.artifacts["model"][0]
+    weights = max(a.arrays.values(), key=lambda x: x.size)
+    tries = (
+        lambda: got.folds.clear(), lambda: batch.rows.clear(), lambda: batch.rows.update(model=()), lambda: batch.artifacts.pop("model"), lambda: batch.split.groups.update(x="y"),
+        lambda: split.groups.__setitem__(min(split.groups), "moved"), lambda: a.intake.__setitem__("used", 0), lambda: a.intake.__ior__({"used": 0}), lambda: a.intake["excluded"].setdefault("x", 1),
+        lambda: a.preps["static"].__delitem__("style"), lambda: a.preps["static"]["columns"][0].popitem(), lambda: a.config.update(path="x"), lambda: a.arrays.clear(),
+    )  # fmt: skip
+    for change in tries:
+        with pytest.raises(TypeError, match="只读"):
+            change()
+    for change in (lambda: weights.__imul__(2), lambda: weights.fill(0), lambda: weights.setflags(write=True)):
+        with pytest.raises(ValueError):
+            change()
+    assert stacked() == before
+
+
+def test_fit_cannot_change_its_model_after_handing_it_over(case):
+    w, job = first(case)
+    held = {}
+
+    def keeps(r):
+        a, run = table(r)
+        held.update(arrays={k: v.copy() for k, v in a.arrays.items()}, config={"path": "table", "deep": {"x": [1]}})
+        return replace(a, **held), run
+
+    run = launcher(w, model=keeps)
+    run(job)
+    a = run.artifacts["model"][0]
+    version = a.version
+    held["config"]["deep"]["x"].append(2)
+    for x in held["arrays"].values():
+        x *= 2
+    assert a.version == version == run.artifacts["model"][0].version == run.rows["model"][0].model_version
+
+
+def test_artifacts_still_copy_and_pickle(case, tmp_path):
+    w, job = first(case)
+    run = launcher(w)
+    run(job)
+    a = run.artifacts["model"][0]
+    a.save(tmp_path / "m")
+    for b in (copy.deepcopy(a), pickle.loads(pickle.dumps(a)), type(a).load(tmp_path / "m")):
+        assert b.version == a.version
+        with pytest.raises(TypeError, match="只读"):
+            b.intake["used"] = 0
 
 
 def test_changing_returned_results_does_not_change_the_kept_ones(case):
