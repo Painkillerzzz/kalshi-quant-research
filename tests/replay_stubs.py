@@ -52,6 +52,9 @@ class StubVenue:
     config: dict = field(default_factory=dict)
     rule_source: object = field(default_factory=lambda: StubRules("SYN-M1", "SYN-M2", "SYN-NEVER", "KXSYN-A"))
 
+    def untradable(self, ticker, at_ns):
+        return None
+
     def _match(self, b, body):
         left, cost = body["count_e2"], 0
         for price, size in b.asks if b else ():

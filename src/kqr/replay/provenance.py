@@ -101,6 +101,21 @@ def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int, max
     return out
 
 
+def _rule_coverage(venue: Venue, known: bool, market: str, times: range) -> list[list]:
+    """逐次决策的规则覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 此刻到达的委托必被拒的原因]。
+
+    目录里有没有这个市场、当时有没有规则、是否在交易时段，与策略是否下单无关，所以不能靠有没有被拒的委托来发现。
+    """
+    out = []
+    for i, t in enumerate(times):
+        reason = venue.untradable(market, t) if known else "no_rule_source"
+        if out and out[-1][2] == reason:
+            out[-1][1] = i + 1
+        else:
+            out.append([i, i + 1, reason])
+    return out
+
+
 def _rules(venue: Venue, environment: str, sources: Mapping[str, AsOf]) -> tuple[list[Event], dict | None]:
     """撮合所用规则的变更事件与来源说明。撮合没有声明来源时两者为空，该次运行只能作诊断。"""
     source = getattr(venue, "rule_source", None)
@@ -156,6 +171,7 @@ def replay_from_books(
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)), rules=rules,
+        rule_coverage={m: _rule_coverage(venue, rules is not None, m, config.decision_times()) for m in markets},
     )  # fmt: skip
 
 
@@ -211,6 +227,18 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
     total = len(range(*(result.manifest[k] for k in ("start_ns", "end_ns", "step_ns"))))
     if record["coverage"].keys() != {w["market"] for w in record["windows"]}:
         raise Unverified("覆盖记录与盘口窗口的市场不一致")
+    if record["rule_coverage"].keys() != record["coverage"].keys():
+        raise Unverified("规则的覆盖记录与盘口窗口的市场不一致")
+    for m, rows in record["rule_coverage"].items():
+        at = 0
+        for row in rows:
+            if len(row) != 3 or any(type(x) is not int for x in row[:2]) or row[2] is not None and (type(row[2]) is not str or not row[2]):
+                raise Unverified(f"{m} 的规则覆盖记录字段不合法")
+            if row[0] != at or row[1] <= at:
+                raise Unverified(f"{m} 的规则覆盖记录有缺段、重叠或空段")
+            at = row[1]
+        if at != total:
+            raise Unverified(f"{m} 的规则覆盖记录止于第 {at} 次决策，运行共 {total} 次")
     for m, rows in record["coverage"].items():
         at = 0
         for row in rows:
@@ -231,9 +259,9 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     - 记录完好、与运行相符，覆盖恰为全部决策；策略查询盘口用的龄期上限与登记的一致。
     - 盘口由当前的构建规则生成，且出自 evidence_sha256 所指的原始输入。它取自登记，与同一批原始段的质量报告（kqr.build）中的同名字段相同；没有给出输入证据的库不收。
     - 没有一次决策因策略出错而放弃，否则出错会被当作没有交易。
-    - 目标市场非空，逐一有窗口，且至少一次决策时撮合有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
+    - 目标市场非空，逐一有窗口，且至少一次决策时规则可用、撮合有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
       须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
-    - 每个目标市场的撮合规则都有来源，变更事件与撮合所用的是同一份。取早端还是晚端记在 rules 中，单独一端只是敏感性情景。
+    - 每个目标市场的撮合规则都有来源，变更事件与撮合所用的是同一份。在名单内不等于有规则，逐次决策的可用与否另见 rule_coverage。取早端还是晚端记在 rules 中，单独一端只是敏感性情景。
     - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
       撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
@@ -270,14 +298,14 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 没有终结")
         if max([t["at_ns"], *(r["occurred_at_ns"] for r in got)]) >= windows[market]["end_ns"]:
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
-    if empty := sorted(m for m in targets if not any(_effective(*row[2:]) for row in record["coverage"][m])):
-        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期且获认证的可用盘口：{', '.join(empty)}")
+    if empty := sorted(m for m in targets if not _joint(record, {m}, total)["joint"]):
+        raise Unverified(f"目标市场没有一次决策规则可用、既可撮合、策略又看得到未过期且获认证的可用盘口：{', '.join(empty)}")
     if joint and not _joint(record, targets, total)["joint"]:
         raise Unverified("没有一次决策时各目标市场同时有效")
 
 
 def joint_coverage(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict:
-    """各目标在同一次决策时都有效（撮合可用、策略看得到、未过期且事后获认证）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
+    """各目标在同一次决策时都有效（规则可用、盘口可供撮合、策略看得到、未过期且事后获认证）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
     return _joint(record, set(targets), _intact(result, record))
 
 
@@ -292,10 +320,14 @@ def valid_runs(result: ReplayResult, record: Mapping, targets: Iterable[str]) ->
 def _joint(record: Mapping, targets: set[str], total: int) -> dict:
     if not targets or not targets <= record["coverage"].keys():
         raise Unverified("目标市场为空或没有覆盖记录")
-    lost = Counter()  # 差分：每个序号上无效的目标数
+    lost = Counter()  # 差分：每个序号上无效的项数，为零才是各目标都有效
     for m in targets:
         for a, b, *row in record["coverage"][m]:
             if not _effective(*row):
+                lost[a] += 1
+                lost[b] -= 1
+        for a, b, reason in record["rule_coverage"][m]:  # 与盘口重叠的各计一次，只用来判断是否为零
+            if reason is not None:
                 lost[a] += 1
                 lost[b] -= 1
     runs, bad, start = [], 0, 0
