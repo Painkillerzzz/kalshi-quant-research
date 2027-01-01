@@ -80,7 +80,9 @@ class Tape:
         return self.frame(t, snapshot(seq, m, sid, yes), conn)
 
     def delta(self, t, seq, m, conn="c1", sid=1, d="1.00"):
-        return self.frame(t, delta(seq, m, sid, d), conn)
+        body = delta(seq, m, sid, d)
+        body["msg"]["ts_ms"] = int(t * 1000)  # 及时送达
+        return self.frame(t, body, conn)
 
 
 def snapshot(seq, m, sid=1, yes=(("0.4000", "10.00"),)):
