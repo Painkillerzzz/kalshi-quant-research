@@ -100,6 +100,12 @@ class Recorder:
         self._since_seal = 0
         self._command = 0
         self._recovered = False
+        self._connected = False
+
+    def covers(self, market: str) -> bool:
+        """此刻连接在，且该市场有可信的盘口或已经收盘。"""
+        m = self.state.markets.get(market)
+        return self._connected and m is not None and (m.closed or m.book is not None)
 
     def _record(self, kind: str, connection: str, **extra) -> None:
         rec = self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
@@ -157,7 +163,7 @@ class Recorder:
         connection = str(uuid.uuid4())
         params = {"channels": ["orderbook_delta"], "market_tickers": self.markets, "use_yes_price": True}
         self._record("ws_open", connection, subscription=params, subscription_id=self.subscription_id, book_command_id=self._command + 1)
-        reason = "cancelled"
+        reason, self._connected = "cancelled", True
         try:
             await self._pump(ws, connection, params)
         except ConnectionClosed as e:
@@ -167,6 +173,7 @@ class Recorder:
             reason = str(e)
             return e  # 不向外抛，连接按正常方式关闭
         finally:
+            self._connected = False
             if not self.store.failed:
                 self._record("ws_close", connection, reason=reason)
                 self.store.flush()

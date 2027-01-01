@@ -136,6 +136,7 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 |---|---|---|
 | `capture_interrupted` / `capture_resumed` | 一路连续 5 次未恢复；之后恢复 | 持续不恢复时查网络 |
 | `capture_stopped` | 一路停采，其余继续；默认 5 分钟后重试 | 按 `reason` 处理。401、403 先查密钥是否被撤销、时钟是否准确 |
+| `coverage_lost` / `coverage_restored` | 某些市场的全部冗余连接同时没有盘口 1 秒以上（刚开始录的市场宽限 20 秒）；之后恢复，附时长 | 其间是真实缺口，同样写入段内。冗余两路常一起断开，说明原因在本机或网络：查磁盘、处理器与网络。只断一路不提示 |
 | `discovery_failed` / `discovery_recovered` | 目录查询失败（每 10 分钟至多提示一次）；之后恢复 | 现有各路录到原定收盘。持续出现时查网络；期间不会接上新合约 |
 | `write_backlogged` / `write_caught_up` | 最早一条未落盘的记录等了 5 秒以上；之后降到 1 秒以内 | 接收照常。未落盘的部分在进程中断时会丢失，因此先查磁盘占用，不要强杀进程；正常停止会等全部落盘 |
 | `receive_paused` / `receive_continued` | 待写内容达到 `pending_mb`，暂停读取；之后恢复 | 其间到达的行情收到时刻偏晚，停得久连接会断开。立即处理磁盘 |

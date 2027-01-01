@@ -522,6 +522,44 @@ def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
     assert 2 <= len(pages) <= 2 + steps.lasted / 0.4
 
 
+def test_losing_every_copy_is_reported_and_losing_one_is_not(tmp_path, keys, monkeypatch, capsys):
+    """一路断开有另一路顶着，不提示；两路同时断开是真实缺口，起止都告警并写入段内。"""
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod, "UNCOVERED_S", 0.1)
+    monkeypatch.setattr(mod, "COVER_TICK_S", 0.01)
+    ex, blocked, sockets = Exchange(), [], []
+    quotes = ex.quotes
+
+    async def kept(ws):
+        sockets.append(ws)
+        await quotes(ws)
+
+    ex.quotes = kept
+    ex.refuse = lambda n: 503 if blocked else None
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    covering = lambda live: [r.covers("SYNB-1-T") for r in live._recorders.values()]  # noqa: E731
+
+    async def steps(live):
+        await until(lambda: covering(live) == [True, True])
+        blocked.append(1)
+        await sockets[0].close()
+        await until(lambda: sorted(covering(live)) == [False, True])
+        await asyncio.sleep(0.3)
+        assert "coverage_lost" not in (told := [x["alert"] for x in notices(capsys)]), told
+        await sockets[1].close()
+        await until(lambda: "coverage_lost" in events)
+        blocked.clear()
+        await until(lambda: "coverage_restored" in events)
+
+    events, append = [], SegmentStore.append
+    monkeypatch.setattr(SegmentStore, "append", lambda s, r: (events.append(r.get("event")), append(s, r))[1])
+    root = live_run(tmp_path, keys, ex, steps)
+    assert [x["alert"] for x in notices(capsys) if x["alert"].startswith("coverage")] == ["coverage_lost", "coverage_restored"]
+    lost, back = [r for r in SegmentReader(root).records() if r["kind"] == "storage_event"]
+    assert lost["markets"] == back["markets"] == ["SYNB-1-T"] and back["lasted_ms"] >= 100
+
+
 def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, keys, capsys):
     ex = Exchange()
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))

@@ -86,6 +86,9 @@ TERMS_EVERY_S = 600.0  # 同一系列仅因定义字段变化而留存目录页�
 DISCOVERY_REMIND_S = 600
 RESUME_BYTES = 256 * 10**6  # 有这么多空间才尝试恢复，避免刚恢复又写满。只是重试条件，是否写满由错误码判定
 RETRY_FULL_S = 30.0
+COVER_TICK_S = 0.25
+UNCOVERED_S = 1.0  # 一个市场的各路同时失去盘口超过此值即告警
+FIRST_COVER_S = 20.0  # 刚开始录的市场，首次取得盘口的宽限
 
 
 class Live:
@@ -100,6 +103,7 @@ class Live:
         self.lanes: dict[str, tuple[str, list[str], asyncio.Task]] = {}  # 标识 → (系列, 市场, 任务)
         self._resting: dict[str, float] = {}
         self._spot: list[str] = []
+        self._wanted: dict[str, set[str]] = {}  # 系列 → 此刻应录的市场
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
         self._reminded = float("-inf")
@@ -115,7 +119,9 @@ class Live:
         """一直运行到被取消，或写盘失败、权限失效等无法继续的错误。单路停采只提示，过一段时间重试。"""
         self._fatal = asyncio.get_running_loop().create_future()
         spot = asyncio.create_task(self._vital(spot_check(self.store, self.public, self._spot, interval_s=self.config.spot_interval_s)))
-        watch = [asyncio.create_task(self._vital(self.store.watch()))] if isinstance(self.store, BackgroundStore) else []
+        watch = [asyncio.create_task(self._vital(self._cover()))]
+        if isinstance(self.store, BackgroundStore):
+            watch.append(asyncio.create_task(self._vital(self.store.watch())))
         try:
             n = 0
             while rounds is None or n < rounds:
@@ -159,6 +165,30 @@ class Live:
         elif time.monotonic() - self._reminded >= REMIND_S:
             self._reminded = time.monotonic()
             _notice("disk_low", "", f"磁盘剩余 {free:.1f} GB，低于提醒线 {self.config.min_free_gb:g} GB，请清理；录制仍在继续")
+
+    async def _cover(self) -> None:
+        """逐个市场看是否至少有一路正在提供可信盘口。全部同时断开时告警并写入段内，恢复时给出时长；只断一路不是缺口，照常重连。"""
+        now = time.monotonic
+        since: dict[str, float] = {}  # 市场 → 失去全部盘口的时刻
+        lost: set[str] = set()  # 已告警的
+        held: set[str] = set()  # 曾经有过盘口的
+        while True:
+            await asyncio.sleep(COVER_TICK_S)
+            wanted = {m for ms in self._wanted.values() for m in ms}
+            covered = {m for m in wanted if any(r.covers(m) for r in self._recorders.values())}
+            if back := sorted(covered & lost):
+                lasted = max(now() - since[m] for m in back)
+                self._coverage("coverage_restored", back, f"已恢复，各路同时中断约 {lasted:.1f} 秒", lasted_ms=round(lasted * 1000))
+            held = held & wanted | covered
+            lost &= wanted - covered
+            since = {m: since.get(m, now()) for m in wanted - covered}
+            if fresh := sorted(m for m, at in since.items() if m not in lost and now() - at >= (UNCOVERED_S if m in held else FIRST_COVER_S)):
+                lost |= set(fresh)
+                self._coverage("coverage_lost", fresh, "各路都没有盘口，正在形成缺口；自动重连")
+
+    def _coverage(self, event: str, markets: list[str], reason: str, **detail) -> None:
+        self.store.append({"kind": "storage_event", "source": "recorder", "event": event, "markets": markets, **detail, "received_at_ns": time.time_ns()})
+        _notice(event, "", f"{reason}：{', '.join(markets[:5])}{f' 等 {len(markets)} 个市场' if len(markets) > 5 else ''}")
 
     async def _vital(self, work) -> None:
         try:
@@ -218,7 +248,7 @@ class Live:
 
     async def _reconcile(self, series: str, wanted: dict[str, list[str]]) -> None:
         now = asyncio.get_running_loop().time
-        active = {m for markets in wanted.values() for m in markets}
+        self._wanted[series] = active = {m for markets in wanted.values() for m in markets}
         for name, (owner, markets, task) in list(self.lanes.items()):
             if task.done():
                 del self.lanes[name]
