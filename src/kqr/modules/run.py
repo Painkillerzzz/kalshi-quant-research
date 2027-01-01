@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from functools import cache, cached_property
+from types import NoneType
 
+from kqr.book.types import TradeCoverage
 from kqr.modules.graph import INPUT, Leaf, Plan, RunSpec, bind
 from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Received, Result, Subject, _need, check_payload, check_snapshot, digest, inherited, request_of
 from kqr.replay.api import Clock
@@ -59,7 +61,7 @@ class _Watched:
             _need(self._exploratory, "没有可见时间证据的内容只能用于探索")
             self.unproven = True
         a = self._state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
-        self._answer(entity[1], list(entity), a)
+        self._answer(entity[1], list(entity), a, {}, max_age_ns=max_age_ns, min_tier=min_tier)
         return a
 
     def trades(self, market, *, since_ns=None):
@@ -70,11 +72,14 @@ class _Watched:
 
     def trade_coverage(self, market):
         a = self._state.trade_coverage(market)
-        self._answer("trades", ["trade_coverage", market], a, value=a.value)  # 迟到的争议会缩短时段而主证据不变，所以连同取值一起记
+        self._answer("trades", ["trade_coverage", market], a, {"value": TradeCoverage})  # 迟到的争议会缩短时段而主证据不变，所以连同取值一起记
         return a
 
-    def _answer(self, kind: str, query: list, a, **more) -> None:
-        rest = {"available_at_ns": a.available_at_ns, "detail": a.detail, "related_evidence": a.related_evidence} | more
+    def _answer(self, kind: str, query: list, a, more: dict[str, type], **asked) -> None:
+        """公开协议只承诺 value、reason、evidence_id、related_evidence。其余没有给出或类型不符的列入 unknown，不补值，也不让节点出错。"""
+        wanted = {"available_at_ns": int, "detail": str} | more
+        given = {k: getattr(a, k) for k, t in wanted.items() if isinstance(getattr(a, k, ...), (t, NoneType))}
+        rest = {**asked, "related_evidence": a.related_evidence, **given, "unknown": tuple(sorted(wanted.keys() - given.keys()))}
         self._note(kind, [query, a.evidence_id, a.reason, rest], (a.evidence_id, *a.related_evidence))
 
     def _note(self, kind: str, row: list, ids) -> None:
