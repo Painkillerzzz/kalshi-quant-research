@@ -54,7 +54,7 @@ CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只�
 
 @pytest.mark.parametrize("state", CASES)
 def test_every_group_must_actually_run(tmp_path, state):
-    """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的收集并运行五组。"""
+    """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的收集并运行每一组。"""
     (tmp_path / "tests").mkdir()
     for g in GROUPS:
         (tmp_path / g).write_text("def test_a(): pass\ndef test_b(): pass\n")
@@ -71,4 +71,4 @@ def test_every_group_must_actually_run(tmp_path, state):
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *GROUPS, *extra], cwd=tmp_path, capture_output=True, timeout=60)
     r = subprocess.run([sys.executable, str(SCRIPT.with_name("ml_report.py")), str(report), *NAMES], capture_output=True, text=True, timeout=30)
     assert r.returncode == CASES[state], r.stderr
-    assert r.returncode == 0 or ("new" if extra else "torch") in r.stderr
+    assert r.returncode == 0 or ("new" if extra else NAMES[-1]) in r.stderr
