@@ -33,7 +33,7 @@ def market(n, final="100.00", target="100.00", result="yes", fixed=False, **kw):
     goal = target if fixed else f"the simple average of the sixty seconds of BRTI before {phrase(end - QUARTER)}"
     event = f"{datetime.fromtimestamp(end, ZoneInfo('America/New_York')):KXBTC15M-%y%b%d%H%M}".upper()
     return {"ticker": f"{event}-00", "event_ticker": event, "open_time": iso(end - QUARTER), "close_time": iso(end), "settlement_ts": iso(end + 5), "status": "finalized", "result": result,
-            "floor_strike": json.loads(target), "expiration_value": final, "strike_type": "greater_or_equal", "market_type": "binary", "notional_value_dollars": "1.0000", "settlement_bounds_type": "default",
+            "floor_strike": json.loads(target), "expiration_value": final, "strike_type": "greater_or_equal", "market_type": "binary", "notional_value_dollars": "1.0000", "settlement_value_dollars": "1.0000" if result == "yes" else "0.0000", "settlement_bounds_type": "default",
             "rules_primary": f"If the simple average of the sixty seconds of BRTI before {phrase(end)} is at least {goal}, then Yes.", "rules_secondary": "", **kw}  # fmt: skip
 
 
@@ -133,6 +133,25 @@ def test_ordinary_progress_and_repeated_pages_are_not_disagreements(check):
     early = {"rows": [market(1, "", result="", status="active", settlement_ts=None), market(9)], **NEW}
     code, out, _ = check(market(1), market(2), more=[early, {"rows": [market(1), market(2)], "run": "again", "asked": FIRST + 85000}])
     assert code == 0 and out["outside_run"] == {"observed": 2, "final": 2, "missing": 0, "moved": 0, "changed": 0, "unreadable": 0}
+
+
+@pytest.mark.parametrize(("result", "final", "paid", "kind", "code"), [
+    ("yes", "100.01", "1.0000", "matches", 0), ("yes", "100.01", "1", "matches", 0), ("no", "99.99", "0.00", "matches", 0),
+    ("yes", "100.01", "0.0000", "contradictions", 3), ("no", "99.99", "1.0000", "contradictions", 3), ("yes", "100.01", "0.5000", "contradictions", 3),
+    ("yes", "100.01", None, "missing", 0), ("no", "99.99", "", "missing", 0),
+    ("yes", "100.01", "1e0", "unreadable", 3), ("yes", "100.01", "abc", "unreadable", 3),
+])  # fmt: skip
+def test_the_published_payout_is_checked_against_the_result(check, result, final, paid, kind, code):
+    """公布值、方向与时刻都相符，支付仍可能相反。没有提供与明确矛盾分开计。"""
+    got, out, _ = check(market(1, final, result=result, settlement_value_dollars=paid))
+    g = out["fingerprints"][check.prints[0]]
+    assert got == code and g["contradictions"] == 0 and {k: v for k, v in g.items() if k.startswith("payout_") and v} == {f"payout_{kind}": 1}
+
+
+@pytest.mark.parametrize(("paid", "changed"), [("0.0000", 1), ("1.00", 0), (None, 0)])
+def test_another_page_with_another_payout_is_a_disagreement(check, paid, changed):
+    code, out, _ = check(market(1), more=[{"rows": [market(1, settlement_value_dollars=paid)], **NEW}])
+    assert (code, out["outside_run"]["changed"]) == (3 if changed else 0, changed)
 
 
 @pytest.mark.parametrize("row", [market(1, ""), market(1, result="void")])

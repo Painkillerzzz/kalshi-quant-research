@@ -10,8 +10,8 @@
 
 只统计一次采集：范围终点之后才开始、走到底的各次中最晚的那次（run），且只读它最终有效的页（pages_sha256 为各页引用的摘要）。其他页的观察另列 outside_run，不计入各指纹：observed 为其中见到的范围内合约，final 为已有终态的；missing 为这次采集没有的，moved 为是否在范围内两边说法不一的，changed 为两边终态内容不同的，unreadable 为读不出的页或所属系列不明的行。同一合约从在售到终态的正常推进、重复翻页都不算不一致。走到底只说明开始时已存在的市场至少见到一次，不证明全集无漏。
 登记按环境、系列、指纹、条款摘要四项核对。结算源与条款取参考目录中最近的一份，说明的是采集当时，不证明合约上市时的版本。
-contradictions 为结果与公布值相反的合约；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
-退出码：0 有这样一次采集，其他页没有与它不一致的观察（outside_run 的后四项为零），范围内每份合约都有登记、都取用了、结果都是 YES 或 NO 且没有相反的，每个指纹都有可核对的合约；3 其中任一不满足；1 输入不可用。
+contradictions 为结果与公布值相反的合约；payout_matches、payout_contradictions、payout_missing、payout_unreadable 为公布的每份支付（YES 应为 1 美元，NO 应为 0）相符、相反、没有提供、不是合规定点文本的份数，只核对公布字段，不证明账户到账；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
+退出码：0 有这样一次采集，其他页没有与它不一致的观察（outside_run 的后四项为零），范围内每份合约都有登记、都取用了、结果都是 YES 或 NO，且结果与支付都没有相反或读不出的（支付没有提供的只计数），每个指纹都有可核对的合约；3 其中任一不满足；1 输入不可用。
 """
 
 import argparse
@@ -65,8 +65,8 @@ def fingerprints(records, series: dict) -> dict[str, set[str]]:
     return out
 
 
-def observed(records, first: int, last: int) -> tuple[dict[str, tuple[set, set]], int]:
-    """合约代码 →（是否在范围内的各种说法, 各种终态内容），以及读不出的页与系列不明的行数。收盘时刻读不出的，说法为 None。"""
+def observed(records, first: int, last: int) -> tuple[dict[str, tuple[set, set, set]], int]:
+    """合约代码 →（是否在范围内的各种说法, 各种终态内容, 各种公布的支付），以及读不出的页与系列不明的行数。收盘时刻读不出的，说法为 None；支付没有提供的不列。"""
     out, unreadable = {}, 0
     for rec in records:
         try:
@@ -79,12 +79,23 @@ def observed(records, first: int, last: int) -> tuple[dict[str, tuple[set, set]]
             if not all(ours):
                 unreadable += any(ours)
                 continue
-            inside, finals = out.setdefault(row["ticker"], (set(), set()))
+            inside, finals, paid = out.setdefault(row["ticker"], (set(), set(), set()))
             closes = second(row.get("close_time"))
             inside.add(None if closes is None else first < closes <= last)
             if row.get("result") and row.get("status") == "finalized":
                 finals.add((second(row.get("open_time")), closes, number(row.get("floor_strike")), number(row.get("expiration_value")), str(row["result"]), instant(row.get("settlement_ts"))))
+                if row.get("settlement_value_dollars") not in (None, ""):
+                    paid.add(number(row["settlement_value_dollars"]))
     return out, unreadable
+
+
+def payout(result: str, published: set[str]) -> str:
+    """公布的支付与结果是否相符。只认定点文本；前后几页说法不一时，有一份相反即为相反。"""
+    if not published:
+        return "payout_missing"
+    if not all(FIXED.fullmatch(v) for v in published):
+        return "payout_unreadable"
+    return "payout_matches" if {Decimal(v) for v in published} == {Decimal(result == "yes")} else "payout_contradictions"
 
 
 def compare(chain: dict, other: dict, unreadable: int) -> dict:
@@ -92,7 +103,7 @@ def compare(chain: dict, other: dict, unreadable: int) -> dict:
     near = {t: v for t, v in other.items() if v[0] != {False} or t in chain and chain[t][0] != {False}}
     return {
         "observed": len(near), "final": sum(bool(v[1]) for v in near.values()), "missing": sum(t not in chain for t in near),
-        "moved": sum(t in chain and chain[t][0] != v[0] for t, v in near.items()), "changed": sum(bool(t in chain and v[1] and chain[t][1] and v[1] != chain[t][1]) for t, v in near.items()), "unreadable": unreadable,
+        "moved": sum(t in chain and chain[t][0] != v[0] for t, v in near.items()), "changed": sum(t in chain and any(mine and theirs and mine != theirs for mine, theirs in zip(chain[t][1:], v[1:])) for t, v in near.items()), "unreadable": unreadable,
     }  # fmt: skip
 
 
@@ -107,13 +118,16 @@ def summary(catalog_dir: Path, reference_dir: Path, first: int, last: int, appro
     chain = [r for r in reader.records() if r.get("raw_ref") in chosen]
     contracts, skipped = settled(chain, first, last)
     others = (r for r in reader.records() if r["kind"] == "rest_page" and r["path"] in SIDES and r["raw_ref"] not in chosen)
-    outside = compare(observed(chain, first, last)[0], *observed(others, first, last))
+    seen = observed(chain, first, last)[0]
+    outside = compare(seen, *observed(others, first, last))
     prints, groups, span = fingerprints(chain, series), defaultdict(Counter), {}
     for m in contracts:
         name = next(iter(prints[m.ticker])) if len(prints[m.ticker]) == 1 else "changed"
         g, (a, b) = groups[name], span.get(name, (m.close_s, m.close_s))
         span[name] = min(a, m.close_s), max(b, m.close_s)
         g["contracts"] += 1
+        if m.result in ("yes", "no"):
+            g[payout(m.result, seen[m.ticker][2])] += 1
         if m.result not in ("yes", "no"):
             g["other_results"] += 1
         elif not (FIXED.fullmatch(m.floor_strike_raw) and FIXED.fullmatch(m.expiration_value_raw)):
@@ -127,9 +141,9 @@ def summary(catalog_dir: Path, reference_dir: Path, first: int, last: int, appro
         "environment": environment, "series": SERIES, "from_s": first, "to_s": last, "inputs": version(reader), "reference": version(other), "terms": terms, "damaged_spans": len(reader.damaged_spans()) + len(other.damaged_spans()),
         "run": run and {"run_id": run, "began_at_ns": whole[run]["began_at_ns"], "pages": len(pages), "pages_sha256": digest(pages)}, "outside_run": outside,
         "contracts": len(contracts), "skipped": dict(sorted(skipped.items())), "unregistered": sum(g["contracts"] for f, g in groups.items() if f not in registered),
-        "fingerprints": {f: {"status": registered.get(f, "unregistered"), "first_close_s": span[f][0], "last_close_s": span[f][1], **{k: groups[f][k] for k in ("contracts", "compared", "contradictions", "equal_yes", "equal_no", "unpublished", "other_results")}} for f in sorted(groups)},
+        "fingerprints": {f: {"status": registered.get(f, "unregistered"), "first_close_s": span[f][0], "last_close_s": span[f][1], **{k: groups[f][k] for k in ("contracts", "compared", "contradictions", "equal_yes", "equal_no", "unpublished", "other_results", "payout_matches", "payout_contradictions", "payout_missing", "payout_unreadable")}} for f in sorted(groups)},
     }  # fmt: skip
-    clean = contracts and not (out["damaged_spans"] or skipped or any(outside[k] for k in ("missing", "moved", "changed", "unreadable")) or out["unregistered"]) and all(g["compared"] and not g["contradictions"] and not g["other_results"] for g in groups.values())
+    clean = contracts and not (out["damaged_spans"] or skipped or any(outside[k] for k in ("missing", "moved", "changed", "unreadable")) or out["unregistered"]) and all(g["compared"] and not any(g[k] for k in ("contradictions", "other_results", "payout_contradictions", "payout_unreadable")) for g in groups.values())
     return out, bool(clean)
 
 
