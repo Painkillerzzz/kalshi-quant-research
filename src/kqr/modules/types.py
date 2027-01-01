@@ -287,6 +287,10 @@ KINDS = {
 Payload = PredictionRequest | Distribution | Choice | Quantity | Scenarios | Target | Intents
 
 
+LOCAL = ("replay", "paper")  # 意图可以进入的委托环境，没有任何真实环境
+ORDERS = {"synthetic": ("synthetic", "replay"), "paper": LOCAL, "demo": LOCAL, "prod": LOCAL}  # 行情环境 → 允许的委托环境
+
+
 def check_payload(kind: str, payload: Payload, subject: Subject, *, orders: str | None = None) -> None:
     """载荷须是声明的类型，且说的正是这个对象。
 
@@ -311,7 +315,8 @@ def check_payload(kind: str, payload: Payload, subject: Subject, *, orders: str 
     elif isinstance(payload, Target):
         _need({t for t, _ in payload.positions} <= set(subject.tickers), "目标仓位含其他市场")
     elif isinstance(payload, Intents):
-        _need(orders is not None and all(i.environment == orders for i in payload.items), f"意图或撤单不属于宿主指定的委托环境 {orders}")
+        _need(orders in ORDERS[subject.environment], f"行情环境 {subject.environment} 的意图不能进入委托环境 {orders}")
+        _need(all(i.environment == orders for i in payload.items), f"意图或撤单不属于宿主指定的委托环境 {orders}")
         for i in payload.items:
             if isinstance(i, Intent):
                 event = subject.event_of(i.market.ticker)
@@ -534,12 +539,13 @@ class Received:
 
 
 MIXED = "mixed"
+ACCOUNT, UNTRACED = "account", "untraced"  # 读过账户；来源没有写明。这两种都不能获得外发许可
 
 
 def inherited(subject: Subject, upstream: Iterable[Received], spec: ModuleSpec, result: Result | None = None) -> dict:
     """宿主写信封时由上游与声明得出的字段，模块不能自报也不能去掉。
 
-    - 来源、请求与探索标记取并集。无效上游也算：失败的原因里可能带着它看过的内容。模块本身只能探索，或不能证明决策时已经冻结，也标为探索。
+    - 来源、请求与探索标记取并集。上游没有写明来源的记为 untraced，与写明的混在一起也不会被掩盖。无效上游也算：失败的原因里可能带着它看过的内容。模块本身只能探索，或不能证明决策时已经冻结，也标为探索。
     - 质量标记取全部有效上游与本模块的并集，按先后次序。
     - 分层只取同一对象的有效上游。取值不一致时记为 mixed，不挑其中一个；本模块自己给出的优先。
     """
@@ -552,7 +558,7 @@ def inherited(subject: Subject, upstream: Iterable[Received], spec: ModuleSpec, 
                 strata[k] = v if strata.get(k, v) == v else MIXED
     union = lambda groups: tuple(sorted({x for g in groups for x in g}))  # noqa: E731
     return {
-        "sources": union(e.sources for e in every),
+        "sources": union(e.sources or (UNTRACED,) for e in every),
         "requests": union(e.requests for e in every),
         "exploratory": any(e.exploratory for e in every) or spec.exploratory or not spec.frozen_by(subject.decision_time_ns),
         "strata": strata | dict(result.strata if result else {}),

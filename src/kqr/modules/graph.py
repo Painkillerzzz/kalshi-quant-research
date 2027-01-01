@@ -17,12 +17,10 @@ from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.strict import strict
 from kqr.models.interface import PredictionRequest
-from kqr.modules.types import CAPABILITIES, KINDS, MODES, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze
+from kqr.modules.types import ACCOUNT, CAPABILITIES, KINDS, MODES, ORDERS, UNTRACED, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze
 
 MAX_NODES = 256  # 展开后的节点上限，防止嵌套成指数增长
 INPUT = "input:"
-LOCAL = ("replay", "paper")  # 意图可以进入的委托环境，没有任何真实环境
-ORDERS = {"synthetic": ("synthetic", "replay"), "paper": LOCAL, "demo": LOCAL, "prod": LOCAL}  # 行情环境 → 允许的委托环境
 ENTRIES = ("module", "strategy")  # strategy 表示可作回放入口，输出须为 intents
 
 
@@ -164,7 +162,8 @@ class Group:
     """一个复合模块实例。它的时限与用量上限由其下全部节点共用。"""
 
     path: str
-    module: str  # 标识与版本，例如 pair@1
+    module: str
+    version: str  # 与标识分开保存：拼成一段文字时，a@b 的 c 版与 a 的 b@c 版无法区分
     timeout_ns: int | None
     limits: Amount
 
@@ -293,7 +292,7 @@ def _expand(spec: GraphSpec, registry: Registry, prefix: str, inputs: Mapping[st
             _need(mapped.setdefault(name, e[3]) == e[3], f"{path} 的对象 {name} 同时接到了不同对象")
         _need(set(mapped) == set(inner.scopes), f"{path} 有对象无法由输入确定: {sorted(set(inner.scopes) - set(mapped))}")
         ends = {INPUT + link.port: e for link, e in found}
-        return _expand(inner, registry, path + "/", ends, mapped, (*groups, Group(path, f"{node.module}@{node.version}", node.timeout_ns, node.limits)), (*stack, key), leaves)
+        return _expand(inner, registry, path + "/", ends, mapped, (*groups, Group(path, node.module, node.version, node.timeout_ns, node.limits)), (*stack, key), leaves)
 
     result = end(spec.output, "输出")
     _need(set(nodes) <= set(done), f"有节点没有用到: {sorted(prefix + n for n in set(nodes) - set(done))}")
@@ -329,6 +328,7 @@ class Permissions:
     def __post_init__(self):
         freeze(self, "egress")
         _need(set(self.capabilities) <= set(CAPABILITIES), "未知的能力")
+        _need(not {ACCOUNT, UNTRACED} & {s for v in self.egress.values() for s in v}, "账户信息与来源不明的内容不得外发")
         _need(self.order_environment is None or self.order_environment in {x for v in ORDERS.values() for x in v}, f"不接受委托环境 {self.order_environment}")
 
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 
 from kqr.modules.graph import INPUT, Leaf, Plan, RunSpec, bind
-from kqr.modules.types import ABSTAINED, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, Amount, Context, Envelope, Halt, PredictionRequest, Received, Result, Subject, _need, check_payload, digest, inherited
+from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Halt, PredictionRequest, Received, Result, Subject, _need, check_payload, digest, inherited
 from kqr.replay.api import Clock
 from kqr.replay.engine import source_sha256
 
@@ -101,6 +101,7 @@ class Session:
             _need(self._modules[n.path].spec == n.spec, f"{n.path} 的声明与编译时不同")
         self._stateful = any(n.spec.state_version for n in plan.nodes)
         self._states: dict[str, str] = {}
+        self._origins: dict[str, tuple[tuple[str, ...], bool]] = {}  # 有状态节点历次依据过的来源与探索标记。状态里可能留着旧内容，所以只增不减
         self._last_ns: int | None = None
         if checkpoint is not None:
             self._restore(checkpoint)
@@ -110,12 +111,14 @@ class Session:
     def checkpoint(self) -> dict:
         held = [n.path for n in self.plan.nodes if n.spec.state_version == INSTANCE]
         _need(not held, f"状态在对象内部，不能导出检查点: {held}")
-        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states)}
+        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states),
+                "origins": {k: [list(s), x] for k, (s, x) in self._origins.items()}}  # fmt: skip
 
     def _restore(self, saved: Mapping) -> None:
         mine = self.checkpoint()
         _need(set(saved) == set(mine) and all(saved[k] == mine[k] for k in ("schema", "plan_sha256", "run_id", "code")), "检查点不属于这张图、这份代码或这次运行")
         self._states, self._last_ns = dict(saved["states"]), saved["decision_time_ns"]
+        self._origins = {k: (tuple(s), x) for k, (s, x) in saved["origins"].items()}
 
     # 执行
 
@@ -164,7 +167,7 @@ class _Step:
         start = self.cursor if self.s._now is None else max(self.cursor, self.s._now())
         inputs, subject = self.upstream(leaf), self.run.subjects[leaf.scope]
         above, deadline = self.deadlines(leaf, start)
-        row = {"path": leaf.path, "scope": leaf.scope, "module": f"{leaf.spec.module_id}@{leaf.spec.version}", "deadline_ns": deadline, "seed": self.seed(leaf, subject),
+        row = {"path": leaf.path, "scope": leaf.scope, "module": [leaf.spec.module_id, leaf.spec.version], "deadline_ns": deadline, "seed": self.seed(leaf, subject),
                "upstream": [[p, r.source, r.envelope.sha256] for p, got in inputs.items() for r in got], "shared_from": None, "reserved": None, "reads": []}  # fmt: skip
         write = lambda status, reason: self.envelope(leaf, inputs, subject, status, reason, start, start)  # noqa: E731
         key = self.key(leaf, inputs, subject, above, row["seed"])
@@ -198,7 +201,7 @@ class _Step:
             if "external" not in self.run.permissions.capabilities:
                 return DENIED, "external_disabled"
             allowed = self.run.permissions.egress.get(leaf.spec.provider, ())
-            if extra := sorted(_sources(inputs) - set(allowed)):
+            if extra := sorted((_sources(inputs) | set(self.kept(leaf)[0])) - set(allowed)):
                 return DENIED, f"egress:{leaf.spec.provider}:{','.join(extra)}"
         return None
 
@@ -231,7 +234,13 @@ class _Step:
             status, reason, finish = EXPIRED, "deadline", deadline
         if result.state is not None and status in (OK, ABSTAINED):
             self.s._states[leaf.path] = result.state
-        return self.envelope(leaf, inputs, subject, status, reason, start, finish, result, watched, account)
+        e = self.envelope(leaf, inputs, subject, status, reason, start, finish, result, watched, account)
+        if spec.state_version:  # 失败或过期也记：对象内部的状态可能已经改变
+            self.s._origins[leaf.path] = e.sources, e.exploratory
+        return e
+
+    def kept(self, leaf: Leaf) -> tuple[tuple[str, ...], bool]:
+        return self.s._origins.get(leaf.path, ((), False))
 
     def judge(self, leaf: Leaf, inputs, subject: Subject, result: Result, watched) -> tuple[str, str | None]:
         if result.status == ERROR:
@@ -256,8 +265,10 @@ class _Step:
         if ok and not evidence:  # 没有逐条引用时，依据就是全部有效上游与读过的内容
             evidence = {e for got in inputs.values() for r in got if r.envelope.ok for e in r.envelope.evidence_ids} | (watched.evidence if watched else set())
         carried = inherited(subject, [r for got in inputs.values() for r in got], leaf.spec, result)
-        carried["sources"] = tuple(sorted({*carried["sources"], *(watched.sources if watched else ()), *(("account",) if account is not None else ())}))
-        carried["exploratory"] |= bool(watched and watched.unproven)
+        kept, unproven = self.kept(leaf)
+        found = {*carried["sources"], *kept, *(watched.sources if watched else ()), *((ACCOUNT,) if account is not None else ())}
+        carried["sources"] = tuple(sorted(found or {f"module:{leaf.spec.module_id}"}))  # 什么都没有读的节点，来源就是它自己
+        carried["exploratory"] |= unproven or bool(watched and watched.unproven)
         if ok and isinstance(result.payload, PredictionRequest):  # 改写出的请求另算一个，原请求仍留在依据里
             carried["requests"] = tuple(sorted({*carried["requests"], result.payload.digest()}))
             carried["exploratory"] |= result.payload.exploratory
@@ -298,7 +309,7 @@ class _Step:
 
 def _sources(inputs) -> set[str]:
     """含无效上游的来源：失败的原因里也可能带着它看过的内容。"""
-    return {s for got in inputs.values() for r in got for s in r.envelope.sources}
+    return {s for got in inputs.values() for r in got for s in r.envelope.sources or (UNTRACED,)}
 
 
 def _account_digest(account) -> str | None:

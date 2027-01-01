@@ -281,6 +281,85 @@ def test_失败的上游也带着来源():
     assert out.envelopes["bad"].status == "error" and calls == [] and out.output.status == "denied"
 
 
+def outbound(source_act, *, caps, **node):
+    """没有输入的本地节点 src 经聚合接到外发节点 e；本地支路 m 与它并行。"""
+    calls = []
+    r = registry(
+        src=lambda p: Named("src", source_act, inputs=(), capabilities=caps, **node),
+        send=lambda p: Named("send", lambda i, c: calls.append(c) or half(i, c), inputs=(Port("p", "distribution", many=True, tolerant=True),), **EXTERNAL),
+    )
+    return calls, r
+
+
+class Named(Probe):
+    def __init__(self, name, act, **kw):
+        super().__init__({}, act, [], **kw)
+        self.spec = replace(self.spec, module_id=name)
+
+
+@pytest.mark.parametrize("via", ("直接", "经聚合", "经失败原因"))
+@pytest.mark.parametrize("caps, source", ((("account_view",), "account"), (("visible_state",), "visible:book")))
+def test_没有输入的本地节点读过的内容不能转交外发(via, caps, source):
+    def look(inputs, ctx):
+        seen = ctx.account if caps == ("account_view",) else ctx.visible.as_of(("synthetic", "book", "A-1"), max_age_ns=None)
+        if via == "经失败原因":
+            raise ValueError(str(seen))
+        return Result.ok(dist(ctx.subject, 0.25))
+
+    calls, r = outbound(look, caps=caps)
+    src = NodeSpec("s", "src", "1", {}, ())
+    middle = (mean("q", "s"),) if via == "经聚合" else ()
+    send = NodeSpec("e", "send", "1", {}, (Link("p", "q" if middle else "s"), Link("p", "x")), min_valid={"p": 1})
+    out, _ = execute(graph(src, *middle, leaf("x", 0.4), send, mean("m", "x", "e")), run_spec(permissions=Permissions(("external", *caps), {"acme": ("syn",)})), r=r, visible=State(), account={"cash": 1})
+    assert calls == [] and (out.envelopes["e"].status, out.envelopes["e"].reason) == ("denied", f"egress:acme:{source}")
+    assert p_yes(out.output) == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize("source", ("account", "untraced"))
+def test_账户与来源不明的内容不能获得外发许可(source):
+    with pytest.raises(ValueError, match="不得外发"):
+        Permissions(("external",), {"acme": ("syn", source)})
+
+
+def test_没有写明来源的输入不能外发_与写明的混在一起也一样():
+    ext = {"inputs": (Port("p", "distribution"),), **EXTERNAL}
+    s = subject()
+    two = (GraphInput("request", "features"), GraphInput("other", "features"))
+    spec = graph(leaf("x", 0.4), leaf("y", 0.6, source="input:other"), mean("m", "x", "y"), probe("e", "m", port="p"), inputs=two)
+    bare = replace(given(request(value=2.0), s), sources=())
+    out, calls = execute(spec, run_spec(permissions=GRANT, inputs={"request": given(request(), s), "other": bare}), **ext)
+    assert calls == [] and (out.output.status, out.output.reason) == ("denied", "egress:acme:untraced")
+
+
+def test_没有读过任何内容的本地节点以自己为来源_须逐个许可():
+    calls, r = outbound(half, caps=())
+    spec = graph(NodeSpec("s", "src", "1", {}, ()), NodeSpec("e", "send", "1", {}, (Link("p", "s"),), min_valid={"p": 1}))
+    plain = run_spec(permissions=GRANT, inputs={})
+    spec = replace(spec, inputs=())
+    assert execute(spec, plain, r=r)[0].output.reason == "egress:acme:module:src" and calls == []
+    assert execute(spec, run_spec(permissions=Permissions(("external",), {"acme": ("module:src",)}), inputs={}), r=r)[0].output.ok and len(calls) == 1
+
+
+@pytest.mark.parametrize("version", ("1", "instance"))
+def test_状态里留着的旧来源也要核对_检查点恢复后仍在(version):
+    """第一个时刻读过盘口，第二个时刻不再读，只凭状态作答。"""
+    def once(inputs, ctx):
+        if ctx.clock.decision_index == 0:
+            ctx.visible.as_of(("synthetic", "book", "A-1"), max_age_ns=None)
+        return Result.ok(dist(ctx.subject, 0.25), state="seen" if version == "1" else None)
+
+    calls, r = outbound(once, caps=("visible_state",), state_version=version)
+    spec = replace(graph(NodeSpec("s", "src", "1", {}, ()), NodeSpec("e", "send", "1", {}, (Link("p", "s"),), min_valid={"p": 1})), inputs=())
+    grant = Permissions(("external", "visible_state"), {"acme": ("syn", "module:src")})
+    plan = compile_graph(spec, r)
+    session = Session(plan, "run")
+    session.execute(replace(at(0, permissions=grant), inputs={}), visible=State())
+    if version == "1":
+        session = Session(plan, "run", checkpoint=session.checkpoint())
+    out = session.execute(replace(at(1, permissions=grant), inputs={}), visible=State())
+    assert calls == [] and out.envelopes["s"].sources == ("visible:book",) and out.output.reason == "egress:acme:visible:book"
+
+
 # ---- 可见状态、账户 ----
 
 
