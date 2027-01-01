@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
-from kqr.core.canonical import loads
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
 from kqr.standard.continuity import Continuity, whole
@@ -40,6 +39,7 @@ class _NoRedirect(connect):
 _quiet = logging.getLogger("kqr.ws")
 _quiet.setLevel(logging.WARNING)
 
+TEND_S = 0.05  # 连续有帧到达时，隔多久检查一次期限、快照与重试
 MAX_RETRY_AFTER_S = 900.0
 NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断线都打扰
 
@@ -72,12 +72,11 @@ def _refused(e: InvalidStatus) -> tuple[_EndSession | None, float]:
     return _EndSession(f"handshake_{status}{hint}", stop=300 <= status < 400), 0.0
 
 
-def _listed(text: str, command: int | None) -> bool:
+def _listed(msg: object, command: int | None) -> bool:
     """是否为该 list_subscriptions 命令的回复：现有订阅的数组，或带整数错误码的错误。两者都排在此前发出的行情之后，形状不符的不算。"""
     try:
-        msg = loads(text)
         found, kind, body = msg["id"], msg["type"], msg["msg"]
-    except (ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         return False
     return whole(found) and found == command and (kind == "ok" and isinstance(body, list) or kind == "error" and isinstance(body, dict) and whole(body.get("code")))
 
@@ -107,7 +106,6 @@ class Recorder:
         self.records_per_segment, self.base_delay_s, self.max_delay_s = records_per_segment, base_delay_s, max_delay_s
         self.state = Continuity(markets, clock())
         self.degraded_retry_s = degraded_retry_s
-        self._since_seal = 0
         self._command = 0
         self._recovered = False
         self._connected = False
@@ -122,7 +120,6 @@ class Recorder:
     def _record(self, kind: str, connection: str, **extra) -> None:
         rec = self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
         self.state.feed({**rec, "raw_ref": f"live:{rec['ingest_seq']}"})
-        self._since_seal += 1
 
     def _backoff(self, failures: int) -> float:
         return min(self.max_delay_s, self.base_delay_s * 2 ** min(failures, 16)) * random.uniform(0.5, 1)
@@ -144,7 +141,7 @@ class Recorder:
             ended, wait_s = None, 0.0
             url, headers = self.client.websocket() if self.client else (self._loopback, None)
             try:
-                async with _NoRedirect(url, additional_headers=headers, logger=_quiet, proxy=None, max_size=32 * 2**20, open_timeout=10, close_timeout=self.close_timeout_s) as ws:
+                async with _NoRedirect(url, additional_headers=headers, logger=_quiet, proxy=None, compression=None, max_size=32 * 2**20, open_timeout=10, close_timeout=self.close_timeout_s) as ws:
                     ended = await self._session(ws)
             except ssl.SSLCertVerificationError:
                 ended = _EndSession("certificate_rejected", stop=True)
@@ -153,7 +150,6 @@ class Recorder:
             except (OSError, WebSocketException, TimeoutError):
                 pass  # 断线原因已记入 ws_close；建连失败时缺口本来就开着
             self.store.seal()
-            self._since_seal = 0
             failures = 0 if self._recovered else failures + 1
             protocol_failures = 0 if self._recovered else protocol_failures + (ended is not None)
             if ended and (ended.stop or protocol_failures >= self.max_protocol_failures):
@@ -227,17 +223,24 @@ class Recorder:
                 # 服务端的回复与行情同在一条有序的数据流里：读到这条命令的回复，即证明停读期间积下的都已读完。没有回复则停读一直未结束，到期再问
                 self._marker, marked = await self._send(ws, "list_subscriptions", {}), now()
             try:
-                raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
+                until = None
+                async with asyncio.timeout(self.flush_interval_s) as tick:  # 一次限时读多帧。到期只在等待下一帧时中断，已读出的帧不会丢
+                    while True:
+                        raw = await ws.recv()
+                        self._record("ws_frame", connection, raw=raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace"))
+                        self._answer(self.state.message, pending, connection)
+                        if self._paused is not None and _listed(self.state.message, self._marker):
+                            lasted, self._paused = now() - self._paused, None
+                            self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
+                            self.store.release(connection, resumed=True)
+                        if until is None:  # 首帧之后至多 TEND_S，其后不再有帧也一样；一直没有帧则等满刷盘间隔
+                            until = now() + TEND_S
+                            tick.reschedule(until)
+                        # 平稳时连续读，至多隔 TEND_S 做一次下面的检查；有事要办或须停读的立即去办
+                        if pending or not self._recovered or self._unsure or self.state.need_snapshot or self.state.need_reconnect or self.store.full or self.store.unsealed >= self.records_per_segment or now() >= until:
+                            break
             except TimeoutError:
                 pass
-            else:
-                text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
-                self._record("ws_frame", connection, raw=text)
-                self._answer(text, pending, connection)
-                if self._paused is not None and _listed(text, self._marker):
-                    lasted, self._paused = now() - self._paused, None
-                    self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
-                    self.store.release(connection, resumed=True)
             # 以下检查不依赖是否有帧到达：其他频道持续推送时同样生效
             if now() - flushed >= self.flush_interval_s:
                 self.store.flush(unless_within_s=self.flush_interval_s)
@@ -254,9 +257,8 @@ class Recorder:
                 self._unsure, self._listing = False, await self._send(ws, "list_subscriptions", {})
             if self.state.need_reconnect:
                 raise _EndSession("subscription_ended")
-            if self._since_seal >= self.records_per_segment:
+            if self.store.unsealed >= self.records_per_segment:
                 self.store.seal()
-                self._since_seal = 0
             if self.state.sid is None:
                 continue
             open_markets = {name: m for name, m in self.state.markets.items() if not m.closed}
@@ -294,16 +296,15 @@ class Recorder:
                     _notice("markets_degraded", self.subscription_id, f"{len(fresh)} 个市场没有快照，记为缺口，其余照常录制；继续重试：{', '.join(fresh)}")
                     missing = _Down(sorted({*fresh, *(missing.names if missing else [])}), missing.since if missing else now(), now() + self.degraded_retry_s)
 
-    def _answer(self, text: str, pending: dict, connection: str) -> None:
+    def _answer(self, msg: object, pending: dict, connection: str) -> None:
         """按命令 ID 关联确认与错误。没有 ID 的错误在盘口尚未确认时归给盘口。
 
         形状不合格的确认与错误同样要有结论。确认须带整数订阅标识，且各频道互不相同，不论确认先后；命令 ID 可以省略，给出（包括空值）则须是整数且与命令相符；
         不合格的不算确认，该频道照常等到期限。错误的命令 ID 不可读等于没有；错误码不可读时无从判断能否重试，按可重试处理，次数由连续协议失败上限约束。
         """
         try:
-            msg = loads(text)
             kind, body = msg["type"], msg.get("msg")
-        except (ValueError, KeyError, TypeError):
+        except (KeyError, TypeError, AttributeError):
             return
         if kind == "ok":
             return self._confirmed(msg, body, pending, connection)

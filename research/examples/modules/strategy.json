@@ -1,0 +1,304 @@
+[
+ {
+  "graph_id": "local_pair",
+  "version": "1",
+  "scopes": [
+   "event"
+  ],
+  "inputs": [
+   {
+    "name": "request",
+    "kind": "features",
+    "scope": null,
+    "unit": ""
+   }
+  ],
+  "nodes": [
+   {
+    "node_id": "table",
+    "module": "toy_logistic",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 1000000,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "sequence",
+    "module": "toy_recurrent",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 2000000,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "mean",
+    "module": "mean_probability",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "members",
+      "source": "table"
+     },
+     {
+      "port": "members",
+      "source": "sequence"
+     }
+    ],
+    "scope": null,
+    "min_valid": {
+     "members": 2
+    },
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   }
+  ],
+  "output": "mean",
+  "entry": "module"
+ },
+ {
+  "graph_id": "blend",
+  "version": "1",
+  "scopes": [
+   "event"
+  ],
+  "inputs": [
+   {
+    "name": "request",
+    "kind": "features",
+    "scope": null,
+    "unit": ""
+   }
+  ],
+  "nodes": [
+   {
+    "node_id": "local",
+    "module": "local_pair",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "llm",
+    "module": "sealed_model",
+    "version": "1",
+    "params": {
+     "prompt": "v1"
+    },
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": 40000000,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 1,
+     "tokens": 500,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "mean",
+    "module": "mean_probability",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "members",
+      "source": "local"
+     },
+     {
+      "port": "members",
+      "source": "llm"
+     }
+    ],
+    "scope": null,
+    "min_valid": {
+     "members": 1
+    },
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "filter",
+    "module": "margin_filter",
+    "version": "1",
+    "params": {
+     "min_margin": "0.1"
+    },
+    "links": [
+     {
+      "port": "p",
+      "source": "mean"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   }
+  ],
+  "output": "filter",
+  "entry": "module"
+ },
+ {
+  "graph_id": "blend_strategy",
+  "version": "1",
+  "scopes": [
+   "event"
+  ],
+  "inputs": [
+   {
+    "name": "request",
+    "kind": "features",
+    "scope": null,
+    "unit": ""
+   }
+  ],
+  "nodes": [
+   {
+    "node_id": "signal",
+    "module": "blend",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 1,
+     "tokens": 500,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "target",
+    "module": "edge_target",
+    "version": "1",
+    "params": {
+     "size_e2": "400",
+     "min_edge_e4": "200",
+     "cost_e4": "200",
+     "max_age_ns": "10000000000"
+    },
+    "links": [
+     {
+      "port": "p",
+      "source": "signal"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "intents",
+    "module": "target_intents",
+    "version": "1",
+    "params": {
+     "strategy_id": "blend_strategy",
+     "valid_ns": "1000000000",
+     "max_age_ns": "10000000000"
+    },
+    "links": [
+     {
+      "port": "target",
+      "source": "target"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   }
+  ],
+  "output": "intents",
+  "entry": "strategy"
+ }
+]

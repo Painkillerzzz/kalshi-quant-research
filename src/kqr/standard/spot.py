@@ -40,11 +40,13 @@ class SpotProbe:
         self.active, self.compared, self.unified = [], {}, False
         self.tolerance_ns = tolerance_ns
 
-    def verdict(self, check: dict, market: str, c, damaged: list[tuple[int, int]]) -> tuple[str, list | None]:
-        """须在 finish 之后调用：之后的快照可能追溯撤销早先看似有效的时段。整个容差窗都可信才下结论。"""
+    def verdict(self, check: dict, market: str, c, unusable: list[tuple[int, int]]) -> tuple[str, list | None]:
+        """须在 finish 之后调用：之后的快照可能追溯撤销早先看似有效的时段。整个容差窗都可信才下结论；请求晚于收到说明时钟回拨，窗口不可信。
+
+        unusable 为损坏段，以及这一路没有及时收到的时段。"""
         start, end = check["asked"] - self.tolerance_ns, check["at"] + self.tolerance_ns
         entry = self.compared.get(check["ref"])
-        if entry is None or any(a <= end and b > start for a, b in damaged) or not _valid_throughout(c.markets[market].spans, start, end):
+        if entry is None or check["asked"] > check["at"] or any(a <= end and b > start for a, b in unusable) or not _valid_throughout(c.markets[market].spans, start, end):
             return "incomparable", None
         return ("agreed", None) if entry["equal"] else ("differed", entry["best"])
 

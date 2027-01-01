@@ -52,28 +52,32 @@ class _Claim:
     others: tuple[str, ...] = ()  # 同一内容的重送，与争议的其余各方
 
 
+def _frozen(value):
+    """可作键的同一内容：两值相等当且仅当所得相等，数字的不同写法仍相等。"""
+    if isinstance(value, dict):
+        return dict, frozenset((k, _frozen(v)) for k, v in value.items())
+    return (list, tuple(map(_frozen, value))) if isinstance(value, list) else value
+
+
 class _Source:
     """同一出处给出的各份不同内容：同一帧键的帧，或同一市场同一更新时刻的目录页。多于一份即自相矛盾，与收到次序及其间收到什么无关。"""
 
     def __init__(self):
-        self.versions: list[list] = []  # [内容, 所称, 各次收到的引用]
+        self.versions: dict[object, list] = {}  # 内容 → [所称, 各次收到的引用]，按首次收到的次序
 
     def add(self, content, claim: _Claim) -> None:
-        for v in self.versions:
-            if v[0] == content:
-                v[2].append(claim.evidence_id)
-                if claim.span and v[1].span and claim.span[1] < v[1].span[1]:
-                    v[1] = claim  # 同一时刻写得更精确
-                return
-        self.versions.append([content, claim, [claim.evidence_id]])
+        v = self.versions.setdefault(_frozen(content), [claim, []])
+        v[1].append(claim.evidence_id)
+        if claim.span and v[0].span and claim.span[1] < v[0].span[1]:
+            v[0] = claim  # 同一时刻写得更精确
 
     def claims(self, timed: bool = True) -> list[_Claim]:
         """各方都不作证，改记一段各字段都未知的争议。timed 为假表示这些内容没有共同的来源时刻，彼此不算矛盾。"""
         if not timed or len(self.versions) < 2:
-            return [replace(c, others=tuple(refs)) for _, c, refs in self.versions]
-        sides = [c for _, c, _ in self.versions]
+            return [replace(c, others=tuple(refs)) for c, refs in self.versions.values()]
+        sides = [c for c, _ in self.versions.values()]
         span = None if any(c.span is None for c in sides) else (min(c.span[0] for c in sides), max(c.span[1] for c in sides))
-        return [_Claim(span, None, sides[0].known_at_ns, sides[0].evidence_id, tuple(r for _, _, refs in self.versions for r in refs))]
+        return [_Claim(span, None, sides[0].known_at_ns, sides[0].evidence_id, tuple(r for _, refs in self.versions.values() for r in refs))]
 
 
 @dataclass
