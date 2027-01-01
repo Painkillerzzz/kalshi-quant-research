@@ -261,7 +261,7 @@ def test_report_finds_a_constant_offset_between_live_and_history(tmp_path, run, 
     run(source, *span(0, 1), "--data-dir", d)
     seconds = [START * 1000 + s * 1000 for s in (0, 1, 2, 60, 61, 3598, 3599)]
     live = report(d, store_of(tmp_path / "live", [(t + 100, tick(t, value(t - late_ms))) for t in seconds]))["live"]
-    assert live["offsets_by_hour"] == {iso(START): {"compared": 3, "unchanged": 0, "matched_nowhere": 0, "equal": {str(-late_ms): 3}}}
+    assert live["offsets_by_hour"] == {iso(START): {"compared": 3, "unchanged": 0, "incomplete_grid": 4, "matched_nowhere": 0, "ambiguous": 0, "unique": {str(-late_ms): 3}}}
     assert live["equal"] == (7 if late_ms == 0 else 0)
 
 
@@ -275,7 +275,21 @@ def test_offsets_ignore_still_seconds_and_single_out_revisions(tmp_path, run):
     run(source, *span(0, 1), "--data-dir", d)
     at = START * 1000
     live = report(d, store_of(tmp_path / "live", [(at + t + 100, tick(at + t, v)) for t, v in ((30_000, "100.25"), (90_000, "90000"), (91_000, "1"))]))["live"]
-    assert live["offsets_by_hour"] == {iso(START): {"compared": 2, "unchanged": 1, "matched_nowhere": 1, "equal": {"0": 1}}}
+    assert live["offsets_by_hour"] == {iso(START): {"compared": 2, "unchanged": 1, "incomplete_grid": 0, "matched_nowhere": 1, "ambiguous": 0, "unique": {"0": 1}}}
+
+
+def test_a_price_held_for_several_steps_points_to_no_single_offset(tmp_path, run):
+    """前后整秒的值都不同，但 0 与 +200 毫秒同价：说不清是哪一个，单列为多解，不给任何错开量计数。"""
+    d, source = tmp_path / "h", Source()
+    page = body(START)
+    for row in page["data"]["payload"]:
+        at = row["time"] - START * 1000
+        row["value"] = f"{at - 200 if at % 1000 == 200 else at}.00"
+    source.answers = {START: page}
+    run(source, *span(0, 1), "--data-dir", d)
+    at = START * 1000 + 90_000
+    live = report(d, store_of(tmp_path / "live", [(at + 100, tick(at, "90000"))]))["live"]
+    assert live["offsets_by_hour"] == {iso(START): {"compared": 1, "unchanged": 0, "incomplete_grid": 0, "matched_nowhere": 0, "ambiguous": 1, "unique": {}}}
 
 
 def test_report_compares_with_live(tmp_path, run, capsys):
@@ -289,7 +303,7 @@ def test_report_compares_with_live(tmp_path, run, capsys):
     assert r["planned_ranges"] == [[iso(START), iso(START + 2 * HOUR)], [iso(START + 3 * HOUR), iso(START + 4 * HOUR)]]
     assert r["points"] == 17_995 + 60 and r["decimals"] == {"2": 18_055}
     assert r["seconds_without_whole_second_point"] == 1 + 3540
-    assert r["live"] == {"compared": 3, "equal": 1, "different": 1, "absent_from_history": 1, "offsets_by_hour": {}}
+    assert r["live"] == {"compared": 3, "equal": 1, "different": 1, "absent_from_history": 1, "offsets_by_hour": {iso(START): {"compared": 0, "unchanged": 0, "incomplete_grid": 3, "matched_nowhere": 0, "ambiguous": 0, "unique": {}}}}
     capsys.readouterr()
     assert main(["--report", str(d), "--live", str(live)]) == 0
     assert json.loads(capsys.readouterr().out) == r and "100.25" not in json.dumps(r)

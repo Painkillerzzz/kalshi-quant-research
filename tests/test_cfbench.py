@@ -47,10 +47,9 @@ def keys(tmp_path):
 def tick(ms, value="100.25", *, seq=1, late=40, channel=CHANNEL, quarter=None, trailing=None, index="BRTI", **extra):
     data = {"type": "value", "id": index, "time": ms, "value": value, **extra}
     msg = {"index_id": index, "received_at": ms + late, "data": json.dumps(data)}
-    if quarter:
-        msg["last_60s_windowed_average_15min"] = {"value": quarter[0], "window_size": quarter[1], "window_start_ts_ms": ms - MINUTE, "window_end_ts_exclusive": ms}
-    if trailing:
-        msg["avg_60s_data"] = {"value": trailing[0], "window_size": trailing[1], "window_start_ts_ms": ms - MINUTE, "window_end_ts_exclusive": ms}
+    for name, given, bounds in (("last_60s_windowed_average_15min", quarter, (ms - MINUTE, ms + 1)), ("avg_60s_data", trailing, (ms - MINUTE, ms))):  # 前者含收盘那一毫秒，后者不含
+        if given:
+            msg[name] = {"value": given[0], "window_size": given[1]} | dict(zip(("window_start_ts_ms", "window_end_ts_exclusive"), given[2] if len(given) > 2 else bounds, strict=True))
     return {"type": channel, "sid": 1, "seq": seq, "msg": msg}
 
 
@@ -644,9 +643,86 @@ def test_report_finds_which_window_reproduces_the_quarter_average(tmp_path, endp
     average = f"{sum(values[s] for s in window) / 60:.8f}"
     frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, quarter=(average, 60) if s == 0 else None)) for s, v in values.items()]
     q = report(store_of(tmp_path / "d", frames))["quarter_average"]
-    assert q == {"quarters": 1, "incomplete": 0, "close_inclusive": int(endpoint == "close_inclusive"), "close_exclusive": int(endpoint == "close_exclusive")}
+    assert q == verdicts("quarters", "confirmed" if endpoint == "close_inclusive" else "different", bounds={"-60000..1": 1}, **{endpoint: 1})
     q = report(store_of(tmp_path / "e", frames[:30] + frames[31:]))["quarter_average"]
-    assert q["incomplete"] == 1 and q["close_inclusive"] == q["close_exclusive"] == 0
+    assert q == verdicts("quarters", "incomplete", bounds={"-60000..1": 1})
+
+
+def verdicts(unit, *found, bounds, close_inclusive=0, close_exclusive=0):
+    """每个均值恰好一种结论。"""
+    names = ("confirmed", "different", "indistinct", "incomplete", "partial", "conflicting", "window_missing", "window_mismatched")
+    return {unit: len(found), **{k: found.count(k) for k in names}, "close_inclusive": close_inclusive, "close_exclusive": close_exclusive, "bounds": bounds}
+
+
+def closing_minute(root, quarter, *, flat=False, skip=None, again=None):
+    """整刻钟前 60 秒逐秒一条，收盘那条附带给定的均值；again 为另一路给出的均值。"""
+    values = {s: 100 if flat else 100 + s for s in range(-60, 1) if s != skip}
+    lane = lambda q: [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, quarter=q if s == 0 else None)) for s, v in values.items()]  # noqa: E731
+    return report(store_of(root, *map(lane, [quarter, *([again] if again else [])])))["quarter_average"]
+
+
+RISING = f"{sum(range(41, 101)) / 60:.8f}"  # 含收盘秒、不含开头秒
+
+
+@pytest.mark.parametrize("bounds", [(CLOSE - 61_000, CLOSE - 999), (CLOSE - 59_000, CLOSE + 1001), (CLOSE - 60_000, CLOSE + 1001)])
+def test_an_average_of_another_window_is_never_confirmed(tmp_path, bounds):
+    """价格不变时各窗口的均值都相同，只看数值会误认。窗口起止与约定不符就不能确认；两种窗口的对照仍给出，只作诊断。"""
+    q = closing_minute(tmp_path / "d", ("100.00000000", 60, bounds), flat=True)
+    assert q == verdicts("quarters", "window_mismatched", bounds={f"{bounds[0] - CLOSE}..{bounds[1] - CLOSE}": 1}, close_inclusive=1, close_exclusive=1)
+
+
+def test_an_average_is_checked_with_the_sixty_points_it_needs(tmp_path):
+    assert closing_minute(tmp_path / "a", (RISING, 60), skip=-60) == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1)
+    assert closing_minute(tmp_path / "b", (RISING, 60), skip=-59) == verdicts("quarters", "incomplete", bounds={"-60000..1": 1})
+
+
+@pytest.mark.parametrize("given, again, found, bounds", [
+    ((RISING, 60, (None, CLOSE)), None, "window_missing", {}),
+    ((RISING, 60), ("1.00000000", 60), "conflicting", {}),
+    ((RISING, 60), (RISING, 60, (CLOSE - 61_000, CLOSE)), "conflicting", {}),
+    ((RISING, 59), None, "partial", {}),
+    ((RISING, 60, (CLOSE - MINUTE, CLOSE)), None, "confirmed", {"-60000..0": 1}),
+])  # fmt: skip
+def test_averages_that_cannot_be_judged_are_listed_apart(tmp_path, given, again, found, bounds):
+    """末项：官方示例把终点写成该条的源时间，与文字所说含收盘秒并存，两种写法都认。"""
+    q = closing_minute(tmp_path / "d", given, again=again)
+    assert q[found] == 1 == sum(q[k] for k in verdicts("quarters", bounds={}) if k not in ("quarters", "close_inclusive", "close_exclusive", "bounds")) and q["bounds"] == bounds
+
+
+def test_a_flat_price_cannot_tell_the_windows_apart(tmp_path):
+    assert closing_minute(tmp_path / "d", ("100.00000000", 60), flat=True)["indistinct"] == 1
+
+
+@pytest.mark.parametrize("wrong", [CLOSE * 10**6, CLOSE + 62_501, CLOSE - 2 * 86_400_000, -(10**18)])
+def test_an_absurd_source_time_is_set_apart(tmp_path, wrong):
+    """误把纳秒当毫秒，或远离交易所收到的时刻：原帧照留、单独计数，不进覆盖、均值窗口与延迟，报告照常完成。"""
+    frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, seq=s + 1)) for s in range(3)]
+    bad = tick(wrong, "7", seq=4, quarter=("7.00000000", 60), trailing=("7.00000000", 60))
+    bad["msg"]["received_at"] = CLOSE + 2500
+    frames.append((CLOSE + 2550, bad))
+    frames.append((CLOSE + 3050, tick(CLOSE + 3000, seq=5)))
+    usual = report(store_of(tmp_path / "a", frames[:3] + frames[4:]))
+    r = report(store_of(tmp_path / "b", frames))
+    assert (r.pop("unusable_times"), usual.pop("unusable_times")) == (1, 0) and usual.pop("seq_gaps") == 1 and r.pop("seq_gaps") == 0
+    assert r == usual and r["missing_seconds"] == 0 and r["ticks"] == 4
+
+
+def test_an_absurd_exchange_time_is_set_apart(tmp_path):
+    odd = tick(CLOSE + 1000, seq=2)
+    odd["msg"]["received_at"] = CLOSE * 10**6
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE)), (CLOSE + 1050, odd)]))
+    assert r["unusable_times"] == 1 and r["source_to_exchange_ms"]["max"] == 40
+
+
+def test_frames_with_an_absurd_time_still_count_as_received(tmp_path):
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        base = {"source": "kalshi_ws", "connection_instance_id": "c"}
+        store.append({**base, "kind": "ws_open", "subscription_id": "BRTI#a", "received_at_ns": CLOSE * 10**6})
+        for at, ms in ((1, CLOSE), (2, CLOSE * 10**6), (3, CLOSE + 1000)):
+            store.append({**base, "kind": "ws_frame", "received_at_ns": CLOSE * 10**6 + at, "raw": json.dumps(tick(ms))})
+        store.append({**base, "kind": "ws_close", "received_at_ns": CLOSE * 10**6 + 4, "reason": "cancelled", "frames": 3, "longest_block_ms": 0})
+    (lane,) = report(tmp_path / "d")["lanes"].values()
+    assert (lane["frames_received"], lane["frames_kept"], lane["missing_seconds"], lane["breaks"]) == (3, 3, 0, 0)
 
 
 def test_report_checks_the_trailing_average_apart_from_the_quarter_average(tmp_path):
@@ -656,8 +732,8 @@ def test_report_checks_the_trailing_average_apart_from_the_quarter_average(tmp_p
     given = {0: {"quarter": (mean(range(-59, 1)), 60), "trailing": (mean(range(-60, 0)), 60)}, 60: {"trailing": ("1.00000000", 60)}, 30: {"trailing": ("n/a", 60)}}
     frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, **given.get(s, {}))) for s, v in values.items()]
     r = report(store_of(tmp_path / "d", frames))
-    assert r["quarter_average"] == {"quarters": 1, "incomplete": 0, "close_inclusive": 1, "close_exclusive": 0}
-    assert r["trailing_average"] == {"minutes": 2, "incomplete": 0, "close_inclusive": 0, "close_exclusive": 1}
+    assert r["quarter_average"] == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1)
+    assert r["trailing_average"] == verdicts("minutes", "confirmed", "different", bounds={"-60000..0": 2}, close_exclusive=1)
     assert r["unreadable_averages"] == 1 and r["ticks"] == 121
 
 
@@ -675,7 +751,7 @@ def test_equal_values_written_differently_are_not_a_conflict(tmp_path):
     two = [(at, tick(CLOSE + s * 1000, f"{v}.00", seq=s + 61, quarter=(average + "0", 60) if s == 0 else None)) for (at, _), (s, v) in zip(one, values.items())]
     r = report(store_of(tmp_path / "d", one, two))
     assert r["conflicts"] == 0 and r["decimals"] == {"0": 61, "2": 61}
-    assert r["quarter_average"] == {"quarters": 1, "incomplete": 0, "close_inclusive": 1, "close_exclusive": 0}
+    assert r["quarter_average"] == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1)
 
 
 def test_a_bad_average_does_not_discard_the_value(tmp_path):
