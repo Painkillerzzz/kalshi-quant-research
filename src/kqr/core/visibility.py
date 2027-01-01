@@ -124,6 +124,10 @@ class FactTable:
             rows.sort(key=lambda f: (f.available_at_ns, f.order, f.evidence_id))
             for floor in ("V1", "V2"):
                 eligible, slots = [f for f in rows if f.tier <= floor], {}
+                if floor == "V2" and len(eligible) == len(proved_early):  # 没有 V2 的事实，两档的时间线相同；时间线建成后只读
+                    self._latest[entity, floor], self._slots[entity, floor] = self._latest[entity, "V1"], self._slots[entity, "V1"]
+                    continue
+                proved_early = eligible
                 for f in eligible:
                     slots.setdefault(f.order[0], []).append(f)
                 self._latest[entity, floor] = _timeline(eligible)

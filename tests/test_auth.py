@@ -1462,7 +1462,7 @@ def test_g1_disc_127_02_one_data_directory_has_one_recorder(tmp_path, keys):
                 assert second.returncode == 1 and "录制中止：StoreFailed" in err and "开始录制" not in shown
             assert first.poll() is None and ex.subscribed() == 2 and len(ex.shakes) == 4  # 两路盘口与两路全市场消息
             first.kill()
-            await asyncio.to_thread(first.communicate, None, 15)
+            await asyncio.to_thread(first.wait, 15)  # 不等输出管道关闭：整理子进程至多 10 秒后才发现它已退出，接管不必等那么久
             third = launch()
             await until(lambda: ex.subscribed() == 4, 15)
             third.send_signal(signal.SIGTERM)
