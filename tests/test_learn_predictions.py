@@ -11,19 +11,24 @@ if HAVE["numpy"]:
     import numpy as np
 
     from kqr.learn.artifact import Artifact
-    from kqr.learn.predictions import Base, abstain, check, prediction, rows, stack
+    from kqr.learn.predictions import Base, Trained, abstain, check, prediction, rows, stack
     from kqr.learn.training import Scope, Split
 
 NOW = T0 + 99 * H
 
 
+def made_from(row):
+    return {k: row[k] for k in ("scope_sha256", "snapshot_id", "feature_version")}
+
+
 def artifact(**kw):
     base = dict(
         model_id="unit-linear", output="settlement", states=("yes", "no"), unit="", feature_version=TABLE.feature_version, fold=0, cutoff_ns=T0, scope_sha256="f" * 64, training_digest="t" * 64,
-        training_samples=3, snapshot_id="snap", seed=7, config={"l2": 0.001}, preps={"static": {"style": "linear"}}, arrays={"w": np.arange(4.0).reshape(2, 2)}, code="abc", environment={"numpy": "x"},
+        training_samples=3, snapshot_id="snap", seed=7, config={"l2": 0.001}, arrays={"w": np.arange(4.0).reshape(2, 2)}, code="abc", environment={"numpy": "x"},
         ready_at_ns=T0, exploratory=False,
     )  # fmt: skip
-    return Artifact(**base | kw)
+    row = base | kw
+    return Artifact(**{"preps": {"static": made_from(row)}} | row)
 
 
 def terms(i):
@@ -52,8 +57,13 @@ def made(n=2, p=0.7, model=None, **kw):
     return samples, rows(samples, a, outcomes, [ask(s) for s in samples], np.tile([p, 1 - p], (n, 1)), now_ns=NOW, **kw)
 
 
+def registered(a, **kw):
+    """外部模型的登记，由我方按发出的数据与冻结的输出定义填写。"""
+    return Trained(a.model_id, a.version, a.fold, a.cutoff_ns, a.scope_sha256, a.snapshot_id, a.feature_version, a.output, a.states, a.unit, **kw)
+
+
 def checked(given, samples, **kw):
-    base = dict(output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples], requests=[ask(s) for s in samples], features=TABLE)
+    base = dict(output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples], requests=[ask(s) for s in samples], features=TABLE, model=artifact())
     return check(given, samples, **base | kw)
 
 
@@ -88,6 +98,17 @@ def test_artifact_refuses_objects_and_impossible_times():
         artifact(arrays={"w": np.array([{}], dtype=object)})
     with pytest.raises(ValueError, match="截止"):
         artifact(ready_at_ns=T0 - 1)
+
+
+def test_artifact_refuses_preprocessors_fitted_on_another_scope():
+    good = made_from(vars(artifact()))
+    for change in ({"scope_sha256": "b" * 64}, {"snapshot_id": "revised"}, {"feature_version": "old"}):  # 名单相同而快照不同，也不是同一份数据
+        for preps in ({"static": good | change}, {"static": good, "series": good | change}):
+            with pytest.raises(ValueError, match="训练范围"):
+                artifact(preps=preps)
+    for gone in good:
+        with pytest.raises(ValueError, match="训练范围"):
+            artifact(preps={"static": {k: v for k, v in good.items() if k != gone}})
 
 
 # ---- 写回 ----
@@ -283,7 +304,7 @@ def test_stacking_keeps_the_frozen_column_order():
     for bad in (replace(r, states=(no, yes, odd)), replace(r, states=(replace(yes, yes_markets=()), replace(no, yes_markets=yes.yes_markets), odd)), replace(r, output="daily_high")):
         with pytest.raises(ValueError, match="次序|目标"):
             stacked(samples, splits, replace(base, rows=[base.rows[0], bad, *base.rows[2:]]))
-    with pytest.raises(ValueError, match="列"):
+    with pytest.raises(ValueError, match="次序"):
         stacked(samples, splits, replace(base, columns=("no", "yes")))
 
 
@@ -292,7 +313,7 @@ def test_abstentions_keep_their_columns():
     none = replace(base, rows=[abstain(r, "late") for r in base.rows])
     x = stacked(samples, splits, none, base)
     assert x.shape == (4, 4) and np.isnan(x[:, :2]).all() and not np.isnan(x[:, 2:]).any()
-    late = check(base.rows[:1], samples[:2], output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples[:2]], requests=[ask(s) for s in samples[:2]], features=TABLE)
+    late = check(base.rows[:1], samples[:2], output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples[:2]], requests=[ask(s) for s in samples[:2]], features=TABLE, model=base.artifacts[0])
     assert np.isnan(stacked(samples, splits, replace(base, rows=[*late, *base.rows[2:]]))[1]).all()  # 外部漏答，由入库补成弃权
 
 
@@ -328,13 +349,165 @@ def test_stacking_checks_folds_against_the_frozen_split():
 def test_stacking_checks_what_the_model_was_trained_on():
     samples, splits, base = oof()
     for change, message in (({"scope_sha256": "0" * 64}, "训练名单"), ({"snapshot_id": "revised"}, "快照")):
-        models = {k: replace(a, **change) for k, a in base.artifacts.items()}
+        models = {k: replace(a, **change, preps={"static": made_from(vars(a) | change)}) for k, a in base.artifacts.items()}
         given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
         with pytest.raises(ValueError, match=message):
             stacked(samples, splits, replace(base, rows=given, artifacts=models))
     given = [replace(base.rows[0], model_version="other"), *base.rows[1:]]
-    with pytest.raises(ValueError, match="模型"):  # 没有模型目录时，同一折也只许一个版本
-        stacked(samples, splits, replace(base, rows=given, artifacts=None))
+    with pytest.raises(ValueError, match="模型"):  # 同一折只许登记的那个版本
+        stacked(samples, splits, replace(base, rows=given))
+
+
+def test_external_models_need_a_training_record_unless_exploratory():
+    samples, splits, base = oof()
+    bare = replace(base, artifacts=None)
+    with pytest.raises(ValueError, match="训练登记"):
+        stacked(samples, splits, bare)
+    record = {k: registered(a, exploratory=False, basis="按发出的训练数据登记") for k, a in base.artifacts.items()}
+    assert stacked(samples, splits, replace(base, artifacts=record)).shape == (4, 2)
+    leaked = Scope(1, CUT + 1, splits[1].scope.ids | splits[1].held)  # 行内声明全对，训练时却混入了第 1 折的测试样本
+    with pytest.raises(ValueError, match="训练名单"):
+        stacked(samples, splits, replace(base, artifacts=record | {1: replace(record[1], scope_sha256=leaked.digest())}))
+    loose = [replace(s, exploratory=True) for s in samples]
+    given = [replace(r, exploratory=True, request_digest=ask(s).digest()) for s, r in zip(loose, base.rows, strict=True)]
+    assert stacked(loose, splits, replace(bare, rows=given, requests=[ask(s) for s in loose])).shape == (4, 2)
+
+
+def test_base_models_must_predict_the_same_event_of_a_sample():
+    """两个基模型各给一个事件，各自都合法，横拼到一行却是两回事。"""
+    s = piece(0, terms=(*terms(0), MarketTerms("N0", "d", "greater", "1", None, "usd", T0 + 200 * H, "terms:1", "V1", T0 - S)))
+    row = UniverseRow(s.sample, "KX", ("E0", "F0"), ("M0", "N0"), s.group_id, ("index",), ticker_events=("E0", "F0"))
+    split = Split(Scope(0, T0, frozenset(["old"])), frozenset([s.sample.sample_id]), {s.sample.sample_id: s.group_id, "old": "g"})
+
+    def base(event, names=None, absent=False):
+        q = s.request(row, TABLE, names, event_ticker=event)
+        a = artifact(output="final", states=(), unit="usd", scope_sha256=split.scope.digest())
+        given = rows([s], a, None, [q], np.array([70.0]), now_ns=NOW, mode="out_of_fold")
+        return Base([abstain(r, "late") for r in given] if absent else given, [q], "final", ("value",), None, {0: a}, unit="usd")
+
+    joined = lambda *bases: stack(bases, [s], universe=[row], features=TABLE, splits=[split])  # noqa: E731
+    for other in (base("F0"), base("F0", absent=True)):
+        for pair in ((base("E0"), other), (other, base("E0"))):
+            with pytest.raises(ValueError, match="同一事件"):
+                joined(*pair)
+    narrow = base("E0", ["gap"])  # 同一事件、不同特征子集，请求摘要不同也可以横拼
+    assert narrow.requests[0].digest() != base("E0").requests[0].digest() and joined(base("E0"), narrow).tolist() == [[70.0, 70.0]]
+
+
+def test_exploratory_or_unknown_training_cannot_serve_formal_samples():
+    """绕开 rows，直接提交宣称正式的行。"""
+    samples, splits, base = oof()
+    marked = {k: replace(a, exploratory=True) for k, a in base.artifacts.items()}
+    given = [replace(r, model_version=marked[r.fold].version) for r in base.rows]
+    record = {k: registered(a) for k, a in marked.items()}  # 用途未登记
+    for models in (marked, record, {k: replace(a, exploratory=True, basis="含推定时刻的数据") for k, a in record.items()}):
+        with pytest.raises(ValueError, match="探索"):
+            stacked(samples, splits, replace(base, rows=given, artifacts=models))
+        with pytest.raises(ValueError, match="探索"):
+            checked(given[:2], samples[:2], model=models[0])
+    with pytest.raises(ValueError, match="登记"):
+        checked(given[:2], samples[:2], model=None)
+    with pytest.raises(ValueError, match="依据"):
+        replace(record[0], exploratory=False)
+    loose = [replace(s, exploratory=True) for s in samples]
+    given = [replace(r, exploratory=True, request_digest=ask(s).digest()) for s, r in zip(loose, given, strict=True)]
+    for models in (marked, record):
+        assert stacked(loose, splits, replace(base, rows=given, requests=[ask(s) for s in loose], artifacts=models)).shape == (4, 2)
+        assert checked(given[:2], loose[:2], model=models[0]) == given[:2]
+
+
+def test_import_checks_the_fold_against_the_registered_model():
+    samples, splits, base = oof()
+    first, second = base.rows[:2]
+    for model in (base.artifacts[0], registered(base.artifacts[0], exploratory=False, basis="按发出的训练数据登记")):
+        assert checked([first, second], samples[:2], model=model) == [first, second]
+        with pytest.raises(ValueError, match="折"):
+            checked([replace(first, fold=1), second], samples[:2], model=model)
+        assert checked([second], samples[:2], model=model)[0].fold is None  # 系统补的缺答行没有折号
+        late = [replace(r, mode="offline", fold=None) for r in (first, second)]
+        assert checked(late, samples[:2], model=model) == late
+
+
+def test_generation_cannot_precede_the_training_cutoff():
+    """自报更早的就绪时刻不能代替截止检查。"""
+    samples, (r, q) = made()
+    with pytest.raises(ValueError, match="生成时间"):
+        checked([replace(r, model_ready_at_ns=T0 - 9, generated_at_ns=T0 - 5), q], samples)
+
+
+def test_import_checks_the_registered_model():
+    samples, given = made()
+    for change in ({"model_id": "other"}, {"seed": 8}, {"cutoff_ns": T0 - 1}):
+        with pytest.raises(ValueError, match="登记"):
+            checked(given, samples, model=artifact(**change))
+
+
+def test_forward_rows_are_bound_to_the_registered_ready_time():
+    """版本不含完成时刻，训练截止早也不说明当时已训练完。"""
+    s = sample(0)
+    on_time, late = artifact(), artifact(ready_at_ns=T0 + 1)
+    assert on_time.version == late.version
+    given = rows([s], on_time, outcomes, [ask(s)], np.array([[0.5, 0.5]]), now_ns=T0 + S, mode="forward")  # 行自报 T0 就绪
+    assert checked(given, [s], model=on_time) == given
+    with pytest.raises(ValueError, match="就绪"):
+        checked(given, [s], model=late)
+    formal = dict(exploratory=False, basis="按发出的训练数据登记")
+    assert checked(given, [s], model=registered(on_time, ready_at_ns=T0, **formal)) == given
+    for model in (registered(on_time, **formal), registered(on_time, ready_at_ns=T0 + 1, **formal)):
+        with pytest.raises(ValueError, match="就绪"):
+            checked(given, [s], model=model)
+    with pytest.raises(ValueError, match="依据"):
+        registered(on_time, ready_at_ns=T0)
+    with pytest.raises(ValueError, match="截止"):
+        registered(on_time, ready_at_ns=T0 - 1, **formal)
+    for mode in ("offline", "out_of_fold"):  # 事后预测，以及同一版本在别的时间重训，都不受影响
+        later = rows([s], on_time, outcomes, [ask(s)], np.array([[0.5, 0.5]]), now_ns=NOW, mode=mode)
+        assert checked(later, [s], model=late) == later == checked(later, [s], model=registered(late, **formal))
+
+
+def test_rows_must_follow_the_output_the_model_declares():
+    """产物按 no、yes 输出，行却按 yes、no 贴标签；版本、名单、截止、快照、请求与方向都合法。"""
+    samples, splits, base = oof()
+    swapped = {k: replace(a, states=("no", "yes")) for k, a in base.artifacts.items()}
+    given = [replace(r, model_version=swapped[r.fold].version) for r in base.rows]
+    formal = dict(exploratory=False, basis="按发出的训练数据登记")
+    for models in (swapped, {k: registered(a, **formal) for k, a in swapped.items()}):
+        with pytest.raises(ValueError, match="状态"):
+            stacked(samples, splits, replace(base, rows=given, artifacts=models))
+        with pytest.raises(ValueError, match="状态"):
+            checked(given[:2], samples[:2], model=models[0])
+    for change, message in (({"output": "other"}, "预测目标"), ({"feature_version": "old"}, "特征版本")):
+        models = {k: replace(a, **change, preps={"static": made_from(vars(a) | change)}) for k, a in base.artifacts.items()}
+        given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
+        with pytest.raises(ValueError, match=message):
+            stacked(samples, splits, replace(base, rows=given, artifacts=models))
+        with pytest.raises(ValueError, match=message):
+            checked(given[:2], samples[:2], model=models[0])
+
+
+def test_numeric_rows_must_use_the_registered_unit():
+    s, a = sample(0), artifact(output="daily_high", states=(), unit="degF")
+    given = rows([s], a, None, [ask(s)], np.array([71.5]), now_ns=NOW)
+    assert checked(given, [s], output="daily_high", outcomes=None, model=a) == given
+    celsius = artifact(output="daily_high", states=(), unit="degC")
+    wrong = [replace(given[0], model_version=celsius.version)]
+    for model in (celsius, registered(celsius, exploratory=False, basis="按发出的训练数据登记")):
+        with pytest.raises(ValueError, match="单位"):
+            checked(wrong, [s], output="daily_high", outcomes=None, model=model)
+    split = Split(Scope(0, T0, frozenset(["old"])), frozenset([s.sample.sample_id]), {s.sample.sample_id: s.group_id, "old": "g"})
+    c = artifact(output="daily_high", states=(), unit="degC", scope_sha256=split.scope.digest())
+    r = replace(given[0], model_version=c.version, mode="out_of_fold", fold=0)
+    with pytest.raises(ValueError, match="单位"):
+        stack([Base([r], [ask(s)], "daily_high", ("value",), None, {0: c}, unit="degF")], [s], universe=[listed(s)], features=TABLE, splits=[split])
+
+
+def test_mixed_events_of_one_sample_are_named_as_such():
+    samples, splits, base = oof()
+    mixed = [base.rows[0], replace(base.rows[0], event_ticker="F0"), *base.rows[1:]]
+    with pytest.raises(ValueError, match="按事件分次"):
+        checked(mixed, samples)
+    with pytest.raises(ValueError, match="按事件分次"):
+        stacked(samples, splits, replace(base, rows=mixed))
 
 
 def test_splits_keep_training_and_held_out_groups_apart():

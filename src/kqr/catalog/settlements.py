@@ -153,6 +153,8 @@ class SettlementTable:
         body = msg.get("msg") if isinstance(msg, dict) and msg.get("type") == "market_lifecycle_v2" else None
         if not isinstance(body, dict) or not isinstance(ticker := body.get("market_ticker"), str):
             return
+        if not all(type(msg.get(k)) is int for k in ("sid", "seq")):
+            return self._note(rec, ticker, "unsequenced_frame")  # 协议要求两者为整数。没有帧键就查不出矛盾，不能作证
         env, now = rec["environment"], rec["received_at_ns"]
         sent = msg.get("sending_ts_ms")
         said = sent * 10**6 if type(sent) is int else now
@@ -171,8 +173,7 @@ class SettlementTable:
             return
         last = self._last(key)
         content, heard = (said, repr(sorted(body.items()))), self._heard.setdefault(key, set())
-        seq = msg.get("seq")
-        source = _Source(said, type(sent) is int, ((frame[:3], seq),) if type(seq) is int else (), type(sent) is int and content in heard)
+        source = _Source(said, type(sent) is int, ((frame[:3], msg["seq"]),), type(sent) is int and content in heard)
         if body.get("event_type") == "determined":
             heard.add(content)
             try:

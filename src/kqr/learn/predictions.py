@@ -76,23 +76,37 @@ def _bound(r: PredictionRow, s: Slice, row: UniverseRow, request: PredictionRequ
     return who
 
 
+def _one_event(given: Sequence[PredictionRow]) -> dict[str, PredictionRow]:
+    """按样本键建索引。一个样本可含多个事件，混在一起时样本键不唯一，须分开调用。"""
+    out: dict[str, PredictionRow] = {}
+    for r in given:
+        if (old := out.setdefault(r.sample_id, r)).event_ticker != r.event_ticker:
+            raise ValueError(f"同一样本混有事件 {old.event_ticker} 与 {r.event_ticker}，须按事件分次处理")
+    return out
+
+
 def check(
     given: Sequence[PredictionRow], slices: Sequence[Slice], *, output: str, outcomes: Outcomes | None, now_ns: int,
-    universe: Sequence[UniverseRow], requests: Sequence[PredictionRequest], features: FeatureSet,
+    universe: Sequence[UniverseRow], requests: Sequence[PredictionRequest], features: FeatureSet, model: "Artifact | Trained | None",
 ) -> list[PredictionRow]:  # fmt: skip
     """外部预测入库前的核对，按样本次序返回。没给出的样本记为放弃，留在覆盖分母里。
 
     一次只核对每个样本的一个事件；含多个事件的样本按事件分次调用。universe 与 requests 逐项对应 slices，取自样本全集与自己发出的请求，不用提交方给的。
+    model 为产生这批预测的模型或我方的训练登记；没有登记、用途未知或用过探索性数据的，只能写 None 或照实登记，并只用于探索性样本。
     """
     if not given:
         raise ValueError("没有任何预测")
-    by_id = {r.sample_id: r for r in given}
+    by_id = _one_event(given)
     if len(by_id) != len(given):
         raise ValueError("同一样本重复给出预测")
     if unknown := by_id.keys() - {s.sample.sample_id for s in slices}:
         raise ValueError(f"样本键不在给定的全集内: {min(unknown)}")
     if len({(r.model_id, r.model_version) for r in given}) != 1:
         raise ValueError("一次只核对一个模型的一个版本")
+    if model and (given[0].model_id, given[0].model_version) != (model.model_id, model.version):
+        raise ValueError("预测的模型与登记的不符")
+    if model and model.feature_version != features.feature_version:
+        raise ValueError("模型登记的特征版本与样本不符")
     out = []
     for s, row, request in zip(slices, universe, requests, strict=True):
         keys, asked = _keys(s), request.digest()
@@ -106,10 +120,63 @@ def check(
         who = _bound(r, s, row, request, features, output, outcomes)
         if r.train_cutoff_ns is None:
             raise ValueError(f"{who} 缺少训练截止")
-        if not (r.model_ready_at_ns or r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
+        if model and r.train_cutoff_ns != model.cutoff_ns:
+            raise ValueError(f"{who} 的训练截止与登记的不符")
+        _formal(model, s, who)
+        if model:
+            _contract(model, output, tuple(name for name, _ in outcomes(s)) if outcomes else (), model.unit if r.abstained is not None else r.unit)
+        if r.mode == "forward" and (model is None or model.ready_at_ns is None or r.model_ready_at_ns != model.ready_at_ns):
+            raise ValueError(f"{who} 自报的就绪时刻没有登记可核对，或与登记的不同，不能标为前向预测")
+        if model and r.fold is not None and r.fold != model.fold:
+            raise ValueError(f"{who} 标为第 {r.fold} 折，登记的模型是第 {model.fold} 折")
+        if not max(r.model_ready_at_ns or r.train_cutoff_ns, r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
             raise ValueError(f"{who} 的生成时间自相矛盾")
         out.append(r)
     return out
+
+
+@dataclass(frozen=True)
+class Trained:
+    """外部模型某一折的训练登记，字段与 Artifact 同义。须由我方按发给对方的训练数据与冻结的输出定义登记，不能照抄对方随预测给出的声明。"""
+
+    model_id: str
+    version: str
+    fold: int
+    cutoff_ns: int
+    scope_sha256: str  # 实际训练名单的 Scope.digest()
+    snapshot_id: str
+    feature_version: str
+    output: str
+    states: tuple[str, ...]  # 输出的次序，不含异常结算。数值输出为空
+    unit: str  # 分类输出为空
+    exploratory: bool | None = None  # 训练是否用过探索性数据。不知道写 None，与探索性同样处理
+    basis: str = ""  # 判为正式、判定就绪的依据，例如我方发出数据的清单摘要、收到模型的记录
+    ready_at_ns: int | None = None  # 可核对的就绪时刻，例如我方收到冻结模型的时刻。没有时不能用于前向预测
+
+    def __post_init__(self):
+        if bool(self.states) == bool(self.unit):
+            raise ValueError("须恰有状态表与数值单位之一")
+        if (self.exploratory is False or self.ready_at_ns is not None) and not self.basis.strip():
+            raise ValueError("登记为正式训练或登记就绪时刻，须写明依据")
+        if self.ready_at_ns is not None and self.ready_at_ns < self.cutoff_ns:
+            raise ValueError("就绪早于训练截止")
+
+
+def _contract(model: Artifact | Trained, output: str, states: tuple[str, ...], unit: str) -> None:
+    """行与列须照模型登记的输出定义。版本相符只说明用的是哪个模型，查不出导出时两列写反。"""
+    for what, have, want in (("预测目标", model.output, output), ("状态次序", tuple(model.states), states), ("单位", model.unit, unit)):
+        if have != want:
+            raise ValueError(f"模型登记的{what}是 {have}，与所用的 {want} 不符")
+
+
+def _formal(model: Artifact | Trained | None, s: Slice, who: str) -> None:
+    """正式样本只收确知没有用过探索性数据的模型。行内的探索标记由提交方填写，不足为凭。"""
+    if s.exploratory:
+        return
+    if model is None:
+        raise ValueError(f"{who} 没有模型或训练登记，无法核对训练名单与用途，只能用于探索性样本")
+    if model.exploratory is not False:
+        raise ValueError(f"{who} 的模型用过探索性数据或用途未登记，只能用于探索性样本")
 
 
 @dataclass(frozen=True)
@@ -121,7 +188,7 @@ class Base:
     output: str
     columns: tuple[str, ...]  # 冻结的列。分类为不含异常结算的状态名；数值为 "value" 与各分位水平，次序与预测相同
     outcomes: Outcomes | None  # 数值输出为空
-    artifacts: Mapping[int, Artifact] | None  # 折号 → 模型，用来核对实际的训练名单与快照。外部模型没有，写 None，此时训练名单只凭声明
+    artifacts: Mapping[int, Artifact | Trained] | None  # 折号 → 模型或训练登记，用来核对训练名单与快照。没有时写 None，只能用于探索性样本
     unit: str = ""
 
     def cells(self, r: PredictionRow, s: Slice) -> list[float]:
@@ -145,22 +212,28 @@ def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[
     """二级模型的输入，形状为 [样本, 各组的列]，放弃写成 NaN。
 
     只收折外预测。每行都对照同一份切片、请求与冻结的切分，样本键相同而快照、特征版本、折或列不同的一律拒绝。
-    没有作答的行不含信息，不要求折号，所以入库时补成的放弃可以直接使用。
+    没有作答的行不含信息，不要求折号，所以入库时补成的放弃可以直接使用。各模型对同一样本须预测同一事件，放弃的行也一样；请求可以取不同的特征子集。
     """
     by_fold = {x.scope.fold: x for x in splits}
     if not bases or len(by_fold) != len(splits):
         raise ValueError("没有基模型，或折号重复")
-    ids, used, blocks = [s.sample.sample_id for s in slices], {}, []
+    ids, used, events, blocks = [s.sample.sample_id for s in slices], {}, {}, []
     for base in bases:
-        by_id = {r.sample_id: r for r in base.rows}
+        by_id = _one_event(base.rows)
         if len(set(ids)) != len(ids) or by_id.keys() != set(ids) or len(base.rows) != len(ids):
             raise ValueError("各模型的样本键须与样本完全一致")
         if len({r.model_id for r in base.rows}) > 1:
             raise ValueError("一组列只能来自一个模型")
+        for a in (base.artifacts or {}).values():
+            if a.feature_version != features.feature_version:
+                raise ValueError("模型登记的特征版本与样本不符")
+            _contract(a, base.output, base.columns if base.outcomes else (), base.unit)
         versions, block = {k: a.version for k, a in (base.artifacts or {}).items()}, []
         for s, row, request in zip(slices, universe, base.requests, strict=True):
             r = by_id[s.sample.sample_id]
             who = _bound(r, s, row, request, features, base.output, base.outcomes)
+            if (event := events.setdefault(r.sample_id, r.event_ticker)) != r.event_ticker:
+                raise ValueError(f"{who} 在各模型中不是同一事件: {event} 与 {r.event_ticker}")
             if r.abstained is None or r.mode == "out_of_fold":
                 _held_out(r, s, by_fold, base.artifacts, versions, who)
                 if used.setdefault(r.sample_id, r.fold) != r.fold:
@@ -170,7 +243,7 @@ def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[
     return np.concatenate(blocks, axis=1)
 
 
-def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts: Mapping[int, Artifact] | None, versions: dict[int, str], who: str) -> None:
+def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts: Mapping[int, Artifact | Trained] | None, versions: dict[int, str], who: str) -> None:
     if r.mode != "out_of_fold":
         raise ValueError(f"{who} 不是折外预测")
     if (split := splits.get(r.fold)) is None:
@@ -179,13 +252,16 @@ def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts
         raise ValueError(f"{who} 不在第 {r.fold} 折的测试段，或分组与切分不符")
     if r.train_cutoff_ns != split.scope.cutoff_ns:
         raise ValueError(f"{who} 的训练截止与第 {r.fold} 折不符")
-    if artifacts is not None:
-        if (a := artifacts.get(r.fold)) is None or (a.model_id, a.fold) != (r.model_id, r.fold):
+    if artifacts is None:
+        _formal(None, s, who)
+    else:
+        if (a := artifacts.get(r.fold)) is None or (a.model_id, a.fold, a.cutoff_ns) != (r.model_id, r.fold, r.train_cutoff_ns):
             raise ValueError(f"{who} 没有对应的模型")
         if a.scope_sha256 != split.scope.digest():
             raise ValueError(f"第 {r.fold} 折模型的训练名单与冻结的切分不符")
         if a.snapshot_id != s.snapshot_id:
             raise ValueError(f"第 {r.fold} 折模型由另一份快照训练")
+        _formal(a, s, who)
     if versions.setdefault(r.fold, r.model_version) != r.model_version:
         raise ValueError(f"{who} 的模型版本与第 {r.fold} 折的不同")
 
