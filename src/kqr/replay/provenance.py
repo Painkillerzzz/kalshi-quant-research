@@ -19,6 +19,7 @@ from kqr.book.rules import BUILDER_SHA256
 from kqr.book.store import BookStore
 from kqr.book.types import WINDOW_SCHEMA, BookWindow
 from kqr.core.canonical import digest
+from kqr.core.visibility import Answer
 from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Account, AsOf, Event, Kind, Strategy, Venue
 from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, replay
@@ -75,27 +76,24 @@ def _reason(a) -> str | None:
 
 
 def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int, max_age_ns: int | None) -> list[list]:
-    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因, 计入龄期上限后策略不可用的原因, 所见的簿事后不获认证的原因]。
+    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因, 计入龄期上限后策略不可用的原因, 实际读到的簿事后不获认证的原因]。没有读到的，后两项沿用前面的原因。
 
     撮合按交易所线判断，策略按收到时刻减去行情延迟压力查询，两者可以不同。各段合起来恰为全部决策，坏段不剔除。
     过期可以发生在没有任何更新的时候，所以有龄期上限时逐次查询。
     """
     out, entity = [], (books.environment, "book", w.market)
     turns = books.update_times(w.market, 0, max(times[-1] - stress_ns, 0) + 1)  # 可见状态只在这些时刻改变
-    last = hidden = doubt = None
+    last = unlimited = None
     for i, t in enumerate(times):
         usable = bool((k := bisect_right(w.usable, t, key=lambda x: x[0])) and t < w.usable[k - 1][1])
         known = t - stress_ns
         if (turn := bisect_right(turns, known)) != last:
-            a = books.as_of(entity, known, max_age_ns=None)
-            last, hidden = turn, _reason(a)
-            if (doubt := hidden) is None:  # 策略看到的那一路不获认证时，另一路获认证也不能替它担保
-                c = books.certified_as_of(w.market, known)
-                doubt = _reason(c) or (None if c.evidence_id == a.evidence_id else "other_lane")
-        if hidden or max_age_ns is None:
-            unfit = hidden
-        else:  # 与回放引擎的换算相同：龄期从决策时刻算，已含延迟压力
-            unfit = "stale" if max_age_ns < stress_ns else _reason(books.as_of(entity, known, max_age_ns=max_age_ns - stress_ns))
+            last, unlimited = turn, books.as_of(entity, known, max_age_ns=None)
+        got, hidden = unlimited, _reason(unlimited)
+        if hidden is None and max_age_ns is not None:  # 与回放引擎的换算相同：龄期从决策时刻算，已含延迟压力。前一路过期时会改读后一路
+            got = Answer(reason="stale") if max_age_ns < stress_ns else books.as_of(entity, known, max_age_ns=max_age_ns - stress_ns)
+        unfit = _reason(got)
+        doubt = unfit or books.lane_doubt(w.market, got.value.lane, known)  # 只问策略实际读到的那一路
         if out and out[-1][2:] == [usable, hidden, unfit, doubt]:
             out[-1][1] = i + 1
         else:
@@ -218,7 +216,7 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
         for row in rows:
             if len(row) != 6 or any(type(x) is not int for x in row[:2]) or type(row[2]) is not bool or any(x is not None and (type(x) is not str or not x) for x in row[3:]):
                 raise Unverified(f"{m} 的覆盖记录字段不合法")
-            if row[0] != at or row[1] <= at or row[3] is not None and None in row[4:]:
+            if row[0] != at or row[1] <= at or row[3] is not None and None in row[4:] or row[4] is not None and row[5] is None:
                 raise Unverified(f"{m} 的覆盖记录有缺段、重叠、空段或自相矛盾")
             at = row[1]
         if at != total:
