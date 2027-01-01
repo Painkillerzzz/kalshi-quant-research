@@ -16,6 +16,7 @@ FIELDS = tuple(Reply.__dataclass_fields__)
 class Tape:
     def __init__(self):
         self._rows: dict[str, dict] = {}
+        self._claimed: set[str] = set()
         self._lock = Lock()
 
     def seal(self, turn: Turn, reply: Reply | None, error: str | None = None, receipts: tuple[Receipt, ...] = ()) -> None:
@@ -25,12 +26,16 @@ class Tape:
             "receipts": [flat(r) for r in receipts],
         }  # fmt: skip
         with self._lock:
-            self.unused(turn)
+            if row["turn"] in self._rows:
+                raise AlreadySealed(_sealed(turn))
             self._rows[row["turn"]] = row
 
-    def unused(self, turn: Turn) -> None:
-        if turn.digest() in self._rows:
-            raise AlreadySealed(f"{turn.task.sample_id}/{turn.member.member_id} 这次调用已封存")
+    def claim(self, turn: Turn) -> None:
+        """判重与占用一步完成，同时到达的两次调用只有一次能继续。占用后不退回：调用可能已经发出。"""
+        with self._lock:
+            if turn.digest() in self._rows or turn.digest() in self._claimed:
+                raise AlreadySealed(_sealed(turn))
+            self._claimed.add(turn.digest())
 
     def get(self, turn: Turn) -> dict:
         try:
@@ -61,7 +66,7 @@ class Recorder:
         self._agent, self._tape, self._receipts = agent, tape, receipts
 
     def act(self, turn: Turn) -> Reply:
-        self._tape.unused(turn)  # 先判重再调用
+        self._tape.claim(turn)  # 先占用再调用
         try:
             reply = self._agent.act(turn)
         except Halt:
@@ -86,6 +91,10 @@ class Sealed:
         if row["reply"] is None:
             raise type(row["error"], (Exception,), {})("封存的适配器错误")
         return Reply(**row["reply"])
+
+
+def _sealed(turn: Turn) -> str:
+    return f"{turn.task.sample_id}/{turn.member.member_id} 这次调用已封存或正在进行"
 
 
 def _plain(value):

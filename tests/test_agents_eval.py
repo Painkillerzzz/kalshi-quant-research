@@ -135,6 +135,46 @@ def test_actual_calls_of_debate_and_repeat_are_disclosed_per_sample(case, debate
     assert rep.arms["trio/debate/mean_probability"].calls_over_debate is None
 
 
+def swapped(t):
+    """互换两个普通状态的支付：市场、决策、特征与标签都不变，票的对错却会翻转。"""
+    yes, no, odd = t.states
+    return replace(t, states=(replace(yes, yes_markets=no.yes_markets), replace(no, yes_markets=yes.yes_markets), odd))
+
+
+@pytest.mark.parametrize("llm", [True, False])
+@pytest.mark.parametrize("labelled", [True, False])
+@pytest.mark.parametrize("change", [
+    lambda s: replace(s, tasks={"base": swapped(s.tasks["base"])}),
+    lambda s: replace(s, group_id="one"),
+    lambda s: replace(s, tasks={"base": replace(s.tasks["base"], rules_version="rules-2")}),
+    lambda s: replace(s, tasks={"base": replace(s.tasks["base"], snapshot_id="snap-2")}),
+    lambda s: replace(s, tasks={**s.tasks, "extra": s.tasks["base"]}),
+])
+def test_scoring_refuses_samples_that_differ_from_the_run(change, labelled, llm):
+    """G5-AGENTS-118-06：评分只接受运行时的那份样本清单，没有标签的样本与关闭大模型时也一样。"""
+    r = run(replace(DESIGN, llm_enabled=llm), SAMPLES, {"flat": Flat()}, agents(), OPEN)
+    labels = {k: v for k, v in LABELS.items() if labelled or k != "s1"}
+    with pytest.raises(ValueError, match="运行时不同.*s1"):
+        evaluate(r, [change(s) if s.sample_id == "s1" else s for s in SAMPLES], labels, RS, alpha=0.05)
+
+
+@pytest.mark.parametrize("samples", [[*SAMPLES, SAMPLES[0]], [*SAMPLES, replace(SAMPLES[0], group_id="one")], SAMPLES[1:], [*SAMPLES, sample(9)]])
+def test_scoring_refuses_repeated_missing_or_extra_samples(samples):
+    r, _ = go()
+    with pytest.raises(ValueError, match="与运行不符"):
+        evaluate(r, samples, LABELS, RS, alpha=0.05)
+
+
+def test_order_is_irrelevant_labels_may_come_later_and_the_report_names_its_samples():
+    r, rep = go()
+    assert flat(evaluate(r, SAMPLES[::-1], LABELS, RS, alpha=0.05)) == flat(rep)
+    partly = evaluate(r, SAMPLES, {"s0": LABELS["s0"]}, RS, alpha=0.05)
+    assert partly.arms["trio/max_voting"].unsettled == 3 and partly.samples_digest == rep.samples_digest
+    assert flat(go(samples=SAMPLES[::-1])[1]) == flat(rep)
+    regrouped = [replace(s, group_id="one") for s in SAMPLES]
+    assert go(samples=regrouped)[1].samples_digest != rep.samples_digest
+
+
 def test_llm_switch_off_touches_no_agent_and_leaves_the_baseline_unchanged():
     class Bomb:
         def __getitem__(self, k):

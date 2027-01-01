@@ -10,7 +10,7 @@ from agents_synthetic import BUCKETS, T0, S, Scripted, Tooled, member, task
 from kqr.agents.aggregate import Rule, pool, tally
 from kqr.agents.council import CallBudget, Council, DebatePlan, Mailbox
 from kqr.agents.receipts import Receipts
-from kqr.agents.types import AllowList, AlreadySealed, Reply, Statement, Task
+from kqr.agents.types import AllowList, AlreadySealed, Halt, MissingRecord, Reply, Statement, Task
 
 ABC = tuple(member(x) for x in "abc")
 OPEN = AllowList({"fixture": frozenset({"synthetic"})})
@@ -382,6 +382,43 @@ def test_member_that_saw_late_information_is_isolated_in_every_later_round(break
     assert tally(Rule("max_voting"), task(), ABC, d.final.answers).valid == 2
 
 
+class Slow(Tooled):
+    """首轮用一次工具，之后各轮引用同一份回执。返回、开始与结束时刻各自给定，均相对阶段开启。"""
+
+    def __init__(self, receipts, returned, started=0, finished=5 * S, breaks=False):
+        super().__init__(receipts)
+        self.returned, self.started, self.finished, self.breaks = returned, started, finished, breaks
+
+    def act(self, turn):
+        reply = Scripted.act(self, turn)
+        if turn.phase == "answer":
+            o = turn.opens_at_ns
+            self.issued.append(self.receipts.record(turn, "book", {}, {}, "synthetic", available_at_ns=T0 - S, returned_at_ns=o + self.returned))
+            if self.breaks:
+                raise RuntimeError
+            reply = replace(reply, started_at_ns=o + self.started, finished_at_ns=o + self.finished)
+        return reply if turn.phase == "challenge" else replace(reply, payload=reply.payload | {"evidence_ids": [self.issued[0].evidence_id]})
+
+
+@pytest.mark.parametrize("clock, first_status, later", [
+    (dict(returned=30 * S, finished=30 * S), "ok", "ok"),  # 刚好截止
+    (dict(returned=30 * S, finished=91 * S), "late", "ok"),  # 回答晚，回执不晚
+    (dict(returned=30 * S + 1, finished=91 * S), "late", "exposed"),  # 晚 1 纳秒
+    (dict(returned=90 * S, finished=91 * S), "late", "exposed"),
+    (dict(returned=2 * S, started=2 * S), "ok", "ok"),
+    (dict(returned=2 * S - 1, started=2 * S), "unknown_evidence", "exposed"),  # 早于实际调用开始
+    (dict(returned=S, started=6 * S, finished=5 * S), "clock_error", "exposed"),  # 起止不成立
+    (dict(returned=S, breaks=True), "agent_error:RuntimeError", "exposed"),  # 没有可证明的起止
+])
+def test_receipt_must_return_within_the_call_and_before_the_phase_closes(clock, first_status, later):
+    """内容在决策前就可得，仍不能在拿到之前使用：超时调用的回执不得提前进入下一轮。"""
+    receipts = Receipts(OPEN)
+    agents, first, d = late_debate(receipts, Slow(receipts, **clock))
+    assert status(first) == {"a": first_status, "b": "ok", "c": "ok"}
+    assert [status(p)["a"] for p in d.phases] == [later] * 2
+    assert (agents["a"].issued[0].evidence_id in d.phases[-1].seen["a"].evidence) == (later == "ok")
+
+
 def test_exposure_during_the_debate_silences_the_member_from_then_on():
     receipts = Receipts(OPEN)
     agents, first, d = late_debate(receipts, LateOnce(receipts, when=("challenge", 1)))
@@ -428,6 +465,52 @@ def test_repeating_a_call_is_refused_before_it_is_made():
             again.ask(task(), TOOLED, 30 * S)
     assert len(agent.turns) == 1 and all(x.turns == [] for x in fresh.values())
     assert status(c.ask(task(), TOOLED, 30 * S, scope="other"))["a"] == "ok" and len(agent.turns) == 2
+
+
+def test_repeated_debate_returns_its_budget_and_the_next_sample_still_runs():
+    budget, receipts = CallBudget(per_sample=100, total=18), Receipts(OPEN)
+    agents = {"a": Tooled(receipts), "b": Scripted(0.6), "c": Scripted(0.6)}
+    c, first = ask(agents, None, TOOLED, budget=budget, receipts=receipts)
+    c.debate(task(), TOOLED, first, PLAN)
+    before = budget.used, [len(x.turns) for x in agents.values()], len(agents["a"].issued)
+    for again in (lambda: c.debate(task(), TOOLED, first, PLAN), lambda: c.ask(task(), TOOLED, 30 * S)):
+        with pytest.raises(AlreadySealed):
+            again()
+        assert before == (budget.used, [len(x.turns) for x in agents.values()], len(agents["a"].issued)) and budget.used == 9
+    t = task("s2")
+    assert c.debate(t, TOOLED, c.ask(t, TOOLED, 30 * S), PLAN).ended == "completed" and budget.used == 18
+
+
+class Stops(Scripted):
+    def __init__(self, phase, error):
+        super().__init__(0.6)
+        self.phase, self.error = phase, error
+
+    def act(self, turn):
+        if turn.phase == self.phase:
+            raise self.error
+        return super().act(turn)
+
+
+@pytest.mark.parametrize("phase, error, used", [
+    ("answer", Halt("x"), 2), ("answer", AlreadySealed("x"), 1), ("answer", MissingRecord("x"), 1),
+    ("challenge", Halt("x"), 5), ("challenge", AlreadySealed("x"), 4), ("revise", AlreadySealed("x"), 7),
+])
+def test_stopping_midway_charges_only_what_was_sent(phase, error, used):
+    """a 已发出；b 停下；c 不再发出。一般的停止当作 b 已发出，判重与缺记录则没有。"""
+    budget = CallBudget(per_sample=100, total=100)
+    agents = {"a": Scripted(0.6), "b": Stops(phase, error), "c": Scripted(0.6)}
+    with pytest.raises(type(error)):
+        debate(agents, budget=budget)
+    assert budget.used == used and len(agents["c"].turns) == ["answer", "challenge", "revise"].index(phase)
+
+
+def test_call_refused_for_budget_can_be_made_later():
+    budget = CallBudget(per_sample=3, total=2)
+    c, first = ask({x: Scripted(0.6) for x in "abc"}, budget=budget)
+    assert set(status(first).values()) == {"budget_exhausted"}
+    budget.total = 3
+    assert set(status(c.ask(task(), ABC, 30 * S)).values()) == {"ok"}
 
 
 @pytest.mark.parametrize("bad", [{"tool": "web"}, {"source": "licensed"}])

@@ -10,7 +10,7 @@ from threading import Lock
 from types import MappingProxyType
 
 from kqr.agents.receipts import Receipts
-from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, AlreadySealed, Answer, Challenge, Egress, Halt, Member, Message, Peer, Reply, Statement, Task, Turn, digest
+from kqr.agents.types import ANSWER, CHALLENGE, OK, REVISE, UNKNOWN, Agent, AlreadySealed, Answer, Challenge, Egress, Halt, Member, Message, MissingRecord, Peer, Reply, Statement, Task, Turn, digest
 from kqr.core.strict import strict
 
 
@@ -163,6 +163,7 @@ class Council:
     def __init__(self, agents: Mapping[str, Agent], egress: Egress, budget: CallBudget, *, receipts: Receipts | None = None, require_evidence: bool = True, mapper: Callable = map):
         self._agents, self._egress, self._budget = agents, egress, budget
         self._done: set[str] = set()
+        self._lock = Lock()
         self._receipts, self._require_evidence, self._map = receipts, require_evidence, mapper
 
     def ask(self, task: Task, roster: Sequence[Member], timeout_ns: int, *, replica: int = 0, scope: str = "") -> Phase:
@@ -193,14 +194,15 @@ class Council:
             cost = 2 * sum(not s.exposed for s in last.seen.values())
             if not self._budget.reserve(task.sample_id, cost):
                 return Debate(initial, tuple(phases), None, "budget_exhausted")
-            own = {a.member_id: a.statement for a in last.answers}
-            challenge = self._exchange(task, roster, box, CHALLENGE, n, last, plan.challenge_timeout_ns, own, {})
-            phases.append(challenge)
-            revise = None
-            if challenge.closes_at_ns < task.deadline_ns:
-                revise = self._exchange(task, roster, box, REVISE, n, challenge, plan.revise_timeout_ns, own, _delivered(challenge))
-                phases.append(revise)
-            self._budget.release(task.sample_id, cost - sum(len(p.calls) for p in (challenge, revise) if p))
+            own, sent, revise = {a.member_id: a.statement for a in last.answers}, [], None
+            try:
+                challenge = self._exchange(task, roster, box, CHALLENGE, n, last, plan.challenge_timeout_ns, own, {}, sent)
+                phases.append(challenge)
+                if challenge.closes_at_ns < task.deadline_ns:
+                    revise = self._exchange(task, roster, box, REVISE, n, challenge, plan.revise_timeout_ns, own, _delivered(challenge), sent)
+                    phases.append(revise)
+            finally:  # 中途停下也只计实际发出的次数
+                self._budget.release(task.sample_id, cost - len(sent))
             if revise is None:
                 return Debate(initial, tuple(phases), None, "deadline")
             last = revise
@@ -212,7 +214,7 @@ class Council:
             raise ValueError("成员有工具，须给出工具回执的登记处")
         return roster
 
-    def _exchange(self, task, roster, box: Mailbox, kind: str, n: int, last: Phase, timeout_ns: int, own, heard) -> Phase:
+    def _exchange(self, task, roster, box: Mailbox, kind: str, n: int, last: Phase, timeout_ns: int, own, heard, dispatched: list[str]) -> Phase:
         """公布上一阶段的结果，再让各成员作答。质疑阶段公布观点，修订阶段公布质疑。"""
         opens, sent, refused = last.closes_at_ns, len(box.messages), len(box.rejected)
         deadline = min(opens + timeout_ns, task.deadline_ns)
@@ -236,18 +238,29 @@ class Council:
             turns.append(Turn(task, m, kind, n, last.replica, opens, deadline, own[me], peers, last.scope))
             before = had[me]
             seen[me] = replace(before, sources=before.sources | {s for x in inbox for s in x.sources}, evidence=before.evidence | {e for x in inbox for e in x.body.evidence_ids})
-        return replace(self._phase(turns, seen, aliases, paid=True), messages=new, rejected=tuple(box.rejected[refused:]))
+        return replace(self._phase(turns, seen, aliases, dispatched), messages=new, rejected=tuple(box.rejected[refused:]))
 
-    def _phase(self, turns: list[Turn], seen: dict[str, Seen], names: Mapping[str, Mapping[str, str]] | None = None, *, paid: bool = False) -> Phase:
+    def _phase(self, turns: list[Turn], seen: dict[str, Seen], names: Mapping[str, Mapping[str, str]] | None = None, dispatched: list[str] | None = None) -> Phase:
+        """dispatched 记下发出的调用。给出时预算已由调用者预留，否则在这里预留。"""
         # 每次派发前都重新核对外发许可，此前工具与同伴带来的来源一并计入
         status = {t.member.member_id: "egress_denied" for t in turns if self._egress.denied(seen[t.member.member_id].sources, t.member)}
         status |= {me: "exposed" for me, s in seen.items() if s.exposed}
         ready = [t for t in turns if t.member.member_id not in status]
-        self._once(ready)
+        paid, sent, halted = dispatched is not None, [] if dispatched is None else dispatched, []
+        self._claim(ready)
         if not paid and not self._budget.reserve(turns[0].task.sample_id, len(ready)):
+            self._unclaim(ready, sent)
             status |= {t.member.member_id: "budget_exhausted" for t in ready}
             ready = []
-        results = dict(zip((t.member.member_id for t in ready), self._map(self._call, ready), strict=True))
+        try:
+            results = dict(zip((t.member.member_id for t in ready), self._map(lambda t: self._call(t, sent, halted), ready), strict=True))
+            if halted:
+                raise halted[0]
+        except BaseException:
+            self._unclaim(ready, sent)
+            if not paid:
+                self._budget.release(turns[0].task.sample_id, len(ready) - len(sent))
+            raise
         answers, calls = [], []
         for t in turns:
             me = t.member.member_id
@@ -257,7 +270,7 @@ class Council:
             reply = results[me]
             receipts = self._receipts.of(t) if self._receipts else ()
             # 执行过的工具一律计入来源，不论作答是否提到、调用是否成功；时点不合格的不能引用，以后也不能
-            fit = [r for r in receipts if r.timely(t, reply.finished_at_ns if isinstance(reply, Reply) else t.deadline_ns)]
+            fit = [r for r in receipts if r.timely(t, reply if isinstance(reply, Reply) else None)]
             seen[me] = Seen(seen[me].sources | {r.source for r in receipts}, seen[me].evidence | {r.evidence_id for r in fit}, len(fit) < len(receipts))
             if isinstance(reply, str):
                 answers.append(Answer(me, reply))
@@ -270,20 +283,36 @@ class Council:
         closes = first.opens_at_ns if not called else max(on_time) if len(on_time) == len(called) else first.deadline_ns
         return Phase(first.task.digest, digest([t.member for t in turns]), first.phase, first.round, first.replica, first.opens_at_ns, closes, tuple(answers), tuple(calls), seen, scope=first.scope)
 
-    def _once(self, turns: list[Turn]) -> None:
-        """派发前判重。已经执行过，或登记处已有它的回执，都说明会借用另一次执行的结果。"""
-        for t in turns:
-            if t.digest() in self._done or self._receipts and self._receipts.of(t):
-                raise AlreadySealed(f"{t.task.sample_id}/{t.member.member_id} 第 {t.round} 轮 {t.phase} 已经执行过")
-        self._done |= {t.digest() for t in turns}
+    def _claim(self, turns: list[Turn]) -> None:
+        """派发前整组判重并占用。已经执行过，或登记处已有它的回执，都说明会借用另一次执行的结果。"""
+        with self._lock:
+            for t in turns:
+                if t.digest() in self._done or self._receipts and self._receipts.of(t):
+                    raise AlreadySealed(f"{t.task.sample_id}/{t.member.member_id} 第 {t.round} 轮 {t.phase} 已经执行过")
+            self._done |= {t.digest() for t in turns}
 
-    def _call(self, turn: Turn) -> Reply | str:
+    def _unclaim(self, turns: list[Turn], sent: list[str]) -> None:
+        """没有发出的退回占用，以后仍可执行。"""
+        with self._lock:
+            self._done -= {t.digest() for t in turns} - set(sent)
+
+    def _call(self, turn: Turn, sent: list[str], halted: list[Halt]) -> Reply | str | None:
+        """sent 记下发出的调用，halted 记下须停下的错误。有一个停下，尚未开始的就不再发出。"""
+        if halted:
+            return None
         try:
             reply = self._agents[turn.member.member_id].act(turn)
-        except Halt:
-            raise
+        except (AlreadySealed, MissingRecord) as e:  # 都在调用之前抛出，没有发出
+            halted.append(e)
+            return None
+        except Halt as e:
+            sent.append(turn.digest())
+            halted.append(e)
+            return None
         except Exception as e:  # 一位成员的适配器出错不影响其他成员
+            sent.append(turn.digest())
             return f"agent_error:{type(e).__name__}"
+        sent.append(turn.digest())
         return reply if isinstance(reply, Reply) else "agent_error:no_reply"
 
     def _check(self, turn: Turn, reply: Reply, seen: Seen, names: Mapping[str, str]) -> Answer:

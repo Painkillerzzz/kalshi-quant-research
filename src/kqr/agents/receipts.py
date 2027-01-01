@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from threading import Lock
 
-from kqr.agents.types import Egress, Turn, digest
+from kqr.agents.types import Egress, Reply, Turn, digest
 from kqr.core.strict import strict
 
 
@@ -37,9 +37,14 @@ class Receipt:
         """作答引用这个标识。由全部内容求得，改动任何一项即不同。"""
         return "tool:" + digest(self)
 
-    def timely(self, turn: Turn, finished_at_ns: int) -> bool:
-        """内容在决策时已经可得，且执行发生在本次调用之内。"""
-        return self.available_at_ns <= turn.task.request.decision_time_ns and turn.opens_at_ns <= self.returned_at_ns <= finished_at_ns
+    def timely(self, turn: Turn, reply: Reply | None) -> bool:
+        """内容在决策时已经可得，且在实际调用期间、本阶段截止之前返回。两条时钟分别核对。
+
+        调用抛出异常，或它自报的起止时刻不成立时，无法证明何时拿到，一律不合格。
+        """
+        if reply is None or reply.turn_digest != turn.digest() or not turn.opens_at_ns <= reply.started_at_ns <= reply.finished_at_ns:
+            return False
+        return self.available_at_ns <= turn.task.request.decision_time_ns and reply.started_at_ns <= self.returned_at_ns <= min(reply.finished_at_ns, turn.deadline_ns)
 
 
 class Receipts:

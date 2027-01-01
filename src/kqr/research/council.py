@@ -101,6 +101,18 @@ class Sample:
 
 
 @dataclass(frozen=True)
+class Pin:
+    """运行时固定的样本内容：分组，与各输入视图的任务摘要。摘要含状态表、规则版本、快照与请求。"""
+
+    group_id: str
+    tasks: Mapping[str, str]
+
+    @classmethod
+    def of(cls, s: Sample) -> "Pin":
+        return cls(s.group_id, {view: t.digest for view, t in sorted(s.tasks.items())})
+
+
+@dataclass(frozen=True)
 class Record:
     """一个样本在一种方法下的结果。"""
 
@@ -141,6 +153,7 @@ class Run:
     design: Design
     records: tuple[Record, ...]
     transcripts: tuple[Transcript, ...]
+    samples: Mapping[str, Pin]  # 评分时须给出完全相同的样本
 
 
 def run(design: Design, samples: Sequence[Sample], models: Mapping[str, ProbabilityModel], agents: Mapping[str, Agent] | None, egress: Egress | None, *, receipts: Receipts | None = None, mapper: Callable = map) -> Run:
@@ -157,7 +170,7 @@ def run(design: Design, samples: Sequence[Sample], models: Mapping[str, Probabil
             found, transcript = _panel(design, plan, s.tasks[plan.view], council)
             records += found
             transcripts.append(transcript)
-    return Run(design, tuple(records), tuple(transcripts))
+    return Run(design, tuple(records), tuple(transcripts), {s.sample_id: Pin.of(s) for s in samples})
 
 
 def _baseline(design: Design, name: str, task: Task, model: ProbabilityModel) -> Record:
@@ -304,6 +317,7 @@ class DebateStats:
 @dataclass(frozen=True)
 class Report:
     design_digest: str
+    samples_digest: str  # 完整样本清单的版本：编号、分组与各视图的任务摘要
     environment: str
     exploratory: bool
     attempts: int  # 多重检验的次数：此前的比较加本次全部比较
@@ -315,8 +329,10 @@ class Report:
 
 def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Label, ...]], resampling: Resampling, *, alpha: float, exploratory: bool = False) -> Report:
     by_id, arms = {s.sample_id: s for s in samples}, {}
-    if set(by_id) != {r.sample_id for r in run.records} or set(labels) - set(by_id):
+    if len(by_id) != len(samples) or set(by_id) != set(run.samples) or set(labels) - set(by_id):
         raise ValueError("样本或标签与运行不符")
+    if changed := sorted(k for k, s in by_id.items() if Pin.of(s) != run.samples[k]):
+        raise ValueError(f"样本的分组、状态表、规则、快照或输入与运行时不同: {changed[:5]}")
     for r in run.records:
         arms.setdefault(r.arm, []).append(r)
     views = {f"baseline/{n}": v for n, v in run.design.baselines.items()} | {p.name: p.view for p in run.design.panels}
@@ -340,7 +356,7 @@ def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Lab
         except TooFewBlocks:
             compared[f"{a} vs {b}"] = None
     return Report(
-        run.design.digest, used[0].request.environment, unproven, run.design.prior_attempts + len(wanted),
+        run.design.digest, digest(run.samples), used[0].request.environment, unproven, run.design.prior_attempts + len(wanted),
         {arm: _arm(rows, by_id, view(arm), truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, compared,
         {p.name: _debate(run, p, by_id, truth) for p in run.design.panels if p.debate and run.design.llm_enabled}, {p.name: x for p in run.design.panels if (x := _repeated(p))},
     )  # fmt: skip

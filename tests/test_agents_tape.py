@@ -1,12 +1,16 @@
 """封存与离线回放。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from time import sleep
+
 import pytest
 
 from agents_synthetic import T0, S, Scripted, Tooled, member, task
 from kqr.agents.council import CallBudget, Council, DebatePlan
 from kqr.agents.receipts import Receipts
 from kqr.agents.tape import Recorder, Sealed, Tape
-from kqr.agents.types import AllowList, MissingRecord, flat
+from kqr.agents.types import AllowList, AlreadySealed, MissingRecord, flat
 
 ABC = tuple(member(x) for x in "abc")
 OPEN = AllowList({"fixture": frozenset({"synthetic"})})
@@ -83,3 +87,26 @@ def test_tool_receipts_are_sealed_with_the_call_and_replayed(late):
     loaded = Tape.loads(tape.dumps())
     receipts, roster, agents = session(lambda x, r: Sealed(loaded, r))
     assert flat(play(agents, roster, receipts=receipts)) == flat(live)
+
+
+def test_simultaneous_calls_on_one_tape_run_once():
+    """先查后调用会让两次都通过；占用与判重一步完成，只有一次能执行。"""
+    tape, gate, ran = Tape(), Barrier(8), []
+
+    class Counts(Scripted):
+        def act(self, turn):
+            ran.append(turn.member.member_id)
+            sleep(0.05)
+            return super().act(turn)
+
+    def once(_):
+        agents = {x: Recorder(Counts(0.6), tape, Receipts(OPEN)) for x in "abc"}
+        gate.wait()
+        try:
+            return Council(agents, OPEN, CallBudget(100, 100)).ask(task(), ABC, 30 * S)
+        except AlreadySealed:
+            return None
+
+    with ThreadPoolExecutor(8) as ex:
+        done = [x for x in ex.map(once, range(8)) if x]
+    assert sorted(ran) == ["a", "b", "c"] and len(done) == 1 and len(tape.dumps().splitlines()) == 3
