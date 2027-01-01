@@ -14,6 +14,8 @@
 
 原字符串与换算值同时保存。不能整除时进隔离表，不四舍五入。行权价可能是 JSON 数字，用十进制解析，保留原文。
 
+外来 JSON 的对象与数组嵌套至多 100 层，更深的按坏记录处理：目录页整页拒绝并留下引用，原始段照常保存。真实响应不到 10 层。
+
 ## 2. 方向
 
 全系统只有一套口径：YES 轴。
@@ -178,6 +180,8 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 | 标准 | `contract_versions`、`rule_templates`、`contract_observations`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`trade_evidence`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
 | 标签 | `settlements`、`settlement_corrections` |
 | 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
+
+研究侧的样本键、特征、预测与标签的类型见 [data-access.md](data-access.md)。
 
 标签表由 `src/kqr/catalog/settlements.py` 建立，`known_at` 返回某一刻为止收到的最后一条，只供记账、训练与评估，不经 `as_of`，不得进入策略特征。
 

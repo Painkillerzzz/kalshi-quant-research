@@ -9,6 +9,7 @@
 """
 
 import argparse
+import math
 import re
 import sys
 import time
@@ -201,6 +202,13 @@ def _instant(text) -> int | None:
     return None if ns % NS else ns // NS
 
 
+def _pause(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < math.inf:  # 非数也不满足
+        raise argparse.ArgumentTypeError("须为非负的有限秒数")
+    return value
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="核对例行维护时段没有挂牌，只读公开接口，不需要密钥")
     p.add_argument("--environment", required=True, choices=["prod", "demo", "synthetic"])
@@ -208,7 +216,7 @@ def main(argv=None) -> int:
     p.add_argument("--data-dir", required=True, type=Path)
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
-    p.add_argument("--pause-s", type=float, default=0.2, help="每次请求之间的间隔")
+    p.add_argument("--pause-s", type=_pause, default=2, help="每次请求之前等待的秒数。只管本进程；限额可能与同机的其他采集共用，不要调小")
     p.add_argument("--loopback-port", type=int, help="仅用于 synthetic")
     a = p.parse_args(argv)
     first, last = _instant(a.first), _instant(a.last)
