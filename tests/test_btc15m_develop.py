@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pyarrow.parquet as pq
 import pytest
+from helpers import btc15m_samples_read_once
 
 from kqr.models.btc15m.adapter import IndexProbability
 from kqr.models.btc15m.baselines import RandomWalk
@@ -30,6 +31,12 @@ FAST = develop.PARAMS | {"paths": "20"}
 @cache
 def samples(path):
     return develop.samples(Dataset(path / "dataset"))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def samples_read_once():
+    with btc15m_samples_read_once():
+        yield
 
 
 def build(path, **kw):

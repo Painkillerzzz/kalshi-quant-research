@@ -20,13 +20,14 @@ from kqr.book.store import BookStore
 from kqr.book.types import WINDOW_SCHEMA, BookWindow
 from kqr.core.canonical import digest
 from kqr.core.visibility import Answer
-from kqr.ledger.types import CancelRequested
+from kqr.ledger.book import Book
+from kqr.ledger.types import CancelRequested, encode
 from kqr.replay.api import Account, AsOf, Event, Kind, Strategy, Venue
 from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, replay
 from kqr.replay.record import Tally, lines_sha256, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/8"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，/7 没有策略逐次读到的盘口与逐笔，不再接受
+RECORD_SCHEMA = "book-provenance/9"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，/6 没有撮合规则的来源，/7 没有账户事实的摘要，/8 没有策略逐次读到的盘口与逐笔，不再接受
 
 
 class Unverified(RuntimeError):
@@ -42,6 +43,19 @@ def _covered(w: BookWindow, start_ns: int, end_ns: int, latency) -> None:
 def _record(**values) -> dict:
     record = {"schema": RECORD_SCHEMA, "builder_sha256": BUILDER_SHA256, **values}  # 标准层打开时已核对与此一致
     return record | {"record_sha256": digest(record)}
+
+
+def ledger_digest(book: Book, facts: Iterable[tuple[object, int]]) -> str:
+    """账本设定与它按次序收到的每条 (事实, 时刻) 的摘要，含申请原文与所用费率。研究导出用同一算法。"""
+    return digest([[book.environment, book.precision, book.precision_verified], [[at, encode(f)] for f, at in facts]])
+
+
+def ledger_row(book: Book, facts: Iterable[tuple[object, int]]) -> dict:
+    """运行刚结束时由入口写下，事后给出的事实须与它相同，才能证明出自这次运行。"""
+    return {
+        "environment": book.environment, "precision_e6": book.precision, "precision_verified": book.precision_verified,
+        "facts_sha256": ledger_digest(book, facts), "entries_sha256": lines_sha256(e.to_row() for e in book.entries),
+    }  # fmt: skip
 
 
 class VenueLog:
@@ -221,6 +235,7 @@ def replay_from_books(
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)), rules=rules,
         venue_coverage=log.rows, policy_reads=dict(sorted(watched.reads.items())), policy_trades=dict(sorted(watched.trades.items())),
+        ledger=ledger_row(account.ledger, account.facts()) if callable(getattr(account, "facts", None)) else None,  # 见 RecordedAccount
     )  # fmt: skip
 
 

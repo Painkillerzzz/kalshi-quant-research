@@ -23,6 +23,7 @@ from kqr.core.canonical import digest, is_sha256
 from kqr.data.hindsight import LabelRow
 from kqr.data.vault import Vault, write_labels
 from kqr.ingest.segments import SegmentStore
+from kqr.ledger.book import Book
 from kqr.ledger.fees import terms_from_version
 from kqr.ledger.types import CancelRequested, CashMove, Determination, SettlementPaid
 from kqr.replay.api import Decision, Event, Kind, Tier
@@ -39,6 +40,22 @@ from kqr.research.settlements import SettlementMismatch, check_content, reconcil
 from kqr.research.verdict import judge
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
+
+@pytest.fixture(autouse=True, scope="module")
+def rows_read_once():
+    """每次回放都新开一个库，逐分区重读同样的内容。打开时已逐文件核对摘要，清单摘要即确定全部内容，所以同一份库的行在本文件内只读一次。"""
+    real, kept = BookStore._read, {}
+
+    def read(self, table, column, value):
+        key = self.manifest["books_sha256"], table, column, value
+        if key not in kept:
+            kept[key] = real(self, table, column, value)
+        return list(kept[key])  # 库只读取各行，不改写
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(BookStore, "_read", read)
+        yield
+
 
 DAYS, AGE = range(7, 27), 30 * H
 LEVELS = {"yes": [["0.4000", "4.00"]], "no": [["0.5000", "4.00"], ["0.4000", "4.00"]]}  # 卖一 0.50
@@ -88,6 +105,19 @@ class OpenRules(StubRules):
         return grade
 
 
+class Recorded:
+    """运行结束时交出账本与全部事实，见 RecordedAccount。其余原样转交。"""
+
+    def __init__(self, inner):
+        self._inner, self.ledger = inner, inner.book
+
+    def facts(self):
+        return self._inner.facts
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 class Lab:
     def __init__(self, books, names=("M",), change=lambda setup, parts: None):
         self.books, self.names, self.change = books, names, change
@@ -103,15 +133,15 @@ class Lab:
         w.terms = terms_from_version(setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value, 100)
         config = ReplayConfig(setup.environment, setup.start_ns, setup.decision_end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
         strategy = NeverTrade() if setup.role == NO_TRADE else Reader(w.plan, config.decision_times(), setup.fit_cutoff_ns)
-        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r, "rules": OpenRules(*markets)}
+        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r, "rules": OpenRules(*markets), "account": Recorded, "told": lambda book, facts: (book, facts)}
         parts["again"] = parts["rules"]
         self.change(setup, parts)
         account, books = w.account(w), parts["books"]
         venue = lambda rules: SimVenue.from_contracts(rules, lambda t, at: Grade.C, model=setup.fill)  # noqa: E731
         until = setup.end_ns
-        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(parts["rules"]), account, max_age_ns=parts["age"])
+        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(parts["rules"]), parts["account"](account), max_age_ns=parts["age"])
         events = [*w.events, *(e for m in parts["markets"] for e in book_events((ENV, m), books.window(m, setup.start_ns, until)[1]))]
-        return Completed(account.book, account.facts, Source(result, config, tuple(events), venue(parts["again"]), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
+        return Completed(*parts["told"](account.book, account.facts), Source(result, config, tuple(events), venue(parts["again"]), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
 
 
 def gated(threshold="0.9", **kw):
@@ -174,7 +204,7 @@ class Settled:
 def label(day, value=10_000, revision=0, at=None, evidence="ev-r", ticker=None, **kw):
     at = day * D + 12 * H if at is None else at
     result = {10_000: "yes", 0: "no", None: None}.get(value, "scalar")
-    return LabelRow(ENV, f"EV-{ticker or f'M{day}'}", ticker or f"M{day}", revision, "synthetic", result, value, None, None, (evidence,), "V1", at, **kw)
+    return LabelRow(ENV, f"EV-{ticker or f'M{day}'}", ticker or f"M{day}", revision, "synthetic", result, value, None, None if value is None else at, (evidence,), "V1", at, **kw)
 
 
 def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, labels=None, **kw):
@@ -687,6 +717,160 @@ def test_a_market_only_the_vault_knows_is_asked_about_even_without_a_definition(
     listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
     with pytest.raises(SettlementMismatch, match="N7"):
         go(desk(registry, Lab(books, names), listing=listing, labels=asked))
+
+
+def split_deposit(book, facts):
+    """事后另造一份自洽的账：期初入金拆成两笔，总额不变。"""
+    (first, at), *rest = facts
+    half = first.amount_e6 // 2
+    facts = [(replace(first, amount_e6=half), at), (replace(first, move_id="D0b", amount_e6=first.amount_e6 - half, evidence_id="ev-b"), at), *rest]
+    again = Book(ENV, book.precision, book.precision_verified)
+    for f, t in facts:
+        again.apply(f, t)
+    return again, facts
+
+
+@pytest.mark.parametrize("edit", [{"told": split_deposit}, {"account": lambda account: account}])
+@pytest.mark.parametrize("role", ["candidate", NO_TRADE])
+def test_the_books_scored_are_those_of_the_run(registry, store, edit, role):
+    """账本与事实在运行之后才由接入方交来，自洽不等于出自这次运行：须与入口当时记下的摘要相同。账户交不出事实的，同样不能收样。"""
+    def change(setup, parts):
+        if setup.role == role:
+            parts.update(edit)
+    with pytest.raises(Unverified, match="账本事实"):
+        go(desk(registry, Lab(store(tape()), change=change)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+def stated(field, ahead, kind=Kind.FUNDS_AVAILABLE):
+    """只改内层写明的时刻，外层来源时刻、可知时刻与证据都不动。"""
+    def change(w):
+        for n, x in enumerate(w.events):
+            if x.entity[1] == "M7" and x.kind is kind:
+                w.events[n] = replace(x, payload=replace(x.payload, **{field: getattr(x.payload, field) + ahead}))
+    return change
+
+
+@pytest.mark.parametrize("edit", [*(stated("paid_at_ns", x) for x in (1, 2 * H, 10 * D)), *(stated("determined_at_ns", x, Kind.RESULT) for x in (1, 2 * H))])
+@pytest.mark.parametrize("role, scenario", [(None, None), ("candidate", "base"), ("candidate", "latency_x2"), (NO_TRADE, "base")])
+def test_cash_is_never_released_before_the_stated_time(registry, store, edit, role, scenario):
+    """G5-EVAL-177-04：事件 12 时送达，内容却写明更晚才出结果或到账。账本按送达入账，现金会提前可用。"""
+    def change(setup, parts):
+        if role is None or (setup.role, setup.scenario) == (role, scenario):
+            edit(parts["world"])
+    with pytest.raises(SettlementMismatch, match="M7.*晚于"):
+        go(desk(registry, Lab(store(tape()), change=change)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+S = 10**9
+
+
+@pytest.mark.parametrize("stated_ns, at, precision, seen, ok", [
+    (5 * H, 5 * H, 1, 6 * H, True),  # 事件晚到
+    (5 * H - S, 5 * H, 1, 5 * H, True),  # 来源稍后才发布，时钟不必相等
+    (5 * H + S // 2, 5 * H, S, 5 * H + S // 2, True),  # 来源只到秒，内容更细
+    (5 * H + S // 2, 5 * H, S, 5 * H + S // 2 - 1, False),  # 在来源的精度之内，但收到时还没有到
+    (5 * H + S, 5 * H, S, 6 * H, False),  # 收到时已过，但来源发布时还没有到，只能是预告
+    (5 * H, None, 1, 5 * H, True), (5 * H + 1, None, 1, 5 * H, False),  # 没有来源时刻
+    (5 * H, 5 * H, 1, 5 * H - S, True),  # 来源时钟偏快，送达取较晚者
+])  # fmt: skip
+@pytest.mark.parametrize("kind", [Kind.RESULT, Kind.RESULT_CORRECTION, Kind.FUNDS_AVAILABLE])
+def test_the_stated_time_must_fit_the_source_and_the_delivery(kind, stated_ns, at, precision, seen, ok):
+    body = SettlementPaid(ENV, "M7", 0, stated_ns, "e") if kind is Kind.FUNDS_AVAILABLE else Determination(ENV, "M7", 0, 0, stated_ns, "e")
+    events = [Event("life", 1, kind, (ENV, "M7"), at, precision, seen, Tier.V1, "e", body)]
+    if ok:
+        return check_content(events)
+    with pytest.raises(SettlementMismatch, match="晚于"):
+        check_content(events)
+
+
+@pytest.mark.parametrize("rows, paid, ok", [
+    ([label(7)], 12 * H, True), ([label(7)], 20 * H, True),
+    ([label(7)], 12 * H - 1, False),  # 早于标签库所知的结算
+    ([replace(label(7), settled_at_ns=None)], 13 * H, False),  # 只有结果，没有结算时刻
+    ([replace(label(7), settled_at_ns=None), replace(label(7), observation=1, available_at_ns=7 * D + 14 * H)], 13 * H, False),  # 结算时刻 14 时才得知
+    ([replace(label(7), settled_at_ns=None), replace(label(7), observation=1, available_at_ns=7 * D + 14 * H)], 14 * H, True),
+    ([replace(label(7), settled_at_ns=7 * D + 15 * H)], 13 * H, False),
+])  # fmt: skip
+def test_a_payment_needs_the_settlement_to_be_known(rows, paid, ok):
+    """公布结果不等于资金可用：到账不得早于标签库所知的结算时刻，也不得在得知它之前送达。"""
+    at = 7 * D + paid
+    told = [result(), payment(at, at, 1, at)]
+    if ok:
+        assert is_sha256(reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D))
+        return
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
+
+
+def payment(paid, at, precision, seen):
+    return Event("life", 2, Kind.FUNDS_AVAILABLE, (ENV, "M7"), at, precision, seen, Tier.V1, "ev-p", SettlementPaid(ENV, "M7", 0, paid, "ev-p"))
+
+
+NOON = 7 * D + 12 * H
+LATE = NOON + S // 2  # 标签 12 时整可知，写明的结算时刻却晚半秒：两处时钟不同
+FINE = [replace(label(7), settled_at_ns=LATE)]
+COARSE = [replace(label(7), settled_at_coarse=True)]  # 只知道在 12 时整起的一秒之内
+def refined(seen):
+    return [*COARSE, replace(FINE[0], observation=1, available_at_ns=seen)]
+
+
+@pytest.mark.parametrize("rows, paid, at, precision, seen, ok", [
+    (FINE, NOON, NOON, S, NOON, False),  # 来源只到秒，说明不了到账在结算之后
+    (FINE, LATE - 1, NOON, S, NOON + S, False), (FINE, LATE - 1, LATE - 1, 1, NOON + S, False),  # 早 1 ns，送达再晚也不能自证
+    (FINE, LATE, NOON, S, LATE, True), (FINE, LATE, LATE, 1, LATE, True),  # 恰好相等
+    (FINE, LATE + 1, NOON + 2 * S, S, NOON + 3 * S, True),  # 来源迟发，到账时刻合法
+    (FINE, LATE - 1, None, S, NOON + S, False), (FINE, LATE, None, S, LATE, True),  # 没有来源时刻
+    (COARSE, NOON, NOON, S, NOON + S, False), (COARSE, NOON + S - 2, NOON, S, NOON + S, False), (COARSE, NOON + S - 1, NOON, S, NOON + S, True),
+    (refined(LATE), LATE, NOON, S, LATE, True), (refined(LATE), LATE - 1, NOON, S, LATE, False),  # 同一秒内补足精度，送达时已知
+    (refined(LATE + 1), LATE, NOON, S, LATE, False),  # 送达之后才补足，当时不能证明
+])  # fmt: skip
+def test_the_precision_of_the_source_never_releases_cash_early(rows, paid, at, precision, seen, ok):
+    """G5-EVAL-177-05：精度说的是来源时间，不能用来放宽到账的下界。"""
+    told, labels = [result(), payment(paid, at, precision, seen)], Settled(only(7, *rows))
+    if ok:
+        assert is_sha256(reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D))
+        return
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
+
+
+@pytest.mark.parametrize("at", [NOON, None])
+@pytest.mark.parametrize("paid, rows, ok", [(NOON, FINE, False), (LATE - 1, FINE, False), (LATE, FINE, True), (LATE + H, FINE, True), (NOON, COARSE, False), (LATE, refined(LATE), True), (LATE, refined(LATE + 1), False)])
+@pytest.mark.parametrize("role, scenario", [(None, None), ("candidate", "base"), ("candidate", "latency_x2"), (NO_TRADE, "base")])
+def test_every_run_proves_its_cash_came_after_the_settlement(registry, store, at, paid, rows, ok, role, scenario):
+    def change(setup, parts):
+        w, here = parts["world"], role is None or (setup.role, setup.scenario) == (role, scenario)
+        for n, x in enumerate(w.events):
+            if x.entity[1] == "M7" and x.kind is Kind.FUNDS_AVAILABLE:
+                t = paid if here else NOON + 2 * H  # 其余各组合法
+                w.events[n] = replace(x, exchange_at_ns=at, exchange_precision_ns=S, available_at_ns=t, payload=replace(x.payload, paid_at_ns=t)) if at is None or t < NOON + S else replace(x, exchange_at_ns=t, available_at_ns=t, payload=replace(x.payload, paid_at_ns=t))
+    d = desk(registry, Lab(store(tape()), change=change), labels=Settled(only(7, *rows)))
+    if ok and role is None:  # 只改一组会使各组输入不同，另有拒绝
+        go(d)
+        return
+    with pytest.raises(SettlementMismatch if not ok else ValueError):
+        go(d)
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+def test_the_digest_names_the_observation_a_payment_relied_on():
+    """G5-EVAL-177-06：首次观测没有结算时刻，据以放行的是其后补齐的一次，摘要须随它改变。"""
+    bare = replace(label(7), settled_at_ns=None)
+    def proof(*later, paid=15 * H):
+        told = [result(), payment(7 * D + paid, 7 * D + paid, 1, 7 * D + paid)]
+        return reconcile(told, Settled(only(7, bare, *later)), ENV, ["M7"], 7 * D, 8 * D)
+    filled = replace(label(7), observation=1, available_at_ns=7 * D + 13 * H)
+    others = [
+        replace(filled, available_at_ns=7 * D + 14 * H), replace(filled, settled_at_ns=NOON + S), replace(filled, settled_at_coarse=True), replace(filled, evidence_ids=("ev-other",)),
+        replace(filled, evidence_ids=("ev-r", "ev-owner")), replace(filled, observation=2),
+    ]  # fmt: skip
+    assert len({proof(x) for x in [filled, *others]}) == 7
+    assert proof(filled) == proof(filled, label(7, 0, 1, 8 * D))  # 段尾之外的改判不影响本段
+    assert proof(filled) != proof(filled, paid=16 * H)
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        proof(replace(filled, available_at_ns=7 * D + 15 * H + 1))
 
 
 def test_late_payment_and_repeated_observation_are_still_accepted(registry, store):

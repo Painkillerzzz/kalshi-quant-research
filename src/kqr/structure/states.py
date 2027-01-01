@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
+from math import sumprod
 
 from kqr.catalog.types import Contract
 from kqr.core.strict import strict
@@ -132,12 +133,12 @@ def worst_payout(kind: str, payouts: dict, counts: list[int], principals: list[i
     refund    任意若干腿退回本金、其余正常结算，费用不退。
     """
     if kind in ("grid", "off_grid"):
-        return min((sum(p * c for p, c in zip(row, counts, strict=True)) for row in payouts[kind]), default=None)
+        return min([sumprod(row, counts) for row in payouts[kind]], default=None)
     rows = [row for k in value_kinds for row in payouts[k]]
     if kind == "no_data":
         return 0
     if kind == "split":
-        return sum(min(row[i] for row in rows) * c for i, c in enumerate(counts))
+        return sumprod(map(min, *rows), counts) if len(rows) > 1 else sumprod(rows[0], counts)
     if kind == "refund":
-        return min(sum(min(p * c, own) for p, c, own in zip(row, counts, principals, strict=True)) for row in rows)
+        return min([sum([min(p * c, own) for p, c, own in zip(row, counts, principals, strict=True)]) for row in rows])
     raise ValueError(f"未知情形: {kind}")

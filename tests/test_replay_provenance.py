@@ -689,7 +689,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/6"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/8"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -914,6 +914,28 @@ def test_账户自行撤单经真实引擎运行后归到原委托且只释放�
     (r, record), *_ = go(1, 0, 4500, halt=9000)  # 没有及时停机，挂到 4.6 秒才到期
     with pytest.raises(Unverified, match="窗口之外"):
         require_sample(r, record, [CHAIN_TICKER])
+
+
+@pytest.mark.parametrize("stress, seen_from", [(0, 15), (3 * S // 2, 17)])
+def test_逐笔收全的证明也按扣除延迟后的时刻给出(store, stress, seen_from):  # noqa: F811
+    """15 秒收到的成交才证明 11 至 14 秒没有漏收；压力 1.5 秒时要到 17 秒的决策才看得到。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(9, 1, M1)
+    for n, at in enumerate((10, 11, 15), 1):
+        t.trade(at, str(n), n)
+    t.delta(30, 2, M1)
+    books, got = store(t), {}
+
+    class Reader(NeverTrade):
+        def decide(self, clock, state, account, params):
+            got[clock.now_ns // S] = state.trade_coverage(M1)
+            return super().decide(clock, state, account, params)
+
+    config = settings(14 * S, end_ns=20 * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress))
+    r, _ = replay_from_books(config, books.root, sha(books), [M1], 25 * S, [], {}, Reader(), StubVenue(), StubAccount())
+    assert "strategy_errors" not in r.stats and [at for at, a in got.items() if a.ok] == list(range(seen_from, 20))
+    assert all((a.value.since_ns, a.value.proved_ns) == (11 * S, 14 * S) for a in got.values() if a.ok)
+    assert got == {at: books.trade_coverage_as_of(M1, at * S - stress) for at in got}
 
 
 @pytest.mark.parametrize("stress", [0, 3 * S // 2])
