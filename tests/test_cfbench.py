@@ -620,9 +620,9 @@ def test_report_accounts_for_each_lane(tmp_path):
     assert r["missing_seconds"] == 0
     assert r["lanes"] == {
         "BRTI#a": {"connections": 2, "closed": {"closed_1001": 1, "stalled": 1}, "missing_seconds": 6, "breaks": 1, "break_ms": {"p50": 7000, "p95": 7000, "p99": 7000, "max": 7000},
-                   "frames_received": 4, "frames_kept": 3, "connections_uncounted": 1, "longest_block_ms": 70, "backlogs": 0, "backlogs_unfinished": 0, "backlog_ms": {}},
+                   "frames_received": 4, "frames_kept": 3, "connections_uncounted": 1, "longest_block_ms": 70, "backlogs": 0, "backlogs_unfinished": 0, "backlog_ms": {}, "clock_set_back": 0},
         "BRTI#b": {"connections": 1, "closed": {}, "missing_seconds": 0, "breaks": 0, "break_ms": {},
-                   "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}},
+                   "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}, "clock_set_back": 0},
     }  # fmt: skip
 
 
@@ -649,6 +649,26 @@ def test_report_pairs_backlogs_within_one_connection(tmp_path, closed):
         add("b", 1, "ws_backlog", 206, subscription_id="BRTI#b", state="ended")
     lanes = report(tmp_path / "d")["lanes"]
     assert [(x["backlogs"], x["backlogs_unfinished"], x["backlog_ms"]["max"]) for x in lanes.values()] == [(2, 1, 3000), (2, 1, 5000)]
+
+
+def test_a_clock_set_back_is_counted_but_never_measured(tmp_path):
+    """本机时钟回拨：断口与积压的次数照计，时长不可信，单列而不进分位数。另一路正常。"""
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+
+        def add(lane, n, kind, at, **extra):
+            store.append({"source": "kalshi_ws", "connection_instance_id": f"{lane}{n}", "kind": kind, "received_at_ns": (CLOSE + at * 1000) * 10**6, **extra})
+
+        for lane, back in (("a", 3600), ("b", 0)):
+            name = {"subscription_id": f"BRTI#{lane}"}
+            add(lane, 0, "ws_open", 0, **name)
+            add(lane, 0, "ws_frame", 1, raw=json.dumps(tick(CLOSE)))
+            add(lane, 0, "ws_backlog", 10, state="started", **name)
+            add(lane, 0, "ws_backlog", 14 - back, state="ended", **name)
+            add(lane, 1, "ws_open", 15 - 2 * back, **name)
+            add(lane, 1, "ws_frame", 16 - 2 * back, raw=json.dumps(tick(CLOSE + 1000)))
+    lanes = report(tmp_path / "d")["lanes"]
+    picked = [(x["breaks"], x["break_ms"].get("max"), x["backlogs"], x["backlogs_unfinished"], x["backlog_ms"].get("max"), x["clock_set_back"]) for x in lanes.values()]
+    assert picked == [(1, None, 1, 0, None, 2), (1, 15_000, 1, 0, 4000, 0)]
 
 
 def test_report_on_an_empty_directory(tmp_path, capsys):

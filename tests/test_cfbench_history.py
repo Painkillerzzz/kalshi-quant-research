@@ -249,6 +249,35 @@ def test_an_aborted_run_leaves_its_tail_on_record_until_completed(tmp_path, run)
     assert states(d)[0] == {"ok": 6, "failed": 1, "not_attempted": 713}
 
 
+@pytest.mark.parametrize("late_ms", [0, 1000, -200])
+def test_report_finds_a_constant_offset_between_live_and_history(tmp_path, run, late_ms):
+    """实时在源时间 t 给出的是历史 t − late_ms 的值：同一时刻几乎都不同，错开后才全部相符。整点附近两侧不全的点不参与。"""
+    d, source = tmp_path / "h", Source()
+    value = lambda ms: f"{100 + ms // 200 % 9973}.25"  # noqa: E731
+    page = body(START)
+    for row in page["data"]["payload"]:
+        row["value"] = value(row["time"])
+    source.answers = {START: page}
+    run(source, *span(0, 1), "--data-dir", d)
+    seconds = [START * 1000 + s * 1000 for s in (0, 1, 2, 60, 61, 3598, 3599)]
+    live = report(d, store_of(tmp_path / "live", [(t + 100, tick(t, value(t - late_ms))) for t in seconds]))["live"]
+    assert live["offsets_by_hour"] == {iso(START): {"compared": 3, "unchanged": 0, "matched_nowhere": 0, "equal": {str(-late_ms): 3}}}
+    assert live["equal"] == (7 if late_ms == 0 else 0)
+
+
+def test_offsets_ignore_still_seconds_and_single_out_revisions(tmp_path, run):
+    d, source = tmp_path / "h", Source()
+    page = body(START)
+    for row in page["data"]["payload"]:
+        at = row["time"] - START * 1000
+        row["value"] = "100.25" if at < 60_000 else f"{at}.00"
+    source.answers = {START: page}
+    run(source, *span(0, 1), "--data-dir", d)
+    at = START * 1000
+    live = report(d, store_of(tmp_path / "live", [(at + t + 100, tick(at + t, v)) for t, v in ((30_000, "100.25"), (90_000, "90000"), (91_000, "1"))]))["live"]
+    assert live["offsets_by_hour"] == {iso(START): {"compared": 2, "unchanged": 1, "matched_nowhere": 1, "equal": {"0": 1}}}
+
+
 def test_report_compares_with_live(tmp_path, run, capsys):
     d, source = tmp_path / "h", Source()
     source.answers = {START: body(START, skip=(7,)), START + HOUR: {"data": {"payload": []}}}
@@ -260,7 +289,7 @@ def test_report_compares_with_live(tmp_path, run, capsys):
     assert r["planned_ranges"] == [[iso(START), iso(START + 2 * HOUR)], [iso(START + 3 * HOUR), iso(START + 4 * HOUR)]]
     assert r["points"] == 17_995 + 60 and r["decimals"] == {"2": 18_055}
     assert r["seconds_without_whole_second_point"] == 1 + 3540
-    assert r["live"] == {"compared": 3, "equal": 1, "different": 1, "absent_from_history": 1}
+    assert r["live"] == {"compared": 3, "equal": 1, "different": 1, "absent_from_history": 1, "offsets_by_hour": {}}
     capsys.readouterr()
     assert main(["--report", str(d), "--live", str(live)]) == 0
     assert json.loads(capsys.readouterr().out) == r and "100.25" not in json.dumps(r)

@@ -90,10 +90,12 @@ class _Lane:
 
     def summary(self) -> dict:
         unfinished = len(self.behind)
+        breaks, backlogs = ([x for x in lasted if x >= 0] for lasted in (self.breaks, self.backlogs))  # 负值说明本机时钟回拨过，时长不可信
         return {
-            "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(self.breaks),
+            "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(breaks),
             "frames_received": self.received, "frames_kept": self.kept, "connections_uncounted": self.connections - self.counted, "longest_block_ms": self.longest,
-            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": unfinished, "backlog_ms": _spread(self.backlogs),
+            "backlogs": len(self.backlogs) + unfinished, "backlogs_unfinished": unfinished, "backlog_ms": _spread(backlogs),
+            "clock_set_back": len(self.breaks) - len(breaks) + len(self.backlogs) - len(backlogs),
         }  # fmt: skip
 
 

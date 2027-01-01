@@ -67,7 +67,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 | `replayed_after_open` | 重连后是否补发建连之前的值 |
 | `unreadable`、`unreadable_averages` | 读不出的推送与均值各有多少 |
 | `conflicts`、`extra_fields` | 同一时刻是否出现不同的值，按数值比较，小数位数不同不算；上游是否附带更正或重复标记 |
-| `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断），以及读完的那些的时长 |
+| `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断），以及读完的那些的时长；`clock_set_back` 为其间本机时钟回拨、时长为负的断口与积压数，次数照计，时长不进统计（回拨幅度小于时长时看不出来） |
 | `quarter_average` | 用逐秒值复算交易所给出的整刻钟均值，收盘秒含或不含各有几个相符 |
 
 `quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。
@@ -86,7 +86,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_history --report <回补
 ```
 
 - **可见性为 V3**：没有当时可读的证据，下载时刻写入 `backfilled_at_ns`。只供事后复算与探索，不得作为认证模型的输入，也不能代替前向录制。
-- 历史值可能是修订后的值，而合约条款不采纳到期后的修订。`--live` 把两边同一毫秒的值逐点比对，报告相同、不同与历史中缺少的数量。
+- 历史值可能是修订后的值，而合约条款不采纳到期后的修订。`--live` 把两边同一毫秒的值逐点比对，报告相同、不同与历史中缺少的数量。`offsets_by_hour` 逐小时另把实时值与错开 −2 至 +2 秒的历史值比对：键为历史相对实时的毫秒数，份数最多的若不是 0，说明两边的源时间错开了。只用前后一秒的值都不同的时刻（`compared`），其余计入 `unchanged`；`matched_nowhere` 为各种错开都不相符的时刻，可能是历史被修订。
 - 与前向录制分目录存放，混用时拒绝启动。原文整页留存，另记请求参数、发出与收到时刻、摘要。
 - 每小时一段，取得后记检查点；中断或失败后用同一命令重跑，只补缺的。结束不满一小时的时段不取。`--from` 与 `--to` 须恰为 UTC 整小时，范围含起点、不含终点。
 - 每次运行先把计划范围与成熟边界落盘。报告给计划内每个小时恰好一种状态：`ok`、`empty`（上游明确给出空列表）、`unusable`（内容不可用）、`failed`（请求失败）、`not_attempted`（中断而未尝试）、`not_mature`（当时可能尚未齐全），合计等于 `planned_hours`；重试成功只计一次。不补值、不抽样，同一毫秒的不同值都保留。
