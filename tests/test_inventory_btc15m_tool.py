@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import re
+import shutil
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -43,6 +44,32 @@ def settled_row(**kw):
     return row(**{"updated_time": iso(CLOSE + 40), "status": "finalized", "result": "yes", "settlement_value_dollars": "1.0000", "expiration_value": FINAL, "settlement_ts": iso(CLOSE + 30), **kw})
 
 
+MADE = {}  # 输入 → 已生成的目录，只供复制
+
+
+@pytest.fixture(autouse=True, scope="module")
+def made_once(tmp_path_factory):
+    """盘口库、实录与历史目录很大，而多数用例只改目录记录。输入相同的只真实生成一次，每例拿自己的可写副本。"""
+    MADE["root"] = tmp_path_factory.mktemp("made")
+    yield
+    MADE.clear()
+
+
+def kept(name, *given):
+    """given 为决定内容的全部字段。"""
+    def wrap(make):
+        def go(self):
+            out, key = self.root / name, (name, repr([getattr(self, g) for g in given]))
+            if key not in MADE:
+                make(self)
+                MADE[key] = shutil.copytree(out, MADE["root"] / str(len(MADE)))
+            else:
+                shutil.copytree(MADE[key], out)
+            return out
+        return go
+    return wrap
+
+
 class World:
     """一份各项齐全的合约，各用例改动其中一项。时刻一律为 Unix 秒。"""
 
@@ -79,6 +106,7 @@ class World:
                 s.append({"source": "kalshi_ws", "connection_instance_id": kw.get("conn", "c"), "kind": "ws_frame", "received_at_ns": at * S, "raw": kw.get("written", str)(json.dumps(msg))})
         return d
 
+    @kept("books", "levels", "book_gap", "book_late", "one_sided")
     def books(self):
         t = Books().open(OPEN, markets=(MARKET,))
         t.snap(OPEN + 1, 1, MARKET, levels=self.levels)
@@ -88,21 +116,20 @@ class World:
                 continue
             t.delta(at, n, MARKET, **({"ts_ms": (at - 20) * 1000} if at in self.book_late else {}))
         write_books(t.rows, self.root / "books")
-        return self.root / "books"
 
+    @kept("live", "env", "seconds", "wrong")
     def live(self):
         rows = [(s + late, s, "60000.25") for s, late in self.seconds.items()] + [(s + 0.4, s, v) for s, v in self.wrong.items()]
         with SegmentStore(self.root / "live", environment=self.env) as s:
             for n, (at, source, value) in enumerate(sorted(rows)):
                 s.append({"source": "kalshi_ws", "connection_instance_id": "c", "kind": "ws_frame", "received_at_ns": round(at * 1000) * 10**6, "raw": json.dumps(tick(source * 1000, value, seq=n))})
-        return self.root / "live"
 
+    @kept("history", "env", "hours")
     def history(self):
         with SegmentStore(self.root / "history", environment=self.env) as s:
             for h in self.hours:
                 body = {"data": {"payload": [{"time": ms, "value": "60000.25"} for ms in range(h * 1000, (h + 3600) * 1000, 1000)]}}
                 s.append({"kind": "rest_page", "source": "kalshi_rest", "path": HISTORY_PATH, "params": {}, "period_start_s": h, "received_at_ns": (CLOSE + 9000) * S, "backfilled_at_ns": (CLOSE + 9000) * S, "visibility_tier": "V3", "raw": json.dumps(body)})
-        return self.root / "history"
 
 
 @pytest.fixture

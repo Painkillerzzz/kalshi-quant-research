@@ -16,19 +16,20 @@ EXACT = (int, str, bool, date, NoneType)
 
 
 @cache
-def _plan(cls) -> tuple[tuple[str, Callable[[object], bool], object], ...]:
-    """每个字段的核对函数，每个类只解析一次。"""
+def _plan(cls) -> tuple[tuple[str, frozenset, Callable[[object], bool], object], ...]:
+    """每个字段直接放行的类型、其余值的核对函数与声明，每个类只解析一次。"""
     hints = get_type_hints(cls)
-    return tuple((f.name, _checker(hints[f.name]), hints[f.name]) for f in fields(cls))
+    return tuple((f.name, _exact(hints[f.name]), _checker(hints[f.name]), hints[f.name]) for f in fields(cls))
 
 
 def strict(cls):
     rules = cls.__dict__.get("__post_init__")
 
     def __post_init__(self):
-        for name, fits, kind in _plan(type(self)):
-            if not fits(getattr(self, name)):
-                raise ValueError(f"{type(self).__name__}.{name} 应为 {kind}，实为 {_show(getattr(self, name))}")
+        for name, exact, fits, kind in _plan(type(self)):
+            value = getattr(self, name)
+            if type(value) not in exact and not fits(value):
+                raise ValueError(f"{type(self).__name__}.{name} 应为 {kind}，实为 {_show(value)}")
         if rules is not None:
             rules(self)
 
@@ -59,6 +60,11 @@ def _fits(value, kind) -> bool:
     return _checker(kind)(value)
 
 
+def _exact(kind) -> frozenset:
+    """声明中只看类型就能定的部分，多数字段到此为止。"""
+    return frozenset(k for k in (get_args(kind) if get_origin(kind) is UnionType else (kind,)) if k in EXACT)
+
+
 @cache
 def _checker(kind) -> Callable[[object], bool]:
     if kind in EXACT:
@@ -69,9 +75,11 @@ def _checker(kind) -> Callable[[object], bool]:
         return lambda value: isinstance(value, kind)
     origin, args = get_origin(kind), get_args(kind)
     if origin is UnionType:
-        exact, rest = frozenset(k for k in args if k in EXACT), tuple(_checker(k) for k in args if k not in EXACT)
+        exact, rest = _exact(kind), tuple(_checker(k) for k in args if k not in EXACT)
         return lambda value: type(value) in exact or any(fits(value) for fits in rest)
     if origin is tuple and args[-1] is Ellipsis:
+        if args[0] in EXACT:
+            return lambda value: type(value) is tuple and {*map(type, value)} <= {args[0]}
         each = _checker(args[0])
         return lambda value: type(value) is tuple and all(map(each, value))
     if origin is tuple:
