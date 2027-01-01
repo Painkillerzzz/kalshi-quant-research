@@ -1,12 +1,12 @@
 """回放结束后的双端对账。只读。
 
 一边是模拟交易所自己的委托记录，另一边是订单状态机与账本。持仓与现金由交易所一侧的成交重新计算，不取账本的累计值；
-费用只有账本会算，直接采用，所以这里查不出费率本身的错误。逐笔分录的恒等式由 `Book.audit()` 核对。
+费用、结算与外部资金在没有独立凭据时取自账本，那时两边会同错，查不出来；给出对方的凭据 `Receipts` 才能逐项定位。逐笔分录的恒等式由 `Book.audit()` 核对。
 """
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Protocol
 
 from kqr.ledger.book import Book, OrderView
@@ -25,8 +25,31 @@ class VenueRecord(Protocol):
     result: Any  # `takes` 为逐笔成交，各有 `yes_price_e4` 与 `count_e2`
 
 
-def reconcile(records: Iterable[VenueRecord], account: ReplayAccount) -> tuple[str, ...]:
-    """返回全部差异，格式为“种类:对象”；空即两端一致。须在运行结束、全部回报都已送达之后调用。"""
+@dataclass(frozen=True)
+class Receipts:
+    """对方出具的资金凭据，须独立于本方账本取得（账单或离线夹具）。金额单位为百万分之一美元。"""
+
+    fees: Mapping[str, tuple[int, int]]  # 成交标识 → (分户, 净费用)
+    settlements: Mapping[str, tuple[int, int]]  # 已到账市场 → (修订号, YES 结算价)
+    moves: Mapping[str, tuple[int, int]]  # 出入金与调整标识 → (分户, 金额)
+
+
+def _own(ledger: Book, intents: Mapping[str, Intent]) -> Receipts:
+    settlements = {}
+    for ticker, (known, paid) in ledger.outcomes().items():
+        if done := {d.revision: d.yes_value_e4 for d in known if d.revision in {p.revision for p in paid}}:
+            settlements[ticker] = max(done), done[max(done)]
+    return Receipts(
+        {p.fill_id: (intents[p.intent_id].market.exchange_index, p.net_fee_e6) for p in ledger.postings().values()}, settlements,
+        {e.cause_id: (e.exchange_index, sum(v for name, v in e.legs if name == "cash_available")) for e in ledger.entries if e.cause_type in ("external_flow", "adjustment")},
+    )  # fmt: skip
+
+
+def reconcile(records: Iterable[VenueRecord], account: ReplayAccount, receipts: Receipts | None = None) -> tuple[str, ...]:
+    """返回全部差异，格式为“种类:对象”；空即两端一致。须在运行结束、全部回报都已送达之后调用。
+
+    给出 `receipts` 时另逐项核对费用、结算与外部资金，差异末尾附“本方减对方”的金额，现金也改按凭据重算。
+    """
     ledger, records = account.ledger, list(records)
     intents, theirs = ledger.intents(), defaultdict(list)
     for r in records:
@@ -45,7 +68,11 @@ def reconcile(records: Iterable[VenueRecord], account: ReplayAccount) -> tuple[s
         found = {d for record in theirs[i] for d in _compare(ours[i], record, ledger.order(i), intents[i], booked[i])}
         diffs += [f"{name}:{i}" for name in sorted(found)]
 
-    positions, cash = _recompute([r for group in theirs.values() for r in group], ledger, intents)
+    own = _own(ledger, intents)
+    traded = [r for group in theirs.values() for r in group]
+    if receipts is not None:
+        diffs += _compare_receipts(own, receipts, _nets(traded), ledger.precision)
+    positions, cash = _recompute(traded, receipts or own, ledger.precision)
     for name, mine, other in (("position", ledger.positions(), positions), ("cash", ledger.cash_totals(), cash)):
         diffs += [f"{name}:{k}" for k in sorted(mine.keys() | other.keys()) if mine.get(k, 0) != other.get(k, 0)]
     return tuple(diffs)
@@ -74,29 +101,45 @@ def _compare(order: Order, record: VenueRecord, booking: OrderView, booked: Inte
     ]
 
 
-def _recompute(records: Iterable[VenueRecord], ledger: Book, intents: Mapping[str, Intent]) -> tuple[dict[str, int], dict[int, int]]:
-    """由交易所一侧的成交算出（未到账持仓，各分户总现金）。YES 与 NO 成对的部分每张按 1 美元收回。"""
+def _nets(records: Iterable[VenueRecord]) -> dict[tuple[int, str], tuple[int, int]]:
+    """(分户, 市场) → (净持仓, 成对数量)。"""
     sides = defaultdict(lambda: {"yes": 0, "no": 0})
-    cash = defaultdict(int)
-    for entry in ledger.entries:  # 外部资金与调整不经过撮合，只能取自账本
-        cash[entry.exchange_index] -= sum(v for name, v in entry.legs if name in ("external_flow", "adjustment"))
     for r in records:
-        market, side = r.intent.market, r.intent.outcome_side
+        sides[r.intent.market.exchange_index, r.intent.market.ticker][r.intent.outcome_side] += sum(t.count_e2 for t in r.result.takes)
+    return {k: (n["yes"] - n["no"], min(n.values())) for k, n in sides.items()}
+
+
+def _payout(net: int, settlement: tuple[int, int] | None, precision: int) -> int:
+    if settlement is None:
+        return 0
+    return abs(net) * (settlement[1] if net > 0 else ONE_E4 - settlement[1]) // precision * precision
+
+
+def _compare_receipts(own: Receipts, theirs: Receipts, nets: Mapping[tuple[int, str], tuple[int, int]], precision: int) -> list[str]:
+    diffs = []
+    for name, a, b in (("fee", own.fees, theirs.fees), ("move", own.moves, theirs.moves)):
+        diffs += [f"{name}:{k}:{a.get(k, (0, 0))[1] - b.get(k, (0, 0))[1]:+d}" for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)]
+    for (_, ticker), (net, _) in sorted(nets.items()):  # 没有成交的市场不影响资金
+        a, b = own.settlements.get(ticker), theirs.settlements.get(ticker)
+        if a != b:
+            diffs.append(f"settlement:{ticker}:{_payout(net, a, precision) - _payout(net, b, precision):+d}")
+    return diffs
+
+
+def _recompute(records: Iterable[VenueRecord], receipts: Receipts, precision: int) -> tuple[dict[str, int], dict[int, int]]:
+    """由交易所一侧的成交与资金凭据算出（未到账持仓，各分户总现金）。YES 与 NO 成对的部分每张按 1 美元收回。"""
+    positions, cash = {}, defaultdict(int)
+    for shard, amount in receipts.moves.values():
+        cash[shard] += amount
+    for shard, fee in receipts.fees.values():
+        cash[shard] -= fee
+    for r in records:
         for t in r.result.takes:
-            sides[market.exchange_index, market.ticker][side] += t.count_e2
-            cash[market.exchange_index] -= t.count_e2 * (t.yes_price_e4 if side == "yes" else ONE_E4 - t.yes_price_e4)
-    for posting in ledger.postings().values():
-        cash[intents[posting.intent_id].market.exchange_index] -= posting.net_fee_e6
-    positions, outcomes = {}, ledger.outcomes()
-    for (shard, ticker), n in sides.items():
-        net = n["yes"] - n["no"]
-        cash[shard] += min(n.values()) * ONE_E4
-        known, paid = outcomes.get(ticker, ((), ()))
-        done = {d.revision: d for d in known if d.revision in {p.revision for p in paid}}
-        if done:
-            value = done[max(done)].yes_value_e4
-            payout = abs(net) * (value if net > 0 else ONE_E4 - value)
-            cash[shard] += payout // ledger.precision * ledger.precision
+            cash[r.intent.market.exchange_index] -= t.count_e2 * (t.yes_price_e4 if r.intent.outcome_side == "yes" else ONE_E4 - t.yes_price_e4)
+    for (shard, ticker), (net, paired) in _nets(records).items():
+        cash[shard] += paired * ONE_E4
+        if (settlement := receipts.settlements.get(ticker)) is not None:
+            cash[shard] += _payout(net, settlement, precision)
         elif net:
             positions[ticker] = positions.get(ticker, 0) + net
     return positions, dict(cash)

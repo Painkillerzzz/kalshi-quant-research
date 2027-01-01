@@ -4,10 +4,10 @@ import dataclasses
 
 import pytest
 from replay_stubs import ENV, MS
-from test_oms_ledger import CASH, TICKER, chain_intent, event, make, market, run  # noqa: F401 夹具
+from test_oms_ledger import CASH, TICKER, Fixed, chain_intent, event, make, market, run  # noqa: F401 夹具
 
 from kqr.ledger.types import CancelRequested, CashMove, Fill, OrderClosed
-from kqr.oms.reconcile import reconcile
+from kqr.oms.reconcile import Receipts, reconcile
 from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import Kind
 
@@ -150,3 +150,65 @@ def test_open_alert_is_a_difference(make):  # noqa: F811
     with account.oms._tx():
         account.oms._alert("daily_loss", "oms:pnl")
     assert reconcile(venue.records(), account) == ("alert:daily_loss",)
+
+
+# ---- 独立凭据（G6-OMS-21）----
+
+T = TICKER
+HAND = Receipts(  # 手算：2 张，成交价 0.54，费率 0.07；0.07×2×0.54×0.46=0.034776，按 0.0001 向上取整为 0.0348
+    fees={"i1:2": (0, 34_800)}, settlements={T: (0, 10_000)}, moves={"initial:0": (0, CASH)},
+)  # fmt: skip
+
+
+def settled(account, events=None):
+    _, venue = run(market() if events is None else events, chain_intent(), account=account)
+    return venue.records()
+
+
+def test_independent_receipts_agree_with_hand_calculation(make):  # noqa: F811
+    account = make()
+    assert reconcile(settled(account), account, HAND) == ()
+
+
+def test_wrong_fee_rate_here_is_located_only_by_receipts(make, monkeypatch):  # noqa: F811
+    """本方费率错成 0.08：0.039744 取整为 0.0398，多收 5,000。没有凭据时两边同错，查不出来。"""
+    monkeypatch.setattr("test_oms_ledger.Fixed", lambda _: Fixed("0.08"))
+    account = make()
+    records = settled(account)
+    assert reconcile(records, account) == () and reconcile(records, account, HAND) == ("fee:i1:2:+5000", "cash:0")
+
+
+def test_missed_settlement_correction_is_located_only_by_receipts(make):  # noqa: F811
+    """对方把结果由 1 更正为 0，本方没有收到：多记 2 张共 2 美元。"""
+    account = make()
+    records, theirs = settled(account), dataclasses.replace(HAND, settlements={T: (1, 0)})
+    assert reconcile(records, account) == () and reconcile(records, account, theirs) == (f"settlement:{T}:+2000000", "cash:0")
+
+
+def test_correction_with_the_same_value_is_still_a_difference(make):  # noqa: F811
+    account = make()
+    assert reconcile(settled(account), account, dataclasses.replace(HAND, settlements={T: (1, 10_000)})) == (f"settlement:{T}:+0",)
+
+
+def test_payment_we_have_not_booked_is_found(make):  # noqa: F811
+    account = make()
+    assert reconcile(settled(account, market()[:2]), account, HAND) == (f"settlement:{T}:-2000000", f"position:{T}", "cash:0")
+
+
+@pytest.mark.parametrize("theirs, expected", [
+    ({"fees": {}}, ("fee:i1:2:+34800", "cash:0")),
+    ({"fees": {**HAND.fees, "other": (0, 100)}}, ("fee:other:-100", "cash:0")),
+    ({"fees": {"i1:2": (1, 34_800)}}, ("fee:i1:2:+0", "cash:0", "cash:1")),
+    ({"moves": {"initial:0": (0, CASH - 100)}}, ("move:initial:0:+100", "cash:0")),
+    ({"moves": {**HAND.moves, "fee-refund": (0, 100)}}, ("move:fee-refund:-100", "cash:0")),
+])  # fmt: skip
+def test_each_single_tampered_receipt_is_located(make, theirs, expected):  # noqa: F811
+    account = make()
+    assert reconcile(settled(account), account, dataclasses.replace(HAND, **theirs)) == expected
+
+
+def test_offsetting_errors_do_not_hide_each_other(make):  # noqa: F811
+    """费用多 100、入金也多 100，总现金恰好相同，仍须逐项报出。"""
+    account = make()
+    theirs = dataclasses.replace(HAND, fees={"i1:2": (0, 34_900)}, moves={"initial:0": (0, CASH + 100)})
+    assert reconcile(settled(account), account, theirs) == ("fee:i1:2:-100", "move:initial:0:-100")
