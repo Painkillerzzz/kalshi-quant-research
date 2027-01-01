@@ -4,14 +4,15 @@
     python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --licenses <许可登记>.json --source market_mid --out report.json
     python -m kqr.nba evaluate --synthetic --out report.json
     python -m kqr.nba dataset --task slate --data-dir <留存目录> --environment prod --first 2030-01-04 --last 2030-01-05 --commit <提交> --licenses <许可登记>.json --out <目录>
+    python -m kqr.nba labels --dataset <数据集目录> --data-dir <留存目录> [--data-dir <盘口录制目录>] --licenses <许可登记>.json --out <标签目录>
 
-返回码：0 完成；1 输入不合法；2 参数错误；3 已写出，但没有一场可入样。
+返回码：0 完成；1 输入不合法；2 参数错误；3 已写出，但没有一场可入样，或没有一个可用结果。
 """
 
 import argparse
 import json
+import logging
 import os
-import shutil
 import sys
 import tempfile
 from collections.abc import Callable
@@ -33,6 +34,8 @@ from kqr.nba.rules import APPROVALS
 from kqr.nba.slate import build, candidates, external_rows, records, uses_table
 from kqr.nba.strategy import Execution
 from kqr.nba.synthetic import APPROVED
+
+log = logging.getLogger(__name__)
 
 FORECAST = "forecast"  # 许可登记里外部概率表的来源名称
 TOP_ONLY = Execution(step_e2=1, precision_e6=100)  # 快照只用其中的有效期与精度取费率
@@ -84,11 +87,11 @@ def _synthetic() -> dict:
 
 def _registered(path: Path | None) -> dict:
     """每次都重新读登记，看得到其间的撤回。"""
-    from kqr.data.manifest import License
+    from kqr.data.manifest import read_registry
 
     if path is None:
         raise PermissionError("没有给出许可登记")
-    return {k: License(**v) for k, v in json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique).items()}
+    return read_registry(path)
 
 
 def _permit(path: Path | None, kinds: tuple[str, ...]) -> dict:
@@ -102,7 +105,9 @@ def _permit(path: Path | None, kinds: tuple[str, ...]) -> dict:
 
 @contextmanager
 def _staged(out: Path, check: Callable[[], object]):
-    """先写到同一目录下的暂存路径，写完、落盘之后再核一次许可，随即改名到位。并发的撤回以这一次读取为准：此前撤回的不发布，也不留暂存。"""
+    """先写到同一目录下的暂存路径，写完、落盘之后再核一次许可，随即改名到位。并发的撤回以这一次读取为准：此前撤回的不发布。
+
+    不论因何失败都逐项删除暂存，一处删不掉不妨碍其余，残留写进日志与首因的附注，报出的仍是首因。"""
     tmp = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     try:
         yield tmp
@@ -113,8 +118,26 @@ def _staged(out: Path, check: Callable[[], object]):
             publish(tmp, out)
         else:
             os.link(tmp, out)  # 目标已存在即失败，不像改名那样覆盖
-    finally:
-        shutil.rmtree(tmp) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+    except BaseException as e:
+        if tmp.is_dir():
+            from kqr.data.store import discard  # 目录都由它的写入方写成，pyarrow 必已装好
+
+            discard(tmp, e)
+        elif note := _unlinked(tmp):
+            e.add_note(note)
+        raise
+    _unlinked(tmp)  # 已经到位，多出的一个名字删不掉只报告，不算失败
+
+
+def _unlinked(tmp: Path) -> str | None:
+    """删除单个暂存文件，删不掉时记入日志并返回说明，不报错，免得盖住首因。"""
+    try:
+        tmp.unlink(missing_ok=True)
+        return None
+    except OSError as e:
+        note = f"暂存没有删净，须人工删除 {tmp}: {e}"
+        log.error(note)
+        return note
 
 
 def _save(tmp: Path, body: dict) -> None:
@@ -145,6 +168,28 @@ def _dataset(a) -> tuple[dict, bool]:
     with _staged(a.out, allow) as tmp:
         made = write(tmp, m, extractor.features, listed, slices(listed, partial(_opened, extractor, catalog), m.snapshot_id), partition_ns=dataset.PARTITION_NS, licenses=None if a.synthetic else partial(_registered, a.licenses))
     return made, bool(made["slices"])
+
+
+def _labels(a) -> tuple[dict, bool]:
+    """数据集与标签分开写、分开授权。这里只读数据集的样本全集，不读特征，所以核对全集的来源与标签的来源，不要求特征独有的。成功即至少一个入样样本可正式评分；只有单侧或只有回补的照写，返回 3。"""
+    from kqr.data.store import Dataset
+    from kqr.data.vault import Vault, write_labels
+    from kqr.ingest.segments import SegmentReader
+    from kqr.nba.labels import KINDS, labels, relevant, summary
+
+    now, sources = None if a.synthetic else partial(_registered, a.licenses), {*dataset.ROSTER, *KINDS}
+    _permit(a.licenses, () if a.synthetic else tuple(sources))  # 先于读全集与打开留存
+    d = Dataset(a.dataset, licenses=now)
+    sources |= {*d.manifest["manifest"]["universe_sources"]}  # 清单另有声明的一并核对
+    allow = partial(_permit, a.licenses, () if a.synthetic else tuple(sources))
+    allow()
+    rows = scenario.settled_pages().rows if a.synthetic else (r for root in a.data_dir for r in SegmentReader(root).records())
+    universe = tuple(d.universe())
+    made, states = labels(relevant(rows), d.manifest["manifest"]["environment"], universe)
+    with _staged(a.out, allow) as tmp:
+        wrote = write_labels(tmp, made, sources=sources, licenses=now)
+        report = summary(made, states, universe, Vault(tmp, universe).scorer(2**63 - 1))  # 由写出的文件数出，与评分一方读到的相同
+    return {**wrote, **report}, report["samples"]["scorable"] > 0
 
 
 def _build(a) -> tuple[dict, tuple[str, ...]]:
@@ -202,10 +247,16 @@ def main(argv=None) -> int:
     d.add_argument("--commit", help="生成代码的完整提交")
     d.add_argument("--licenses", type=Path, help="许可登记 JSON：来源到各用途状态与依据")
     d.add_argument("--out", type=Path, required=True)
+    t = sub.add_parser("labels", help="为一份数据集写出结算标签")
+    t.add_argument("--dataset", type=Path, required=True)
+    t.add_argument("--data-dir", type=Path, action="append", help="可给多个：轻量留存与盘口录制各有一部分")
+    t.add_argument("--licenses", type=Path, help="许可登记 JSON，另须含 lifecycle，即盘口录制的生命周期帧")
+    t.add_argument("--synthetic", action="store_true", help="用内置合成场景代替留存")
+    t.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     real = {
         "build": lambda: (a.data_dir, a.environment, a.at), "evaluate": lambda: (a.slate, a.config),
-        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses),
+        "dataset": lambda: (a.data_dir, a.environment, a.first, a.last, a.commit, a.licenses), "labels": lambda: (a.data_dir, a.licenses),
     }[a.command]()  # fmt: skip
     if a.synthetic and any(real) or not a.synthetic and not all(real):
         p.error("须给出全部输入，或只用 --synthetic")
@@ -215,6 +266,10 @@ def main(argv=None) -> int:
         if a.command == "dataset":
             made, usable = _dataset(a)
             print(json.dumps({k: made[k] for k in ("snapshot_id", "samples", "slices", "content_sha256")}, indent=1))
+            return 0 if usable else 3
+        if a.command == "labels":
+            made, usable = _labels(a)
+            print(json.dumps(made, indent=1))
             return 0 if usable else 3
         kinds: tuple[str, ...] = ()
         if a.command == "build":
