@@ -82,23 +82,41 @@ def quarter_of(text) -> int | None:
         return None
 
 
+def mentions(raw: str, word: str) -> bool:
+    """原文解码后可能含有 word。字母与下划线只有 \\u 一种等价写法，含它的一律当作可能，交给后面的解析判断。"""
+    return word in raw or "\\u" in raw
+
+
 def relevant(rec: dict) -> bool:
     """与本系列的定义和结算有关的页面与条款。"""
-    return rec["kind"] == "contract_terms" or rec["kind"] == "rest_page" and SERIES in rec["raw"] and (rec["path"] in (*SIDES, "/events") or rec["path"] == f"/series/{SERIES}")
+    if rec["kind"] != "rest_page":
+        return rec["kind"] == "contract_terms"
+    if rec["path"] not in (*SIDES, "/events", f"/series/{SERIES}") or not mentions(rec["raw"], SERIES):
+        return False
+    try:
+        return SERIES in rec["raw"] or SERIES in json.dumps(loads(rec["raw"]), default=str)
+    except (ValueError, RecursionError):
+        return True  # 读不出的整页留给后面计数
+
+
+def bare(message: dict) -> str:
+    """只留身份与发出时刻的空帧，不带合约与结果。"""
+    return json.dumps({**{k: message[k] for k in ("type", "sid", "seq", "sending_ts_ms") if k in message}, "msg": {"market_ticker": ""}}, default=str)
 
 
 class Frames:
     """生命周期帧。推送跨全部市场，只有本系列的整条留下。
 
     同一连接、同一订阅、同一序号给出过两份内容的，合约规则表与结算表都不采信，另一份可能属于别的系列。
-    因此其余各帧只记身份、时刻与原文摘要，每帧 40 字节；读完后仅把与本系列撞号的还原成没有合约与结果的空帧。
+    因此其余各帧只记身份、时刻与原文摘要，数组里每帧 40 字节；读完后仅把与本系列撞号的还原成没有合约与结果的空帧。
+    订阅号或序号不是整数的不合协议，装不进数组，直接存成空帧：合约规则表按文本比较帧号，它们也可能撞号。
     """
 
     def __init__(self):
-        self.own, self._keys, self._others = [], set(), defaultdict(lambda: array("q"))
+        self.own, self._keys, self._others, self._odd = [], set(), defaultdict(lambda: array("q")), []
 
     def add(self, rec: dict) -> None:
-        if "_lifecycle" not in rec["raw"]:
+        if not mentions(rec["raw"], "_lifecycle"):
             return
         try:
             message = loads(rec["raw"])
@@ -112,18 +130,19 @@ class Frames:
         if isinstance(name, str) and name.partition("-")[0] == SERIES:
             self.own.append(rec)
             self._keys.add((rec["connection_instance_id"], str(sid), str(seq)))
-        elif type(seq) is int and abs(seq) < 2**63:  # 序号不是整数的帧不合协议，无从撞号
-            sent = sent if type(sent) is int and 0 <= sent < 2**53 else -1
-            self._others[rec["connection_instance_id"], str(sid), kind].extend((seq, sent, rec["received_at_ns"], rec["ingest_seq"], int(rec["raw_sha256"][:15], 16)))
+        elif type(sid) is type(seq) is int and abs(seq) < 2**63 and (sent is None or type(sent) is int and 0 <= sent < 2**63):
+            self._others[rec["connection_instance_id"], sid, kind].extend((seq, -1 if sent is None else sent, rec["received_at_ns"], rec["ingest_seq"], int(rec["raw_sha256"][:15], 16)))
+        else:
+            self._odd.append(((rec["connection_instance_id"], str(sid), str(seq)), {**rec, "raw": bare(message)}))
 
     def kept(self, environment: str) -> list[dict]:
-        out = list(self.own)
+        out = [*self.own, *(rec for key, rec in self._odd if key in self._keys)]
         for (conn, sid, kind), rows in self._others.items():
             for i in range(0, len(rows), WIDTH):
                 seq, sent, got, order, sha = rows[i : i + WIDTH]
-                if (conn, sid, str(seq)) in self._keys:
-                    raw = {"type": kind, "sid": int(sid) if sid.lstrip("-").isdecimal() else sid, "seq": seq, "sending_ts_ms": None if sent < 0 else sent, "msg": {"market_ticker": ""}}
-                    out.append({"environment": environment, "kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": conn, "received_at_ns": got, "ingest_seq": order, "raw_ref": f"elsewhere:{conn}:{order}", "raw_sha256": f"elsewhere:{sha:015x}", "raw": json.dumps(raw)})
+                if (conn, str(sid), str(seq)) in self._keys:
+                    raw = bare({"type": kind, "sid": sid, "seq": seq, "sending_ts_ms": None if sent < 0 else sent})
+                    out.append({"environment": environment, "kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": conn, "received_at_ns": got, "ingest_seq": order, "raw_ref": f"elsewhere:{conn}:{order}", "raw_sha256": f"elsewhere:{sha:015x}", "raw": raw})
         return out
 
 
@@ -181,7 +200,7 @@ class Index:
         self.clash: dict[int, int] = {}  # 有矛盾的秒 → 得知时刻
         self.unreadable, said = 0, {}
         for rec in records:
-            if rec["kind"] != "ws_frame" or CHANNEL not in rec["raw"]:
+            if rec["kind"] != "ws_frame" or not mentions(rec["raw"], CHANNEL):
                 continue
             try:
                 message = loads(rec["raw"])
@@ -276,8 +295,7 @@ def unsealed(records: list[dict], tickers: set[str]) -> list[dict]:
                 out.append(rec)
                 keys.add(key)
             elif isinstance(ticker, str):
-                bare = {k: message.get(k) for k in ("type", "sid", "seq", "sending_ts_ms")}
-                others.append((key, {**rec, "raw": json.dumps({**bare, "msg": {"market_ticker": ""}})}))
+                others.append((key, {**rec, "raw": bare(message)}))
     return [*out, *(rec for key, rec in others if key in keys)]
 
 

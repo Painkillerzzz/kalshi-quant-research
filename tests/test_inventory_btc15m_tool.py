@@ -50,6 +50,7 @@ class World:
         self.root, self.env = root, "synthetic"
         self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
         self.frames = []  # (收到时刻, 合约, 事件, 其他字段)，序号默认依次递增；seq、conn、kind 属于帧而不是正文
+        self.written = str  # 目录页原文的写法
         self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
         self.wrong = {}  # 源时刻 → 另一份不同的数值
         self.book_gap, self.book_late, self.one_sided = (), (), ()
@@ -59,17 +60,20 @@ class World:
     def records(self):
         d = self.root / "records"
         with SegmentStore(d, environment=self.env) as s:
-            page = lambda at, path, body, **params: s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": params, "received_at_ns": at * S, "raw": json.dumps(body, default=float)})  # noqa: E731
+            page = lambda at, path, body, **params: s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": params, "received_at_ns": at * S, "raw": self.written(json.dumps(body, default=float))})  # noqa: E731
             page(OPEN - 900, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
             s.append({"kind": "contract_terms", "url": TERMS, "blob_sha256": "a" * 64, "size_bytes": 1, "received_at_ns": (OPEN - 899) * S})
             page(OPEN - 898, "/events", {"events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC"}], "cursor": ""})
             for at, path, *rows in self.pages:
                 page(at, path, {"markets": rows, "cursor": ""}, series_ticker="SYNBTC")
             for n, (at, ticker, event, kw) in enumerate(self.frames, 1):
-                msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": kw.get("seq", n), "sending_ts_ms": at * 1000, "msg": {"market_ticker": ticker, "event_type": event, **{k: v for k, v in kw.items() if k not in ("seq", "conn", "kind")}}}
+                msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": kw.get("seq", n), "sending_ts_ms": at * 1000, "msg": {"market_ticker": ticker, "event_type": event, **{k: v for k, v in kw.items() if k not in ("seq", "conn", "kind", "sid", "written")}}}
                 if kw.get("kind"):
                     msg = {**msg, "type": kw["kind"], "msg": {"event_ticker": ticker}}
-                s.append({"source": "kalshi_ws", "connection_instance_id": kw.get("conn", "c"), "kind": "ws_frame", "received_at_ns": at * S, "raw": json.dumps(msg)})
+                if "sid" in kw:
+                    msg["sid"] = kw["sid"]
+                msg = {k: v for k, v in msg.items() if v is not None}
+                s.append({"source": "kalshi_ws", "connection_instance_id": kw.get("conn", "c"), "kind": "ws_frame", "received_at_ns": at * S, "raw": kw.get("written", str)(json.dumps(msg))})
         return d
 
     def books(self):
@@ -471,6 +475,81 @@ def test_the_same_frame_delivered_twice_is_not_a_conflict(world, take):
 
     world.records = twice
     assert slot(take()[1])["label"]["state"] == "usable" == whole(world)[0][0]
+
+
+def escaped(word):
+    """把原文里的 word 写成等价的转义，解码后不变。"""
+    return lambda raw: raw.replace(word, "".join(f"\\u{ord(c):04x}" for c in word))
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+@pytest.mark.parametrize("word", ["_", "lifecycle", "market_lifecycle_v2"])
+def test_an_escaped_type_does_not_hide_a_shared_frame(world, take, parsed, ours_first, word):
+    pair = [(MARKET, YES_FRAME), ("OTHER-1-A", {**ELSEWHERE, "written": escaped(word)})]
+    world.frames = [(CLOSE + 100 + n, ticker, "determined", kw) for n, (ticker, kw) in enumerate(pair if ours_first else reversed(pair))]
+    summary, detail = take()
+    assert slot(detail)["label"]["state"] == "conflict" == whole(world)[0][0] and summary["samples"]["comparable"] == 0
+    world.root = world.root / "restored"
+    world.root.mkdir()
+    world.pages.append((CLOSE + 200, "/markets", settled_row(updated_time=iso(CLOSE + 190))))
+    assert slot(take()[1])["label"]["state"] == "usable" == whole(world)[0][0]
+
+
+def test_a_market_named_only_by_escapes_is_found_everywhere(world, take):
+    """目录页、系列页与帧里的系列名全部写成转义，结论与普通写法相同。"""
+    world.frames = [(CLOSE + 100, MARKET, "determined", {**YES_FRAME, "written": escaped("SYNBTC")})]
+    _, plain = take()
+    world.root, world.written = world.root / "escaped", escaped("SYNBTC")
+    world.root.mkdir()
+    _, same = take()
+    assert same["slots"] == plain["slots"] and slot(same)["label"]["state"] == "usable"
+
+
+def test_an_escaped_page_with_secrets_moved_to_the_sealed_range_is_not_parsed(world, take, parsed, monkeypatch):
+    """旧页收盘恰在盲区起点，改期帧的类型写成转义，把收盘移进盲区。"""
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    after = other(CLOSE + 1800)
+    world.pages[1:] = [(CLOSE + 2000, "/markets", settled_row(**SECRET), settled_row(**after))]
+    world.frames = [(OPEN + 500, MARKET, "close_date_updated", {"close_ts": CLOSE + 1, "written": escaped("_")})]
+    summary, detail = take(last=CLOSE + 1800)
+    assert set(map(tuple, missing(detail).values())) == {("contract:ambiguous_listing",)} and slot(detail, CLOSE + 1800)["label"]["state"] == "usable"
+    assert set(parsed["pages"]) == {after["ticker"]} and not [r for r in parsed["raws"] if MARKET in r or "1357" in r] and summary["samples"]["planned"] == 28
+
+
+def test_an_escaped_index_channel_is_still_counted(world, take, monkeypatch):
+    dumps = json.dumps
+    live = world.live
+
+    def written():
+        monkeypatch.setattr(json, "dumps", lambda *a, **kw: escaped("_")(dumps(*a, **kw)))
+        out = live()
+        monkeypatch.setattr(json, "dumps", dumps)
+        return out
+
+    world.live = written
+    assert set(map(tuple, missing(take()[1]).values())) == {()}
+
+
+@pytest.mark.parametrize("bad", [{"sid": None}, {"sid": "1"}, {"sid": True}])
+def test_frames_without_a_whole_identity_never_give_a_label(world, take, bad):
+    """只剩挂牌页。判定与结算两帧序号递增，但订阅号缺失或不是整数。"""
+    world.pages.pop()
+    world.frames = [(CLOSE + 50, MARKET, "determined", {**YES_FRAME, **bad}), (CLOSE + 60, MARKET, "settled", {"seq": 8, "settled_ts": CLOSE + 30, **bad})]
+    assert slot(take()[1])["label"]["state"] == "not_settled" == whole(world)[0][0]
+    world.root = world.root / "whole"
+    world.root.mkdir()
+    world.frames += [(CLOSE + 70, MARKET, "determined", {**YES_FRAME, "seq": 9}), (CLOSE + 80, MARKET, "settled", {"seq": 10, "settled_ts": CLOSE + 30})]
+    assert slot(take()[1])["label"] == {"state": "usable", "tier": "V1"}
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+@pytest.mark.parametrize("theirs", [{"seq": "7"}, {"sid": "1"}])
+def test_a_key_written_as_text_elsewhere_is_judged_as_by_the_whole_record(world, take, ours_first, theirs):
+    """结算表不采信也不理会这样的帧；合约规则表仍按文本相同算撞号。裁剪后两处都与全量一致。"""
+    pair = [(MARKET, "close_date_updated", {"seq": 7, "close_ts": CLOSE}), ("OTHER-1-A", "determined", {"seq": 7, **theirs})]
+    world.frames = [(OPEN + 400 + n, *x) for n, x in enumerate(pair if ours_first else reversed(pair))]
+    got, (said, contract) = take()[1], whole(world)
+    assert slot(got)["label"]["state"] == said[0] == "usable" and missing(got)[10] == [f"contract:{contract}"] == ["contract:conflict"]
 
 
 @pytest.mark.parametrize("ours_first", [True, False])
