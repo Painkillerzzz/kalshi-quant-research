@@ -105,6 +105,8 @@ def check(
         raise ValueError("一次只核对一个模型的一个版本")
     if model and (given[0].model_id, given[0].model_version) != (model.model_id, model.version):
         raise ValueError("预测的模型与登记的不符")
+    if model and model.feature_version != features.feature_version:
+        raise ValueError("模型登记的特征版本与样本不符")
     out = []
     for s, row, request in zip(slices, universe, requests, strict=True):
         keys, asked = _keys(s), request.digest()
@@ -121,6 +123,10 @@ def check(
         if model and r.train_cutoff_ns != model.cutoff_ns:
             raise ValueError(f"{who} 的训练截止与登记的不符")
         _formal(model, s, who)
+        if model:
+            _contract(model, output, tuple(name for name, _ in outcomes(s)) if outcomes else (), model.unit if r.abstained is not None else r.unit)
+        if r.mode == "forward" and (model is None or model.ready_at_ns is None or r.model_ready_at_ns != model.ready_at_ns):
+            raise ValueError(f"{who} 自报的就绪时刻没有登记可核对，或与登记的不同，不能标为前向预测")
         if not (r.model_ready_at_ns or r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
             raise ValueError(f"{who} 的生成时间自相矛盾")
         out.append(r)
@@ -129,7 +135,7 @@ def check(
 
 @dataclass(frozen=True)
 class Trained:
-    """外部模型某一折的训练登记，字段与 Artifact 同义。须由我方按发给对方的训练数据登记，不能照抄对方随预测给出的声明。"""
+    """外部模型某一折的训练登记，字段与 Artifact 同义。须由我方按发给对方的训练数据与冻结的输出定义登记，不能照抄对方随预测给出的声明。"""
 
     model_id: str
     version: str
@@ -137,12 +143,28 @@ class Trained:
     cutoff_ns: int
     scope_sha256: str  # 实际训练名单的 Scope.digest()
     snapshot_id: str
+    feature_version: str
+    output: str
+    states: tuple[str, ...]  # 输出的次序，不含异常结算。数值输出为空
+    unit: str  # 分类输出为空
     exploratory: bool | None = None  # 训练是否用过探索性数据。不知道写 None，与探索性同样处理
-    basis: str = ""  # 判为正式的依据，例如我方发出数据的清单摘要
+    basis: str = ""  # 判为正式、判定就绪的依据，例如我方发出数据的清单摘要、收到模型的记录
+    ready_at_ns: int | None = None  # 可核对的就绪时刻，例如我方收到冻结模型的时刻。没有时不能用于前向预测
 
     def __post_init__(self):
-        if self.exploratory is False and not self.basis.strip():
-            raise ValueError("登记为正式训练须写明依据")
+        if bool(self.states) == bool(self.unit):
+            raise ValueError("须恰有状态表与数值单位之一")
+        if (self.exploratory is False or self.ready_at_ns is not None) and not self.basis.strip():
+            raise ValueError("登记为正式训练或登记就绪时刻，须写明依据")
+        if self.ready_at_ns is not None and self.ready_at_ns < self.cutoff_ns:
+            raise ValueError("就绪早于训练截止")
+
+
+def _contract(model: Artifact | Trained, output: str, states: tuple[str, ...], unit: str) -> None:
+    """行与列须照模型登记的输出定义。版本相符只说明用的是哪个模型，查不出导出时两列写反。"""
+    for what, have, want in (("预测目标", model.output, output), ("状态次序", tuple(model.states), states), ("单位", model.unit, unit)):
+        if have != want:
+            raise ValueError(f"模型登记的{what}是 {have}，与所用的 {want} 不符")
 
 
 def _formal(model: Artifact | Trained | None, s: Slice, who: str) -> None:
@@ -200,6 +222,10 @@ def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[
             raise ValueError("各模型的样本键须与样本完全一致")
         if len({r.model_id for r in base.rows}) > 1:
             raise ValueError("一组列只能来自一个模型")
+        for a in (base.artifacts or {}).values():
+            if a.feature_version != features.feature_version:
+                raise ValueError("模型登记的特征版本与样本不符")
+            _contract(a, base.output, base.columns if base.outcomes else (), base.unit)
         versions, block = {k: a.version for k, a in (base.artifacts or {}).items()}, []
         for s, row, request in zip(slices, universe, base.requests, strict=True):
             r = by_id[s.sample.sample_id]
