@@ -37,6 +37,8 @@ class Gate:
         记录或审计出错时抛 RecordFault，此后不再发送任何请求：已发出的收回并照常入账，还在排队等名额的与后来的一律拒绝。
         有账本时，此前进程问过的也算在内：有结果的给回原结果，中断的不重发。
         """
+        if any(m.native is not None for m in request.messages):
+            raise ValueError("原生内容只在工具循环内部交接，不能由外面带入")  # 它不进摘要与指纹，适配器却会读
         with self.lock:
             old = self.seen.get(request.request_id)
             if old is None:
@@ -61,7 +63,7 @@ class Gate:
         scope = self.policy.scope(request.task_id, request.agent_id)
         reason = self.policy.refusal(request) or self._tools_refused(request, scope)
         if reason:
-            return self._done(request, request, [self._stop(request, "denied", reason)])
+            return self._done(request, request, [self._stop(request, "denied", reason)], booked=False)  # 账本里可能有同一标识此前的中断，不能由这次拒绝了结
         if (known := self._recall(request)) is not None:
             return known
         with self.lock:
@@ -211,11 +213,12 @@ class Gate:
         blank = dict.fromkeys(("text", "served_version", "provider_request_id", "usage", "retry_after_ns", "native"))
         return replace(last, status=status, reason=reason, tool_calls=(), cost_microusd=0, attempts=0, **blank)
 
-    def _done(self, request: GenerationRequest, last: GenerationRequest, turns: list[GenerationResult]) -> GenerationResult:
+    def _done(self, request: GenerationRequest, last: GenerationRequest, turns: list[GenerationResult], booked: bool = True) -> GenerationResult:
         """整次预测的结果即最后一轮的结果，时刻与证据都对照最后一次发送的请求核对；用量与费用合计，任一轮未知则合计未知。"""
         result = replace(turns[-1], **combined(turns), tool_evidence=last.tool_evidence, native=None)
         result.check(request, last)
-        self._book(lambda b: b.finish(result))
+        if booked:
+            self._book(lambda b: b.finish(request, last, result))
         self._log("result", request, **_outcome(result), answered_digest=result.request_digest, attempts=result.attempts, available_at_ns=result.available_at_ns)
         return result
 
@@ -226,7 +229,7 @@ class Gate:
 
     def _recall(self, request: GenerationRequest) -> GenerationResult | None:
         """此前进程问过的同一标识。问过而没有结果的，可能已经发出并计费，不重发，费用未知。"""
-        old = self._book(lambda b: b.recall(request.request_id))
+        old = self._book(lambda b: b.recall(request))
         if old is None or not old.attempts:
             return None
         if old.fingerprint != request.fingerprint():
@@ -236,7 +239,7 @@ class Gate:
             lost = {"status": "replay_missing", "reason": "content_withheld", "attempts": 0} if old.done else {"status": "outcome_unknown", "reason": "interrupted", "attempts": old.attempts}
             result = GenerationResult.of(request, started_at_ns=now, completed_at_ns=now, **lost)
         if not old.done:
-            self._book(lambda b: b.finish(result))
+            self._book(lambda b: b.finish(request, request, result))
         self._log("recalled", request, **_outcome(result), attempts=result.attempts, available_at_ns=result.available_at_ns)
         return result
 

@@ -326,6 +326,37 @@ class Usage:
 
 @dataclass(frozen=True)
 @strict
+class LastTurn:
+    """一次预测最后发送的那一轮，不含正文：结果属于它，它属于原请求。"""
+
+    request_digest: str
+    issued_at_ns: int
+    sources: tuple[str, ...]
+    tool_evidence: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def of(cls, turn: GenerationRequest) -> LastTurn:
+        return cls(turn.digest(), turn.issued_at_ns, turn.sources, turn.tool_evidence)
+
+    def check(self, request: GenerationRequest) -> None:
+        """只在原请求之后接上工具对话：没有工具就与原请求相同，有工具也只会增加来源与证据。"""
+        first = LastTurn.of(request)
+        _need(request.issued_at_ns <= self.issued_at_ns <= request.deadline_ns, "最后一次发送的时刻不在原请求的发出与截止之间")
+        same = (self.request_digest, self.sources, self.tool_evidence) == (first.request_digest, first.sources, first.tool_evidence)
+        more = bool(request.tools) and self.request_digest != first.request_digest and set(first.sources) <= set(self.sources) and self.tool_evidence[: len(first.tool_evidence)] == first.tool_evidence
+        _need(same or more, "最后一次发送的请求不是原请求的延续")
+        _need({s for _, s in self.tool_evidence} <= set(self.sources), "工具证据的来源不在请求的来源之内")
+
+    def record(self) -> dict:
+        return _plain(self)
+
+    @classmethod
+    def from_record(cls, row: Mapping) -> LastTurn:
+        return _build(cls, row)
+
+
+@dataclass(frozen=True)
+@strict
 class Origin:
     """复用的结果原本属于哪次请求。"""
 
@@ -404,10 +435,17 @@ class GenerationResult:
         """
         if last is not None:
             _need(last.extends(request), "最后一次发送的请求不是原请求的延续")
-            request = last
-        _need(self.tool_evidence == (last.tool_evidence if last else ()), "工具证据与宿主执行的工具结果不符")
+        self._check(request, LastTurn.of(last) if last else replace(LastTurn.of(request), tool_evidence=()))
+
+    def check_restored(self, request: GenerationRequest, last: LastTurn) -> None:
+        """同 check，但最后一轮的正文没有留存，只有它的关联。"""
+        last.check(request)
+        self._check(request, last)
+
+    def _check(self, request: GenerationRequest, last: LastTurn) -> None:
+        _need(self.tool_evidence == last.tool_evidence, "工具证据与宿主执行的工具结果不符")
         mine = (self.request_id, self.issued_at_ns, *self._content())
-        theirs = (request.request_id, request.issued_at_ns, *_content_of(request))
+        theirs = (request.request_id, last.issued_at_ns, last.request_digest, request.task_id, request.sample_id, request.agent_id, request.round, request.model, last.sources, request.exploratory)
         _need(mine == theirs, "结果不属于这个请求")
         self._check_origin(request)
         _need(self.status in FAILURES or self.available_at_ns <= request.deadline_ns, "截止之后的答案不能记为成功，工具请求也不再执行")
@@ -416,7 +454,7 @@ class GenerationResult:
         if request.question is not None:
             _need(self.forecast is not None, "没有得到预测")
             self.forecast.check(request.question)
-            _need(set(self.forecast.evidence_ids) <= set(request.evidence_ids), "引用了请求中没有的证据")
+            _need(set(self.forecast.evidence_ids) <= {*request.evidence_ids, *(e for e, _ in last.tool_evidence)}, "引用了请求中没有的证据")
             _need(bool(self.forecast.evidence_ids) or not request.require_evidence or self.status == "abstained", "预测没有引用证据")
         else:
             _need(self.forecast is None and (self.payload if request.response_schema is not None else self.text) is not None, "没有得到所要求的输出")

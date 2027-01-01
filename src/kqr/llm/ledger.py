@@ -12,14 +12,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from kqr.core.canonical import digest
 from kqr.core.durable import sync
-from kqr.llm.types import GenerationRequest, GenerationResult
+from kqr.llm.types import GenerationRequest, GenerationResult, LastTurn
 from kqr.llm.wire import dumps
 
 VERSION = 1
 SCHEMA = f"""
 BEGIN;
-CREATE TABLE predictions (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, result TEXT) STRICT;
+CREATE TABLE predictions (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, result TEXT, link TEXT, seal TEXT) STRICT;
 CREATE TABLE attempts (
     id INTEGER PRIMARY KEY, request_id TEXT NOT NULL REFERENCES predictions, sample_id TEXT NOT NULL, issued_at_ns INTEGER NOT NULL,
     tokens INTEGER NOT NULL, cost_microusd INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('open', 'unknown', 'known', 'reconciled')), note TEXT
@@ -28,6 +29,11 @@ CREATE INDEX by_request ON attempts (request_id);
 PRAGMA user_version = {VERSION};
 COMMIT;
 """
+
+
+def seal(fingerprint: str, result: str | None, link: str | None) -> str:
+    """把结果、它的最后一轮与原请求绑在一起，任何一项换了位置都对不上。防错放，不防蓄意改写。"""
+    return digest({"llm-ledger/1": [fingerprint, result, link]})
 
 
 @dataclass(frozen=True)
@@ -63,7 +69,7 @@ class Ledger:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         elif not path.is_file():
             raise ValueError("账本不存在。首次使用须写明新建；若本应存在，先找回原文件，不要另建")
-        self.may_store, self.lock, self.attached = may_store, threading.Lock(), False
+        self.path, self.may_store, self.lock, self.attached = path, may_store, threading.Lock(), False
         self.db = sqlite3.connect(path, isolation_level=None, timeout=0, check_same_thread=False)
         try:
             for pragma in ("locking_mode = EXCLUSIVE", "synchronous = EXTRA", "fullfsync = ON", "foreign_keys = ON"):
@@ -97,10 +103,21 @@ class Ledger:
             self.attached = True
             return self.db.execute("SELECT sample_id, count(*), sum(tokens), sum(cost_microusd) FROM attempts GROUP BY sample_id").fetchall()
 
-    def recall(self, request_id: str) -> Known | None:
+    def recall(self, request: GenerationRequest) -> Known | None:
+        """读回时重做一遍首次完成时的核对：归属、时刻、来源、证据与截止。不符即报错。指纹不同的只给指纹，由调用方拒绝。"""
         with self.lock:
-            row = self.db.execute("SELECT fingerprint, done, result, (SELECT count(*) FROM attempts a WHERE a.request_id = p.request_id) FROM predictions p WHERE request_id = ?", (request_id,)).fetchone()
-        return row and Known(row[0], bool(row[1]), None if row[2] is None else GenerationResult.from_record(json.loads(row[2])), row[3])
+            row = self.db.execute("SELECT fingerprint, done, result, link, seal, (SELECT count(*) FROM attempts a WHERE a.request_id = p.request_id) FROM predictions p WHERE request_id = ?", (request.request_id,)).fetchone()
+        if row is None:
+            return None
+        fingerprint, done, kept, link, sealed, attempts = row
+        result = None
+        if fingerprint == request.fingerprint() and done:
+            if sealed != seal(fingerprint, kept, link):
+                raise ValueError("结果与原请求对不上")
+            if kept is not None:
+                result = GenerationResult.from_record(json.loads(kept))
+                result.check_restored(request, LastTurn.from_record(json.loads(link)))
+        return Known(fingerprint, bool(done), result, attempts)
 
     def send(self, request: GenerationRequest, issued_at_ns: int, tokens: int, cost_microusd: int) -> int:
         """发送之前写下。request 为整次预测的原请求，重试与工具循环的每一次都归到它名下。"""
@@ -121,11 +138,14 @@ class Ledger:
         """未知的须仍按预留给出数目。"""
         self._change("UPDATE attempts SET tokens = ?, cost_microusd = ?, state = ? WHERE id = ? AND state = 'open'", tokens, cost_microusd, "known" if known else "unknown", attempt)
 
-    def finish(self, result: GenerationResult) -> None:
-        """整次预测的结果。一次也没有放行过的不记：那只是当时的开关、许可或余额不许，改了配置可以再问。"""
-        kept = dumps(result.record()) if self.may_store(result.sources) else None
+    def finish(self, request: GenerationRequest, last: GenerationRequest, result: GenerationResult) -> None:
+        """整次预测的结果，last 为最后发送的一轮。一次也没有放行过的不记：那只是当时的许可或余额不许，改了配置可以再问。"""
+        kept = link = None
+        if self.may_store(result.sources):
+            kept, link = dumps(result.record()), dumps(LastTurn.of(last).record())
+        mine = request.fingerprint()
         with self.lock:
-            self.db.execute("UPDATE predictions SET done = 1, result = ? WHERE request_id = ? AND done = 0 AND EXISTS (SELECT 1 FROM attempts a WHERE a.request_id = predictions.request_id)", (kept, result.request_id))
+            self.db.execute("UPDATE predictions SET done = 1, result = ?, link = ?, seal = ? WHERE request_id = ? AND fingerprint = ? AND done = 0 AND EXISTS (SELECT 1 FROM attempts a WHERE a.request_id = predictions.request_id)", (kept, link, seal(mine, kept, link), request.request_id, mine))
 
     def unreconciled(self) -> list[Attempt]:
         """须与供应商账单核对的各次发送。"""
@@ -136,11 +156,11 @@ class Ledger:
         """人工按账单写入实际数目并写明依据，这是退回未知额度的唯一途径。须在交给 Gate 之前做，次数不退，也不因此重发。"""
         if min(tokens, cost_microusd) < 0 or not note.strip():
             raise ValueError("对账须给出非负的数目与依据")
-        if self.attached:
-            raise ValueError("账本已交给 Gate，须停下后再对账")
-        self._change("UPDATE attempts SET tokens = ?, cost_microusd = ?, state = 'reconciled', note = ? WHERE id = ? AND state IN ('open', 'unknown')", tokens, cost_microusd, note, attempt)
+        self._change("UPDATE attempts SET tokens = ?, cost_microusd = ?, state = 'reconciled', note = ? WHERE id = ? AND state IN ('open', 'unknown')", tokens, cost_microusd, note, attempt, stopped=True)
 
-    def _change(self, sql: str, *args) -> None:
+    def _change(self, sql: str, *args, stopped: bool = False) -> None:
         with self.lock:
+            if stopped and self.attached:  # 与接管同一把锁：要么接管看到新数目，要么不许改
+                raise ValueError("账本已交给 Gate，须停下后再对账")
             if self.db.execute(sql, args).rowcount != 1:
                 raise ValueError("账本里没有这次发送，或它已经结清")

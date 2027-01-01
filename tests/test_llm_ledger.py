@@ -17,8 +17,8 @@ import pytest
 from test_llm_gate import FAILED, FORECAST, GPT, LATER, OK, Bench, answer, call, explode, live, policy
 
 from kqr.llm.budget import Budget, Caps
-from kqr.llm.ledger import Ledger
-from kqr.llm.types import Limits, RecordFault
+from kqr.llm.ledger import Ledger, seal
+from kqr.llm.types import Limits, Message, Native, RecordFault, Text, _plain
 from kqr.llm.wire import NotSent
 
 ASK = {"model": GPT, "limits": Limits(max_attempts=2, max_cost_microusd=10**9)}
@@ -139,6 +139,119 @@ def test_content_that_may_not_be_stored_is_not_sent_again_either(tmp_path):
     assert (r.status, r.reason, len(b.left)) == ("replay_missing", "content_withheld", 1)
 
 
+def reopened(bench, *outcomes):
+    """关掉 bench 的账本，像重启那样另开一个 Gate。"""
+    bench.gate.ledger.close()
+    return live(*outcomes, ledger=opened(bench.gate.ledger.path))
+
+
+def interrupted(path):
+    """一次已经发出、没有收回结果的请求。"""
+    b = live(OK, ledger=opened(path, create=True))
+    b.gate.generators["online"] = lambda: type("Cut", (), {"generate": lambda self, r: (_ for _ in ()).throw(KeyboardInterrupt)})()
+    with pytest.raises(KeyboardInterrupt):
+        b.ask(**ASK)
+    return b
+
+
+@pytest.mark.parametrize("block", [{"llm_enabled": False}, {"online_models": frozenset()}], ids=["switch", "model"])
+@pytest.mark.parametrize("other", [{}, {"issued_at_ns": 101}, {"sample_id": "s9"}], ids=["same", "later", "another"])
+def test_a_refusal_at_the_door_never_settles_an_earlier_interruption(block, other, tmp_path):
+    """中断之后禁用再投、恢复批准再投：旧请求仍是中断，费用未知，预留不退，也不重发。"""
+    b = interrupted(tmp_path / "x")
+    held = spent(b)[2]
+    b = reopened(b, OK)
+    b.gate.policy = replace(b.policy, **block)
+    refused = b.ask(**ASK | other)
+    assert (refused.status, len(b.audit("denied"))) == ("denied", 1)
+    assert [a.state for a in b.gate.ledger.unreconciled()] == ["open"] and b.gate.ledger.db.execute("SELECT done FROM predictions").fetchall() == [(0,)]
+    b = reopened(b, OK)
+    if other:
+        with pytest.raises(ValueError, match="完全相同"):
+            b.ask(**ASK | other)
+        b = reopened(b, OK)
+    r = b.ask(**ASK)
+    assert (r.status, r.reason, r.attempts, r.cost_microusd, len(b.left)) == ("outcome_unknown", "interrupted", 1, None, 1)
+    assert spent(b) == (1, held, held, 0)
+
+
+def edit(path, sql, *args):
+    db = sqlite3.connect(path)
+    with db:
+        db.execute(sql, args)
+    db.close()
+
+
+@pytest.mark.parametrize("fields", [("result",), ("result", "link"), ("result", "link", "seal")])
+def test_an_answer_stored_under_another_request_is_refused(fields, tmp_path):
+    """两次预测的结果互换了位置，哪怕连同核对信息一起换：停机，不当成本次的答案，也不发送。"""
+    path = tmp_path / "x"
+    b = live(OK, OK, ledger=opened(path, create=True))
+    for i in ("1", "2"):
+        b.ask(**ASK, request_id=f"r{i}", sample_id=f"s{i}")
+    b.gate.ledger.close()
+    db = sqlite3.connect(path)
+    (one, two) = db.execute(f"SELECT {', '.join(fields)} FROM predictions ORDER BY request_id").fetchall()
+    db.close()
+    for i, row in (("r1", two), ("r2", one)):
+        edit(path, f"UPDATE predictions SET {', '.join(f'{k} = ?' for k in fields)} WHERE request_id = ?", *row, i)
+    b = live(OK, ledger=opened(path))
+    with pytest.raises(RecordFault, match="账本"):
+        b.ask(**ASK, request_id="r1", sample_id="s1")
+    with pytest.raises(RecordFault, match="不再发送"):
+        b.ask(**ASK, request_id="r3")
+    assert len(b.left) == 1 and b.audit("send") == []
+
+
+@pytest.mark.parametrize("wrong", [{"issued_at_ns": 99}, {"sources": ("syn:a",)}, {"tool_evidence": (("F1", "syn:other"),)}, {"tool_evidence": ()}, {"request_digest": "0" * 64}, {"sample_id": "s9"}, {"model": GPT}, {"agent_id": "z"}])
+def test_an_answer_after_tools_is_checked_as_when_it_was_first_given(wrong, tmp_path):
+    """工具循环的最后一轮不留正文，只留足以重新核对的关联；时刻、来源、工具证据或归属不符都拒绝。"""
+    ask, path = {"tools": (FORECAST.spec,)}, tmp_path / "x"
+    b = Bench(call(), answer("F1"), ledger=opened(path, create=True))
+    asked, was = b.request(**ask), b.ask(**ask)
+    b.gate.ledger.close()
+    ledger = opened(path)
+    assert ledger.recall(asked).result == was and was.tool_evidence == (("F1", "syn:wx"),)
+    row = ledger.db.execute("SELECT link FROM predictions").fetchone()
+    assert "输入" not in row[0] and "70" not in json.loads(row[0]).values()
+    bad = json.dumps(was.record() | {k: _plain(v) for k, v in wrong.items()})
+    ledger.close()
+    edit(path, "UPDATE predictions SET result = ?, seal = ?", bad, seal(asked.fingerprint(), bad, row[0]))  # 连校验值也配好，只靠逐项核对拦下
+    b = Bench(ledger=opened(path))
+    with pytest.raises(RecordFault, match="账本"):
+        b.ask(**ask)
+    assert b.seen == []
+
+
+@pytest.mark.parametrize("amount", [3, 10**6])
+def test_reconciling_and_taking_over_exclude_each_other(amount, tmp_path):
+    """接管恰好插在对账动手之前：对账被拒，库不变。反过来先对完账，接管看到的就是新数目。"""
+    b = reopened(interrupted(tmp_path / "x"))
+    b.gate.ledger.close()
+    ledger = opened(tmp_path / "x")
+    (one,), lock, taken = ledger.unreconciled(), ledger.lock, []
+
+    class Gap:
+        def __enter__(self):
+            if not taken:
+                taken.append(None)
+                taken[0] = ledger.attach()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    ledger.lock = Gap()
+    with pytest.raises(ValueError, match="Gate"):
+        ledger.reconcile(one.id, amount, amount, "合成账单")
+    assert ledger.unreconciled() == [one] and taken == [[("s", 1, one.tokens, one.cost_microusd)]]
+    ledger.close()
+    ledger = opened(tmp_path / "x")
+    ledger.reconcile(one.id, amount, amount, "合成账单")
+    b = live(ledger=ledger)
+    assert spent(b) == (1, amount, amount, 0) and b.budget.spent("s") == b.budget.total
+
+
 @pytest.mark.parametrize("step", ["send", "settle", "finish", "recall", "may_store"])
 def test_a_ledger_that_cannot_be_written_stops_everything(step, tmp_path):
     ledger = opened(tmp_path / "x", create=True)
@@ -218,6 +331,15 @@ def test_unknown_amounts_are_released_only_by_a_written_reconciliation(tmp_path)
     b = live(OK, ledger=ledger)
     assert spent(b) == (2, 7 + two.tokens, 3 + two.cost_microusd, 0)
     assert b.ask(**ASK).status == "rate_limited" and len(b.left) == 1  # 对账不等于重发
+
+
+def test_native_content_may_not_come_from_outside(tmp_path):
+    """原生内容不进指纹，适配器却会读它，所以只许工具循环内部带。"""
+    b = live(OK, ledger=opened(tmp_path / "x", create=True))
+    said = Message("assistant", (Text("旧话", ("syn:a",)),), Native("openai", "[]"))
+    with pytest.raises(ValueError, match="原生"):
+        b.ask(**ASK, messages=(*b.request().messages, said))
+    assert len(b.left) == 1 and b.lines == [] and spent(b) == (0, 0, 0, 0)
 
 
 def test_every_attempt_of_a_tool_loop_belongs_to_the_one_prediction(tmp_path):
