@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import MISSING, DataAccess, FeatureSet, Sequence, Slice
 from kqr.learn.tabular import TabularBatch, TabularPrep
-from kqr.learn.training import Scope, for_training, plain, same_scope, still_allowed
+from kqr.learn.training import Scope, Source, for_training, only, plain, still_allowed
 
 CODES = ("padding", "observed", *MISSING)  # code 数组的取值
 
@@ -69,6 +69,7 @@ class ChannelFit:
 class SeriesPrep:
     feature_version: str
     scope_sha256: str
+    snapshot_id: str  # 拟合所用的快照。推理可用于别的快照
     shapes: Mapping[str, tuple[int, ...]]
     max_steps: Mapping[str, int]
     channels: Mapping[str, tuple[ChannelFit, ...]]
@@ -84,10 +85,10 @@ class SeriesPrep:
         if bare := [f"{q.name}.{c.name}" for q in features.sequences for c in q.channels if c.dtype == "category" and not c.categories]:
             raise ValueError(f"序列里的类别须有冻结的词表: {bare}")
         sums = {q.name: [[0, 0, 0] for _ in q.channels] for q in features.sequences}  # 个数、和、平方和，精确累计，与次序和分批无关
-        empty = True
+        snapshots = set()
         for s in slices:
             scope.require(s)
-            empty = False
+            snapshots.add(s.snapshot_id)
             found = _sequences(s, features.feature_version, sums)
             for spec in features.sequences:
                 flat = [step.values for step in _pick(found[spec.name], take.get(spec.name))]
@@ -98,10 +99,10 @@ class SeriesPrep:
                     total[0] += len(exact)
                     total[1] += sum(exact)
                     total[2] += sum(v * v for v in exact)
-        if empty:
+        if not snapshots:
             raise ValueError("训练段为空")
         channels = {q.name: tuple(ChannelFit(c.name, c.dtype, c.places, *_moments(*t, c.places), c.categories) for c, t in zip(q.channels, sums[q.name], strict=True)) for q in features.sequences}
-        return cls(features.feature_version, scope.digest(), {q.name: q.shape for q in features.sequences}, {q.name: q.max_steps for q in features.sequences}, channels, take, trim)
+        return cls(features.feature_version, scope.digest(), only("快照", snapshots), {q.name: q.shape for q in features.sequences}, {q.name: q.max_steps for q in features.sequences}, channels, take, trim)
 
     def transform(self, slices: Rows[Slice]) -> dict[str, Steps]:
         found = [_sequences(s, self.feature_version, self.shapes) for s in slices]
@@ -137,7 +138,7 @@ class SeriesPrep:
 
     def to_json(self) -> dict:
         return {
-            "feature_version": self.feature_version, "scope_sha256": self.scope_sha256, "codes": list(CODES), "trim": self.trim, "shapes": {k: list(v) for k, v in self.shapes.items()},
+            "feature_version": self.feature_version, "scope_sha256": self.scope_sha256, "snapshot_id": self.snapshot_id, "codes": list(CODES), "trim": self.trim, "shapes": {k: list(v) for k, v in self.shapes.items()},
             "max_steps": dict(self.max_steps), "channels": {k: [asdict(c) for c in v] for k, v in self.channels.items()}, "take": {k: asdict(v) for k, v in self.take.items()},
         }  # fmt: skip
 
@@ -146,7 +147,7 @@ class SeriesPrep:
         if tuple(row["codes"]) != CODES:
             raise ValueError("缺失原因编号已改变，旧模型不能使用")
         channels = {k: tuple(ChannelFit(**c | {"vocabulary": tuple(c["vocabulary"])}) for c in v) for k, v in row["channels"].items()}
-        return cls(row["feature_version"], row["scope_sha256"], {k: tuple(v) for k, v in row["shapes"].items()}, dict(row["max_steps"]), channels, {k: Take(**v) for k, v in row["take"].items()}, row["trim"])
+        return cls(row["feature_version"], row["scope_sha256"], row["snapshot_id"], {k: tuple(v) for k, v in row["shapes"].items()}, dict(row["max_steps"]), channels, {k: Take(**v) for k, v in row["take"].items()}, row["trim"])
 
     def digest(self) -> str:
         return digest(plain(self.to_json()))
@@ -188,9 +189,9 @@ class Collator:
     static: TabularPrep
     series: SeriesPrep
 
-    def fitted_on(self, scope_sha256: str) -> None:
+    def fitted_on(self, source: Source) -> None:
         """训练前核对。推理不必，留出样本本来就用本轮的预处理器处理。"""
-        same_scope(scope_sha256, {"表格预处理器": self.static.scope_sha256, "序列预处理器": self.series.scope_sha256})
+        source.require({"表格预处理器": self.static, "序列预处理器": self.series})
 
     def __call__(self, slices: Rows[Slice]) -> ModelBatch:
         x = self.static.transform(slices)

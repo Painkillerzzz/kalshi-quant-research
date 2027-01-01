@@ -17,6 +17,10 @@ if HAVE["numpy"]:
 NOW = T0 + 99 * H
 
 
+def made_from(row):
+    return {k: row[k] for k in ("scope_sha256", "snapshot_id", "feature_version")}
+
+
 def artifact(**kw):
     base = dict(
         model_id="unit-linear", output="settlement", states=("yes", "no"), unit="", feature_version=TABLE.feature_version, fold=0, cutoff_ns=T0, scope_sha256="f" * 64, training_digest="t" * 64,
@@ -24,7 +28,7 @@ def artifact(**kw):
         ready_at_ns=T0, exploratory=False,
     )  # fmt: skip
     row = base | kw
-    return Artifact(**{"preps": {"static": {"style": "linear", "scope_sha256": row["scope_sha256"]}}} | row)
+    return Artifact(**{"preps": {"static": made_from(row)}} | row)
 
 
 def terms(i):
@@ -97,9 +101,14 @@ def test_artifact_refuses_objects_and_impossible_times():
 
 
 def test_artifact_refuses_preprocessors_fitted_on_another_scope():
-    for preps in ({"static": {"scope_sha256": "b" * 64}}, {"static": {"scope_sha256": "f" * 64}, "series": {"scope_sha256": "b" * 64}}, {"static": {"style": "linear"}}):
+    good = made_from(vars(artifact()))
+    for change in ({"scope_sha256": "b" * 64}, {"snapshot_id": "revised"}, {"feature_version": "old"}):  # 名单相同而快照不同，也不是同一份数据
+        for preps in ({"static": good | change}, {"static": good, "series": good | change}):
+            with pytest.raises(ValueError, match="训练范围"):
+                artifact(preps=preps)
+    for gone in good:
         with pytest.raises(ValueError, match="训练范围"):
-            artifact(preps=preps)
+            artifact(preps={"static": {k: v for k, v in good.items() if k != gone}})
 
 
 # ---- 写回 ----
@@ -340,7 +349,7 @@ def test_stacking_checks_folds_against_the_frozen_split():
 def test_stacking_checks_what_the_model_was_trained_on():
     samples, splits, base = oof()
     for change, message in (({"scope_sha256": "0" * 64}, "训练名单"), ({"snapshot_id": "revised"}, "快照")):
-        models = {k: replace(a, **change, preps={"static": {"scope_sha256": change.get("scope_sha256", a.scope_sha256)}}) for k, a in base.artifacts.items()}
+        models = {k: replace(a, **change, preps={"static": made_from(vars(a) | change)}) for k, a in base.artifacts.items()}
         given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
         with pytest.raises(ValueError, match=message):
             stacked(samples, splits, replace(base, rows=given, artifacts=models))
@@ -468,7 +477,7 @@ def test_rows_must_follow_the_output_the_model_declares():
         with pytest.raises(ValueError, match="状态"):
             checked(given[:2], samples[:2], model=models[0])
     for change, message in (({"output": "other"}, "预测目标"), ({"feature_version": "old"}, "特征版本")):
-        models = {k: replace(a, **change) for k, a in base.artifacts.items()}
+        models = {k: replace(a, **change, preps={"static": made_from(vars(a) | change)}) for k, a in base.artifacts.items()}
         given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
         with pytest.raises(ValueError, match=message):
             stacked(samples, splits, replace(base, rows=given, artifacts=models))

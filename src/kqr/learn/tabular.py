@@ -12,7 +12,7 @@ import numpy as np
 from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import FeatureSet, Slice
-from kqr.learn.training import Scope, group_weights, plain
+from kqr.learn.training import Scope, group_weights, only, plain
 
 __all__ = ["ColumnFit", "TabularBatch", "TabularPrep", "group_weights"]
 
@@ -58,6 +58,7 @@ class TabularPrep:
     style: str
     feature_version: str
     scope_sha256: str
+    snapshot_id: str  # 拟合所用的快照。推理可用于别的快照
     cutoff_ns: int
     columns: tuple[ColumnFit, ...]
 
@@ -66,14 +67,14 @@ class TabularPrep:
         if style not in ("linear", "tree"):
             raise ValueError("预处理写法未知")
         seen: dict[str, list] = {f.name: [] for f in features.features}
-        empty = True
+        snapshots = set()
         for s in slices:
             scope.require(s)
+            snapshots.add(s.snapshot_id)
             for name, v in zip(seen, _values(s, features.feature_version, seen), strict=True):
                 if v.value is not None:
                     seen[name].append(v.value)
-            empty = False
-        if empty:
+        if not snapshots:
             raise ValueError("训练段为空")
         fits = []
         for f in features.features:
@@ -84,7 +85,7 @@ class TabularPrep:
                 x = np.array([_number(v, f.places) for v in sorted(seen[f.name])])  # 先排序，浮点求和才与行序无关
                 fit = ColumnFit(f.name, f.dtype, f.places, float(np.median(x)), float(x.mean()), float(x.std()) or 1.0)
             fits.append(fit)
-        return cls(style, features.feature_version, scope.digest(), scope.cutoff_ns, tuple(fits))
+        return cls(style, features.feature_version, scope.digest(), only("快照", snapshots), scope.cutoff_ns, tuple(fits))
 
     @property
     def names(self) -> tuple[str, ...]:

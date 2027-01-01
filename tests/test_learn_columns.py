@@ -130,6 +130,21 @@ def test_column_training_refuses_preprocessors_of_another_fold(built, which):
     assert next(iter(SliceDataset(d, join, batch_size=3, columnar=True, targets=targets)))["y"].tolist() == [1, 1, 1]
 
 
+@pytest.mark.parametrize("which", ["static", "series", "both", "targets"])
+def test_column_training_refuses_statistics_from_a_revised_snapshot(built, which):
+    d, _, half, scope = built
+    join, revised = next(joins(d, half, scope)), [replace(s, snapshot_id="revised") for s in half]
+    other = next(joins(d, revised, scope))
+    mixed = Collator(other.static if which in ("static", "both") else join.static, other.series if which in ("series", "both") else join.series)
+    targets = Targets.of(scope, dict.fromkeys(scope.ids, 1), revised if which == "targets" else half)
+    for how in ({"targets": targets}, {"targets": targets, "shuffle": (1, scope)}):
+        with pytest.raises(ValueError, match="快照"):
+            next(iter(SliceDataset(d, mixed, batch_size=3, columnar=True, **how)))
+    if which != "targets":
+        with pytest.raises(ValueError, match="快照"):
+            next(stream(d, mixed, batch_size=3, sample_ids=scope.ids, shuffle=(1, scope)))
+
+
 def test_shuffled_shards_cover_every_sample_once(built):
     d, _, half, scope = built
     join = next(joins(d, half, scope))

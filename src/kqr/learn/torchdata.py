@@ -11,7 +11,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from kqr.data.types import DataAccess
 from kqr.learn.sequences import Collator, ModelBatch, stream
-from kqr.learn.training import Scope, Targets, for_training
+from kqr.learn.training import Scope, Source, Targets, for_training
 
 SERIES = ("x", "observed", "code", "length", "offset_ns", "age_ns")
 
@@ -38,7 +38,10 @@ class SliceDataset(IterableDataset):
         self.access, self.collate, self.batch_size, self.shuffle, self.shard, self.buffer = access, collate, batch_size, shuffle, shard, buffer
         self.columnar = columnar  # 为真时按列读取，access 须有 batches；批次内容相同，打乱的次序不同
         self.sample_ids = sample_ids if targets is None else frozenset(targets.ids if sample_ids is None else set(targets.ids) & set(sample_ids))
-        self.scopes = {s for s in (targets and targets.scope_sha256, shuffle and shuffle[1].digest()) if s}
+        self.source = None  # 训练时，目标与两个预处理器须出自它；推理时为空
+        if targets is not None or shuffle:
+            self.source = Source(shuffle[1].digest() if shuffle else targets.scope_sha256, access.snapshot_id, access.features.feature_version)
+            self.source.require({} if targets is None else {"目标": targets})
         self.targets, self.epoch = targets and targets.lookup(), 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -57,8 +60,8 @@ class SliceDataset(IterableDataset):
     def __iter__(self) -> Iterator[dict]:
         if self.targets is not None:
             for_training(self.access)
-        for scope in self.scopes:  # 训练时，目标、打乱范围与两个预处理器须出自同一轮
-            self.collate.fitted_on(scope)
+        if self.source:
+            self.collate.fitted_on(self.source)
         info = get_worker_info()
         k, n = (info.id, info.num_workers) if info else (0, 1)
         shuffle = self.shuffle and (self.shuffle[0] * 1_000_003 + self.epoch, self.shuffle[1])
@@ -71,6 +74,8 @@ class SliceDataset(IterableDataset):
                 yield tensors(batch, self.targets)
             return
         for rows in stream(self.access, **how):
+            if self.source and any(s.snapshot_id != self.source.snapshot_id for s in rows):
+                raise ValueError("读到的切片与数据集声明的快照不符")
             yield tensors(self.collate(rows), self.targets)
 
 

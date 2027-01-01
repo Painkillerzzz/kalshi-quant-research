@@ -11,7 +11,7 @@ import pyarrow.compute as pc
 from kqr.data.columnar import Batch, Series
 from kqr.learn.sequences import CODES, Collator, ModelBatch, SeriesPrep, Steps
 from kqr.learn.tabular import TabularBatch
-from kqr.learn.training import Scope, for_training, still_allowed
+from kqr.learn.training import Scope, Source, for_training, still_allowed
 
 _EXACT = 2**53  # 更大的整数先转浮点会多舍入一次
 
@@ -108,7 +108,7 @@ def stream(
     if sample_ids is None or set(sample_ids) - shuffle[1].ids:
         raise ValueError("只有训练段内部可以打乱")
     for_training(access)
-    join.fitted_on(shuffle[1].digest())
+    join.fitted_on(Source(shuffle[1].digest(), access.snapshot_id, version))
     rng = np.random.default_rng([shuffle[0], *shard])
     for b in access.batches(segment(batch_size, buffer), sample_ids=sample_ids, shard=shard):
         whole = collate(join, b, version)

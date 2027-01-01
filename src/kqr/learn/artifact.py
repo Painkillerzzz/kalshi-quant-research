@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from kqr.core.canonical import digest, sha256
-from kqr.learn.training import plain, same_scope
+from kqr.learn.training import Source, plain
 from kqr.models.interface import ModelCard
 
 
@@ -44,7 +44,7 @@ class Artifact:
     snapshot_id: str
     seed: int
     config: Mapping[str, object]
-    preps: Mapping[str, object]  # 各预处理器的 to_json，须含与模型相同的 scope_sha256
+    preps: Mapping[str, object]  # 各预处理器的 to_json，须含与模型相同的 scope_sha256、snapshot_id 与 feature_version
     arrays: Mapping[str, np.ndarray]
     code: str  # 训练所用提交
     environment: Mapping[str, str]
@@ -58,7 +58,7 @@ class Artifact:
             raise ValueError("须恰有状态表与数值单位之一")
         if self.ready_at_ns < self.cutoff_ns:
             raise ValueError("训练完成早于信息截止")
-        same_scope(self.scope_sha256, {f"预处理器 {k}": p.get("scope_sha256") if isinstance(p, Mapping) else None for k, p in self.preps.items()})
+        Source.of(self).require({f"预处理器 {k} ": p for k, p in self.preps.items()})
 
     def _meta(self) -> dict:
         row = {f.name: getattr(self, f.name) for f in fields(self)}
