@@ -6,7 +6,7 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import fields, replace
 from itertools import islice
 from pathlib import Path
@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 
 from kqr.book.rules import BUILDER_SHA256
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
-from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade
+from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade, TradeCoverage
 from kqr.core.bounds import Seen, bounds
 from kqr.core.canonical import ListDigest, digest
 from kqr.core.visibility import Answer, _instant
@@ -120,6 +120,11 @@ def crossed(book: Book) -> bool:
     return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
 
 
+def _disputed(rows: list[dict]) -> bool:
+    """同一编号内容不同。"""
+    return len({(r["market"], r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"]) for r in rows}) > 1
+
+
 def _window(start_ns: int, end_ns: int) -> None:
     _instant(start_ns, "窗口起点")
     _instant(end_ns, "窗口终点")
@@ -143,7 +148,7 @@ class BookStore:
         except (OSError, ValueError, KeyError) as e:
             raise StoreInvalid(f"标准层缺失或不可读：{type(e).__name__}: {e}") from None
         self.environment = self.manifest["environment"]
-        self._books, self._proofs, self._trades, self._spans, self._disputes = {}, {}, {}, {}, None
+        self._books, self._proofs, self._trades, self._spans, self._tapes, self._disputes = {}, {}, {}, {}, {}, None
 
     # ---- 查询 ----
 
@@ -224,21 +229,44 @@ class BookStore:
         _instant(decision_time_ns, "决策时刻")
         if since_ns is not None:
             _instant(since_ns, "窗口起点")
-        seen = {}
-        series = self._trade_series(market)
-        for r in series.rows[: series.upto(decision_time_ns)]:  # 已含同一编号出现在其他市场的证据
-            if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > decision_time_ns:
-                seen.setdefault(r["trade_id"], []).append(r)
         out = []
-        for rows in seen.values():
-            if len({(r["market"], r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"]) for r in rows}) > 1:
-                continue  # 同一编号内容不同，当时已有争议
+        for rows in self._trades_known(market, decision_time_ns):
+            if _disputed(rows):
+                continue
             r = rows[0]
             if r["market"] != market:
                 continue
             if since_ns is None or r["available_at_ns"] >= since_ns:
                 out.append(PublicTrade(r["trade_id"], market, r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"], r["available_at_ns"], r["raw_ref"]))
         return tuple(out)
+
+    def trade_coverage_as_of(self, market: str, decision_time_ns: int) -> Answer:
+        every = self.trade_coverages_as_of(market, decision_time_ns)
+        if not every:
+            return Answer(reason="not_yet_available")
+        return min(every.values(), key=lambda a: (not a.ok, -a.value.proved_ns if a.ok else 0))  # 同样晚的取名称在前的一路
+
+    def trade_coverages_as_of(self, market: str, decision_time_ns: int) -> dict[str, Answer]:
+        _instant(decision_time_ns, "决策时刻")
+        out, doubtful = {}, None
+        for b in self._lanes(market):
+            series = self._tape_proofs(b.lane)
+            if not (n := series.upto(decision_time_ns)):
+                continue
+            r = series.rows[n - 1]
+            about = {"evidence_id": r["evidence_ref"], "available_at_ns": r["available_at_ns"], "tier": "V1"}
+            if r["cause"] is not None:
+                out[b.lane] = Answer(reason="not_yet_available", detail=r["cause"], **about)
+                continue
+            if doubtful is None:  # 有争议的逐笔不在 trades_as_of 之内，含它的时段不算收全
+                known = self._trades_known(market, decision_time_ns)
+                doubtful = [x["trade_time_ms"] for rows in known if _disputed(rows) for x in rows if x["market"] == market]
+            since = max([r["since_ms"], *(ms + 1 for ms in doubtful if ms < r["proved_ms"])])
+            if since < r["proved_ms"]:
+                out[b.lane] = Answer(TradeCoverage(since * 10**6, r["proved_ms"] * 10**6, b.lane), **about)
+            else:
+                out[b.lane] = Answer(reason="not_yet_available", detail="disputed_trade", **about)
+        return out
 
     def table(self, name: str) -> Iterator[dict]:
         """逐行读出一张表，供审计。"""
@@ -291,6 +319,19 @@ class BookStore:
         if lane not in self._proofs:
             self._proofs[lane] = [r["available_at_ns"] for r in self._read("book_proofs", "lane", lane)]
         return self._proofs[lane]
+
+    def _tape_proofs(self, lane: str) -> _Series:
+        if lane not in self._tapes:
+            self._tapes[lane] = _Series(self._read("trade_proofs", "lane", lane))
+        return self._tapes[lane]
+
+    def _trades_known(self, market: str, at: int) -> Iterable[list[dict]]:
+        """截至某时刻的逐笔证据，按编号归拢，已含同一编号出现在其他市场的。"""
+        seen, series = {}, self._trade_series(market)
+        for r in series.rows[: series.upto(at)]:
+            if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > at:
+                seen.setdefault(r["trade_id"], []).append(r)
+        return seen.values()
 
     def _trade_series(self, market: str) -> _Series:
         if market not in self._trades:
