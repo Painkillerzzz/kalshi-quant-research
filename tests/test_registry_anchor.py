@@ -1,6 +1,7 @@
 """登记库的外部锚点：复制、回退或另建的登记库不能继续登记，尝试不漏计。"""
 
 import shutil
+import threading
 
 import pytest
 from test_registry import experiment, started
@@ -132,3 +133,93 @@ def test_a_copy_interrupting_a_half_written_record_keeps_it(tmp_path, e, monkeyp
     with opened(tmp_path, "copy") as new:
         new.verify()
         assert new.attempts(e.family_id) == 3
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("theirs", ["confirmed", "pending"])
+@pytest.mark.parametrize("ours", ["read", "append", "recover"])
+def test_a_rival_copy_between_check_and_write_cannot_be_overwritten(tmp_path, e, monkeypatch, ours, theirs):
+    """G5-EVAL-163-01：原件核对锚点之后、写入之前，复制件同时登记。
+
+    谁先谁后都可以，但报告成功的尝试必须留在唯一有效的那条链里，恰好一次；过时的一份不能推进或退回锚点。
+    """
+    def killed_at(step):
+        def stop(at):
+            if at == step:
+                raise Killed
+        return stop
+
+    done, threads = [], []  # done 为报告成功，或锚点已记下的种子
+    if ours == "recover":  # 原件上次停在两个文件之间，复制件是此前复制的
+        copied(tmp_path, "copy")
+        monkeypatch.setattr(registry, "_step", killed_at("before_commit"))
+        r = opened(tmp_path)
+        with pytest.raises(Killed):
+            r.begin(started(e, seed=2))
+        r._db.close()
+        r._anchor.close()
+        done.append(2)
+    else:
+        copied(tmp_path, "copy")
+    main = threading.current_thread()
+
+    def rival():
+        try:
+            with opened(tmp_path, "copy") as new:
+                new.begin(started(e, seed=3))
+                done.append(3)
+        except Killed:
+            done.append(3)
+        except StaleRegistry:
+            pass
+
+    def step(at):
+        if threading.current_thread() is not main:
+            if theirs == "pending" and at == "before_commit" and rival_started.is_set():
+                raise Killed
+        elif at == "checked" and not threads:
+            threads.append(threading.Thread(target=rival))
+            rival_started.set()
+            threads[0].start()
+            threads[0].join(0.5)  # 旧实现里复制件在此完成；串行化之后它要等原件结束
+
+    rival_started = threading.Event()
+    monkeypatch.setattr(registry, "_step", lambda at: None)
+    old = None if ours == "recover" else opened(tmp_path)
+    monkeypatch.setattr(registry, "_step", step)
+    try:
+        if ours == "recover":
+            old = opened(tmp_path)
+        elif ours == "read":
+            old.attempts(e.family_id)
+        else:
+            old.begin(started(e, seed=4))
+            done.append(4)
+    except StaleRegistry:
+        pass
+    threads[0].join()
+    if old:
+        old._close()
+    monkeypatch.undo()
+    left = []
+    for name in ("r", "copy"):
+        try:
+            with opened(tmp_path, name) as r:
+                r.verify()
+                left.append(sorted(b["seed"] for b in r._bodies("begin")))
+        except StaleRegistry:
+            continue
+    assert left and all(x == sorted([1, *done]) for x in left)
+
+
+def test_a_head_missing_from_the_registry_is_refused(tmp_path, e):
+    """非空的锚点末行在登记库里查不到：不得把整份旧日志当作新增。"""
+    with opened(tmp_path) as r:
+        r._current = lambda: None
+        r._anchor.execute("UPDATE anchor SET head=?", ("f" * 64,))
+        with pytest.raises(StaleRegistry):
+            r.begin(started(e, seed=2))
+        assert r._anchor.execute("SELECT head, pending FROM anchor").fetchone() == ("f" * 64, None)

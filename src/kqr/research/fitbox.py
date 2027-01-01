@@ -4,7 +4,7 @@
 两者都没有、或核对不过的，一律不运行。任务经标准输入交入，应答以 JSON 交回，不反序列化子进程给出的对象。
 
 能力边界：挡住的是读取文件与建立 TCP 连接。代码目录与 Python 环境仍可读，其中不得存放数据；文件是否存在、大小与时刻可能仍看得见；
-Linux 上不拦 UDP。训练集以外的答案若已写死在模型代码或预训练参数里，这里发现不了。
+Linux 上不拦 UDP，真实执行须另有独立的断网。训练集以外的答案若已写死在模型代码或预训练参数里，这里发现不了。
 """
 
 import ctypes
@@ -12,6 +12,7 @@ import importlib
 import json
 import os
 import pickle
+import socket
 import struct
 import subprocess
 import sys
@@ -54,12 +55,12 @@ def isolated(entry: str, *, forbidden: Sequence[Path], code: Sequence[Path] = ()
             work, canary = outer / "work", outer / "canary"
             work.mkdir()
             canary.write_text("x", encoding="utf-8")
-            spec = {"entry": entry, "readable": readable, "work": str(work), "closed": [str(canary), *map(str, closed)]}
+            spec = {"entry": entry, "roots": list(map(str, roots)), "readable": readable, "work": str(work), "closed": [str(canary), *map(str, closed)]}
             sent = json.dumps(spec).encode() + b"\n" + pickle.dumps(job)
             # 不沿用环境变量，其中可能有密钥；-I 不读用户目录与 PYTHONPATH
             env = {"HOME": str(work), "TMPDIR": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
             try:
-                done = subprocess.run([sys.executable, "-I", "-B", "-c", START, *map(str, roots)], input=sent, capture_output=True, cwd=work, env=env, timeout=timeout_s)
+                done = subprocess.run([sys.executable, "-I", "-B", "-c", START, str(SRC)], input=sent, capture_output=True, cwd=work, env=env, timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 raise RuntimeError(f"拟合进程超过 {timeout_s} 秒未结束") from None
         if done.returncode:
@@ -98,11 +99,18 @@ def _child() -> None:
         {"linux": _landlock, "darwin": _seatbelt}[sys.platform](spec["readable"], spec["work"])
         for p in spec["closed"]:
             _refused(p)
+        _offline()
     except (KeyError, OSError, NotIsolated) as err:
         print(f"{type(err).__name__}: {err}", file=sys.stderr)
         sys.exit(77)
+    # 隔离核对完才开放接入方的目录，并排在可信目录之后：重名时以本项目、标准库与已安装的依赖为准
+    sys.path += [p for p in spec["roots"] if p not in sys.path]
     module, name = spec["entry"].split(":")
-    answers = getattr(importlib.import_module(module), name)(pickle.loads(sent))
+    found = importlib.import_module(module)
+    source = getattr(found, "__file__", None) or "/"  # 内建模块没有文件
+    if not any(Path(source).resolve().is_relative_to(r) for r in spec["roots"]):
+        raise RuntimeError(f"入口 {module} 与别的模块重名，导入的 {source} 不在接入方的代码目录内")
+    answers = getattr(found, name)(pickle.loads(sent))
     body = json.dumps({n: {i: _encode(a) for i, a in rows.items()} for n, rows in answers.items()}, allow_nan=False)
     with os.fdopen(out, "w", encoding="utf-8") as f:
         f.write(body)
@@ -120,6 +128,20 @@ def _refused(path: str) -> None:
     raise NotIsolated(f"拟合进程仍能读取 {path}")
 
 
+def _offline() -> None:
+    """连接与监听各试一次，都须因权限被拒。连不上不算，那说明不了限制已经生效。"""
+    for name in ("connect", "bind"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(1)
+                getattr(s, name)(("127.0.0.1", 1 if name == "connect" else 0))
+        except PermissionError:
+            continue
+        except OSError:
+            pass
+        raise NotIsolated("拟合进程仍能建立 TCP 连接或监听")
+
+
 READ, WRITE = 0b1101, 1 << 1 | 0b111111111 << 4  # 执行、读文件、列目录；写文件与增删各类目录项
 FILE_ONLY = 0b111 | 1 << 14  # 可授予单个文件的权限
 
@@ -134,10 +156,10 @@ def _landlock(readable: Sequence[str], work: str) -> None:
         return got
 
     abi = call(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
-    if abi < 3:
-        raise NotIsolated(f"Landlock 版本 {abi} 过低，拦不住截断文件")
+    if abi < 4:
+        raise NotIsolated(f"Landlock 版本 {abi} 过低，限制不了 TCP 连接（需要 4，即 Linux 6.7）")
     fs = READ | WRITE | 1 << 13 | 1 << 14
-    attr = struct.pack("=QQQ", fs, 0b11 if abi >= 4 else 0, 0b11 if abi >= 6 else 0)[: 24 if abi >= 6 else 16 if abi >= 4 else 8]
+    attr = struct.pack("=QQQ", fs, 0b11, 0b11 if abi >= 6 else 0)[: 24 if abi >= 6 else 16]
     rules = call(444, attr, ctypes.c_size_t(len(attr)), ctypes.c_uint32(0))
     for path, rights in (*((p, READ) for p in readable), (work, fs)):
         try:
