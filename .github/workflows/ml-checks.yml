@@ -10,6 +10,7 @@ on:
       - pyproject.toml
       - requirements-*.txt
       - tools/check_ml.sh
+      - tools/ml_report.py
       - tests/test_check_ml.py
       - .github/workflows/ml-checks.yml
   push:

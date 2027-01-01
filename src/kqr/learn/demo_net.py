@@ -45,9 +45,13 @@ def _net(batch: dict, classes: int) -> Net:
     return Net(batch["static"].shape[1], {k: _steps(s).shape[-1] for k, s in batch["series"].items()}, classes)
 
 
+def loader(access: DataAccess, collate: Collator, targets: Targets, scope: Scope, *, seed: int) -> SliceDataset:
+    return SliceDataset(access, collate, batch_size=32, targets=targets, shuffle=(seed, scope))
+
+
 def fit(access: DataAccess, collate: Collator, targets: Targets, scope: Scope, classes: int, *, seed: int, epochs: int) -> dict[str, np.ndarray]:
     torch.manual_seed(seed)
-    data = SliceDataset(access, collate, batch_size=32, targets=targets, shuffle=(seed, scope))
+    data = loader(access, collate, targets, scope, seed=seed)
     net = _net(next(iter(data)), classes)
     optimizer = torch.optim.Adam(net.parameters(), lr=0.01)
     for epoch in range(epochs):

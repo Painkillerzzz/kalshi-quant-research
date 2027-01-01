@@ -335,7 +335,7 @@ def _label(rule: Rule) -> str:
 @dataclass(frozen=True)
 class ArmReport:
     samples: int
-    unsettled: int  # 尚无标签，仍在覆盖率分母里
+    unsettled: int  # 尚无标签，仍在各项比例的分母里
     abstained: Mapping[str, int]  # 没有结论的样本，按原因计数
     failures: Mapping[str, int]  # 没有有效作答的成员次数，按原因计数，含超时
     partial: int  # 有结论但人数不全的样本
@@ -343,7 +343,13 @@ class ArmReport:
     correct: int
     forecast: ForecastReport | None  # 投票恒为空
     note: str | None  # 概率评分缺失的原因
-    coverage: float  # 有概率评分的市场数除以全部市场数；投票为有结论的样本比例
+    answered: int  # 有结论或概率的样本，与有无标签无关
+    evaluable: int  # 其中已结算的样本
+    answer_rate: float  # 以下三项的分母都是 samples，投票与概率方法口径相同
+    settled_rate: float
+    evaluable_rate: float
+    markets: int  # 全部市场数，是 scored_markets 的分母，不能与按样本计的比例相比
+    scored_markets: int | None  # 有概率评分的市场数，异常结算不评分；投票恒为空
     disagreement: float | None
     spread: float | None
     calls: int
@@ -372,6 +378,22 @@ class DebateStats:
 
 
 @dataclass(frozen=True)
+class Common:
+    """各方法都能评价的共同部分。各方法自己的正确数与评分来自不同子集，横向比较只能在这里。"""
+
+    samples: int  # 全部样本，decided 的分母
+    decided_arms: tuple[str, ...]  # 至少有过一次分类结论的方法，其余不参加
+    decided: int  # 已结算，且上述方法都有分类结论的样本
+    decided_rate: float
+    correct: Mapping[str, int]  # 各方法在这些样本上答对的次数
+    markets: int  # 全部市场，scored 的分母
+    scored_arms: tuple[str, ...]  # 至少给出过一次概率的方法，其余不参加
+    scored: int  # 上述方法都有概率评分的市场
+    scored_rate: float
+    brier: Mapping[str, float]  # 各方法在这些市场上的平均值，没有共同市场时为空
+
+
+@dataclass(frozen=True)
 class Report:
     design_digest: str
     samples_digest: str  # 完整样本清单的版本：编号、分组与各视图的任务摘要
@@ -379,6 +401,7 @@ class Report:
     exploratory: bool
     attempts: int  # 多重检验的次数：此前的比较加本次全部比较
     arms: Mapping[str, ArmReport]
+    common: Common
     comparisons: Mapping[str, Comparison | None]  # 前者减后者，负值表示前者更好；独立块太少时为空
     debates: Mapping[str, DebateStats]
     repeated_models: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # 组内由同一模型担任的成员，票数并不独立
@@ -419,7 +442,7 @@ def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Lab
             compared[f"{a} vs {b}"] = None
     return Report(
         run.design.digest, digest(run.samples), environment, unproven, run.design.prior_attempts + len(wanted),
-        {arm: _arm(rows, by_id, truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, compared,
+        {arm: _arm(rows, by_id, truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, _common(arms, by_id, truth, scores), compared,
         {p.name: _debate(run, p, by_id, truth) for p in run.design.active if p.debate}, {p.name: x for p in run.design.panels if (x := _repeated(p))},
     )  # fmt: skip
 
@@ -433,6 +456,20 @@ def _comparisons(design: Design, scores: Mapping[str, ScoreSet]) -> list[tuple[s
                 name, debated = f"{p.name}/{_label(r)}", f"{p.name}/debate/{_label(r)}"
                 pairs += [(debated, name), (debated, f"{p.name}/repeat/{_label(r)}")]
     return [(a, b) for a, b in pairs if a in scores and b in scores]
+
+
+def _common(arms: Mapping[str, list[Record]], by_id, truth, scores: Mapping[str, ScoreSet]) -> Common:
+    choices = {arm: {r.sample_id: r.choice for r in rows if r.choice is not None} for arm, rows in arms.items()}
+    choices = {arm: found for arm, found in sorted(choices.items()) if found}
+    decided = [s for s in truth if choices and all(s in found for found in choices.values())]
+    priced = sorted(arm for arm, rows in arms.items() if any(isinstance(r.answer, Prediction) for r in rows))
+    rows = {arm: {(r.ticker, r.decision_time_ns): r for r in scores[arm].rows} if arm in scores else {} for arm in priced}
+    shared = sorted(set.intersection(*(set(x) for x in rows.values()))) if rows else []
+    markets = sum(len(_request(s).markets) for s in by_id.values())
+    return Common(
+        len(by_id), tuple(choices), len(decided), len(decided) / len(by_id), {arm: sum(found[s] == truth[s] for s in decided) for arm, found in choices.items()},
+        markets, tuple(priced), len(shared), len(shared) / markets, {arm: math.fsum(x[k].brier for k in shared) / len(shared) for arm, x in rows.items()} if shared else {},
+    )  # fmt: skip
 
 
 def _arm(rows: list[Record], by_id, truth, scores: ScoreSet | None, resampling, alpha, attempts) -> ArmReport:
@@ -449,6 +486,7 @@ def _arm(rows: list[Record], by_id, truth, scores: ScoreSet | None, resampling, 
     decided = [r for r in rows if r.choice is not None and r.sample_id in truth]
     markets = sum(len(by_id[r.sample_id].tasks[r.view].request.markets) for r in rows)
     usable = [r for r in rows if r.available_at_ns is not None]
+    settled, evaluable = (sum(r.sample_id in truth for r in xs) for xs in (rows, usable))
     over = [r.calls_over_debate for r in rows if r.calls_over_debate is not None]
     failures = Counter()
     for r in rows:
@@ -456,7 +494,8 @@ def _arm(rows: list[Record], by_id, truth, scores: ScoreSet | None, resampling, 
     return ArmReport(
         samples=len(rows), unsettled=sum(r.sample_id not in truth for r in rows), abstained=dict(sorted(Counter(r.reason or "tie" for r in rows if r.available_at_ns is None).items())),
         failures=dict(sorted(failures.items())), partial=sum(r.valid < r.planned for r in usable), decided=len(decided), correct=sum(r.choice == truth[r.sample_id] for r in decided),
-        forecast=forecast, note=note, coverage=sum(r.choice is not None for r in rows) / len(rows) if all(r.answer is None for r in rows) else len(scores.rows) / markets if scores else 0.0,
+        forecast=forecast, note=note, answered=len(usable), evaluable=evaluable, answer_rate=len(usable) / len(rows), settled_rate=settled / len(rows), evaluable_rate=evaluable / len(rows),
+        markets=markets, scored_markets=None if all(r.answer is None for r in rows) else len(scores.rows) if scores else 0,
         disagreement=_mean([r.disagreement for r in rows]), spread=_mean([r.spread for r in rows]), calls=sum(r.calls for r in rows), known_cost_micro_usd=sum(r.known_cost_micro_usd for r in rows),
         unknown_cost_calls=sum(r.unknown_cost_calls for r in rows), latency_ns=_quantiles([r.latency_ns for r in usable]), reads_market_price=any(r.reads_market_price for r in rows),
         planned_calls=sum(r.planned_calls for r in rows), calls_over_debate=sum(over) if over else None, uneven_samples=sum(x != 0 for x in over) if over else None,
