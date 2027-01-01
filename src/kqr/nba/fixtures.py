@@ -12,7 +12,7 @@
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
 from kqr.core.canonical import fixed, loads, utc_ns
@@ -100,7 +100,7 @@ class Game:
     home_ticker: str
     exchange_index: int
     start_ns: int
-    original_start_ns: int  # 当时已知的最早一版，48 小时从这里起算
+    first_start_ns: int  # 当时已知的最早一版。与原定同日，但不能证明就是原定时分
     game_day: str  # 东部日期，随改期而变
     season_type: str | None
     revisions: int  # 当时已见过几次开赛时刻变更
@@ -144,7 +144,7 @@ class NbaCatalog:
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events = [], {}, {}
         self.event_of: dict[str, str] = {}  # 市场 → 比赛，取自目录页的字段，不拆解市场代码
-        said: dict[tuple, Fixture] = {}
+        said: dict[tuple, set[Fixture]] = {}
         sources, self._terms, terms_url, documents = None, [], None, {}
         for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
             if rec.get("environment") != environment:
@@ -163,16 +163,14 @@ class NbaCatalog:
                     self._terms.append((at, documents.get(terms_url)))
                 elif path == "/milestones" and "related_event_ticker" in params:
                     event = params["related_event_ticker"]
-                    if (found := _fixture(body, event)) is None:
-                        continue
-                    updated, fixture = found
-                    first = said.setdefault((event, updated), fixture)
-                    if first != fixture:  # 来源同一版给出两种内容，谁对谁错无从判断
-                        fixture = Fixture(problem="fixture_conflict")
-                    # 来源更新时刻为主，晚到的旧版不覆盖新版；同一版再次收到只刷新龄期
-                    facts.append(Fact((environment, "fixture", event), (updated, *order), fixture, ref, at, "V1", at))
-                    if not fixture.problem:
-                        self._starts.setdefault(event, []).append((at, updated, fixture.start_ns, ref))
+                    for updated, versions in _fixtures(body, event).items():
+                        # 来源同一版给出两种内容，谁对谁错无从判断。此后重送其中任何一种都不能了结，只有更新的版本才恢复
+                        known = said.setdefault((event, updated), set())
+                        known |= versions
+                        fixture = Fixture(problem="fixture_conflict") if len(known) > 1 else next(iter(known))
+                        # 来源更新时刻为主，晚到的旧版不覆盖新版；同一版再次收到只刷新龄期
+                        facts.append(Fact((environment, "fixture", event), (updated, *order), fixture, ref, at, "V1", at))
+                        self._starts.setdefault(event, []).append((at, updated, fixture.start_ns if not fixture.problem else None, ref))
                     for team, began, game in _past(body, event):
                         facts.append(Fact((environment, "past", team), (began, *order), game, ref, at, "V1", at))
                 elif path == "/markets" and params.get("series_ticker") == SERIES:
@@ -196,9 +194,10 @@ class NbaCatalog:
         return self.facts.as_of((self.environment, "fixture", event), decision_time_ns, max_age_ns=max_age_ns)
 
     def start_history(self, event: str, decision_time_ns: int) -> tuple[tuple[int, int, str], ...]:
-        """当时已知的各版开赛时刻：(首次可见时刻, 开赛时刻, 证据)。按来源版本排列，相同的连续值只留首次。"""
-        out = []
-        for at, _, start, ref in sorted((r for r in self._starts.get(event, ()) if r[0] <= decision_time_ns), key=lambda r: (r[1], r[0])):
+        """当时已知的各版开赛时刻：(首次可见时刻, 开赛时刻, 证据)。按来源版本排列，相同的连续值只留首次，当时已有矛盾的版本不列。"""
+        known = [r for r in self._starts.get(event, ()) if r[0] <= decision_time_ns]
+        disputed, out = {updated for _, updated, start, _ in known if start is None}, []
+        for at, _, start, ref in sorted((r for r in known if r[1] not in disputed), key=lambda r: (r[1], r[0])):
             if not out or out[-1][1] != start:
                 out.append((at, start, ref))
         return tuple(out)
@@ -241,8 +240,10 @@ class NbaCatalog:
         evidence += [ref for _, _, ref in starts]
         if eastern_day(original) != event_day(event):
             return no("original_start_unknown")  # 第一次看到时已经改过期，48 小时无从起算
-        if fixture.start_ns >= original + rule.void_after_ns:
-            return no("void_expected")
+        # 事件代码只证明原定日期，首次看到的那版可能已在同日内改过，所以从当日零点起算，保证仍在时限之内
+        earliest = int(datetime.combine(eastern_day(original), time(), EASTERN).timestamp()) * NS
+        if fixture.start_ns >= earliest + rule.void_after_ns:
+            return no("void_expected" if fixture.start_ns >= original + rule.void_after_ns else "void_uncertain")
         away, home = sides[fixture.away_team_id], sides[fixture.home_team_id]
         if away.exchange_index != home.exchange_index:
             return no("split_shards")
@@ -265,20 +266,23 @@ def _series(body: dict) -> tuple[tuple[str, ...], str]:
     return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
 
 
-def _fixture(body: dict, event: str) -> tuple[int, Fixture] | None:
-    """返回（来源更新时刻, 赛程）。没有以该事件为主赛事的里程碑时为空。"""
-    rows = [m for m in body["milestones"] if m["details"].get("main_game_event_ticker") == event]
-    if not rows:
-        return None
-    updated = max(utc_ns(m["last_updated_ts"]) for m in rows)
-    if len({m["id"] for m in rows}) > 1 or body["cursor"]:
-        return updated, Fixture(problem="fixture_ambiguous")
-    m, d = rows[0], rows[0]["details"]
+def _fixtures(body: dict, event: str) -> dict[int, set[Fixture]]:
+    """以该事件为主赛事的各版赛程：来源更新时刻 → 该版给出的不同内容。逐行按自己的版本归类，与页内次序无关。"""
+    rows, out = [m for m in body["milestones"] if m["details"].get("main_game_event_ticker") == event], {}
+    for m in rows:
+        out.setdefault(utc_ns(m["last_updated_ts"]), set()).add(_fixture(m))
+    if rows and (len({m["id"] for m in rows}) > 1 or body["cursor"]):
+        return {max(out): {Fixture(problem="fixture_ambiguous")}}
+    return out
+
+
+def _fixture(m: dict) -> Fixture:
+    d = m["details"]
     away, home = d.get("away_team_id"), d.get("home_team_id")
     if m["type"] != "basketball_game" or not (isinstance(away, str) and isinstance(home, str) and away and home and away != home):
-        return updated, Fixture(problem="teams_unknown")
+        return Fixture(problem="teams_unknown")
     season = d.get("season_type")
-    return updated, Fixture(_text(m, "id"), away, home, str(d.get("league")), season if isinstance(season, str) else None, utc_ns(m["start_date"]), str(d.get("status") or ""))
+    return Fixture(_text(m, "id"), away, home, str(d.get("league")), season if isinstance(season, str) else None, utc_ns(m["start_date"]), str(d.get("status") or ""))
 
 
 def _past(body: dict, event: str):
