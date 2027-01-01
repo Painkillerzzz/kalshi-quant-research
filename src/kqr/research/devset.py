@@ -27,7 +27,7 @@ from kqr.data.types import UniverseRow
 from kqr.models.interface import Abstention, Label, Prediction, PredictionRequest, TrainingExample
 from kqr.research.experiment import Experiment, Trial
 from kqr.research.forecast import CLIP, Days, ScoreSet, compare, evaluate, group_days, named_days, score, score_events
-from kqr.research.registry import Registry
+from kqr.research.registry import Opening, Registry
 from kqr.research.splits import Allocation, Fold, Unit, allocate
 from kqr.research.stats import TooFewBlocks
 from kqr.research.trading import text
@@ -112,8 +112,13 @@ class Labels(Protocol):
 class DevSet:
     """用 freeze 构造。标签只经 job 与评分流出，轮次一律按序号指定，不接受外来的切分。"""
 
-    def __init__(self, experiment: Experiment, samples: tuple[Sample, ...], known: Mapping[str, int | None], limits: Mapping[str, int], read: "_Reader", withheld: Mapping[str, int], sealed: tuple[tuple[int, int], ...]):
-        self.experiment, self.samples, self.withheld, self.sealed = experiment, {s.sample_id: s for s in samples}, dict(withheld), sealed
+    def __init__(self, experiment: Experiment, samples: tuple[Sample, ...], known: Mapping[str, int | None], limits: Mapping[str, int], read: "_Reader", withheld: Sequence[tuple[str, int, Sample]], opening: Opening):
+        """withheld 为没有取用的样本：(原因, 所属组的最早决策, 样本)。"""
+        self.experiment, self.samples, self.withheld, self.opening = experiment, {s.sample_id: s for s in samples}, dict(sorted(Counter(reason for reason, *_ in withheld).items())), opening
+        self._absent = tuple((reason, first, s.weight) for reason, first, s in withheld)
+        self._first: dict[str, int] = {}
+        for s in samples:
+            self._first[s.group_id] = min(s.decision_time_ns, self._first.get(s.group_id, s.decision_time_ns))
         self.days = group_days(samples, experiment.resampling, named_days(samples))  # 由全集定好，谁放弃了哪次决策都不改变
         self.allocations: tuple[Allocation, ...] = allocate(experiment.split, (Unit(s.sample_id, s.group_id, s.decision_time_ns, known[s.sample_id]) for s in samples))
         self._labels = read({i: t - 1 for i, t in limits.items()})  # 评分所用，截至各组之后最近一个盲测段之前
@@ -149,6 +154,18 @@ class DevSet:
             raise ValueError("轮次须为登记切分内的序号")
         return self.allocations[fold]
 
+    def left_out(self, fold: int, name: str) -> Counter:
+        """按最早决策本属这一段、却没有进入的市场决策数，按原因分列。与进入的相加即计划数。"""
+        a, out = self._at(fold), Counter()
+        window = getattr(a.fold, name)
+        for i, reason in a.excluded.items():
+            if self._first[(s := self.samples[i]).group_id] in window:
+                out[reason] += s.weight
+        for reason, first, weight in self._absent:
+            if first in window:
+                out[reason] += weight
+        return out
+
     def score(self, fold: int, name: str, answers: Mapping[str, Prediction | Abstention]) -> tuple[list, Counter]:
         """核对一方的应答，返回可打分的各对，与不可打分的市场数。"""
         allocation, questions = self._at(fold), self.questions(fold, name)
@@ -181,7 +198,8 @@ def freeze(registry: Registry, experiment_id: str, samples: Iterable[Sample], la
         raise ValueError("开发集只作概率比较，须登记为 forecast 实验；交易结果只能走样本外正式入口")
     samples = tuple(sorted(samples, key=lambda s: (s.decision_time_ns, s.sample_id)))
     _check(e, samples)
-    sealed, exploratory = registry.open_dev(experiment_id), e.scope.exploratory
+    opening, exploratory = registry.open_dev(experiment_id), e.scope.exploratory
+    sealed = opening.sealed
     spans: dict[str, tuple[int, int]] = {}
     for s in samples:
         low, high = spans.get(s.group_id, (s.decision_time_ns, s.decision_time_ns))
@@ -201,8 +219,8 @@ def freeze(registry: Registry, experiment_id: str, samples: Iterable[Sample], la
         if (at := known[s.sample_id]) is not None and at <= s.decision_time_ns:
             raise ValueError(f"{s.sample_id} 的结果在决策时已知")
     limits = {s.sample_id: min(low for low, _ in sealed if low > spans[s.group_id][1]) for s in kept}  # 本实验的盲测段总在其后
-    withheld = Counter(place[s.group_id] for s in samples if place[s.group_id] is not None)
-    return DevSet(e, kept, {s.sample_id: known[s.sample_id] for s in kept}, limits, _Reader(labels, {s.sample_id: s for s in kept}, exploratory), withheld, sealed)
+    withheld = tuple((reason, spans[s.group_id][0], s) for s in samples if (reason := place[s.group_id]) is not None)
+    return DevSet(e, kept, {s.sample_id: known[s.sample_id] for s in kept}, limits, _Reader(labels, {s.sample_id: s for s in kept}, exploratory), withheld, opening)
 
 
 class _Reader:
@@ -282,9 +300,9 @@ def archive(dev: DevSet, out: Path, *, code_commit: str) -> dict:
         "labels-train.jsonl": train,
     }
     manifest = {
-        "audience": "scorer_only", "devset_digest": dev.digest, "split": asdict(dev.experiment.split), "sealed_windows": [list(x) for x in dev.sealed],
+        "audience": "scorer_only", "devset_digest": dev.digest, "split": asdict(dev.experiment.split), "sealed_windows": [list(x) for x in dev.opening.sealed],
         "counts": {"samples": len(dev.samples), "groups": len({s.group_id for s in dev.samples.values()}), "unsettled": len(dev.samples.keys() - dev._labels.keys()),
-                   "excluded": dict(sorted(Counter(s.excluded for s in dev.samples.values() if s.excluded).items())), "withheld": dict(sorted(dev.withheld.items()))},
+                   "excluded": dict(sorted(Counter(s.excluded for s in dev.samples.values() if s.excluded).items())), "withheld": dev.withheld},
         "folds": [_windows(a.fold) | {"counts": dict(sorted(Counter((*a.sets.values(), *a.excluded.values())).items()))} for a in dev.allocations],
     }  # fmt: skip
     return _write(dev, Path(out), files, manifest, code_commit)
@@ -361,8 +379,8 @@ def describe(
     required = {MODEL, *(b for b in e.baselines if b not in NOT_PREDICTORS)}
     protocol = digest({"schema": SCHEMA, "devset": dev.digest, "evaluate_on": evaluate_on, "alpha": repr(alpha), "remaining_edges_ns": list(remaining_edges_ns)})
     pairs: dict[str, list] = {}
-    lost, per_fold = Counter(), []
-    batch, done = registry.begin_dev(e.experiment_id, protocol), []
+    lost, absent, per_fold = Counter(), Counter(), []
+    batch, done = registry.begin_dev(e.experiment_id, protocol, dev.opening), []
     try:
         for a in dev.allocations:
             job = dev.job(a.fold.index, evaluate_on, params=params, seed=seed)
@@ -389,13 +407,15 @@ def describe(
             for name, rows in scored.items():
                 pairs.setdefault(name, []).extend(rows)
             lost += gone  # 各方相同：只取决于样本与标签
-            per_fold.append({"fold": a.fold.index, "attempt": attempt, "training": len(job.training), "questions": len(job.questions), "metrics": found})
+            absent += (out := dev.left_out(a.fold.index, evaluate_on))
+            planned = out.total() + sum(dev.samples[i].weight for i in a.ids(evaluate_on))
+            per_fold.append({"fold": a.fold.index, "attempt": attempt, "training": len(job.training), "questions": len(job.questions), "planned": planned, "not_admitted": dict(sorted(out.items())), "metrics": found})
         attempts = registry.multiplicity(e.family_id)
         report = {
             "schema": "devset-report/1", "status": "descriptive_only", "limits": ["只比较概率，没有成交、费用与收益", "未作盘口、合约全集与策略输入的同源核验，不能用于晋级或开封盲测"],
             "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.head(),
-            "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dict(sorted(dev.withheld.items())), "folds": per_fold,
-            **_compare(dev, pairs, lost, alpha, attempts, remaining_edges_ns),
+            "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dev.withheld, "folds": per_fold,
+            **_compare(dev, pairs, lost, absent, alpha, attempts, remaining_edges_ns),
         }  # fmt: skip
         body = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
     except BaseException as err:
@@ -405,11 +425,13 @@ def describe(
     return report
 
 
-def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, alpha: float, attempts: int, edges: Sequence[int]) -> dict:
+def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, absent: Counter, alpha: float, attempts: int, edges: Sequence[int]) -> dict:
+    """`coverage` 的分母是进入这一段的决策，`planned_coverage` 的分母另含因标签迟到、未结算或盲测保护而没有进入的。"""
     e = dev.experiment
     answered = sum(len(x.request.markets) for x, _ in next(iter(pairs.values()), ()))
     total = answered + sum(lost.values())
-    out = {"universe": {"market_decisions": total, "not_scorable": dict(sorted(lost.items()))}, "models": {}, "differences": {}}
+    planned = total + absent.total()
+    out = {"universe": {"planned": planned, "not_admitted": dict(sorted(absent.items())), "market_decisions": total, "not_scorable": dict(sorted(lost.items()))}, "models": {}, "differences": {}}
     if not answered:
         return out | {"insufficient": "没有可打分的样本"}
     sets = {n: score(rows) for n, rows in pairs.items()}
@@ -417,9 +439,9 @@ def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, alpha: float
     shared = set.intersection(*keys.values())
     same = {n: replace(s, rows=tuple(r for r in s.rows if (r.ticker, r.decision_time_ns) in shared)) for n, s in sets.items()}
     rows = next(iter(same.values())).rows
-    out["universe"] |= {"common_scored": len(shared), "common_coverage": len(shared) / total, "groups": len({r.group_id for r in rows}), "days": len({dev.days[r.group_id] for r in rows})}
+    out["universe"] |= {"common_scored": len(shared), "common_coverage": len(shared) / total, "planned_coverage": len(shared) / planned, "groups": len({r.group_id for r in rows}), "days": len({dev.days[r.group_id] for r in rows})}
     for n, s in sets.items():
-        out["models"][n] = {"scored": len(s.rows), "coverage": len(s.rows) / total, "skipped": dict(sorted(s.skipped.items()))} | _guard(lambda: _metrics(dev, same[n], alpha, attempts, edges))  # noqa: B023
+        out["models"][n] = {"scored": len(s.rows), "coverage": len(s.rows) / total, "planned_coverage": len(s.rows) / planned, "skipped": dict(sorted(s.skipped.items()))} | _guard(lambda: _metrics(dev, same[n], alpha, attempts, edges))  # noqa: B023
     for n in sets:
         if n != MODEL:  # 同时与几方比较，也是多次检验
             own = {"only_model": len(keys[MODEL] - keys[n]), "only_baseline": len(keys[n] - keys[MODEL]), "both_scored": len(keys[MODEL] & keys[n])}  # 裁成共同样本之前

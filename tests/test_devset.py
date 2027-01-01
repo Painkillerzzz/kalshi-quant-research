@@ -253,6 +253,38 @@ def test_a_blind_period_sealed_at_export_may_be_registered_again(reg):
         reg.register(experiment(family_id="WIDER", split=split | {"blind_end_ns": 36 * D}))
 
 
+EARLY = {"family_id": "EARLY", "split": {"end_ns": 27 * D, "blind_start_ns": 30 * D, "blind_end_ns": 35 * D}}
+
+
+@pytest.mark.parametrize("prepare", [
+    lambda b: None,  # 只登记了同一实验，从没开放过
+    lambda b: b.register(experiment(**EARLY)),  # 另有一段盲测，从没开放过
+    lambda b: (b.register(experiment(**EARLY)), frozen(b)),  # 开放过，但封存范围不同
+    lambda b: frozen(b),  # 各自开放过，内容碰巧相同
+], ids=["never_opened", "another_blind", "opened_with_another_blind", "opened_separately"])
+def test_a_set_frozen_in_one_registry_cannot_run_in_another(reg, tmp_path, prepare):
+    """G5-EVAL-30：否则会绕过另一库的盲测段，那个库也不知道哪些时段已经看过。"""
+    dev = frozen(reg)
+    with Registry(tmp_path / "b.sqlite", sealed=tmp_path / "b") as b:
+        b.register(experiment())
+        prepare(b)
+        before = b.head()
+        with pytest.raises(ValueError, match="登记库"):
+            run(b, dev, lambda job: pytest.fail("不应启动"))
+        assert b.head() == before and b.dev_runs(dev.experiment.experiment_id) == []
+
+
+def test_the_same_registry_may_be_closed_and_reopened(tmp_path):
+    path = {"path": tmp_path / "r.sqlite", "sealed": tmp_path / "sealed"}
+    with Registry(**path) as r:
+        r.register(experiment(**EARLY))
+        dev = frozen(r)
+        r.register(experiment(family_id="LATER", title="同一盲测段"))
+    with Registry(**path) as r:
+        assert run(r, dev)["status"] == "descriptive_only"
+        assert run(r, frozen(r))["devset_digest"] == dev.digest
+
+
 def test_descriptive_runs_do_not_open_the_blind(reg):
     dev = frozen(reg)
     run(reg, dev)
@@ -369,6 +401,32 @@ def test_overlapping_validation_windows_are_refused_before_anything_runs(reg):
     assert run(reg, frozen(reg), evaluate_on="validation")["universe"]["market_decisions"] == 32  # 步长等于验证时长。四轮各五天，末日的结果在该段结束后才公布，不入验证段
 
 
+def test_decisions_left_out_of_the_validation_set_stay_visible(reg):
+    """G5-EVAL-31：四轮各五天、每天两次共 40 次，末日的结果在该段结束后才公布，不能交给拟合方。全部作答时条件覆盖率为 1，另报对计划数的覆盖率。"""
+    def launch(job):
+        late = (job.fold.validation.end_ns - 1) // D
+        assert not any(f"E{late}@{h}" in {**job.training, **job.validation, **job.questions} for h in (1, 8))
+        return knowing(job)
+    r = run(reg, frozen(reg), launch, evaluate_on="validation")
+    want = {"planned": 40, "not_admitted": {"label_unknown_at_cutoff": 8}, "market_decisions": 32, "common_scored": 32, "common_coverage": 1.0, "planned_coverage": 0.8}
+    assert {k: r["universe"][k] for k in want} == want
+    assert all((m["scored"], m["coverage"], m["planned_coverage"]) == (32, 1.0, 0.8) for m in r["models"].values())
+    assert [(f["planned"], f["not_admitted"]) for f in r["folds"]] == [(10, {"label_unknown_at_cutoff": 2})] * 4
+    test = run(reg, frozen(reg))["universe"]
+    assert (test["planned"], test["not_admitted"], test["market_decisions"], test["planned_coverage"]) == (40, {}, 40, 1.0)
+
+
+def test_every_reason_for_leaving_a_decision_out_is_counted(reg):
+    """另一实验的盲测段落在评估段内，另有未结算与没有盘口的。各项之和恰为计划数。"""
+    reg.register(experiment(**EARLY))
+    dev = frozen(reg, world(skip={(18, 1)}), Labels(unsettled={12, 19}))
+    for name in ("validation", "test"):
+        u = run(reg, dev, evaluate_on=name)["universe"]
+        assert u["planned"] == 40 == sum(u["not_admitted"].values()) + sum(u["not_scorable"].values()) + u["common_scored"]
+        assert u["not_admitted"]["blind"] > 0
+    assert u["not_scorable"] == {"excluded:no_book": 1, "unsettled": 2}
+
+
 def test_every_batch_ends_with_a_report_or_a_recorded_failure(reg, monkeypatch):
     dev = frozen(reg)
     good = run(reg, dev)
@@ -378,7 +436,7 @@ def test_every_batch_ends_with_a_report_or_a_recorded_failure(reg, monkeypatch):
     a, b = reg.dev_runs(dev.experiment.experiment_id)
     assert (a["status"], a["attempts"]) == ("completed", [f["attempt"] for f in good["folds"]]) and a["report_sha256"]
     assert (b["status"], len(b["attempts"]), b["report_sha256"]) == ("failed", 4, None) and "ZeroDivisionError" in b["failure"]
-    reg.begin_dev(dev.experiment.experiment_id, "p")  # 中途被终止：没有结束记录
+    reg.begin_dev(dev.experiment.experiment_id, "p", dev.opening)  # 中途被终止：没有结束记录
     assert reg.dev_runs(dev.experiment.experiment_id)[2]["status"] == "started"
     for batch, kw in ((a["batch"], {"failure": "x"}), (1, {"failure": "x"}), (b["batch"], {})):
         with pytest.raises(ValueError):
