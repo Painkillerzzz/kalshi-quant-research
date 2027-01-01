@@ -14,7 +14,7 @@ comparable 指三个模型可以同样本比较，须同时满足（原因前缀
 - contract：决策时已能看到完整的合约定义与目标价，且规则映射已获批准。登记仍为 proposed，或规则、条款变了而登记里没有的，都是 needs_mapping。
 - book：回看 60 秒的每一秒，都在 30 秒内证明过连续、事后认证通过、买卖两侧都有报价。决策那一秒不合格就写它的原因，否则写最早不合格的一秒的；各原因的秒数在 causes。
 - index：最新可见的整秒不早于 5 秒前；回看 600 秒内没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
-- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。tier 为 V3 的只在历史接口见到，没有当时的收到时刻。
+- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的只在历史接口见到，没有当时的收到时刻。
 登记中有 proposed 时，另给 exploratory_if_mapped：假设它们都获批准，还缺什么。只供提前发现问题，不进 comparable，也不能用来挑选正式样本。
 逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
 settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
@@ -31,6 +31,7 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import replace
 from decimal import Decimal
+from itertools import groupby
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -41,6 +42,7 @@ from kqr.catalog.mappings import APPROVALS  # noqa: E402
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.catalog.settlements import SettlementTable  # noqa: E402
 from kqr.core.canonical import loads, utc_ns  # noqa: E402
+from kqr.data.settled import label_rows, standing  # noqa: E402
 from kqr.external.cfbench import CHANNEL, reading  # noqa: E402
 from kqr.external.cfbench_history import HOUR, iso  # noqa: E402
 from kqr.external.cfbench_history import read as read_history  # noqa: E402
@@ -186,21 +188,6 @@ def read_notes(path: Path | None) -> list[tuple[str, int, int, str]]:
 # ---- 判断 ----
 
 
-def label(table: SettlementTable, environment: str, ticker: str) -> tuple[str, str | None]:
-    """(状态, 证据等级)。只说有没有，不带出结果。"""
-    known, past = table.history(environment, ticker), table.unproven(environment, ticker)
-    now = known[-1] if known else None
-    if now and now.reason:
-        return now.reason, now.tier
-    content = lambda s: (s.result, s.yes_value_e4, s.final_value)  # noqa: E731
-    if len({content(s) for s in (*([now] if now and now.settled_at_ns else ()), *past)}) > 1:
-        return "conflict", "V3"
-    for s in (now, *past):
-        if s and s.settled_at_ns:
-            return "scalar" if s.result == "scalar" else "usable", s.tier
-    return ("not_final", (now or past[-1]).tier) if now or past else ("not_settled", None)
-
-
 def contract_at(table: ContractTable, environment: str, ticker: str, t: int, close: int) -> str | None:
     a = table.contract_as_of(environment, ticker, t * NS, max_age_ns=None)
     if not a.ok:
@@ -246,18 +233,20 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
     mapping = [a for a in APPROVALS if (a.environment, a.series_ticker) == (environment, SERIES)]
     contracts = ContractTable(kept, mapping)
     supposed = ContractTable(kept, [replace(a, status="mapped") if a.status == "proposed" else a for a in mapping]) if any(a.status == "proposed" for a in mapping) else None
-    results = SettlementTable(kept)
     listed, skipped = listings(kept)
     hours = backfilled(history) if past else None
     if past and version(SegmentReader(history)) != versions["index_history"]:
         raise ValueError("读取期间回补目录有变化")
-    quiet, slots = paused(first, last), []
-    for close in range(first + QUARTER, last + 1, QUARTER):
-        names = sorted(listed.get(close, ()))
-        ticker = names[0] if len(names) == 1 and not any(ticker in others for q, others in listed.items() if q != close for ticker in names) else None
+    quiet, slots, closes = paused(first, last), [], range(first + QUARTER, last + 1, QUARTER)
+    only = {q: names[0] for q in closes if len(names := sorted(listed.get(q, ()))) == 1 and not any(names[0] in others for other, others in listed.items() if other != q)}
+    # 与写标签库用同一套判断。制度标识与假定延迟不影响现状，这里不写库，也不带出结果。
+    rows, unfit = label_rows(SettlementTable(kept), kept, environment, [t for q, t in only.items() if not SEALED[0] < q <= SEALED[1]], regime="inventory", assumed_delay_ns=0)
+    labels = {t: tuple(group) for t, group in groupby(rows, key=lambda r: r.ticker)}
+    for close in closes:
+        names, ticker = sorted(listed.get(close, ())), only.get(close)
         state = "listed" if ticker else "ambiguous" if names else "unobserved"
         sealed = SEALED[0] < close <= SEALED[1]
-        said, tier = (None, None) if not ticker else ("sealed", None) if sealed else label(results, environment, ticker)
+        said, tier = (None, None) if not ticker else ("sealed", None) if sealed else standing(labels.get(ticker, ()), unfit.get(ticker))
         due = range(close - SETTLE, close)
         whole = hours is not None and {s // HOUR * HOUR for s in due} <= hours.keys()
         points = []

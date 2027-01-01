@@ -276,9 +276,31 @@ def test_a_result_without_a_settlement_time_is_not_final(world, take):
     assert slot(take()[1])["label"]["state"] == "not_final"
 
 
+NO = {"result": "no", "settlement_value_dollars": "0.0000"}
+
+
+@pytest.mark.parametrize("forward, past, state, tier", [
+    ({"settlement_ts": None}, NO, "backfill_disagrees", "V1"),
+    ({**NO, "settlement_ts": None}, {}, "backfill_disagrees", "V1"),
+    ({}, NO, "backfill_disagrees", "V1"),
+    ({"settlement_ts": None}, {"expiration_value": "60000.01"}, "backfill_disagrees", "V1"),
+    ({"settlement_ts": None}, {}, "usable", "V3"),
+    ({}, {"event_ticker": "SYNBTC-OTHER"}, "event_conflict", "V1"),
+])  # fmt: skip
+def test_the_label_state_is_the_one_the_label_store_would_give(world, take, forward, past, state, tier):
+    world.pages[1:] = [(CLOSE + 60, "/markets", settled_row(**forward)), (CLOSE + 7200, "/historical/markets", settled_row(**past))]
+    summary, detail = take()
+    usable = state == "usable"
+    assert slot(detail)["label"] == {"state": state, "tier": tier} and summary["labels"] == {state: 1}
+    assert set(map(tuple, missing(detail).values())) == ({()} if usable else {(f"label:{state}",)})
+    assert summary["samples"]["comparable"] == 7 * usable and all(g["comparable"] == usable for g in summary["by_left"].values())
+    assert sum(g["comparable"] for g in summary["by_close_hour"].values()) == 7 * usable and summary["first_missing"].get(f"label:{state}", 0) == 7 * (not usable)
+
+
 def test_sealed_quarters_report_recording_only_and_never_ask_for_the_result(world, take, monkeypatch):
     monkeypatch.setattr(tool, "SEALED", (CLOSE - 900, CLOSE))
-    monkeypatch.setattr(tool, "label", lambda *a: pytest.fail("盲测段不得查询结算"))
+    ask = tool.label_rows
+    monkeypatch.setattr(tool, "label_rows", lambda table, records, env, tickers, **kw: ask(table, records, env, tickers, **kw) if not list(tickers) else pytest.fail("盲测段不得查询结算"))
     summary, detail = take()
     c = slot(detail)
     assert c["label"] == {"state": "sealed", "tier": None} and set(map(tuple, missing(detail).values())) == {("label:sealed",)}

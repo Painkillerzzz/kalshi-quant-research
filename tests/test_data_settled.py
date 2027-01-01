@@ -7,11 +7,13 @@ from test_settlements import OPEN, S, T0, Tape, half
 
 from kqr.catalog.settlements import SettlementTable
 from kqr.data.hindsight import history, known_by
-from kqr.data.settled import label_rows
+from kqr.data.settled import label_rows, standing
 from kqr.data.types import Sample, UniverseRow
 from kqr.data.vault import Vault, write_labels
 
 M, LATER = "SYN-E-1", 60 * S
+NO = {"result": "no", "settlement_value_dollars": "0.0000", "expiration_value": "49.00"}
+YES = {"result": "yes", "settlement_value_dollars": "1.0000"}
 
 
 def convert(tape, tickers=(M,)):
@@ -99,10 +101,45 @@ def test_an_event_is_never_guessed_from_the_ticker():
     assert convert(tape) == ((), {M: "event_unproven"})  # 回补的页没有当时可见的证据，不能让帧变得可用
 
 
-def test_pages_that_disagree_about_the_event_leave_the_market_out():
+@pytest.mark.parametrize("path", ["/markets", "/historical/markets"])
+def test_an_event_conflict_stops_the_label_from_then_on_and_leaves_earlier_readings_alone(path):
     tape = listed()
-    tape.page(40, event_ticker="SYN-F")
+    tape.determined(21)
+    tape.page(40)
+    page = tape.page(50, path=path, event_ticker="SYN-F")
+    tape.page(60)
+    out, left = convert(tape)
+    assert left == {M: "event_conflict"} and standing(out, left[M]) == ("event_conflict", "V1")
+    assert [seen(known_by(out, T0 + t * S)) and seen(known_by(out, T0 + t * S))[:3] for t in (20, 21, 40, 49, 50, 60)] == [None, (0, 0, "yes"), (0, 1, "yes"), (0, 1, "yes"), (1, 0, None), (1, 0, None)]
+    assert (out[-1].event_ticker, out[-1].reason, out[-1].evidence_ids) == ("SYN-E", "event_conflict", (page,))
+
+
+def test_an_event_conflict_before_any_result_writes_nothing():
+    tape = listed()
+    tape.page(15, event_ticker="SYN-F", **OPEN)
+    tape.determined(21)
     assert convert(tape) == ((), {M: "event_conflict"})
+    backfilled = Tape()
+    backfilled.page(80, path="/historical/markets")
+    backfilled.page(90, path="/historical/markets", event_ticker="SYN-F")
+    assert convert(backfilled) == ((), {M: "event_conflict"})
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_rebuild_from_everything_answers_earlier_times_as_a_rebuild_from_what_was_received_by_then(seed):
+    """有收到时刻的回答不因后来的更正、回补、归属冲突而变。"""
+    rng, tape = random.Random(seed), Tape()
+    steps = [
+        lambda t: tape.page(t, **OPEN), lambda t: tape.determined(t, seq=t), lambda t: tape.frame(t, "settled", t, settled_ts=T0 // S + 30), lambda t: tape.page(t), lambda t: tape.page(t, settlement_ts=half("30.5")),
+        lambda t: tape.page(t, path="/historical/markets"), lambda t: tape.page(t, path="/historical/markets", **NO), lambda t: tape.page(t, event_ticker="SYN-F"),
+    ]  # fmt: skip
+    for t in range(1, 15):
+        rng.choice(steps if t > 7 else steps[:-1])(t)
+    whole = convert(tape)[0]
+    for t in range(15):
+        then = Tape()
+        then.rows = [r for r in tape.rows if r["received_at_ns"] <= T0 + t * S]
+        assert known_by(whole, T0 + t * S) == known_by(convert(then)[0], T0 + t * S), t
 
 
 def test_backfill_never_gains_a_time_it_could_have_been_known():
@@ -128,6 +165,42 @@ def test_backfill_that_contradicts_the_forward_record_is_reported_and_left_out(o
     tape.page(80, path="/historical/markets", **other)
     out, left = convert(tape)
     assert [r.tier for r in out] == ["V1"] and left == {M: "backfill_disagrees"}
+
+
+@pytest.mark.parametrize("forward, past, state", [
+    ({**YES, "expiration_value": "", "settlement_ts": None}, NO, ("backfill_disagrees", "V1")),
+    ({**NO, "settlement_ts": None}, {**YES, "expiration_value": None}, ("backfill_disagrees", "V1")),
+    ({**YES, "settlement_ts": None}, {**NO, "settlement_ts": None}, ("backfill_disagrees", "V1")),  # 双方都没有时刻，方向仍相左
+    ({}, {**NO, "settlement_ts": None}, ("backfill_disagrees", "V1")),
+    ({"settlement_ts": None}, {"expiration_value": "51.01"}, ("backfill_disagrees", "V1")),
+    ({"settlement_ts": None}, {}, ("usable", "V3")),
+    ({"settlement_ts": None}, {"settlement_ts": None}, ("not_final", "V1")),
+    ({}, {}, ("usable", "V1")),
+])  # fmt: skip
+def test_what_is_known_is_compared_before_asking_for_a_settlement_time(forward, past, state):
+    tape = listed()
+    tape.page(40, status="determined", **forward)
+    tape.page(80, path="/historical/markets", **past)
+    out, left = convert(tape)
+    assert standing(out, left.get(M)) == state and (left == {M: "backfill_disagrees"}) == (state[0] == "backfill_disagrees")
+    assert [r.tier for r in out if r.tier != "V3"] == ["V1"] and at(tape, 10**6) if not left else len(out) == 1
+
+
+def test_a_backfill_in_the_same_second_completes_a_whole_second_time():
+    tape = listed()
+    tape.determined(21)
+    tape.frame(31, "settled", 2, settled_ts=T0 // S + 30)
+    tape.page(80, path="/historical/markets", settlement_ts=half("30.5"))
+    out, left = convert(tape)
+    assert left == {} and standing(out, None) == ("usable", "V1") and seen(out[-1])[4:] == (30.5, False)
+
+
+def test_a_contradiction_is_not_hidden_by_a_later_backfill():
+    tape = listed()
+    tape.page(40)
+    tape.page(80, path="/historical/markets", **NO)
+    tape.page(90, path="/historical/markets", settlement_ts=None)
+    assert convert(tape)[1] == {M: "backfill_disagrees"}
 
 
 def test_successive_backfills_that_differ_are_revisions():
