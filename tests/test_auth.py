@@ -1320,7 +1320,10 @@ async def settled(done, series, rounds):
     await until(lambda: done[series] > seen + rounds)
 
 
-@pytest.mark.parametrize("late", [0, 0.06], ids=["即时", "延迟"])
+QUICK_S = 0.01  # 目录查询间隔。“延迟”须比它长，响应才会晚过下一次查询的时刻
+
+
+@pytest.mark.parametrize("late", [0, 0.02], ids=["即时", "延迟"])
 @pytest.mark.parametrize("bad", ["", '{"markets": [', "[]", '{"markets": [], "cursor": ""}', '{"markets": [{"ticker": "SYNB-1-T"}], "cursor": ""}', "[" * 100_000])
 @pytest.mark.parametrize("free", [5e9, 50e9], ids=["小卷", "充足"])
 def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, monkeypatch, bad, free, late):
@@ -1345,7 +1348,7 @@ def test_one_bad_catalog_page_never_stops_healthy_lanes(tmp_path, keys, capsys, 
         await settled(done, "SYNB", 1)
         assert set(live.lanes) == {"SYNW-D#a", "SYNW-D#b"} and not any(t.done() for n, t in tasks.items() if n.startswith("SYNW"))
 
-    root = live_run(tmp_path, keys, ex, steps)
+    root = live_run(tmp_path, keys, ex, steps, discovery_interval_s=QUICK_S)
     assert sorted(opened(root)) == ["SYNB-1#a", "SYNB-1#b", "SYNW-D#a", "SYNW-D#b"]
     alerts = without_space(capsys, free)
     assert alerts[0] == ("discovery_shrunk" if bad.startswith('{"markets": []') else "discovery_failed") and alerts.count(alerts[0]) <= 2
