@@ -4,7 +4,10 @@
 """
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
+
+from kqr.llm.types import GenerationResult, Usage
 
 MILLION = 10**6
 
@@ -22,6 +25,22 @@ class Price:
 
     def cost(self, input_tokens: int, output_tokens: int) -> int:
         return -(-(input_tokens * self.input + output_tokens * self.output) // MILLION)
+
+
+def cost_of(result: GenerationResult, price: Price | None) -> int | None:
+    """这次结果按给定价格的费用。没有发出与合成替身为零；价格或用量未知即未知，不写零。"""
+    if result.attempts == 0 or result.model.provider == "fixture":
+        return 0
+    u = result.usage
+    return price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
+
+
+def combined(turns: Sequence[GenerationResult]) -> dict:
+    """几次调用合计的用量、费用与次数。没有发出的不计用量；任一次未知则合计未知。"""
+    sent, costs = [t for t in turns if t.attempts], [t.cost_microusd for t in turns]
+    known = all(t.usage is not None and t.usage.total is not None for t in sent)
+    usage = Usage(sum(t.usage.input_tokens for t in sent), sum(t.usage.output_tokens for t in sent)) if known else None
+    return {"usage": usage, "cost_microusd": None if None in costs else sum(costs), "attempts": sum(t.attempts for t in sent)}
 
 
 @dataclass(frozen=True)
@@ -48,6 +67,19 @@ class Spent:
         self.tokens += tokens
         self.cost_microusd += cost
         self.concurrency += live
+
+
+@dataclass(frozen=True)
+class Counts:
+    """各次请求到了哪一步，重试与工具循环逐轮计。admitted 恒等于 sent、unsent、replayed、pending 之和；预算的次数按 admitted 计，不是外发次数。"""
+
+    asked: int = 0  # 申请
+    admitted: int = 0  # 放行，即发送审计已写下
+    sent: int = 0  # 已发出，不保证送达；合成方式下为本地替身
+    unsent: int = 0  # 放行后确知没有发出：缺封存记录、模型未登记、本地确认没有连上
+    replayed: int = 0  # 命中封存记录，不论当时成败
+    pending: int = 0  # 在途，或中断后没有结果，可能已发出
+    unknown: int = 0  # sent 之中超时或断线、不知供应商是否已处理的
 
 
 @dataclass(frozen=True)
@@ -88,9 +120,9 @@ class Budget:
                 s.add(1, tokens, cost_microusd, 1)
             return Held(sample_id, tokens, cost_microusd)
 
-    def settle(self, held: Held, *, tokens: int | None, cost_microusd: int | None, sent: bool = True) -> None:
-        """实际超过预留时照实记入，之后的预留自然不再放行。没有发出的连次数一并退回。"""
+    def settle(self, held: Held, *, tokens: int | None, cost_microusd: int | None, admitted: bool = True) -> None:
+        """实际超过预留时照实记入，之后的预留自然不再放行。没有放行的连次数一并退回。"""
         with self.lock:
             for s in (self.total, self.spent(held.sample_id)):
-                s.add(0 if sent else -1, 0 if tokens is None else tokens - held.tokens, 0 if cost_microusd is None else cost_microusd - held.cost_microusd, -1)
+                s.add(0 if admitted else -1, 0 if tokens is None else tokens - held.tokens, 0 if cost_microusd is None else cost_microusd - held.cost_microusd, -1)
             self.lock.notify_all()

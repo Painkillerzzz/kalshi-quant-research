@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import errno
+import itertools
 import json
 import logging
 import os
@@ -572,7 +573,8 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
 
 def directory(*pages, first_cursor=None):
     """逐页的目录响应，各页相隔 1 毫秒收到。pages 为 [{市场: 规则文本}, …]。"""
-    row = lambda m, rule: {"ticker": m, "event_ticker": "SYNB-1", "status": "active", "market_type": "binary", "open_time": stamp(-60), "close_time": stamp(600), "rules_primary": rule}  # noqa: E731
+    row = lambda m, rule: {"ticker": m, "event_ticker": "SYNB-1", "status": "active", "market_type": "binary", "open_time": opens, "close_time": closes, "rules_primary": rule}  # noqa: E731
+    opens, closes = stamp(-60), stamp(600)  # 只取一次：各行分别取时，恰好跨秒就成了两页内容不同
     now, out = time.time_ns(), []
     for i, markets in enumerate(pages):
         text = json.dumps({"markets": [row(m, rule) for m, rule in markets.items()], "cursor": f"p{i + 1}" if i + 1 < len(pages) else ""})
@@ -1456,10 +1458,13 @@ def test_g1_disc_127_02_one_data_directory_has_one_recorder(tmp_path, keys):
 
             first = launch()
             await until(lambda: ex.subscribed() == 2, 15)
-            for _ in range(2):
+            for paused in (False, True):  # 先起的进程暂停响应、迟迟不退出时，目录仍归它，同样不得接管
+                if paused:
+                    first.send_signal(signal.SIGSTOP)
                 second = launch()
                 shown, err = await asyncio.to_thread(second.communicate, None, 15)
                 assert second.returncode == 1 and "录制中止：StoreFailed" in err and "开始录制" not in shown
+            first.send_signal(signal.SIGCONT)
             assert first.poll() is None and ex.subscribed() == 2 and len(ex.shakes) == 4  # 两路盘口与两路全市场消息
             first.kill()
             await asyncio.to_thread(first.wait, 15)  # 不等输出管道关闭：整理子进程至多 10 秒后才发现它已退出，接管不必等那么久
@@ -1478,6 +1483,8 @@ def test_g1_disc_127_02_one_data_directory_has_one_recorder(tmp_path, keys):
             x.wait()
     rows = list(SegmentReader(out).records())
     assert len([r for r in rows if r["kind"] == "ws_open"]) == 4 and len({r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"}) == 4
+    writers = [k for k, _ in itertools.groupby(r["recorder_instance_id"] for r in rows)]
+    assert len(writers) == len(set(writers)) == 2  # 先后两个进程各写一段，接管之后旧进程不再写入，被拒绝的两个没有写入
 
 
 # ---- 落盘 ----

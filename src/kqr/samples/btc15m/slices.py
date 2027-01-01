@@ -10,11 +10,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from kqr.book.types import BookView, taker_volume_e2
-from kqr.catalog.types import ContractQuery
+from kqr.catalog.types import Contract, ContractQuery, ExploratoryContract
 from kqr.core.canonical import fixed
 from kqr.core.visibility import Answer, Fact, FactTable
 from kqr.data.hindsight import LabelRow
-from kqr.data.types import Axis, DecisionView, FeatureSet, FeatureSpec, Sample, SequenceSpec, Stamp, Step, UniverseRow, Value
+from kqr.data.store import Dataset
+from kqr.data.types import EXPLORATION_ONLY, Axis, DecisionView, FeatureSet, FeatureSpec, Sample, SequenceSpec, Stamp, Step, UniverseRow, Value
 from kqr.data.types import Sequence as Series
 from kqr.data.types import Slice as Piece
 from kqr.data.view import Facts, merged, stamp_of
@@ -29,6 +30,20 @@ PAYS_E4 = {"yes": 10_000, "no": 0}  # YES 每张所得，标签与回放共用
 LENGTH_S = 900
 CLOCK_SLACK_S = 5  # 容许本地时钟慢于交易所的秒数。逐笔的收到时刻早于成交时刻超过它，覆盖证明作废
 SOURCES = ("book", "contract", "index", "trade")
+QUERIES = ("contract_as_of", "explore_as_of")  # 正式、探索两种合约查询，写进样本与标签的清单
+
+
+def contract_at(contracts: ContractQuery, environment: str, ticker: str, at_ns: int, *, exploratory: bool, max_age_ns: int | None = None, min_tier: str = "V2") -> Answer:
+    """本域查合约只经这里。正式只认已核准的映射；探索另问 explore_as_of，答案带映射状态，只供探索、模拟与诊断。"""
+    a = (contracts.explore_as_of if exploratory else contracts.contract_as_of)(environment, ticker, at_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+    return _of_kind(a, ticker, exploratory)
+
+
+def _of_kind(a: Answer, ticker: str, exploratory: bool) -> Answer:
+    want = ExploratoryContract if exploratory else Contract
+    if a.ok and type(a.value) is not want:
+        raise TypeError(f"{ticker} 应得到 {want.__name__}，实为 {type(a.value).__name__}")
+    return a
 
 
 # ---- 样本全集 ----
@@ -77,26 +92,26 @@ def checked(plan: Iterable[Planned]) -> tuple[Planned, ...]:
     return plan
 
 
-def universe(environment: str, plan: Iterable[Planned], contracts: ContractQuery) -> tuple[UniverseRow, ...]:
-    """计划内的每个刻钟七行。有证据确认未挂牌的除外。放弃原因只用决策时已知的。"""
+def universe(environment: str, plan: Iterable[Planned], contracts: ContractQuery, *, exploratory: bool = False) -> tuple[UniverseRow, ...]:
+    """计划内的每个刻钟七行。有证据确认未挂牌的除外。放弃原因只用决策时已知的。映射待核准的，只有 exploratory 时才入选。"""
     out = []
     for p in checked(plan):
         if p.status == "verified_absent":
             continue
         for left in REMAINING_S:
             t = p.close_ns - left * SECOND
-            known, why = _listing(contracts, environment, p, t)
+            known, why = _listing(contracts, environment, p, t, exploratory)
             gone = {} if why is None else {"excluded": why, "excluded_known_at_ns": t}
             sample = Sample(environment, TASK, ("slot", SERIES, str(p.close_ns // SECOND)), t, DEFINITION)
             out.append(UniverseRow(sample, SERIES, known[:1], known[1:], p.entity, SOURCES, **gone))
     return tuple(out)
 
 
-def _listing(contracts: ContractQuery, environment: str, p: Planned, t: int) -> tuple[tuple[str, ...], str | None]:
+def _listing(contracts: ContractQuery, environment: str, p: Planned, t: int, exploratory: bool) -> tuple[tuple[str, ...], str | None]:
     """(事件, 市场) 与放弃原因。目标价未公布不放弃，由模型自行处理。"""
     if p.ticker is None:
         return (), "unobserved_listing"
-    a = contracts.contract_as_of(environment, p.ticker, t, max_age_ns=None)
+    a = contract_at(contracts, environment, p.ticker, t, exploratory=exploratory)
     if not a.ok:
         return (), a.reason
     d = a.value.definition
@@ -119,9 +134,10 @@ class Definitions:
     """把合约查询接成按实体分派的数据源。"""
 
     contracts: ContractQuery
+    exploratory: bool = False
 
     def as_of(self, entity, decision_time_ns, *, max_age_ns, min_tier="V2") -> Answer:
-        return self.contracts.contract_as_of(entity[0], entity[2], decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        return contract_at(self.contracts, entity[0], entity[2], decision_time_ns, exploratory=self.exploratory, max_age_ns=max_age_ns, min_tier=min_tier)
 
 
 @dataclass(frozen=True)
@@ -129,9 +145,10 @@ class Strikes:
     """现行目标价最早可见的那次观测。沿观测逐次回退，中间变过或断过就停在变化之后。"""
 
     contracts: ContractQuery
+    exploratory: bool = False
 
     def as_of(self, entity, decision_time_ns, *, max_age_ns, min_tier="V2") -> Answer:
-        ask = lambda at: self.contracts.contract_as_of(entity[0], entity[2], at, max_age_ns=max_age_ns, min_tier=min_tier)  # noqa: E731
+        ask = lambda at: contract_at(self.contracts, entity[0], entity[2], at, exploratory=self.exploratory, max_age_ns=max_age_ns, min_tier=min_tier)  # noqa: E731
         now = ask(decision_time_ns)
         if not now.ok:
             return now
@@ -180,7 +197,7 @@ class TradeProofs:
         return self.store.trade_coverage_as_of(entity[2], decision_time_ns)
 
 
-def sources(contracts: ContractQuery, books: BookView, feeds: Facts | None, ticks: Iterable[IndexTick], environment: str) -> Mapping[str, Facts]:
+def sources(contracts: ContractQuery, books: BookView, feeds: Facts | None, ticks: Iterable[IndexTick], environment: str, *, exploratory: bool = False) -> Mapping[str, Facts]:
     """feeds 为逐笔订阅的覆盖证明，须与 books 出自同一个盘口库：经 TradeProofs(books) 接入。没有就传空，逐笔统计随之一律写 window_unproven。
 
     拿甲库的证明配乙库的逐笔，会把乙库漏收的成交写成确定的零。写成事实表的证明无从核对出处，只供合成环境。
@@ -193,7 +210,7 @@ def sources(contracts: ContractQuery, books: BookView, feeds: Facts | None, tick
     elif feeds is not None and environment != "synthetic":
         raise ValueError("事实表形式的覆盖证明只供合成环境，真实数据须经 TradeProofs 接入")
     feeds = FactTable(()) if feeds is None else feeds
-    return {"trade_feed": feeds, "contract": Definitions(contracts), "strike": Strikes(contracts), "book": books, "index": FactTable(index_facts(ticks, environment))}
+    return {"trade_feed": feeds, "contract": Definitions(contracts, exploratory), "strike": Strikes(contracts, exploratory), "book": books, "index": FactTable(index_facts(ticks, environment))}
 
 
 # ---- 特征 ----
@@ -219,7 +236,8 @@ class Spec:
             raise ValueError("窗口、步数与时限须为正")
 
 
-def feature_set(s: Spec) -> FeatureSet:
+def feature_set(s: Spec, *, exploratory: bool = False) -> FeatureSet:
+    """探索样本另有一列映射状态，特征版本随之不同，按正式版本登记的模型不收。该列只用来标明用途，不应喂给模型。"""
     f = lambda name, unit, places, what, source, window=None, age=None: FeatureSpec(name, "fixed", unit, what, source, places, window_ns=window and window * SECOND, max_age_ns=age and age * SECOND)  # noqa: E731
     idx, book, con, tape, ia, ba, ta = ("index",), ("book",), ("contract",), ("trade",), s.index_max_age_s, s.book_max_age_s, s.trade_proof_age_s
     settle = f"收盘前 60 个结算样本（{s.convention.endpoint}）中"
@@ -227,6 +245,7 @@ def feature_set(s: Spec) -> FeatureSet:
     return FeatureSet(
         "btc15m", "1",
         (
+            *((FeatureSpec("mapping_status", "category", "", "决策时规则映射的状态，只供标明用途", con, categories=("mapped", "proposed")),) if exploratory else ()),
             f("strike", "USD", 2, "决策时可见的目标价", con),
             f("strike_age", "ns", 0, "现行目标价首次可见至今", con),
             f("remaining", "ns", 0, "按当时可见的收盘时刻计的剩余时间", con),
@@ -264,17 +283,23 @@ def feature_set(s: Spec) -> FeatureSet:
     )  # fmt: skip
 
 
+def _mapping(status: str, seen: Stamp) -> Value:
+    """经探索查询得来的一律带标记，已核准的也一样：漏传探索标志时，写不成正式切片。"""
+    return Value("mapping_status", status, None, seen, quality_flags=(EXPLORATION_ONLY,))
+
+
 @dataclass(frozen=True)
 class Btc15m:
     spec: Spec = Spec()
+    exploratory: bool = False  # 须与数据源、build 的同名参数一致
     features: FeatureSet = field(init=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "features", feature_set(self.spec))
+        object.__setattr__(self, "features", feature_set(self.spec, exploratory=self.exploratory))
 
     def extract(self, row: UniverseRow, view: DecisionView) -> tuple[tuple[MarketTerms, ...], tuple[Value, ...], tuple[Series, ...]]:
         env, ticker, t = row.sample.environment, row.tickers[0], view.now_ns
-        a = view.as_of((env, "contract", ticker), max_age_ns=None)
+        a = _of_kind(view.as_of((env, "contract", ticker), max_age_ns=None), ticker, self.exploratory)
         if not a.ok:
             raise ValueError(f"{ticker} 在决策时没有可用定义，不应入选: {a.reason}")
         d, seen = a.value.definition, stamp_of(a)
@@ -289,7 +314,8 @@ class Btc15m:
         index = _Index(view, env, self.spec)
         steps = [view.book_at(ticker, t - k * SECOND, max_age_ns=self.spec.book_max_age_s * SECOND) for k in reversed(range(self.spec.book_steps))]
         tape = _Tape(view, env, ticker, self.spec, seen)
-        values = (*contract, *index.values(contract[0]), *index.settlement(d.close_time_ns, seen), *_book(steps[-1], t, self.spec.levels), *tape.values())
+        mapping = (_mapping(a.value.mapping_status, seen),) if self.exploratory else ()
+        values = (*mapping, *contract, *index.values(contract[0]), *index.settlement(d.close_time_ns, seen), *_book(steps[-1], t, self.spec.levels), *tape.values())
         return (terms,), values, (index.sequence(), self._ladder(steps, t), *tape.sequences())
 
     def _ladder(self, steps: list[Answer], t: int) -> Series:
@@ -458,6 +484,34 @@ def audit_summary(pieces: Iterable[Piece], facts: Iterable[Fact], spec: Spec = S
     return {k: dict(v) for k, v in out.items()}
 
 
+def _query(stated: str, what: str) -> bool:
+    if stated not in QUERIES:
+        raise ValueError(f"{what}写的合约查询方式不认识: {stated}")
+    return stated == QUERIES[True]
+
+
+def mode(d: Dataset) -> tuple[bool, dict[Sample, str]]:
+    """这份样本是否经探索查询得来，以及入选样本的规则映射状态。
+
+    探索与否取自构建清单，特征清单与每份切片的探索标志须与之一致，任一方向矛盾都报错。状态只用于分层，不用来推断探索与否：
+    探索查询也可以全部已核准，或只有被排除的行待核准。正式样本没有状态一列，它们只来自已核准的映射。
+    """
+    explored = _query(d.manifest["manifest"]["config"].get("contracts", QUERIES[False]), "样本清单")
+    column = "mapping_status"
+    if explored != (column in {f.name for f in d.features.features}):
+        raise ValueError("样本清单的合约查询方式与特征清单不一致")
+    pieces = list(d.slices(columns=(column,) if explored else ()))
+    if bad := [p.sample.sample_id for p in pieces if p.exploratory != explored]:
+        raise ValueError(f"{len(bad)} 份切片的探索标志与样本清单不一致，例如 {bad[0]}")
+    return explored, {p.sample: next((v.value for v in p.values if v.name == column), "mapped") for p in pieces}
+
+
+def mapping_counts(d: Dataset) -> dict[str, dict[str, int]]:
+    """按映射状态计入选样本与合约。同一份合约前后状态不同的，各计一次。分母是入选样本，共同评分数另见对照报告。"""
+    _, seen = mode(d)
+    return {"contracts": dict(sorted(Counter(m for m, _ in {(m, s.entity) for s, m in seen.items()}).items())), "samples": dict(sorted(Counter(seen.values()).items()))}
+
+
 def by_second(facts: Iterable[Fact]) -> dict[int, list[Fact]]:
     out: dict[int, list[Fact]] = {}
     for f in facts:
@@ -465,7 +519,7 @@ def by_second(facts: Iterable[Fact]) -> dict[int, list[Fact]]:
     return out
 
 
-def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQuery, results: Iterable, regime: str = "brti-60s-average") -> tuple[LabelRow, ...]:
+def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQuery, results: Iterable, regime: str = "brti-60s-average", *, exploratory: bool = False) -> tuple[LabelRow, ...]:
     """已公布的终态。尚未结算的不写行，读取方见到的是没有标签，而不是 NO。
 
     结果须与计划的刻钟和合约都对得上，事件须与公布时可见的合约定义一致。实际收盘可以早于计划，但须在本刻钟之内。
@@ -484,7 +538,7 @@ def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQue
             raise ValueError(f"{r.ticker} 的实际收盘不在本刻钟之内")
         if not r.evidence_id or not r.closed_ns <= r.settled_ns <= r.known_at_ns:
             raise ValueError(f"{r.ticker} 的结果缺少证据或时刻倒置")
-        known = contracts.contract_as_of(environment, r.ticker, r.known_at_ns, max_age_ns=None)
+        known = contract_at(contracts, environment, r.ticker, r.known_at_ns, exploratory=exploratory)
         if not known.ok:
             raise ValueError(f"{r.ticker} 没有可核对的合约定义: {known.reason}")
         if r.event_ticker != known.value.definition.event_ticker:

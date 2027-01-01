@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from kqr.external import cfbench
 from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
@@ -223,7 +224,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         return self.at
 
 
-def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), silent=False, copies=1):
+def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), silent=False, copies=1, closing=None):
     """逐次连接推送给定的帧，推完断开；silent 时改为再无动静。帧写成 (连接后第几秒到达, 帧)，已到而未读的留在缓冲里。
 
     disk_s 为第 disk_until 秒之前每次刷盘阻塞的秒数。返回各次连接留存的原文，以及各次连接持续的秒数。
@@ -247,7 +248,7 @@ def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), sil
             if self.next is None:
                 if silent:
                     await asyncio.Event().wait()
-                raise ConnectionClosedError(None, None)
+                raise ConnectionClosedError(closing, None)
             at, frame = self.next if isinstance(self.next, tuple) else (0, self.next)
             if (left := self.opened + at - asyncio.get_running_loop().time()) > 0:
                 await asyncio.sleep(left)
@@ -280,6 +281,12 @@ def replay(root, monkeypatch, plans, *, disk_s=0.0, disk_until=float("inf"), sil
 
 def closings(root):
     return [r["reason"] for r in SegmentReader(root).records() if r["kind"] == "ws_close"]
+
+
+@pytest.mark.parametrize(("closing", "kept"), [(None, [("closed_abnormal", None)]), (Close(1000, ""), [("closed_1000", None)]), (Close(1008, "too slow"), [("closed_1008", "too slow")])], ids=["没有关闭帧", "没有说明", "有说明"])
+def test_the_reason_given_by_the_server_is_kept(tmp_path, monkeypatch, closing, kept):
+    replay(tmp_path / "d", monkeypatch, [[]], closing=closing)
+    assert [(r["reason"], r.get("close_text")) for r in SegmentReader(tmp_path / "d").records() if r["kind"] == "ws_close"] == kept
 
 
 @pytest.mark.parametrize("pace_s", [0.1, 1])

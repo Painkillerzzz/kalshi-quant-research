@@ -138,7 +138,7 @@ def worst_payout(kind: str, payouts: dict, counts: list[int], principals: list[i
     if kind == "no_data":
         return 0
     if kind == "split":
-        return sumprod(map(min, *rows), counts) if len(rows) > 1 else sumprod(rows[0], counts)
+        return sumprod(map(min, zip(*rows, strict=True)), counts)
     if kind == "refund":
         return min([sum([min(p * c, own) for p, c, own in zip(row, counts, principals, strict=True)]) for row in rows])
     raise ValueError(f"未知情形: {kind}")

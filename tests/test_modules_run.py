@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 from modules_synthetic import MS, T, dist, given, graph, leaf, mean, registry, request, run_spec, subject
 
+from kqr.book.types import TradeCoverage
 from kqr.core.visibility import Answer
 from kqr.modules.graph import GraphInput, Link, NodeSpec, Permissions, compile_graph
 from kqr.modules.run import CACHED, Session
@@ -399,6 +400,11 @@ class State:
     def trades(self, market, *, since_ns=None):
         return ()
 
+    def trade_coverage(self, market):
+        if market != "A-1":
+            return Answer(reason="not_yet_available", detail="disputed_trade", evidence_id="proof:2", available_at_ns=T - 1, tier="V1", related_evidence=("trade:9",))
+        return Answer(TradeCoverage(0, T - 2, "a"), evidence_id="proof:1", available_at_ns=T - 1, tier="V1", related_evidence=("trade:7",))
+
 
 def test_只有声明过的能力才给句柄_读过的证据与来源由宿主记下():
     def read(inputs, ctx):
@@ -414,6 +420,22 @@ def test_只有声明过的能力才给句柄_读过的证据与来源由宿主�
     assert out.trace[0]["reads"] == [[["synthetic", "book", "A-1"], "book:1", None]]
     other, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), account={"cash": 2}, capabilities=("visible_state", "account_view"))
     assert other.output.input_sha256 != out.output.input_sha256
+
+
+@pytest.mark.parametrize("market, answer", [("A-1", (["proof:1", None], ("proof:1", "trade:7"))), ("B-1", (["proof:2", "not_yet_available"], ("proof:2", "trade:9")))])
+def test_逐笔是否收全可以查询_答案原样交出_依据与来源由宿主记下(market, answer):
+    """没有逐笔不等于没有成交。没有收全的答案同样留下依据。"""
+    (row, ids), seen = answer, []
+
+    def read(inputs, ctx):
+        seen.append(ctx.visible.trade_coverage(market))
+        return Result.ok(dist(ctx.subject, 0.5), evidence_ids=ids)
+
+    grant = Permissions(("visible_state",))
+    out, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), capabilities=("visible_state",))
+    assert seen == [State().trade_coverage(market)]
+    assert out.output.ok and out.output.evidence_ids == ids and out.output.sources == ("syn", "visible:trades")
+    assert out.trace[0]["reads"] == [[["trade_coverage", market], *row]]
 
 
 def test_认证运行不得读取没有时间证据的内容():

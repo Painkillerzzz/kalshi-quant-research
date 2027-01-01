@@ -268,6 +268,15 @@ def test_during_the_day_the_target_is_the_remaining_observed_high():
     assert mdl.sample(f, everything[:-3], label(DAY, "68")) is None
 
 
+def test_the_reference_model_allows_settlement_below_the_observed_floor():
+    """simple 的观测下限是带结算误差的代理，不是硬下限。日终且无预报时，整数分布即下限加一个固定的误差分布。"""
+    params = mdl.Params(window_days=30, shrink=10, prior_sd_f=3.0, min_samples=2, regimes=("W3",), confidence=0.9)
+    p = mdl.predict(mdl.SIMPLE, params, feats(END + H // 2, [], hourly(START, END)), six(), (), ())
+    chance = {d - p.features.floor: q for d, q in p.pmf}
+    assert chance == pytest.approx({**dict.fromkeys(range(-3, 7), 0.1 / 3), 0: 1.1 / 3, 1: 1.1 / 3})
+    assert sum(q for d, q in chance.items() if d < 0) == pytest.approx(0.1)
+
+
 @pytest.mark.parametrize("value", [None, "47.5", "46 to 47"])
 def test_final_value_that_is_not_whole_yields_no_residual(value):
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])
@@ -586,6 +595,18 @@ def test_two_decision_times_of_one_day_count_as_one_outcome():
     fit = adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit
     a, b = (fit(x, fit_time_ns=d, params=FIT, seed=0).predict(ask(f)) for x in (late, early + late))
     assert a.states == b.states
+
+
+def test_training_refuses_a_day_mixing_normal_and_scalar_results():
+    """每次请求都同样混合、同一市场又不自相矛盾时，只看各请求是否含标量支付是发现不了的。全为标量的站日照常学习。"""
+    examples = lessons(-3)[0]
+    fit = lambda rows: adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(rows, fit_time_ns=START, params=FIT, seed=0)  # noqa: E731
+    i = next(i for i, e in enumerate(examples) if e.labels[0].result == "scalar")
+    fit(examples)
+    first, *rest = examples[i].labels
+    examples[i] = replace(examples[i], labels=(replace(first, result="no"), *rest))
+    with pytest.raises(ValueError, match="结算情况不一致"):
+        fit(examples)
 
 
 def test_training_refuses_foreign_samples_and_unknown_parameters():

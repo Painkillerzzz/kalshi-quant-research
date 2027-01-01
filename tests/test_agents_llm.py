@@ -81,13 +81,13 @@ class Bench:
         clock, caps = lambda: self.now, Caps(requests=99, tokens=10**7, cost_microusd=10**9, concurrency=live)
         made = {
             "online": lambda: Local(reply, clock),
-            "synthetic": lambda: Recorder(Scripted(reply, clock), store or self.lines.append, lambda sources: True),
+            "synthetic": lambda: Scripted(reply, clock),
             "replay": lambda: Replay(sealed, hashlib.sha256(sealed.encode()).hexdigest()),
         }
         models = frozenset((m.provider, m.model_id) for m in roster)
         policy = Policy(**{"llm_enabled": True, "mode": mode, "agent_messages": True, "online_models": models} | rules)
         self.ledger = Budget(caps, caps)
-        self.gate = Gate(policy, made, self.ledger, log, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)))
+        self.gate = Gate(policy, made, self.ledger, log, clock, lambda ns: None, prices=dict.fromkeys(models, Price(1, 1)), recorder=Recorder(store or self.lines.append, lambda sources: True))
         groups = [[m] for m in roster] if split else [roster]
         self.agents = {m.member_id: a for g in groups for a in [LlmAgents(self.gate, g, {m.member_id: prompt(m.member_id) for m in g})] for m in g}
         self.budget, self.roster = CallBudget(calls, calls), roster
@@ -380,7 +380,9 @@ def test_requests_waiting_for_a_slot_are_never_sent_after_a_record_fails(where, 
             b.ask()
         assert len(b.seen) == sent == sum(json.loads(x)["kind"] == "send" for x in b.audit)
         assert b.budget.used == (1 if order == "serial" else 3)  # 申请数
-        assert (b.ledger.total.requests, b.ledger.total.concurrency) == (sent, 0)  # 实际发送数，没有残留预留
+        assert (b.ledger.total.requests, b.ledger.total.concurrency) == (sent, 0)  # 放行数，没有残留预留
+        counts = b.gate.counts
+        assert (counts.asked, counts.admitted, counts.sent + counts.pending) == (b.budget.used, sent, sent)
         assert (b.ledger.total.tokens > 0) == bool(sent)
         for again in (b.ask, lambda: experiment(b, mapper=mapper)):
             with pytest.raises(Halt):

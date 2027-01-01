@@ -1,12 +1,15 @@
 """一轮训练可以用什么。切分由 kqr.research.splits.allocate 决定，这里只负责不越界。"""
 
-from collections.abc import Iterable, Mapping
+import sys
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 import numpy as np
 
 from kqr.core.canonical import digest
 from kqr.data.types import Slice
+from kqr.learn.fixed import fixed
 
 
 @dataclass(frozen=True)
@@ -66,11 +69,103 @@ def only(what: str, found: Iterable[str]) -> str:
     return found.pop()
 
 
-def still_allowed(access) -> None:
-    """缓冲里的样本交出之前再核对一次现行许可。没有许可登记的内存数据不核对。"""
+def roster(ids: Iterable[str]) -> str:
+    """样本键名单的摘要，与次序无关。同一样本出现两次会改变统计权重，直接拒绝。"""
+    n = Counter(ids)
+    if again := [i for i, k in n.items() if k > 1]:
+        raise ValueError(f"{len(again)} 个样本重复，例如 {min(again)} 出现 {n[min(again)]} 次")
+    return digest(sorted(n))
+
+
+def counted(groups: Mapping[str, Iterable[str]]) -> dict:
+    """各原因的样本数与名单摘要，写进模型的取样记录。"""
+    return {why: {"count": len(ids), "sha256": roster(ids)} for why, ids in sorted(groups.items())}
+
+
+class Tally:
+    """登记训练实际用了哪些样本、各用几次。在收批次的一端计数，因此也能查出读取进程或分片重叠。
+
+    每一遍都须恰好给出名单内的全部样本各一次；要调权重用样本权重，不用重复样本。有意不用的样本先以 skip 写明原因。
+    """
+
+    def __init__(self, given: Mapping[str, tuple[int | float, float]], permit: Callable[[], None] = lambda: None):
+        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。permit 在每批交出之前调用，不再准许时报错。"""
+        self._permit = permit
+        self._given, self._ids, self._skipped = dict(given), frozenset(given), {}
+        self._started = self._passes = 0
+
+    def skip(self, ids: Iterable[str], reason: str) -> None:
+        ids = set(ids)
+        if self._started:
+            raise ValueError("训练开始之后不能再改用哪些样本")
+        if not reason or ids - self._ids:
+            raise ValueError("跳过的样本须写明原因，且不能在名单外或重复登记")
+        self._ids -= ids
+        self._skipped.setdefault(reason, set()).update(ids)
+
+    def passing(self, batches: Iterable, *, read: Callable[[object], Iterable] = lambda b: (b["sample_id"], b["y"], b["weight"])) -> Iterator:
+        """包住一遍训练的全部批次。read 从一个批次取出样本键、目标与权重，默认读 SliceDataset 的批次。"""
+        self._started += 1
+        seen = set()
+        for b in batches:
+            ids, *given = read(b)
+            now = list(ids)
+            if outside := set(now) - self._ids:
+                raise ValueError(f"训练批次里有 {len(outside)} 个名单外或已跳过的样本，例如 {min(outside)}")
+            if len(now) != len(set(now)) or seen & set(now):
+                raise ValueError("同一遍训练里有样本重复")
+            for what, k, found in zip(("目标", "权重"), (0, 1), given, strict=True):
+                want = np.array([self._given[i][k] for i in now])
+                if want.dtype.kind == "f":  # 张量是单精度
+                    want, found = want.astype(np.float32), np.asarray(found, np.float32)
+                if not np.array_equal(want, np.asarray(found)):
+                    raise ValueError(f"训练批次里的{what}与本轮给出的不符")
+            seen |= set(now)
+            self._permit()
+            yield b
+        if seen != self._ids:
+            raise ValueError(f"这一遍训练缺少 {len(self._ids - seen)} 个样本")
+        self._passes += 1
+
+    def whole(self, ids: Iterable[str], y, weight) -> None:
+        """一次交给模型的整张表，算一遍。"""
+        for _ in self.passing([(ids, y, weight)], read=tuple):
+            pass
+
+    def settle(self) -> dict:
+        if not self._passes or self._passes != self._started:
+            raise ValueError(f"没有完整登记训练所用的样本：开始 {self._started} 遍，完整的 {self._passes} 遍")
+        return {"passes": self._passes, "used": len(self._ids), "used_sha256": roster(self._ids), "weights_sha256": digest([[i, repr(self._given[i][1])] for i in sorted(self._ids)]), "skipped": counted(self._skipped)}
+
+
+def still_allowed(access, rows: Iterable[Slice] | None = None) -> None:
+    """样本交给模型之前核对现行许可，rows 为此刻要交出的样本。
+
+    用途与许可须出自同一个可信对象，所以真实样本只收 Dataset 本身：包装器可以丢掉 allowed，也可以自称训练用途却转发按别的用途打开的数据。
+    其余对象只许交出合成样本；不给 rows 即看不到环境，一律拒绝。空的 rows 表示要交出的样本此前已核对过环境，且未再改动。
+    """
+    if not _dataset(access) and (rows is None or any(s.sample.environment != "synthetic" for s in rows)):
+        raise PermissionError("非合成样本只收 Dataset 本身，不收转发它的包装器：用途与现行许可须出自同一个对象")
     if ask := getattr(access, "allowed", None):
         if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
             raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
+
+
+class Permit:
+    """一次读取或一轮训练的许可核对。用途在开始时固定：allowed 只按当下的用途回答，途中改成本地使用，撤回的训练许可就查不出来。"""
+
+    def __init__(self, access):
+        self.access, self._use = access, getattr(access, "use", None)
+
+    def __call__(self, rows: Iterable[Slice] | None = None) -> None:
+        if (now := getattr(self.access, "use", None)) != self._use:
+            raise PermissionError(f"数据的用途在途中由 {self._use} 改为 {now}")
+        still_allowed(self.access, rows)
+
+
+def _dataset(access) -> bool:
+    store = sys.modules.get("kqr.data.store")  # 没有装入过就不可能是它的实例；它依赖 pyarrow，不在这里装入
+    return store is not None and type(access) is store.Dataset
 
 
 @dataclass(frozen=True)
@@ -86,6 +181,7 @@ class Split:
             raise ValueError(f"{len(missing)} 个样本没有分组")
         if self.scope.ids & self.held or {self.groups[i] for i in self.scope.ids} & {self.groups[i] for i in self.held}:
             raise ValueError("训练段与留出段有相同的样本或分组")
+        object.__setattr__(self, "groups", fixed(self.groups))
 
     @classmethod
     def of(cls, allocation, groups: Mapping[str, str], part: str = "test") -> "Split":
@@ -114,12 +210,18 @@ class Targets:
     snapshot_id: str
     feature_version: str
 
+    def __post_init__(self):
+        """原地改动即报错，也不能重新打开写入。"""
+        for k in ("y", "weight"):
+            object.__setattr__(self, k, fixed(getattr(self, k)))
+
     @classmethod
     def of(cls, scope: Scope, values: Mapping[str, int | float], slices: Iterable[Slice]) -> "Targets":
         """values 由调用方以拟合截止为界从标签库取得。同组样本合计一份权重。"""
         if outside := values.keys() - scope.ids:
             raise ValueError(f"目标只能来自训练段，混入 {len(outside)} 个")
         rows = [s for s in slices if s.sample.sample_id in scope.ids]
+        roster(s.sample.sample_id for s in rows)
         groups = {s.sample.sample_id: s.group_id for s in rows}
         if unknown := values.keys() - groups.keys():
             raise ValueError(f"{len(unknown)} 个目标没有对应的样本")

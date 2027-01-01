@@ -145,3 +145,14 @@ def test_shuffle_is_repeatable_and_only_for_training():
     assert a == seen(sample_ids=SCOPE.ids, shuffle=(1, SCOPE), buffer=16) != b and sorted(a) == sorted(b) == sorted(SCOPE.ids)
     with pytest.raises(ValueError, match="训练段"):
         seen(shuffle=(1, SCOPE))
+
+
+@pytest.mark.parametrize("batch_size", [2, 100])
+def test_real_samples_from_anything_but_the_dataset_itself_are_not_streamed(batch_size):
+    """数据集以外的读取对象只许交出合成样本；凑不满一批的末批也要核对。"""
+    mixed = Memory(BOTH, tuple(piece(i, steps=[step(T0 + i * H - 1)], env="prod" if i == 4 else "synthetic") for i in range(5)))
+    got = []
+    with pytest.raises(PermissionError, match="只收 Dataset 本身"):
+        for b in stream(mixed, batch_size=batch_size):
+            got += b
+    assert all(s.sample.environment == "synthetic" for s in got)

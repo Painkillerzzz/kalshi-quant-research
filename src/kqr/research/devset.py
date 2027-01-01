@@ -95,6 +95,8 @@ class Job:
     questions: Mapping[str, PredictionRequest]
     params: Mapping[str, str]
     seed: int
+    evaluate_on: str
+    groups: Mapping[str, str]  # 样本 → 冻结的分组，含训练、验证与待答样本；切分与评分都按它，拟合的权重也须按它
 
 
 class Labels(Protocol):
@@ -147,7 +149,8 @@ class DevSet:
     def job(self, fold: int, evaluate_on: str, *, params: Mapping[str, str], seed: int) -> Job:
         if evaluate_on not in ("validation", "test"):
             raise ValueError("只能评估验证段或测试段")
-        return Job(self._at(fold).fold, self.training(fold), self.training(fold, "validation") if evaluate_on == "test" else {}, self.questions(fold, evaluate_on), dict(params), seed)
+        parts = self.training(fold), self.training(fold, "validation") if evaluate_on == "test" else {}, self.questions(fold, evaluate_on)
+        return Job(self._at(fold).fold, *parts, dict(params), seed, evaluate_on, {i: self.samples[i].group_id for part in parts for i in part})
 
     def _at(self, fold: int) -> Allocation:
         if type(fold) is not int or not 0 <= fold < len(self.allocations):
@@ -410,10 +413,10 @@ def describe(
             absent += (out := dev.left_out(a.fold.index, evaluate_on))
             planned = out.total() + sum(dev.samples[i].weight for i in a.ids(evaluate_on))
             per_fold.append({"fold": a.fold.index, "attempt": attempt, "training": len(job.training), "questions": len(job.questions), "planned": planned, "not_admitted": dict(sorted(out.items())), "metrics": found})
-        attempts = registry.multiplicity(e.family_id)
+        attempts, head = registry.standing(e.family_id)
         report = {
             "schema": "devset-report/1", "status": "descriptive_only", "limits": ["只比较概率，没有成交、费用与收益", "未作盘口、合约全集与策略输入的同源核验，不能用于晋级或开封盲测"],
-            "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.head(),
+            "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": head,
             "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dev.withheld, "folds": per_fold,
             **_compare(dev, pairs, lost, absent, alpha, attempts, remaining_edges_ns),
         }  # fmt: skip

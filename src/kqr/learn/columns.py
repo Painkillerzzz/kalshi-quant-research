@@ -11,7 +11,7 @@ import pyarrow.compute as pc
 from kqr.data.columnar import Batch, Series
 from kqr.learn.sequences import CODES, Collator, ModelBatch, SeriesPrep, Steps
 from kqr.learn.tabular import TabularBatch
-from kqr.learn.training import Scope, Source, for_training, still_allowed
+from kqr.learn.training import Permit, Scope, Source, for_training
 
 _EXACT = 2**53  # 更大的整数先转浮点会多舍入一次
 
@@ -98,11 +98,14 @@ def stream(
 ) -> Iterator[ModelBatch]:  # fmt: skip
     """同 sequences.stream，但直接给出批次。打乱以连续的 segment(batch_size, buffer) 个样本为一段，段内随机、段间不混，次序与逐个读取的不同。
 
-    现行许可在读入每段之前与交出每个小批之前各核对一次。已交出的批次无法收回。
+    读取对象在读第一段之前核对；现行许可在读入每段之前与交出每个小批之前各核对一次，用途在途中改变即停。已交出的批次无法收回。
     """
+    permit = Permit(access)
+    permit()
     version = access.features.feature_version
     if not shuffle:
         for b in access.batches(batch_size, sample_ids=sample_ids, shard=shard):
+            permit()
             yield collate(join, b, version)
         return
     if sample_ids is None or set(sample_ids) - shuffle[1].ids:
@@ -114,5 +117,5 @@ def stream(
         whole = collate(join, b, version)
         order = rng.permutation(len(whole.ids))
         for k in range(0, len(order), batch_size):
-            still_allowed(access)
+            permit()
             yield _picked(join, whole, order[k : k + batch_size])

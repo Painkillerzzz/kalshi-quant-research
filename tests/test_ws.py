@@ -14,6 +14,7 @@ from kqr.core.canonical import sha256
 from kqr.ingest.rest import RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore
 from kqr.ingest.ws import CaptureStopped, Recorder
+from kqr.standard import continuity
 from kqr.standard.continuity import Continuity, judge_frames, ordered, rebuild
 from kqr.standard.trades import merge_trades
 
@@ -582,6 +583,36 @@ def test_g1_06_one_market_without_snapshot_does_not_break_the_other(tmp_path):
     assert len(events) == 1 and events[0]["markets"] == [M2] and reasons(rows) == ["closed_1000"]
 
 
+SLOW = "WebSocket server delivery exceeded 15 seconds"
+
+
+@pytest.mark.parametrize(("close", "kept"), [(None, ("closed_abnormal", None)), ((1000, ""), ("closed_1000", None)), ((1008, SLOW), ("closed_1008", SLOW)), ((1008, "policy"), ("closed_1008", "policy")), ((1008, ""), ("closed_1008", None))], ids=["没有关闭帧", "没有说明", "写入受阻", "同码其他原因", "同码没有说明"])
+def test_the_reason_given_by_the_server_is_kept(tmp_path, monkeypatch, close, kept):
+    """录下说明，而断开照样使旧簿失效：时段取实际首末记录，并包含断开之后。"""
+    last, stored, append = delta(3, M1), [], SegmentStore.append
+    monkeypatch.setattr(SegmentStore, "append", lambda s, r: (append(s, r), stored.append(r.get("raw")))[0])
+
+    async def later(ws):
+        while json.dumps(last) not in stored:  # 先收到一段可证明连续的盘口再断开
+            await asyncio.sleep(0.01)
+        await ws.close(*close) if close else ws.transport.abort()
+
+    def leave(ws, cid):
+        ws.closer = asyncio.ensure_future(later(ws))
+
+    rows, _ = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2), last], max_connections=1, others=leave)
+    (shut,) = [r for r in rows if r["kind"] == "ws_close"]
+    assert (shut["reason"], shut.get("close_text")) == kept
+    start, end = rows[0]["received_at_ns"], shut["received_at_ns"] + 10**9
+    out = rebuild(rows, [M1, M2], start, end)[0]
+    for m in (M1, M2):
+        spans = [s for s in out if s["market"] == m]
+        proved = next(r["received_at_ns"] for r in rows if r.get("raw") == json.dumps(last))
+        assert [s["end_ns"] for s in spans if s["state"] == "valid"] == [proved]
+        assert (spans[-1]["state"], spans[-1]["cause"], spans[-1]["start_ns"], spans[-1]["end_ns"]) == ("gap", "connection_closed", proved, end)
+    assert out == rebuild([{k: v for k, v in r.items() if k != "close_text"} for r in rows], [M1, M2], start, end)[0]
+
+
 def test_g1_06_other_channel_error_only_degrades(tmp_path):
     rows, n = run_against(tmp_path, lambda cid: [{**ACK, "id": cid}, snapshot(1, M1), snapshot(2, M2)], max_connections=1, others=closing(True))
     degraded = {r["channel"]: r["reason"] for r in rows if r["kind"] == "ws_event"}
@@ -765,3 +796,58 @@ def test_trd_136_01_trades_on_both_sides_of_a_degraded_channel_are_never_joined(
     assert ends(ask(at[3])) == (-89, -71)  # 降级之前的答案不变
     assert ask(down + 1000).detail == "channel_degraded" and not ask(at[4]).ok
     assert ends(ask(at[5])) == (-59, -51)
+
+
+@pytest.mark.parametrize("late", ["same", "other"])
+@pytest.mark.parametrize("sid", [9, 1])
+def test_a_frame_older_than_the_cache_is_not_trusted(monkeypatch, sid, late):
+    """在线缓存只留最近的键。已经忘记的旧键再次出现时无从核对，不论内容是否相同，都不得证明收盘，也不得推进盘口。"""
+    monkeypatch.setattr(continuity, "SEEN_LIMIT", 4)
+    tape = healthy()  # 盘口订阅为 1，序号 1 至 3
+    for s in range(1, 9):
+        tape.frame(4, life(s, "metadata_updated")) if sid == 9 else tape.delta(4, 2 + s, M2)
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    assert len(live.seen) == 4 and not live.quarantine
+    before = len(tape.rows)
+    tape.frame(5, life(1, "metadata_updated" if late == "same" else "determined", sid=sid))
+    for r in tape.rows[before:]:
+        live.feed(r)
+    assert [q["reason"] for q in live.quarantine] == ["sequence_conflict"] and not live.markets[M1].determined_by
+    assert (live.markets[M1].book is None) == (sid == 1)
+
+
+def test_a_determination_outlives_the_cache_and_can_still_be_contradicted(monkeypatch):
+    monkeypatch.setattr(continuity, "SEEN_LIMIT", 4)
+    tape = healthy()
+    tape.frame(4, life(1))
+    for s in range(2, 12):
+        tape.frame(5, life(s, "metadata_updated"))
+    tape.frame(6, life(1))  # 逐字重送，不起作用
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    assert live.markets[M1].determined_by and not live.quarantine
+    before = len(tape.rows)
+    tape.frame(7, life(1, "metadata_updated"))
+    for r in tape.rows[before:]:
+        live.feed(r)
+    assert not live.markets[M1].determined_by and live.markets[M1].uncertain and len(live.quarantine) == 1
+
+
+def test_a_long_lived_connection_keeps_a_small_cache():
+    """各路各有一份缓存，整天不断的连接都会写满，数十路同录时合计占用由此决定。"""
+    live = Continuity([M1, M2], 0)
+    for r in healthy().rows:
+        live.feed(r)
+    tracemalloc.start()
+    try:
+        for seq in range(3, 50_000):
+            tape = Tape()
+            tape.delta(4, seq, M1)
+            live.feed(tape.rows[0])
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert live.last_seq == 49_999 and held < 12e6

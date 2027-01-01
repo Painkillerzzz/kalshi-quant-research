@@ -63,7 +63,7 @@ class LabelRow(_Known):
     yes_value_e4: int | None  # YES 每张所得，万分之一美元
     final_value_raw: str | None
     settled_at_ns: int | None  # 市场结算时刻，不能证明账户已到账
-    evidence_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]  # 第一项为得出结果的那条，其后为归属等佐证；评分与回放核对都以第一项为准
     tier: str
     available_at_ns: int | None
     assumed_at_ns: int | None = None  # 仅 V3
@@ -101,27 +101,30 @@ class LabelRow(_Known):
 class TargetRow(_Known):
     """一个数值目标的一版取值，例如站日最高温，主键为 (environment, entity, name, revision, observation)。
 
-    没有数值真值的不写行，不以分桶结果倒推。
+    没有数值真值的不写行，不以分桶结果倒推。已有数值之后被撤回、相互矛盾或不再是数值的，另立修订，value_raw 为空并写明原因；再次恢复也另立修订，与原值相同也不例外。
     """
 
     environment: str
     entity: tuple[str, ...]  # 与样本的 entity 相同
     name: str
     revision: int
-    value_raw: str
+    value_raw: str | None  # 停用时为空
     unit: str
     evidence_ids: tuple[str, ...]
     tier: str
     available_at_ns: int | None
     assumed_at_ns: int | None = None  # 仅 V3
     observation: int = 0  # 同 LabelRow。取值没有可补齐的字段，改变即为新修订
+    reason: str | None = None  # 停用的原因，只在取值为空时写
 
-    _fixed = ("value_raw", "unit")
+    _fixed = ("value_raw", "unit", "reason")
 
     def __post_init__(self):
         _check(self)
-        if not self.entity or not _filled(self.environment, *self.entity, self.name, self.value_raw, self.unit):
+        if not self.entity or not _filled(self.environment, *self.entity, self.name, self.unit) or not _filled(self.reason if self.value_raw is None else self.value_raw):
             raise ValueError("数值目标不完整")
+        if self.value_raw is not None and self.reason is not None:
+            raise ValueError("有取值时不写停用原因")
 
     @property
     def key(self) -> tuple:
@@ -211,4 +214,6 @@ class LabelVault(Protocol):
         """各样本每个市场在 known_by_ns 时已知的最新一行，取法即 known_by。训练传拟合截止，评分传评估终点。尚不可知的市场不列出。"""
         ...
 
-    def targets(self, sample_ids: Iterable[str], name: str, known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, TargetRow]: ...
+    def targets(self, sample_ids: Iterable[str], name: str, known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, TargetRow]:
+        """各样本的一个数值目标在 known_by_ns 时已知的最新一行。已停用的返回停用的那一行，取值为空；从未有过数值的不列出。"""
+        ...

@@ -292,3 +292,13 @@ def test_external_redirect_and_hosts():
         with http_server(lambda *a: (302, {"Location": f"http://127.0.0.1:{other}/"}, {})) as (port, _), pytest.raises(RequestRefused):
             ObjectClient("nws", port).fetch("/x")
     assert reached == []
+
+
+def test_a_plan_does_not_follow_lists_changed_after_it_was_made():
+    """摘要只算一次，传入的列表因此在构造时固化。"""
+    span, inputs = [0, 9], []
+    inputs += [Input("A", A, "grib2", span)]
+    p, same = (BatchPlan("synthetic", "noaa_gfs", "m", "h", "r", x) for x in (inputs, (Input("A", A, "grib2", (0, 9)),)))
+    span[1] = 99
+    inputs.append(Input("B", A, "grib2", (10, 19)))
+    assert p == same and hash(p) == hash(same) and p.plan_id == same.plan_id and len(p.inputs) == 1

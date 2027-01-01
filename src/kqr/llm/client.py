@@ -99,7 +99,7 @@ class AdapterGenerator:
         try:
             reply = _interpret(adapter, self.transport.send(http, min(left, request.limits.timeout_ns)))
         except NotSent:
-            reply = Reply("provider_error", "connect_failed")
+            reply = Reply("not_sent", "connect_failed", attempts=0)
         except TimedOut:
             reply = Reply("timeout", "timeout")
         except Lost:

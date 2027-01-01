@@ -1,13 +1,15 @@
 """外来 JSON 的坏内容只让那一条记录作废，不中止录制与重建。"""
 
+import hashlib
 import json
 from decimal import Decimal
+from enum import IntEnum
 
 import pytest
 from helpers import Tape, delta, snapshot
 
 from kqr.build import build
-from kqr.core.canonical import digest, loads
+from kqr.core.canonical import _text, digest, loads
 from kqr.ingest.segments import SegmentStore
 
 M = "SYN-M1"
@@ -65,3 +67,31 @@ def test_one_bad_frame_or_page_never_stops_the_build(tmp_path, text):
         s.seal()
     out = build(tmp_path / "d", {"start_ns": 0, "end_ns": 5 * 10**9, "markets": {M: [[0, 5 * 10**9]]}})
     assert out["damaged"] == [] and [r["path"] for r in out["rejected_records"] if "path" in r] == ["/markets"]
+
+
+def reference(value):
+    """规范化的逐字定义，供核对提速后的实现。"""
+    if isinstance(value, dict):
+        return {k: reference(v) for k, v in value.items() if v is not None and v != ""}
+    if isinstance(value, list):
+        return [reference(v) for v in value]
+    if isinstance(value, bool) or isinstance(value, str):
+        return value
+    if isinstance(value, (int, Decimal)):
+        text = format(Decimal(value), "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+    return value
+
+
+class Number(int):
+    def __str__(self):
+        return "改写"
+
+
+@pytest.mark.parametrize("value", [
+    0, -7, 10**18, -(10**18), 2**64, 10**30, 10**5000, True, False, None, "", "中\u2028\"\\", 1.5, Number(3), IntEnum("E", "a").a, Decimal("60000.0"), Decimal("1E+3"), Decimal("-0.0"),
+    {"b": 1, "a": [None, "", {"x": None, "y": ""}, [], {}], "中": {"2": 2, "10": 3}}, [1, [2, [3, {"k": Decimal("0.10")}]]],
+], ids=range(20))  # fmt: skip
+def test_digest_text_is_unchanged_by_the_faster_path(value):
+    want = json.dumps(reference(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert _text(value) == want and digest(value) == hashlib.sha256(want.encode()).hexdigest()
