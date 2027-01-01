@@ -309,6 +309,24 @@ def test_new_terms_file_stops_the_scan_until_reviewed(replay):
     assert set(look(tables, 50)["unusable"].values()) == {"needs_mapping"}
 
 
+def test_only_approved_mappings_reach_the_certifying_scan(replay):
+    """全未批准、混合一腿、全部获批、没有登记、停用：未获批的腿一律不可用，报告中不会有含它的组合。探索查询的答案直接交给扫描也不收。"""
+    day = morning()
+    day.delta(200, 5, A)
+    records, (_, books, fees) = replay(day)
+    less, between, greater = approvals()
+    off = {name: [replace(a, status=name) for a in approvals()] for name in ("proposed", "blocked")}
+    cases = [(off["proposed"], TICKERS), ([replace(less, status="proposed"), between, greater], (A,)), (approvals(), ()), ([], TICKERS), ([between, greater], (A,)), (off["blocked"], TICKERS)]
+    for given, closed in cases:
+        report = look((ContractTable(records, given, fees=fees), books, fees), 100)
+        assert report["unusable"] == dict.fromkeys(closed, "needs_mapping") and bool(report["baskets"]) == (closed != TICKERS)
+        assert not {x["ticker"] for b in report["baskets"] for x in b["legs"]} & set(closed) and (not closed or "arbitrage" not in report["counts"])
+    table = ContractTable(records, off["proposed"], fees=fees)
+    given = _answers(table, books, fees, environment=ENV, tickers=TICKERS, decision_ns=T0 + 100 * S, max_contract_age_ns=AGE, max_book_age_ns=AGE)
+    given["contracts"] = {t: table.explore_as_of(ENV, t, T0 + 100 * S, max_age_ns=AGE) for t in TICKERS}
+    assert all(a.ok for a in given["contracts"].values()) and scan(**given)["unusable"] == dict.fromkeys(TICKERS, "malformed")
+
+
 def test_book_age_counts_from_the_last_proof_and_is_enforced_by_the_query(replay):
     day = morning()
     day.delta(40, 5, A)  # 同一订阅连续，四个市场都得到证明
