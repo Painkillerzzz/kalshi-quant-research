@@ -25,7 +25,8 @@ from kqr.ingest.auth import inside_repository, load_signer
 from kqr.ingest.live import _keep_awake, _until_signal
 from kqr.ingest.rest import Endpoint, ReadClient, RequestFailed, RequestRefused, Response
 from kqr.ingest.segments import SegmentStore, StoreFailed
-from kqr.ingest.ws import NOTICE_AFTER, TRANSIENT, CaptureStopped, _emit, _NoRedirect, _notice, _quiet, _refused, deliver
+from kqr.ingest.writer import BackgroundStore
+from kqr.ingest.ws import NOTICE_AFTER, TRANSIENT, CaptureStopped, Courier, _emit, _NoRedirect, _notice, _quiet, _refused, deliver
 from kqr.standard.continuity import whole
 
 CHANNEL, CHANNEL_5HZ = "cfbenchmarks_value", "cfbenchmarks_value_5hz"
@@ -150,7 +151,7 @@ class IndexFeed:
     是否正常只看有没有读得出、且源时间向前推进的推送。订阅得到确认、收到坏帧或重发的旧值都不算；原帧照样留存。
     """
 
-    def __init__(self, store: SegmentStore, client: IndexClient, *, channel: str = CHANNEL, copies: int = 2, stall_s: float = 15.0, flush_interval_s: float = 0.2,
+    def __init__(self, store: SegmentStore | BackgroundStore, client: IndexClient, *, channel: str = CHANNEL, copies: int = 2, stall_s: float = 15.0, flush_interval_s: float = 0.2,
                  seal_s: float = 900.0, base_delay_s: float = 0.5, max_delay_s: float = 30.0, rejected_retry_s: float = 300.0):  # fmt: skip
         if client.endpoint.environment != store.environment:
             raise ValueError("客户端与存储的环境不一致")
@@ -165,7 +166,8 @@ class IndexFeed:
         self._busy = 0.0  # 各路与定时封段累计占用事件循环的秒数；占用期间谁也读不到推送
 
     async def run(self) -> None:
-        tasks = [asyncio.create_task(x) for x in (self._housekeeping(), *map(self._lane, self.names))]
+        watch = [self.store.watch()] if isinstance(self.store, BackgroundStore) else []
+        tasks = [asyncio.create_task(x) for x in (*watch, self._housekeeping(), *map(self._lane, self.names))]
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -368,7 +370,9 @@ def main(argv=None) -> int:
                 _emit("stderr", f"警告：{len(store.damages)} 个段中部损坏，已移入 damaged/")
             _keep_awake()
             _emit("stdout", "开始录制")
-            asyncio.run(_until_signal(IndexFeed(store, client, channel=a.channel, copies=a.copies)))
+            # 每秒只有几条推送，磁盘须连续卡住一天以上，待写内容才会达到上限，因此不设暂停；真到那时由 BackgroundStore 报错结束
+            with Courier(), BackgroundStore(store, lambda alert, reason: _notice(alert, "", reason)) as queued:
+                asyncio.run(_until_signal(IndexFeed(queued, client, channel=a.channel, copies=a.copies)))
     except Exception as e:  # 一律只报类型与原因，不输出栈
         _emit("stderr", f"录制中止：{type(e).__name__}: {e}")
         return 1
