@@ -3,18 +3,24 @@
 import copy
 import json
 import random
+import shutil
+import subprocess
+import sys
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import replace
 from itertools import islice
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
 from helpers import Tape
 from replay_stubs import StubAccount, StubVenue, buy, visible_books
 
+import kqr
 from kqr.book.build import main, write_books
 from kqr.book.rebuild import rebuild_rows
+from kqr.book.rules import BUILDER_SHA256, builder_files, builder_sha256
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
@@ -29,6 +35,7 @@ from kqr.standard.trades import merge_trades
 M1, M2 = "SYN-M1", "SYN-M2"
 S = 10**9
 LEVELS = {"yes": [["0.4000", "10.00"]], "no": [["0.5000", "5.00"]]}
+EVIDENCE = "e" * 64  # 合成输入的证据摘要
 
 
 class Books(Tape):
@@ -64,7 +71,7 @@ def store(tmp_path):
 
     def make(tape, damages=(), rows=None):
         out = tmp_path / str(next(n))
-        write_books(tape.rows if rows is None else rows, out, damages)
+        write_books(tape.rows if rows is None else rows, out, damages, {"evidence_sha256": EVIDENCE})
         return BookStore(out)
 
     return make
@@ -1306,3 +1313,53 @@ def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
                     assert (x["state"] == "valid") == ("valid" in own), (at, x, own)
                     seen[x["cause"]] += 1
     assert {"received_late", "receive_paused", "receive_stalled", "received_untimed", None} <= set(seen)
+
+
+# ---- 构建规则的摘要：同一版本、摘要自洽但由旧逻辑生成的库一律拒绝（G1-WRITE-17）----
+
+
+def restated(root, **changes):
+    """改写清单并重算摘要。值为 None 的字段去掉。"""
+    m = json.loads((root / "manifest.json").read_text())
+    m = {k: v for k, v in {**m, **changes}.items() if k != "books_sha256" and v is not None}
+    (root / "manifest.json").write_text(json.dumps(m | {"books_sha256": digest(m)}))
+
+
+@pytest.mark.parametrize("told", [None, "0" * 64])
+def test_g1_write_17_tables_built_by_other_logic_are_refused(store, told):
+    s = store(faulty("received_late"))
+    BookStore(s.root)
+    restated(s.root, builder_sha256=told)
+    with pytest.raises(StoreInvalid, match="原始段重建"):
+        BookStore(s.root)
+
+
+def test_g1_write_17_a_build_by_changed_rules_is_refused(tmp_path, monkeypatch):
+    """构建规则的任一文件改动后，先前构建的库即不再接受；只改查询、回放等其他代码不受影响。"""
+    source = Path(kqr.__file__).parent
+    shutil.copytree(source, tmp_path / "kqr")
+    assert builder_sha256(tmp_path) == BUILDER_SHA256
+    for name, same in (("book/store.py", True), ("replay/engine.py", True), ("standard/quality.py", False)):
+        with open(tmp_path / "kqr" / name, "a") as f:
+            f.write("# x\n")
+        assert (builder_sha256(tmp_path) == BUILDER_SHA256) is same, name
+    monkeypatch.setattr("kqr.book.build.BUILDER_SHA256", builder_sha256(tmp_path))
+    write_books(faulty(None).rows, tmp_path / "o")
+    with pytest.raises(StoreInvalid, match="原始段重建"):
+        BookStore(tmp_path / "o")
+
+
+def test_g1_write_17_the_rules_cover_every_module_a_build_loads():
+    """实际载入的每个 kqr 模块都在摘要范围内；唯一例外及其带入的模块只提供输出目录检查。"""
+    root = Path(kqr.__file__).parent.parent
+    run = "import sys, types; sys.modules['kqr.build'] = m = types.ModuleType('kqr.build'); m._safe_output = None; import kqr.book.build; print(*[x for x in sys.modules if x.split('.')[0] == 'kqr'])"
+    loaded = subprocess.run([sys.executable, "-B", "-c", run], env={"PYTHONPATH": str(root)}, capture_output=True, text=True, check=True).stdout.split()
+    assert set(loaded) - {"kqr.build"} == set(builder_files(root))
+
+
+def test_rules_follow_relative_and_local_imports(tmp_path):
+    for name, text in {"__init__": "", "a": "def f():\n    from . import b\n", "b": "from .p.c import x\nimport json\n", "p/__init__": "from ..d import y\n", "p/c": "x = 1\n", "d": "y = 1\n", "e": ""}.items():
+        path = tmp_path / "kqr" / f"{name}.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    assert set(builder_files(tmp_path, "kqr.a")) == {"kqr", "kqr.a", "kqr.b", "kqr.p", "kqr.p.c", "kqr.d"}

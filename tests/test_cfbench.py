@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
@@ -648,10 +649,11 @@ def test_report_finds_which_window_reproduces_the_quarter_average(tmp_path, endp
     assert q == verdicts("quarters", "incomplete", bounds={"-60000..1": 1})
 
 
-def verdicts(unit, *found, bounds, close_inclusive=0, close_exclusive=0):
-    """每个均值恰好一种结论。"""
+def verdicts(unit, *found, bounds, close_inclusive=0, close_exclusive=0, missing=0, unreadable=0):
+    """每个均值恰好一种结论；应有数为读到的、缺失的与读不出的之和。"""
     names = ("confirmed", "different", "indistinct", "incomplete", "partial", "conflicting", "window_missing", "window_mismatched")
-    return {unit: len(found), **{k: found.count(k) for k in names}, "close_inclusive": close_inclusive, "close_exclusive": close_exclusive, "bounds": bounds}
+    due = {"expected": len(found) + missing + unreadable, "missing": missing, "unreadable": unreadable, "checkable": sum(k in names[:3] for k in found)}
+    return {unit: len(found), **due, **{k: found.count(k) for k in names}, "close_inclusive": close_inclusive, "close_exclusive": close_exclusive, "bounds": bounds}
 
 
 def closing_minute(root, quarter, *, flat=False, skip=None, again=None):
@@ -686,7 +688,8 @@ def test_an_average_is_checked_with_the_sixty_points_it_needs(tmp_path):
 def test_averages_that_cannot_be_judged_are_listed_apart(tmp_path, given, again, found, bounds):
     """末项：官方示例把终点写成该条的源时间，与文字所说含收盘秒并存，两种写法都认。"""
     q = closing_minute(tmp_path / "d", given, again=again)
-    assert q[found] == 1 == sum(q[k] for k in verdicts("quarters", bounds={}) if k not in ("quarters", "close_inclusive", "close_exclusive", "bounds")) and q["bounds"] == bounds
+    one_way = {"close_inclusive": q["close_inclusive"], "close_exclusive": q["close_exclusive"]}
+    assert q == verdicts("quarters", found, bounds=bounds, **one_way)
 
 
 def test_a_flat_price_cannot_tell_the_windows_apart(tmp_path):
@@ -733,8 +736,33 @@ def test_report_checks_the_trailing_average_apart_from_the_quarter_average(tmp_p
     frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, **given.get(s, {}))) for s, v in values.items()]
     r = report(store_of(tmp_path / "d", frames))
     assert r["quarter_average"] == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1)
-    assert r["trailing_average"] == verdicts("minutes", "confirmed", "different", bounds={"-60000..0": 2}, close_exclusive=1)
+    assert r["trailing_average"] == verdicts("minutes", "confirmed", "different", bounds={"-60000..0": 2}, close_exclusive=1, missing=1)  # 首分钟没有附带
     assert r["unreadable_averages"] == 1 and r["ticks"] == 121
+
+
+QUARTER = 15 * MINUTE
+
+
+@pytest.mark.parametrize("lanes, missing, unreadable", [
+    ([[True, None]], 1, 0),
+    ([[True, "n/a"]], 0, 1),
+    ([[True, None], [None, True]], 0, 0),
+    ([[True, None], [True, None]], 1, 0),
+    ([["n/a", True], [True, None]], 0, 0),
+    ([[True, None, "silent", True]], 2, 0),
+])  # fmt: skip
+def test_averages_that_never_came_are_counted(tmp_path, lanes, missing, unreadable):
+    """首末之间每个整刻钟都应有一个均值。没有附带的与读不出的分别列出，各路按同一时点合并；整刻钟那条推送没有到的也算缺。"""
+    one = lambda i, x: tick(CLOSE + i * QUARTER, seq=i + 1, quarter=(("1.00000000" if x is True else x), 60) if x else None)  # noqa: E731
+    frames = [[(CLOSE + i * QUARTER + 50, one(i, x)) for i, x in enumerate(lane) if x != "silent"] for lane in lanes]
+    q = report(store_of(tmp_path / "d", *frames))["quarter_average"]
+    due = len(lanes[0])
+    assert (q["expected"], q["missing"], q["unreadable"], q["quarters"], q["checkable"]) == (due, missing, unreadable, due - missing - unreadable, 0)
+
+
+def test_averages_are_not_expected_of_the_fast_channel(tmp_path):
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE, channel=CHANNEL_5HZ))]))
+    assert r["quarter_average"]["expected"] == r["trailing_average"]["expected"] == 0
 
 
 def test_report_shows_when_the_delay_grew(tmp_path):
@@ -791,9 +819,9 @@ def test_report_accounts_for_each_lane(tmp_path):
     assert r["missing_seconds"] == 0
     assert r["lanes"] == {
         "BRTI#a": {"connections": 2, "closed": {"closed_1001": 1, "stalled": 1}, "missing_seconds": 6, "breaks": 1, "break_ms": {"p50": 7000, "p95": 7000, "p99": 7000, "max": 7000},
-                   "frames_received": 4, "frames_kept": 3, "connections_uncounted": 1, "longest_block_ms": 70, "backlogs": 0, "backlogs_unfinished": 0, "backlog_ms": {}, "clock_set_back": 0},
+                   "frames_received": 4, "frames_kept": 3, "connections_uncounted": 1, "longest_block_ms": 70, "backlogs": 0, "backlogs_unfinished": 0, "backlogs_unpaired": 0, "backlog_ms": {}, "clock_set_back": 0},
         "BRTI#b": {"connections": 1, "closed": {}, "missing_seconds": 0, "breaks": 0, "break_ms": {},
-                   "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}, "clock_set_back": 0},
+                   "frames_received": 0, "frames_kept": 0, "connections_uncounted": 1, "longest_block_ms": None, "backlogs": 2, "backlogs_unfinished": 1, "backlogs_unpaired": 0, "backlog_ms": {"p50": 2000, "p95": 2000, "p99": 2000, "max": 2000}, "clock_set_back": 0},
     }  # fmt: skip
 
 
@@ -842,13 +870,54 @@ def test_a_clock_set_back_is_counted_but_never_measured(tmp_path):
     assert picked == [(1, None, 1, 0, None, 2), (1, 15_000, 1, 0, 4000, 0)]
 
 
+def storage_of(root, *runs):
+    """每次运行为若干 write_backlog 状态；"stalled" 为一次接收停顿。"""
+    for run in runs:
+        with SegmentStore(root, environment="synthetic") as store:
+            for at, state in enumerate(run):
+                event = {"event": "receive_stalled", "lasted_ms": 1200} if state == "stalled" else {"event": "write_backlog", "state": state, "late_ms": 9000 if state == "ended" else 5000}
+                store.append({"kind": "storage_event", "source": "recorder", "received_at_ns": CLOSE * 10**6 + at, **event})
+    return report(root)["storage"]
+
+
 def test_report_counts_slow_writes(tmp_path):
     """写盘积压的时长取自结束记录；没有结束的只计次数。"""
+    found = storage_of(tmp_path / "d", ["started", "ended", "stalled", "started"])
+    assert found == {
+        "receive_stalls": 1, "receive_stall_ms": {"p50": 1200, "p95": 1200, "p99": 1200, "max": 1200},
+        "write_backlogs": 2, "write_backlogs_unfinished": 1, "write_backlogs_unpaired": 0, "write_late_ms": {"p50": 9000, "p95": 9000, "p99": 9000, "max": 9000},
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("runs, total, unfinished, unpaired", [
+    ([["ended"]], 1, 0, 1),
+    ([["ended", "started"]], 2, 1, 1),
+    ([["started", "started", "ended"]], 2, 0, 1),
+    ([["started"], ["ended"]], 2, 1, 1),
+    ([["started"], ["started", "ended"]], 2, 1, 0),
+])  # fmt: skip
+def test_a_backlog_record_without_its_other_half_is_set_apart(tmp_path, runs, total, unfinished, unpaired):
+    """开始或结束所在的段损坏时只剩一半，不能与别的一次相抵。只在同一次运行内配对，运行结束时未读完的算未完成。"""
+    found = storage_of(tmp_path / "d", *runs)
+    assert (found["write_backlogs"], found["write_backlogs_unfinished"], found["write_backlogs_unpaired"]) == (total, unfinished, unpaired)
+
+
+@pytest.mark.parametrize("states, total, unfinished, unpaired", [(["ended"], 1, 0, 1), (["ended", "started"], 2, 1, 1), (["started", "started", "ended"], 2, 0, 1), (["lost"], 1, 0, 1), (["started", "lost"], 1, 1, 0)])
+def test_a_lane_backlog_without_its_other_half_is_set_apart(tmp_path, states, total, unfinished, unpaired):
     with SegmentStore(tmp_path / "d", environment="synthetic") as store:
-        for at, event in enumerate([{"event": "write_backlog", "state": "started", "late_ms": 5000}, {"event": "write_backlog", "state": "ended", "late_ms": 9000}, {"event": "receive_stalled", "lasted_ms": 1200}, {"event": "write_backlog", "state": "started", "late_ms": 6000}]):  # fmt: skip
-            store.append({"kind": "storage_event", "source": "recorder", "received_at_ns": CLOSE * 10**6 + at, **event})
-    found = report(tmp_path / "d")["storage"]
-    assert found == {"receive_stalls": 1, "receive_stall_ms": {"p50": 1200, "p95": 1200, "p99": 1200, "max": 1200}, "write_backlogs": 2, "write_backlogs_unfinished": 1, "write_late_ms": {"p50": 9000, "p95": 9000, "p99": 9000, "max": 9000}}
+        for at, state in enumerate(states):
+            store.append({"kind": "ws_backlog", "source": "kalshi_ws", "subscription_id": "BRTI#a", "connection_instance_id": "c", "state": state, "received_at_ns": CLOSE * 10**6 + at})
+    (lane,) = report(tmp_path / "d")["lanes"].values()
+    assert (lane["backlogs"], lane["backlogs_unfinished"], lane["backlogs_unpaired"]) == (total, unfinished, unpaired)
+
+
+def test_damaged_segments_are_announced(tmp_path):
+    """有损坏段时各项计数都可能偏少，须先看到这一项。"""
+    root = tmp_path / "d"
+    storage_of(root, ["started", "ended"])
+    assert report(root)["damaged_segments"] == 0
+    (root / "damaged" / f"{uuid.uuid4()}-1.jsonl").write_text("{}\n")
+    assert report(root)["damaged_segments"] == 1
 
 
 def test_report_on_an_empty_directory(tmp_path, capsys):
