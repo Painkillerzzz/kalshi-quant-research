@@ -411,6 +411,29 @@ def entry():
     return standard().catalog().entry(event("AAABBB"), T0, EntryPolicy()).game
 
 
+@pytest.mark.parametrize("flip", [1, -1])
+def test_两队同刻一行没有证明且概率相冲_两种模式结果确定且可追踪(flip):
+    """甲队一行有证明，乙队一行没有且与之相冲；稍后乙队补来一行有证明的修订。"""
+    away, home, late = {}, {"team_id": "team-BBB", "p_win": "0.5", "p_low": "0.45", "p_high": "0.55", "evidence_id": "sheet:2", "available_ref": ""}, {"available_at": "2030-01-04T12:01:00Z", "available_ref": "receipt:3", "evidence_id": "sheet:3"}
+    g, made = entry(), utc_ns("2030-01-04T11:00:00Z")
+    agree = home | late | {"p_win": "0.4", "p_low": "0.35", "p_high": "0.45"}
+    for third, revised in ((agree, None), (home | late, "conflict")):
+        text = csv(*[away, home, third][::flip])
+        plain, explore = (ForecastTable(text, exploratory=x) for x in (False, True))
+        a, t = plain.forecast(g, T0, max_age_ns=None), plain.trace(g, T0, max_age_ns=None)
+        assert a.value.teams["team-AAA"].mid == F("0.6") and not a.value.exploratory  # 没有证明的一行没有参与，乙队由甲队推得
+        assert t == {"rows": 2, "rows_without_proof": 1, "left_out": [["team-BBB", "sheet:2"]], "used": [["team-AAA", "sheet:1", "receipt:1"]], "generated_at_ns": made, "available_at_ns": made, "reason": None, "detail": None}
+        x = explore.trace(g, T0, max_age_ns=None)
+        assert explore.forecast(g, T0, max_age_ns=None).reason == x["reason"] == "conflict" and x["detail"] == "teams_disagree"
+        assert x["left_out"] == [] and [u[0] for u in x["used"]] == ["team-AAA", "team-BBB"]
+        for table in (plain, explore):  # 迟到的修订只改此后
+            assert table.forecast(g, T0 + MIN, max_age_ns=None).reason == table.trace(g, T0 + MIN, max_age_ns=None)["reason"] == revised
+        after = plain.trace(g, T0 + MIN, max_age_ns=None)
+        assert (after["rows"], after["rows_without_proof"], after["available_at_ns"]) == (3, 1, T0 + MIN) and after["used"] == [["team-AAA", "sheet:1", "receipt:1"], ["team-BBB", "sheet:3", "receipt:3"]]
+    none = ForecastTable(csv({"available_ref": ""})).trace(g, T0, max_age_ns=None)
+    assert (none["rows"], none["used"], none["available_at_ns"], none["reason"]) == (1, [], None, "not_yet_available")
+
+
 def test_一行概率推出两队_两行一致则不重复计票():
     one, g = ForecastTable(csv({"p_void": "0.02"})), entry()
     f = one.forecast(g, T0, max_age_ns=None).value

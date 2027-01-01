@@ -17,7 +17,7 @@ from kqr.learn.fixed import fixed
 from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Outcomes, Predictor, abstain, check, prediction
 from kqr.learn.tabular import TabularPrep
-from kqr.learn.training import Scope, Split, Tally, Targets, counted, for_training, roster
+from kqr.learn.training import Scope, Split, Tally, Targets, counted, for_training, roster, still_allowed
 from kqr.models.interface import Abstention, Label, Prediction, PredictionRequest, TrainingExample
 from kqr.research.devset import Job
 
@@ -155,12 +155,14 @@ class Launcher:
         split = Split(scope, frozenset(job.questions), {i: job.groups[i] for i in (*job.training, *job.questions)})
         out, rows_of = {}, {}
         for name, (a, run) in fitted.items():
+            still_allowed(self.access)  # 样本只读入一次，交给每个模型之前都再核对现行许可
             given = Predictor(a, run, self.outcomes, lambda s: job.questions[s.sample.sample_id])(asked, mode="out_of_fold")
             made = [abstain(x, reason) if (reason := self._missing(s)) else x for (x, _), s in zip(given, asked, strict=True)]
             if made:
                 check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features, model=a)
             rows_of[name] = tuple(made)
             out[name] = {x.sample_id: prediction(x, q, a.card()) for x, q in zip(made, requests, strict=True)}
+        still_allowed(self.access)
         self._done.setdefault(_trial(job), {})[scope.fold] = Batch(split, {name: a for name, (a, _) in fitted.items()}, rows_of)
         return out
 
@@ -210,6 +212,8 @@ class Launcher:
         source = self.access.snapshot_id, self.access.features.feature_version
         if stale := [i for i in wanted if (found[i].snapshot_id, found[i].feature_version) != source]:
             raise ValueError(f"{len(stale)} 个样本的快照或特征版本与数据集声明的不符，例如 {min(stale)}")
+        for s in rows:  # 须含清单的全部列：切片与请求同缺一列时，两者仍会相符
+            self.access.features.check(s)
         if moved := [i for i in wanted if found[i].group_id != groups[i]]:
             raise ValueError(f"{len(moved)} 个样本的分组与开发集冻结的不符，例如 {min(moved)}")
         return tuple(found[i] for i in wanted)
@@ -240,7 +244,8 @@ class Launcher:
         return {"inputs_sha256": digest(sorted(inputs)), "groups_sha256": digest(sorted(groups)), "labels_version": self.labels_version, "labels_sha256": digest(sorted(labels, key=lambda x: x[0])), "labels_latest_ns": latest}
 
     def _fit(self, name: str, fit: Fit, r: Round, intake: Mapping[str, object]) -> tuple[Artifact, Run]:
-        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup())))  # 各模型各拿一份，互不影响
+        still_allowed(self.access)
+        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup(), lambda: still_allowed(self.access))))  # 各模型各拿一份，互不影响
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")
