@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 模型接入的离线检查：装可选依赖后断网、清空环境变量运行。缺依赖、有跳过或能联网都算失败。用法: bash tools/check_ml.sh <Python 3.13>
+# 仅限 Linux。常规检查不装可选依赖，这些用例在那里显示为跳过，不能当作通过。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ ! -e requirements-ml.txt ]; then echo "没有 requirements-ml.txt，模型接入尚未合入，本次不检查"; exit 0; fi
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+"$1" -m venv "$work/venv"; py="$work/venv/bin/python"
+"$py" -m pip install -q --require-hashes -r requirements-ml.txt
+# 新的网络命名空间里没有任何可用网卡；进入后换回当前用户，不以 root 跑测试
+sudo=(); [ "$(id -u)" = 0 ] || sudo=(sudo)
+offline() { "${sudo[@]}" unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups env -i PATH=/usr/bin:/bin HOME="$work" LANG=C.UTF-8 PYTHONPATH=src KQR_REQUIRE_ML=1 "$py" "$@"; }
+offline - <<'P'
+import socket
+assert {n for _, n in socket.if_nameindex()} <= {"lo"}, "仍有网卡"
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=5)
+except OSError as e:
+    print("已断网:", e)
+else:
+    raise SystemExit("仍能联网，检查无效")
+P
+offline -m pytest -q --junitxml="$work/tests.xml" tests/test_learn_*.py
+"$py" - "$work/tests.xml" <<'P'
+import sys, xml.etree.ElementTree as E
+n = {k: sum(int(s.get(k, 0)) for s in E.parse(sys.argv[1]).iter("testsuite")) for k in ("tests", "skipped", "failures", "errors")}
+print("模型接入用例:", n)
+sys.exit(n["tests"] == 0 or n["skipped"] + n["failures"] + n["errors"] > 0)
+P
+for path in table deep; do offline -m kqr.learn --domain weather_high --path "$path" --out "$work/$path"; done
