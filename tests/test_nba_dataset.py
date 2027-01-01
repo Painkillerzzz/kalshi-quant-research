@@ -1,5 +1,7 @@
 """NBA 接入共享数据入口：全集、时点、取值与许可。全部为合成数据。"""
 
+import json
+from dataclasses import replace
 from datetime import date, time
 
 import pytest
@@ -10,7 +12,7 @@ from kqr.data.view import build, build_slice
 from kqr.nba.__main__ import main
 from kqr.nba.dataset import EXTRACTORS, KINDS, PARTITION_NS, Schedule, manifest, sources, universe
 from kqr.nba.fixtures import EntryPolicy
-from kqr.nba.synthetic import HOUR, MIN, T0, URL, Pages, event, milestone, pair_markets
+from kqr.nba.synthetic import APPROVED, HOUR, MIN, T0, URL, Pages, event, milestone, pair_markets
 
 D1, D2 = date(2030, 1, 4), date(2030, 1, 5)
 NOON, FIVE, LATE = T0 + 5 * HOUR, T0 + 10 * HOUR, T0 + 11 * HOUR + 30 * MIN  # 东部 12:00、17:00、18:30
@@ -182,12 +184,149 @@ def test_钟点或界限改变即是另一套样本():
         Schedule((time(17), time(12)))
 
 
-@pytest.mark.parametrize("missing", ["listing", "quote"])
-def test_没有登记许可的来源不可读(tmp_path, missing):
-    """合约条款取自目录页，它不准许时任何切片都不给；报价不准许时用到它的列不给。"""
-    save(tmp_path / "d", "game", licenses={k: v for k, v in ALLOWED.items() if k != missing})
+def reads(d, names):
+    """完整、单列、按批三种读法是否准许，与 allowed() 是否一致。返回可读的列。"""
+    got = set()
+    for cols in [None, *([n] for n in names)]:
+        ok = []
+        for read in (lambda c: list(d.slices(columns=c)), lambda c: list(d.batches(2, columns=c))):
+            try:
+                ok.append(bool(read(cols)))
+            except PermissionError:
+                ok.append(False)
+        assert len(set(ok)) == 1 and ok[0] == (d.allowed() >= set(cols or names))
+        got |= set(cols or ()) if ok[0] else set()
+    assert got == d.allowed()
+    return got
+
+
+@pytest.mark.parametrize("task", EXTRACTORS)
+def test_逐类撤销许可_各种读法一致_且只影响该用途(tmp_path, task):
+    save(tmp_path / "d", task)
+    fs = EXTRACTORS[task]().features
+    names = {x.name for x in (*fs.features, *fs.sequences)}
+    lost = {
+        "game": {"past": {"home_rest", "away_rest", "home_past", "away_past"}, "quote": {"home_mid", "home_spread"}},
+        "slate": {"past": {"slate"}, "quote": {"slate"}},
+    }[task]
+    yes = dict.fromkeys(USES, "allowed")
+    for kind in KINDS:
+        now = dict(ALLOWED)
+        d, other = (Dataset(tmp_path / "d", use=u, licenses=lambda: now) for u in ("training", "local_use"))
+        assert reads(d, names) == names
+        for state in ("denied", "unknown"):
+            now[kind] = License(**yes | {"training": state}, basis="合成数据")
+            assert reads(d, names) == names - lost.get(kind, names) and reads(other, names) == names
+        now[kind] = License(**dict.fromkeys(USES, "denied") | {"training": "allowed"}, basis="合成数据")
+        assert reads(d, names) == names and reads(other, names) == names - lost.get(kind, names)
+
+
+def retained(tmp_path, monkeypatch, **states):
+    """非内置流程：以合成记录代替留存，其余走真正的命令。返回 (参数, 登记文件, 打开留存的次数)。"""
+    opened = []
+    monkeypatch.setattr("kqr.nba.__main__.records", lambda root: opened.append(root) or WORLD.rows)
+    monkeypatch.setattr("kqr.nba.__main__.APPROVALS", APPROVED)
+    f = tmp_path / "licenses.json"
+    register(f, **states)
+    return ["--data-dir", "x", "--environment", "synthetic", "--licenses", str(f)], f, opened
+
+
+def register(f, only=KINDS, **states):
+    f.write_text(json.dumps({k: {**states, "basis": "合成数据"} for k in only}), encoding="utf-8")
+
+
+SPAN = ["--first", "2030-01-04", "--last", "2030-01-05", "--commit", "c"]
+AT = ["--at", "2030-01-04T17:00:00Z"]
+
+
+@pytest.mark.parametrize("command", [["dataset", "--task", "game", *SPAN], ["dataset", "--task", "slate", *SPAN], ["build", *AT]], ids=["game", "slate", "build"])
+@pytest.mark.parametrize("states", [{"local_use": "allowed"}, {"local_use": "allowed", "store": "denied"}, {"store": "allowed"}, {}], ids=["只准使用", "禁止留存", "只准留存", "缺登记"])
+def test_未获留存与使用许可的不打开留存也不留文件(tmp_path, monkeypatch, command, states):
+    args, f, opened = retained(tmp_path, monkeypatch, **states)
+    assert main([*command, *args, "--out", str(tmp_path / "out")]) == 1 and not opened and {p.name for p in tmp_path.iterdir()} == {f.name}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_缺一类登记同样拒绝(tmp_path, monkeypatch, kind):
+    args, f, opened = retained(tmp_path, monkeypatch)
+    register(f, [k for k in KINDS if k != kind], local_use="allowed", store="allowed")
+    assert main(["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]) == 1 and not opened and not (tmp_path / "out").exists()
+
+
+def test_准许留存而禁止训练_可写可用而不能训练(tmp_path, monkeypatch):
+    args, _, opened = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed", training="denied")
+    assert main(["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]) == 0 and len(opened) == 1
+    assert list(Dataset(tmp_path / "out").slices())
     with pytest.raises(PermissionError):
-        list(Dataset(tmp_path / "d").slices())
+        list(Dataset(tmp_path / "out", use="training").slices())
+    assert main(["build", *AT, *args, "--out", str(tmp_path / "s.json")]) == 3 and (tmp_path / "s.json").exists()  # 生产登记里没有合成指纹，写出而无场可入样
+
+
+@pytest.mark.parametrize("after", [1, 2, 3, 99])
+def test_生成途中撤回留存许可_整份不落盘(tmp_path, monkeypatch, after):
+    """第 after 份切片取出时撤回；99 即最后一份写完之后、改名之前。"""
+    args, f, _ = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed")
+    real = build
+
+    def revoking(*a):
+        for n, x in enumerate(real(*a), 1):
+            if n == after:
+                register(f, local_use="allowed", store="denied")
+            yield x
+        register(f, local_use="allowed", store="denied")
+
+    monkeypatch.setattr("kqr.data.view.build", revoking)
+    assert main(["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]) == 1 and {p.name for p in tmp_path.iterdir()} == {f.name}
+
+
+def known(pages):
+    return {s.name: s.coverage for s in manifest(pages.rows, pages.catalog(), ROWS["game"], "game", commit="c", licenses={}).sources}
+
+
+def test_各来源只按自己的可用事实统计覆盖():
+    full = known(WORLD)
+    assert {k: (c.earliest_ns, c.latest_ns, c.days) for k, c in full.items()} == {
+        "fixture": (NOON - MIN, NOON + 24 * HOUR - MIN, 2), "listing": (NOON - MIN, NOON + 24 * HOUR - MIN, 2), "past": (NOON - MIN, NOON - MIN, 1), "quote": (NOON - MIN, NOON + 24 * HOUR - MIN, 2),
+    }  # fmt: skip
+    assert all(c.collected and c.predictable and c.expected is None for c in full.values()) and full["past"].records == 3
+    assert full["past"].gaps == (("entity_missing", 4),) and full["quote"].gaps == (("invalid_book", 2), ("no_level", 1))
+
+    def body(path, change):
+        p = Pages()
+        for r in WORLD.rows:
+            p.rows.append(r if r.get("path") != path else r | {"raw": json.dumps(change(json.loads(r["raw"])))})
+        return p
+
+    def no_past(b):
+        for m in b["milestones"]:
+            m["details"]["away_last_games"] = []
+        return b
+
+    def crossed(b):
+        for m in b["markets"]:
+            m |= {"yes_bid_dollars": "0.9000", "yes_bid_size_fp": "1.00", "yes_ask_dollars": "0.1000", "yes_ask_size_fp": "1.00"}
+        return b
+
+    bare = known(body("/milestones", no_past))
+    assert bare["past"] == replace(full["past"], collected=None, predictable=None, earliest_ns=None, latest_ns=None, days=0, records=0, gaps=(("entity_missing", 6),))
+    assert {k: c for k, c in bare.items() if k != "past"} == {k: c for k, c in full.items() if k != "past"}
+
+    bad = known(body("/markets", crossed))
+    q = bad["quote"]
+    assert (q.collected, q.predictable, q.records, q.earliest_ns) == (True, None, 0, None) and dict(q.gaps)["invalid_book"] == full["quote"].records + 3
+    assert {k: c for k, c in bad.items() if k != "quote"} == {k: c for k, c in full.items() if k != "quote"}
+
+    early = Pages().series(T0 - 90 * 24 * HOUR)  # 无关的更早一页
+    early.rows += [r | {"ingest_seq": n + 9} for n, r in enumerate(WORLD.rows)]
+    assert known(early) == full
+
+
+def test_矛盾与读不出的各计其数且不算可用():
+    p = Pages().series(NOON).markets(NOON, pair_markets("AAABBB"))
+    p.fixture(NOON, "AAABBB").fixture(NOON + MIN, "AAABBB", "2030-01-05T02:00:00Z")  # 同一版两种开赛时刻
+    p.page(NOON + 2 * MIN, "/milestones", {"milestones": [1], "cursor": ""}, related_event_ticker=A)
+    c = known(p)["fixture"]
+    assert (c.records, c.latest_ns, dict(c.gaps)) == (1, NOON, {"fixture_conflict": 1, "page_incomplete": 1})
 
 
 def test_命令写出两种数据集且不覆盖(tmp_path, capsys):
