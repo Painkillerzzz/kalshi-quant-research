@@ -44,32 +44,39 @@ def _record(**values) -> dict:
     return record | {"record_sha256": digest(record)}
 
 
+class VenueLog:
+    """逐次决策记下撮合当时能否成交。相邻且相同的并为一段 [首次序号, 末次序号之后, 原因]。运行时与收样前的重建共用。"""
+
+    def __init__(self, markets: Iterable[str], refused):
+        self.rows: dict[str, list[list]] = {m: [] for m in markets}
+        self._refused = refused
+
+    def ask(self, index: int, at_ns: int) -> None:
+        for m, rows in self.rows.items():
+            reason = self._refused(m, at_ns)
+            if rows and rows[-1][2] == reason:
+                rows[-1][1] = index + 1
+            else:
+                rows.append([index, index + 1, reason])
+
+
 class _Watched:
     """记下策略查询盘口时实际用的龄期上限，其余原样转交。引擎自己为成交归因所做的查询不经过这里。
 
-    另在每次决策的当下问撮合：此刻到达的委托是否必然不能成交。相邻且相同的并为一段 [首次序号, 末次序号之后, 原因]。
+    另在每次决策的当下问撮合：此刻到达的委托是否必然不能成交。
     停牌、收盘、规则、证据等级、撮合自己的簿与龄期都取它当时的实际状态，不看策略是否下单，也不在跑完后用终态推算。
     """
 
-    def __init__(self, strategy: Strategy, markets: Sequence[str], refused):
-        self._strategy, self._refused, self.ages = strategy, refused, set()
-        self.venue_coverage: dict[str, list[list]] = {m: [] for m in markets}
+    def __init__(self, strategy: Strategy, log: VenueLog):
+        self._strategy, self._log, self.ages = strategy, log, set()
         self.broken: Exception | None = None
-
-    def _ask(self, clock) -> None:
-        for m, rows in self.venue_coverage.items():
-            reason = self._refused(m, clock.now_ns)
-            if rows and rows[-1][2] == reason:
-                rows[-1][1] = clock.decision_index + 1
-            else:
-                rows.append([clock.decision_index, clock.decision_index + 1, reason])
 
     def __getattr__(self, name):
         return getattr(self._strategy, name)
 
     def decide(self, clock, state, account, params):
         try:
-            self._ask(clock)
+            self._log.ask(clock.decision_index, clock.now_ns)
         except Exception as e:  # 引擎把这里抛出的异常当作策略放弃，所以记下，跑完后再抛
             self.broken = self.broken or e
         ages = self.ages
@@ -167,7 +174,8 @@ def replay_from_books(
         _covered(w, config.start_ns, config.end_ns, plain(config.latency))
         windows.append(w)
         feeds.append(book_feed((books.environment, m), changes))
-    watched = _Watched(strategy, markets, venue.untradable if rules else lambda *_: "no_rule_source")
+    log = VenueLog(markets, venue.untradable if rules else lambda *_: "no_rule_source")
+    watched = _Watched(strategy, log)
     result = replay(replace(config, inputs={**config.inputs, "book": actual}), [*others, *changes_of_rules], {**sources, "book": books}, watched, venue, account, feeds=feeds)
     if watched.broken is not None:
         raise watched.broken
@@ -176,7 +184,7 @@ def replay_from_books(
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)), rules=rules,
-        venue_coverage=watched.venue_coverage,
+        venue_coverage=log.rows,
     )  # fmt: skip
 
 

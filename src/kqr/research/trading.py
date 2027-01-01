@@ -7,7 +7,7 @@
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from kqr.core.canonical import digest
@@ -133,6 +133,7 @@ class TradingRun:
     valuations: tuple[Valuation, ...]
     issues: tuple[str, ...]  # 使本次结果不可认证的事项，来自账本与撮合；为空才可认证
     fills: tuple[FillPoint, ...] = ()  # 按入账先后；省略时不能扣除其他成本
+    venue_coverage: Mapping[str, tuple[tuple[int, int, str | None], ...]] = field(default_factory=dict)  # 导出时重跑交易所线所得，各市场逐次决策时撮合能否成交，收样据此核对同源记录
 
     def __post_init__(self):
         if not self.ledger_digest or not self.input_digest:
