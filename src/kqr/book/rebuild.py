@@ -10,11 +10,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 
 from kqr.core.canonical import digest, fixed
-from kqr.standard.continuity import Continuity, _frame_key, judge_frames, ordered, whole
+from kqr.standard.continuity import LATE_MS, Continuity, _frame_key, judge_frames, ordered, whole
 from kqr.standard.quality import _overlay, _replay, _same_subscription, _survey, interruptions, timely
 from kqr.standard.trades import _from_record, merge_trades
 
 Row = tuple[str, dict]  # (表名, 行)
+BAD_TRADE = (ValueError, KeyError, TypeError, AttributeError, ArithmeticError)  # 读不懂或存不下的逐笔
+DISORDER_MS = 1000  # 同一订阅内成交时刻先后颠倒的余量。没有依据证明不会更大，因此见过更大的就改用见过的
 DAMAGE = "damage"  # timeline 插入的标记，不是段内记录
 
 
@@ -153,9 +155,101 @@ class _Lane(Continuity):
                 yield name, *now
 
 
+class _Tape:
+    """一路逐笔订阅自己的连续证明，只由当时已收到的记录推进。
+
+    逐笔订阅有自己的序号，只有它的下一帧能证明此前没有漏；盘口帧与心跳都不能代替，静默不算已证明。
+    证明的是：成交时刻落在 [since, proved) 的非大宗逐笔都已收到。两端都取自成交时刻，不用本机时钟，因此不受两端时钟偏差影响。
+    与逐笔证据用同一套冲突判定：同一连接上序号没有超过此前最大值的帧，不是原样重发就是与已收到的矛盾或来历不明，不能建立或延伸证明。
+    同一订阅内的成交时刻可能先后颠倒，两端各让出 DISORDER_MS 与本段实际见过的最大颠倒中较大的一个。
+    """
+
+    def __init__(self):
+        self.shown, self.down = None, False  # down：频道已降级，恢复之前收到的逐笔不作依据
+        self.high = {}  # 当前连接上各订阅标识见过的最大序号，证明作废也不清
+        self._reset("not_connected")
+
+    def _reset(self, cause: str) -> None:
+        self.cause, self.sid, self.seq = cause, None, None
+        self.first = self.last = None  # 本段首个与最大的成交时刻，毫秒
+        self.margin = DISORDER_MS
+
+    def feed(self, rec: dict, lane: _Lane) -> None:
+        kind = rec["kind"]
+        if kind == "ws_open":
+            self.down, self.high = False, {}
+            self._reset("awaiting_trade")
+        elif lane.current is None:
+            if self.cause != "connection_closed":
+                self._reset("connection_closed")
+        elif rec.get("connection_instance_id") != lane.current:
+            return
+        elif kind == "ws_event":
+            if rec.get("channel") == "trade" and rec.get("event") in ("channel_degraded", "channel_recovered"):
+                self.down = rec["event"] == "channel_degraded"
+                self._reset("channel_degraded" if self.down else "awaiting_trade")
+        elif kind == "ws_frame":
+            again = self._again(rec, lane)  # 降级期间用过的序号也要记下
+            if not self.down and again != "same":
+                self._frame(rec, lane.message, again is not None)
+
+    def _again(self, rec: dict, lane: _Lane) -> str | None:
+        """序号用过与否：same 为原样重发；conflict 为内容不同，或补来的旧序号、久远到已不能比对的。"""
+        msg = lane.message
+        if not isinstance(msg, dict) or not whole(sid := msg.get("sid")) or not whole(seq := msg.get("seq")):
+            return None
+        if sid not in self.high or seq > self.high[sid]:
+            self.high[sid] = seq
+            return None
+        first = lane.seen.get((sid, seq))
+        return "same" if first and first[0] == rec["raw_sha256"] and first[2] != rec["received_at_ns"] else "conflict"
+
+    def _frame(self, rec: dict, msg: object, conflict: bool) -> None:
+        if not isinstance(msg, dict):
+            return self._reset("unreadable_frame")  # 可能正是一条逐笔
+        kind, sid, seq = msg.get("type"), msg.get("sid"), msg.get("seq")
+        if kind != "trade" and (self.sid is None or sid != self.sid or "seq" not in msg and kind != "unsubscribed"):
+            return
+        if kind == "unsubscribed":
+            return self._reset("unsubscribed")
+        if not whole(sid) or not whole(seq):
+            return self._reset("missing_seq")
+        if conflict:
+            return self._reset("sequence_conflict")
+        if self.sid not in (None, sid):
+            self._reset("subscription_changed")
+        if self.seq is not None and seq != self.seq + 1:
+            self._reset("sequence_gap")
+        if kind not in ("trade", "ok"):
+            return self._reset("unreadable_frame")
+        try:
+            rows = [_trade(trade_id, fact) for trade_id, fact in _from_record(rec)]
+        except BAD_TRADE:
+            return self._reset("invalid_trade")
+        self.sid, self.seq = sid, seq
+        for t in rows:
+            at = t["trade_time_ms"]
+            if t["is_block_trade"] or at * 10**6 - rec["arrived_at_ns"] > LATE_MS * 10**6:
+                continue  # 大宗可以很晚才补报；远在未来的时刻不可信。两者都不用来推进
+            if self.first is None:
+                self.first = self.last = at
+            self.margin = max(self.margin, self.last - at + 1)
+            self.last = max(self.last, at)
+
+    def change(self) -> dict | None:
+        """证明或原因有变时给出。"""
+        since, proved = (None, None) if self.first is None else (self.first + self.margin, self.last - self.margin)
+        ok = since is not None and since < proved
+        now = {"since_ms": since if ok else None, "proved_ms": proved if ok else None, "cause": None if ok else self.cause}
+        if now == self.shown:
+            return None
+        self.shown = now
+        return now
+
+
 def book_rows(source) -> Iterator[Row]:
     """当时的盘口。任一行只取决于它自己与更早的记录。"""
-    lanes, owner, live = {}, {}, {}
+    lanes, owner, live, tapes = {}, {}, {}, {}
     for rec in source():
         if not rec["kind"].startswith("ws_"):
             continue
@@ -174,6 +268,7 @@ def book_rows(source) -> Iterator[Row]:
                     owner[old].feed({**rec, "kind": "ws_superseded", "connection_instance_id": old})
                     fed.append(owner[old])
             live[c] = new
+            tapes.setdefault(name, _Tape())
         lane = owner.get(c)
         if lane is None:
             if rec["kind"] == "ws_frame":
@@ -194,6 +289,9 @@ def book_rows(source) -> Iterator[Row]:
             yield "book_proofs", {"lane": lane.name, "available_at_ns": at, "ingest_seq": seq}
         damaged = rec["raw_ref"].startswith("damaged:")
         for x in (*fed, lane):
+            (tape := tapes[x.name]).feed(rec, x)
+            if now := tape.change():
+                yield "trade_proofs", {"lane": x.name, "available_at_ns": at, "ingest_seq": seq, **now, "evidence_ref": rec["raw_ref"]}
             for market, now, cause in x.changes():
                 yield "book_states", {"lane": x.name, "market": market, "available_at_ns": at, "ingest_seq": seq, "state": now,
                                       "cause": "damaged_segment" if damaged else cause, "evidence_ref": rec["raw_ref"]}  # fmt: skip
@@ -279,7 +377,7 @@ def _evidence(source, verdicts, withdrawn: dict[str, int]) -> Iterator[Row]:
             continue
         try:
             rows = [_trade(trade_id, fact) for trade_id, fact in _from_record(rec)]
-        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+        except BAD_TRADE:
             yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "invalid_trade", "origin": "trade"}
             continue
         backfill = rec["kind"] == "rest_page" and rec["path"].startswith("/historical/")

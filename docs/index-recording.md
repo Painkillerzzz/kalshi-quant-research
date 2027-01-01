@@ -67,12 +67,13 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 | `source_to_exchange_ms`、`source_to_local_ms` | 源时间到交易所、到本机的延迟；后者含本机时钟误差，`source_to_local_ms_by_hour` 逐小时列出，用来看何时变慢 |
 | `replayed_after_open` | 重连后是否补发建连之前的值 |
 | `unreadable`、`unreadable_averages` | 读不出的推送与均值各有多少 |
+| `stray_averages` | 5Hz 频道附带的均值个数。该频道不该有，好坏都只在这里计，不进覆盖与核对 |
 | `unusable_times` | 源时间不可信的推送：早于交易所收到的时刻一天以上、晚于它 60 秒以上，或该时刻与本机相差一天以上。原帧照留，帧数照计，不进覆盖、均值窗口与延迟 |
 | `conflicts`、`extra_fields` | 同一时刻是否出现不同的值，按数值比较，小数位数不同不算；上游是否附带更正或重复标记 |
 | `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断）、开始与结束只剩一条记录的次数（`backlogs_unpaired`），以及读完的那些的时长；`clock_set_back` 为其间本机时钟回拨、时长为负的断口与积压数，次数照计，时长不进统计（回拨幅度小于时长时看不出来） |
 | `storage` | 接收停顿超过 1 秒的次数与时长；写盘积压超过 5 秒的次数、未追上的次数，以及追上的各次中最久一条等了多久。`write_backlogs_unpaired` 为开始与结束只剩一条记录的次数，是否追上不能确定，另一条多半在损坏段里 |
 | `damaged_segments` | 读不了而移走的段数。不为 0 时其余各项都可能偏少，积压也可能跨两次错配，先查明再下结论 |
-| `quarter_average` | 交易所给出的整刻钟均值是否就是约定窗口 `(收盘−60 秒, 收盘]` 的均值。每个均值恰好一种结论：`confirmed` 自报窗口与数值都相符；`different` 窗口对而数值不符；`indistinct` 相符，但价格没变，换一种端点也相符；`incomplete` 所需的 60 点缺失或有冲突；`partial` 自报不足 60 点；`conflicting` 各路给出的内容不同；`window_missing`、`window_mismatched` 没有自报起止，或与约定不符。`bounds` 列出自报起止相对收盘的毫秒数。`close_inclusive`、`close_exclusive` 不问自报窗口，只作诊断。`expected` 为首末之间应有的整刻钟数，等于读到的（`quarters`）、`missing` 没有的与 `unreadable` 读不出的之和，各路按同一时点合并；`checkable` 为其中能下结论的，即前三种之和 |
+| `quarter_average` | 交易所给出的整刻钟均值是否就是约定窗口 `(收盘−60 秒, 收盘]` 的均值。每个均值恰好一种结论：`confirmed` 自报窗口与数值都相符；`different` 窗口对而数值不符；`indistinct` 相符，但价格没变，换一种端点也相符；`incomplete` 所需的 60 点缺失或有冲突；`partial` 自报不足 60 点；`conflicting` 各路给出的内容不同；`window_missing`、`window_mismatched` 没有自报起止，或与约定不符。`bounds` 列出自报起止相对收盘的毫秒数。终点写成收盘那一刻或其后 1 毫秒都认；2027-01-01 的实录 49 个整刻钟全部是前一种，数值都含收盘秒。`close_inclusive`、`close_exclusive` 不问自报窗口，只作诊断。`expected` 为首末之间应有的整刻钟数，等于读到的（`quarters`）、`missing` 没有的与 `unreadable` 读不出的之和，各路按同一时点合并；`checkable` 为其中能下结论的，即前三种之和 |
 | `trailing_average` | 同样核对每条都附带的前 60 秒均值（`avg_60s_data`），约定窗口为 `[t−60 秒, t)`，每分钟取一次。两种均值的窗口不同，不可互相代替 |
 
 `quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。复算用 `tools/reconcile_btc15m.py`，口径与完整性的规则写在它的开头。样本外复验只有一次机会：样本开始之前登记，收齐后先用 `--check-inputs` 加冻结的口径查数据是否齐全，它不做比对；回补范围须比首份开盘早一分钟、比末份收盘晚一小时。

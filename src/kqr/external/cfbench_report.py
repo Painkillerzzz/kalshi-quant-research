@@ -207,7 +207,7 @@ def report(root: Path, against: Path | None = None) -> dict:
     storage = []
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
-    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, unusable_times=0, seq_gaps=0)
+    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, stray_averages=0, unusable_times=0, seq_gaps=0)
     for kind, x in read(root):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
@@ -242,9 +242,11 @@ def report(root: Path, against: Path | None = None) -> dict:
             local.setdefault(x.source_ms // HOUR_MS, []).append(x.received_at_ns // 10**6 - x.source_ms)
             exchange.append(x.exchange_ms - x.source_ms)
             n["replayed_after_open"] += x.source_ms * 10**6 < opened.get(x.connection, 0) - 10**9
+            if not x.averaged:
+                n["stray_averages"] += sum(x.unreadable) + (x.quarter is not None) + (x.trailing is not None)
+                continue
             n["unreadable_averages"] += sum(x.unreadable)
-            if x.averaged:
-                averaged.add(x.source_ms)
+            averaged.add(x.source_ms)
             for step, (found, bad), average, broken in zip((QUARTER_MS, MINUTE_MS), (quarters, minutes), (x.quarter, x.trailing), x.unreadable, strict=True):
                 if x.source_ms % step == 0:
                     if average:
