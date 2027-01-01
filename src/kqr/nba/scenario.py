@@ -63,7 +63,8 @@ def ticker(team: str) -> str:
 
 
 def forecasts(probs=PROBS, order=1) -> ForecastTable:
-    rows = [(f"game-{p}", f"team-{p[:3]}", *v, "0", iso(START - 2 * HOUR), iso(START - 3 * HOUR), "synthetic_table", "1", f"table:{p}") for p, v in probs.items()]
+    """合成零延迟：首次可用写作与生成同时，证据栏写明是合成假定，不代表真实的取得延迟。"""
+    rows = [(f"game-{p}", f"team-{p[:3]}", *v, "0", iso(START - 2 * HOUR), iso(START - 3 * HOUR), iso(START - 2 * HOUR), f"synthetic-zero-latency:{p}", "synthetic_table", "1", f"table:{p}") for p, v in probs.items()]
     return ForecastTable("\n".join(",".join(r) for r in (COLUMNS, *rows[::order])))
 
 

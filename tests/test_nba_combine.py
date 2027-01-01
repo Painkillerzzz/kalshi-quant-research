@@ -7,6 +7,7 @@ from itertools import permutations
 import pytest
 
 from kqr.core.canonical import utc_ns
+from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.types import FeeTerms, Intent, MarketRef
 from kqr.nba.combine import Candidate, Config, Holding, Leg, Stake, hold_e6, plan, stress
@@ -40,7 +41,9 @@ SLATE = [cand("AAABBB", "0.62"), cand("CCCDDD", "0.60"), cand("EEEFFF", "0.58"),
 
 
 def csv(*rows):
-    base = {"fixture_id": "game-AAABBB", "team_id": "team-AAA", "p_win": "0.6", "p_low": "0.55", "p_high": "0.65", "p_void": "0", "generated_at": "2030-01-04T11:00:00Z",
+    """没有另写首次可用时刻的，与生成同时。"""
+    rows = [{"available_at": r.get("generated_at", "2030-01-04T11:00:00Z"), **r} for r in rows]
+    base = {"available_ref": "receipt:1", "fixture_id": "game-AAABBB", "team_id": "team-AAA", "p_win": "0.6", "p_low": "0.55", "p_high": "0.65", "p_void": "0", "generated_at": "2030-01-04T11:00:00Z",
             "data_cutoff": "2030-01-04T10:00:00Z", "model_id": "ext", "model_version": "1", "evidence_id": "sheet:1"}  # fmt: skip
     return "\n".join([",".join(COLUMNS), *(",".join((base | r)[c] for c in COLUMNS) for r in rows)])
 
@@ -202,7 +205,51 @@ def test_后生成的版本不改写此前的答案_行序不影响摘要():
     assert [x.forecast(g, t, max_age_ns=None).value.teams["team-AAA"].mid for t in (at - 1, at)] == [F("0.6"), F("0.5")]
 
 
-@pytest.mark.parametrize("bad", [{"p_win": "60%"}, {"p_win": "nan"}, {"p_low": "0.7"}, {"p_high": "1.0", "p_void": "0.1"}, {"data_cutoff": "2030-01-04T11:00:01Z"}, {"evidence_id": ""}])
+def test_生成之后首次可用之前查不到_龄期仍从生成时算():
+    made, seen = utc_ns("2030-01-04T11:00:00Z"), utc_ns("2030-01-04T11:10:00Z")
+    t, g = ForecastTable(csv({"available_at": "2030-01-04T11:10:00Z"})), entry()
+    assert {t.forecast(g, x, max_age_ns=None).reason for x in (made, made + 5 * MIN, seen - 1)} == {"not_yet_available"}
+    a = t.forecast(g, seen, max_age_ns=None)
+    assert (a.value.generated_at_ns, a.value.available_at_ns, a.available_at_ns, a.value.exploratory, a.tier) == (made, seen, seen, False, "V2")
+    assert t.forecast(g, seen, max_age_ns=10 * MIN).ok and t.forecast(g, seen, max_age_ns=10 * MIN - 1).reason == "stale"
+
+
+def test_同一生成时刻的迟到修订只影响此后_单改一队即为矛盾():
+    g, late = entry(), {"available_at": "2030-01-04T11:10:00Z", "available_ref": "receipt:2", "evidence_id": "sheet:2"}
+    seen = utc_ns("2030-01-04T11:10:00Z")
+    old = ForecastTable(csv({}))
+    revised = ForecastTable(csv({}, late | {"p_win": "0.58"}))
+    assert revised.forecast(g, seen - 1, max_age_ns=None) == old.forecast(g, seen - 1, max_age_ns=None)
+    a = revised.forecast(g, seen, max_age_ns=None)
+    assert a.value.teams["team-AAA"].mid == F("0.58") and a.value.evidence_ids == ("receipt:2", "sheet:2")
+    other = {"team_id": "team-BBB", "p_win": "0.4", "p_low": "0.35", "p_high": "0.45"}
+    half = ForecastTable(csv({}, other, late | {"p_win": "0.58"}))
+    assert half.forecast(g, seen - 1, max_age_ns=None).ok and half.forecast(g, seen, max_age_ns=None).detail == "teams_disagree"
+    stale = ForecastTable(csv({}, late | {"generated_at": "2030-01-04T10:30:00Z", "p_win": "0.58"}))  # 迟到的旧生成不覆盖新生成
+    assert stale.forecast(g, seen, max_age_ns=None) == old.forecast(g, seen, max_age_ns=None)
+
+
+def test_没有首次可用证据的行平时不用_探索时标明():
+    text, g = csv({"available_ref": ""}), entry()
+    t = ForecastTable(text)
+    assert t.unproven == 1 and t.forecast(g, T0, max_age_ns=None) == Answer(reason="not_yet_available")
+    a = ForecastTable(text, exploratory=True).forecast(g, T0, max_age_ns=None)
+    assert a.tier == "V3" and a.value.exploratory and a.value.evidence_ids == ("sheet:1",)
+    both = csv({}, {"available_ref": "", "generated_at": "2030-01-04T11:30:00Z", "p_win": "0.58"})
+    assert ForecastTable(both).forecast(g, T0, max_age_ns=None) == ForecastTable(csv({})).forecast(g, T0, max_age_ns=None)  # 混入无证据的行不改变有证据的答案
+
+
+@pytest.mark.parametrize("second", ["0.4", "0.5"])
+def test_行序不改变完整答案_原始引用都保留(second):
+    """后一种两队互相矛盾，走冲突分支。"""
+    a = {"evidence_id": "sheet:b"}
+    b = {"evidence_id": "sheet:a", "team_id": "team-BBB", "p_win": second, "p_low": "0.35", "p_high": "0.55" if second == "0.5" else "0.45"}
+    x, y = (ForecastTable(csv(*rows)).forecast(entry(), T0, max_age_ns=None) for rows in ((a, b), (b, a)))
+    assert (x, x.age_from_ns) == (y, y.age_from_ns) and x.evidence_id.startswith("forecast:")
+    assert (x.value.evidence_ids if x.ok else x.related_evidence) == ("receipt:1", "sheet:a", "sheet:b")
+
+
+@pytest.mark.parametrize("bad", [{"p_win": "60%"}, {"p_win": "nan"}, {"p_low": "0.7"}, {"p_high": "1.0", "p_void": "0.1"}, {"data_cutoff": "2030-01-04T11:00:01Z"}, {"evidence_id": ""}, {"available_at": ""}, {"available_at": "2030-01-04T10:59:59Z"}])
 def test_一行不合法整表拒绝(bad):
     with pytest.raises(ValueError):
         ForecastTable(csv({}, {"fixture_id": "game-CCCDDD", **bad}))

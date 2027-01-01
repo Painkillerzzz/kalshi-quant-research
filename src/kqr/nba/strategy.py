@@ -187,6 +187,9 @@ class PortfolioStrategy:
             if not forecast.ok or not rate.ok:
                 excluded[event] = f"forecast_{forecast.reason}" if not forecast.ok else "fee_unknown"
                 continue
+            if forecast.value.exploratory:
+                excluded[event] = "forecast_exploratory"  # 首次可用只是假定的概率不进入回放
+                continue
             books = {t: state.as_of((env, "book", entry.game.ticker_of(t)), max_age_ns=self.x.max_book_age_ns) for t in entry.game.teams}
             found.append(Candidate(entry.game, forecast.value, legs(entry.game, books), rate.value))
         return found, excluded

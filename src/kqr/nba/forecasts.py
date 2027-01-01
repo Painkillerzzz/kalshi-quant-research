@@ -15,7 +15,7 @@ from kqr.core.canonical import FIXED, digest, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable
 from kqr.nba.fixtures import Game, NbaCatalog, Quote
 
-COLUMNS = ("fixture_id", "team_id", "p_win", "p_low", "p_high", "p_void", "generated_at", "data_cutoff", "model_id", "model_version", "evidence_id")
+COLUMNS = ("fixture_id", "team_id", "p_win", "p_low", "p_high", "p_void", "generated_at", "data_cutoff", "available_at", "available_ref", "model_id", "model_version", "evidence_id")
 ONE_E4 = 10_000
 
 
@@ -48,6 +48,8 @@ class GameForecast:
     model_id: str
     model_version: str
     evidence_ids: tuple[str, ...]
+    available_at_ns: int | None = None  # 首次可用的时刻。由决策时已知内容当场算出的基准为空
+    exploratory: bool = False  # 首次可用的时刻只是假定，没有证据
 
     def __post_init__(self):
         if len(self.teams) != 2 or sum(t.mid for t in self.teams.values()) + self.p_void != 1:
@@ -64,53 +66,71 @@ def both_sides(team: str, other: str, p: WinProbability, void: Fraction) -> dict
 
 
 class ForecastTable:
-    """外部概率表。每行从生成时刻起可用；同一场取当时最近一次生成的。
+    """外部概率表。每行从 available_at 起可用，即本系统首次能读到它的时刻；同一场取当时已可用的、生成最晚的一份。
 
+    生成时刻与数据截止都不能证明当时已可见。available_ref 是首次可用的证据，例如收到记录的标识；为空的行没有证据，平时一概不用，
+    只有 exploratory=True 才按所写时刻假定可用，答案标为 V3、概率标为探索。表内所写的证据是否属实由提供方负责，这里只核对有无。
     不同模型不混在一张表里。一行读不通即整表拒绝：悄悄少一场会改变机会集合。
     """
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, exploratory: bool = False):
         reader = csv.DictReader(io.StringIO(text))
         if tuple(reader.fieldnames or ()) != COLUMNS:
             raise ValueError(f"列须依次为 {', '.join(COLUMNS)}")
         rows = list(reader)
         if len({(r["model_id"], r["model_version"]) for r in rows}) != 1:
             raise ValueError("一张表须恰为一个模型的一个版本")
-        self.model, self.sha256 = (rows[0]["model_id"], rows[0]["model_version"]), digest(sorted(digest(r) for r in rows))
-        facts = []
+        self.model, self.sha256, self.unproven = (rows[0]["model_id"], rows[0]["model_version"]), digest(sorted(digest(r) for r in rows)), 0
+        groups: dict[tuple[str, int], list[tuple]] = {}
         for n, r in enumerate(rows, 1):
-            if None in r or not all(isinstance(r[c], str) and r[c].strip() for c in COLUMNS):
+            if None in r or not all(isinstance(r[c], str) and (r[c].strip() or c == "available_ref") for c in COLUMNS):
                 raise ValueError(f"第 {n} 行缺项或多列")
-            made, cutoff = utc_ns(r["generated_at"]), utc_ns(r["data_cutoff"])
-            if cutoff > made:
-                raise ValueError(f"第 {n} 行的数据截止晚于生成时刻")
+            made, cutoff, seen = (utc_ns(r[c]) for c in ("generated_at", "data_cutoff", "available_at"))
+            if not cutoff <= made <= seen:
+                raise ValueError(f"第 {n} 行须数据截止不晚于生成，生成不晚于首次可用")
             p = WinProbability(*(probability(r[c]) for c in ("p_low", "p_win", "p_high")))
             void = probability(r["p_void"])
             if p.high + void > 1:
                 raise ValueError(f"第 {n} 行的胜率上限与异常结算之和超过一")
-            # 分数不是可冻结的事实类型，表内存原文
-            facts.append(((r["fixture_id"], made), r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, r["evidence_id"]))
-        merged: dict[tuple, list] = {}
-        for key, *row in facts:
-            merged.setdefault(key, []).append(tuple(row))
-        self._facts = FactTable(
-            Fact((fixture,), (made,), tuple(sorted(set(rows))), rows[0][3], made, "V2", made) for (fixture, made), rows in merged.items()
-        )
+            proof = r["available_ref"].strip()
+            self.unproven += not proof
+            if proof or exploratory:
+                # 分数不是可冻结的事实类型，表内存原文
+                row = r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, (r["evidence_id"], *([proof] if proof else ())), not proof
+                groups.setdefault((r["fixture_id"], made), []).append((seen, row))
+        self._facts = FactTable(_versions(groups))
 
     def forecast(self, game: Game, decision_time_ns: int, *, max_age_ns: int | None) -> Answer:
         found = self._facts.as_of((game.fixture_id,), decision_time_ns, max_age_ns=max_age_ns)
         if not found.ok:
             return found
+        made, rows = found.value
+        refs, assumed = tuple(sorted({e for r in rows for e in r[3]})), any(r[4] for r in rows)
+        tier = "V3" if assumed else found.tier
         views = []
-        for team, (p, low, high, void), cutoff, evidence in found.value:
+        for team, (p, low, high, void), *_ in rows:
             if team not in game.teams:
-                return Answer(None, "conflict", found.evidence_id, found.available_at_ns, found.tier, "team_not_in_game")
+                return Answer(None, "conflict", found.evidence_id, found.available_at_ns, tier, "team_not_in_game", refs)
             other = next(t for t in game.teams if t != team)
-            views.append((both_sides(team, other, WinProbability(*map(Fraction, (low, p, high))), Fraction(void)), Fraction(void), cutoff, evidence))
-        if any(v[:2] != views[0][:2] for v in views[1:]):
-            return Answer(None, "conflict", found.evidence_id, found.available_at_ns, found.tier, "teams_disagree")
-        value = GameForecast(game.fixture_id, views[0][0], views[0][1], found.available_at_ns, max(v[2] for v in views), *self.model, tuple(sorted({v[3] for v in views})))
-        return Answer(value, None, found.evidence_id, found.available_at_ns, found.tier, age_from_ns=found.age_from_ns)
+            views.append((both_sides(team, other, WinProbability(*map(Fraction, (low, p, high))), Fraction(void)), Fraction(void)))
+        if any(v != views[0] for v in views[1:]):
+            return Answer(None, "conflict", found.evidence_id, found.available_at_ns, tier, "teams_disagree", refs)
+        value = GameForecast(game.fixture_id, *views[0], made, max(r[2] for r in rows), *self.model, refs, found.available_at_ns, assumed)
+        return Answer(value, None, found.evidence_id, found.available_at_ns, tier, age_from_ns=found.age_from_ns)
+
+
+def _versions(groups: dict[tuple[str, int], list[tuple]]) -> Iterable[Fact]:
+    """同一场同一生成时刻的各行按首次可用的先后累积：每次有新行可用便是一版，各队只留当时最近可用的。迟到的修订因此不改写此前的答案。"""
+    for (fixture, made), rows in groups.items():
+        latest: dict[str, tuple[int, set]] = {}
+        for seen in sorted({s for s, _ in rows}):
+            for row in (r for s, r in rows if s == seen):
+                if row[0] not in latest or latest[row[0]][0] != seen:
+                    latest[row[0]] = seen, set()
+                latest[row[0]][1].add(row)
+            state = tuple(sorted(r for _, kept in latest.values() for r in kept))
+            refs = sorted({e for r in state for e in r[3]})
+            yield Fact((fixture,), (made, seen), (made, state), refs[0] if len(refs) == 1 else f"forecast:{digest(refs)}", seen, "V2", made)
 
 
 def home_top(away: Quote, home: Quote) -> tuple[int | None, int | None]:
