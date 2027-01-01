@@ -343,12 +343,13 @@ def test_a_pushed_override_counts_from_when_it_arrived_until_it_is_cleared():
     assert ask(p, 3 * H, decided=2 * H - 1).value.multiplier == "1"  # 当时还不知道
 
 
-def test_a_page_still_showing_what_was_just_replaced_waits_for_the_next_round():
+def test_a_page_still_showing_what_was_just_replaced_is_not_followed_until_the_next_round():
+    """页面滞后，还是又改了回去而推送未到，分不清。"""
     p = Polls().quiet(H)
     fee_frame(p, 2 * H)
     fee_frame(p, 2 * H + 30 * S, seq=2, **CLEAR)
     p.event(2 * H + 40 * S, fee_type_override="quadratic", fee_multiplier_override=2)
-    assert mults(p, 2 * H + 50 * S) == ["1"]
+    assert mults(p, 2 * H + 39 * S, 2 * H + 50 * S) == ["1", "conflict"]
     p.event(2 * H + 600 * S, fee_type_override="quadratic", fee_multiplier_override=2)
     assert mults(p, 2 * H + 600 * S) == ["2"]
 
@@ -555,18 +556,39 @@ def test_copies_and_older_changes_during_a_stop_do_not_delay_recovery():
 def test_a_change_without_a_sending_time_may_be_new_even_when_it_repeats_the_last_one():
     """另一条连接送来与上一份相同而没有发出时刻的推送：可能是迟到的同一份，也可能是清除之后又设置。"""
     p = Polls().quiet(50 * S)
-    fee_frame(p, 90 * S, sent=None)
-    fee_frame(p, 91 * S, sent=None, conn="b")
-    assert mults(p, 91 * S) == ["2"]
+    fee_frame(p, 190 * S, sent=None)
+    fee_frame(p, 191 * S, sent=None, conn="b")
+    assert mults(p, 191 * S) == ["2"]
     p.event(600 * S)
     fee_frame(p, 700 * S, sent=None, conn="b", seq=9)
     assert mults(p, 600 * S, 700 * S) == ["1", "conflict"]
     p = Polls().quiet(50 * S)
-    fee_frame(p, 90 * S, sent=None)
-    fee_frame(p, 100 * S, seq=-1)
-    fee_frame(p, 102 * S, sent=None, conn="b")
-    p.event(103 * S, asked=101 * S)
-    assert mults(p, 103 * S) == ["conflict"]
+    fee_frame(p, 190 * S, sent=None)
+    fee_frame(p, 200 * S, seq=-1)
+    fee_frame(p, 202 * S, sent=None, conn="b")
+    p.event(203 * S, asked=201 * S)
+    assert mults(p, 203 * S) == ["conflict"]
+
+
+def test_a_change_older_than_an_unorderable_one_already_received_is_ignored():
+    """与已采用的那份分不清先后、但有发出时刻的一份，仍能证明随后到的更早。"""
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 300 * S, sent=None)
+    fee_frame(p, 307 * S, conn="b", seq=3, sent=306 * S)
+    fee_frame(p, 308 * S, seq=2, sent=305 * S, **CLEAR)
+    fee_frame(p, 309 * S, seq=3, sent=306 * S)
+    assert mults(p, 307 * S, 308 * S, 309 * S) == ["2", "2", "2"]
+
+
+def test_a_change_overtaken_by_an_unorderable_one_is_not_applied():
+    """先到一份没有发出时刻、与现值相同的，随后到的变更可能比它更早。"""
+    for late, want in ((S, "conflict"), (121 * S, "3")):
+        p = Polls().quiet(50 * S)
+        fee_frame(p, 300 * S)
+        b = fee_frame(p, 310 * S, conn="b", sent=None, seq=5)
+        c = fee_frame(p, 310 * S + late, seq=2, mult=3, sent=309 * S)
+        got = ask(p, 310 * S + late)
+        assert (got.reason or got.value.multiplier) == want and (want == "3" or {got.evidence_id, *got.related_evidence} == {b, c})
 
 
 @pytest.mark.parametrize("asked", [301 * S, 302 * S])
@@ -594,6 +616,14 @@ def test_a_repeat_known_to_be_old_leaves_the_page_in_flight_usable():
         fee_frame(p, 302 * S, **kw)
         p.event(303 * S, asked=301 * S, **{**SETTING, "fee_multiplier_override": 3})
         assert mults(p, 303 * S) == ["3"]
+
+
+def test_a_change_without_a_sending_time_right_after_a_page_may_be_older_than_it():
+    for late, want in ((20 * S, "conflict"), (121 * S, "2")):
+        p = Polls().quiet(50 * S)
+        p.event(200 * S)
+        fee_frame(p, 200 * S + late, sent=None)
+        assert mults(p, 200 * S + late) == [want]
 
 
 @pytest.mark.parametrize("override", [SETTING, {}])
@@ -680,3 +710,34 @@ def test_records_may_come_as_a_stream():
     p = Polls().quiet(H)
     fee_frame(p, 2 * H)
     assert FeeTable(iter(p.rows), SCHEDULE).sha256 == FeeTable(p.rows, SCHEDULE).sha256
+
+
+def test_no_answer_goes_back_behind_evidence_already_received():
+    """随机的设置与清除，经两条连接与事件页送达，各有延迟、缺发出时刻、坏帧。给得出费率时，它须是已收到的最新证据当时或其后的真值。
+
+    假设同一连接内不乱序，发出时刻属实；不含排期。
+    """
+    values, answered = {None: (None, None), 2: ("quadratic", 2), 3: ("quadratic", 3)}, 0
+    for seed in range(300):
+        r, p, t, last = random.Random(seed), Polls().quiet(H), 7200, {"a": 0, "b": 0}
+        gap, truth, arrivals = r.choice([5, 300]), [(0, None)], []
+        for n in range(r.randint(1, 4)):
+            t += r.randint(1, gap)
+            truth.append((t, r.choice([v for v in values if v != truth[-1][1]])))
+            for conn in "ab":
+                last[conn] = max(last[conn] + 0.1, t + r.randint(0, 4) + 0.1)
+                arrivals.append((last[conn], t, truth[-1][1], {"conn": conn, "seq": -1 if r.random() < 0.15 else n + 1, "sent": None if r.random() < 0.3 else t * S}))
+        for _ in range(r.randint(1, 5)):
+            asked = 7200 + r.randint(0, t - 7000)
+            seen = asked + r.randint(0, 2) + 0.3
+            arrivals.append((seen + r.randint(0, 3) + 0.2, seen, [v for s, v in truth if s <= seen][-1], {"asked": round(asked * S + S // 20)}))
+        newest = 0
+        for at, seen, value, kw in sorted(arrivals, key=lambda a: a[0]):
+            at, (kind, mult) = round(at * 10) * (S // 10), values[value]
+            p.event(at, fee_type_override=kind, fee_multiplier_override=mult, **kw) if "asked" in kw else fee_frame(p, at, kind, mult, **kw)
+            newest, a = max(newest, seen), ask(p, at)
+            if a.reason is None:
+                answered += 1
+                allowed = {[v for s, v in truth if s <= newest][-1], *(v for s, v in truth if newest < s <= at / S)}
+                assert (None if a.value.scope == "series" else int(a.value.multiplier)) in allowed, seed
+    assert answered > 1000

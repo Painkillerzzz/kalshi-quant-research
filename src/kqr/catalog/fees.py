@@ -122,6 +122,7 @@ class FeeTable:
         self._frames: dict[tuple, dict[str, tuple[str | None, int, str]]] = {}  # 帧键 → 原文摘要 → (所改费率的事件，其他帧为空, 收到时刻, 证据)
         self._pushed: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最晚的一份推送
         self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
+        self._applied: set[str] = set()  # 已采用的推送
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
         self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
         rows, frames = [], {}
@@ -218,6 +219,9 @@ class FeeTable:
         later = True if last is None else new.after(last)
         if later is False or (later is None and new.sent_ns is not None and new.sent_ns == last.sent_ns and fee == last.statement.fee):
             return  # 更早的，或另一条连接送来的同一份
+        prior = self._arrived.get(key)
+        if prior and new.after(prior) is False:
+            return  # 比收到过的另一份更早
         self._arrived[key] = new
         if later:
             self._pushed[key] = new
@@ -228,12 +232,17 @@ class FeeTable:
             return
         if not later:
             return self._distrust(env, event, now, [last.statement.evidence_id, ref])
+        if prior and new.after(prior) is None and prior.statement.fee != fee and now - prior.statement.known_at_ns <= CLOCK_GRACE_NS:
+            return self._distrust(env, event, now, [prior.statement.evidence_id, ref])  # 刚到过一份先后不明的，可能比这份更晚
         asked = self._asked.get(key)
         if new.sent_ns is not None and asked is not None and new.sent_ns <= asked:  # 发出后才去取的事件页给出另一种内容
             return self._distrust(env, event, now, [ref]) if asked - new.sent_ns <= CLOCK_GRACE_NS else None
+        if new.sent_ns is None and asked is not None and now - asked <= CLOCK_GRACE_NS:  # 没有写发出时刻，可能早于刚取的事件页
+            return self._distrust(env, event, now, [ref])
         if due := next((s for s in known if s.fee == fee and s.since_ns > now), None):  # 也可能只是预告已排期的变更，协议没有说明
             return self._distrust(env, event, now, [ref], (due.since_ns, fee))
         self._seen.setdefault((env, "event", event), []).append(new.statement)
+        self._applied.add(ref)
         self._record(env, "event", event, now)
 
     def _distrust(self, env: str, event: str, now: int, refs: list[str], pending: tuple | None = None) -> None:
@@ -302,7 +311,9 @@ class FeeTable:
                 self._distrust(env, ticker, now, [push.statement.evidence_id, ref])
             return
         recent = [s.since_ns for s in known if now - CLOCK_GRACE_NS < s.since_ns <= now]
-        if any(_at(known, t - 1)[0] == fee for t in recent):
+        if stale := [t for t in recent if _at(known, t - 1)[0] == fee]:
+            if halt is None and (pushes := [s.evidence_id for s in known if s.since_ns in stale and s.evidence_id in self._applied]):
+                self._distrust(env, ticker, now, [*pushes, ref])  # 推送之后才请求的页却是之前的值：页面滞后，或又改了回去而推送未到
             return  # 变更刚生效，页面仍是旧值，等下一轮
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         if freed:
