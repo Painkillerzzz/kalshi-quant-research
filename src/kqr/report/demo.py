@@ -15,7 +15,7 @@ def _evidence(*rows) -> list[dict]:
 
 
 def _common(section: str) -> dict:
-    return {"schema_version": VERSION, "converted_from": None, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
+    return {"schema_version": VERSION, "converted_from": None, "source": None, "section": section, "environment": "synthetic", "run_id": f"synthetic-{section}-1"}
 
 
 def quality() -> dict:
@@ -71,7 +71,7 @@ def replay() -> dict:
     end = T0 + 3600 * S
     ev = _evidence(("RUN", "run_manifest"), ("BOOK-1", "quality_interval"), ("BOOK-2", "quality_interval"), ("CANDLE", "candle"), ("LOG", "event_log"), ("RERUN", "run_manifest"), ("RULE-OLD", "rule_template"), ("RULE-NEW", "rule_template"))
     span = lambda m, a, b, g, s, x: {"market": m, "start_ns": T0 + a * S, "end_ns": T0 + b * S, "grade": g, "state": s, "evidence_id": x}  # noqa: E731
-    step = lambda stage, n, reason=None: {"stage": stage, "reason": reason, "reason_source": None, "count": n, "evidence_id": "LOG"}  # noqa: E731
+    step = lambda stage, n, reason=None: {"stage": stage, "reason": reason, "reason_source": "venue_report" if reason and stage in ("partially_filled", "unfilled") else None, "count": n, "evidence_id": "LOG"}  # noqa: E731
     return {
         **_common("replay"), "evidence": ev,
         "alerts": [{"kind": "rule_change", "order_id": None, "severity": "serious", "markets": [RAIN[1]], "start_ns": T0 + 1200 * S, "end_ns": T0 + 2400 * S, "effect": "规则指纹变化，映射审批前停止供策略使用", "recovery_evidence_id": "RULE-NEW", "evidence_id": "RULE-OLD"}],
@@ -137,7 +137,7 @@ class Desk:
     def order(self, i, market, side, qty, limit, t, decision, arrival, state="filled", reason=None, model=0, grade="C"):
         quote = lambda q, at, k: q and {"yes_bid_e4": q[0], "yes_ask_e4": q[1], "at_ns": at, "evidence_id": self.seen(f"{i}-{k}", "book_snapshot")}  # noqa: E731
         at = T0 + t * S
-        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_reason_source": None, "closure": None, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
+        self.orders.append({"order_id": i, "market": market, "side": side, "qty_e2": qty, "limit_yes_price_e4": limit, "state": state, "unfilled_reason": reason, "unfilled_reason_source": "venue_report" if reason else None, "closure": None, "unfilled_model_e2": model, "grade": grade, "maker_unmodeled": False, "decided_at_ns": at, "arrived_at_ns": at + S // 4, "decision_quote": quote(decision, at, "DECISION"), "arrival_quote": quote(arrival, at + S // 4, "ARRIVAL"), "evidence_id": self.seen(f"{i}-LOG", "order_event")})
 
     def fill(self, i, order, qty, price, level=None):
         o = next(o for o in self.orders if o["order_id"] == order)
@@ -185,7 +185,7 @@ class Desk:
         self.equity.append({"at_ns": at, "cash_available_e6": cash["cash_available"], "cash_reserved_e6": cash["cash_reserved"], "equity_low_e6": total + low, "equity_high_e6": total + high, "evidence_id": self.seen(f"MARK-{t}", "valuation")})
 
     def section(self) -> dict:
-        return {**_common("account"), "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "scenario": "base", "certification_issues": ["account_precision_unverified"], "scenario_results": self.results, "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
+        return {**_common("account"), "market_environment": "synthetic", "evidence": _evidence(*self.evidence.values()), "alerts": [], "lot_method": "fifo", "scenario": "base", "certification_issues": ["account_precision_unverified"], "scenario_results": self.results, "entries": self.entries, "orders": self.orders, "fills": self.fills, "settlements": self.settlements, "positions": self.positions, "equity": self.equity}
 
 
 def account() -> dict:
