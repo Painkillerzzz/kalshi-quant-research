@@ -86,6 +86,18 @@ class Contract:
 
 
 @dataclass(frozen=True)
+class ExploratoryContract:
+    """explore_as_of 的返回值。映射可能尚未核定，只供探索、模拟与诊断；有意不是 Contract，要求 Contract 的入口不会误收。"""
+
+    definition: ContractDefinition
+    comparison: Literal["greater", "greater_or_equal", "less", "less_or_equal", "between"]
+    payout_model: Literal["binary_1usd"]
+    rule: AverageRule | DailyHighRule
+    market_day: str | None
+    mapping_status: Literal["mapped", "proposed"]  # 须随样本与报告一并带出
+
+
+@dataclass(frozen=True)
 class RuleChange:
     """交易所一侧某个市场字段的一段取值，按来源时刻排列，与本方何时收到、合约是否可用都无关。
 
@@ -138,6 +150,15 @@ class ListingFailure:
 
 
 @dataclass(frozen=True)
+class ListingGap:
+    """录制器因积压跳过目录查询、至今没有证据闭合的时段。其间上市又下市的市场可能从未见到。"""
+
+    since_ns: int | None  # 首次跳过的查询的请求时刻，读不出则为空
+    at_ns: int  # 记下跳过的时刻
+    evidence_id: str
+
+
+@dataclass(frozen=True)
 class CatalogRoster:
     """某系列在决策时刻已知的全部市场。complete 为假时名单可能有缺，不得当作全集。"""
 
@@ -155,7 +176,8 @@ class CatalogRoster:
     missing: tuple[str, ...]  # 已知未收盘，该次目录却没有列出
     unresolved: tuple[str, ...]  # 该次目录没有列出，又不能证明已收盘：只有帧提到、收盘读不出、有争议或归属不可证
     last_failure: ListingFailure | None  # 该次目录起点之后最近一次失败。不影响该次目录，也不刷新其龄期
-    evidence_ids: tuple[str, ...]  # 该次目录的各页
+    evidence_ids: tuple[str, ...]  # 该次目录的各页。没有变化而未另存时，为所沿用的各页与该次留痕，份数与 pages 无关
+    open_gaps: tuple[ListingGap, ...] = ()  # 到此刻没有闭合的跳过时段。其后重新走完目录，名单可以恢复完整，但这段时间仍不得当作有覆盖
 
 
 @dataclass(frozen=True)
@@ -181,6 +203,10 @@ class FeeVersion:
 
 class ContractQuery(Protocol):
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def explore_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+        """另认 proposed 的映射，内容为 ExploratoryContract。结果不得用于认证、正式样本、账户联调或交易。"""
+        ...
 
     def roster_as_of(self, environment: str, series: str, decision_time_ns: int, *, max_listing_age_ns: int | None) -> CatalogRoster:
         """该系列当时已知的全部市场，以及这份名单是否完整。"""

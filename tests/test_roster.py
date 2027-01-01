@@ -4,7 +4,8 @@ import pytest
 import test_contracts as tc
 from test_contracts import BTC, ENV, T0, S, Tape, close_frame, closing, table, utc_ns
 
-from kqr.core.canonical import DEEPEST
+from kqr.catalog.types import ListingFailure, ListingGap
+from kqr.core.canonical import DEEPEST, digest
 
 
 def row(n, event=None, **kw):
@@ -335,6 +336,50 @@ def test_unreadable_nested_markets_leave_the_list_unproven_until_the_next_listin
     assert roster(t, 12).complete
 
 
+def receipt(t, at, *rows, kept, event="discovery_checked", **kw):
+    """与录制器所写的同形：市场集合没有变化，不另存原页。"""
+    shape = sorted([r["ticker"], r["event_ticker"], str(r["status"]), r["open_time"], r["close_time"]] for r in rows)
+    seqs = [r["ingest_seq"] for r in t.rows if r["raw_ref"] in kept]
+    body = {"path": "/markets", "event": event, "series": "SYNBTC", "pages": len(kept), "markets": len(rows), "min_close_ts": T0 // S - 300 + at, "requested_at_ns": T0 + at * S - S // 2,
+            "markets_sha256": digest(shape), "terms_sha256": "a", "kept_terms_sha256": "a", "kept_ingest_seqs": seqs}  # fmt: skip
+    return t.add(at, "rest_event", **{**body, **kw})
+
+
+def test_a_check_without_change_moves_the_list_forward():
+    t = Tape()
+    refs = listing(t, 0, [row(1)], [row(2)])
+    checked = receipt(t, 60, row(2), row(1), kept=refs)
+    r = roster(t, 65, 10 * S)
+    assert r.complete and (r.listed_at_ns, r.close_from_ns, r.pages, r.evidence_ids) == (T0 + 60 * S - S // 2, T0 - 240 * S, 2, (*refs, checked))
+    assert roster(t, 59, 10 * S).reason == "stale" and roster(t, 80, 10 * S).reason == "stale"
+    t.frame(70, "created", ticker="SYNBTC-E3-T")
+    receipt(t, 90, row(2), row(1), kept=refs)
+    assert roster(t, 95).unresolved == ("SYNBTC-E3-T",)
+
+
+@pytest.mark.parametrize(("bad", "why"), [
+    ({"markets_sha256": "0" * 64}, "receipt_unmatched"), ({"markets_sha256": None}, "receipt_unmatched"), ({"kept_ingest_seqs": []}, "receipt_unmatched"), ({"kept_ingest_seqs": [0]}, "receipt_unmatched"),
+    ({"kept_ingest_seqs": None}, "receipt_unreadable"), ({"requested_at_ns": None}, "receipt_unreadable"), ({"requested_at_ns": T0 + 61 * S}, "receipt_unreadable"),
+    ({"min_close_ts": T0 // S + 60}, "receipt_unreadable"), ({"min_close_ts": None}, "receipt_unreadable"), ({"pages": 0}, "receipt_unreadable"), ({"series": "SYNHIGH"}, None),
+    ({"event": "discovery_failed"}, "discovery_failed"), ({"event": "discovery_skipped", "state": "started"}, "discovery_skipped"), ({"event": "discovery_skipped", "state": "ended"}, None),
+])  # fmt: skip
+def test_a_check_that_does_not_match_the_kept_pages_moves_nothing(bad, why):
+    t = Tape()
+    refs = listing(t, 0, [row(1)])
+    ref = receipt(t, 60, row(1), kept=refs, **bad)
+    r = roster(t, 65, 10 * S)
+    assert (r.complete, r.reason, r.listed_at_ns) == (False, "stale", T0)
+    assert r.last_failure == (why and ListingFailure(T0 + 60 * S, why, ref))
+
+
+def test_a_check_cannot_stand_on_pages_that_were_never_a_whole_listing():
+    t = Tape()
+    half = page(t, 0, [row(1)], None, "a")
+    receipt(t, 60, row(1), kept=[half])
+    r = roster(t, 65)
+    assert (r.complete, r.listed_at_ns, r.last_failure.reason) == (False, None, "receipt_unmatched")
+
+
 @pytest.mark.parametrize("asked", [True, "true", False, None])
 @pytest.mark.parametrize("shown", [{"markets": None}, {}])
 def test_nested_markets_that_were_asked_for_but_not_given_are_not_an_empty_list(asked, shown):
@@ -457,6 +502,181 @@ def test_the_answer_does_not_depend_on_the_order_of_the_input():
     want = roster(t, 10)
     t.rows.reverse()
     assert roster(t, 10) == want and want.complete and utc_ns("2030-01-01T14:50:00Z") in {m.close_time_ns for m in want.members}
+
+
+def test_a_check_written_with_its_saved_pages_ends_an_earlier_gap():
+    """每次完整取回末尾都写一条，另存原页时也写。缺口从跳过开始，到所指原页齐全的那条为止；没有这样一条则一直开着。"""
+    t = Tape()
+    listing(t, 0, [row(1)])
+    started = receipt(t, 5, kept=[], event="discovery_skipped", state="started", since_ns=T0 + 4 * S, reason=None)
+    refs = listing(t, 60, [row(1)], [row(2)])
+    gap = roster(t, 59).last_failure
+    checked = receipt(t, 60, row(1), row(2), kept=refs, saved=True, rows=2, conflicts=[], requested_at_ns=T0 + 60 * S)
+    receipt(t, 60, kept=[], event="discovery_skipped", state="ended", failures=0, last_reason=None)
+    r = roster(t, 60)
+    assert (gap.reason, gap.evidence_id) == ("discovery_skipped", started) and r.complete and r.last_failure is None
+    assert (r.listed_at_ns, r.pages, r.evidence_ids) == (T0 + 60 * S, 2, (*refs, checked))
+
+
+def test_a_market_listed_twice_with_different_closes_is_kept_as_unknown():
+    t = Tape()
+    refs = listing(t, 0, [row(1), row(2)], [row(2, close_time="2030-01-01T14:05:00Z"), row(3)])
+    receipt(t, 0, row(1), row(2), row(2, close_time="2030-01-01T14:05:00Z"), row(3), kept=refs, saved=True, rows=4, markets=3, conflicts=["SYNBTC-E2-T"], requested_at_ns=T0)
+    r = roster(t, 1)
+    assert r.complete and {m.ticker.split("-")[1]: m.close_time_ns for m in r.members}["E2"] is None
+    listing(t, 400, [row(1), row(3)])
+    assert roster(t, 401).unresolved == ("SYNBTC-E2-T",)
+
+
+def by(t, instance, *refs):
+    """这些记录由哪个录制进程写下。"""
+    for r in t.rows:
+        if r["raw_ref"] in refs:
+            r["recorder_instance_id"] = instance
+
+
+def skip(t, at, state, instance="p", **kw):
+    ref = receipt(t, at, kept=[], event="discovery_skipped", state=state, **({"since_ns": T0 + at * S - S} if state == "started" else {"failures": 0, "last_reason": None}) | kw)
+    by(t, instance, ref)
+    return ref
+
+
+def checked(t, at, instance="p", **kw):
+    refs = listing(t, at, [row(1)])
+    by(t, instance, *refs, receipt(t, at, row(1), kept=refs, saved=True, requested_at_ns=T0 + at * S, **kw))
+
+
+@pytest.mark.parametrize("order", [("started", "checked"), ("started", "ended"), ("started", "checked", "ended")])
+def test_a_gap_is_closed_only_by_a_matching_check_and_its_end(order):
+    """中断在 checked 与 ended 之间：那次查询走完了，跳过的时段仍然开着。只有 ended 也不算。"""
+    t = Tape()
+    checked(t, 0)
+    started = skip(t, 5, "started")
+    for at, what in zip((60, 61), order[1:]):
+        checked(t, at) if what == "checked" else skip(t, at, "ended")
+    r, closed = roster(t, 70), len(order) == 3
+    assert (r.complete, r.detail, r.open_gaps) == ((True, None, ()) if closed else (False, "discovery_gap_open", (ListingGap(T0 + 4 * S, T0 + 5 * S, started),)))
+    assert roster(t, 4).complete and roster(t, 4).open_gaps == () and not roster(t, 60).complete
+
+
+def test_a_check_that_matches_no_page_does_not_help_to_close_a_gap():
+    t = Tape()
+    checked(t, 0)
+    skip(t, 5, "started")
+    by(t, "p", receipt(t, 60, row(1), kept=[], markets_sha256="0" * 64))
+    skip(t, 61, "ended")
+    assert roster(t, 70).detail == "discovery_gap_open"
+
+
+def same_shape_but(t, at, fault):
+    """一次没能证明走完目录的查询：没有留痕、摘要不符，或早于本段开始就已发出。"""
+    if fault == "altered":
+        by(t, "p", receipt(t, at, row(1), kept=[], markets_sha256="0" * 64))
+    elif fault == "asked_earlier":
+        refs = listing(t, at, [row(1)])
+        by(t, "p", *refs, receipt(t, at, row(1), kept=refs, saved=True, requested_at_ns=T0 + 99 * S))
+
+
+@pytest.mark.parametrize("fault", ["missing", "altered", "asked_earlier"])
+def test_the_success_of_an_earlier_gap_never_closes_a_later_one(fault):
+    """第一段的结束记录缺失，第二段没有可核验的查询：两段都开着。第二段补齐完整证据后名单恢复，第一段仍留作历史缺口。"""
+    t = Tape()
+    checked(t, 0)
+    first = ListingGap(T0 + 4 * S, T0 + 5 * S, skip(t, 5, "started"))
+    checked(t, 60)
+    before = roster(t, 99)
+    second = ListingGap(T0 + 99 * S, T0 + 100 * S, skip(t, 100, "started"))
+    same_shape_but(t, 110, fault)
+    skip(t, 111, "ended")
+    after = roster(t, 120)
+    assert (before.complete, before.open_gaps) == (False, (first,))
+    assert (after.complete, after.detail, after.open_gaps) == (False, "discovery_gap_open", (first, second))
+    checked(t, 130)
+    assert not roster(t, 131).complete
+    skip(t, 132, "ended")
+    late = roster(t, 140)
+    assert late.complete and late.open_gaps == (first,)
+    assert roster(t, 99) == before and roster(t, 120) == after
+
+
+@pytest.mark.parametrize("fault", ["altered", "asked_earlier", "failed"])
+def test_an_end_must_follow_a_matching_check_of_the_same_gap(fault):
+    """同一段内先成功、后失败，再来的结束不能沿用先前的成功。"""
+    t = Tape()
+    checked(t, 0)
+    skip(t, 100, "started")
+    checked(t, 105)
+    if fault == "failed":
+        by(t, "p", receipt(t, 110, kept=[], event="discovery_failed", reason="x"))
+    else:
+        same_shape_but(t, 110, fault)
+    skip(t, 111, "ended")
+    assert [g.at_ns for g in roster(t, 115).open_gaps] == [T0 + 100 * S] and not roster(t, 115).complete
+
+
+def test_a_later_gap_of_one_recorder_does_not_settle_the_gap_of_another():
+    """另一进程的时段只由其后重新走完的目录补上依据，与谁的时段闭合无关。"""
+    t = Tape()
+    checked(t, 0)
+    other = skip(t, 5, "started", "q")
+    skip(t, 10, "started")
+    checked(t, 20)
+    skip(t, 21, "ended")
+    r = roster(t, 30)
+    assert r.complete and [g.evidence_id for g in r.open_gaps] == [other]
+
+
+@pytest.mark.parametrize("end", [False, True])
+def test_after_a_restart_the_list_recovers_but_the_gap_stays_open(end):
+    """重启后的进程没有旧进程的状态：它写的结束不闭合旧时段。它重新走完目录后，名单有了依据，旧时段仍无覆盖。"""
+    t = Tape()
+    checked(t, 0)
+    skip(t, 5, "started", since_ns="x")
+    if end:
+        skip(t, 50, "ended", "q")
+    assert roster(t, 55).detail == "discovery_gap_open"
+    checked(t, 60, "q")
+    r = roster(t, 70)
+    assert r.complete and [g.since_ns for g in r.open_gaps] == [None]
+
+
+def test_a_check_refers_only_to_the_pages_of_its_own_recorder():
+    """采集序号在每个录制进程内各自从头计。"""
+    t = Tape()
+    refs = listing(t, 0, [row(1)])
+    by(t, "p", *refs)
+    by(t, "q", receipt(t, 60, row(1), kept=refs))
+    r = roster(t, 65)
+    assert (r.listed_at_ns, r.last_failure.reason) == (T0, "receipt_unmatched")
+
+
+def test_pages_of_two_recorders_are_never_joined():
+    t = Tape()
+    by(t, "p", page(t, 0, [row(1)], None, "a"))
+    by(t, "q", page(t, 1, [row(2)], "a", ""))
+    assert roster(t, 5).last_failure.reason == "cursor_unmatched"
+
+
+@pytest.mark.parametrize("saved", [True, False, None])
+@pytest.mark.parametrize("fault", [None, "fewer_pages", "more_pages", "part_of_the_chain", "repeated", "reordered", "another_recorder", "another_series"])
+def test_a_receipt_counts_only_when_it_names_the_whole_chain_page_by_page(fault, saved):
+    """不论是否另存，页数须与所指的原页份数相等，所指的须恰是同一进程、同一系列走完的那一条链。不符时不推进，也不闭合缺口。"""
+    t = Tape()
+    refs, other = listing(t, 0, [row(1)], [row(2)]), listing(t, 2, [row(1)], [row(2)])
+    alien = [page(t, 3, [row(1)], None, "a", series_ticker="OTHER"), page(t, 3, [row(2)], "a", "", series_ticker="OTHER")]
+    by(t, "p", *refs, *alien)
+    by(t, "q", *other)
+    skip(t, 5, "started")
+    kept = {"part_of_the_chain": refs[:1], "repeated": [refs[0], *refs], "reordered": refs[::-1], "another_recorder": [refs[0], other[1]], "another_series": alien}.get(fault, refs)
+    pages = len(kept) + {"fewer_pages": -1, "more_pages": 1}.get(fault, 0)
+    seq = {r["raw_ref"]: r["ingest_seq"] for r in t.rows}
+    by(t, "p", receipt(t, 60, row(1), row(2), kept=kept, saved=saved, pages=pages, kept_ingest_seqs=[seq[k] for k in kept]))
+    skip(t, 61, "ended")
+    r = roster(t, 65)
+    if fault:
+        assert (r.complete, r.detail, r.last_failure.reason, len(r.open_gaps)) == (False, "discovery_gap_open", "receipt_unmatched", 1) and r.listed_at_ns < T0 + 5 * S
+    else:
+        assert r.complete and (r.pages, len(r.evidence_ids), r.open_gaps, r.listed_at_ns) == (2, 3, (), T0 + 60 * S - S // 2)
 
 
 # ---- 事件归属 ----

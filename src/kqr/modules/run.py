@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 
 from kqr.modules.graph import INPUT, Leaf, Plan, RunSpec, bind
-from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, PredictionRequest, Received, Result, Subject, _need, check_payload, digest, inherited
+from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Received, Result, Subject, _need, check_payload, check_snapshot, digest, inherited, request_of
 from kqr.replay.api import Clock
 from kqr.replay.engine import source_sha256
 
@@ -32,10 +32,16 @@ class Outcome:
     used: Amount  # 本次实际计入的外部消耗，未知的按预留全额
     output: Envelope
     order: int | None  # 这是会话从空状态开始的第几次执行；从检查点恢复的为空。不计入摘要，只用来判断能否单凭记录重放
+    previous: str | None  # 同一会话此前全部执行的累积摘要，见 chained，第一次为空。同样不计入摘要
 
     @cached_property
     def sha256(self) -> str:
         return digest([self.plan_sha256, self.run, self.envelopes, self.trace, self.used])
+
+
+def chained(previous: str | None, outcome: Outcome) -> str:
+    """从起点到这一次的累积摘要。状态可能来自任何一次更早的执行，而最近一次的可见结果未必反映出来，所以须覆盖全部历史。"""
+    return digest([previous, outcome.sha256])
 
 
 class _Watched:
@@ -107,6 +113,7 @@ class Session:
         self._ready: dict[str, int] = {}  # 有状态节点的状态最早可读的时刻。下一决策时刻可以更早，那时须等待
         self._tentative: set[str] = set()  # 状态经探索运行改写过的节点，只能继续用于探索
         self._order: int | None = 0
+        self._previous: str | None = None
         self._lost: set[str] = set()  # 对象内部的状态被过期的运行改变过，无法退回，不再使用
         self._last_ns: int | None = None
         if checkpoint is not None:
@@ -140,7 +147,10 @@ class Session:
         step = _Step(self, run, visible, account)
         for leaf in self.plan.nodes:
             step.visit(leaf)
-        return Outcome(self.plan.sha256, run, step.done, tuple(step.trace), step.meter.used[""], step.done[self.plan.output], order)
+        outcome = Outcome(self.plan.sha256, run, step.done, tuple(step.trace), step.meter.used[""], step.done[self.plan.output], order, self._previous)
+        if self._stateful:
+            self._previous = chained(self._previous, outcome)
+        return outcome
 
 
 class _Step:
@@ -241,6 +251,8 @@ class _Step:
         if self.s._now is not None:
             finish = max(self.s._now(), start + result.elapsed_ns)
         status, reason = self.judge(leaf, inputs, subject, result, watched)
+        if result.not_before_ns is not None and result.not_before_ns > finish:
+            status, reason = ERROR, "not_yet_available"
         if not actual.fits(node.limits):
             status, reason = OVER_BUDGET, "used_more_than_reserved"
         if finish > deadline:
@@ -273,6 +285,7 @@ class _Step:
         if result.status == OK:
             try:
                 check_payload(leaf.spec.output, result.payload, subject, orders=self.run.permissions.order_environment)
+                check_snapshot(result.payload, self.run.snapshot_id)
                 _need(self.run.exploratory or not getattr(result.payload, "exploratory", False), "只能用于探索")
                 _need(leaf.spec.output != "quantity" or result.payload.unit == leaf.spec.unit, "单位不符")
             except ValueError:
@@ -289,8 +302,8 @@ class _Step:
         found = {*carried["sources"], *kept, *(watched.sources if watched else ()), *((ACCOUNT,) if account is not None else ())}
         carried["sources"] = tuple(sorted(found or {_own(leaf)}))  # 什么都没有读的节点，来源就是它自己
         carried["exploratory"] |= unproven or bool(watched and watched.unproven)
-        if ok and isinstance(result.payload, PredictionRequest):  # 改写出的请求另算一个，原请求仍留在依据里
-            carried["requests"] = tuple(sorted({*carried["requests"], result.payload.digest()}))
+        if ok and (request := request_of(result.payload)) is not None:  # 改写出的请求另算一个，原请求仍留在依据里
+            carried["requests"] = tuple(sorted({*carried["requests"], request.digest()}))
             carried["exploratory"] |= result.payload.exploratory
         seen = [[p, r.source, r.envelope.sha256] for p, got in inputs.items() for r in got]
         return Envelope(
