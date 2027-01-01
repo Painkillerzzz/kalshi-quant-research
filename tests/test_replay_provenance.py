@@ -348,6 +348,10 @@ def test_规则与变更事件同出一源才可收入样本(store):  # noqa: F8
                 go(venue, events)
     with pytest.raises(Unverified, match="不是同一份合约目录"):
         go(bound(source()), seen=catalog(1500, updated_time=STATED))
+    strike = VisibleContracts(catalog(1500, updated_time=STATED))  # 键名不是 contract，但同样查询合约目录
+    with pytest.raises(Unverified, match="不是同一份合约目录：strike"):
+        replay_from_books(replace(config, inputs={**config.inputs, "strike": "2" * 64}), books.root, sha(books), [TICKER], 8000 * MS, settlement_events(lifecycle()),
+                          {"contract": VisibleContracts(contracts), "strike": strike}, BuyWhenDiscovered(), bound(source()), LedgerAccount())  # fmt: skip
     with pytest.raises(Unverified, match="环境"):
         go(bound(source(env="replay")))
 
