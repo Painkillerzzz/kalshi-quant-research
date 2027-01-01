@@ -176,6 +176,14 @@ def test_worst_payout_refuses_legs_that_do_not_line_up(kind):
             worst_payout(kind, {"grid": [(10_000, 0)], "off_grid": []}, counts, [0, 0], ("grid", "off_grid"))
 
 
+@pytest.mark.parametrize("rows", [[(10_000, 0), (10_000, 0, 10_000)], [(10_000, 0, 10_000), (10_000, 0)]])
+@pytest.mark.parametrize("kind", ["grid", "split", "refund"])
+def test_worst_payout_refuses_rows_of_different_widths_in_either_order(kind, rows):
+    """短行恰与张数等宽时，长行多出的一腿不得被忽略。"""
+    with pytest.raises(ValueError):
+        worst_payout(kind, {"grid": rows, "off_grid": []}, [1, 1], [0, 0], ("grid", "off_grid"))
+
+
 def test_order_fee_matches_published_cases():
     for case in json.loads((EX / "fees.synthetic.json").read_text())["cases"]:
         rate = str(Decimal(case["coefficient"]) * Decimal(case["multiplier"]))

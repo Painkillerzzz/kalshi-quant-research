@@ -32,6 +32,7 @@ _f = FeatureSpec
 _QUOTE_AGE = EntryPolicy().max_listing_age_ns
 # 场次由赛程与目录共同选出，主客队身份取自赛程：每一列都由这两类派生，任一类不准许即一列也不能给
 _GAME = ("fixture", "listing")
+ROSTER = _GAME  # 样本全集的成员、市场与放弃原因由这两类得出，读全集或写出由它派生的内容都须核对
 _PAST, _QUOTE = (*_GAME, "past"), (*_GAME, "quote")
 PER_GAME = (
     _f("home_mid", "fixed", "USD", "主队获胜的最优买卖价中点，两个市场合并取优", _QUOTE, places=5, max_age_ns=_QUOTE_AGE),
@@ -247,5 +248,5 @@ def manifest(rows: list[dict], catalog: NbaCatalog, listed: tuple[UniverseRow, .
     inputs = {"records": sorted(digest(r) for r in rows), "approvals": sorted(digest(asdict(a)) for a in catalog.approvals), "universe": sorted(digest(asdict(r)) for r in listed)}
     return Manifest(
         catalog.environment, commit, min(times), max(times) + 1, tuple(Source(k, licenses.get(k, License()), have[k], (SERIES,)) for k in KINDS), tuple((k, digest(v)) for k, v in inputs.items()), max(seen),
-        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME, universe_sources=_GAME,
+        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME, universe_sources=ROSTER,
     )  # fmt: skip

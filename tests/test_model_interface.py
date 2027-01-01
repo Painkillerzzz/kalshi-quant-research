@@ -279,6 +279,31 @@ def test_request_digest_is_that_of_the_fully_expanded_request():
         assert r.digest() == digest(row)
 
 
+@dataclasses.dataclass(frozen=True)
+class Versioned(MarketTerms):
+    """扩展类型：附加的业务字段放在槽位里，不在实例字典中。"""
+
+    __slots__ = ("edition",)
+    _: dataclasses.KW_ONLY
+    edition: str
+
+    def __init__(self, base, edition):
+        for k, v in vars(base).items():
+            object.__setattr__(self, k, v)
+        object.__setattr__(self, "edition", edition)
+
+
+def test_request_digest_covers_declared_fields_and_nothing_else():
+    """PM G0-CI-185-01：扩展类型只改附加字段也能区分；对象上挂的非业务缓存不影响摘要。"""
+    base = request("A", features=[Feature("a", 1.0, None, ("e",), 5, "V1")])
+    one, two = (dataclasses.replace(base, markets=(Versioned(base.markets[0], e),)) for e in ("1", "2"))
+    assert "edition" not in vars(one.markets[0]) and len({base.digest(), one.digest(), two.digest()}) == 3
+    before = base.digest()
+    for x in (base, base.markets[0], base.features[0]):
+        object.__setattr__(x, "_kept", "缓存")
+    assert base.digest() == before
+
+
 def test_request_digest_changes_with_any_input():
     f = Feature("x", 1.5, evidence_ids=("e1",), available_at_ns=T, tier="V1")
     base = request("A", features=[f]).digest()

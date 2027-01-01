@@ -713,15 +713,15 @@ def test_a_column_missing_from_both_slices_and_requests_is_refused(case, part, k
 
 
 class Licensed(Reader):
-    """带现行许可的读取器；revoked 置真后，清单里有一个来源不再准许。"""
+    """带现行许可的读取器；revoked 置真后，清单里有一个来源不再准许；gone 为 terms 时是合约条款不准许，一列也不可读。"""
 
-    def __init__(self, w):
+    def __init__(self, w, gone="one"):
         super().__init__(w, lambda rows: rows)
-        self.revoked = False
+        self.revoked, self.gone = False, gone
 
     def allowed(self):
         names = {x.name for x in (*self.features.features, *self.features.sequences)}
-        return names - {min(names)} if self.revoked else names
+        return names - ({min(names)} if self.gone == "one" else names) if self.revoked else names
 
 
 @pytest.mark.parametrize("when", ["before_second", "between_batches", "before_answering", "between_answers"])
@@ -762,3 +762,54 @@ def test_withdrawn_permission_stops_the_round(case, when):
     when = "never"
     run(job)
     assert run.results(job).rows.keys() == {"one", "two"}
+
+
+@pytest.mark.parametrize("part", ["training", "questions"])
+def test_real_samples_without_a_live_permission_check_are_refused(case, part):
+    """只转发读取方法的包装器丢了 allowed，撤权就查不出来，所以只有合成样本可以没有它。"""
+    w, job = first(case)
+    calls, fitted = [], []
+
+    def fit(r):
+        fitted.append(1)
+        return counting(calls)(r)
+
+    def real(rows):
+        return [replace(s, sample=replace(s.sample, environment="prod")) if s.sample.sample_id in getattr(job, part) else s for s in rows]
+
+    run = Launcher(Reader(w, real), w.universe, w.states, w.outcomes, {"model": fit}, LABELS)
+    with pytest.raises(PermissionError, match="不能现场核对许可"):
+        run(job)
+    assert not calls and len(fitted) == (part == "questions")
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+@pytest.mark.parametrize("gone", ["one", "terms"])
+def test_permission_withdrawn_while_the_last_model_answers_keeps_only_other_folds(case, gone):
+    w, _, dev = case
+    access, stop = Licensed(w, gone), []
+
+    def fit(r):
+        a, run = table(r)
+
+        def answer(s):
+            access.revoked = bool(stop)
+            return run(s)
+
+        return a, answer
+
+    jobs = [dev.job(k, "test", params={}, seed=1) for k in range(len(dev.allocations))]
+    run = Launcher(access, w.universe, w.states, w.outcomes, {"table": table, "model": fit}, LABELS)
+    for job in jobs:
+        run(job)
+    kept = dict(run.results(jobs[0]).folds)
+    stop.append(1)
+    with pytest.raises(PermissionError, match="不准许"):
+        run(jobs[0])
+    left = {k: v for k, v in kept.items() if k != jobs[0].fold.index}
+    if left:
+        assert run.results(jobs[0]).folds == left
+    else:
+        with pytest.raises(KeyError):
+            run.results(jobs[0])

@@ -1,4 +1,4 @@
-"""NBA 单场胜负合约的轻量留存：最优报价、合约定义与赛程修订。只发公开 GET，不需要密钥。
+"""NBA 单场胜负合约的轻量留存：最优报价、合约定义、赛程修订与结算结果。只发公开 GET，不需要密钥。
 
 赛程何时改期、报价何时可见，事后都取不回，所以须长期运行。只有最优一档，完整深度由盘口录制负责。
 须使用独立的数据目录：一个目录只允许一个写进程。
@@ -18,7 +18,7 @@ from collections import deque
 from pathlib import Path
 
 from kqr.catalog.markets import PageError
-from kqr.core.canonical import loads
+from kqr.core.canonical import loads, utc_ns
 from kqr.ingest.live import Compactor
 from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
@@ -32,6 +32,8 @@ GAP_S = 3.0  # 相邻两次请求的发出时刻至少相隔
 WINDOW_S, WINDOW_MAX = 60.0, 11  # 任意 60 秒内至多发出几次
 BATCH = 8  # 每轮至多取几场赛程。默认每轮一分钟，40 场在五轮内取完
 MAX_PAUSE_S = 600
+RESULTS_DAYS = 7  # 平时每次取最近几天结算的市场，只是本地的查询窗口，与历史接口的分界无关。重复收到的同一结果不算新内容
+CUTOFF = "/historical/cutoff"
 
 
 class Stopped(Exception):
@@ -60,6 +62,14 @@ class Throttle:
         self._sent.append(self.clock())
 
 
+def _cutoff(raw: str) -> int:
+    page = loads(raw)
+    at = page.get("market_settled_ts") if isinstance(page, dict) else None
+    if not isinstance(at, str):
+        raise ValueError(f"{CUTOFF} 缺少 market_settled_ts")
+    return utc_ns(at)
+
+
 class _Kept:
     """收到即留存，早于任何结构或分页检查，恰好一次。"""
 
@@ -73,17 +83,17 @@ class _Kept:
 
 
 class Capture:
-    """每轮取一次市场目录页；每场赛程、系列页与条款各隔 fixtures_s 取一次。单项失败留痕后继续，被限流则本轮到此为止，写盘失败向外抛出。"""
+    """每轮取一次市场目录页；每场赛程、系列页与条款各隔 fixtures_s 取一次，已结算市场隔 results_s，为空不取。单项失败留痕后继续，被限流则本轮到此为止，写盘失败向外抛出。"""
 
-    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, interval_s: int = 60, fixtures_s: int = 600, batch: int | None = BATCH, throttle: Throttle | None = None):
+    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, interval_s: int = 60, fixtures_s: int = 600, batch: int | None = BATCH, results_s: int | None = None, throttle: Throttle | None = None):
         if client.endpoint.environment != store.environment or (terms.loopback_port is None) != (store.environment != "synthetic"):
             raise ValueError("客户端与存储的环境不一致")
         self.throttle = client.pace = throttle or Throttle()  # 重试也经过它
         client.sleep = self.throttle.hold  # 重试前的等待记在节流器上，由下一次发出前真正等；中途叫停就不再发
         self.interval_s = self._backoff = interval_s
-        self.store, self.client, self.terms, self.fixtures_s, self.batch = store, _Kept(client, self._save), terms, fixtures_s, batch
+        self.store, self.client, self.terms, self.fixtures_s, self.batch, self.results_s = store, _Kept(client, self._save), terms, fixtures_s, batch, results_s
         self.clock, self.now_ns = self.throttle.clock, client.clock
-        self._series_at = float("-inf")
+        self._series_at = self._results_at = float("-inf")
         self._seen: dict[str, float] = {}  # 比赛 → 上次取得完整赛程页的时刻
         self._tried: dict[str, float] = {}  # 比赛 → 上次尝试的时刻，越早越先取，反复失败的不挤占其他场次
         self.limited = False  # 最近一轮是否被限流或被要求等待
@@ -111,6 +121,19 @@ class Capture:
     def _markets(self, events: set[str]) -> None:
         for page in paginate(self.client, "/markets", {"series_ticker": SERIES, "min_close_ts": self.now_ns() // NS, "limit": 1000}, items="markets", key="ticker"):
             events |= {e for m in page.items if isinstance(e := m.get("event_ticker"), str)}
+
+    def _results(self) -> None:
+        """已结算的市场收盘时刻已过，不会再出现在 _markets 的页里。
+
+        启动后第一次，或距上次取全已超过窗口的，改由交易所当时的历史分界取起，停录再久，仍在现行端点上的都补得到。早于分界的须另由历史接口回补，这里不取。
+        """
+        window = RESULTS_DAYS * 86_400
+        if self.clock() - self._results_at < window:
+            since = self.now_ns() // NS - window
+        else:
+            since = _cutoff(self.client.get(CUTOFF).text) // NS
+        for _ in paginate(self.client, "/markets", {"series_ticker": SERIES, "min_settled_ts": since, "limit": 1000}, items="markets", key="ticker"):
+            pass
 
     def _series(self) -> None:
         _, url = series_page(loads(self.client.get(f"/series/{SERIES}").text))
@@ -150,6 +173,9 @@ class Capture:
         if now - self._series_at >= self.fixtures_s:
             if self._attempt("series", self._series, failed):  # 先于目录页，规则文本才有结算源可对
                 self._series_at = now
+        if self.results_s is not None and now - self._results_at >= self.results_s:
+            if self._attempt("results", self._results, failed):  # 先于目录页：这页若读不出，紧接着的目录页会重新给出在售各场
+                self._results_at = now
         if self._attempt("markets", lambda: self._markets(events), failed):
             self._seen = {e: at for e, at in self._seen.items() if e in events}
             self._tried = {e: at for e, at in self._tried.items() if e in events}
@@ -168,18 +194,19 @@ def main(argv=None) -> int:
     p.add_argument("--data-dir", required=True, type=Path, help="须与其他录制分开：一个目录只允许一个写进程")
     p.add_argument("--interval-s", type=int, default=60)
     p.add_argument("--fixtures-s", type=int, default=600)
+    p.add_argument("--results-s", type=int, default=3600, help="每隔多久取一次新近结算的市场")
     p.add_argument("--seal-s", type=int, default=3600)
     p.add_argument("--once", action="store_true", help="只取一轮，含全部赛程；有任一项失败时返回 2")
     p.add_argument("--loopback-port", type=int, help="仅用于 synthetic")
     a = p.parse_args(argv)
-    if a.interval_s < 30 or a.fixtures_s < a.interval_s or a.seal_s < a.interval_s:
-        p.error("间隔不得少于 30 秒，赛程与封段间隔不得小于它")
+    if a.interval_s < 30 or a.fixtures_s < a.interval_s or a.results_s < a.interval_s or a.seal_s < a.interval_s:
+        p.error("间隔不得少于 30 秒，赛程、结算与封段间隔不得小于它")
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
     compactor, failed = None if a.once else Compactor(a.data_dir), []
     try:
-        config = {"nba": {"interval_s": a.interval_s, "fixtures_s": a.fixtures_s}}
+        config = {"nba": {"interval_s": a.interval_s, "fixtures_s": a.fixtures_s, "results_s": a.results_s, "results_window_days": RESULTS_DAYS}}
         with SegmentStore(a.data_dir, environment=a.environment, config=config) as store:
             if a.environment == "synthetic":  # 本机模拟不真等，用虚拟时钟
                 passed = [0.0]
@@ -187,7 +214,7 @@ def main(argv=None) -> int:
             else:
                 throttle = Throttle(sleep=stop.wait)
             client = ReadClient(Endpoint(a.environment, a.loopback_port), max_attempts=3, base_delay_s=5.0)
-            capture = Capture(store, client, TermsClient(a.loopback_port), interval_s=a.interval_s, fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, throttle=throttle)
+            capture = Capture(store, client, TermsClient(a.loopback_port), interval_s=a.interval_s, fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, results_s=a.results_s, throttle=throttle)
             sealed = time.monotonic()
             while not stop.is_set():
                 began = time.monotonic()

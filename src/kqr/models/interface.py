@@ -130,10 +130,11 @@ class PredictionRequest:
         return next(f for f in self.features if f.name == name)
 
     def digest(self) -> str:
-        """各层字段都是标量或文本元组，直接取用即可，不必逐层复制。"""
-        markets = [vars(m) for m in self.markets]
-        features = [vars(f) | {"value": None if f.value is None else repr(float(f.value)), "evidence_ids": list(f.evidence_ids)} for f in self.features]
-        return digest(vars(self) | {"markets": markets, "features": features})
+        """只含各层声明的字段，扩展类型的附加字段也在内。字段都是标量或文本元组，直接取用即可，不必逐层复制。"""
+        row = lambda x: {n: getattr(x, n) for n in x.__dataclass_fields__}  # noqa: E731
+        markets = [row(m) for m in self.markets]
+        features = [row(f) | {"value": None if f.value is None else repr(float(f.value)), "evidence_ids": list(f.evidence_ids)} for f in self.features]
+        return digest(row(self) | {"markets": markets, "features": features})
 
 
 @dataclass(frozen=True)
