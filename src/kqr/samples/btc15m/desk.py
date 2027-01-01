@@ -29,7 +29,7 @@ from kqr.research.experiment import Experiment
 from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol, Setup
 from kqr.research.registry import Registry
-from kqr.samples.btc15m.slices import REMAINING_S, SERIES
+from kqr.samples.btc15m.slices import PAYS_E4, REMAINING_S, SERIES
 from kqr.samples.btc15m.synthetic import ENVIRONMENT, World
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
@@ -43,6 +43,7 @@ RULE = {"min_edge_e4": "200", "count_e2": "100"}  # 占位值，不是交易参�
 TAKER, FEE_VERSION = "0.07", "synthetic-fee"
 EXTRA = ("fee=1.5", "fee=2")
 BOOK_AGE = 30 * SECOND
+TAIL_NS = HOUR  # 每个测试段末尾只等结算、不再决策的时长
 PREDICTORS = ("path_simulation", "random_walk", "market_mid")
 
 
@@ -74,11 +75,11 @@ class ThresholdTaker:
 
     strategy_id, version = "threshold_taker", "1"
 
-    def __init__(self, table: Mapping[int, Sequence[Signal]], *, fit_cutoff_ns: int, params: Mapping[str, str]):
+    def __init__(self, table: Mapping[int, Sequence[Signal]], *, fit_cutoff_ns: int, params: Mapping[str, str], basis: Mapping[str, str] | None = None):
         self.table, self.seen, self._ordered = table, {}, set()
         self.edge, self.count = int(params["min_edge_e4"]), int(params["count_e2"])
         rows = [[t, s.sample_id, s.p_yes, s.reason] for t in sorted(table) for s in table[t]]
-        self.config = {"fit_cutoff_ns": fit_cutoff_ns, "remaining_s": list(REMAINING_S), "taker_rate": TAKER, "book_max_age_ns": BOOK_AGE,
+        self.config = {"fit_cutoff_ns": fit_cutoff_ns, "remaining_s": list(REMAINING_S), "taker_rate": TAKER, "book_max_age_ns": BOOK_AGE, **(basis or {}),
                        "signals_sha256": digest([[*r[:2], None if r[2] is None else repr(r[2]), r[3]] for r in rows])}
 
     def decide(self, clock, state, account, params) -> Decision:
@@ -146,8 +147,7 @@ def events(w: World, start_ns: int, end_ns: int) -> list[Event]:
     for r in w.results:
         add(f"life-{r.ticker}", Kind.MARKET_CLOSE, r.ticker, r.closed_ns, r.closed_ns, f"close-{r.ticker}")
         if r.result:
-            value = {"yes": 10_000, "no": 0}[r.result]
-            add(f"life-{r.ticker}", Kind.RESULT, r.ticker, r.settled_ns, r.known_at_ns, r.evidence_id, Determination(ENVIRONMENT, r.ticker, 0, value, r.settled_ns, r.evidence_id))
+            add(f"life-{r.ticker}", Kind.RESULT, r.ticker, r.settled_ns, r.known_at_ns, r.evidence_id, Determination(ENVIRONMENT, r.ticker, 0, PAYS_E4[r.result], r.settled_ns, r.evidence_id))
             add(f"life-{r.ticker}", Kind.FUNDS_AVAILABLE, r.ticker, r.known_at_ns, r.known_at_ns, f"{r.evidence_id}-paid", SettlementPaid(ENVIRONMENT, r.ticker, 0, r.known_at_ns, f"{r.evidence_id}-paid"))
     return out
 
@@ -155,8 +155,9 @@ def events(w: World, start_ns: int, end_ns: int) -> list[Event]:
 class Desk:
     """按入口给定的设定回放一次。`tables` 为 (预测者, 评估起点) → 信号表。"""
 
-    def __init__(self, w: World, tables: Mapping[tuple[str, int], Mapping[int, Sequence[Signal]]]):
-        self.w, self.tables, self.funnels = w, tables, {}
+    def __init__(self, w: World, tables: Mapping[tuple[str, int], Mapping[int, Sequence[Signal]]], basis: Mapping[str, str] | None = None):
+        """basis 为应一同留在运行清单里的摘要，例如结算依据。策略不使用。"""
+        self.w, self.tables, self.basis, self.funnels = w, tables, basis, {}
         self._contracts, self._cache = w.contracts(), {}
 
     def _rules(self, ticker: str, at_ns: int) -> MarketRules | None:
@@ -177,7 +178,7 @@ class Desk:
         rows, books = self._inputs(s.start_ns, s.end_ns)
         config = ReplayConfig(s.environment, s.start_ns, s.decision_end_ns, s.step_ns, s.latency, s.tie_policy, s.seed, s.params, s.inputs, s.code_version)
         table = self.tables[s.params["predictor"], s.start_ns]
-        strategy = NeverTrade() if s.role == NO_TRADE else ThresholdTaker(table, fit_cutoff_ns=s.fit_cutoff_ns, params=s.params)
+        strategy = NeverTrade() if s.role == NO_TRADE else ThresholdTaker(table, fit_cutoff_ns=s.fit_cutoff_ns, params=s.params, basis=self.basis)
         venue = lambda: SimVenue(data_environment=s.environment, rules=self._rules, grade=_grade, model=s.fill)  # noqa: E731
         with TemporaryDirectory() as tmp:
             account = ReplayAccount(
@@ -210,7 +211,9 @@ def _funnel(table, seen: Mapping[str, str], trace: Sequence[Mapping]) -> dict[st
     out = Counter()
     for rows in table.values():
         for s in rows:
-            at = seen.get(s.sample_id, "after_last_decision")
+            at = seen.get(s.sample_id) or (s.reason if (s.reason or "").startswith("excluded:") else None)
+            if at is None:
+                raise ValueError(f"{s.sample_id} 有信号却没有决策，两个实验的决策范围不同")
             out["filled" if s.sample_id in filled else f"refused:{refused[s.sample_id]}" if s.sample_id in refused else "unfilled" if at.startswith("intent:") else at] += 1
     return dict(sorted(out.items()))
 
@@ -240,16 +243,17 @@ def experiment(split: Mapping, seed: int) -> Experiment:
     })  # fmt: skip
 
 
-def run(registry: Registry, e: Experiment, w: World, tables, *, book_sha256: str, seed: int, code_commit: str) -> dict:
+def run(registry: Registry, e: Experiment, w: World, tables, *, book_sha256: str, seed: int, code_commit: str, basis: Mapping[str, str] | None = None) -> dict:
     """三个预测者各跑全部轮次与情景。返回值只描述这次合成试跑，不含任何结论。"""
-    desk, rows = Desk(w, tables), []
+    desk, rows = Desk(w, tables, basis), []
     entry = OutOfSample(registry, e.experiment_id, desk, fees=SyntheticFees(), inputs={"book": book_sha256},
-                        protocol=Protocol(CASH_E6, BOOK_AGE, lambda m: m.event_ticker, "event/1", extra_scenarios=EXTRA, settlement_tail_ns=HOUR))  # fmt: skip
+                        protocol=Protocol(CASH_E6, BOOK_AGE, lambda m: m.event_ticker, "event/1", extra_scenarios=EXTRA, settlement_tail_ns=TAIL_NS))  # fmt: skip
     starts = sorted({start for _, start in tables})
     for name in PREDICTORS:
         for o in entry.rolling("test", {"predictor": name, **RULE}, seed=seed, code_commit=code_commit):
             r = o.report
             rows.append({"predictor": name, "fold": o.fold, "scenario": o.scenario, "metrics": dict(o.metrics), "daily_net_e6": list(r.daily_net_e6), "open_positions": r.open_positions, "issues": list(r.issues),
                          "samples": desk.funnels[name, o.scenario, starts[o.fold]]})  # fmt: skip
-    return {"schema": "btc15m-execution/1", "status": "synthetic_only", "experiment_id": e.experiment_id, "rule": RULE, "costs": e.as_dict()["costs"], "scenarios": list(entry.scenarios), "no_trade": "每轮各跑一次，零委托、零盈亏，否则整批作废",
+    return {"schema": "btc15m-execution/1", "status": "synthetic_only", "experiment_id": e.experiment_id, "rule": RULE, "costs": e.as_dict()["costs"], "scenarios": list(entry.scenarios), "no_trade": "入口另跑的永不交易对照，每个预测者每轮一次，零委托、零盈亏，否则整批作废。市场中价零委托是对规则的预期，与它无关",
+            "counted_at": {"open_positions": "各轮测试段结束时", "attempts": "三个预测者全部跑完时"},
             "attempts": registry.multiplicity(e.family_id), "runs": rows, "note": "合成盘口与指数无关，盈亏没有市场含义，也不是样本外结果"}  # fmt: skip

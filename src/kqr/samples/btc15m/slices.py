@@ -25,6 +25,7 @@ from kqr.models.interface import MarketTerms
 
 SERIES, TASK, DEFINITION = "KXBTC15M", "btc15m", "btc15m-7/1"
 REMAINING_S = (840, 600, 300, 120, 60, 30, 10)
+PAYS_E4 = {"yes": 10_000, "no": 0}  # YES 每张所得，标签与回放共用
 LENGTH_S = 900
 CLOCK_SLACK_S = 5  # 容许本地时钟慢于交易所的秒数。逐笔的收到时刻早于成交时刻超过它，覆盖证明作废
 SOURCES = ("book", "contract", "index", "trade")
@@ -488,5 +489,5 @@ def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQue
             raise ValueError(f"{r.ticker} 没有可核对的合约定义: {known.reason}")
         if r.event_ticker != known.value.definition.event_ticker:
             raise ValueError(f"{r.ticker} 的结果所属事件与合约定义不符")
-        out.append(LabelRow(environment, r.event_ticker, r.ticker, 0, regime, r.result, {"yes": 10_000, "no": 0}[r.result], f"{r.value_e2 // 100}.{r.value_e2 % 100:02d}", r.settled_ns, (r.evidence_id,), r.tier, r.known_at_ns))
+        out.append(LabelRow(environment, r.event_ticker, r.ticker, 0, regime, r.result, PAYS_E4[r.result], f"{r.value_e2 // 100}.{r.value_e2 % 100:02d}", r.settled_ns, (r.evidence_id,), r.tier, r.known_at_ns))
     return tuple(out)

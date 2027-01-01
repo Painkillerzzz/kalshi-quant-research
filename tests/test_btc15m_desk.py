@@ -1,6 +1,10 @@
 """同一份样本送进正式回放与账本后的执行后指标。全部为合成数据，盈亏没有市场含义。"""
 
 import json
+import shutil
+import subprocess
+from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,9 +14,14 @@ from kqr.core.visibility import Answer
 from kqr.ledger.types import MarketRef
 from kqr.models.btc15m.inputs import SECOND
 from kqr.replay.api import Kind
+from kqr.core.canonical import sha256
+from kqr.data.store import Dataset
+from kqr.data.vault import Vault, write_labels
+from kqr.research.devset import freeze
 from kqr.research.registry import Registry
 from kqr.samples.btc15m import desk, develop, synthetic
 from kqr.samples.btc15m.__main__ import main, make
+from kqr.samples.btc15m.slices import label_rows
 
 WORLD = {"days": 14, "quarters": 4, "scenarios": ("normal", "unsettled", "strike_late", "unobserved")}
 REF = MarketRef("M", "E", "KXBTC15M", 0, 1, "binary_1usd")
@@ -122,15 +131,148 @@ def test_another_world_is_refused_before_anything_is_written(done, tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-def test_a_probability_that_differs_between_the_two_experiments_is_refused():
+def stub(*asked, isolated=(), withheld=()):
+    """开发集的替身：第一轮问了 asked，isolated 在该轮之外，withheld 没有取用。"""
     window = SimpleNamespace(split=desk.experiment(develop.split(synthetic.START_S * SECOND, 14), 1).split)
     fold = develop.folds(window.split)[0]
-    request = SimpleNamespace()
-    s = SimpleNamespace(sample_id="a", decision_time_ns=fold.test.start_ns, request=request, tickers=("M",), event_ticker="E", excluded=None)
+    rows = [SimpleNamespace(sample_id=i, decision_time_ns=fold.test.start_ns, request=SimpleNamespace(), tickers=("M",), event_ticker="E", excluded=None) for i in (*asked, *isolated, *withheld)]
+    dev = SimpleNamespace(
+        experiment=window, samples=dict.fromkeys((*asked, *isolated)), questions=lambda f, name: dict.fromkeys(asked) if f == 0 else {},
+        allocations=[SimpleNamespace(fold=f, excluded=dict.fromkeys(isolated, "embargo") if f.index == 0 else {}) for f in develop.folds(window.split)],
+    )  # fmt: skip
     answer = SimpleNamespace(predict=lambda _: SimpleNamespace(request_digest="q", reason="r"))
-    fitted = {n: dict.fromkeys(("model", "random_walk", "market_mid"), answer) for n in (0, 1)}
-    row = {"fold": 0, "model": "model", "sample_id": "a", "request_sha256": "q", "p_yes": None}
-    assert develop.tables(window, [s], fitted, [row])["path_simulation", fold.test.start_ns]
-    for wrong in ({"request_sha256": "other"}, {"p_yes": 0.5}):
-        with pytest.raises(ValueError, match="概率不同"):
-            develop.tables(window, [s], fitted, [row | wrong])
+    fitted = {n: dict.fromkeys(develop.MODELS, answer) for n in (0, 1)}
+    record = [{"fold": 0, "model": m, "sample_id": i, "request_sha256": "q", "p_yes": None, "abstained": "r"} for m in develop.MODELS for i in asked]
+    return dev, rows, fitted, record, fold.test.start_ns
+
+
+def test_a_probability_that_differs_between_the_two_experiments_is_refused():
+    dev, rows, fitted, record, start = stub("a")
+    assert develop.tables(dev, rows, fitted, record)["path_simulation", start]
+    for wrong in ({"request_sha256": "other"}, {"p_yes": 0.5}, {"abstained": "other"}):
+        with pytest.raises(ValueError, match="不同"):
+            develop.tables(dev, rows, fitted, [record[0] | wrong, *record[1:]])
+
+
+def test_a_missing_repeated_or_foreign_answer_is_refused_not_filled_in():
+    """BTC-153-02：删一行或复制一行预测，都不得由回放一侧悄悄补算。"""
+    dev, rows, fitted, record, _ = stub("a", "b")
+    develop.tables(dev, rows, fitted, record)
+    for wrong in (record[1:], [*record, record[0]], [*record, record[0] | {"sample_id": "c"}], [*record, record[0] | {"fold": 1}]):
+        with pytest.raises(ValueError, match="应答"):
+            develop.tables(dev, rows, fitted, wrong)
+    with pytest.raises(ValueError, match="全集"):  # 问过的样本不在回放的全集里
+        develop.tables(dev, rows[1:], fitted, record)
+
+
+def test_samples_kept_out_of_scoring_are_still_decided_and_counted_apart():
+    """应隔离的样本不评分，但决策时并不知道它日后会被隔离，所以照样交给回放。来历不明的则拒绝。"""
+    dev, rows, fitted, record, start = stub("a", isolated=("b",), withheld=("c",))
+    (signals,) = develop.tables(dev, rows, fitted, record)["market_mid", start].values()
+    assert [s.sample_id for s in signals] == ["a", "b", "c"]
+    dev.samples["d"] = None
+    with pytest.raises(ValueError, match="d "):
+        develop.tables(dev, [*rows, SimpleNamespace(**vars(rows[0]) | {"sample_id": "d"})], fitted, record)
+
+
+def first_test(root):
+    m = Dataset(root / "data/dataset").manifest["manifest"]
+    return develop.folds(develop.synthetic_experiment(develop.split(m["start_ns"] + 900 * SECOND, 14), 1).split)[0].test
+
+
+def relabelled(root, out, w, change):
+    """同一份样本，标签换成 change 改过的结算。"""
+    shutil.copytree(root / "data/dataset", out / "data/dataset")
+    write_labels(out / "data/labels", label_rows("synthetic", w.plan, w.contracts(), [x for r in w.results if (x := change(r))]))
+    return out / "data"
+
+
+@pytest.mark.parametrize("how", ["flip", "drop", "late", "value"])
+def test_scoring_and_replay_must_use_the_same_settlement(done, tmp_path, how):
+    """BTC-153-01：请求与概率都不变，只有评分端的结算被改。一边按 YES 评分、另一边按 NO 结账的运行不得有任何输出。"""
+    w, test = synthetic.world(**WORLD), first_test(done[0])
+    one = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
+    changed = {"flip": lambda: replace(one, result={"yes": "no", "no": "yes"}[one.result]), "drop": lambda: None, "late": lambda: replace(one, known_at_ns=test.end_ns + SECOND), "value": lambda: replace(one, value_e2=one.value_e2 + 1)}[how]()
+    data = relabelled(done[0], tmp_path, w, lambda r: changed if r is one else r)
+    with pytest.raises(ValueError, match=f"{one.ticker}.*结算不一致"):
+        develop.run(data, tmp_path / "out", world=w)
+    assert not list((tmp_path / "out").rglob("*.json*")) and not (tmp_path / "out/scorer/predictions.parquet").exists()
+
+
+def test_a_settlement_learned_after_the_replay_ends_is_reconciled_not_refused(done, tmp_path):
+    """两边都说回放结束之后才可知：评分用得上，账本里则是未结持仓。这一差异逐份列明，不当作矛盾。"""
+    w, test = synthetic.world(**WORLD), first_test(done[0])
+    late = next(r for r in w.results if r.result and test.start_ns < r.close_ns < test.end_ns)
+    w = replace(w, results=tuple(replace(r, known_at_ns=test.end_ns + SECOND) if r is late else r for r in w.results))
+    data = relabelled(done[0], tmp_path, w, lambda r: r)
+    d = Dataset(data / "dataset")
+    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as registry:
+        e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
+        registry.register(e)
+        universe = develop.samples(d)
+        vault = Vault(data / "labels", d.universe())
+        rows = develop.settlements(freeze(registry, e.experiment_id, universe, vault), vault, universe, w)
+    status = {r["ticker"]: r["status"] for r in rows}
+    assert status[late.ticker] == "settled_after_replay" and Counter(status.values()) == {"settled_in_replay": 7, "settled_after_replay": 1, "unsettled": 4}
+    assert {r["result"] for r in rows if r["status"] == "unsettled"} == {None}
+
+
+def test_settlement_basis_is_kept_with_the_execution_report(done):
+    root, _, x = done
+    text = (root / "out/scorer/settlements.json").read_bytes()
+    rows = json.loads(text)
+    assert x["settlements_sha256"] == sha256(text) and {"ticker", "closed_at_ns", "result", "yes_value_e4", "settled_at_ns", "available_at_ns", "evidence_ids", "status", "fold"} <= rows[0].keys()
+    assert x["settlements"] == dict(Counter(r["status"] for r in rows))
+    for f in x["scope"]:
+        assert f["planned"] == sum(f["excluded"].values()) + f["decidable"] and f["decidable"] == f["scorable"] + f["unsettled"] + sum(f["isolated"].values())
+        assert {sum(r["samples"].values()) for r in x["runs"] if r["fold"] == f["fold"]} == {f["planned"]}
+
+
+def test_decisions_in_the_settlement_tail_are_left_out_of_both_experiments(tmp_path, monkeypatch):
+    """BTC-153-02：每天只有 UTC 23:00 之后的四个刻钟。测试末日的 28 个时点晚于回放的最后决策，两个实验都不得使用，且都留在分母。"""
+    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+    params = {"days": 14, "quarters": 4, "scenarios": ("normal",), "start_s": synthetic.START_S // 86_400 * 86_400 + 23 * 3_600}
+    make(tmp_path / "data", **params)
+    report = develop.run(tmp_path / "data", tmp_path / "out", world=synthetic.world(**params))
+    x = json.loads((tmp_path / "out/scorer/execution.json").read_text())
+    assert report["universe"]["planned"] == 2 * 2 * 28 and report["universe"]["not_scorable"] == {"excluded:settlement_tail": 2 * 28}
+    assert all(r["samples"]["excluded:settlement_tail"] == 28 and sum(r["samples"].values()) == 56 for r in x["runs"])
+    assert [(f["planned"], f["decidable"], f["excluded"]) for f in x["scope"]] == [(56, 28, {"settlement_tail": 28})] * 2
+
+
+def test_a_signal_the_replay_never_reached_is_an_error():
+    with pytest.raises(ValueError, match="没有决策"):
+        desk._funnel({0: (signal(0.5),)}, {}, [])
+
+
+def test_runs_are_recorded_under_the_running_code_not_the_code_that_built_the_data(done, tmp_path, monkeypatch):
+    """BTC-153-03：甲版本构建样本，乙版本直接比较。登记、交付与报告都记乙，样本来源仍记甲。"""
+    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+    monkeypatch.setattr(develop, "code_version", lambda: "B")
+    report = develop.run(done[0] / "data", tmp_path / "out", world=synthetic.world(**WORLD))
+    own = tmp_path / "out/scorer"
+    x, built = json.loads((own / "execution.json").read_text()), Dataset(done[0] / "data/dataset").manifest["manifest"]["commit"]
+    assert built != "B" and {(r["code_commit"], r["dataset_commit"]) for r in (report, x)} == {("B", built)}
+    with Registry(own / "registry.sqlite", sealed=own / "sealed") as registry:
+        assert {r["code_commit"] for r in registry._bodies("finish")} == {"B"}
+        (batch,) = registry._bodies("dev_finish")
+    assert {json.loads(p.read_text())["code_commit"] for p in (tmp_path / "out").rglob("devset-manifest.json")} == {"B"}
+    assert batch["report_sha256"] == sha256((own / "devset-report.json").read_bytes()) == report["devset_report_sha256"]  # 登记的是增补之前的原报告
+    assert json.loads((own / "devset-report.json").read_text()).items() <= report.items()
+
+
+def test_code_version_marks_uncommitted_changes(tmp_path):
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    assert develop.code_version(tmp_path) == "unknown"
+    git("init", "-q")
+    (tmp_path / "a.py").write_text("1")
+    git("add", ".")
+    git("commit", "-qm", "x")
+    head = git("rev-parse", "HEAD")
+    assert develop.code_version(tmp_path) == head
+    (tmp_path / "a.py").write_text("2")
+    edited = develop.code_version(tmp_path)
+    (tmp_path / "b.py").write_text("new")
+    added = develop.code_version(tmp_path)
+    (tmp_path / "b.py").write_text("newer")
+    assert len({head, edited, added, develop.code_version(tmp_path)}) == 4 and all(v.startswith(f"{head}+dirty.") for v in (edited, added))

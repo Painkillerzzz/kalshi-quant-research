@@ -13,7 +13,6 @@ compare 写出逐样本预测 predictions.parquet、概率报告 report.json 与
 import argparse
 import json
 import shutil
-import subprocess
 import sys
 from functools import partial
 from pathlib import Path
@@ -63,7 +62,7 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
     if out.exists():
         raise FileExistsError(f"{out} 已存在，不覆盖")
     w = synthetic.world(**params)
-    rows, m = universe(synthetic.ENVIRONMENT, w.plan, w.contracts()), synthetic.manifest(w, seed=params.get("seed", 1), commit=_commit())
+    rows, m = universe(synthetic.ENVIRONMENT, w.plan, w.contracts()), synthetic.manifest(w, seed=params.get("seed", 1), commit=develop.code_version())
     labels = label_rows(synthetic.ENVIRONMENT, w.plan, w.contracts(), w.results)
     tmp = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     tmp.mkdir(parents=True)
@@ -92,11 +91,6 @@ def _world(root: Path) -> synthetic.World | None:
 
 def _open(params: dict):
     return synthetic.world(**params).open()
-
-
-def _commit() -> str:
-    done = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else "unknown"
 
 
 def _compared(report: dict) -> int:
