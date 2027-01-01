@@ -26,6 +26,7 @@ from kqr.models.interface import Feature, MarketTerms, ModelCard, Prediction, Pr
 
 ENVIRONMENTS = ("prod", "demo", "paper", "synthetic")
 SAMPLE_SCHEMA = "sample/1"
+EXPLORATION_ONLY = "exploration_only"  # 质量标记：时间证据齐全，但依据尚未核准，或经探索查询得来；含它的切片只能是探索切片
 # 可见性查询的六种之外，各项含义见 docs/data-access.md 第 4 节
 MISSING = (
     *REASONS, "no_level", "halted", "not_open", "closed", "not_started", "strike_pending", "window_unproven", "insufficient_history", "not_collected", "not_applicable",
@@ -388,7 +389,7 @@ class Slice:
     terms: tuple[MarketTerms, ...]  # 当时可见的合约条款
     values: tuple[Value, ...]
     sequences: tuple[Sequence, ...] = ()
-    exploratory: bool = False  # 为真时允许 V3，结果只供探索
+    exploratory: bool = False  # 为真时允许 V3 与尚未核准的依据，结果只供探索
 
     def __post_init__(self):
         if not _filled(self.snapshot_id, self.feature_version, self.group_id):
@@ -400,6 +401,8 @@ class Slice:
             if at > t:
                 raise ValueError(f"{name} 在决策之后才可见")
         for v in self.values:
+            if EXPLORATION_ONLY in v.quality_flags and not self.exploratory:
+                raise ValueError(f"{v.name} 的依据尚未核准，只能用于探索")
             if v.value is not None and v.valid_until_ns is not None and v.valid_until_ns <= t:
                 raise ValueError(f"{v.name} 已过有效期，须写作缺失")
 

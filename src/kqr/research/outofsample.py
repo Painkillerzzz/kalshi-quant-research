@@ -20,12 +20,13 @@ from kqr.ledger.book import Book
 from kqr.ledger.types import FillBooking, MarketRef, Reserve
 from kqr.replay.api import LatencyModel, Tier, TiePolicy, frozen
 from kqr.replay.baselines import NeverTrade
+from kqr.replay.provenance import Unverified, ledger_row
 from kqr.replay.record import plain
 from kqr.research.experiment import BASE, BOOK_COVERAGE, COUNTED, COVERAGE, RELATIVE, Trial, number, required_scenarios, rivals
 from kqr.research.export import Source, export_run, visible_mids
 from kqr.research.forecast import compare, score
 from kqr.research.registry import Registry, Scored
-from kqr.research.sample import SampleRule, measure
+from kqr.research.sample import SampleRule, measure, trade_reads
 from kqr.research.settlements import Settlements, reconcile
 from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
@@ -265,7 +266,10 @@ class OutOfSample:
         evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if p.sample:  # 对照同样核对，两者的盘口须同样可信
             sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books, done.source.venue, run.venue_coverage)
+            if done.record["ledger"] != ledger_row(done.book, done.facts):  # 账本与事实由接入方在运行之后交来，自洽不等于出自这次运行
+                raise Unverified("给出的账本事实不是这次运行留下的")
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
+            found |= {k: str(v) for k, v in trade_reads(result, done.record, self._books).items()}
             evidence |= proof
         kinds = None
         if self._labels is not None:

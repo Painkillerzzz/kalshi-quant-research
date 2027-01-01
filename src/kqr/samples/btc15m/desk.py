@@ -29,7 +29,7 @@ from kqr.research.experiment import Experiment
 from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol, Setup
 from kqr.research.registry import Registry
-from kqr.samples.btc15m.slices import PAYS_E4, REMAINING_S, SERIES
+from kqr.samples.btc15m.slices import PAYS_E4, REMAINING_S, SERIES, contract_at
 from kqr.samples.btc15m.synthetic import ENVIRONMENT, World
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
@@ -161,7 +161,7 @@ class Desk:
         self._contracts, self._cache = w.contracts(), {}
 
     def _rules(self, ticker: str, at_ns: int) -> MarketRules | None:
-        a = self._contracts.contract_as_of(ENVIRONMENT, ticker, at_ns, max_age_ns=None)
+        a = contract_at(self._contracts, ENVIRONMENT, ticker, at_ns, exploratory=False)
         if not a.ok:
             return None
         d = a.value.definition
