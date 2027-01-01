@@ -10,7 +10,7 @@ from kqr.data.view import build, build_slice
 from kqr.nba.__main__ import main
 from kqr.nba.dataset import EXTRACTORS, KINDS, PARTITION_NS, Schedule, manifest, sources, universe
 from kqr.nba.fixtures import EntryPolicy
-from kqr.nba.synthetic import HOUR, MIN, T0, Pages, event, milestone, pair_markets
+from kqr.nba.synthetic import HOUR, MIN, T0, URL, Pages, event, milestone, pair_markets
 
 D1, D2 = date(2030, 1, 4), date(2030, 1, 5)
 NOON, FIVE, LATE = T0 + 5 * HOUR, T0 + 10 * HOUR, T0 + 11 * HOUR + 30 * MIN  # 东部 12:00、17:00、18:30
@@ -160,6 +160,17 @@ def test_任一输入改变即是新快照而次序不影响():
     assert snapshot([WORLD.rows[0] | {"raw_ref": "other"}, *WORLD.rows[1:]]) != base
     assert snapshot(WORLD.rows, catalog=WORLD.catalog(approvals=())) != base
     assert snapshot(WORLD.rows, listed=ROWS["game"][:-1]) != base
+
+
+@pytest.mark.parametrize("task", EXTRACTORS)
+def test_条款失效写进清单与全集(tmp_path, task):
+    """17:00 前取到不可用的条款，其余页面照常。"""
+    p = world().add(FIVE - 1, "contract_terms_rejected", url=URL, blob_sha256="1" * 64, reason="不是 PDF")
+    made, base = save(tmp_path / "d", task, p), save(tmp_path / "base", task)
+    assert made.snapshot_id != base.snapshot_id
+    got = {(r.sample.decision_time_ns, r.selected) for r in Dataset(tmp_path / "d").universe()}
+    assert (NOON, True) in got and not any(selected and at > NOON for at, selected in got)
+    assert any(r.selected and r.sample.decision_time_ns == FIVE for r in ROWS[task])
 
 
 def test_钟点或界限改变即是另一套样本():

@@ -17,7 +17,7 @@ from kqr.data.manifest import Coverage, License, Manifest, Source
 from kqr.data.types import DecisionView, FeatureSet, FeatureSpec, Sample, Sequence, SequenceSpec, Step, UniverseRow, Value
 from kqr.data.view import merged, stamp_of
 from kqr.models.interface import MarketTerms
-from kqr.nba.fixtures import EASTERN, NS, SERIES, EntryPolicy, NbaCatalog, eastern_day, event_day
+from kqr.nba.fixtures import EASTERN, NS, RECORD_KINDS, SERIES, EntryPolicy, NbaCatalog, eastern_day, event_day
 from kqr.nba.forecasts import home_top
 
 KINDS = ("fixture", "listing", "past", "quote")  # 事实类别，也是许可登记里的来源名称
@@ -184,8 +184,8 @@ def sources(catalog: NbaCatalog) -> dict:
 
 
 def relevant(rows: Iterable[dict]) -> list[dict]:
-    """目录只读这两类记录，清单也只对它们取摘要。"""
-    return [r for r in rows if r["kind"] in ("rest_page", "contract_terms")]
+    """清单只对目录所读的记录取摘要。"""
+    return [r for r in rows if r["kind"] in RECORD_KINDS]
 
 
 def manifest(rows: list[dict], catalog: NbaCatalog, listed: tuple[UniverseRow, ...], task: str, *, commit: str, licenses: Mapping[str, License]) -> Manifest:
