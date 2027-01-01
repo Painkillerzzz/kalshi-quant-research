@@ -26,7 +26,7 @@ from kqr.models.interface import Feature, MarketTerms, ModelCard, Prediction, Pr
 
 ENVIRONMENTS = ("prod", "demo", "paper", "synthetic")
 SAMPLE_SCHEMA = "sample/1"
-EXPLORATION_ONLY = "exploration_only"  # 质量标记：时间证据齐全，但依据尚未核准，含它的切片只能是探索切片
+EXPLORATION_ONLY = "exploration_only"  # 质量标记：时间证据齐全，但依据尚未核准，或经探索查询得来；含它的切片只能是探索切片
 # 可见性查询的六种之外，各项含义见 docs/data-access.md 第 4 节
 MISSING = (
     *REASONS, "no_level", "halted", "not_open", "closed", "not_started", "strike_pending", "window_unproven", "insufficient_history", "not_collected", "not_applicable",

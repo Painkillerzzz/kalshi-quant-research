@@ -30,6 +30,7 @@ PAYS_E4 = {"yes": 10_000, "no": 0}  # YES 每张所得，标签与回放共用
 LENGTH_S = 900
 CLOCK_SLACK_S = 5  # 容许本地时钟慢于交易所的秒数。逐笔的收到时刻早于成交时刻超过它，覆盖证明作废
 SOURCES = ("book", "contract", "index", "trade")
+QUERIES = ("contract_as_of", "explore_as_of")  # 正式、探索两种合约查询，写进样本与标签的清单
 
 
 def contract_at(contracts: ContractQuery, environment: str, ticker: str, at_ns: int, *, exploratory: bool, max_age_ns: int | None = None, min_tier: str = "V2") -> Answer:
@@ -283,7 +284,8 @@ def feature_set(s: Spec, *, exploratory: bool = False) -> FeatureSet:
 
 
 def _mapping(status: str, seen: Stamp) -> Value:
-    return Value("mapping_status", status, None, seen, quality_flags=() if status == "mapped" else (EXPLORATION_ONLY,))
+    """经探索查询得来的一律带标记，已核准的也一样：漏传探索标志时，写不成正式切片。"""
+    return Value("mapping_status", status, None, seen, quality_flags=(EXPLORATION_ONLY,))
 
 
 @dataclass(frozen=True)
@@ -482,15 +484,31 @@ def audit_summary(pieces: Iterable[Piece], facts: Iterable[Fact], spec: Spec = S
     return {k: dict(v) for k, v in out.items()}
 
 
-def mappings(d: Dataset) -> dict[Sample, str]:
-    """入选样本的规则映射状态。正式样本没有这一列，因为它们只来自已核准的映射。"""
-    columns = ("mapping_status",) if "mapping_status" in {f.name for f in d.features.features} else ()
-    return {p.sample: next((v.value for v in p.values if v.name == "mapping_status"), "mapped") for p in d.slices(columns=columns)}
+def _query(stated: str, what: str) -> bool:
+    if stated not in QUERIES:
+        raise ValueError(f"{what}写的合约查询方式不认识: {stated}")
+    return stated == QUERIES[True]
+
+
+def mode(d: Dataset) -> tuple[bool, dict[Sample, str]]:
+    """这份样本是否经探索查询得来，以及入选样本的规则映射状态。
+
+    探索与否取自构建清单，特征清单与每份切片的探索标志须与之一致，任一方向矛盾都报错。状态只用于分层，不用来推断探索与否：
+    探索查询也可以全部已核准，或只有被排除的行待核准。正式样本没有状态一列，它们只来自已核准的映射。
+    """
+    explored = _query(d.manifest["manifest"]["config"].get("contracts", QUERIES[False]), "样本清单")
+    column = "mapping_status"
+    if explored != (column in {f.name for f in d.features.features}):
+        raise ValueError("样本清单的合约查询方式与特征清单不一致")
+    pieces = list(d.slices(columns=(column,) if explored else ()))
+    if bad := [p.sample.sample_id for p in pieces if p.exploratory != explored]:
+        raise ValueError(f"{len(bad)} 份切片的探索标志与样本清单不一致，例如 {bad[0]}")
+    return explored, {p.sample: next((v.value for v in p.values if v.name == column), "mapped") for p in pieces}
 
 
 def mapping_counts(d: Dataset) -> dict[str, dict[str, int]]:
-    """按映射状态计入选样本与合约。同一份合约前后状态不同的，各计一次。"""
-    seen = mappings(d)
+    """按映射状态计入选样本与合约。同一份合约前后状态不同的，各计一次。分母是入选样本，共同评分数另见对照报告。"""
+    _, seen = mode(d)
     return {"contracts": dict(sorted(Counter(m for m, _ in {(m, s.entity) for s, m in seen.items()}).items())), "samples": dict(sorted(Counter(seen.values()).items()))}
 
 

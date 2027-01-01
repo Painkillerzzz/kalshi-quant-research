@@ -1,6 +1,7 @@
 """规则映射仍为待核准时：样本、报告与预测带着映射状态走，进不了正式入口。全部为合成数据。"""
 
 import json
+import shutil
 from dataclasses import replace
 
 import pyarrow.parquet as pq
@@ -10,15 +11,17 @@ from kqr.catalog.contracts import ContractTable
 from kqr.catalog.mappings import APPROVALS
 from kqr.catalog.rules import template
 from kqr.core.canonical import loads
-from kqr.data.store import Dataset
+from kqr.data.store import Dataset, write
 from kqr.data.types import EXPLORATION_ONLY
-from kqr.data.vault import Vault
+from kqr.data.types import text_sha256
+from kqr.data.vault import Vault, write_labels
 from kqr.data.view import build
 from kqr.research.devset import freeze
 from kqr.research.registry import Registry
 from kqr.samples.btc15m import develop, synthetic
 from kqr.samples.btc15m import slices as x
 from kqr.samples.btc15m.__main__ import main, make
+from kqr.samples.btc15m.labels import settled, write_settled
 
 ENV = synthetic.ENVIRONMENT
 KINDS = ("normal", "strike_late", "closed_early")
@@ -95,7 +98,9 @@ def test_approved_mappings_seen_through_exploration_say_mapped():
     extractor = x.Btc15m(exploratory=True)
     inputs = x.sources(FORMAL.contracts(), synthetic.Books(FORMAL.books, FORMAL.trades), None, FORMAL.ticks, ENV, exploratory=True)
     got = list(build(rows, lambda: (extractor, inputs), "snap", exploratory=True))
-    assert {(mapping(p).value, mapping(p).quality_flags) for p in got} == {("mapped", ())}
+    assert {(mapping(p).value, mapping(p).quality_flags) for p in got} == {("mapped", (EXPLORATION_ONLY,))}
+    with pytest.raises(ValueError, match="只能用于探索"):  # 漏传探索标志，已核准的也写不成正式切片
+        list(build(rows, lambda: (extractor, inputs), "snap"))
 
 
 def test_labels_are_read_the_same_way():
@@ -119,11 +124,139 @@ def test_reports_and_predictions_carry_the_status_and_no_execution_is_simulated(
     assert main(["compare", "--root", str(trial), "--out", str(tmp_path / "out")]) in (0, 3)
     own = tmp_path / "out" / "scorer"
     report = json.loads((own / "report.json").read_text())
-    assert report["exploratory"] is True and report["mapping_status"] == {"proposed": 196} and "待核准" in report["note"]
+    assert report["exploratory"] is True and report["mapping_status"] == {"proposed": 196} and "探索查询" in report["note"]
+    assert report["mapping_status_scored"] == {"proposed": report["universe"]["common_scored"]}
     assert set(pq.read_table(own / "predictions.parquet")["mapping_status"].to_pylist()) == {"proposed"}
     assert not (own / "execution.json").exists()
     manifests = [json.loads(p.read_text()) for p in (tmp_path / "out").rglob("devset-manifest.json")]
     assert manifests and all(m["exploratory"] is True for m in manifests)
+
+
+def small(path, **kw):
+    make(path, quarters=1, days=14, **{"scenarios": ("closed_early",)} | kw)
+    return path
+
+
+@pytest.fixture(scope="module")
+def formal(tmp_path_factory):
+    return small(tmp_path_factory.mktemp("formal") / "data")
+
+
+@pytest.fixture(scope="module")
+def plain(formal, tmp_path_factory):
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+        out = tmp_path_factory.mktemp("plain") / "out"
+        return out, develop.run(formal, out)
+
+
+@pytest.mark.parametrize(("kw", "statuses"), [
+    ({"explore": True}, {"mapped"}),
+    ({"withdrawn_s": 45, "explore": True}, {"mapped"}),  # 提早收盘之后才退回待核准：只有被排除的行遇上
+    ({"withdrawn_s": 400, "explore": True}, {"mapped", "proposed"}),
+])  # fmt: skip
+def test_exploration_stays_exploration_whatever_the_rows_say(plain, tmp_path, monkeypatch, kw, statuses):
+    """BTC-180-01：全部已核准、只有被排除的行待核准、同一合约中途变更，都按探索登记，只做概率实验。概率与正式路径相同。"""
+    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+    w = synthetic.world(1, days=14, scenarios=("closed_early",), **kw)
+    data = small(tmp_path / "data", **kw)
+    rows = list(Dataset(data / "dataset").universe())
+    assert {r.excluded for r in rows} == {None, "closed_early"}
+    if kw.get("withdrawn_s") == 45:
+        late = [r for r in rows if not r.selected]
+        assert late and {w.contracts().explore_as_of(ENV, r.tickers[0], r.sample.decision_time_ns, max_age_ns=None).value.mapping_status for r in late} == {"proposed"}
+    report = develop.run(data, tmp_path / "out", world=w)
+    assert report["exploratory"] is True and set(report["mapping_status"]) == statuses and not (tmp_path / "out/scorer/execution.json").exists()
+    with Registry(tmp_path / "out/scorer/registry.sqlite", sealed=tmp_path / "out/scorer/sealed") as registry:
+        assert registry.multiplicity("SYN-BTC15M") == 1  # 只有概率实验的一种配置
+    assert sum(report["mapping_status_scored"].values()) == report["universe"]["common_scored"] > 0 and set(report["mapping_status_scored"]) == statuses
+    bare, was = plain
+    assert was["exploratory"] is False and was["mapping_status"] == {"mapped": sum(report["mapping_status"].values())}
+    answers = lambda p: [(r["sample_id"], r["model"], r["p_yes"], r["abstained"]) for r in pq.read_table(p / "scorer/predictions.parquet").to_pylist()]  # noqa: E731
+    assert answers(tmp_path / "out") == answers(bare)
+
+
+def edited(data, out, change):
+    """改写样本清单并重算摘要，内容文件不动。"""
+    shutil.copytree(data, out)
+    path = out / "dataset/manifest.json"
+    m = json.loads(path.read_text())
+    change(m["manifest"]["config"])
+    path.write_text(json.dumps(m | {"dataset_sha256": text_sha256({k: v for k, v in m.items() if k != "dataset_sha256"})}))
+    return out
+
+
+@pytest.mark.parametrize("how", ["formal_manifest", "explored_manifest", "unknown_query", "formal_features_explored_slices"])
+def test_a_manifest_that_contradicts_its_slices_is_refused_before_anything_is_written(trial, formal, tmp_path, how):
+    if how == "formal_manifest":
+        data = edited(trial, tmp_path / "data", lambda c: c.pop("contracts"))
+    elif how == "explored_manifest":
+        data = edited(formal, tmp_path / "data", lambda c: c.update(contracts="explore_as_of"))
+    elif how == "unknown_query":
+        data = edited(formal, tmp_path / "data", lambda c: c.update(contracts="latest"))
+    else:
+        w, data = synthetic.world(1, days=14, scenarios=("closed_early",)), tmp_path / "data"
+        rows, m = x.universe(ENV, w.plan, w.contracts()), synthetic.manifest(w, seed=1, commit="A")
+        write(data / "dataset", m, x.Btc15m().features, rows, build(rows, w.open, m.snapshot_id, exploratory=True))
+        shutil.copytree(formal / "labels", data / "labels")
+    with pytest.raises(ValueError, match="不一致|不认识"):
+        develop.run(data, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_labels_of_another_query_or_sample_are_refused(formal, tmp_path, monkeypatch):
+    """BTC-180-02：决策时已核准、结果可知时条款退回待核准。正式路径生成不了标签，换入探索的标签目录也不收；配套的正常结算照常通过。"""
+    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
+    w = synthetic.world(1, days=14, scenarios=("closed_early",), withdrawn_s=0)
+    rows = x.universe(ENV, w.plan, w.contracts())
+    assert any(r.selected for r in rows)
+    with pytest.raises(ValueError, match="needs_mapping"):
+        x.label_rows(ENV, w.plan, w.contracts(), w.results)
+    given = x.label_rows(ENV, w.plan, w.contracts(), w.results, exploratory=True)
+    plain = synthetic.world(1, days=14, scenarios=("closed_early",))
+    assert given == x.label_rows(ENV, plan := plain.plan, plain.contracts(), plain.results) and plan == w.plan  # 标签行本身看不出差别
+    d = Dataset(formal / "dataset")
+
+    def swapped(name, write):
+        shutil.copytree(formal / "dataset", tmp_path / name / "dataset")
+        write(tmp_path / name / "labels")
+        return tmp_path / name
+
+    bad = {
+        "explored": (lambda p: write_settled(p, d.snapshot_id, given, w.contracts(), exploratory=True), "合约查询方式"),
+        "other": (lambda p: write_settled(p, "other", given, plain.contracts()), "所属样本"),
+        "bare": (lambda p: write_labels(p, given), "来源说明"),
+    }
+    for name, (write, why) in bad.items():
+        with pytest.raises(ValueError, match=why):
+            develop.run(swapped(name, write), tmp_path / f"{name}-out")
+        assert not (tmp_path / f"{name}-out").exists()
+
+    def table_only(p):
+        shutil.copytree(formal / "labels", p)
+        write_labels(p.with_name("new"), given[1:])
+        shutil.copy(p.with_name("new") / "labels.parquet", p / "labels.parquet")
+
+    def relaxed(p):  # 来源说明写成正式，但依据并未核准
+        write_settled(p, d.snapshot_id, given, w.contracts(), exploratory=True)
+        source = json.loads((p / "source.json").read_text())
+        (p / "source.json").write_text(json.dumps(source | {"contracts": "contract_as_of"}))
+
+    for name, write, why in (("table", table_only, "内容摘要"), ("relaxed", relaxed, "尚未核准")):
+        with pytest.raises(ValueError, match=why):
+            settled(swapped(name, write) / "labels", d)
+    good = swapped("good", lambda p: write_settled(p, d.snapshot_id, given, plain.contracts()))
+    assert develop.run(good, tmp_path / "good-out")["exploratory"] is False
+
+
+def test_a_later_correction_never_changes_what_was_known_before(formal, tmp_path):
+    w, d = synthetic.world(1, days=14, scenarios=("closed_early",)), Dataset(formal / "dataset")
+    rows = x.label_rows(ENV, w.plan, w.contracts(), w.results)
+    other = {"yes": "no", "no": "yes"}[rows[0].result]
+    fixed = replace(rows[0], revision=1, result=other, yes_value_e4=x.PAYS_E4[other], evidence_ids=("later",), available_at_ns=rows[0].available_at_ns + 10**12)
+    write_settled(tmp_path / "labels", d.snapshot_id, [*rows, fixed], w.contracts())
+    vault, one = settled(tmp_path / "labels", d), next(r.sample.sample_id for r in d.universe() if r.tickers == (rows[0].ticker,))
+    assert [vault.labels((one,), t)[one][0].result for t in (fixed.available_at_ns - 1, fixed.available_at_ns)] == [rows[0].result, other]
 
 
 def test_a_formal_experiment_refuses_proposed_samples(trial, tmp_path):

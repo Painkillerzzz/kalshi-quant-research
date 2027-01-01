@@ -32,11 +32,13 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 
 ## 规则映射待核准时
 
-该系列的映射目前为 `proposed`，正式查询一律返回 `needs_mapping`，样本全部放弃但留在分母。要先看数据是否可用，可另走探索：`universe`、`sources`、`Btc15m`、`label_rows` 与 `build` 都传 `exploratory=True`，合约改问 `explore_as_of`。合成环境用 `build --proposed` 试跑。
+该系列的映射目前为 `proposed`，正式查询一律返回 `needs_mapping`，样本全部放弃但留在分母。要先看数据是否可用，可另走探索：`universe`、`sources`、`Btc15m`、`label_rows`、`write_settled` 与 `build` 都传 `exploratory=True`，合约改问 `explore_as_of`。合成环境用 `build --proposed` 试跑。
 
 - 每个样本多一列 `mapping_status`（`mapped` 或 `proposed`），取决策时的状态，不用后来的覆盖先前的。这一列只标明用途，不应作为模型输入。
-- `proposed` 的样本带质量标记 `exploration_only`，只能写成探索切片；写成正式切片、登记进正式实验都会报错。探索样本的特征版本不同，按正式版本登记的模型不收。
-- `coverage.json`、`report.json` 与 `predictions.parquet` 都写明映射状态；`coverage.json` 另按合约计数，这些数不得计入正式可比样本。
+- 是否探索取自样本清单的 `contracts`（`explore_as_of`；没有这一项即正式的 `contract_as_of`），特征清单与每份切片的探索标志须与之一致，任一方向矛盾都在写出任何目录之前报错。状态只用于分层：探索查询也可以全部已核准，或只有被排除的行待核准，仍按探索登记。
+- 经探索查询得来的样本，已核准的也带质量标记 `exploration_only`，只能写成探索切片；写成正式切片、登记进正式实验都会报错。探索样本的特征版本不同，按正式版本登记的模型不收。
+- `coverage.json`、`report.json` 与 `predictions.parquet` 都写明映射状态；`coverage.json` 另按合约计数，这些数不得计入正式可比样本。`mapping_status` 的分母是入选样本，共同评分的样本另列为 `report.json` 的 `mapping_status_scored`。
+- 标签行看不出当时的映射是否已核准，所以标签目录另附 `source.json`：所属样本的快照、合约查询方式、标签表摘要，以及每条标签在结果可知时依据的条款版本与映射状态。对照前逐项核对，单独换掉标签目录或其中的表都不收；正式样本只收依据已核准映射的标签。它防误用与混用，不是签名，能同时改写两者的人仍可伪造。用 `kqr.samples.btc15m.labels` 的 `write_settled` 与 `settled` 读写。
 - 探索样本的对照登记为探索实验，只比较概率，不回放成交。
 
 

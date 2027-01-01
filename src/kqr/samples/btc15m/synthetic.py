@@ -54,13 +54,15 @@ class World:
     results: tuple[OfficialResult, ...]
     scenarios: dict[int, str]  # 收盘时刻 → 异常种类
     mapping: str = "mapped"  # 规则映射的登记状态；proposed 时只能走探索
+    explore: bool = False  # 映射已核准时也按探索查询
+    withdrawn_s: int | None = None  # 距计划收盘还有这么多秒起，条款修订，映射退回待核准
 
     @property
     def exploratory(self) -> bool:
-        return self.mapping != "mapped"
+        return self.explore or self.mapping != "mapped"
 
     def contracts(self) -> "Contracts":
-        return Contracts(self.definitions, self.mapping)
+        return Contracts(self.definitions, self.mapping, self.withdrawn_s)
 
     def open(self, spec: Spec = Spec()):
         """供 kqr.data.view.build 使用。"""
@@ -70,18 +72,22 @@ class World:
 class Contracts:
     """两种查询的约定与 kqr.catalog.contracts.ContractTable 相同。"""
 
-    def __init__(self, facts, mapping: str = "mapped"):
+    def __init__(self, facts, mapping: str = "mapped", withdrawn_s: int | None = None):
         if mapping not in ("mapped", "proposed"):
             raise ValueError(f"不认识的映射状态: {mapping}")
-        self._table, self._mapping = FactTable(facts), mapping
+        self._table, self._mapping, self._withdrawn_s = FactTable(facts), mapping, withdrawn_s
+
+    def _status(self, ticker: str, at_ns: int) -> str:
+        gone = self._withdrawn_s is not None and at_ns >= (int(ticker.removeprefix(f"{SERIES}-SYN")) - self._withdrawn_s) * SECOND
+        return "proposed" if gone else self._mapping
 
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
         a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
-        return replace(a, value=None, reason="needs_mapping") if a.ok and self._mapping != "mapped" else a
+        return replace(a, value=None, reason="needs_mapping") if a.ok and self._status(ticker, decision_time_ns) != "mapped" else a
 
     def explore_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
         a = self._table.as_of((environment, "contract", ticker), decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
-        return replace(a, value=ExploratoryContract(**{f.name: getattr(a.value, f.name) for f in fields(a.value)}, mapping_status=self._mapping)) if a.ok else a
+        return replace(a, value=ExploratoryContract(**{f.name: getattr(a.value, f.name) for f in fields(a.value)}, mapping_status=self._status(ticker, decision_time_ns))) if a.ok else a
 
 
 class Books:
@@ -98,7 +104,7 @@ class Books:
         return tuple(x for x in self._trades if x.market == market and (since_ns or 0) <= x.available_at_ns <= decision_time_ns)
 
 
-def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS, start_s: int = START_S, mapping: str = "mapped") -> World:
+def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention = DEFAULT, *, days: int = 1, sigma: float = 2e-5, scenarios: tuple[str, ...] = SCENARIOS, start_s: int = START_S, mapping: str = "mapped", explore: bool = False, withdrawn_s: int | None = None) -> World:
     """scenarios 依次循环取用；只取 normal 时没有任何异常，可核对校准。
 
     每天自 start_s 起连续 quarters 个刻钟，共 days 天，各天互相独立。一天至多 90 个，相邻两天的历史窗口才不会重叠。"""
@@ -106,7 +112,7 @@ def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention 
         raise ValueError("每天的刻钟数须在 1 与 90 之间，天数须为正")
     parts = [_day(random.Random(f"{seed}/{d}") if d else random.Random(seed), start_s // LENGTH_S * LENGTH_S + d * 86_400, quarters, convention, sigma * (1 + d % 3), scenarios) for d in range(days)]
     join = lambda name: tuple(x for p in parts for x in getattr(p, name))  # noqa: E731
-    return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()}, mapping)
+    return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()}, mapping, explore, withdrawn_s)
 
 
 def opened(params: dict):

@@ -20,9 +20,9 @@ from uuid import uuid4
 
 from kqr.data.report import coverage
 from kqr.data.store import Dataset, publish, write
-from kqr.data.vault import write_labels
 from kqr.data.view import build
 from kqr.samples.btc15m import develop, synthetic
+from kqr.samples.btc15m.labels import write_settled
 from kqr.samples.btc15m.slices import Btc15m, audit_summary, index_facts, label_rows, mapping_counts, universe
 
 WORLD = "synthetic.json"
@@ -69,7 +69,7 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
     tmp.mkdir(parents=True)
     try:
         write(tmp / "dataset", m, Btc15m(exploratory=w.exploratory).features, rows, build(rows, partial(synthetic.opened, params), m.snapshot_id, exploratory=w.exploratory, jobs=jobs))
-        write_labels(tmp / "labels", labels)
+        write_settled(tmp / "labels", m.snapshot_id, labels, w.contracts(), exploratory=w.exploratory)
         d = Dataset(tmp / "dataset")
         report = coverage(d) | {"index_seconds_after_the_fact": audit_summary(d.slices(columns=()), index_facts(w.ticks, synthetic.ENVIRONMENT)), "mapping_status": mapping_counts(d)}
         (tmp / "coverage.json").write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

@@ -31,11 +31,12 @@ from kqr.research.experiment import Experiment
 from kqr.research.registry import Registry
 from kqr.research.splits import folds
 from kqr.samples.btc15m import desk, synthetic
-from kqr.samples.btc15m.slices import LENGTH_S, REMAINING_S, SERIES, contract_at, label_rows, mappings
+from kqr.samples.btc15m.labels import settled as settled_labels
+from kqr.samples.btc15m.slices import LENGTH_S, REMAINING_S, SERIES, contract_at, label_rows, mode
 from kqr.samples.btc15m.synthetic import World
 
 DAY = 86_400 * SECOND
-PARAMS = {"vol_window_s": "300", "history_s": "480", "block_s": "10", "paths": "400"}
+PARAMS = {"vol_window_s": "300", "vol_step_s": "1", "history_s": "480", "block_s": "10", "paths": "400"}
 MID, WALK = "market_mid", "random_walk"
 MODELS = (MODEL, WALK, MID)
 ANSWERS = {
@@ -62,7 +63,8 @@ def samples(d: Dataset) -> list[Sample]:
 
 def indexed(params: Mapping[str, str], seed: int, convention: Convention) -> tuple[RandomWalk, PathSimulation]:
     p = {k: int(v) for k, v in params.items()}
-    return RandomWalk(p["vol_window_s"], convention=convention), PathSimulation(p["vol_window_s"], p["history_s"], p["block_s"], p["paths"], seed=seed, convention=convention)
+    w, step = p["vol_window_s"], p["vol_step_s"]
+    return RandomWalk(w, step, convention=convention), PathSimulation(w, p["history_s"], p["block_s"], p["paths"], step, seed=seed, convention=convention)
 
 
 def check_lookback(models: Iterable[RandomWalk | PathSimulation], steps: int) -> None:
@@ -76,7 +78,7 @@ def launcher(convention: Convention, record: list[dict], fitted: dict[int, dict]
 
     def launch(job: Job) -> Answers:
         cut, (walk, paths) = job.fold.fit_time_ns, indexed(job.params, job.seed, convention)
-        strata = _cuts([x.request for x in job.training.values()], walk.vol_window_s)
+        strata = _cuts([x.request for x in job.training.values()], walk.vol_window_s, walk.vol_step_s)
         # 切片已按最后证明连续的时刻判过盘口龄期，不再按最后变动时刻重判：安静的盘口仍然有效
         models = {MODEL: IndexProbability(paths, cut, volatility_cuts=strata), WALK: IndexProbability(walk, cut, volatility_cuts=strata), MID: MidProbability(MarketMid(LENGTH_S * SECOND), cut)}
         fitted[job.fold.index] = models
@@ -96,7 +98,7 @@ def launcher(convention: Convention, record: list[dict], fitted: dict[int, dict]
     return launch
 
 
-def _cuts(requests: Sequence[PredictionRequest], window_s: int) -> tuple[float, ...]:
+def _cuts(requests: Sequence[PredictionRequest], window_s: int, step_s: int) -> tuple[float, ...]:
     """训练段波动率的三分位。每份合约只取最早的时刻，免得同一份重复计数。"""
     known = []
     for q in requests:
@@ -104,7 +106,7 @@ def _cuts(requests: Sequence[PredictionRequest], window_s: int) -> tuple[float, 
             continue
         values = {int(f.name[len(PREFIX):]): f.value for f in q.features if f.name.startswith(PREFIX) and f.value is not None}
         try:
-            known.append(realised_variance(values, max(values, default=0), window_s, 1)[0] ** 0.5)
+            known.append(realised_variance(values, max(values, default=0), window_s, step_s)[0] ** 0.5)
         except Missing:
             continue
     known.sort()
@@ -182,6 +184,16 @@ def settlements(dev: DevSet, vault: Vault, universe: Sequence[Sample], world: Wo
             status = "not_opened" if not opened else "unsettled" if r is None else "settled_in_replay" if r.available_at_ns < end else "settled_after_replay"
             kept = {k: getattr(r, k, None) for k in ("result", "yes_value_e4", "final_value_raw", "settled_at_ns", "available_at_ns", "tier", "revision", "observation")}
             out.append({"fold": f.index, "ticker": ticker, "status": status, "closed_at_ns": closed[ticker], "definition_id": known.evidence_id, "evidence_ids": list(r.evidence_ids) if r else [], **kept})
+    return out
+
+
+def scored_status(dev: DevSet, vault: Vault, record: Sequence[dict], status: Mapping[str, str], expected: int) -> dict[str, int]:
+    """共同评分的样本按映射状态计数：各模型都给出概率，且盲测段开始之前已有结果。合计须与报告的共同评分数相同。"""
+    given = Counter(r["sample_id"] for r in record if r["p_yes"] is not None)
+    done = vault.scorer(min(low for low, _ in dev.opening.sealed) - 1, exploratory=dev.experiment.scope.exploratory)(i for i, n in given.items() if n == len({r["model"] for r in record}))
+    out = dict(sorted(Counter(status[i] for i in done).items()))
+    if sum(out.values()) != expected:
+        raise ValueError(f"按映射状态计的共同评分合计 {sum(out.values())}，报告为 {expected}")
     return out
 
 
@@ -265,8 +277,8 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
     check_lookback(indexed(PARAMS, seed, convention), next(q.max_steps for q in d.features.sequences if q.name == "index_path"))
     first, last = manifest["start_ns"] + LENGTH_S * SECOND, manifest["end_ns"]
     plan = split(first, (last - first) // DAY + 1)
-    status = {s.sample_id: m for s, m in mappings(d).items()}
-    explored = any(x != "mapped" for x in status.values())  # 映射待核准的样本只比较概率，登记为探索实验，不回放成交
+    explored, seen = mode(d)  # 经探索查询得来的样本只比较概率，登记为探索实验，不回放成交
+    status, vault = {s.sample_id: m for s, m in seen.items()}, settled_labels(root / "labels", d)
     world = None if explored else world
     experiment, trading = synthetic_experiment(plan, seed, exploratory=explored), desk.experiment(plan, seed)
     commit, built = code_version(), manifest["commit"]  # 运行版本与样本的构建版本分开记录
@@ -281,7 +293,6 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
         registry.register(experiment)
         if not explored:
             registry.register(trading)  # 须先于导出开发集：导出之后不能再登记盲测段与之重叠的实验
-        vault = Vault(root / "labels", d.universe())
         dev = freeze(registry, experiment.experiment_id, universe, vault)
         settled = settlements(dev, vault, universe, world) if world is not None else None  # 矛盾时到此为止，不留下任何结果
         archive(dev, own / "devset", code_commit=commit)
@@ -302,6 +313,6 @@ def run(root: Path, out: Path, *, seed: int = 1, world: World | None = None) -> 
         r["mapping_status"] = status[r["sample_id"]]
     record.sort(key=lambda r: (r["fold"], r["model"], r["sample_id"]))
     pq.write_table(pa.Table.from_pylist(record, pa.schema([pa.field(k, v) for k, v in ANSWERS.items()])), own / "predictions.parquet", compression="zstd")
-    report |= {"dataset_commit": built, "devset_report_sha256": sha256(original), "snapshot_id": d.snapshot_id, "dataset_sha256": d.manifest["dataset_sha256"], "predictions_sha256": sha256((own / "predictions.parquet").read_bytes()), "mapping_status": dict(sorted(Counter(status.values()).items())), "note": "合成数据只核对实现，差异不代表市场" + ("。规则映射待核准，只供探索与诊断，没有回放成交" if explored else "")}
+    report |= {"dataset_commit": built, "devset_report_sha256": sha256(original), "snapshot_id": d.snapshot_id, "dataset_sha256": d.manifest["dataset_sha256"], "predictions_sha256": sha256((own / "predictions.parquet").read_bytes()), "mapping_status": dict(sorted(Counter(status.values()).items())), "mapping_status_scored": scored_status(dev, vault, record, status, report["universe"].get("common_scored", 0)), "note": "合成数据只核对实现，差异不代表市场" + ("。合约经探索查询得来，规则映射可能尚未核准，只供探索与诊断，没有回放成交" if explored else "")}
     (own / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return report

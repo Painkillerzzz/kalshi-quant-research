@@ -25,6 +25,7 @@ from kqr.research.devset import freeze
 from kqr.research.registry import Registry
 from kqr.samples.btc15m import desk, develop, synthetic
 from kqr.samples.btc15m.__main__ import main, make
+from kqr.samples.btc15m.labels import write_settled
 from kqr.samples.btc15m.slices import label_rows
 
 WORLD = {"days": 14, "quarters": 4, "scenarios": ("normal", "unsettled", "strike_late", "unobserved")}
@@ -202,7 +203,8 @@ def first_test(root):
 def relabelled(root, out, w, change):
     """同一份样本，标签换成 change 改过的结算。"""
     shutil.copytree(root / "data/dataset", out / "data/dataset")
-    write_labels(out / "data/labels", label_rows("synthetic", w.plan, w.contracts(), [x for r in w.results if (x := change(r))]))
+    rows = label_rows("synthetic", w.plan, w.contracts(), [x for r in w.results if (x := change(r))])
+    write_settled(out / "data/labels", Dataset(out / "data/dataset").snapshot_id, rows, w.contracts())
     return out / "data"
 
 

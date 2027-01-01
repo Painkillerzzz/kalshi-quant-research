@@ -23,6 +23,7 @@ from kqr.research.registry import Registry
 from kqr.research.splits import folds
 from kqr.samples.btc15m import develop, synthetic
 from kqr.samples.btc15m.__main__ import main, make
+from kqr.samples.btc15m.labels import write_settled
 from kqr.samples.btc15m.slices import Spec, label_rows
 
 KINDS = ("normal", "strike_late", "unobserved", "closed_early", "unsettled", "index_gap_in_window", "book_break")
@@ -118,7 +119,7 @@ def test_predictions_do_not_change_when_outcomes_change(root, done, tmp_path, mo
     _, w = root
     flipped = replace(w, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) for r in w.results))
     shutil.copytree(root[0] / "dataset", tmp_path / "data/dataset")
-    write_labels(tmp_path / "data/labels", label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results))
+    write_settled(tmp_path / "data/labels", Dataset(root[0] / "dataset").snapshot_id, label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results), flipped.contracts())
     report = develop.run(tmp_path / "data", tmp_path / "out")
     assert report["predictions_sha256"] == done[1]["predictions_sha256"]
     assert report["models"]["random_walk"]["log_loss"] != done[1]["models"]["random_walk"]["log_loss"]
@@ -189,9 +190,9 @@ def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_pa
 
 def test_strata_come_from_training_samples_only(root):
     requests = [s.request for s in samples(root[0]) if s.request]
-    cuts = develop._cuts(requests, 300)
+    cuts = develop._cuts(requests, 300, 1)
     assert len(cuts) == 2 and cuts[0] < cuts[1]
-    assert develop._cuts(requests[:0], 300) == ()
+    assert develop._cuts(requests[:0], 300, 1) == ()
     answer = IndexProbability(RandomWalk(300), 0, volatility_cuts=cuts).predict(next(q for q in requests if q.decision_time_ns))
     assert isinstance(answer, Prediction) and answer.strata["volatility"] in ("v0", "v1", "v2")
 
@@ -221,6 +222,35 @@ def test_every_configuration_in_the_design_fits_the_stored_index(window, step, h
     """取值与 research/experiments/btc15m.md 的参数网格相同。最新秒值恰晚到上限时，窗口起点仍在 600 步之内。"""
     models = RandomWalk(window, vol_step_s=step), PathSimulation(window, history, block, 4000, seed=1, vol_step_s=step)
     develop.check_lookback(models, Spec().index_steps)
+    need = max(m.lookback_s for m in models)
+    develop.check_lookback(models, need + 1)  # 两端都要：窗口 n 个收益须有 n + 1 个秒值
+    with pytest.raises(ValueError, match=f"{need} 秒"):
+        develop.check_lookback(models, need)
+
+
+def launched(root, **params):
+    """经实际启动路径拟合一轮：(各模型, 随机游走的概率)。训练与待答样本固定，只换参数。"""
+    asked = {s.sample_id: s.request for s in samples(root[0]) if s.request and scene(root, s.group_id) == "normal"}
+    first = dict(list(asked.items())[:14])
+    job = SimpleNamespace(fold=SimpleNamespace(index=0, fit_time_ns=0), params=FAST | params, seed=1, training={i: SimpleNamespace(request=q) for i, q in asked.items()}, questions=first)
+    fitted = {}
+    given = develop.launcher(develop.Convention("half_up", "close_exclusive"), [], fitted)(job)["random_walk"]
+    return fitted[0], [given[i].p_yes(q.markets[0].ticker) for i, q in first.items()]
+
+
+def test_every_configuration_in_the_design_reaches_the_models_it_names(root):
+    """BTC-180-03：六组波动与两组路径配置都从启动路径走一遍。窗口、步长与块长确实到了模型和分层，各组版本、概率互不相同。"""
+    walks = {(w, s): launched(root, vol_window_s=str(w), vol_step_s=str(s), history_s="570", block_s="15") for w in (300, 570) for s in (1, 5, 15)}
+    for (w, s), (models, p) in walks.items():
+        walk, paths = models["random_walk"], models["model"]
+        assert (walk.core.vol_window_s, walk.core.vol_step_s, paths.core.vol_window_s, paths.core.vol_step_s, paths.core.history_s) == (w, s, w, s, 570)
+        requests = [q.request for q in samples(root[0]) if q.request and scene(root, q.group_id) == "normal"]
+        assert walk.volatility_cuts == paths.volatility_cuts == develop._cuts(requests, w, s) != ()
+        direct = [IndexProbability(RandomWalk(w, s, convention=walk.core.convention), 0).predict(q).p_yes(q.markets[0].ticker) for q in requests[:14]]
+        assert p == direct
+    assert len({m["random_walk"].card.model_version for m, _ in walks.values()}) == len({tuple(p) for _, p in walks.values()}) == len({m["random_walk"].volatility_cuts for m, _ in walks.values()}) == 6
+    blocks = [launched(root, history_s="570", block_s=b)[0]["model"] for b in ("15", "30")]
+    assert [m.core.block_s for m in blocks] == [15, 30] and blocks[0].card.model_version != blocks[1].card.model_version
 
 
 def test_clean_world_has_no_gaps_and_days_are_independent():
