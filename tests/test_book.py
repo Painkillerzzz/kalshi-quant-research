@@ -1203,6 +1203,51 @@ def test_g1_write_14_certificates_need_a_known_time(store):
     assert not store(None, rows=in_order(neither)).certified_as_of(M1, 15 * S).ok
 
 
+@pytest.mark.parametrize("before", [0, 1, 50])
+@pytest.mark.parametrize("over", [0, 1])
+def test_g1_write_14_records_in_the_same_nanosecond_do_not_shift_the_opening(store, before, over):
+    """开连接之前同一纳秒有若干条记录，盘口库里开连接的可见时刻被推后；是否超过 5 秒仍按原读数，两边结论相同。"""
+    t = Books()
+    for i in range(before):
+        note(t, 10, "compactor_restarted")
+    t.open(10, markets=(M1,))
+    t.snap(11, 1)
+    t.delta(15, 2, ts_ms=None)
+    t.rows[-1]["received_at_ns"] += over
+    rest = t.add(12.1, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=12 * S, raw=json.dumps({"orderbook_fp": {"yes_dollars": LEVELS["yes"], "no_dollars": LEVELS["no"]}}))
+    t.delta(20, 3)
+    t.delta(21, 4)
+    s, seen = store(None, rows=in_order(t)), reported(in_order(t), 21)[M1]
+    gap = any(a["start_ns"] <= 12 * S < a["end_ns"] and a["cause"] == "received_untimed" for a in seen["intervals"])
+    assert gap is bool(over) and s.certified_as_of(M1, 12 * S).ok is not gap and s.certified_as_of(M1, 16 * S).ok
+    assert ask(s, 12).ok  # 当时并不知道
+    assert seen["snapshot_checks"]["rest"]["incomparable"] == 1 and rest  # 窗口起点 10 秒时还没有快照
+
+
+@pytest.mark.parametrize("source", ["倒置的抽检", "抽检失败"])
+def test_g1_write_13_ordered_readings_reveal_a_setback_to_both(store, source):
+    def lane(t, conn, sub):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(10, 2, conn=conn)
+
+    t = Books()
+    lane(t, "c1", "a")
+    lane(t, "c2", "b")
+    t.rows = in_order(t)
+    if source == "倒置的抽检":
+        t.add(17, "rest_page", None, path=f"/markets/{M1}/orderbook", requested_at_ns=20 * S, raw="{}")
+        t.delta(17.1, 3, ts_ms=13_000)
+    else:
+        t.delta(20, 3)
+        t.add(17, "rest_event", None, event="spot_check_failed", reason="x")
+    t.delta(30, 4)
+    t.delta(30, 3, conn="c2")
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
 def test_g1_write_13_an_alarm_reveals_a_setback_to_both(store):
     t = Books().open(0, markets=(M1,))
     t.snap(0, 1)

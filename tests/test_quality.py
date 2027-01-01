@@ -1275,6 +1275,39 @@ def test_g1_write_14_the_previous_change_bounds_an_unknown_time(before, after, e
     assert timely(tape, 30)[0] == expected
 
 
+@pytest.mark.parametrize("read,ahead_ns,expected", [
+    (20 * 10**9, 5 * 10**9, [(0, 30, None)]),  # 恰好 5 秒
+    (20 * 10**9 - 1, 5 * 10**9 + 1, [(0, 20, "received_untimed"), (20, 30, None)]),  # 多 1 纳秒，取整后看不出
+    (20 * 10**9, 5 * 10**9 + 10**6, [(0, 20, "received_untimed"), (20, 30, None)]),
+])
+@pytest.mark.parametrize("then", [22, 26])
+def test_g1_write_15_future_times_are_judged_in_nanoseconds_and_bound_nothing(read, ahead_ns, expected, then):
+    """收到时刻之后的来源时刻不能抬高其后变化的下界：26 秒收到的无时刻增量，最早可能紧接在 20 秒之后。"""
+    tape = begun()
+    tape.late(20, 2, 0)
+    tape.rows[-1]["received_at_ns"] = read
+    raw = json.loads(tape.rows[-1]["raw"])
+    raw["msg"]["ts_ms"] = (read + ahead_ns) // 10**6
+    tape.rows[-1]["raw"] = json.dumps(raw)
+    untimed(tape, then, 3)
+    tape.late(30, 4, 29.9)
+    if then == 26:
+        expected = [(0, 20, None), (20, 26, "received_untimed"), (26, 30, None)] if expected[0][2] is None else [(0, 26, "received_untimed"), (26, 30, None)]
+    elif expected[0][2]:
+        expected = [(0, 22, "received_untimed"), (22, 30, None)]  # 连接以来没有一次可信的时刻
+    assert [(round(a), round(b), c) for a, b, c in timely(tape, 30)[0]] == expected
+
+
+def test_g1_write_15_a_source_time_that_goes_back_lowers_the_bound():
+    """来源时刻倒退，说明它不能当作单调的下界：以最近一次为准。"""
+    tape = begun()
+    tape.late(12, 2, 12)
+    tape.late(12.5, 3, 9)
+    untimed(tape, 16, 4)
+    tape.late(30, 5, 29.9)
+    assert timely(tape, 30)[0] == [(0, 9, None), (9, 16, "received_untimed"), (16, 30, None)]
+
+
 def test_g1_write_14_a_time_far_in_the_future_proves_nothing():
     tape = begun()
     tape.late(20, 2, 26)
@@ -1559,7 +1592,7 @@ def test_setbacks_do_not_depend_on_where_the_records_are_split():
         at, rows = 50, []
         for i in range(30):
             at = max(0, at + rng.choice((0, 1, 2, 3, 3, 5, -4, -9)))
-            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "storage_event", "rest_page", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}"})
+            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "storage_event", "rest_page", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}", **({"requested_at_ns": at - rng.choice((0, 2, 2, -1, -6))} if rng.random() < 0.3 else {})})
         whole = Setbacks()
         for x in rows:
             whole.saw(x)
@@ -1597,6 +1630,34 @@ def test_g1_write_13_any_earlier_reading_reveals_a_setback(source):
     rows = at["c1"][:4] + at["c2"][:4] + at["c1"][4:6] + at["c2"][4:5] + at["c1"][6:7] + at["c2"][5:] + at["c1"][7:]
     tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
     assert any(a < 15 < b and c == "clock_went_back" for a, b, c in timely(tape, 30)[0])  # 对各路都成立
+
+
+@pytest.mark.parametrize("source", ["倒置的抽检", "抽检失败"])
+def test_g1_write_13_ordered_readings_reveal_a_setback_no_push_shows(source):
+    """推送的读数本身单调：回拨只见于同一次抽检的请求与收到，或只见于抽检失败的记录。"""
+    tape = begun()
+    tape.late(10, 2, 9.9)
+    if source == "倒置的抽检":
+        rest_check(tape, 17, 20, [["0.4000", "11.00"]])
+        tape.late(17.1, 3, 13)
+    else:
+        tape.late(20, 3, 19.9)
+        tape.add(17, "rest_event", None, event="spot_check_failed", reason="x")
+    tape.late(30, 4, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "clock_went_back"), (20, 30, None)]
+    assert m["snapshot_checks"]["rest"]["agreed"] == m["snapshot_checks"]["rest"]["differed"] == 0
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 16 * 10**9, "markets": {"SYN-M1": [[0, 16 * 10**9]]}})
+    assert [(x["from_ns"], x["to_ns"]) for x in r["clock_setbacks"]] == [(17 * 10**9, 20 * 10**9)]
+
+
+def test_g1_write_13_an_inverted_check_is_incomparable_wherever_it_falls():
+    """请求与收到只差 1 纳秒也说明回拨，窗口不可信。"""
+    tape = begun()
+    rest_check(tape, 20, 20, [["0.4000", "10.00"]])
+    tape.rows[-1]["requested_at_ns"] += 1
+    tape.late(30, 2, 29.9)
+    assert timely(tape, 30)[1]["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 0, "incomparable": 1}
 
 
 def test_g1_write_13_a_page_written_late_is_not_a_setback():

@@ -87,7 +87,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         elif x < 0.935:
             put("ws_frame", raw='{"type":"ok"}')
         elif x < 0.95:
-            put("rest_page", path=f"/markets/{m}/orderbook", raw=json.dumps({"orderbook_fp": {"yes_dollars": [["0.4000", "5.00"]], "no_dollars": []}}), requested_at_ns=max(0, at - S))
+            put("rest_page", path=f"/markets/{m}/orderbook", raw=json.dumps({"orderbook_fp": {"yes_dollars": [["0.4000", "5.00"]], "no_dollars": []}}), requested_at_ns=max(0, at - S) if rng.random() < 0.9 else at + S)
         else:
             if rng.random() < 0.5:
                 put("ws_close", c["conn"], reason="cancelled")

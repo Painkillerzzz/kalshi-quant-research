@@ -4,7 +4,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, arrival, join_span, judge_frames, ordered
+from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, arrival, join_span, judge_frames, ordered, whole
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -131,14 +131,15 @@ def interruptions(others) -> list[tuple]:
 
 
 def _prompt(rec: dict) -> bool:
-    """取时刻与写入之间没有等待，因此读数应随采集次序不减：推送连接的全部记录，录制进程自己的告警，以及目录查询失败。"""
-    return rec["kind"].startswith("ws_") or rec["kind"] == "storage_event" or rec.get("event") == "discovery_failed"
+    """取时刻与写入之间没有等待，因此读数应随采集次序不减：推送连接的全部记录，录制进程自己的告警，以及目录查询与盘口抽检的失败。"""
+    return rec["kind"].startswith("ws_") or rec["kind"] == "storage_event" or rec.get("event") in ("discovery_failed", "spot_check_failed")
 
 
 @dataclass
 class Setbacks:
     """本机时钟回拨的时段，由记录的读数与采集次序看出。任何记录的读数都不晚于它写入的时刻，因此都抬高“此前最高读数”；
-    而低于它即说明回拨的，只限在录制的事件循环里取时刻并随即写入的记录（见 _prompt）。REST 页先取时刻、后写入，读数较低是正常的。
+    而低于它即说明回拨的有两种：在录制的事件循环里取时刻并随即写入的记录（见 _prompt）；同一条记录中先取的请求时刻高于后取的收到时刻。
+    REST 页先取时刻、后写入，单凭收到时刻低于别的记录不能说明什么。
 
     回拨的时段为 [最低读数, 此前最高读数]，这段读数出现过两次，分不清先后；真实的迟到也可能少计，至多少计回拨的幅度。
     少计之后仍在门槛之内的，其变化时刻必不早于最低读数减去门槛，因此不可用的时段再往前放宽一个门槛。
@@ -152,6 +153,10 @@ class Setbacks:
         at = arrival(rec)
         if at is None:
             return
+        if whole(asked := rec.get("requested_at_ns")):
+            if at < asked:
+                self._add((at, rec["ingest_seq"], rec["raw_ref"]), asked)
+            self.high = asked if self.high is None else max(self.high, asked)
         if _prompt(rec):
             here = at, rec["ingest_seq"], rec["raw_ref"]
             if self.low is None or at < self.low[0]:

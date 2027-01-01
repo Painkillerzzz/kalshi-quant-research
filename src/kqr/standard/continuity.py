@@ -40,7 +40,7 @@ class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
     unproven: list = field(default_factory=list)  # 同上：收到了变化，但说不清它何时发生
-    timed_ns: int = 0  # 已收到的变化中最晚的交易所时刻。变化按次序送达，其后的变化不会更早
+    timed_ns: int = 0  # 已收到的变化中最近一次可信的交易所时刻，不晚于收到时刻。变化按次序送达，其后的变化不会更早
     delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}；另以 rejected、unverified 计数
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
@@ -134,7 +134,7 @@ class Continuity:
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
-        self.opened_ns = start_ns
+        self.opened_ns = self.opened_reading = start_ns  # 连接打开的可见时刻，与本机时钟的原读数，见 arrival
         self.pausing: tuple | None = None  # 录制端停读的起点与证据，尚无终点
         self.paused: list = []  # [起, 止, 证据]，互不相交
         self.sid: int | None = None
@@ -213,6 +213,7 @@ class Continuity:
         if self.current is not None:  # 上一连接没有关闭记录，说明录制进程被杀
             self._break("recorder_killed")
         self.current, self.opened_ns = rec["connection_instance_id"], rec["received_at_ns"]
+        self.opened_reading = arrival(rec)
         self.sid = self.last_seq = None
         self.acknowledged = False
         self.book_command = rec.get("book_command_id")
@@ -386,19 +387,19 @@ class Continuity:
     def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> int | None:
         """增量晚到的毫秒数，含网络与两端时钟差；没有交易所时刻的为空。超过门槛的记下时段，与该增量之后是否可用无关。在线录制不判定。
 
-        晚到多少只看本机时钟的原读数，不受为排序而推迟的可见时刻影响；时段的终点则用可见时刻。
+        是否超过门槛只看本机时钟的原读数，不受为排序而推迟的可见时刻影响；时段的起止则用可见时刻。是否远在未来按纳秒判断，不用取整后的毫秒数。
         起点不早于本连接打开：更早的变化已含在快照里。时钟回拨期间的读数不可靠，由 quality.Setbacks 整段处理。
         """
         if self.end_ns is None:
             return None
         ms = -(-arrival(rec) // 10**6) - ts_ms if whole(ts_ms) else None
-        if ms is None or self.conflated or ms < -LATE_MS:
+        read = arrival(rec)
+        if ms is None or self.conflated or ts_ms * 10**6 - read > LATE_MS * 10**6:
             # 说不清何时发生：没有时刻，聚合模式只给最后一次变化的时刻，或时刻远在收到之后。最早可能紧接在上一次变化之后，这样算仍不超过门槛的才算及时
-            since = max(m.timed_ns, self.opened_ns)
-            if arrival(rec) - since > LATE_MS * 10**6:
-                join_span(m.unproven, since, rec["received_at_ns"], rec["raw_ref"])
+            if read - max(m.timed_ns, self.opened_reading) > LATE_MS * 10**6:
+                join_span(m.unproven, max(m.timed_ns, self.opened_ns), rec["received_at_ns"], rec["raw_ref"])
             return ms
-        m.timed_ns = max(m.timed_ns, ts_ms * 10**6)
+        m.timed_ns = min(ts_ms * 10**6, read)
         if ms > LATE_MS and (start := max(ts_ms * 10**6, self.opened_ns)) < rec["received_at_ns"]:
             join_span(m.late, start, rec["received_at_ns"], rec["raw_ref"])
         return ms
