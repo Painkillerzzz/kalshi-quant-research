@@ -2,7 +2,7 @@
 
 import json
 import random
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -11,7 +11,7 @@ from kqr.catalog.types import FeeVersion
 from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
-from kqr.ledger.fees import ROUNDING_RULE, terms_from_version
+from kqr.ledger.fees import ROUNDING_RULE, fee_segments_as_of, terms_from_version
 from kqr.ledger.types import CancelRequested, CashMove, Determination, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
@@ -19,6 +19,7 @@ from kqr.replay.engine import ReplayConfig, lines, replay
 from kqr.replay.timeline import Feed
 from kqr.research.experiment import Resampling
 from kqr.research.export import Source, export_run
+from kqr.research.stress import Stress
 from kqr.research.trading import evaluate, metrics
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import FillModel, PriceGrid
@@ -42,6 +43,7 @@ class Fees:
 
     def __init__(self, *rows, tier="V1"):
         self.rows, self.tier = [r if isinstance(r, tuple) else (r, 0) for r in rows], tier
+        self.sha256 = digest([[[asdict(v), known] for v, known in self.rows], tier])
 
     def fee_as_of(self, environment, series, event, trade_ns, decision_ns):
         for v, known in reversed(self.rows):
@@ -54,13 +56,21 @@ class Account:
     """最薄的接入：预留即批准。留下送入账本的事实与时刻。"""
 
     def __init__(self, world):
-        self.w, self.config, self.facts = world, {}, []
+        self.w, self.config, self.facts = world, {"fees_sha256": world.fees.sha256}, []
+        self.markets, self.used = {}, []  # 费率依据，与正式账户同一格式
         self.book = Book(ENV, 100, world.verified)
         self.waiting = list(world.moves)
 
     def apply(self, fact, at):
         self.facts.append((fact, at))
         return self.book.apply(fact, at)
+
+    def keep(self, used_for, ref, intent_id, market, *window):
+        self.used += [s.evidence(used_for, ref, intent_id, ENV) for s in fee_segments_as_of(self.w.fees, ENV, market.series_ticker, market.event_ticker, *window, 100)]
+
+    def new(self):
+        rows, self.used = tuple(self.used), []
+        return rows
 
     def view(self, now):
         while self.waiting and self.waiting[0][1] <= now:
@@ -74,17 +84,22 @@ class Account:
                 ok.append(Submission(f"cancel:{i.intent_id}", (ENV, "A"), i))
                 continue
             r = self.apply(Reserve(i, self.w.windows or (self.w.terms,), True, f"i-{i.intent_id}"), now)
+            self.markets[i.intent_id] = i.market
+            self.keep("reserve", f"i-{i.intent_id}", i.intent_id, i.market, i.decided_at_ns, i.valid_until_ns, i.decided_at_ns)
             if r.status == "applied":
                 ok.append(Submission(i.intent_id, (ENV, i.market.ticker), replace(i, count_e2=r.approved_count_e2)))
             else:
                 no.append((i.intent_id, r.reason))
-        return GateResult(tuple(ok), tuple(no))
+        return GateResult(tuple(ok), tuple(no), self.new())
 
     def on_report(self, report, now):
         if self.w.deliver and isinstance(report.body, Fill):
-            self.apply(FillBooking(report.body, self.w.terms), now)
+            f = report.body
+            if self.apply(FillBooking(f, self.w.terms), now).status == "applied":
+                self.keep("fill", f.fill_id, f.intent_id, self.markets[f.intent_id], f.exec_at_ns, f.exec_at_ns, now)
         elif self.w.deliver and isinstance(report.body, OrderClosed):
             self.apply(report.body, now)
+        return self.new()
 
     def on_account_event(self, event, now):
         self.apply(event.payload, now)
@@ -458,7 +473,7 @@ def test_an_order_cannot_be_matched_to_a_book_that_did_not_exist_yet(later):
     with pytest.raises(ValueError, match="重跑得到"):
         w.export(result=forged(w, lambda t: t.update(at_ns=t["at_ns"] + 1) if t["type"] == "arrival" else None))
     if w.go()[2].postings():
-        with pytest.raises(ValueError, match="重跑得到"):
+        with pytest.raises(ValueError, match="不在该时刻送达"):
             w.export(result=forged(w, lambda t: book_at(t, f"q{w.n}")))
 
 
@@ -688,7 +703,7 @@ def test_booked_facts_must_come_from_delivered_reports():
         ([*facts[:at], (cheaper, when), *facts[at + 1:]], "回报"),
         ([*facts[:at], (fill, when - 1), *facts[at + 1:]], "回报"),
         ([(replace(f, yes_value_e4=0) if isinstance(f, Determination) else f, t) for f, t in facts], "不在该时刻送达"),
-        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "批准"),
+        ([(replace(f, intent=replace(f.intent, limit_yes_e4=6100)) if isinstance(f, Reserve) else f, t) for f, t in facts], "没有对应的决策"),
     ):  # fmt: skip
         with pytest.raises(ValueError, match=match):
             rebuilt(w, new)
@@ -733,6 +748,116 @@ def test_cancelled_resting_orders_are_replayed_too():
     w.plan[4 * H] = [CancelRequested(ENV, "a", "user")]
     (o,) = w.export().orders
     assert (o.filled_e2, o.unfilled_reason) == (50, "user")
+
+
+class Guarded(Account):
+    """第一次核对到 `after` 之后即自行撤单 a，只撤一次。"""
+
+    after, done = 0, False
+
+    def on_clock(self, now):
+        if self.done or now < self.after or "a" not in self.markets:
+            return GateResult()
+        self.done, fact = True, CancelRequested(ENV, "a", "guard")
+        self.apply(fact, now)
+        return GateResult((Submission("guard:a", (ENV, "A"), fact),))
+
+
+@pytest.mark.parametrize("after, cause", [(2 * H + 1, "report"), (5 * H, "decision")])
+def test_cancels_sent_by_the_account_itself_are_replayed_too(after, cause):
+    """#99：停机撤单不在决策的风控结果里，另记为 guard；到达时刻含同样的附加延迟。"""
+    w = World(gtc="rest", latency=(1, 2, 3, 1000))
+    w.account = lambda world: type("G", (Guarded,), {"after": after})(world)
+    w.show(H, asks=((5000, 50),))
+    w.order("a", 2 * H, limit=5000, count=100, tif="gtc", until=D)
+    (o,) = w.export().orders
+    (g,) = [t for t in w.go()[0].trace if t["type"] == "guard"]
+    assert (g["cause"], o.filled_e2, o.unfilled_reason) == (cause, 50, "user")
+    with pytest.raises(ValueError, match="没有同一时刻"):
+        refiled(w, lambda trace: next(t for t in trace if t["type"] == "guard")["submissions"][0]["body"].update(evidence_id="other"))
+    with pytest.raises(ValueError, match="不符"):
+        refiled(w, lambda trace: [t for t in trace if t["type"] != "guard"])
+
+
+def guarded(after, latency=(1, 2, 3, 1000)):
+    w = World(gtc="rest", latency=latency)
+    w.account = lambda world: type("G", (Guarded,), {"after": after})(world)
+    w.show(H, asks=((5000, 50),))
+    w.order("a", 2 * H, limit=5000, count=100, tif="gtc", until=D)
+    return w
+
+
+@pytest.mark.parametrize("after, causes", [(2 * H + 1, ("decision", "account_event", "timer", None)), (5 * H, ("report", "account_event", "x"))])
+def test_a_guard_cancel_must_follow_what_triggered_it(after, causes):
+    """G5-EVAL-105-02：触发来源须就是紧邻的那次送达或决策。"""
+    for cause in causes:
+        with pytest.raises(ValueError, match="触发"):
+            refiled(guarded(after), lambda trace, cause=cause: next(t for t in trace if t["type"] == "guard").update(cause=cause))
+
+
+def test_a_guard_cancel_cannot_change_place():
+    """同刻移到决策之后，到达时刻与结果都不变，引擎却从不这样记。"""
+    def move(trace):
+        i = next(i for i, t in enumerate(trace) if t["type"] == "guard")
+        assert trace[i + 1]["type"] == "decision"
+        trace[i], trace[i + 1] = trace[i + 1], trace[i]
+    with pytest.raises(ValueError, match="触发"):
+        refiled(guarded(5 * H), move)
+
+
+class Again(Guarded):
+    """撤单先于委托到达而被拒后补撤，共撤 `times` 次；账本只记第一次。"""
+
+    times, sent = 2, 0
+
+    def on_clock(self, now):
+        if "a" not in self.markets or self.sent == self.times or self.sent and now < self.after + self.sent * H:
+            return GateResult()
+        fact = CancelRequested(ENV, "a", "guard")
+        if not self.sent:
+            self.apply(fact, now)
+        self.sent += 1
+        return GateResult((Submission(f"guard:a:{self.sent}", (ENV, "A"), fact),))
+
+
+@pytest.mark.parametrize("times, limit, ok", [(2, None, True), (3, None, True), (3, 2, False)])
+def test_repeated_guard_cancels_are_replayed_within_the_limit(times, limit, ok):
+    """补撤没有新的账本事实，但此前须已请求撤单；次数不得超过运行配置的上限。"""
+    w = guarded(0)
+    w.account = lambda world: type("A", (Again,), {"after": 2 * H, "times": times})(world)
+    w.go()
+    if ok:
+        (o,) = w.export().orders
+        assert o.unfilled_reason == "user" and sum(len(t["submissions"]) for t in w.go()[0].trace if t["type"] == "guard") == times
+        return
+    result, config, *_ = w.go()
+    manifest = result.manifest | {"max_guard_cancels": limit}
+    with pytest.raises(ValueError, match="上限"):
+        w.export(result=replace(result, manifest=manifest, manifest_sha256=sha256(lines([manifest]))), config=replace(config, max_guard_cancels=limit))
+
+
+def test_a_guard_cannot_cancel_an_order_never_sent_or_in_another_market():
+    for change, match in (({"entity": [ENV, "B"]}, "市场"), ({"body": {"environment": ENV, "intent_id": "zzz", "evidence_id": "guard"}}, "没有同一时刻")):
+        with pytest.raises(ValueError, match=match):
+            refiled(guarded(5 * H), lambda trace, change=change: next(t for t in trace if t["type"] == "guard")["submissions"][0].update(change))
+
+
+def test_the_account_itself_may_only_cancel():
+    """把策略的委托改记成账户自行发出的，拒绝。"""
+    w = held()
+
+    def edit(trace):
+        gate = next(t for t in trace if t["type"] == "gate" and t["submissions"])
+        gate.update(type="guard", cause="decision")
+    with pytest.raises(ValueError, match="没有对应的决策与风控结果"):
+        refiled(w, edit)
+
+    def copy(trace):
+        gate = next(t for t in trace if t["type"] == "gate" and t["submissions"])
+        i = next(i for i, t in enumerate(trace) if t["type"] == "report" and t["report"]["kind"] == "closed")
+        return [*trace[: i + 1], gate | {"type": "guard", "cause": "report"}, *trace[i + 1 :]]
+    with pytest.raises(ValueError, match="获批的预留或撤单"):
+        refiled(w, copy)
 
 
 # 估值的证据
@@ -805,7 +930,7 @@ def test_fee_answers_that_break_the_contract_are_refused(change, value, since):
 
 def test_an_entry_fee_nobody_announced_is_an_issue():
     """入账自称已核实，成交送达时却查不到这份公告。"""
-    run = held().export(fees=Fees((FREE, 5 * H)))
+    run = held(fees=Fees((FREE, 5 * H))).export()
     assert run.issues == ("fee_unproven: F0", "reserve_fee_unproven: a")
 
 
@@ -820,13 +945,16 @@ def test_every_segment_of_the_reserve_window_is_checked():
     """有效期 2 至 3 时，2 时半换费率。后一段决策时尚未公布，或公布的是另一费率、另一状态，都不可认证。"""
     half = 2 * H + H // 2
     first, second = replace(FREE, effective_to_ns=half), version("N", since=half)
-    w = held(fees=Fees(first, second))
-    w.windows = tuple(terms_from_version(v, 100) for v in (first, second))
-    assert w.export().issues == ()
+
+    def issues(*rows):
+        w = held(fees=Fees(*rows))
+        w.windows = tuple(terms_from_version(v, 100) for v in (first, second))
+        return w.export().issues
+    assert issues(first, second) == ()
     for later in ((second, 2 * H + 1), version("M", "0.01", since=half), replace(second, status="scenario"), version("N", since=half + 1)):
-        assert "reserve_fee_unproven: a" in w.export(fees=Fees(first, later)).issues
+        assert "reserve_fee_unproven: a" in issues(first, later)
     # 同一段历史，决策之后才公布的另一种后续不影响结论
-    assert "reserve_fee_unproven: a" not in w.export(fees=Fees(first, second, (version("M", since=9 * H), 5 * H))).issues
+    assert "reserve_fee_unproven: a" not in issues(first, second, (version("M", since=9 * H), 5 * H))
 
 
 def test_only_approved_orders_of_the_approved_size_may_be_sent():
@@ -869,9 +997,9 @@ def test_times_must_be_integers(bad):
 def test_fee_status_is_judged_at_each_use():
     """同一版本后来公布了终点不算变化；核实状态后来降级则列为问题。"""
     ending, doubtful = replace(FREE, effective_to_ns=9 * D), replace(FREE, status="scenario")
-    assert held().export(fees=Fees(FREE, (ending, 3 * H))).issues == ()
-    assert held().export(fees=Fees(FREE, (doubtful, 3 * H))).issues == ("scenario_exit_fee: F0",)
-    assert set(held().export(fees=Fees(doubtful)).issues) == {"fee_unproven: F0", "reserve_fee_unproven: a", "scenario_exit_fee: F0"}
+    assert held(fees=Fees(FREE, (ending, 3 * H))).export().issues == ()
+    assert held(fees=Fees(FREE, (doubtful, 3 * H))).export().issues == ("scenario_exit_fee: F0",)
+    assert set(held(fees=Fees(doubtful)).export().issues) == {"fee_unproven: F0", "reserve_fee_unproven: a", "scenario_exit_fee: F0"}
 
 
 @pytest.mark.parametrize("low", [Grade.B, Grade.A, Grade.UNUSABLE])
@@ -919,11 +1047,13 @@ def test_input_digest_covers_what_the_ledger_digest_does_not():
     base = w.export()
     wider = held()
     wider.show(3 * H, bids=((4000, 500), (3000, 101)))
+    dearer = held(fees=Fees(FREE, (version("G"), 5 * H)))
+    dearer.show(3 * H, bids=((4000, 500), (3000, 100)))
     changed = [
         wider.export(),  # 只有没有用到的次档不同
         w.export(marks=(9 * H,)),
         w.export(group_of=lambda m: "other"),
-        w.export(fees=Fees(FREE, (version("G"), 5 * H))),
+        dearer.export(),
         w.export(max_quote_age_ns=9 * D),
     ]
     assert {r.ledger_digest for r in changed} == {base.ledger_digest}
@@ -977,3 +1107,197 @@ def test_extra_marks_expose_intraday_troughs_and_do_not_change_the_result():
     assert (report(plain).max_drawdown_e6, report(marked).max_drawdown_e6) == (10_000, 400_000)
     assert report(plain).net_total_e6 == report(marked).net_total_e6 == 500_000
     assert plain.ledger_digest == marked.ledger_digest and plain.input_digest != marked.input_digest
+
+
+def refiled(w, edit, **config):
+    """改写记录并重算外层摘要。`edit` 收到各条费率依据所在的记录。"""
+    result = w.go()[0]
+    trace, manifest = json.loads(json.dumps(result.trace)), json.loads(json.dumps(result.manifest))
+    trace = [t | {"seq": n} for n, t in enumerate(edit(trace) or trace)]
+    manifest["account"]["config"].update(config)
+    return w.export(result=replace(result, trace=tuple(trace), trace_sha256=sha256(lines(trace)), manifest=manifest, manifest_sha256=sha256(lines([manifest]))))
+
+
+def fee_rows(trace):
+    return [r for t in trace if t["type"] == "evidence" for r in t["rows"]]
+
+
+@pytest.mark.parametrize("which", [0, 1])  # 预留、成交
+@pytest.mark.parametrize("change", [
+    {"evidence_id": "another-notice"}, {"available_at_ns": 1}, {"known_as_of_ns": 3 * H}, {"tier": "V2"}, {"status_reason": "x"}, {"fee_environment": "other"},
+    {"fee_version_id": "F1"}, {"taker_rate": "0.01"}, {"ref": "x"}, {"intent_id": "x"}, {"used_for": "x"}, {"note": "x"},
+])  # fmt: skip
+def test_fee_use_in_the_record_must_match_the_table(which, change):
+    """G3-FEE-06：金额与费率都不变，只换公告出处或证据时点，并重算外层摘要，也拒绝。"""
+    w = held()
+    assert [r["used_for"] for r in fee_rows(w.go()[0].trace)] == ["reserve", "fill"] and refiled(w, lambda t: None) == w.export()
+    with pytest.raises(ValueError, match="费率依据"):
+        refiled(w, lambda t: fee_rows(t)[which].update(change))
+
+
+@pytest.mark.parametrize("edit", [
+    lambda trace: [t for t in trace if t["type"] != "evidence"],
+    lambda trace: [x for t in trace for x in ([t, t] if t["type"] == "evidence" else [t])],
+    lambda trace: [*(t for t in trace if t["type"] != "evidence"), *(t for t in trace if t["type"] == "evidence")],
+    lambda trace: [t | {"cause": "account_event"} if t["type"] == "evidence" else t for t in trace],
+])  # fmt: skip
+def test_fee_use_cannot_be_dropped_repeated_or_moved(edit):
+    with pytest.raises(ValueError, match="费率依据"):
+        refiled(held(), edit)
+
+
+def regroup(trace, *moves):
+    """各条依据记录改放到另一条记录之后，`cause` 随之改写。`moves` 为 (第几条依据, 新的前一条的条件)；条件为空即并入前一条依据。"""
+    notes = [t for t in trace if t["type"] == "evidence"]
+    for n, where in moves:
+        note = notes[n]
+        trace.remove(note)
+        if where is None:
+            notes[n - 1]["rows"] += note["rows"]
+            continue
+        i = next(i for i, t in enumerate(trace) if where(t))
+        trace.insert(i + 1, note | {"cause": trace[i]["type"]})
+    return trace
+
+
+@pytest.mark.parametrize("moves", [
+    [(0, lambda t: t["type"] == "decision" and t["intents"])],  # 引擎先记下决策，再由风控产生预留的依据
+    [(1, None)],  # 成交的依据并入同刻的预留
+    [(1, lambda t: t["type"] == "report" and t["report"]["kind"] == "accepted")],  # 同刻的另一条回报
+    [(1, lambda t: t["type"] == "report" and t["report"]["kind"] == "closed")],
+    [(0, lambda t: t["type"] == "report" and t["report"]["kind"] == "fill"), (1, None)],  # 预留的依据并入成交
+])  # fmt: skip
+def test_fee_use_belongs_to_the_callback_that_produced_it(moves):
+    """G3-FEE-06：行、金额、时刻与先后都不变，只改挂到同一时刻的别的记录，也拒绝。"""
+    w = held()
+    kinds = [t["type"] if t["type"] != "report" else t["report"]["kind"] for t in w.go()[0].trace if t["at_ns"] == 2 * H]
+    assert kinds == ["decision", "gate", "evidence", "arrival", "accepted", "fill", "evidence", "closed"]
+    with pytest.raises(ValueError, match="费率依据|没有紧跟决策"):
+        refiled(w, lambda trace: regroup(trace, *moves))
+
+
+def decided(trace, at):
+    return next(t for t in trace if t["type"] == "decision" and t["at_ns"] == at)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda i: {"environment": ENV, "intent_id": "a", "evidence_id": "s"},  # 策略只要求撤单，实际却新开仓
+    lambda i: i | {"outcome_side": "no"}, lambda i: i | {"limit_yes_e4": 5900}, lambda i: i | {"count_e2": 200}, lambda i: i | {"count_e2": 50},
+    lambda i: i | {"tif": "fok"}, lambda i: i | {"strategy_id": "T"}, lambda i: i | {"subaccount": False}, lambda i: i | {"intent_id": "b"},
+])  # fmt: skip
+def test_a_reserve_needs_the_very_intent_the_strategy_gave(edit):
+    """G3-FEE-06：标识相同不够，类型与原始内容（含缩量前的数量）须与决策逐字相同。"""
+    def change(trace):
+        t = decided(trace, 2 * H)
+        t["intents"] = [edit(i) for i in t["intents"]]
+    with pytest.raises(ValueError, match="没有对应的决策与风控结果"):
+        refiled(held(), change)
+
+
+@pytest.mark.parametrize("keep", ["first", "second"])
+def test_a_repeated_callback_leaves_the_reserve_without_a_unique_owner(keep):
+    """同刻重复的决策与风控结果，不论请求留在哪一份，依据移到后一份即拒绝。"""
+    def repeat(trace):
+        i = trace.index(decided(trace, 2 * H))
+        decision, gate, note = trace[i : i + 3]
+        assert (gate["type"], note["type"]) == ("gate", "evidence")
+        empty = gate | {"submissions": []}
+        pair = (gate, empty) if keep == "first" else (empty, gate)
+        return [*trace[:i], decision, pair[0], decision, pair[1], note, *trace[i + 3 :]]
+    with pytest.raises(ValueError, match="不止一次"):
+        refiled(held(), repeat)
+
+
+def batch(cash=1000 * USD):
+    """同一决策：新单 a、b，并撤掉 a。"""
+    w = World(cash=cash, latency=(1, 2, 3), gtc="rest")
+    w.show(H)
+    w.order("a", 2 * H, limit=4900, tif="gtc", until=D)
+    w.plan[2 * H].append(CancelRequested(ENV, "a", "s"))
+    w.order("b", 2 * H)
+    return w
+
+
+def test_a_batch_may_hold_orders_and_a_cancel_of_the_same_name():
+    w = batch()
+    assert [s["request_id"] for s in next(t for t in w.go()[0].trace if t["type"] == "gate")["submissions"]] == ["a", "cancel:a", "b"]
+    run = w.export()
+    assert [(o.requested_e2, o.filled_e2) for o in run.orders] == [(100, 0), (100, 100)] and run.issues == ()
+
+
+@pytest.mark.parametrize("edit", [
+    lambda i: i[:1] + i[2:],  # 决策里没有撤单
+    lambda i: [i[0], i[1] | {"evidence_id": "other"}, i[2]],
+    lambda i: [i[0], i[1] | {"intent_id": "b"}, i[2]],
+])  # fmt: skip
+def test_a_strategy_cancel_needs_the_cancel_the_strategy_gave(edit):
+    def change(trace):
+        t = decided(trace, 2 * H)
+        t["intents"] = edit(t["intents"])
+    with pytest.raises(ValueError, match="撤单不在该次决策中"):
+        refiled(batch(), change)
+
+
+def test_an_empty_decision_has_no_gate():
+    """G5-EVAL-105-02：账户自行撤单改挂到空决策之后的风控结果，会绕开次数上限。引擎在空决策后从不询问账户。"""
+    w = guarded(5 * H, latency=(1, 2, 3))
+    w.export()
+
+    def move(trace):
+        i = next(i for i, t in enumerate(trace) if t["type"] == "guard")
+        assert trace[i + 1]["type"] == "decision" and not trace[i + 1]["intents"]
+        gate = {"type": "gate", "at_ns": trace[i]["at_ns"], "submissions": trace[i]["submissions"], "rejections": []}
+        return [*trace[:i], trace[i + 1], gate, *trace[i + 2 :]]
+    with pytest.raises(ValueError, match="空决策"):
+        refiled(w, move)
+
+
+def test_a_group_of_rows_cannot_be_split_or_reordered():
+    """有效期跨两段费率时，预留的两行须在同一条依据里，次序不变。"""
+    half = 2 * H + H // 2
+    first, second = replace(FREE, effective_to_ns=half), version("N", since=half)
+    w = held(fees=Fees(first, second))
+    w.windows = tuple(terms_from_version(v, 100) for v in (first, second))
+    assert len(next(t for t in w.go()[0].trace if t["type"] == "evidence")["rows"]) == 2 and w.export().issues == ()
+
+    def split(trace):
+        i = next(i for i, t in enumerate(trace) if t["type"] == "evidence")
+        a, b = trace[i]["rows"]
+        return [*trace[:i], trace[i] | {"rows": [a]}, trace[i] | {"rows": [b]}, *trace[i + 1 :]]
+    for edit in (split, lambda trace: next(t for t in trace if t["type"] == "evidence")["rows"].reverse()):
+        with pytest.raises(ValueError, match="费率依据"):
+            refiled(w, edit)
+
+
+def test_times_in_the_evidence_keep_their_type():
+    """整数 0 与布尔 false 相等，却不是同一份内容。"""
+    with pytest.raises(ValueError, match="费率依据"):
+        refiled(held(), lambda t: fee_rows(t)[0].update(available_at_ns=False))
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "g" * 64, "A" * 64, "0" * 63, True, 0])
+@pytest.mark.parametrize("factor", ["1", "2"])
+def test_a_malformed_fee_table_digest_is_not_a_binding(bad, factor):
+    """两侧同为空串等无效值不算绑定；放大后也不能变成有效摘要。"""
+    def table(sha256):
+        made = Fees(FREE)
+        made.sha256 = sha256
+        return made
+    with pytest.raises(ValueError, match="SHA-256"):
+        w = held(fees=Stress(fee=factor).fees(table(bad)))
+        w.terms = terms_from_version(w.fees.fee_as_of(ENV, "SYN", "E", 0, 0).value, 100)
+        w.export()
+    with pytest.raises(ValueError, match="SHA-256"):  # 只有账户一侧无效
+        refiled(held(), lambda t: None, fees_sha256=bad)
+
+
+def test_the_fee_table_must_be_the_one_the_account_used():
+    """答案逐条相同而内容摘要不同的表也不是同一张；没有摘要可比的不可认证。"""
+    with pytest.raises(ValueError, match="费率表"):
+        held().export(fees=Fees(FREE, (version("G", since=9 * D), 9 * D)))
+    assert refiled(held(), lambda t: None, fees_sha256=None).issues == ("fee_table_unbound",)
+    bare = Fees(FREE)
+    del bare.sha256
+    assert held().export(fees=bare).issues == ("fee_table_unbound",)
+    with pytest.raises(ValueError, match="费率依据"):  # 没有摘要时，写下的依据仍须相符
+        refiled(held(), lambda t: fee_rows(t)[0].update(evidence_id="x"), fees_sha256=None)

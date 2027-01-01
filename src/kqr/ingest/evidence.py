@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kqr.core.canonical import sha256
-from kqr.ingest.segments import SegmentReader, StoreFailed, _parse, adopted_segment, read_regular, segment_names
+from kqr.ingest.segments import SegmentReader, StoreFailed, _lstat, _parse, adopted_segment, listing, read_regular, segment_names
 
 SHA = re.compile(r"[0-9a-f]{64}")
 # 各子目录允许的文件名。摘要命名的两类还须与内容一致
@@ -36,7 +36,7 @@ def registered(manifest: Path) -> dict[str, dict]:
     """清单登记的段、接管与损坏。没有写进程时按不可变文件打开，不在数据目录留下任何痕迹。"""
     read_regular(manifest)
     wal = manifest.with_name(manifest.name + "-wal")
-    live = wal.exists()
+    live = _lstat(wal) is not None
     try:
         db = sqlite3.connect(f"{manifest.absolute().as_uri()}?{'mode=ro' if live else 'immutable=1'}", uri=True)
         try:
@@ -49,7 +49,7 @@ def registered(manifest: Path) -> dict[str, dict]:
             }
         finally:
             db.close()
-        return registered(manifest) if wal.exists() and not live else found  # 读取期间写进程启动，按有写进程重读
+        return registered(manifest) if _lstat(wal) and not live else found  # 读取期间写进程启动，按有写进程重读
     except sqlite3.Error as e:
         raise StoreFailed(f"清单不可读: {e}") from None
 
@@ -129,7 +129,7 @@ def verify_evidence(root: Path, manifest: Path | None = None, scan=None) -> Evid
             raise StoreFailed(f"段 {name[:12]} 的记录数与清单不符")
 
     for part in ("adopted", "damaged"):
-        present = {p.name for p in (root / part).iterdir()}
+        present = {p.name for p in listing(root / part, "")}
         if lost := sorted(set(known[part]) - present):
             raise StoreFailed(f"{part} 中登记的原文件缺失: {lost[0]}")
         for name in sorted(present - _beyond(root, reader, part, present - set(known[part]), following)):
@@ -142,7 +142,7 @@ def verify_evidence(root: Path, manifest: Path | None = None, scan=None) -> Evid
                 # 损坏段内的引用本身未必可信，对象在则保留，不在不算缺失
                 for rec in filter(None, map(_parse, data.split(b"\n"))):
                     ref = str(rec.get("blob_sha256"))
-                    if SHA.fullmatch(ref) and (root / "blobs" / ref).is_file():
+                    if SHA.fullmatch(ref) and _lstat(root / "blobs" / ref):
                         needed.setdefault(ref, set())
             else:
                 good = row is None or len(data) == row[1] + row[2] and row[0] in (None, sha256(data[: row[1]]))
