@@ -323,6 +323,16 @@ class Account(Protocol):
         ...
 
 
+class RecordedAccount(Account, Protocol):
+    """能交出账本所收全部事实的账户。同源入口据此记下摘要；没有的，运行不能用来逐单核对预留。"""
+
+    ledger: object  # kqr.ledger.book.Book
+
+    def facts(self) -> Sequence[tuple[object, int]]:
+        """按入账次序的 (事实, 时刻)。"""
+        ...
+
+
 class GuardedAccount(Account, Protocol):
     """会自行撤单的账户。只实现 Account 的视为从不自行撤单。"""
 

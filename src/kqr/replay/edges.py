@@ -3,8 +3,8 @@
 两端只是敏感性情景：不从中择优，也不构成收益或成交的严格上下界。一次运行里所有市场取同一端，没有枚举各市场不同端的组合。
 这里的不确定性只来自规则何时生效，与同刻次序、成交假设的不确定性分开报告。
 
-成交、终态、资金是三条独立的时间线。成交与预留不由回报累加（回报可能重复或乱序送达，收到终态也不等于预留已释放），而由账本收到的事实从头重放得出；
-重放结果须与账本逐条分录相同，每条事实的送达时刻又须与运行记录相同，所以别的运行的账本即使内容、余额都相同，只要时序不同即拒绝。
+成交、终态、资金是三条独立的时间线。成交与预留不由回报累加（回报可能重复或乱序送达，收到终态也不等于预留已释放），而由账户所收的事实从头重放得出。
+事实须与同源入口在运行结束时记下的摘要相同，所以别的运行的事实，即使委托、成交、时刻都相同而只有费率、申请数量或后续改判不同，也会拒绝。
 """
 
 from collections import defaultdict
@@ -12,22 +12,20 @@ from collections.abc import Iterable, Mapping
 from dataclasses import fields, replace
 
 from kqr.ledger.book import Book
-from kqr.ledger.types import CloseCorrected, Determination, FillBooking, Intent, OrderClosed, Reserve, SettlementPaid
-from kqr.replay.api import Kind
+from kqr.ledger.types import CloseCorrected, FillBooking, Intent, OrderClosed, Reserve
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _intact, valid_runs
+from kqr.replay.provenance import Unverified, _intact, ledger_row, valid_runs
 from kqr.replay.record import plain
 
 SCHEMA = "edge-comparison/1"
 _EVENTS = ("streams", "events_sha256", "event_count", "stream_order")
 _INTENT = {f.name for f in fields(Intent)}
-_SETTLES = {Kind.RESULT: Determination, Kind.RESULT_CORRECTION: Determination, Kind.FUNDS_AVAILABLE: SettlementPaid}
 Facts = Iterable[tuple[object, int]]
-Run = tuple[ReplayResult, Mapping, Book, Facts]
+Run = tuple[ReplayResult, Mapping, Facts]
 
 
 def compare_edges(late: Run, early: Run) -> dict:
-    """各为 `replay_from_books` 返回的结果与记录，加上该次运行结束时的账本与它按送达次序收到的 (事实, 送达时刻)，依次为晚端与早端。两次运行除取哪一端外有任何不同即拒绝。
+    """各为 `replay_from_books` 返回的结果与记录，加上该次运行的账户按次序所收的 (事实, 时刻)，依次为晚端与早端。两次运行除取哪一端外有任何不同即拒绝。
 
     differing 列出有任何不同的每张委托，两端并列；只有一端送出的，另一端为空。委托按意图号（即 client_order_id）对应，
     同号而内容不同的，在 fields 里以 intent.<字段> 逐项列出。valid_runs 为各端各市场有效的决策段，两端可以不同。
@@ -72,32 +70,30 @@ def _changed(one: dict, two: dict) -> list[str]:
     return out + [k for k in one if k != "intent" and (bare(one) != bare(two) if k == "fills" else one[k] != two[k])]
 
 
-def _orders(result: ReplayResult, record: Mapping, book: Book, facts: Facts) -> dict[str, dict]:
+def _orders(result: ReplayResult, record: Mapping, facts: Facts) -> dict[str, dict]:
     """每张送出的委托的结果。
 
     ended 为交易所一侧终结的时刻，end_received 为本方首次收到终态的时刻。reservation 为账本为它占用的预留每次变动后的余额，
     hold 区分 never（从未占用，如唯一的纯平仓单）、held（仍占用）与 released；首次占用可以晚于送出，released 为最后一次归零的时刻，
     从未占用或仍占用的为空。yes_notional_e6 是成交价与数量之积，不是现金流。
     """
-    book.audit()
+    book, times = _replayed(record, facts)
     if found := book.incidents():
         raise Unverified(f"账本有异常，成交或终态不能认定：{found[0].code} {found[0].detail}")
-    sent, arrived, fills, ends, settles = _told(result.trace)
-    intents, accepted = book.intents(), book.accepted_fills()
-    if sent.keys() != intents.keys() or any(plain(replace(i, count_e2=book.order(n).approved_e2)) != sent[n][2] for n, i in intents.items()):
+    sent, arrived, fills, ends = _told(result.trace)
+    intents, accepted, views = book.intents(), book.accepted_fills(), {n: book.order(n) for n in book.intents()}
+    if {n: plain(replace(i, count_e2=views[n].approved_e2)) for n, i in intents.items()} != {n: body for n, (_, _, body) in sent.items()}:
         raise Unverified("账本的委托与运行记录送出的不一致")
     if {k: _bare(plain(f)) for k, (f, _) in accepted.items()} != {k: body for k, (_, body) in fills.items()}:
         raise Unverified("账本的成交与运行记录送达的不一致")
-    if any(book.order(n).final_e2 != (ends[n][2]["filled_count_e2"] if n in ends else None) for n in intents):
-        raise Unverified("账本的终态与运行记录送达的不一致")
-    times = _replayed(book, facts)
-    for kind, want in ((Reserve, sent), (FillBooking, fills), (OrderClosed, ends)):
-        if times[kind] != {n: [row[1 if kind is Reserve else 0]] for n, row in want.items()}:
-            raise Unverified(f"账本收到 {kind.__name__} 的时刻与运行记录不一致")
-    for kind in (Determination, SettlementPaid):
-        want = settles[kind]
-        if times[kind].keys() != want.keys() or any(at[0] != want[m][0] or not set(at) <= set(want[m]) for m, at in times[kind].items()):
-            raise Unverified(f"账本收到 {kind.__name__} 的时刻与运行记录不一致")
+    if times[Reserve] != {n: at for n, (_, at, _) in sent.items()} or times[FillBooking] != {k: at for k, (at, _) in fills.items()}:
+        raise Unverified("账本预留或成交入账的时刻与运行记录不一致")
+    for n, v in views.items():
+        # 订单管理在凑满批准数量的那笔成交到达时即记终态，不等随后的终态回报
+        full = max(fills[k][0] for k in v.fill_ids) if v.booked_e2 == v.approved_e2 else None
+        told = (ends[n][0], ends[n][2]["filled_count_e2"]) if n in ends else (None, None)
+        if (times[OrderClosed].get(n), v.final_e2) not in (told, (full, v.approved_e2)):
+            raise Unverified("账本的终态或其时刻与运行记录送达的不一致")
     held, mine = defaultdict(list), defaultdict(list)
     for e in book.entries:
         if e.cause_type in ("reserve", "release"):
@@ -115,7 +111,7 @@ def _orders(result: ReplayResult, record: Mapping, book: Book, facts: Facts) -> 
         path = held[n]
         hold = "never" if not path else "held" if path[-1][1] else "released"
         out[n] = {
-            "intent": plain(intent), "request_id": request, "approved_e2": book.order(n).approved_e2, "submitted_at_ns": at, "arrived_at_ns": arrived.get(request),
+            "intent": plain(intent), "request_id": request, "approved_e2": views[n].approved_e2, "submitted_at_ns": at, "arrived_at_ns": arrived.get(request),
             "fills": [{"fill_id": f.fill_id, "yes_price_e4": f.yes_price_e4, "count_e2": f.count_e2, "exec_at_ns": f.exec_at_ns}
                       for f in sorted(mine[n], key=lambda f: (f.exec_at_ns, f.exec_seq, f.fill_id))],
             "filled_e2": sum(f.count_e2 for f in mine[n]), "yes_notional_e6": sum(f.count_e2 * f.yes_price_e4 for f in mine[n]),
@@ -125,35 +121,33 @@ def _orders(result: ReplayResult, record: Mapping, book: Book, facts: Facts) -> 
     return out
 
 
-def _replayed(book: Book, facts: Facts) -> dict[type, dict[str, list[int]]]:
-    """从头重放账本收到的事实，须得出同一份账本。返回各类事实生效的时刻，按委托号、成交号或市场分列。"""
-    again, times = Book(book.environment, book.precision, book.precision_verified), defaultdict(dict)
+def _replayed(record: Mapping, facts: Facts) -> tuple[Book, dict[type, dict[str, int]]]:
+    """从头重放账户所收的事实，得出账本，以及各委托预留、成交入账、终态记下的时刻。"""
+    if not (stated := record.get("ledger")):
+        raise Unverified("这次运行没有留下账户事实的摘要，预留无从核对")
+    facts, times = list(facts), {Reserve: {}, FillBooking: {}, OrderClosed: {}}
+    book = Book(stated["environment"], stated["precision_e6"], stated["precision_verified"])
     for fact, at in facts:
-        if again.apply(fact, at).status != "applied":
+        if book.apply(fact, at).status != "applied":
             continue
         match fact:
             case CloseCorrected():
-                raise Unverified(f"终态更正在运行记录里没有来源：{fact.intent_id}")
+                raise Unverified(f"账本有终态更正，运行记录里没有来源：{fact.intent_id}")
             case Reserve():
-                key = fact.intent.intent_id
+                times[Reserve][fact.intent.intent_id] = at
             case FillBooking():
-                key = fact.fill.fill_id
+                times[FillBooking][fact.fill.fill_id] = at
             case OrderClosed():
-                key = fact.intent_id
-            case Determination() | SettlementPaid():
-                key = fact.ticker
-            case _:
-                continue
-        times[type(fact)].setdefault(key, []).append(at)
-    if again.entries != book.entries or again.snapshot() != book.snapshot() or again.incidents() != book.incidents():
-        raise Unverified("由这些事实重放的结果与账本不同")
-    return times
+                times[OrderClosed][fact.intent_id] = at
+    book.audit()
+    if ledger_row(book, facts) != stated:
+        raise Unverified("给出的账本事实不是这次运行留下的")
+    return book, times
 
 
-def _told(trace) -> tuple[dict, dict, dict, dict, dict]:
-    """运行记录里的送出、到达、成交与终态，重复的只取首次，同号而内容不同的拒绝；另有各市场结果与到账的送达时刻。"""
+def _told(trace) -> tuple[dict, dict, dict, dict]:
+    """运行记录里的送出、到达、成交与终态，重复的只取首次，同号而内容不同的拒绝。"""
     sent, arrived, fills, ends = {}, {}, {}, {}
-    settles = {Determination: {}, SettlementPaid: {}}
 
     def first(table: dict, key: str, row: tuple, told: int) -> None:
         """row 自第 told 项起为内容，此前为时刻或请求号。"""
@@ -173,9 +167,7 @@ def _told(trace) -> tuple[dict, dict, dict, dict, dict]:
                 first(fills, body["fill_id"], (t["at_ns"], _bare(body)), 1)
             elif r["kind"] in ("closed", "rejected"):
                 first(ends, body["intent_id"], (t["at_ns"], r["occurred_at_ns"], _bare(body)), 1)
-        elif t["type"] == "account_event" and (kind := _SETTLES.get(t["kind"])):
-            settles[kind].setdefault(t["entity"][1], []).append(t["at_ns"])
-    return sent, arrived, fills, ends, settles
+    return sent, arrived, fills, ends
 
 
 def _bare(body: Mapping) -> dict:
