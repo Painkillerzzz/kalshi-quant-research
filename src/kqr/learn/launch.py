@@ -17,7 +17,7 @@ from kqr.learn.fixed import fixed
 from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Outcomes, Predictor, abstain, check, prediction
 from kqr.learn.tabular import TabularPrep
-from kqr.learn.training import Scope, Split, Tally, Targets, counted, for_training, roster, still_allowed
+from kqr.learn.training import Permit, Scope, Split, Tally, Targets, counted, for_training, roster
 from kqr.models.interface import Abstention, Label, Prediction, PredictionRequest, TrainingExample
 from kqr.research.devset import Job
 
@@ -132,8 +132,16 @@ class Launcher:
     def __call__(self, job: Job) -> dict[str, dict[str, Prediction | Abstention]]:
         self._clear(job)
         for_training(self.access)
+        permit = Permit(self.access)
+
+        def still(rows: Sequence[Slice] = ()) -> None:
+            """读取对象与用途在一轮之内固定。不给 rows 表示样本已在 _read 核对过环境，此后没有改动。"""
+            if self.access is not permit.access:
+                raise PermissionError("读取对象在途中被换掉")
+            permit(rows)
+
         scope = Scope(job.fold.index, job.fold.fit_time_ns, frozenset(job.training))
-        samples = self._read(job.training, job.groups)
+        samples = self._read(job.training, job.groups, still)
         values, excluded = {}, {}
         for s in samples:
             i = s.sample.sample_id
@@ -147,22 +155,22 @@ class Launcher:
         if not targets.ids:
             raise ValueError(f"第 {scope.fold} 轮没有可用的训练目标")
         r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, fixed(job.params), job.seed, Tally({}))
-        fitted = {name: self._fit(name, fit, r, intake) for name, fit in self.fits.items()}  # 全部训练完才读取待答样本
-        asked = self._read(job.questions, job.groups)
+        fitted = {name: self._fit(name, fit, r, intake, still) for name, fit in self.fits.items()}  # 全部训练完才读取待答样本
+        asked = self._read(job.questions, job.groups, still)
         for s in asked:  # 任何模型作答之前先核对整批，模型读的是整份切片，请求就须列全
             self._same(s, job.questions[s.sample.sample_id])
         requests, rows = [job.questions[s.sample.sample_id] for s in asked], [self.universe[s.sample.sample_id] for s in asked]
         split = Split(scope, frozenset(job.questions), {i: job.groups[i] for i in (*job.training, *job.questions)})
         out, rows_of = {}, {}
         for name, (a, run) in fitted.items():
-            still_allowed(self.access, ())  # 样本只读入一次，环境已在 _read 逐份核对，交给每个模型之前都再核对现行许可
+            still()  # 样本只读入一次，交给每个模型之前都再核对现行许可
             given = Predictor(a, run, self.outcomes, lambda s: job.questions[s.sample.sample_id])(asked, mode="out_of_fold")
             made = [abstain(x, reason) if (reason := self._missing(s)) else x for (x, _), s in zip(given, asked, strict=True)]
             if made:
                 check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features, model=a)
             rows_of[name] = tuple(made)
             out[name] = {x.sample_id: prediction(x, q, a.card()) for x, q in zip(made, requests, strict=True)}
-        still_allowed(self.access, ())
+        still()
         self._done.setdefault(_trial(job), {})[scope.fold] = Batch(split, {name: a for name, (a, _) in fitted.items()}, rows_of)
         return out
 
@@ -201,9 +209,9 @@ class Launcher:
             raise ValueError("样本的状态表与登记的次序不符")
         return named
 
-    def _read(self, wanted: Mapping[str, object], groups: Mapping[str, str]) -> tuple[Slice, ...]:
+    def _read(self, wanted: Mapping[str, object], groups: Mapping[str, str], still: Callable[..., None]) -> tuple[Slice, ...]:
         rows = list(self.access.slices(sample_ids=frozenset(wanted))) if wanted else []
-        still_allowed(self.access, rows)
+        still(rows)
         roster(s.sample.sample_id for s in rows)
         found = {s.sample.sample_id: s for s in rows}
         if extra := found.keys() - wanted.keys():
@@ -244,9 +252,9 @@ class Launcher:
             labels.append([i, sorted((asdict(x) for x in e.labels), key=lambda x: x["ticker"])])
         return {"inputs_sha256": digest(sorted(inputs)), "groups_sha256": digest(sorted(groups)), "labels_version": self.labels_version, "labels_sha256": digest(sorted(labels, key=lambda x: x[0])), "labels_latest_ns": latest}
 
-    def _fit(self, name: str, fit: Fit, r: Round, intake: Mapping[str, object]) -> tuple[Artifact, Run]:
-        still_allowed(self.access, ())
-        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup(), lambda: still_allowed(self.access, ()))))  # 各模型各拿一份，互不影响
+    def _fit(self, name: str, fit: Fit, r: Round, intake: Mapping[str, object], still: Callable[..., None]) -> tuple[Artifact, Run]:
+        still()
+        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup(), still)))  # 各模型各拿一份，互不影响
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")

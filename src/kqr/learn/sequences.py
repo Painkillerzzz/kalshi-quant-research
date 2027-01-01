@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import MISSING, DataAccess, FeatureSet, Sequence, Slice
 from kqr.learn.tabular import TabularBatch, TabularPrep
-from kqr.learn.training import Scope, Source, for_training, only, plain, roster, still_allowed
+from kqr.learn.training import Permit, Scope, Source, for_training, only, plain, roster
 
 CODES = ("padding", "observed", *MISSING)  # code 数组的取值
 
@@ -208,6 +208,7 @@ def stream(
         raise ValueError("只有训练段内部可以打乱")
     if shuffle:
         for_training(access)
+    permit = Permit(access)
     rows = access.slices(sample_ids=sample_ids, shard=shard)
     if shuffle:
         rows = _shuffled(rows, np.random.default_rng([shuffle[0], *shard]), buffer)
@@ -215,11 +216,11 @@ def stream(
     for r in rows:
         batch.append(r)
         if len(batch) == batch_size:
-            still_allowed(access, batch)
+            permit(batch)
             yield batch
             batch = []
     if batch:
-        still_allowed(access, batch)
+        permit(batch)
         yield batch
 
 
