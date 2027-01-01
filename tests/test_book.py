@@ -1423,6 +1423,28 @@ def test_trade_coverage_restarts_after_any_break(store, fault):
     assert cover(s, 30)[1] == causes[fault] and (fault != "断连" or cover(s, 20.5)[1] == "connection_closed")
 
 
+@pytest.mark.parametrize("heard", [False, True])
+def test_trade_coverage_ends_when_its_channel_degrades(store, heard):
+    """G2-TRD-136-01：证明建立之后频道降级即作废；恢复之前收到的逐笔不算，恢复后从新的首条起算。其他频道降级无关。"""
+    event = lambda at, name, channel="trade": t.add(at, "ws_event", "c1", event=name, channel=channel, reason="x")  # noqa: E731
+    t = Books().open(0)
+    for i, at in enumerate((1, 5, 10), 1):
+        t.trade(at, f"a{i}", i)
+    event(12, "channel_degraded", "market_lifecycle_v2")
+    event(20, "channel_degraded")
+    if heard:
+        t.trade(22, "h1", 4)
+        t.trade(28, "h2", 5)
+    event(30, "channel_recovered", "market_lifecycle_v2")
+    event(31, "channel_recovered")
+    for i, at in enumerate((40, 50), 6 if heard else 4):  # 序号即使与降级前相接，也不接续
+        t.trade(at, f"b{i}", i)
+    s = store(t)
+    assert cover(s, 15) == (2.0, 9.0, "a")
+    assert {cover(s, at) for at in (20, 25, 29, 30)} == {("not_yet_available", "channel_degraded")}
+    assert cover(s, 35) == cover(s, 40) == ("not_yet_available", "awaiting_trade") and cover(s, 50) == (41.0, 49.0, "a")
+
+
 def test_trade_coverage_ignores_an_identical_redelivery_and_other_channels(store):
     t = Books().open(0)
     t.trade(1, "a", 1)

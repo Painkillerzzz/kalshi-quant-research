@@ -164,7 +164,7 @@ class _Tape:
     """
 
     def __init__(self):
-        self.shown = None
+        self.shown, self.down = None, False  # down：频道已降级，恢复之前收到的逐笔不作依据
         self._reset("not_connected")
 
     def _reset(self, cause: str) -> None:
@@ -175,6 +175,7 @@ class _Tape:
     def feed(self, rec: dict, lane: _Lane) -> None:
         kind = rec["kind"]
         if kind == "ws_open":
+            self.down = False
             self._reset("awaiting_trade")
         elif lane.current is None:
             if self.cause != "connection_closed":
@@ -182,9 +183,10 @@ class _Tape:
         elif rec.get("connection_instance_id") != lane.current:
             return
         elif kind == "ws_event":
-            if rec.get("event") == "channel_degraded" and rec.get("channel") == "trade" and self.seq is None:
-                self.cause = "channel_degraded"
-        elif kind == "ws_frame":
+            if rec.get("channel") == "trade" and rec.get("event") in ("channel_degraded", "channel_recovered"):
+                self.down = rec["event"] == "channel_degraded"
+                self._reset("channel_degraded" if self.down else "awaiting_trade")
+        elif kind == "ws_frame" and not self.down:
             self._frame(rec, lane.message)
 
     def _frame(self, rec: dict, msg: object) -> None:
