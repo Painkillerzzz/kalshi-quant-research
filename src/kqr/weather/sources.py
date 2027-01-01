@@ -46,13 +46,15 @@ def _received(r: dict) -> int | None:
 def _read(root: Path, role: str, s: Study, inputs: list[dict]) -> Iterator[dict]:
     """核对整个目录的证据，再逐条给出截止时刻之前收到的记录。"""
     evidence = verify_evidence(root)
-    inputs.append({"role": role, "segments": len(evidence.reader.segments), "evidence_sha256": digest(evidence.files), "damaged": evidence.reader.damaged_spans()})
+    inputs.append({"role": role, "segments": len(evidence.reader.segments), "evidence_sha256": digest(evidence.files), "damaged": evidence.reader.damaged_spans(), "past_cutoff": False})
     for r in evidence.reader.records():
         if r["environment"] != s.environment:
             raise InputRejected(f"{role} 目录的环境为 {r['environment']}，配置为 {s.environment}")
         at = _received(r)
         if at is None or at < s.data_until_ns:
             yield r
+        else:
+            inputs[-1]["past_cutoff"] = True  # 读到了截止之后的记录，说明截止之前的段已全部封好
 
 
 def _catalog(r: dict) -> bool:

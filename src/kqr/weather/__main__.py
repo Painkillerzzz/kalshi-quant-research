@@ -10,6 +10,7 @@
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from kqr.catalog.mappings import APPROVALS
@@ -28,13 +29,15 @@ def _synthetic(a) -> int:
 
 def _build(a) -> int:
     s = config.parse(json.loads(a.config.read_text(encoding="utf-8")))
+    if s.environment != "synthetic" and time.time_ns() < s.data_until_ns:
+        raise sources.InputRejected("data_until 尚未到，记录还在到达，同一配置稍后重跑会得到不同结果")
     out = output.target(a.out, s.environment, [a.weather_dir, *a.catalog_dir])
     approvals = synthetic.approvals() if s.environment == "synthetic" else APPROVALS
     src = sources.load(a.weather_dir, a.catalog_dir, s, approvals)
     tables = dataset.build(s, src)
     manifest = output.write(out, s, src.inputs, tables)
     done = manifest["data_state"]["usable_for_prediction"]
-    print(json.dumps({"out": str(out), "samples": len(tables["universe"]), "predicted": done, "tables": {k: v["sha256"][:16] for k, v in manifest["tables"].items()}}, ensure_ascii=False))
+    print(json.dumps({"out": str(out), "samples": len(tables["universe"]), "predicted": done, "past_cutoff": {i["role"]: i["past_cutoff"] for i in src.inputs}, "tables": {k: v["sha256"][:16] for k, v in manifest["tables"].items()}}, ensure_ascii=False))
     return 0 if sum(done.values()) else 3
 
 

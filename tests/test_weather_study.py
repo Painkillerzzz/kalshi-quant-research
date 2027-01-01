@@ -3,7 +3,7 @@
 import json
 import shutil
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -294,3 +294,24 @@ def test_the_example_matches_the_nearest_grid_points():
 def test_climate_report_maximum(edit, expected):
     text = "...THE CLIMATE SUMMARY FOR JANUARY 5 2030...\n\nTEMPERATURE (F)\n YESTERDAY\n  MAXIMUM         41\n"
     assert maximum(edit(text)) == expected
+
+
+def test_a_build_before_the_cutoff_is_refused(tmp_path, root, capsys):
+    """截止之前记录还在到达，同一配置前后两次会不同。"""
+    raw = {**synthetic.config(), "environment": "prod", "data_until": "2999-01-01T00:00:00Z"}
+    (tmp_path / "study.json").write_text(json.dumps(raw))
+    args = ["build", "--weather-dir", str(root / "weather"), "--catalog-dir", str(root / "catalog"), "--config", str(tmp_path / "study.json"), "--out", str(tmp_path / "out")]
+    assert main(args) == 2 and "data_until" in capsys.readouterr().err and not (tmp_path / "out").exists()
+
+
+def test_inputs_say_whether_they_reach_past_the_cutoff(root):
+    for until, reached in (("2030-03-05T00:00:00Z", True), (synthetic.config()["data_until"], False)):
+        s = config.parse({**synthetic.config(), "data_until": until})
+        assert {i["past_cutoff"] for i in sources.load(root / "weather", [root / "catalog"], s, ()).inputs} == {reached}
+
+
+def test_a_decision_at_the_cutoff_is_not_part_of_the_universe(root):
+    """恰在决策时刻收到的记录算可见，但截止时刻的记录不读，因此不能列入。"""
+    at = next(r for r in rebuild(root)["universe"] if r["sample_id"] == "synthetic/KNYC/2030-03-05/+06h/forward")["decision_ns"]
+    ids = lambda ns: {r["sample_id"] for r in rebuild(root, data_until=datetime.fromtimestamp(ns // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))["universe"]}  # noqa: E731
+    assert "synthetic/KNYC/2030-03-05/+06h/forward" not in ids(at) and "synthetic/KNYC/2030-03-05/+06h/forward" in ids(at + 10**9)
