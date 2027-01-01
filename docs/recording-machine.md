@@ -149,7 +149,7 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 | `disk_low` | 磁盘剩余低于提醒线，录制继续 | 尽快清理 |
 | `disk_full` | 空间、配额或 inode 用尽，录制中断，每小时提醒一次 | 立即清理，不必重启。已落盘的数据不受影响，中断期间是缺口 |
 | `disk_recovered` / `feed_recovered` | 中断前的数据已核对、新记录已落盘；随后重新收到盘口快照 | 两条都出现才算完全恢复 |
-| `compaction_failed` / `compactor_restarted` / `compactor_unavailable` | 某段未能压缩，原文保留；或压缩进程退出后重启、未能启动（自动重试，间隔逐次加倍） | 录制不受影响。反复出现时查磁盘空间与原因 |
+| `compaction_failed` / `compactor_restarted` / `compactor_unavailable` | 某段未能压缩，原文保留；或压缩进程退出后重启、未能启动（自动重试，间隔逐次加倍，见 [G1 验收计划](g1-acceptance.md)） | 录制不受影响。反复出现时查磁盘空间与原因 |
 | 进程退出（`录制中止`） | 磁盘损坏、清单损坏或权限失效等，与剩余空间多少无关 | 看原因 |
 
 上面三行的提示同一种至多每 10 分钟一次，持续期间重复提醒；每次的起止都写入段内：`storage_event` 记录，`event` 为 `write_backlog`（`state` 为 `started` 或 `ended`，附最长等待与最大积压字节数）或 `receive_stalled`（停顿 1 秒以上即记，附时长；按 0.25 秒一次的节拍测，至多少计 0.25 秒）。

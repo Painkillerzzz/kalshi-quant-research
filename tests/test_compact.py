@@ -244,6 +244,41 @@ def spawner(monkeypatch):
         p.wait()
 
 
+def test_g1_109_07_quick_exits_restart_once_at_once_then_back_off(tmp_path, spawner, capsys):
+    """每次都启动成功而随即退出：首次立即重启，此后 60 秒起逐次加倍，至多 600 秒，告警至多每 600 秒一次。稳定运行满 600 秒后重新计。"""
+
+    class Process:
+        returncode, alive = 1, False
+
+        def poll(self):
+            return None if self.alive else 1
+
+        def terminate(self): ...
+
+        def wait(self, timeout=None): ...
+
+    c, tries, made = Compactor(tmp_path), [], []
+    live_module.subprocess.Popen = staticmethod(lambda *a, **k: (tries.append(spawner.now), made.append(Process()))[1] or made[-1])
+
+    def run(seconds):
+        for _ in range(seconds):
+            c.ensure()
+            spawner.now += 1
+
+    run(3000)
+    gaps = [b - a for a, b in zip(tries, tries[1:])]
+    assert gaps == [1, 61, 121, 241, 481, 601, 601, 601]  # 退出在下一秒才看到，各多一秒
+    told = capsys.readouterr().err.splitlines()
+    assert 1 < len(told) <= 3000 // 600 and all("compactor_restarted" in x for x in told)
+    Process.alive = True
+    run(1300)
+    before = len(tries)
+    Process.alive = False
+    run(2)
+    assert len(tries) == before + 1 and tries[-1] - tries[-2] > 600  # 稳定之后再退出，又立即重启
+    c.stop()
+
+
 def test_g1_46_failed_start_backs_off_and_recovers_with_one_process(tmp_path, spawner, capsys):
     c, tries = Compactor(tmp_path), []
     popen = live_module.subprocess.Popen
