@@ -1248,6 +1248,15 @@ def test_g1_write_13_ordered_readings_reveal_a_setback_to_both(store, source):
     assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
 
 
+def test_g1_write_16_between_two_setbacks_is_still_certified(store):
+    from test_quality import two_setbacks
+
+    rows = two_setbacks()
+    s = store(None, rows=rows)
+    assert [s.certified_as_of(M1, t * S).ok for t in (15, 21, 23, 25, 35)] == [True, False, True, False, True]
+    assert states(reported(rows, 40)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 40 * S)
+
+
 def test_g1_write_13_an_alarm_reveals_a_setback_to_both(store):
     t = Books().open(0, markets=(M1,))
     t.snap(0, 1)

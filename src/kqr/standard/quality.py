@@ -4,7 +4,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, arrival, join_span, judge_frames, ordered, whole
+from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, arrival, join_span, judge_frames, ordered, touching, whole
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -147,7 +147,7 @@ class Setbacks:
 
     low: tuple | None = None  # 即时写入的记录中的 (最低读数, 采集序号, 引用)
     high: int | None = None
-    spans: list = field(default_factory=list)  # [最低, 此前最高, 采集序号, 引用]，互不相交
+    spans: list = field(default_factory=list)  # [最低, 此前最高, 采集序号, 引用]，按时间排列，互不相交
 
     def saw(self, rec: dict) -> None:
         at = arrival(rec)
@@ -177,10 +177,11 @@ class Setbacks:
         self.high = later.high if self.high is None else max(self.high, later.high)
 
     def _add(self, here: tuple, high: int) -> None:
-        while self.spans and here[0] <= self.spans[-1][1]:
-            low, top, seq, ref = self.spans.pop()
+        """按实际区间求并集，与加入的次序无关。证据取并集中读数最低的一条，相同时取最先采集的。"""
+        i, j = touching(self.spans, here[0], high)
+        for low, top, seq, ref in self.spans[i:j]:
             here, high = min(here, (low, seq, ref)), max(high, top)
-        self.spans.append([here[0], high, *here[1:]])
+        self.spans[i:j] = [[here[0], high, *here[1:]]]
 
     def halts(self) -> list[tuple]:
         return [("clock_went_back", low - LATE_MS * 10**6, high, ref) for low, high, _, ref in self.spans]

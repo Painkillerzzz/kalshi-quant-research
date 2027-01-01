@@ -155,6 +155,28 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
             assert (list(t.facts()), t.evidence_sha256, t.conflicts, t.rejected) == trades
 
 
+@pytest.mark.parametrize("cuts", ["不切", "两次之间", "逐条"])
+def test_g1_write_16_two_setbacks_stay_separate_across_segments(tmp_path, pools, cuts):
+    """第一段末尾读数 30 秒；第二段以延后写入的倒置抽检（22→21 秒）开头，随后才是 29 秒。23 秒不受影响。"""
+    from test_quality import two_setbacks
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as s:
+        for r in two_setbacks():
+            if cuts == "逐条" or cuts == "两次之间" and r["kind"] == "rest_page":
+                s.seal()
+            s.append({k: v for k, v in r.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")})
+    reader, plan = SegmentReader(tmp_path / "d"), {"start_ns": 0, "end_ns": 40 * S, "markets": {"SYN-M1": [[0, 40 * S]]}}
+    assert len(reader.segments) == {"不切": 1, "两次之间": 2}.get(cuts, len(two_setbacks()))
+    single = quality_report(reader.records, plan)
+    for pool in pools:
+        rest = []
+        scan = Scan(pool, reader, 0, 40 * S, rest.append, lambda _: None)
+        list(scan.evidence())
+        assert quality_report(unread, plan, [], scan.verdicts(), lambda: iter(rest), scan) == single
+    assert [(x["from_ns"] // S, x["to_ns"] // S) for x in single["clock_setbacks"]] == [(21, 22), (29, 30)]
+    assert [(x["start_ns"] // S, x["end_ns"] // S) for x in single["markets"]["SYN-M1"]["intervals"] if x["state"] != "valid"] == [(16, 22), (24, 30)]
+
+
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
     reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0, "回拨": 0, "时刻不明": 0}

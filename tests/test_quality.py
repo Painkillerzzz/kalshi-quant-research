@@ -20,7 +20,7 @@ from kqr.ingest.catalog import capture_series, verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
 from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
-from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.continuity import join_span, judge_frames, ordered
 from kqr.standard.quality import Setbacks, quality_report
 
 M1, M2 = "SYN-M1", "SYN-M2"
@@ -1658,6 +1658,56 @@ def test_g1_write_13_an_inverted_check_is_incomparable_wherever_it_falls():
     tape.rows[-1]["requested_at_ns"] += 1
     tape.late(30, 2, 29.9)
     assert timely(tape, 30)[1]["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 0, "incomparable": 1}
+
+
+@pytest.mark.parametrize("added,expected", [
+    ([(29, 30), (21, 22)], [(21, 22), (29, 30)]),  # 倒序，不相交
+    ([(21, 22), (29, 30)], [(21, 22), (29, 30)]),
+    ([(22, 30), (21, 22)], [(21, 30)]),  # 相接
+    ([(20, 30), (22, 25)], [(20, 30)]),  # 嵌套
+    ([(22, 25), (20, 30)], [(20, 30)]),
+    ([(25, 30), (21, 26)], [(21, 30)]),  # 重叠
+    ([(29, 30), (21, 22), (10, 11), (22, 29)], [(10, 11), (21, 30)]),  # 补上中间，连起两侧
+])
+def test_g1_write_16_spans_are_a_true_union_in_any_order(added, expected):
+    clock, joined = Setbacks(), []
+    for i, (low, high) in enumerate(added):
+        clock._add((low, i, f"t:{i}"), high)
+        join_span(joined, low, high, f"t:{i}")
+    assert [(a, b) for a, b, *_ in clock.spans] == [(a, b) for a, b, _ in joined] == expected
+    assert [ref for *_, ref in clock.spans] == [min((low, i, f"t:{i}") for i, (low, _) in enumerate(added) if a <= low <= b)[2] for a, b in expected]
+
+
+def two_setbacks():
+    """23 秒夹在两次回拨之间：22→21 秒见于延后写入的抽检，30→29 秒见于告警。"""
+    tape = begun()
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    for i, t in enumerate((10, 15, 20, 25), 2):
+        tape.late(t, i, t - 0.1)
+    tape.note(30, "compactor_restarted")
+    rest_check(tape, 21, 22, [["0.4000", "14.00"]])
+    tape.note(29, "compactor_restarted")
+    tape.late(40, 6, 39.9)
+    return tape.rows
+
+
+def test_g1_write_16_two_separate_setbacks_stay_separate_however_the_records_are_split():
+    rows = two_setbacks()
+    whole = Setbacks()
+    for x in rows:
+        whole.saw(x)
+    assert [(a // S, b // S) for a, b, *_ in whole.spans] == [(21, 22), (29, 30)]
+    cut = next(i for i, x in enumerate(rows) if x["kind"] == "rest_page")
+    for parts in ([rows], [rows[:cut], rows[cut:]], *([rows[:i], rows[i:]] for i in range(1, len(rows))), [[x] for x in rows]):
+        joined = Setbacks()
+        for part in parts:
+            one = Setbacks()
+            for x in part:
+                one.saw(x)
+            joined.then(one)
+        assert joined == whole
+    r = quality_report(rows, plan(40, (M1,)))
+    assert [(s["start_ns"] // S, s["end_ns"] // S) for s in r["markets"][M1]["intervals"] if s["state"] != "valid"] == [(16, 22), (24, 30)] and len(r["clock_setbacks"]) == 2
 
 
 def test_g1_write_13_a_page_written_late_is_not_a_setback():

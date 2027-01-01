@@ -4,6 +4,7 @@
 只用于质量区间，不对策略开放。
 """
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -78,13 +79,19 @@ def arrival(rec: dict) -> int | None:
     return rec["arrived_at_ns"] if "arrived_at_ns" in rec else rec.get("received_at_ns")
 
 
+def touching(spans: list, start: int, end: int) -> tuple[int, int]:
+    """互不相交、按时间排列的 [起, 止, …] 中，与 [start, end] 相交或相接的是哪几段：下标 [i, j)。"""
+    return bisect_left(spans, start, key=lambda s: s[1]), bisect_right(spans, end, key=lambda s: s[0])
+
+
 def join_span(spans: list, start: int, end: int, ref: str) -> None:
-    """并入互不相交、按时间排列的 [起, 止, 首个证据]。时钟回拨时新的一段可能更早，与其后各段并成一段。"""
-    while spans and start <= spans[-1][1]:
-        a, b, ref = spans.pop()
-        start, end = min(start, a), max(end, b)
-    if start < end:
-        spans.append([start, end, ref])
+    """并入互不相交、按时间排列的 [起, 止, 首个证据]。时钟回拨时新的一段可能更早，只与确实相交或相接的合并。"""
+    if start >= end:
+        return
+    i, j = touching(spans, start, end)
+    if i < j:
+        start, end, ref = min(start, spans[i][0]), max(end, spans[j - 1][1]), spans[i][2]
+    spans[i:j] = [[start, end, ref]]
 
 
 def level(side, price, count) -> tuple[tuple[str, int], int]:
