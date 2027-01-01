@@ -169,7 +169,7 @@ class ReadClient:
                 raise RequestFailed(f"GET {path} 返回 {status}", status, asked_s)
             if attempt == self.max_attempts:
                 break
-            self.sleep(self._delay(attempt, retry_after, path))
+            self.sleep(self._delay(attempt, retry_after, path, status))
         raise RequestFailed(f"GET {path} 重试 {self.max_attempts} 次后仍失败，末次状态 {status or '无响应'}", status, asked_s)
 
     def _once(self, target: str, path: str, signer: Signer | None, endpoint: Endpoint):
@@ -180,7 +180,7 @@ class ReadClient:
                 headers |= signer.headers(PREFIX + path)
             conn.request("GET", target, headers=headers)
             r = conn.getresponse()
-            return r.status, r.getheader("Retry-After"), r.read()
+            return r.status, r.getheader("Retry-After"), r.read() if r.status == 200 else b""  # 其余响应的正文用不到，不读，免得正文中断时连状态与等待要求一起丢掉
         except ssl.SSLCertVerificationError:
             raise RequestRefused(f"GET {path} 证书校验失败") from None
         except (OSError, http.client.HTTPException):
@@ -188,13 +188,13 @@ class ReadClient:
         finally:
             conn.close()
 
-    def _delay(self, attempt: int, retry_after: str | None, path: str) -> float:
+    def _delay(self, attempt: int, retry_after: str | None, path: str, status: int | None) -> float:
         backoff = min(self.max_delay_s, self.base_delay_s * 2 ** (attempt - 1)) * random.uniform(0.5, 1)
         asked = retry_after_s(retry_after, self.clock() / 1e9)
         if asked is None:
             return backoff
         if asked > self.max_delay_s:  # 不提前重试，交给下一次调度
-            raise RequestFailed(f"GET {path} 被要求等待超过上限", 429, asked)
+            raise RequestFailed(f"GET {path} 被要求等待超过上限", status, asked)
         return max(asked, backoff)
 
 
