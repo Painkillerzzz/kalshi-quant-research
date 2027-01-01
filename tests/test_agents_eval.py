@@ -201,8 +201,40 @@ def test_abstentions_timeouts_and_unsettled_stay_in_the_denominator():
     _, rep = go(who=who, labels=labels)
     mean = rep.arms["trio/mean_probability"]
     assert (mean.samples, mean.unsettled, mean.abstained) == (4, 1, {"quorum": 4})
-    assert mean.failures == {"abstained": 4, "late": 4} and mean.coverage == 0
+    assert mean.failures == {"abstained": 4, "late": 4} and (mean.answered, mean.settled_rate, mean.evaluable_rate, mean.scored_markets) == (0, 0.75, 0, 0)
     assert rep.arms["trio/single/c"].abstained == {"late": 4}
+
+
+def test_coverage_has_one_meaning_for_votes_and_probabilities():
+    """G5-AGENTS-118-10：多市场样本，先没有标签，再逐步补齐。投票与概率的比例始终可比。"""
+    samples = [sample(i, states=BUCKETS) for i in range(4)]
+    hot = {"probabilities": {"low": 0.6, "mid": 0.2, "high": 0.2, "gap": 0.0, "abnormal": 0.0}, "evidence_ids": ["idx"]}
+    plan = replace(PANEL, debate=None, repeat_control=False)
+    r = run(replace(DESIGN, panels=(plan,), baselines={}, reference=None), samples, {}, {"a": Scripted(hot), "b": Scripted(hot), "c": Scripted({"abstain": "x"})}, OPEN)
+    for n, settled in ((0, 0.0), (2, 0.5), (4, 1.0)):
+        rep = evaluate(r, samples, {s.sample_id: label(s, "L") for s in samples[:n]}, RS, alpha=0.05)
+        vote, mean = (rep.arms[f"trio/{x}"] for x in ("max_voting", "mean_probability"))
+        for arm in (vote, mean):
+            assert (arm.samples, arm.answer_rate, arm.settled_rate, arm.evaluable_rate, arm.evaluable) == (4, 1.0, settled, settled, n)
+        assert (vote.scored_markets, mean.scored_markets, mean.markets) == (None, 3 * n, 12)
+        assert (rep.common.decided, rep.common.decided_rate, rep.common.scored, rep.common.scored_rate) == (n, settled, 3 * n, settled)
+        assert "trio/single/c" not in {*rep.common.decided_arms, *rep.common.scored_arms} and "trio/max_voting" not in rep.common.scored_arms
+
+
+def test_methods_are_compared_only_where_all_of_them_answered():
+    """a 只答前两个样本且全对，b 全答只对一半：各自的正确数不可比，共同部分只有前两个。"""
+    class Two(Scripted):
+        def act(self, turn):
+            self.payloads = [{"s0": 0.9, "s1": 0.1}.get(turn.task.sample_id, {"abstain": "x"})]
+            return super().act(turn)
+
+    plan = PanelPlan("duo", "base", ABC[:2], (), 30 * S)
+    r, rep = go(replace(DESIGN, panels=(plan,)), who={"a": Two(), "b": Scripted(0.9)})
+    assert [(rep.arms[f"duo/single/{x}"].correct, rep.arms[f"duo/single/{x}"].decided) for x in "ab"] == [(2, 2), (2, 4)]
+    c = rep.common
+    assert c.decided_arms == ("duo/single/a", "duo/single/b")  # 基准恒为平票，没有分类结论
+    assert (c.decided, dict(c.correct)) == (2, {"duo/single/a": 2, "duo/single/b": 1})
+    assert c.scored == 2 and dict(c.brier) == pytest.approx({"baseline/flat": 0.25, "duo/single/a": 0.01, "duo/single/b": 0.41})
 
 
 def test_latency_is_measured_to_the_moment_the_result_is_usable():
