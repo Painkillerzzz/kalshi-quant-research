@@ -413,7 +413,7 @@ def describe(
         attempts = registry.multiplicity(e.family_id)
         report = {
             "schema": "devset-report/1", "status": "descriptive_only", "limits": ["只比较概率，没有成交、费用与收益", "未作盘口、合约全集与策略输入的同源核验，不能用于晋级或开封盲测"],
-            "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.head(),
+            "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.current_head(),
             "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dev.withheld, "folds": per_fold,
             **_compare(dev, pairs, lost, absent, alpha, attempts, remaining_edges_ns),
         }  # fmt: skip

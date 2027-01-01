@@ -271,11 +271,18 @@ class Registry:
     # ---- 核对 ----
 
     def head(self) -> str:
-        """最后一行的摘要。写进报告后，末尾被截去也能发现。"""
+        """本地这一份的末行摘要，只供诊断：不核对锚点，别的复制件可能已继续登记。写进报告用 current_head。"""
         row = self._db.execute("SELECT chain FROM log ORDER BY seq DESC LIMIT 1").fetchone()
         return row[0] if row else ""
 
+    def current_head(self) -> str:
+        """供报告引用的末行摘要。在同一事务内核对本地链条完整、且与锚点一致；写进报告后，末尾被截去也能发现。"""
+        with self._read():
+            self.verify()
+            return self.head()
+
     def verify(self) -> None:
+        """只核对本地链条完整，不说明它是当前有效的那一份。"""
         prev = ""
         for i, (seq, kind, key, body, at_ns, chain) in enumerate(self._db.execute("SELECT * FROM log ORDER BY seq"), 1):
             if seq != i or chain != _chain(prev, seq, kind, key, body, at_ns):

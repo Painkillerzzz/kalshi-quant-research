@@ -321,3 +321,25 @@ def test_real_experiments_left_in_an_unanchored_registry_cannot_be_used(tmp_path
         with pytest.raises(ValueError, match="非合成"):
             USES[use](r, real)
         assert r.head() == head
+
+
+def test_a_stale_copy_may_be_inspected_but_cannot_sign_a_report(tmp_path, e):
+    """G5-EVAL-163-04：两份已打开的同步副本，一份继续追加。另一份的链条仍完整，可作本地诊断，但不得给出供报告引用的末行。"""
+    copied(tmp_path, "copy")
+    with opened(tmp_path) as old, opened(tmp_path, "copy") as new:
+        assert old.current_head() == new.current_head() == old.head()
+        new.begin(started(e, seed=2))
+        old.verify()
+        assert old.head() and old.experiment(e.experiment_id) == e
+        before = old.head(), new.head()
+        with pytest.raises(StaleRegistry):
+            old.current_head()
+        assert (old.head(), new.head()) == before and new.current_head() == new.head()
+
+
+def test_a_broken_chain_cannot_sign_a_report(tmp_path, e):
+    with opened(tmp_path) as r:
+        r._db.execute("DROP TRIGGER log_no_update")
+        r._db.execute("UPDATE log SET body='{}' WHERE kind='begin'")
+        with pytest.raises(ValueError, match="摘要链"):
+            r.current_head()
