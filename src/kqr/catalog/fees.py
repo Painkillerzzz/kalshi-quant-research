@@ -75,17 +75,17 @@ class _Halt:
     """事件费率从 since 起未知。与费率陈述分开记，其间到期的排期不能使它恢复。"""
 
     since_ns: int
-    last_ns: int  # 最近一份不可信证据的收到时刻。此后才发起的事件页方能恢复
+    last_ns: int  # 最近一份不可信证据或更晚的推送的收到时刻。此后才发起的事件页方能恢复
     sources: tuple[_Statement, ...]
     to_ns: int | None = None  # 恢复的时刻
-    pending: tuple | None = None  # (到期时刻, 费率)：推送与这条未到期的排期相同，可能只是预告，到期即止；排期撤回则不止
+    pending: tuple | None = None  # (到期时刻, 费率)：推送与这条未到期的排期相同，可能只是预告，到期即止。排期一经撤回或改动即永久置空，改等事件页
 
-    def end(self, known: tuple[_Statement, ...]) -> int | None:
-        due = self.pending[0] if self.pending and self.pending in {(s.since_ns, s.fee) for s in known} else None
-        return self.to_ns if self.to_ns is not None else due
+    @property
+    def end_ns(self) -> int | None:
+        return self.to_ns if self.to_ns is not None else self.pending and self.pending[0]
 
-    def covers(self, known: tuple[_Statement, ...], t: int) -> bool:
-        return self.since_ns <= t and ((end := self.end(known)) is None or t < end)
+    def covers(self, t: int) -> bool:
+        return self.since_ns <= t and (self.end_ns is None or t < self.end_ns)
 
 
 @dataclass(frozen=True)
@@ -214,16 +214,17 @@ class FeeTable:
         new = _Pushed(sent * 10**6 if type(sent) is int else None, (subscription, sid), seq, _Statement(now, fee, now, ref))
         last = self._pushed.get(key)
         later = True if last is None else new.after(last)
-        if later is None and fee != last.statement.fee:
-            return self._distrust(env, event, now, [last.statement.evidence_id, ref])
-        if not later:
-            return
-        self._pushed[key] = new
+        if later is False or (later is None and new.sent_ns is not None and new.sent_ns == last.sent_ns and fee == last.statement.fee):
+            return  # 更早的，或另一条连接送来的同一份
+        if later:
+            self._pushed[key] = new
         known, halt = self._current((env, "event", event)), self._halted((env, "event", event), now)
-        if halt:  # 只有事件页能恢复。与所预告的不同，则不再以到期为止
-            return self._distrust(env, event, now, [ref]) if halt.pending and halt.pending[1] != fee else None
+        if halt:  # 只有此后发起的事件页能恢复，在途的页未必含这次变更。与所预告的不同，则不再以到期为止
+            return self._distrust(env, event, now, [ref], halt.pending if halt.pending and halt.pending[1] == fee else None)
         if _at(known, now)[0] == fee:
             return
+        if not later:
+            return self._distrust(env, event, now, [last.statement.evidence_id, ref])
         asked = self._asked.get(key)
         if new.sent_ns is not None and asked is not None and new.sent_ns <= asked:  # 发出后才去取的事件页给出另一种内容
             return self._distrust(env, event, now, [ref]) if asked - new.sent_ns <= CLOCK_GRACE_NS else None
@@ -244,7 +245,7 @@ class FeeTable:
 
     def _halted(self, key: tuple, now: int) -> _Halt | None:
         halts = self._halts.get(key)
-        return halts[-1] if halts and halts[-1].covers(self._current(key), now) else None
+        return halts[-1] if halts and halts[-1].covers(now) else None
 
     def _join(self, env: str, params: dict, following: str, ids: set) -> set | None:
         """事件变更分页。只有从首页接到末页的完整一轮，才返回其中全部编号。"""
@@ -276,6 +277,9 @@ class FeeTable:
                         del known[n]
                     touched.add(ticker)
         for ticker in touched:
+            key = (env, scope, ticker)
+            if (halt := self._halted(key, now)) and halt.pending and halt.pending not in {(s.since_ns, s.fee) for s in self._current(key)}:
+                self._halts[key][-1] = replace(halt, pending=None)  # 此后再公告同样的排期，也不恢复以到期为止
             self._record(env, scope, ticker, now)
 
     def _state(self, env: str, scope: str, ticker: str, fee: tuple, now: int, ref: str, asked: int | None = None) -> None:
@@ -287,6 +291,11 @@ class FeeTable:
             if freed:
                 self._halts[key][-1] = replace(halt, to_ns=now)
                 self._record(env, scope, ticker, now)
+            return
+        push = self._pushed.get((env, ticker)) if scope == "event" else None
+        if push and asked is not None and asked <= push.statement.known_at_ns:  # 请求在途时到了推送，页面未必含它
+            if halt is None and push.sent_ns is not None and push.sent_ns <= asked:
+                self._distrust(env, ticker, now, [push.statement.evidence_id, ref])
             return
         recent = [s.since_ns for s in known if now - CLOCK_GRACE_NS < s.since_ns <= now]
         if any(_at(known, t - 1)[0] == fee for t in recent):
@@ -332,7 +341,7 @@ class FeeTable:
             return Answer(None, "unsupported", detail=kind, **about)
         # 相邻而内容相同的段合并，轮询次数不影响区间
         same = lambda t: (s := _resolve(series, event, t)) is not None and (s.scope, s.fee) == (here.scope, here.fee)  # noqa: E731
-        since = {s.since_ns for s in (*series.statements, *event.statements)} | {t for h in event.halts for t in (h.since_ns, h.end(event.statements)) if t is not None}
+        since = {s.since_ns for s in (*series.statements, *event.statements)} | {t for h in event.halts for t in (h.since_ns, h.end_ns) if t is not None}
         start = None
         for t in sorted((t for t in since if t <= trade_time_ns), reverse=True):
             if not same(t):
@@ -388,7 +397,7 @@ def _at(statements: tuple[_Statement, ...], t: int) -> tuple[tuple | None, tuple
 
 def _resolve(series: _State, event: _State, t: int) -> _Segment | None:
     """事件覆盖优先，类型与乘数各自独立回落到系列。"""
-    if halt := next((h for h in event.halts if h.covers(event.statements, t)), None):
+    if halt := next((h for h in event.halts if h.covers(t)), None):
         return _Segment("event", None, halt.sources)
     override, sources = _at(event.statements, t)
     if sources and override is None:

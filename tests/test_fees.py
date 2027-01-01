@@ -368,9 +368,9 @@ def test_different_changes_that_cannot_be_ordered_stop_until_a_page(sent):
     p = Polls().quiet(H)
     a = fee_frame(p, 2 * H, sent=sent)
     b = fee_frame(p, 2 * H + S, mult=3, conn="b", sent=sent)
-    fee_frame(p, 2 * H + 2 * S, mult=3, seq=2)
+    c = fee_frame(p, 2 * H + 2 * S, mult=3, seq=2)  # 停用期间更晚的推送也列为证据
     got = ask(p, 2 * H + 3 * S)
-    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b}) and mults(p, 2 * H) == ["2"]
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b, c}) and mults(p, 2 * H) == ["2"]
     p.event(2 * H + 600 * S, fee_type_override="quadratic", fee_multiplier_override=3)
     assert mults(p, 2 * H + 599 * S, 2 * H + 600 * S) == ["conflict", "3"]
 
@@ -525,6 +525,81 @@ def test_later_bad_evidence_during_a_stop_needs_a_page_asked_after_it():
     assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b})
     p.event(2 * H + 20 * S, asked=2 * H + 10 * S + 1)
     assert mults(p, 2 * H + 20 * S) == ["1"]
+
+
+@pytest.mark.parametrize("bad_in_page", [False, True])
+@pytest.mark.parametrize("kw, page, want", [({}, {}, "2"), (CLEAR, SETTING, "1")])
+def test_a_change_arriving_while_the_recovery_page_is_in_flight_is_not_lost(kw, page, want, bad_in_page):
+    """停用后发起的页，若其间又到了更晚的推送，页面可能还是旧的，须等再下一次。"""
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 100 * S, seq=-1)
+    fee_frame(p, 102 * S, seq=2, conn="b" if bad_in_page else "a", **kw)
+    p.event(103 * S, asked=101 * S, **page)
+    p.event(104 * S, asked=102 * S, **page)  # 与推送同时发起，也不能证明在其后
+    assert mults(p, 103 * S, 104 * S) == ["conflict"] * 2
+    past = ask(p, 103 * S, decided=104 * S)
+    p.event(110 * S, asked=102 * S + 1, **({} if kw else SETTING))
+    assert mults(p, 109 * S, 110 * S) == ["conflict", want] and ask(p, 103 * S, decided=200 * S).reason == "conflict" and ask(p, 103 * S, decided=104 * S) == past
+
+
+def test_copies_and_older_changes_during_a_stop_do_not_delay_recovery():
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 90 * S, seq=5)
+    fee_frame(p, 100 * S, seq=-1)
+    for kw in ({"seq": 5, "sent": 90 * S}, {"seq": 4, "mult": 3}, {"seq": 5, "conn": "b", "sent": 90 * S}, {"seq": 4, "conn": "b", "sent": 80 * S, "mult": 3}):
+        fee_frame(p, 102 * S, **kw)
+    p.event(103 * S, asked=101 * S, **SETTING)
+    assert mults(p, 102 * S, 103 * S) == ["conflict", "2"]
+
+
+def test_a_change_without_a_sending_time_may_be_new_even_when_it_repeats_the_last_one():
+    """另一条连接送来与上一份相同而没有发出时刻的推送：可能是迟到的同一份，也可能是清除之后又设置。"""
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 90 * S, sent=None)
+    fee_frame(p, 91 * S, sent=None, conn="b")
+    assert mults(p, 91 * S) == ["2"]
+    p.event(600 * S)
+    fee_frame(p, 700 * S, sent=None, conn="b", seq=9)
+    assert mults(p, 600 * S, 700 * S) == ["1", "conflict"]
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 90 * S, sent=None)
+    fee_frame(p, 100 * S, seq=-1)
+    fee_frame(p, 102 * S, sent=None, conn="b")
+    p.event(103 * S, asked=101 * S)
+    assert mults(p, 103 * S) == ["conflict"]
+
+
+def test_a_page_asked_for_before_a_change_arrived_does_not_override_it():
+    """未停用时同理。推送其实早于请求的，两者先后不明，停用。"""
+    for sent, shown, want in ((102 * S, 3, "2"), (None, 3, "2"), (100 * S, 3, "conflict"), (100 * S, None, "conflict"), (100 * S, 2, "2")):
+        p = Polls().quiet(50 * S)
+        fee_frame(p, 102 * S, sent=sent)
+        p.event(103 * S, asked=101 * S, **({} if shown is None else {**SETTING, "fee_multiplier_override": shown}))
+        assert mults(p, 103 * S) == [want]
+
+
+@pytest.mark.parametrize("how", ["other_id", "moved_and_back", "incomplete", "swapped_in_one_page"])
+def test_a_withdrawn_announcement_announced_again_does_not_end_the_stop(how):
+    p, due = Polls().quiet(H), 5 * H
+    change = ("SYN-E", "quadratic", 2, due)
+    p.event_changes(2 * H, ("c1", *change))
+    fee_frame(p, 3 * H)
+    known = [ask(p, t, decided=3 * H) for t in (4 * H, due)]
+    if how == "other_id":
+        p.event_changes(3 * H + S)
+        p.event_changes(3 * H + 2 * S, ("c2", *change))
+    elif how == "moved_and_back":
+        p.event_changes(3 * H + S, ("c1", "SYN-E", "quadratic", 2, due + H))
+        p.event_changes(3 * H + 2 * S, ("c1", *change))
+    elif how == "incomplete":  # 没有走完的一轮不证明撤回
+        p.event_changes(3 * H + S, cursor="more")
+    else:  # 同一页里换了编号，始终在排期中
+        p.event_changes(3 * H + S, ("c2", *change))
+    gone = how in ("other_id", "moved_and_back")
+    assert mults(p, due - 1, due) == ["conflict", "conflict" if gone else "2"]
+    assert [ask(p, t, decided=3 * H) for t in (4 * H, due)] == known
+    p.event(due + S, **SETTING)
+    assert mults(p, due + S) == ["2"]
 
 
 def test_the_time_a_page_was_asked_for_is_part_of_the_input_digest():
