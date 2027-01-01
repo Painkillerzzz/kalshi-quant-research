@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta
 from functools import partial
@@ -199,13 +199,6 @@ def permit(licenses: Mapping[str, License], *uses: str, kinds: tuple[str, ...] =
         raise PermissionError(f"来源未获准许: {bad}")
 
 
-def guarded[T](items: Iterable[T], check: Callable[[], None]) -> Iterator[T]:
-    """写盘途中逐份再核对，早些发现撤回。最后一次核对在改名之前，由写出的一方做。"""
-    for x in items:
-        check()
-        yield x
-
-
 def _problem(fact: Fact) -> str | None:
     v = fact.value
     if isinstance(v, Quote):
@@ -255,5 +248,5 @@ def manifest(rows: list[dict], catalog: NbaCatalog, listed: tuple[UniverseRow, .
     inputs = {"records": sorted(digest(r) for r in rows), "approvals": sorted(digest(asdict(a)) for a in catalog.approvals), "universe": sorted(digest(asdict(r)) for r in listed)}
     return Manifest(
         catalog.environment, commit, min(times), max(times) + 1, tuple(Source(k, licenses.get(k, License()), have[k], (SERIES,)) for k in KINDS), tuple((k, digest(v)) for k, v in inputs.items()), max(seen),
-        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME,
+        {"samples": listed[0].sample.definition}, EXTRACTORS[task].features.feature_version, 0, {"task": task, "rejected_pages": str(len(catalog.rejected))}, terms_sources=_GAME, universe_sources=_GAME,
     )  # fmt: skip
