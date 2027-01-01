@@ -217,7 +217,7 @@ class Live:
             now = time.monotonic()
             reason = str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__
             if not self.store.full:
-                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "received_at_ns": time.time_ns()})
+                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "raw_kept": False, "received_at_ns": time.time_ns()})
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
                 self._failing[series] = now
                 _notice("discovery_failed", series, reason)

@@ -552,7 +552,7 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
     same = [r["terms_sha256"] == r["kept_terms_sha256"] for r in checks]
     assert same[0] and not same[-1] and same == sorted(same, reverse=True)  # 定义已变而未另存的，也看得出来
     failed = [r for r in rows if r.get("event") == "discovery_failed" and r["series"] == "SYNB"]
-    assert failed and failed[0]["reason"] == "查询失败"
+    assert failed and failed[0]["reason"] == "查询失败" and failed[0]["raw_kept"] is False
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
