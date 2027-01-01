@@ -111,8 +111,8 @@ class SeriesPrep:
     def _one(self, name: str, rows: list[Sequence], at: list[int]) -> Steps:
         take, shape, channels = self.take.get(name), self.shapes[name], self.channels[name]
         picked = [_pick(q, take) for q in rows]
-        longest = max(1, *map(len, picked)) if self.trim else min(take.steps, self.max_steps[name]) if take else self.max_steps[name]
-        size = (len(rows), longest)
+        length = np.array([len(p) for p in picked], np.int64)
+        size = (len(rows), self.width(name, length))
         x, code = np.zeros((*size, math.prod(shape)), np.float64), np.zeros((*size, math.prod(shape)), np.uint8)
         offset, age = np.zeros(size, np.int64), np.full(size, -1, np.int64)
         for i, steps in enumerate(picked):
@@ -122,10 +122,18 @@ class SeriesPrep:
                 offset[i, t] = s.at_ns - at[i]
                 if s.stamp is not None:
                     age[i, t] = at[i] - s.stamp.visible_at_ns
-        x, code = x.reshape(*size, *shape), code.reshape(*size, *shape)
-        observed = code == 1
+        return self.standardized(name, x.reshape(*size, *shape), code.reshape(*size, *shape), length, offset, age)
+
+    def width(self, name: str, length: np.ndarray) -> int:
+        """时间轴的长度。length 为各样本截短后的步数。"""
+        if self.trim:
+            return max(1, int(length.max(initial=0)))
+        return min(self.take[name].steps, self.max_steps[name]) if name in self.take else self.max_steps[name]
+
+    def standardized(self, name: str, x: np.ndarray, code: np.ndarray, length: np.ndarray, offset: np.ndarray, age: np.ndarray) -> Steps:
+        channels, observed = self.channels[name], code == 1
         x = np.where(observed, (x - [c.mean for c in channels]) / [c.std for c in channels], 0).astype(np.float32)
-        return Steps(x, observed, code, np.array([len(p) for p in picked], np.int64), offset, age)
+        return Steps(x, observed, code, length, offset, age)
 
     def to_json(self) -> dict:
         return {

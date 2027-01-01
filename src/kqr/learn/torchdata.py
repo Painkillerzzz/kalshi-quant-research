@@ -33,9 +33,10 @@ class SliceDataset(IterableDataset):
 
     def __init__(
         self, access: DataAccess, collate: Collator, *, batch_size: int, sample_ids: Collection[str] | None = None, targets: Targets | None = None,
-        shuffle: tuple[int, Scope] | None = None, shard: tuple[int, int] = (0, 1), buffer: int = 4096,
+        shuffle: tuple[int, Scope] | None = None, shard: tuple[int, int] = (0, 1), buffer: int = 4096, columnar: bool = False,
     ):  # fmt: skip
         self.access, self.collate, self.batch_size, self.shuffle, self.shard, self.buffer = access, collate, batch_size, shuffle, shard, buffer
+        self.columnar = columnar  # 为真时按列读取，access 须有 batches；批次内容相同，打乱的次序不同
         self.sample_ids = sample_ids if targets is None else frozenset(targets.ids if sample_ids is None else set(targets.ids) & set(sample_ids))
         self.targets, self.epoch = targets and targets.lookup(), 0
 
@@ -48,7 +49,14 @@ class SliceDataset(IterableDataset):
         k, n = (info.id, info.num_workers) if info else (0, 1)
         shuffle = self.shuffle and (self.shuffle[0] * 1_000_003 + self.epoch, self.shuffle[1])
         shard = (self.shard[0] + self.shard[1] * k, self.shard[1] * n)
-        for rows in stream(self.access, sample_ids=self.sample_ids, batch_size=self.batch_size, shard=shard, shuffle=shuffle, buffer=self.buffer):
+        how = {"sample_ids": self.sample_ids, "batch_size": self.batch_size, "shard": shard, "shuffle": shuffle, "buffer": self.buffer}
+        if self.columnar:
+            from kqr.learn import columns  # 只有按列读取才需要 pyarrow
+
+            for batch in columns.stream(self.access, self.collate, **how):
+                yield tensors(batch, self.targets)
+            return
+        for rows in stream(self.access, **how):
             yield tensors(self.collate(rows), self.targets)
 
 

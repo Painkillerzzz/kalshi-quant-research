@@ -1,0 +1,100 @@
+"""按列成批读取与逐个切片得到逐位相同的批次。合成数据。"""
+
+from functools import partial
+
+import pytest
+from learn_samples import HAVE, needs
+
+pytestmark = needs("numpy", "pyarrow", "torch")
+DOMAINS = ("btc15m", "weather_high", "nba_game")
+if all(HAVE.values()):
+    import numpy as np
+    import torch
+    from torch.utils.data import DataLoader
+
+    from kqr.data.store import Dataset, write
+    from kqr.data.synthetic import manifest, opener, world
+    from kqr.data.view import build
+    from kqr.learn.columns import collate
+    from kqr.learn.sequences import Collator, SeriesPrep, Take
+    from kqr.learn.tabular import TabularPrep
+    from kqr.learn.torchdata import SliceDataset
+    from kqr.learn.training import Scope
+
+H = 3600 * 10**9
+
+
+@pytest.fixture(scope="module", params=DOMAINS)
+def built(request, tmp_path_factory):
+    domain, root = request.param, tmp_path_factory.mktemp(request.param)
+    w = world(domain)
+    m = manifest(w, domain)
+    write(root / "d", m, w.extractor.features, w.universe, build(w.universe, partial(opener, domain, 6, 1), m.snapshot_id), partition_ns=H)
+    d = Dataset(root / "d", use="training")
+    rows = list(d.slices())
+    half = rows[: len(rows) // 2]
+    return d, rows, half, Scope(0, rows[len(rows) // 2].sample.decision_time_ns + 1, frozenset(s.sample.sample_id for s in half))
+
+
+def joins(d, half, scope):
+    """两种表格写法，以及全窗口、截短并隔步、按批裁尾三种序列写法。"""
+    take = {q.name: Take(2, 2) for q in d.features.sequences}
+    for style, kw in (("linear", {}), ("tree", {"take": take}), ("linear", {"trim": True})):
+        yield Collator(TabularPrep.fit(d.features, half, scope, style=style), SeriesPrep.fit(d.features, half, scope, **kw))
+
+
+def same(a, b):
+    assert (a.ids, a.groups, a.static.names) == (b.ids, b.groups, b.static.names) and a.series.keys() == b.series.keys()
+    pairs = [(getattr(a.static, k), getattr(b.static, k)) for k in ("x", "reasons", "decision_time_ns")]
+    pairs += [(getattr(a.series[n], k), getattr(b.series[n], k)) for n in a.series for k in ("x", "observed", "code", "length", "offset_ns", "age_ns")]
+    for x, y in pairs:
+        assert x.dtype == y.dtype and x.shape == y.shape and (x.tobytes() == y.tobytes() if x.dtype != object else x.tolist() == y.tolist())
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_columns_give_the_same_batch_bit_for_bit(built, size):
+    d, rows, half, scope = built
+    for join in joins(d, half, scope):
+        got = [collate(join, b, d.features.feature_version) for b in d.batches(size)]
+        for k, b in enumerate(got):
+            same(b, join(rows[k * size : (k + 1) * size]))
+        assert sum(len(b.ids) for b in got) == len(rows)
+
+
+def test_unregistered_versions_and_missing_columns_are_refused(built):
+    d, _, half, scope = built
+    join = next(joins(d, half, scope))
+    with pytest.raises(ValueError, match="特征版本"):
+        collate(join, next(d.batches(2)), "other")
+    with pytest.raises(ValueError, match="缺少"):
+        collate(join, next(d.batches(2, columns=[d.features.features[0].name])), d.features.feature_version)
+
+
+def loaded(ds, workers):
+    return list(DataLoader(ds, batch_size=None, num_workers=workers, multiprocessing_context="spawn" if workers else None))
+
+
+def test_loader_reads_by_column(built):
+    d, rows, half, scope = built
+    join = next(joins(d, half, scope))
+    plain, fast = (loaded(SliceDataset(d, join, batch_size=5, columnar=c), 0) for c in (False, True))
+    assert [b["sample_id"] for b in plain] == [b["sample_id"] for b in fast] and all(torch.equal(a["static"], b["static"]) for a, b in zip(plain, fast, strict=True))
+    split = [i for b in loaded(SliceDataset(d, join, batch_size=5, columnar=True), 2) for i in b["sample_id"]]
+    assert len(split) == len(rows) and set(split) == {s.sample.sample_id for s in rows}
+
+
+def test_shuffling_by_column_keeps_every_row_intact(built):
+    d, _, half, scope = built
+    join = list(joins(d, half, scope))[2]
+    ds = SliceDataset(d, join, batch_size=3, sample_ids=scope.ids, shuffle=(1, scope), buffer=7, columnar=True)
+    first, again = loaded(ds, 0), loaded(ds, 0)
+    order = [i for b in first for i in b["sample_id"]]
+    assert order == [i for b in again for i in b["sample_id"]] and sorted(order) == sorted(scope.ids) and order != [s.sample.sample_id for s in half]
+    by_id = {s.sample.sample_id: s for s in half}
+    for b in first:
+        want = join([by_id[i] for i in b["sample_id"]])
+        assert np.array_equal(b["static"].numpy(), want.static.x.astype(np.float32)) and all(np.array_equal(b["series"][n]["x"].numpy(), s.x) for n, s in want.series.items())
+    ds.set_epoch(1)
+    assert [i for b in loaded(ds, 0) for i in b["sample_id"]] != order
+    with pytest.raises(ValueError, match="训练段"):
+        loaded(SliceDataset(d, join, batch_size=3, shuffle=(1, scope), columnar=True), 0)

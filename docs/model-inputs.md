@@ -38,6 +38,7 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 - 每个格子有一个 `code`：填充、有观测、或具体缺失原因。未观测的格子 `x` 为零，只有 `observed` 为真时才是真实取值，模型须同时使用两者。
 - `offset_ns` 是步的时刻减决策时刻，已发布的预报与赛程可以为正。`age_ns` 是决策时刻减可见时刻。
 - 窗口由数据入口逐样本取定，这里只从末端截短（`Take`），不跨样本拼接。
+- 落盘数据集可按列读取：`SliceDataset(..., columnar=True)` 或 `kqr.learn.columns.stream`，批次与逐个切片逐位相同，快得多。打乱改为以连续的 `buffer` 个样本为一段、段内随机，次序与逐个读取不同，训练结果也随之不同。拟合预处理器仍逐个读取。
 - 多进程按样本键分片，各份互不重叠，合起来恰为全部。PyTorch 自身多线程，Linux 上请给 DataLoader 传 `multiprocessing_context="spawn"`，不用默认的 fork。打乱只许在训练段内，次序由种子、轮次与分片决定；换进程数会改变批次次序，因此也会改变训练结果。
 
 ## 拟合隔离
