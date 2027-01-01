@@ -191,6 +191,11 @@ def test_unknown_usage_and_version_stay_unknown():
     assert Usage(None, 5).total is None and Usage(3, 5).total == 8
 
 
+def test_effort_is_limited_to_levels_every_vendor_has():
+    with pytest.raises(ValueError, match="力度"):
+        Sampling(effort="max")
+
+
 def test_default_limits_allow_no_spending():
     assert Limits().max_cost_microusd == 0
     with pytest.raises(ValueError, match="上限"):

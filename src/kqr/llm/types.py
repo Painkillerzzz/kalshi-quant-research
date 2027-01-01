@@ -24,7 +24,7 @@ TOLERANCE = 1e-6  # 概率之和的容差。超出即格式错误，不代为归
 FAILURES = (
     "refused",  # 模型或供应商的安全策略拒答
     "truncated",  # 到达长度上限，内容不完整
-    "timeout",  # 本地超时，且确知未产生可用结果
+    "timeout",  # 本地等待超时；服务端可能已经处理并计费，不自动重发
     "rate_limited",
     "malformed",  # 有响应，但不符合输出契约
     "no_evidence",  # 未引用证据，或引用了请求里没有的证据
@@ -50,6 +50,7 @@ class ModelRef:
     provider: str
     model_id: str  # 请求时写的名称，可能是别名；实际服务版本见 GenerationResult.served_version
     deployment: str | None = None
+    pinned: bool = False  # 已核实 model_id 就是固定版本，不是别名
 
     def __post_init__(self):
         _need(self.provider in PROVIDERS and bool(self.model_id), "供应商未知或缺少模型标识")
@@ -174,7 +175,10 @@ class Sampling:
     temperature: float | None = None
     top_p: float | None = None
     seed: int | None = None
-    effort: str | None = None
+    effort: str | None = None  # 推理力度，只用三家共有的三档
+
+    def __post_init__(self):
+        _need(self.effort in (None, "low", "medium", "high"), "推理力度只能是 low、medium、high")
 
     @property
     def requested(self) -> tuple[str, ...]:
@@ -293,11 +297,12 @@ class GenerationResult:
     payload: str | None = None  # 按 response_schema 核对过的 JSON 原文
     forecast: Forecast | None = None
     tool_calls: tuple[ToolCall, ...] = ()
-    served_version: str | None = None  # 供应商报告的实际版本；空即版本未知
+    served_version: str | None = None  # 供应商报告的实际版本；只回显了别名时为空，即版本未知
     provider_request_id: str | None = None
     usage: Usage | None = None
     cost_microusd: int | None = None  # 空即未知，不能按免费处理
     attempts: int = 1
+    retry_after_ns: int | None = None  # 供应商要求的等待时长，仅限流与过载时有
     native: Native | None = field(default=None, repr=False, compare=False)
 
     @classmethod
