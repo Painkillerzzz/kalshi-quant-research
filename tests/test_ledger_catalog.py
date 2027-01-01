@@ -146,6 +146,18 @@ def test_a_window_reaching_into_a_change_that_cannot_be_ordered_gives_no_rate():
     assert len(terms(p, end=T0 + 3 * H, decided=END)) == 2  # 停用之前的窗口照常
 
 
+def test_a_window_opening_on_overlapping_pages_during_a_stop_gives_no_rate():
+    p, three, four = Polls().quiet(H), {"fee_type_override": "quadratic", "fee_multiplier_override": 3}, {"fee_type_override": "quadratic", "fee_multiplier_override": 4}
+    p.event(H + 3 * S, asked=H, **three)
+    fee_frame(p, H + 4 * S, sent=H + S)
+    p.event(H + 8 * S, asked=H + 3 * S + S // 2, **four)
+    p.event(H + 9 * S, asked=H + 5 * S, **three)
+    at = T0 + H + 9 * S
+    assert terms(p, start=at, end=at + H, decided=at) == ()
+    p.event(H + 20 * S, asked=H + 19 * S, **four)
+    assert terms(p, start=at, end=at + H, decided=END) == () and len(terms(p, start=T0 + H + 20 * S, end=END, decided=END)) == 1
+
+
 def test_a_segment_after_a_clearing_carries_the_clearing():
     p = Polls().quiet(H)
     fee_frame(p, H + S)

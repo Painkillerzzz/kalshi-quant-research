@@ -582,11 +582,11 @@ def test_a_change_older_than_an_unorderable_one_already_received_is_ignored():
 
 def test_a_change_overtaken_by_an_unorderable_one_is_not_applied():
     """先到一份没有发出时刻、与现值相同的，随后到的变更可能比它更早。"""
-    for late, want in ((S, "conflict"), (121 * S, "3")):
+    for late, sent, want in ((S, 309 * S, "conflict"), (121 * S, 309 * S, "conflict"), (121 * S, 310 * S + MS, "3")):
         p = Polls().quiet(50 * S)
         fee_frame(p, 300 * S)
         b = fee_frame(p, 310 * S, conn="b", sent=None, seq=5)
-        c = fee_frame(p, 310 * S + late, seq=2, mult=3, sent=309 * S)
+        c = fee_frame(p, 310 * S + late, seq=2, mult=3, sent=sent)
         got = ask(p, 310 * S + late)
         assert (got.reason or got.value.multiplier) == want and (want == "3" or {got.evidence_id, *got.related_evidence} == {b, c})
 
@@ -755,6 +755,54 @@ def test_a_change_sent_while_a_page_was_in_flight_does_not_replace_what_it_showe
     assert ask(p, 303 * S) == before and ask(p, 303 * S, decided=400 * S).value.multiplier == "3"
 
 
+def stopped_at_304(clear):
+    """第 303 秒的页已是现值，第 304 秒才收到在途期间发出的推送，停用。"""
+    p = Polls().quiet(50 * S)
+    p.event(303 * S, asked=300 * S, **{**SETTING, "fee_multiplier_override": 3})
+    fee_frame(p, 304 * S, sent=301 * S, **(CLEAR if clear else {}))
+    return p, {**SETTING, "fee_multiplier_override": 3}, {} if clear else {**SETTING, "fee_multiplier_override": 4}
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("b_asked", [303 * S + S // 2, 304 * S - 1, 304 * S, 304 * S + 1])
+@pytest.mark.parametrize("swapped", [False, True])
+def test_overlapping_pages_during_a_stop_cannot_end_it(swapped, b_asked, clear):
+    """两页取值不同而请求重叠，与停用前同值的一页也可能更旧。"""
+    p, old, new = stopped_at_304(clear)
+    before, early = ask(p, 303 * S), b_asked <= 304 * S
+    pages = {}
+    for at, name in ((308, "a"), (309, "b")) if swapped else ((308, "b"), (309, "a")):
+        pages[name] = p.event(at * S, asked=305 * S if name == "a" else b_asked, **(old if name == "a" else new))
+    got = ask(p, 309 * S)
+    assert got.reason == "conflict" and set(pages.values()) <= {got.evidence_id, *got.related_evidence}
+    fresh = "1" if clear else "4"
+    assert mults(p, 308 * S) == ["3" if swapped else "conflict" if early or clear else fresh]  # 当时只有一份请求在停用之后的页；120 秒内又见旧值的不算
+    fee_frame(p, 310 * S, sent=301 * S, **(CLEAR if clear else {}))  # 重送
+    p.event(311 * S, asked=b_asked, **new)
+    assert mults(p, 310 * S, 311 * S) == ["conflict"] * 2
+    p.event(450 * S, asked=440 * S, **new)
+    assert mults(p, 449 * S, 450 * S) == ["conflict", fresh]
+    assert ask(p, 309 * S, decided=400 * S).reason == "conflict" and ask(p, 303 * S) == before
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("asked, want", [(308 * S - 1, "conflict"), (308 * S, "conflict"), (308 * S + 1, "3")])
+def test_only_a_page_asked_for_after_the_contrary_one_arrived_ends_the_stop(asked, want, clear):
+    p, old, new = stopped_at_304(clear)
+    p.event(308 * S, asked=303 * S, **new)
+    p.event(309 * S, asked=asked, **old)
+    assert mults(p, 308 * S, 309 * S) == ["conflict", want]
+
+
+def test_a_page_asked_for_after_a_scheduled_change_but_showing_the_old_value_cannot_be_ordered():
+    """可能是页面滞后，也可能到期后又改了回去。"""
+    for asked, want in ((599 * S, "conflict"), (720 * S, "conflict"), (720 * S + 1, "1")):
+        p = Polls().quiet(50 * S)
+        p.event_changes(100 * S, ("c", "SYN-E", "quadratic", 3, 600 * S))
+        p.event(721 * S, asked=asked)
+        assert mults(p, 721 * S) == [want]
+
+
 def test_a_change_sent_before_a_page_without_a_request_time_arrived_cannot_be_ordered():
     for sent, want in ((1, "conflict"), (303 * S, "conflict"), (303 * S + MS, "2")):
         p = Polls().quiet(50 * S)
@@ -868,7 +916,7 @@ def test_no_answer_goes_back_behind_evidence_already_received():
     假设同一连接内不乱序，发出时刻属实。部分变更事先排期，由变更列表公布。
     """
     values, answered = {None: (None, None), 2: ("quadratic", 2), 3: ("quadratic", 3)}, 0
-    for seed in range(300):
+    for seed in range(600):
         r, p, t, last = random.Random(seed), Polls().quiet(H), 7200, {"a": 0, "b": 0}
         gap, truth, arrivals = r.choice([5, 300]), [(0, None)], []
         for n in range(r.randint(1, 4)):
@@ -877,10 +925,11 @@ def test_no_answer_goes_back_behind_evidence_already_received():
             for conn in "ab":
                 last[conn] = max(last[conn] + 0.1, t + r.randint(0, 4) + 0.1)
                 arrivals.append((last[conn], t, truth[-1][1], {"conn": conn, "seq": -1 if r.random() < 0.15 else n + 1, "sent": None if r.random() < 0.3 else t * S}))
-        for _ in range(r.randint(1, 5)):
-            asked = 7200 + r.randint(0, t - 7000)
+        dense = seed % 2  # 页面请求挤在一起，互相重叠
+        for _ in range(r.randint(1, 5 + 2 * dense)):
+            asked = 7200 + r.randint(0, 15 if dense else t - 7000)
             seen = asked + r.randint(0, 4) + 0.3
-            arrivals.append((seen + r.randint(0, 3) + 0.2, seen, [v for s, v in truth if s <= seen][-1], {"asked": round(asked * S + S // 20)}))
+            arrivals.append((seen + r.randint(0, 6 if dense else 3) + 0.2, seen, [v for s, v in truth if s <= seen][-1], {"asked": round(asked * S + S // 20)}))
         planned = [(f"c{n}", "SYN-E", *values[v], at * S) for n, (at, v) in enumerate(truth) if at and r.random() < 0.3]
         for at in {t - r.randint(1, 400) for _ in range(3)} if planned else ():
             if at > 7200:
