@@ -18,6 +18,26 @@ def encode_body(body) -> bytes:
     return body.encode() if isinstance(body, str) else json.dumps(body).encode()
 
 
+@contextlib.contextmanager
+def btc15m_samples_read_once():
+    """内容相同的样本集只解析一次：各用例多是复制同一份再换标签，逐个重读占去大半时间。样本不可变，列表每次另给一份。"""
+    from kqr.samples.btc15m import develop
+
+    read, kept = develop.samples, {}
+
+    def samples(d):
+        key = d.manifest["dataset_sha256"]
+        if key not in kept:
+            kept[key] = tuple(read(d))
+        return list(kept[key])
+
+    develop.samples = samples
+    try:
+        yield
+    finally:
+        develop.samples = read
+
+
 class LocalServer(ThreadingHTTPServer):
     """不做名称反查。标准库绑定时会用 socket.getfqdn 求 server_name，macOS 执行机上每个进程首次要等约 35 秒；这里用不到主机名。"""
 

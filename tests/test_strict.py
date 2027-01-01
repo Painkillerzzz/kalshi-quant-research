@@ -120,3 +120,28 @@ def test_non_finite_numbers_nested_in_intervals_are_rejected(bad):
     for interval in ((bad, 1.0), (0.0, bad)):
         with pytest.raises(ValueError, match="Prediction.intervals"):
             Prediction.answer(request(), card=card, states=states, intervals={"A": interval}, interval_level=None, evidence_ids=())
+
+
+class Text(str):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+@strict
+class Mixed:
+    one: int
+    maybe: str | None = None
+    many: tuple[int, ...] = ()
+    pairs: tuple[tuple[str, int], ...] = ()
+    rate: float | None = None
+
+
+@pytest.mark.parametrize("bad", [
+    {"one": True}, {"one": 1.0}, {"one": None}, {"maybe": Text("a")}, {"maybe": 1}, {"many": (1, True)}, {"many": (1, None)}, {"many": [1]}, {"many": None},
+    {"pairs": (("a", 1), ("b", True))}, {"pairs": (("a",),)}, {"rate": math.nan}, {"rate": True},
+])  # fmt: skip
+def test_only_the_declared_types_pass_directly(bad):
+    """布尔冒充整数、字符串子类与混入的空值，不论单独出现还是在元组里都拒绝。"""
+    Mixed(1, "a", (1, 2), (("a", 1),), 2)
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        Mixed(**({"one": 1} | bad))
