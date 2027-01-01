@@ -10,7 +10,7 @@
 
 只统计一次采集：范围终点之后才开始、走到底的各次中最晚的那次（run），且只读它最终有效的页（pages_sha256 为各页引用的摘要）。其他页的观察另列 outside_run，不计入各指纹：observed 为其中见到的范围内合约，final 为已有终态的；missing 为这次采集没有的，moved 为是否在范围内两边说法不一的，changed 为两边终态内容不同的，unreadable 为读不出的页或所属系列不明的行，payout_contradictions、payout_unreadable 为其中任一份终态的支付与它自己的结果相反或读不出的合约，所选采集缺支付时同样列出。同一合约从在售到终态的正常推进、重复翻页都不算不一致。走到底只说明开始时已存在的市场至少见到一次，不证明全集无漏。
 登记按环境、系列、指纹、条款摘要四项核对。结算源与条款取参考目录中最近的一份，说明的是采集当时，不证明合约上市时的版本。
-contradictions 为结果与公布值相反的合约；payout_matches、payout_contradictions、payout_missing、payout_unreadable 为公布的每份支付（YES 应为 1 美元，NO 应为 0）相符、相反、没有提供、不是至多四位小数的定点文本（如 JSON 数字）的份数，只核对公布字段，不证明账户到账；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
+contradictions 为结果与公布值相反的合约；payout_matches、payout_contradictions、payout_missing、payout_unreadable 为公布的每份支付（YES 应为 1 美元，NO 应为 0）相符、相反、没有提供、不是至多四位小数的定点文本（如 JSON 数字、空串）的份数，一份合约可以同时计入后两种异常，只核对公布字段，不证明账户到账；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
 退出码：0 有这样一次采集，其他页没有与它不一致的观察（outside_run 除 observed、final 外都为零），范围内每份合约都有登记、都取用了、结果都是 YES 或 NO，且结果与支付都没有相反或读不出的（支付没有提供的只计数），每个指纹都有可核对的合约；3 其中任一不满足；1 输入不可用。
 """
 
@@ -84,7 +84,7 @@ def observed(records, first: int, last: int) -> tuple[dict[str, tuple[set, set, 
             inside.add(None if closes is None else first < closes <= last)
             if row.get("result") and row.get("status") == "finalized":
                 finals.add((second(row.get("open_time")), closes, number(row.get("floor_strike")), number(row.get("expiration_value")), str(row["result"]), instant(row.get("settlement_ts"))))
-                if row.get("settlement_value_dollars") not in (None, ""):
+                if row.get("settlement_value_dollars") is not None:  # 接口只允许缺失或 null 表示没有提供，空串按读不出处理
                     paid.add((str(row["result"]), dollars(row["settlement_value_dollars"])))
     return out, unreadable
 
@@ -97,14 +97,13 @@ def dollars(raw) -> int | None:
         return None
 
 
-def payout(published: set[tuple[str, int | None]]) -> str:
-    """各份终态公布的支付与它自己的结果是否相符。有一份读不出即为读不出，有一份相反即为相反；YES、NO 以外的结果没有既定支付，不在此判断。"""
+def payout(published: set[tuple[str, int | None]]) -> set[str]:
+    """各份终态公布的支付与它自己的结果是否相符。既有读不出的又有相反的，两项都计；YES、NO 以外的结果没有既定支付，不在此判断。"""
     told = {(r, v) for r, v in published if r in ("yes", "no")}
     if not told:
-        return "payout_missing"
-    if any(v is None for _, v in told):
-        return "payout_unreadable"
-    return "payout_matches" if all(v == (10_000 if r == "yes" else 0) for r, v in told) else "payout_contradictions"
+        return {"payout_missing"}
+    bad = {"payout_unreadable" if v is None else "payout_contradictions" for r, v in told if v != (10_000 if r == "yes" else 0)}
+    return bad or {"payout_matches"}
 
 
 def compare(chain: dict, other: dict, unreadable: int) -> dict:
@@ -113,7 +112,7 @@ def compare(chain: dict, other: dict, unreadable: int) -> dict:
     return {
         "observed": len(near), "final": sum(bool(v[1]) for v in near.values()), "missing": sum(t not in chain for t in near),
         "moved": sum(t in chain and chain[t][0] != v[0] for t, v in near.items()), "changed": sum(bool(t in chain and v[1] and chain[t][1] and v[1] != chain[t][1]) for t, v in near.items()), "unreadable": unreadable,
-        **{k: sum(payout(v[2]) == k for v in near.values()) for k in ("payout_contradictions", "payout_unreadable")},
+        **{k: sum(k in payout(v[2]) for v in near.values()) for k in ("payout_contradictions", "payout_unreadable")},
     }  # fmt: skip
 
 
@@ -137,7 +136,7 @@ def summary(catalog_dir: Path, reference_dir: Path, first: int, last: int, appro
         span[name] = min(a, m.close_s), max(b, m.close_s)
         g["contracts"] += 1
         if m.result in ("yes", "no"):
-            g[payout(seen[m.ticker][2])] += 1
+            g.update(payout(seen[m.ticker][2]))
         if m.result not in ("yes", "no"):
             g["other_results"] += 1
         elif not (FIXED.fullmatch(m.floor_strike_raw) and FIXED.fullmatch(m.expiration_value_raw)):

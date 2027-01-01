@@ -224,6 +224,7 @@ def _planned(start: int, end: int, values: dict, quarters: tuple, minutes: tuple
     """按计划的 [起, 止) 计数，首末推送之外的静默也算缺。窗口前一分钟的值只用来复算首个均值。
 
     缺秒看那一秒内有没有推送，缺点看恰在整秒的那一点有没有：均值只能用后者复算，推送都偏离整秒时秒不缺而点全缺。
+    short 列出有缺的项，含计划内各路自身的缺失：各路合并后齐全，不代表每一路都齐全。为空只说明本窗口的点与均值没有问题，延迟、断线、积压与损坏段另看。
     """
     first, last = start // SECOND_MS, end // SECOND_MS
 
@@ -238,10 +239,17 @@ def _planned(start: int, end: int, values: dict, quarters: tuple, minutes: tuple
     for name, (found, bad), step, unit, protocol in (("quarter_average", quarters, QUARTER_MS, "quarters", "close_inclusive"), ("trailing_average", minutes, MINUTE_MS, "minutes", "close_exclusive")):
         due = range(-(-start // step) * step, end, step)
         averages[name] = _windows(values, {t: x for t, x in found.items() if start <= t < end}, {t for t in bad if start <= t < end}, due, unit, protocol)
+    named = {name: absent(seen.get(name, ()))[1] for name in sorted({*seen, *(expected or ())})}
+    conflicts = sum(len(v) > 1 for t, v in values.items() if start <= t < end)
+    off_grid = sum(start <= t < end and t % SECOND_MS != 0 for t in values)
+    strays = [name for name in named if name not in expected] if expected else []
+    short = {
+        "missing_points": missing["missing_points"], "off_grid": off_grid, "conflicts": conflicts, "lanes_not_given": not expected,
+        "lanes": any(x["missing_points"] for name, x in named.items() if name not in strays), "lanes_unexpected": strays,
+    } | {name: x["expected"] - x["confirmed"] - x["indistinct"] for name, x in averages.items()}  # fmt: skip
     return {
-        "from_ms": start, "to_ms": end, "seconds": last - first, **missing, "gaps": gaps[:MAX_GAPS], "off_grid": sum(start <= t < end and t % SECOND_MS != 0 for t in values),
-        "conflicts": sum(len(v) > 1 for t, v in values.items() if start <= t < end),
-        "lanes_expected": expected, "lanes": {name: absent(seen.get(name, ()))[1] for name in sorted({*seen, *(expected or ())})},
+        "from_ms": start, "to_ms": end, "seconds": last - first, **missing, "gaps": gaps[:MAX_GAPS], "off_grid": off_grid, "conflicts": conflicts,
+        "lanes_expected": expected, "lanes_unexpected": strays, "lanes": named, "short": [name for name, x in short.items() if x],
     } | averages  # fmt: skip
 
 
