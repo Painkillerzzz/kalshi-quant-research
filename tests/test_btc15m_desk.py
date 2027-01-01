@@ -239,20 +239,21 @@ def again(done, tmp_path_factory):
     with pytest.MonkeyPatch.context() as m:
         m.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
         m.setattr(develop, "code_version", lambda: "B")
+        m.setattr(desk, "PREDICTORS", desk.PREDICTORS[:1])  # 只重放会成交的那个预测者
         return out, develop.run(done[0] / "data", out, world=sealed)
 
 
 def test_results_outside_the_test_segments_are_never_opened(done, again):
-    """BTC-153-04：开发端照常完成，除代码版本与登记库末行外，全部输出与原来逐项相同。"""
+    """BTC-153-04：开发端照常完成，预测、对账、分母与逐日盈亏都与原来相同。区间随登记的尝试次数变，不在此比较。"""
     old, new = done[0] / "out/scorer", again[0] / "scorer"
     for name in ("predictions.parquet", "settlements.json"):
         assert (new / name).read_bytes() == (old / name).read_bytes()
-    for name in ("report.json", "execution.json"):
-        a, b = (json.loads((p / name).read_text()) for p in (new, old))
-        for x in (a, b):
-            for k in ("registry_head", "code_commit", "devset_report_sha256"):  # 最后一项的原文含前两项
-                x.pop(k, None)
-        assert a == b
+    (a, x), (b, y) = ([json.loads((p / name).read_text()) for name in ("report.json", "execution.json")] for p in (new, old))
+    assert all(a[k] == b[k] for k in ("universe", "withheld", "devset_digest"))
+    assert [f["metrics"] for f in a["folds"]] == [f["metrics"] for f in b["folds"]]
+    assert all(x[k] == y[k] for k in ("scope", "settlements", "settlements_sha256"))
+    kept = lambda runs: [[r[k] for k in ("predictor", "fold", "scenario", "daily_net_e6", "open_positions", "issues", "samples")] for r in runs if r["predictor"] == "path_simulation"]  # noqa: E731
+    assert kept(x["runs"]) == kept(y["runs"]) and len(x["runs"]) == 14
 
 
 def reconciled(root, out, w, labels=None):
@@ -314,18 +315,6 @@ def test_settlement_basis_is_kept_with_the_execution_report(done):
     for f in x["scope"]:
         assert f["planned"] == sum(f["excluded"].values()) + f["decidable"] and f["decidable"] == f["scorable"] + f["unsettled"] + sum(f["isolated"].values())
         assert {sum(r["samples"].values()) for r in x["runs"] if r["fold"] == f["fold"]} == {f["planned"]}
-
-
-def test_decisions_in_the_settlement_tail_are_left_out_of_both_experiments(tmp_path, monkeypatch):
-    """BTC-153-02：每天只有 UTC 23:00 之后的四个刻钟。测试末日的 28 个时点晚于回放的最后决策，两个实验都不得使用，且都留在分母。"""
-    monkeypatch.setattr(develop, "PARAMS", develop.PARAMS | {"paths": "20"})
-    params = {"days": 14, "quarters": 4, "scenarios": ("normal",), "start_s": synthetic.START_S // 86_400 * 86_400 + 23 * 3_600}
-    make(tmp_path / "data", **params)
-    report = develop.run(tmp_path / "data", tmp_path / "out", world=synthetic.world(**params))
-    x = json.loads((tmp_path / "out/scorer/execution.json").read_text())
-    assert report["universe"]["planned"] == 2 * 2 * 28 and report["universe"]["not_scorable"] == {"excluded:settlement_tail": 2 * 28}
-    assert all(r["samples"]["excluded:settlement_tail"] == 28 and sum(r["samples"].values()) == 56 for r in x["runs"])
-    assert [(f["planned"], f["decidable"], f["excluded"]) for f in x["scope"]] == [(56, 28, {"settlement_tail": 28})] * 2
 
 
 def test_parallel_build_from_the_command_line_gives_the_same_samples(tmp_path):

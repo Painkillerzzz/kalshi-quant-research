@@ -16,8 +16,10 @@ from kqr.models.btc15m.inputs import SECOND, Strike, Window15m
 from kqr.models.interface import Abstention, Prediction
 from kqr.data.store import Dataset
 from kqr.data.vault import Vault, write_labels
+from kqr.research.devset import freeze, handout
+from kqr.research.registry import Registry
 from kqr.research.splits import folds
-from kqr.samples.btc15m import develop, synthetic
+from kqr.samples.btc15m import desk, develop, synthetic
 from kqr.samples.btc15m.__main__ import main, make
 from kqr.samples.btc15m.slices import label_rows
 
@@ -145,10 +147,21 @@ def test_samples_without_a_book_stay_in_the_denominator(root, done):
     assert u["planned"] == u["market_decisions"] == len(done[1]["folds"]) * 2 * len(KINDS) * 7
 
 
-def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_path, monkeypatch):
+def hand_out(data, out):
+    """只做到交给拟合方为止，不运行模型。"""
+    d = Dataset(data / "dataset")
+    e = develop.synthetic_experiment(develop.split(d.manifest["manifest"]["start_ns"] + 900 * SECOND, 14), 1)
+    (out / "fit").mkdir(parents=True)
+    with Registry(out / "r.sqlite", sealed=out / "sealed") as registry:
+        registry.register(e)
+        dev = freeze(registry, e.experiment_id, develop.shared_scope(develop.samples(d), e.split), Vault(data / "labels", d.universe()))
+        for k in (0, 1):
+            handout(dev, k, out / f"fit/fold-{k}", code_commit="A")
+
+
+def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_path):
     """PM #132：第一轮训练截止后才公布的结算全部翻转，该轮训练内容逐字节不变；
     测试段开始后才公布的全部翻转，连验证与待答也不变，晚一轮的验证标签则随之改变。"""
-    monkeypatch.setattr(develop, "PARAMS", FAST)
     path, w = root
     m = Dataset(path / "dataset").manifest["manifest"]
     first = folds(develop.synthetic_experiment(develop.split(m["start_ns"] + 900 * SECOND, 14), 1).split)[0]
@@ -160,12 +173,25 @@ def test_later_settlements_do_not_change_what_a_fold_is_given(root, done, tmp_pa
         flipped = replace(w, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) if r.ticker in later else r for r in w.results))
         shutil.rmtree(tmp_path / "data/labels", ignore_errors=True)
         write_labels(tmp_path / "data/labels", label_rows("synthetic", flipped.plan, flipped.contracts(), flipped.results))
-        develop.run(tmp_path / "data", tmp_path / name)
+        hand_out(tmp_path / "data", tmp_path / name)
         return {(k, n) for k in (0, 1) for n in ("train", "validation", "questions") if handed(tmp_path / name, k)[n] == handed(done[0], k)[n]}
     fitted = same("fit", first.fit_time_ns)
     assert (0, "train") in fitted and (0, "validation") not in fitted  # 验证标签本来就在训练截止之后公布
     used = same("test", first.test.start_ns)
     assert {(0, "train"), (0, "validation"), (0, "questions"), (1, "questions")} <= used and (1, "validation") not in used
+
+
+def test_decisions_in_the_settlement_tail_are_left_out_of_both_experiments(tmp_path, monkeypatch):
+    """BTC-153-02：每天只有 UTC 23:00 之后的四个刻钟。测试末日的 28 个时点晚于回放的最后决策，两个实验都不得使用，且都留在分母。"""
+    monkeypatch.setattr(develop, "PARAMS", FAST)
+    monkeypatch.setattr(desk, "PREDICTORS", desk.PREDICTORS[:1])
+    params = {"days": 14, "quarters": 4, "scenarios": ("normal",), "start_s": synthetic.START_S // 86_400 * 86_400 + 23 * 3_600}
+    make(tmp_path / "data", **params)
+    report = develop.run(tmp_path / "data", tmp_path / "out", world=synthetic.world(**params))
+    x = json.loads((tmp_path / "out/scorer/execution.json").read_text())
+    assert report["universe"]["planned"] == 2 * 2 * 28 and report["universe"]["not_scorable"] == {"excluded:settlement_tail": 2 * 28}
+    assert all(r["samples"]["excluded:settlement_tail"] == 28 and sum(r["samples"].values()) == 56 for r in x["runs"])
+    assert [(f["planned"], f["decidable"], f["excluded"]) for f in x["scope"]] == [(56, 28, {"settlement_tail": 28})] * 2
 
 
 def test_strata_come_from_training_samples_only(root):
