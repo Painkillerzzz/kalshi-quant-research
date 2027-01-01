@@ -2,8 +2,10 @@
 
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 
+import pytest
 from test_book import M1, M2, Books, S, store  # noqa: F401
 
 spec = importlib.util.spec_from_file_location("bench_book_reads", Path(__file__).parents[1] / "tools/bench_book_reads.py")
@@ -11,10 +13,10 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
-def library(store):  # noqa: F811
+def library(store, second="10.00"):  # noqa: F811
     t = Books().open(0)
-    for i, m in enumerate((M1, M2)):
-        t.snap(1 + i, 1 + i, m=m)
+    for i, (m, size) in enumerate(((M1, "10.00"), (M2, second))):
+        t.snap(1 + i, 1 + i, m=m, levels={"yes": [["0.4000", size]], "no": [["0.5000", "5.00"]]})
     t.trade(6, "a", 1)
     return store(t).root
 
@@ -33,10 +35,35 @@ def test_shared_files_are_counted_once_per_read(store):  # noqa: F811
 
 
 def test_the_report_names_no_market(store, capsys):  # noqa: F811
-    assert tool.main(["--books", str(library(store)), "--instants", "2"]) == 0
+    assert tool.main(["--books", str(library(store)), "--instants", "2", "--repeat", "2"]) == 0
     text = capsys.readouterr().out
-    assert json.loads(text)["as_expected"] and M1 not in text and M2 not in text
+    said = json.loads(text)
+    assert said["as_expected"] and len(said["multi"]["cold"]["ms"]) == 2 and said["multi"]["cold"]["read_bytes"] > 0
+    assert M1 not in text and M2 not in text
 
 
 def test_an_unusable_library_is_refused(tmp_path):
     assert tool.main(["--books", str(tmp_path)]) == 1
+
+
+@pytest.mark.parametrize("when", ["两次之间换成另一份有效的库", "全部跑完后移走一个文件"])
+def test_a_library_that_changes_during_the_run_gives_no_report(store, capsys, monkeypatch, when):  # noqa: F811
+    """两次查询须出自同一份库，末尾的统计也是。报错不得带出路径。"""
+    root, other, run, calls = library(store), library(store, "11.00"), tool.separately, []
+
+    def separately(*task):
+        out = run(*task)
+        calls.append(len(task[1]))
+        if when.startswith("两次") and len(calls) == 1:
+            root.rename(root.with_name("old"))
+            shutil.copytree(other, root)
+        elif when.startswith("全部") and calls == [1, 2]:
+            path = next(root.rglob("part-0.parquet"))
+            path.parent.chmod(0o700)
+            path.unlink()
+        return out
+
+    monkeypatch.setattr(tool, "separately", separately)
+    assert tool.main(["--books", str(root), "--instants", "2", "--repeat", "1"]) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and str(root) not in said.err and calls

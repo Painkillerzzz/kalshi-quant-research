@@ -1,17 +1,21 @@
 """量盘口库冷查与热查的读盘开销，离线只读运行。输出只有字节数、毫秒数、份数与摘要，不含市场代码、价格或时刻。
 
-用法：python tools/bench_book_reads.py --books <盘口库> [--markets 8] [--instants 60]
+用法：python tools/bench_book_reads.py --books <盘口库> [--markets 8] [--instants 60] [--repeat 3]
 市场共用按小时分的文件，每次读盘都把文件整个读入核对，所以同一文件可能随市场数反复读。取市场最多的一个小时，在其中均匀取若干时刻，查盘口、逐笔与逐笔覆盖。
+选中的市场首次加载会读入它们各小时的文件，不限于这一个小时。
 - single  一个市场冷查，再把同样的查询重复一遍。
 - multi   同一小时的多个市场依次冷查，再重复一遍。
-两种各用一个新进程，内存峰值互不影响。read_bytes 为查询期间经核对读入的文件字节，distinct_bytes 为其中不同文件的字节，打开时的逐份核对另计为 open_ms。
-耗时受系统文件缓存影响，cold 指本进程没有读过，不是清空了系统缓存。
+两种各跑 --repeat 遍，每遍一个新进程，内存峰值互不影响；耗时与内存逐遍列出。read_bytes 为查询期间每次读入的整个文件大小之和，不是磁盘实际流量，distinct_bytes 为其中不同文件的字节，打开时的逐份核对另计为 open_ms。
+耗时含整理与摘要答案，并受系统文件缓存影响，cold 指本进程没有读过，不是清空了系统缓存。
 
-退出码：0 热查没有再读盘且答案不变，单独查与一起查的答案相同；3 有一项不符；1 输入不可用。
+每个进程报出自己核验过的库摘要，跑完后再把全库逐份核对一次并从中统计大小；有一处与开始时的清单不同，即说明运行期间库变了，不出报告。请对固定的只读副本运行，代码提交号由运行者另记。
+
+退出码：0 热查没有再读盘且答案不变，单独查与一起查的答案相同，各遍的读取与答案一致；3 有一项不符；1 输入不可用或运行期间变了。
 """
 
 import argparse
 import json
+import platform
 import resource
 import subprocess
 import sys
@@ -19,8 +23,10 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import pyarrow as pa
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from kqr.book.store import BookStore  # noqa: E402
+from kqr.book.store import BookStore, StoreInvalid  # noqa: E402
 from kqr.book.tables import HOUR_NS  # noqa: E402
 from kqr.core.canonical import digest  # noqa: E402
 
@@ -72,7 +78,7 @@ def peak() -> int:
 def scenario(root: Path, markets: list[str], instants: list[int]) -> tuple[dict, list[str]]:
     began = time.perf_counter()
     store = Counted(root)
-    out = {"markets": len(markets), "open_ms": round((time.perf_counter() - began) * 1000), "peak_rss_bytes_opened": peak()}
+    out = {"books_sha256": store.manifest["books_sha256"], "markets": len(markets), "open_ms": round((time.perf_counter() - began) * 1000), "peak_rss_bytes_opened": peak()}
     out["cold"], first = ask(store, markets, instants)
     out["hot"], again = ask(store, markets, instants)
     return out | {"peak_rss_bytes": peak(), "answers_sha256": digest(first), "hot_same": first == again}, first
@@ -86,26 +92,43 @@ def separately(*task) -> tuple[dict, list[str]]:
     return json.loads(done.stdout)
 
 
+VARY = {"ms", "open_ms", "peak_rss_bytes", "peak_rss_bytes_opened"}
+
+
+def together(runs: list[dict]) -> dict:
+    """耗时与内存逐遍列出，其余各遍须相同，不同即报 None。"""
+    out = {}
+    for k in runs[0]:
+        seen = [x[k] for x in runs]
+        out[k] = together(seen) if isinstance(seen[0], dict) else seen if k in VARY else seen[0] if all(v == seen[0] for v in seen) else None
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--books", type=Path, required=True)
     p.add_argument("--markets", type=int, default=8)
     p.add_argument("--instants", type=int, default=60)
+    p.add_argument("--repeat", type=int, default=3)
     a = p.parse_args(argv)
-    if min(a.markets, a.instants) < 1:
-        p.error("市场数与时刻数须为正")
+    if min(a.markets, a.instants, a.repeat) < 1:
+        p.error("市场数、时刻数与遍数须为正")
     try:
         manifest = json.loads((a.books / "manifest.json").read_text())
         start, markets = busiest(manifest["markets"], a.markets)
         instants = [start + HOUR_NS * (i + 1) // a.instants - 1 for i in range(a.instants)]
-        single, alone = separately(a.books, markets[:1], instants)
-        multi, together = separately(a.books, markets, instants)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+        runs = [(separately(a.books, markets[:1], instants), separately(a.books, markets, instants)) for _ in range(a.repeat)]
+        after = BookStore(a.books).manifest  # 逐份核对过，下面的大小出自同一份库
+        sizes = [(a.books / f).stat().st_size for f in after["files"]]
+        if {manifest["books_sha256"], after["books_sha256"], *(s["books_sha256"] for pair in runs for s, _ in pair)} != {after["books_sha256"]}:
+            raise ValueError("运行期间库变了")
+    except (OSError, ValueError, KeyError, TypeError, StoreInvalid, subprocess.CalledProcessError) as e:
         print(f"输入不可用: {type(e).__name__}", file=sys.stderr)
         return 1
-    sizes = [(a.books / f).stat().st_size for f in manifest["files"]]
-    ok = alone[0] == together[0] and all(s["hot_same"] and s["hot"]["file_reads"] == 0 for s in (single, multi))
-    out = {"books_sha256": manifest["books_sha256"], "files": len(sizes), "files_bytes": sum(sizes), "largest_file_bytes": max(sizes), "instants": a.instants, "single": single, "multi": multi, "as_expected": ok}
+    single, multi = (together([pair[i][0] for pair in runs]) for i in (0, 1))
+    ok = all(one[1][0] == many[1][0] for one, many in runs) and all(s["hot_same"] and s["answers_sha256"] and s["hot"]["file_reads"] == 0 and None not in s["cold"].values() for s in (single, multi))
+    made = {"python": platform.python_version(), "pyarrow": pa.__version__, "system": platform.system(), "machine": platform.machine()}
+    out = {"books_sha256": after["books_sha256"], "files": len(sizes), "files_bytes": sum(sizes), "largest_file_bytes": max(sizes), "instants": a.instants, "repeat": a.repeat, "environment": made, "single": single, "multi": multi, "as_expected": ok}
     print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0 if ok else 3
 
