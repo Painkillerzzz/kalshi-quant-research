@@ -11,6 +11,7 @@ from dataclasses import dataclass, fields
 from fractions import Fraction
 from math import ceil
 
+from kqr.ledger.book import PRECISIONS_E6
 from kqr.ledger.fees import model_fee
 from kqr.ledger.types import own_price_e4
 from kqr.nba.fixtures import Game, event_day
@@ -54,6 +55,19 @@ class Config:
         return cls(**raw)
 
 
+def check_units(step_e2: int, precision_e6: int) -> None:
+    """数量步长与账户现金精度是两回事，各自核对。精度只收账本支持的取值。布尔值与小数都不算整数。"""
+    if type(step_e2) is not int or step_e2 <= 0:
+        raise ValueError(f"数量步长须为正整数: {step_e2!r}")
+    if type(precision_e6) is not int or precision_e6 not in PRECISIONS_E6:
+        raise ValueError(f"账户精度须为 {PRECISIONS_E6} 之一: {precision_e6!r}")
+
+
+def check_cash(cash_e6: Mapping[int, int]) -> None:
+    if not isinstance(cash_e6, Mapping) or any(type(x) is not int or x < 0 for row in cash_e6.items() for x in row):
+        raise ValueError("各分片现金须为 {非负整数分片: 非负整数金额}")
+
+
 @dataclass(frozen=True)
 class Leg:
     """一个市场的可买一侧，由优到劣。reason 不为空即不可用，例如盘口过期；不以另一侧的深度代替。"""
@@ -63,6 +77,12 @@ class Leg:
     levels: tuple[Level, ...] = ()
     reason: str | None = None
 
+    def __post_init__(self):
+        if self.outcome_side not in ("yes", "no"):
+            raise ValueError(f"买入方向不合法: {self.outcome_side!r}")
+        if any(type(x) is not int or x <= 0 for level in self.levels for x in level) or any(price >= 10_000 for price, _ in self.levels):
+            raise ValueError(f"{self.ticker} 的档位不合法")
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -70,6 +90,10 @@ class Candidate:
     forecast: GameForecast
     legs: Mapping[str, tuple[Leg, ...]]  # 看好的球队 → 各种买法
     taker_rate: Fraction
+
+    def __post_init__(self):
+        if not isinstance(self.taker_rate, Fraction) or self.taker_rate < 0:
+            raise ValueError(f"费率不合法: {self.taker_rate!r}")
 
 
 @dataclass(frozen=True)
@@ -82,6 +106,10 @@ class Holding:
     game_day: str
     exchange_index: int
     cost_e6: int
+
+    def __post_init__(self):
+        if type(self.cost_e6) is not int or self.cost_e6 < 0:
+            raise ValueError(f"持仓成本须为非负整数: {self.cost_e6!r}")
 
 
 @dataclass(frozen=True)
@@ -122,6 +150,7 @@ class Plan:
 
 def hold_e6(rate: Fraction, outcome_side: str, limit_yes_e4: int, count_e2: int, step_e2: int, precision_e6: int) -> int:
     """与账本预留一致：本金、费用，以及逐笔成交可能的舍入。"""
+    check_units(step_e2, precision_e6)
     return ceil(count_e2 * own_price_e4(outcome_side, limit_yes_e4) + model_fee(rate, limit_yes_e4, count_e2) + (count_e2 // step_e2 + 1) * precision_e6)
 
 
@@ -165,6 +194,8 @@ def _groups(event: str, teams: Iterable[str], day: str) -> list[tuple[str, str]]
 
 def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings: Iterable[Holding], config: Config, *, cash_e6: Mapping[int, int], step_e2: int, precision_e6: int) -> Plan:
     """excluded 为已判定不可入样的比赛与原因，照样列入机会集合。结果与各输入的次序无关。"""
+    check_units(step_e2, precision_e6)
+    check_cash(cash_e6)
     found = sorted(candidates, key=lambda c: c.game.event_ticker)
     holdings = sorted(holdings, key=lambda h: (h.event_ticker, h.team_id, h.cost_e6))
     names = [c.game.event_ticker for c in found]

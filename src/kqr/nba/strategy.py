@@ -11,7 +11,7 @@ from fractions import Fraction
 from kqr.core.visibility import Answer
 from kqr.ledger.fees import terms_as_of
 from kqr.ledger.types import Intent, MarketRef
-from kqr.nba.combine import Candidate, Config, Holding, Leg, Plan, plan
+from kqr.nba.combine import Candidate, Config, Holding, Leg, Plan, check_units, plan
 from kqr.nba.fixtures import EASTERN, SERIES, EntryPolicy, Game, NbaCatalog, event_day
 from kqr.nba.forecasts import ForecastTable
 from kqr.oms.ports import Scopes
@@ -32,6 +32,11 @@ class Execution:
     validity_ns: int = 5 * NS
     max_book_age_ns: int = 60 * NS
     max_forecast_age_ns: int | None = None
+
+    def __post_init__(self):
+        check_units(self.step_e2, self.precision_e6)
+        if any(type(v) is not int or v <= 0 for v in (self.validity_ns, self.max_book_age_ns)) or self.max_forecast_age_ns is not None and (type(self.max_forecast_age_ns) is not int or self.max_forecast_age_ns <= 0):
+            raise ValueError("时限须为正整数纳秒")
 
 
 class NbaSource:

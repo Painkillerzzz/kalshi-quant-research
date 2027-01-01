@@ -567,6 +567,24 @@ def test_命令_先生成快照再评估_没有净收益结论(tmp_path):
         assert e.value.code == 2
 
 
+@pytest.mark.parametrize("budget", [s.CONFIG.budget_e6, None], ids=["有预算", "无预算"])
+@pytest.mark.parametrize("text", [
+    '"precision_e6": -1000000', '"precision_e6": 0', '"precision_e6": 1000', '"precision_e6": true', '"step_e2": 0', '"step_e2": -100', '"step_e2": 1.0', '"step_e2": true',
+    '"cash_e6": {"3": -1}', '"cash_e6": {"3": true}', '"cash_e6": {"3": 1.5}', '"cash_e6": {"3": 1, "03": 1}', '"cash_e6": {"+3": 1}', '"cash_e6": {" 3": 1}', '"cash_e6": {"３": 1}', '"cash_e6": {"-3": 1}', '"cash_e6": {"": 1}',
+    '"cash_e6": {"3": 1, "3": 2}', '"cash_e6": [3]', '"step_e2": 100, "step_e2": 1',
+])  # fmt: skip
+def test_命令_配置里的精度步长现金不合法_退出一且不写报告(tmp_path, capsys, text, budget):
+    good = {"combine": vars(s.CONFIG) | {"budget_e6": budget}, "step_e2": 100, "precision_e6": 100, "cash_e6": {"3": 10**9}}
+    a, c, out = tmp_path / "s.json", tmp_path / "c.json", tmp_path / "r.json"
+    a.write_text(json.dumps(slate()))
+    evaluate = ["evaluate", "--slate", str(a), "--config", str(c), "--out", str(out)]
+    key = text.split('"')[1]
+    c.write_text("{" + ", ".join([f'"{k}": {json.dumps(v)}' for k, v in good.items() if k != key] + [text]) + "}")
+    assert main(evaluate) == 1 and not out.exists() and "输入不合法：ValueError" in capsys.readouterr().err
+    c.write_text(json.dumps(good))
+    assert main(evaluate) == 0 and out.exists()
+
+
 def test_命令_合成场景三种分配并列(tmp_path):
     assert main(["evaluate", "--synthetic", "--out", str(tmp_path / "r.json")]) == 0
     r = json.loads((tmp_path / "r.json").read_text())

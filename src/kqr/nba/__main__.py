@@ -16,7 +16,7 @@ from pathlib import Path
 
 from kqr.core.canonical import utc_ns
 from kqr.nba import scenario
-from kqr.nba.combine import ALLOCATORS, Config, plan
+from kqr.nba.combine import ALLOCATORS, Config, check_cash, check_units, plan
 from kqr.nba.forecasts import ForecastTable
 from kqr.nba.report import chances, comparison, construction, replayed
 from kqr.nba.slate import build, candidates, records
@@ -26,15 +26,32 @@ from kqr.nba.synthetic import APPROVED
 CONFIG_KEYS = {"combine", "step_e2", "precision_e6", "cash_e6"}
 
 
+def _unique(pairs: list[tuple[str, object]]) -> dict:
+    """同一层写了两次的键，json 默认取后一个。配置里这样写即拒绝。"""
+    if len(out := dict(pairs)) != len(pairs):
+        raise ValueError("配置里有重复的键")
+    return out
+
+
+def _cash(raw: dict) -> dict[int, int]:
+    """分片只收十进制的唯一写法，"03"、"+3"、" 3" 等都会与 "3" 混为一个分片，一律拒绝。"""
+    if not isinstance(raw, dict) or any(not (k.isascii() and k.isdigit()) or k != str(int(k)) for k in raw):
+        raise ValueError("cash_e6 的分片须写作十进制非负整数，不带空格、正负号或前导零")
+    cash = {int(k): v for k, v in raw.items()}
+    check_cash(cash)
+    return cash
+
+
 def _evaluate(slate: dict, config: dict, source: str) -> tuple[dict, bool]:
     """三种分配使用同一快照、同一概率来源与同一预算。"""
     if set(config) != CONFIG_KEYS:
         raise ValueError(f"配置须恰好给出 {', '.join(sorted(CONFIG_KEYS))}")
+    check_units(config["step_e2"], config["precision_e6"])
+    cash = _cash(config["cash_e6"])
     base, (found, excluded) = Config.load(config["combine"]), candidates(slate, source)
     exploratory = any(c.forecast.exploratory for c in found)
     if exploratory and base.budget_e6 is not None:
         raise ValueError("概率的首次可用时刻没有证据，只能做不带预算的归一化研究")
-    cash = {int(k): v for k, v in config["cash_e6"].items()}
     if base.budget_e6 is not None and not cash:
         raise ValueError("给出预算时须给出各分片现金")
     made = {}
@@ -89,7 +106,7 @@ def main(argv=None) -> int:
         elif a.synthetic:
             out, usable = _synthetic(), True
         else:
-            out, usable = _evaluate(json.loads(a.slate.read_text(encoding="utf-8")), json.loads(a.config.read_text(encoding="utf-8")), a.source)
+            out, usable = _evaluate(json.loads(a.slate.read_text(encoding="utf-8")), json.loads(a.config.read_text(encoding="utf-8"), object_pairs_hook=_unique), a.source)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as err:
         print(f"输入不合法：{type(err).__name__}: {err}", file=sys.stderr)
         return 1
