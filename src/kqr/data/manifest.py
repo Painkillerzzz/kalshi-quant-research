@@ -102,12 +102,15 @@ class Manifest:
     seed: int
     config: Mapping[str, str] = field(default_factory=dict)
     split: str | None = None  # 切分登记的摘要
+    terms_sources: tuple[str, ...] = ("contract",)  # 合约条款的来源，读取时与各列的来源一样核对许可
 
     def __post_init__(self):
         object.__setattr__(self, "versions", MappingProxyType(dict(self.versions)))
         object.__setattr__(self, "config", MappingProxyType(dict(self.config)))
         if not (self.environment and self.commit and self.feature_version and self.inputs) or self.end_ns <= self.start_ns:
             raise ValueError("清单不完整")
+        if not self.terms_sources:
+            raise ValueError("须写明合约条款的来源")
         if any(len({x[0] for x in rows}) != len(rows) for rows in (self.inputs, [(s.name,) for s in self.sources])):
             raise ValueError("输入或来源重名")
 
