@@ -12,6 +12,7 @@ from kqr.catalog.markets import PageError, market_rows
 from kqr.catalog.rules import DefinitionInvalid, plain, settles_yes
 from kqr.core.canonical import loads, utc_ns
 from kqr.core.visibility import _instant
+from kqr.standard.relay import frame_key
 
 NS = 10**9
 TIMES = ("determined_at_ns", "settled_at_ns")
@@ -170,14 +171,15 @@ class SettlementTable:
             return
         # 事件帧与市场帧同在一个频道，共用帧键。它不给出结果，但能与结果帧撞号，因此也要登记
         ticker = body.get("market_ticker") if kind == "market_lifecycle_v2" else None
-        if ticker is None and not all(type(msg.get(k)) is int for k in ("sid", "seq")) or not isinstance(ticker, str | None):
+        sid, seq = frame_key(msg)
+        if ticker is None and sid is None or not isinstance(ticker, str | None):
             return
-        if not all(type(msg.get(k)) is int for k in ("sid", "seq")):
-            return self._note(rec, ticker, "unsequenced_frame")  # 协议要求两者为整数。没有帧键就查不出矛盾，不能作证
+        if sid is None:
+            return self._note(rec, ticker, "unsequenced_frame")  # 没有合格的帧键就查不出矛盾，不能作证
         env, now = rec["environment"], rec["received_at_ns"]
         sent = msg.get("sending_ts_ms")
         said = sent * 10**6 if type(sent) is int else now
-        frame = (env, rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
+        frame = (env, rec["connection_instance_id"], sid, seq)
         settles = ticker is not None and body.get("event_type") in ("determined", "settled")
         first, first_said, shas, first_ref, first_settles = self._frames.setdefault(frame, (ticker, said, set(), rec["raw_ref"], settles))
         if (sha := rec["raw_sha256"]) in shas:
@@ -195,7 +197,7 @@ class SettlementTable:
             return
         last = self._last(key)
         content, heard = (said, repr(sorted(body.items()))), self._heard.setdefault(key, set())
-        source = _Source(said, type(sent) is int, ((frame[:3], msg["seq"]),), type(sent) is int and content in heard)
+        source = _Source(said, type(sent) is int, ((frame[:3], seq),), type(sent) is int and content in heard)
         if body.get("event_type") == "determined":
             heard.add(content)
             try:

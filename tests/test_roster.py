@@ -696,6 +696,20 @@ def test_a_list_finished_by_two_recorders_backs_no_receipt(last):
     assert (r.complete, r.detail, r.last_failure.reason, len(r.open_gaps)) == (False, "discovery_gap_open", "receipt_unmatched", 1)
 
 
+@pytest.mark.parametrize("seq", [0, -1, "1"])
+def test_a_close_or_a_result_that_cannot_be_keyed_is_no_evidence_in_the_list(seq):
+    """没有合格的键：改期使收盘时刻未知，判定不能证明已收盘；合约仍列出。"""
+    t = Tape()
+    listing(t, 0, [row(1)])
+    close_frame(t, 5, "14:50:00", ticker="SYNBTC-E1-T", seq=seq)
+    (m,) = [m for m in roster(t, 6).members if m.ticker == "SYNBTC-E1-T"]
+    assert (m.close_time_ns, m.reason) == (None, "conflict")
+    t.frame(7, "determined", ticker="SYNBTC-E1-T", seq=seq, result="yes", settlement_value="1.0000")
+    listing(t, 20, [row(2)])
+    r = roster(t, 21)
+    assert not r.complete and r.unresolved == ("SYNBTC-E1-T",)
+
+
 # ---- 事件归属 ----
 
 M = "SYNBTC-E1-T"

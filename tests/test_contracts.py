@@ -895,12 +895,38 @@ def test_a_repeated_event_frame_is_not_a_new_observation():
     assert ask(after, 60) == ask(before, 60) and ask(after, 60, max_age_ns=55 * S).reason == "stale"
 
 
-@pytest.mark.parametrize("missing", [{"sid": NEVER}, {"seq": NEVER}, {"seq": None}, {"seq": "1"}, {"sid": True}])
+@pytest.mark.parametrize("missing", [{"sid": NEVER}, {"seq": NEVER}, {"seq": None}, {"seq": "1"}, {"sid": True}, {"sid": 0}, {"seq": 0}, {"seq": -1}])
 def test_an_event_frame_without_a_sequence_proves_nothing(missing):
     t = unproven_events()
     ref = created(t, 5, names(FIRST_EVENT), **missing)
     c = table(t.rows)
     assert why(c, 5) == WAITING and [r["raw_ref"] for r in c.rejected] == [ref]
+
+
+@pytest.mark.parametrize("bad", [{"sid": NEVER}, {"seq": NEVER}, {"sid": 0}, {"seq": -1}, {"seq": "1"}, {"sid": True}])
+def test_a_rule_change_that_cannot_be_keyed_is_not_applied_and_stops_the_contract(bad):
+    """改期的帧没有合格的键：不采用它的内容，也不能当作没有这回事。停用到更晚的目录页为止。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "14:00:00"))
+    ref = close_frame(t, 10, "14:50:00")
+    raw = {k: v for k, v in {**json.loads(t.rows[-1]["raw"]), **bad}.items() if v is not NEVER}
+    t.rows[-1]["raw"] = raw = json.dumps(raw)
+    t.rows[-1]["raw_sha256"] = str(hash(raw))
+    t.markets(20, closing("15:00:00", "14:00:00"))
+    t.markets(30, closing("14:50:00", "14:00:25"))
+    c = table(t.rows)
+    a = ask(c, 10)
+    assert (a.reason, a.detail, a.related_evidence) == ("conflict", "lifecycle_frame", (ref,)) and ask(c, 20).reason == "conflict"
+    assert ask(c, 9).value.definition.close_time_ns == C1500 and ask(c, 30).value.definition.close_time_ns == C1450
+    assert [r for r in c.rejected if r["raw_ref"] == ref] == [{"raw_ref": ref, "reason": "unsequenced_frame"}]
+
+
+def test_a_result_that_cannot_be_keyed_leaves_the_contract_as_it_was():
+    t = Tape()
+    t.markets(0, known())
+    t.frame(10, "determined", seq=0, result="yes", settlement_value="1.0000")
+    c = table(t.rows)
+    assert ask(c, 20).value == ask(c, 5).value and [r["reason"] for r in c.rejected] == ["unsequenced_frame"]
 
 
 @pytest.mark.parametrize("bad_first", [False, True])

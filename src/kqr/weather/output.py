@@ -13,7 +13,7 @@ from kqr.weather.config import Study
 from kqr.weather.sources import InputRejected
 
 KEYS = {"universe": ("sample_id",), "features": ("sample_id",), "predictions": ("sample_id", "model"), "traces": ("sample_id",), "labels": ("group_id",)}
-CODE = ("core", "external", "catalog", "ingest", "models/interface.py", "models/weather_high", "weather")
+CODE = ("core", "external", "catalog", "ingest", "standard/relay.py", "models/interface.py", "models/weather_high", "weather")
 
 
 def sources() -> list[Path]:
