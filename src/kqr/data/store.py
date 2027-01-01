@@ -315,25 +315,20 @@ class Dataset:
     def _verified(self, folder: str) -> pa.BufferReader:
         """一个文件的内容，摘要与清单不符即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
         name = f"{folder}/part-0.parquet"
-        try:
-            raw = (self.root / name).read_bytes()
-        except OSError as e:
-            raise DatasetInvalid(f"文件与清单不符: {name}: {type(e).__name__}") from None
-        if hashlib.sha256(raw).hexdigest() != self.manifest["files"].get(name):
-            raise DatasetInvalid(f"文件与清单不符: {name}")
-        return pa.BufferReader(raw)
+        return verified(self.root / name, self.manifest["files"].get(name))
 
     def _refused(self, names: Iterable[str]) -> tuple[list[str], dict[str, list[str]]]:
-        """按此刻的登记，不准许本次用途的来源：合约条款的，以及所列特征与序列各自的。"""
+        """按此刻的登记，不准许本次用途的来源：合约条款与样本全集的，以及所列特征与序列各自的。"""
         now = self._licenses()
         bad = lambda sources: sorted({s for s in sources if not now.get(s, License()).allows(self.use)})  # noqa: E731
         sources = {f.name: f.source for f in self.features.features} | {q.name: [s for c in q.channels for s in c.source] for q in self.features.sequences}
-        return bad(self.manifest["manifest"]["terms_sources"]), {n: b for n in sorted(names) if (b := bad(sources[n]))}
+        m = self.manifest["manifest"]
+        return bad([*m["terms_sources"], *m["universe_sources"]]), {n: b for n in sorted(names) if (b := bad(sources[n]))}
 
     def _permit(self, names: Iterable[str]) -> None:
-        terms, refused = self._refused(names)
-        if terms:
-            raise PermissionError(f"合约条款的来源不准许用于 {self.use}: {terms}")
+        common, refused = self._refused(names)
+        if common:
+            raise PermissionError(f"合约条款或样本全集的来源不准许用于 {self.use}: {common}")
         if refused:
             raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
 
@@ -342,12 +337,18 @@ class Dataset:
         return keeping([self.manifest["manifest"]["environment"]], self.manifest["storing_sources"], self._licenses)
 
     def allowed(self) -> frozenset[str]:
-        """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
+        """本次用途此刻可读的特征与序列名。切片都带合约条款，样本又由全集列出，二者的来源有一个不准许时一列也不可读。"""
         names = {x.name for x in (*self.features.features, *self.features.sequences)}
-        terms, refused = self._refused(names)
-        return frozenset() if terms else frozenset(names - refused.keys())
+        common, refused = self._refused(names)
+        return frozenset() if common else frozenset(names - refused.keys())
 
     def universe(self, *, start_ns=None, end_ns=None, entities=None) -> Iterator[UniverseRow]:
+        for n, r in enumerate(self._listed(start_ns, end_ns, entities)):
+            if n % BATCH == 0:
+                self._permit(())
+            yield r
+
+    def _listed(self, start_ns, end_ns, entities) -> Iterator[UniverseRow]:
         wanted = None if entities is None else {tuple(e) for e in entities}
         for r in self._universe.values():
             t = r.sample.decision_time_ns
@@ -355,6 +356,7 @@ class Dataset:
                 yield r
 
     def get(self, sample_id: str) -> Slice:
+        self._permit(())
         r = self._universe[sample_id]
         if not r.selected:
             raise KeyError(f"样本已放弃: {r.excluded}")
@@ -392,7 +394,7 @@ class Dataset:
         if asked is not None and asked - self._universe.keys():
             raise KeyError(f"没有这些样本: {sorted(asked - self._universe.keys())[:3]}")
         picked: dict[int, set[str]] = {}
-        for r in self.universe(start_ns=start_ns, end_ns=end_ns, entities=entities):
+        for r in self._listed(start_ns, end_ns, entities):
             i = r.sample.sample_id
             if r.selected and (asked is None or i in asked) and shard_of(i, count) == index:
                 picked.setdefault(r.sample.decision_time_ns // self.manifest["partition_ns"], set()).add(i)
@@ -486,7 +488,18 @@ def write_predictions(path: Path, dataset: Dataset, made: Iterable[tuple[Predict
     return write_rows(path, PredictionRow, (p for p, _ in made), lambda r: r.key, permit)
 
 
-def read_rows(path: Path, cls) -> Iterator:
+def verified(path: Path, sha: str | None) -> pa.BufferReader:
+    """文件内容，摘要不是 sha 即报错。返回的就是核对过的字节，此后文件再变也不影响。"""
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise DatasetInvalid(f"文件与清单不符: {path.name}: {type(e).__name__}") from None
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise DatasetInvalid(f"文件与清单不符: {path}")
+    return pa.BufferReader(raw)
+
+
+def read_rows(path: Path | pa.BufferReader, cls) -> Iterator:
     with pq.ParquetFile(path) as f:
         for batch in f.iter_batches(4096):
             for r in batch.to_pylist():

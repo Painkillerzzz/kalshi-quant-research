@@ -62,20 +62,27 @@ def registry(licenses: Registry | None) -> Registry | None:
 
 
 def keeping(environments: Iterable[str], sources: Iterable[str], licenses: Registry | None) -> Callable[[], None]:
-    """写盘用的许可核对：每次调用都按现行登记，要求各来源既准许本地使用又准许留存，否则报 PermissionError。
+    """写盘用的许可核对：各来源须既准许本地使用又准许留存。"""
+    return permission(environments, sources, ("local_use", "store"), licenses)
+
+
+def permission(environments: Iterable[str], sources: Iterable[str], uses: Iterable[str], licenses: Registry | None) -> Callable[[], None]:
+    """许可核对：每次调用都按现行登记，要求各来源准许全部所列用途，否则报 PermissionError。
 
     登记里没有的来源按未知处理。只有合成数据可以不给登记，此时不核对。
     """
+    if lost := set(uses) - set(USES):
+        raise ValueError(f"没有这种用途: {sorted(lost)}")
     sources = sorted(set(sources))
     if registry(licenses) is None:
         if set(environments) - {"synthetic"}:
-            raise ValueError("写出非合成数据须给出现行许可登记 licenses")
+            raise ValueError("读写非合成数据须给出现行许可登记 licenses")
         return lambda: None
 
     def check() -> None:
         now = licenses()
-        if bad := {s: no for s in sources if (no := [u for u in ("local_use", "store") if not now.get(s, License()).allows(u)])}:
-            raise PermissionError(f"来源不准许本地使用或留存，不写出: {bad}")
+        if bad := {s: no for s in sources if (no := [u for u in uses if not now.get(s, License()).allows(u)])}:
+            raise PermissionError(f"来源不准许这些用途: {bad}")
 
     return check
 

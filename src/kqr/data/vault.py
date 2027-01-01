@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
 
 from kqr.data.hindsight import LabelRow, TargetRow, history, known_by
-from kqr.data.manifest import Registry, keeping
-from kqr.data.store import discard, publish, read_rows, write_rows
-from kqr.data.types import UniverseRow
+from kqr.data.manifest import Registry, keeping, permission
+from kqr.data.store import DatasetInvalid, _save, _sha, discard, publish, read_rows, verified, write_rows
+from kqr.data.types import UniverseRow, text_sha256
 from kqr.models.interface import Label
+
+
+SCHEMA = "labels/1"
+TABLES = ("labels", "targets")
 
 
 def _grouped(rows: Iterable, key: Callable) -> dict:
@@ -32,7 +37,7 @@ def _by_target(rows: Iterable[TargetRow]) -> dict[tuple, tuple[TargetRow, ...]]:
 def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[TargetRow] = (), *, sources: Iterable[str] = (), licenses: Registry | None = None) -> dict[str, int]:
     """两张表作为一批写出：先核对两表的修订历史，都写好后一次改名到位。任何一步失败都不留下内容，已存在的目录不覆盖。
 
-    标签没有清单，所以由调用方写明出自哪些来源。有非合成的行时必须给出来源与现行许可登记，各来源须都准许本地使用与留存。
+    标签出自哪些来源由调用方写明，随表记下，读取时据此核对。有非合成的行时必须给出来源与现行许可登记，各来源须都准许本地使用与留存。
     """
     root, labels, targets, sources = Path(root), list(labels), list(targets), list(sources)
     environments = {r.environment for r in (*labels, *targets)}
@@ -46,6 +51,8 @@ def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[Targe
     tmp = root.with_name(f".{root.name}.{uuid4().hex}.tmp")
     try:
         out = {"labels": write_rows(tmp / "labels.parquet", LabelRow, labels, lambda r: r.key), "targets": write_rows(tmp / "targets.parquet", TargetRow, targets, lambda r: r.key)}
+        body = {"schema": SCHEMA, "environments": sorted(environments), "sources": sorted(set(sources)), "files": {t: _sha(tmp / f"{t}.parquet") for t in TABLES}}
+        _save(tmp / "manifest.json", body | {"labels_sha256": text_sha256(body)})
         permit()
         publish(tmp, root)
     except BaseException as e:
@@ -55,12 +62,28 @@ def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[Targe
 
 
 class Vault:
-    def __init__(self, root: Path, universe: Iterable[UniverseRow]):
+    """use 为本次读取标签的用途：训练传 training，评分传 local_use。打开时与每次询问都按现行登记核对标签的全部来源。
+
+    licenses 与 Dataset 的同名参数相同，非合成数据必给；合成数据不给时不核对。
+    """
+
+    def __init__(self, root: Path, universe: Iterable[UniverseRow], *, use: str = "local_use", licenses: Registry | None = None):
+        root = Path(root)
+        try:
+            body = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            stated = {k: v for k, v in body.items() if k != "labels_sha256"}
+            if body["schema"] != SCHEMA or text_sha256(stated) != body["labels_sha256"]:
+                raise DatasetInvalid("标签清单的版本或摘要不符")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise DatasetInvalid(f"标签缺失或不可读：{type(e).__name__}: {e}") from None
+        self._permit = permission(body["environments"], body["sources"], (use,), licenses)
+        self._permit()
         self._samples = {r.sample.sample_id: r for r in universe}
-        self._labels = _by_market(read_rows(Path(root) / "labels.parquet", LabelRow))
-        self._targets = _by_target(read_rows(Path(root) / "targets.parquet", TargetRow))
+        labels, targets = (verified(root / f"{t}.parquet", body["files"][t]) for t in TABLES)
+        self._labels, self._targets = _by_market(read_rows(labels, LabelRow)), _by_target(read_rows(targets, TargetRow))
 
     def known_at(self, sample_ids: Iterable[str], *, exploratory: bool = False) -> Mapping[str, int | None]:
+        self._permit()
         out = {}
         for i in sample_ids:
             times = [min((t for r in rows if r.result is not None and (t := r.known_at_ns(exploratory=exploratory)) is not None), default=None) for rows in self._of(i).values()]
@@ -68,9 +91,11 @@ class Vault:
         return out
 
     def labels(self, sample_ids: Iterable[str], known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, tuple[LabelRow, ...]]:
+        self._permit()
         return {i: tuple(r for rows in self._of(i).values() if (r := known_by(rows, known_by_ns, exploratory=exploratory))) for i in sample_ids}
 
     def targets(self, sample_ids: Iterable[str], name: str, known_by_ns: int, *, exploratory: bool = False) -> Mapping[str, TargetRow]:
+        self._permit()
         out = {}
         for i in sample_ids:
             s = self._samples[i].sample
