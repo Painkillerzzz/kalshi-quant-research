@@ -50,6 +50,20 @@ def contract(end, **kw):
 ENDS = range(FIRST + QUARTER, FIRST + 3600 + 1, QUARTER)
 
 
+def capture(store, *pages, live=(), asked=FIRST + 90000, run="r", drop=(), **params):
+    """与 kqr.ingest 所写同形的一次目录采集：切点、实时侧、历史侧、切点。pages 为历史侧各页，drop 为没有留存的步骤。"""
+    steps, cursor = [("/historical/cutoff", None, {"market_settled_ts": iso(FIRST + 86400)}), ("/markets", None, {"markets": list(live), "cursor": ""})], None
+    for n, rows in enumerate(pages or [[]], 1):
+        following = f"p{n}" if n < len(pages) else ""
+        steps.append(("/historical/markets", cursor, {"markets": rows, "cursor": following}))
+        cursor = following
+    for n, (path, cursor, body) in enumerate([*steps, steps[0]]):
+        if n not in drop:
+            query = {} if "cutoff" in path else {"series_ticker": "KXBTC15M", "limit": 1000, "cursor": cursor, **params}
+            times = {} if asked is None else {"requested_at_ns": (asked + n) * 10**9}
+            store.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": query, **times, "received_at_ns": ((asked or FIRST + 90000) + n) * 10**9 + 1, "raw": json.dumps(body), "run_id": run, "series": "KXBTC15M"})
+
+
 @pytest.fixture(scope="module")
 def made():
     return {}
@@ -57,7 +71,7 @@ def made():
 
 @pytest.fixture
 def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
-    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400):
+    def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400, captures=()):
         if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
             if not (tmp_path / "i").exists():
                 shutil.copytree(made[hours], tmp_path / "i")
@@ -72,6 +86,8 @@ def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
         with SegmentStore(tmp_path / "c", environment=env) as s:
             for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):  # path 可逐页给出；第 n 页在 since 之后 n 秒收到
                 s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path if isinstance(path, str) else path[n], "params": {}, "received_at_ns": (since + n) * 10**9, "raw": json.dumps({"markets": page, "cursor": ""})})
+            for c in captures:
+                capture(s, **c)
         capsys.readouterr()
         t = lambda s: contract(s)["close_time"]  # noqa: E731
         before()
@@ -189,21 +205,87 @@ def test_quarters_wholly_inside_the_weekly_maintenance_follow_eastern_time(day, 
     assert tool.paused(midnight - 6 * 86400, midnight) == set()
 
 
-@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
-@pytest.mark.parametrize(("absent", "inside", "missing"), [((1,), 0, 0), ((), 1, 0), ((1, 2), 0, 1), ((0,), 1, 1), ((3,), 1, 1)])
-def test_only_quarters_inside_maintenance_may_be_absent(check, monkeypatch, frozen, absent, inside, missing):
-    """第二个刻钟恰在维护内。它缺了不算缺，有则照常取用；紧邻的与别处的缺一份仍不通过。"""
+@pytest.fixture
+def second_quarter_paused(monkeypatch):
+    """第二个刻钟恰在维护内。"""
     monkeypatch.setattr(tool, "maintenance", lambda start, end: [[ENDS[0] * 10**9, ENDS[1] * 10**9]])
-    code, out, _ = check([contract(s) for n, s in enumerate(ENDS) if n not in absent], *frozen)
+
+
+def but(*absent):
+    return [contract(s) for n, s in enumerate(ENDS) if n not in absent]
+
+
+frozen_or_not = pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+
+
+@frozen_or_not
+@pytest.mark.parametrize(("absent", "inside", "missing"), [((1,), 0, 0), ((), 1, 0), ((1, 2), 0, 1), ((0,), 1, 1), ((3,), 1, 1)])
+def test_only_quarters_inside_maintenance_may_be_absent(check, second_quarter_paused, frozen, absent, inside, missing):
+    """完整目录证明其间没有合约，缺了才不算缺；有则照常取用；紧邻的与别处的缺一份仍不通过。"""
+    rows = but(*absent)
+    code, out, _ = check(rows, *frozen, captures=[{"live": rows}])
     assert (code, out["quarters"], out["quarters_in_maintenance"], out["contracts_in_maintenance"], out["quarters_missing"]) == (3 if missing else 0, 4, 1, inside, missing)
+    assert out["quarters_confirmed_unlisted"] == (1 in absent)
     assert (out["covers_every_quarter"], out["sample_complete"], out["anomaly_denominator"]) == ((False, False, None) if missing else (True, True, 4 - len(absent)))
 
 
-def test_maintenance_neither_hides_a_repeated_contract_nor_excuses_an_unusable_one(check, monkeypatch):
-    monkeypatch.setattr(tool, "maintenance", lambda start, end: [[ENDS[0] * 10**9, ENDS[1] * 10**9]])
-    rows = [contract(s) for s in ENDS]
-    code, out, _ = check([*rows, {**rows[1], "ticker": "KXBTC15M-AGAIN"}])
+@frozen_or_not
+def test_the_calendar_alone_never_proves_that_nothing_was_listed(check, second_quarter_paused, frozen, tmp_path):
+    """同一日历，同样少一份：漏读尾页时不完整，完整目录确认没有才豁免，补页出现异常合约则计入异常。"""
+    rows, odd = but(1), contract(ENDS[1])
+    odd |= {"result": "no" if odd["result"] == "yes" else "yes"}
+    got = []
+    for pages in ([rows, []], [rows], [rows, [odd]]):
+        shutil.rmtree(tmp_path / "c", ignore_errors=True)
+        half = len(got) == 0
+        with SegmentStore(tmp_path / "c", environment="synthetic") as s:
+            capture(s, *pages, drop=(3, 4) if half else ())
+        code, out, _ = check([[]], *frozen)
+        got.append((code, out["quarters_in_maintenance"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["sample_complete"], out["anomaly_denominator"], out["result_mismatched"]))
+    assert got == [(3, 1, 0, 1, False, None, 0), (0, 1, 1, 0, True, 3, 0), (3, 1, 0, 0, True, 4, 1)]
+
+
+@pytest.mark.parametrize("how", [
+    {"drop": (0,)}, {"drop": (1,)}, {"drop": (2,)}, {"drop": (3,)}, {"min_close_ts": FIRST}, {"series_ticker": "KXBTC"}, {"asked": None}, {"asked": ENDS[1] - 1},
+])  # fmt: skip
+def test_a_capture_that_proves_less_than_the_whole_list_excuses_nothing(check, second_quarter_paused, how):
+    """缺切点、缺一侧、带其他条件、没有请求时刻，或在该刻钟收盘之前就已开始。另一次完整的采集不受影响。"""
+    code, out, _ = check(but(1), captures=[how])
+    assert (code, out["quarters_in_maintenance"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"]) == (3, 1, 0, 1, None)
+    code, out, _ = check(but(1), captures=[{"run": "whole", "asked": ENDS[1]}])
+    assert (code, out["quarters_confirmed_unlisted"], out["anomaly_denominator"]) == (0, 1, 3)
+
+
+@frozen_or_not
+@pytest.mark.parametrize("change", [{"status": "determined"}, {"result": ""}, {"open_time": "x"}, {"close_time": "x"}, {"close_time": iso(ENDS[1] - 60)}, {"expiration_value": "x"}])
+def test_a_listed_contract_that_cannot_be_used_is_never_excused(check, second_quarter_paused, frozen, change):
+    rows = but(1)
+    code, out, _ = check([*rows, {**contract(ENDS[1]), **change}], *frozen, captures=[{"live": rows}])
+    assert (code, out["quarters_confirmed_unlisted"], out["sample_complete"], out["anomaly_denominator"]) == (3, 0, False, None)
+
+
+@frozen_or_not
+def test_maintenance_does_not_hide_a_repeated_contract(check, second_quarter_paused, frozen):
+    rows = but()
+    code, out, _ = check([*rows, {**rows[1], "ticker": "KXBTC15M-AGAIN"}], *frozen, captures=[{}])
     assert code == 3 and (out["contracts_repeated_or_off_quarter"], out["contracts_in_maintenance"]) == (1, 2)
+
+
+@frozen_or_not
+@pytest.mark.parametrize(("rows", "span"), [(but(1), (ENDS[0], ENDS[1])), ([], (FIRST, ENDS[3]))])
+def test_a_sample_without_a_single_comparable_contract_is_not_complete(check, monkeypatch, frozen, rows, span):
+    """整个范围都在维护内，目录也证明没有合约：刻钟齐了，但一份也没有比过。"""
+    monkeypatch.setattr(tool, "maintenance", lambda start, end: [[span[0] * 10**9, span[1] * 10**9]])
+    code, out, _ = check([rows], *frozen, first=span[0], last=span[1], captures=[{"live": rows}])
+    assert (code, out["contracts"], out["compared"], out["covers_every_quarter"], out["sample_complete"], out["anomaly_denominator"], out["agrees_with_every_contract"]) == (3, 0, 0, True, False, None, False)
+
+
+@frozen_or_not
+def test_a_single_comparable_contract_is_a_sample(check, second_quarter_paused, frozen):
+    rows = but(1)
+    code, out, _ = check(rows, *frozen, last=ENDS[1], captures=[{"live": rows}])
+    assert (out["quarters"], out["compared"], out["sample_complete"]) == (2, 1, True)
+    assert (code, out["verdict"], out["anomaly_denominator"]) == ((0, "holdout", 1) if frozen else (3, "ambiguous", None))  # 一份分不出口径
 
 
 @pytest.mark.parametrize("partly", [(-1, 0), (0, 1)])
