@@ -179,6 +179,29 @@ def _order_body(i) -> dict:
     return {"environment": i.environment, "intent_id": i.intent_id, "ticker": i.market.ticker, "side": i.outcome_side, "limit_yes_e4": i.limit_yes_e4, "count_e2": i.count_e2, "tif": i.tif, "decided_at_ns": i.decided_at_ns}
 
 
+def _register(submission, source: str, requests: dict, sent: dict) -> None:
+    """登记一次送出。编号绑定市场、环境与完整内容：相同的是重发，不同的拒绝，不让后一份覆盖前一份。
+
+    requests 为编号 → (实体, 内容)，sent 为委托 → (编号, 实体)。撤单的目标须是此前已送出的委托，是否已到达不论。
+    """
+    name, entity, body = submission["request_id"], submission["entity"], submission["body"]
+    keys = set(body) if isinstance(body, dict) else set()
+    order = {"environment", "intent_id", "market", "outcome_side"} <= keys
+    if not order and keys != {"environment", "intent_id", "evidence_id"}:
+        raise ValueError(f"请求 {name} 既不是委托也不是撤单")
+    if order and source == "guard":
+        raise ValueError("账户自行核对只能撤单，记录里却有新单")
+    if requests.setdefault(name, (entity, body)) != (entity, body):
+        raise ValueError(f"请求 {name} 有两份不同的内容")
+    target = body["intent_id"]
+    if order and sent.setdefault(target, (name, [body["environment"], body["market"]["ticker"]]))[0] != name:
+        raise ValueError(f"委托 {target} 用了两个请求编号")
+    if target not in sent:
+        raise ValueError(f"撤单 {name} 的委托 {target} 从未送出")
+    if entity != sent[target][1] or body["environment"] != entity[0]:
+        raise ValueError(f"请求 {name} 的市场或环境与委托 {target} 不同")
+
+
 def _records(records, trace) -> dict:
     """撮合记录与回放记录双向核对：到达的委托、成交与终态须一一对应，多一项、少一项或内容不同都拒绝。
 
@@ -188,19 +211,21 @@ def _records(records, trace) -> dict:
     for r in records:
         if out.setdefault(r.intent.intent_id, r) != r:
             raise ValueError(f"{r.intent.intent_id} 有两份不同的撮合记录")
-    requests, arrived, closed = {}, {}, {}
+    requests, sent, arrived, closed = {}, {}, {}, {}
     for t in trace:
         if t["type"] in ("gate", "guard"):  # guard 是账户自行撤单，只含撤单请求；有它不等于停机
-            if t["type"] == "guard" and any("outcome_side" in s["body"] for s in t["submissions"]):
-                raise ValueError("账户自行核对只能撤单，记录里却有新单")
-            requests |= {s["request_id"]: s["body"] for s in t["submissions"]}
+            for s in t["submissions"]:
+                _register(s, t["type"], requests, sent)
         elif t["type"] == "arrival":
-            if (body := requests.get(t["request_id"])) is None:
+            if t["request_id"] not in requests:
                 raise ValueError(f"到达的请求 {t['request_id']} 没有送出记录")
+            entity, body = requests[t["request_id"]]
+            if t["entity"] != entity:
+                raise ValueError(f"请求 {t['request_id']} 到达与送出的市场或环境不同")
             if "outcome_side" in body:
                 arrived.setdefault(body["intent_id"], (body, t["at_ns"]))
         elif t["type"] == "report" and t["report"]["kind"] in ("fill", "closed", "rejected"):
-            body, asked = t["report"]["body"], requests.get(t["report"]["request_id"], {})
+            body, (_, asked) = t["report"]["body"], requests.get(t["report"]["request_id"], (None, {}))
             if "outcome_side" not in asked or asked["intent_id"] != body["intent_id"]:
                 raise ValueError(f"回报 {t['report']['report_id']} 的委托与它答复的请求不同")
             end = body, t["report"]["occurred_at_ns"]
@@ -328,7 +353,7 @@ def _lines_sha256(rows) -> str:
 
 def _funnel(trace, records, ref) -> list[dict]:
     """从决策到成交的计数。撤单请求不算意图。"""
-    n = Counter()
+    n, counted = Counter(), set()
     for t in trace:
         if t["type"] == "decision":
             asked = {i["intent_id"]: i["count_e2"] for i in t["intents"] if "outcome_side" in i}
@@ -337,7 +362,8 @@ def _funnel(trace, records, ref) -> list[dict]:
             n["intent", None, None] += len(asked)
         elif t["type"] == "gate":
             for s in t["submissions"]:
-                if (name := s["body"]["intent_id"]) in asked and "outcome_side" in s["body"]:
+                if (name := s["body"]["intent_id"]) in asked and "outcome_side" in s["body"] and s["request_id"] not in counted:
+                    counted.add(s["request_id"])  # 重发只算一次
                     n["approved", None, None] += 1
                     n["reduced", None, None] += s["body"]["count_e2"] < asked[name]
                     n[_outcome(records.get(name))] += 1

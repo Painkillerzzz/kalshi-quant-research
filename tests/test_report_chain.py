@@ -776,6 +776,111 @@ def test_cancels_sent_by_the_account_itself_are_matched_by_request(order_first):
         funnel(cut(r, posing), venue.records())
 
 
+@pytest.fixture(scope="module")
+def two_orders():
+    """两张挂单，各由账户自行撤一次；每次请求单独成批，便于改写记录。"""
+
+    class Both(Stops):
+        def on_clock(self, now_ns):
+            if now_ns < self.first or self.sent == 2:
+                return GateResult()
+            self.sent += 1
+            body = CancelRequested(ENV, f"i{self.sent}", "stop")
+            self.ledger.apply(body, now_ns)
+            return GateResult((Submission(f"stop:{self.sent}", (ENV, T), body),))
+
+    rest = {"tif": "gtc", "valid_until_ns": 4900 * MS}
+    return run([BOOK], intent("i1", **rest), intent("i2", **rest), gtc="rest", account=Both(2000, 2))
+
+
+def both_pages(two_orders, change):
+    """改写回放记录后生成两页。两页须同样接受或同样拒绝；返回拒绝的原因，接受则为空。"""
+    r, ledger, venue = two_orders
+    trace = copy.deepcopy(list(r.trace))
+    change(trace, [t for t in trace if t["type"] == "guard"], next(t for t in trace if t["type"] == "gate" and t["submissions"]))
+    forged, out = cut(r, tuple(trace)), []
+    for page in (lambda: funnel(forged, venue.records()), lambda: account_section(ledger, venue.records(), forged.trace, run_id="x", end_ns=9000 * MS)):
+        try:
+            page()
+            out.append(None)
+        except ValueError as e:
+            out.append(str(e))
+    assert out[0] == out[1]
+    return out[0]
+
+
+def rename(guard, name):
+    guard["submissions"][0]["request_id"] = name
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: g[0]["submissions"].append(g[1]["submissions"][0] | {"request_id": "stop:1"}),  # 同批
+    lambda t, g, gate: rename(g[1], "stop:1"),  # 跨批
+    lambda t, g, gate: rename(g[0], "request:i1"),  # 与风控放行的委托同号
+    lambda t, g, gate: gate["submissions"].append(g[0]["submissions"][0] | {"body": g[1]["submissions"][0]["body"]}),  # 风控与账户各撤一张
+    lambda t, g, gate: g[0]["submissions"].append(g[0]["submissions"][0] | {"entity": [ENV, "OTHER"]}),
+    lambda t, g, gate: g[0]["submissions"].append(g[0]["submissions"][0] | {"body": g[0]["submissions"][0]["body"] | {"evidence_id": "other"}}),
+], ids=["batch", "later-batch", "order-and-cancel", "gate-and-guard", "entity", "evidence"])  # fmt: skip
+def test_one_request_id_cannot_carry_two_contents(two_orders, change):
+    """G4-REPORT-16：后一份不得覆盖前一份。"""
+    assert "两份不同的内容" in both_pages(two_orders, change)
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: None,
+    lambda t, g, gate: g[0]["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: g[1]["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: gate["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: gate["submissions"].append(copy.deepcopy(gate["submissions"][0])),
+], ids=["as-is", "batch", "later-batch", "gate-and-guard", "order"])  # fmt: skip
+def test_resending_the_same_request_is_idempotent(two_orders, change):
+    r, _, venue = two_orders
+    assert both_pages(two_orders, change) is None
+    trace = copy.deepcopy(list(r.trace))
+    change(trace, [t for t in trace if t["type"] == "guard"], next(t for t in trace if t["type"] == "gate" and t["submissions"]))
+    assert funnel(cut(r, tuple(trace)), venue.records()) == funnel(r, venue.records())  # 重发不重复计数
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda t, g, gate: g[0]["submissions"][0].update(body={}), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0].update(body=None), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].pop("evidence_id"), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].update(intent_id="ghost"), "从未送出"),
+    (lambda t, g, gate: t.insert(0, t.pop(t.index(g[0]))), "从未送出"),  # 撤单先于委托送出
+    (lambda t, g, gate: g[0]["submissions"][0].update(entity=[ENV, "OTHER"]), "市场或环境"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].update(environment="prod"), "市场或环境"),
+    (lambda t, g, gate: next(a for a in t if a["type"] == "arrival" and a["request_id"] == "stop:1").update(entity=[ENV, "OTHER"]), "市场或环境"),
+    (lambda t, g, gate: gate["submissions"].append(gate["submissions"][0] | {"request_id": "again"}), "两个请求编号"),
+], ids=["empty", "none", "partial", "ghost", "too-early", "entity", "environment", "arrival", "renumbered"])  # fmt: skip
+def test_request_must_be_an_order_or_a_cancel_of_a_sent_one(two_orders, change, why):
+    """G4-REPORT-17：编号存在还不够，内容、目标与送出次序都须成立。"""
+    assert why in (both_pages(two_orders, change) or "")
+
+
+def test_halt_on_the_real_account_reaches_the_dashboard(make):
+    """停机后由正式账户撤掉挂单：订单管理、正式账本、回放与看板一致，停机告警来自订单管理，不来自撤单记录。"""
+    account = make()
+    account.on_clock = lambda now_ns: GateResult()
+
+    def on_clock(now_ns):
+        if now_ns < 2000 * MS or account.oms.order("i1").cancel_requested:
+            return GateResult()
+        account._now = now_ns
+        account.oms.halt("演练", "op:1")
+        return account.on_intents((CancelRequested(ENV, "i1", "op:1"),), now_ns)
+
+    account.on_clock = on_clock
+    r, venue = oms_run(market()[:1], replace(chain_intent("gtc"), valid_until_ns=4900 * MS), gtc="rest", account=account)
+    guard = [t for t in r.trace if t["type"] == "guard"]
+    assert [len(g["submissions"]) for g in guard] == [1]
+    s, a, page = shown(account, records=venue.records(), trace=r.trace)
+    (o,) = s["orders"]
+    assert (o["state"], o["closure"]["reason"], o["closure"]["filled_e2"]) == ("canceled", "cancelled", 200) and s["equity"][-1]["cash_reserved_e6"] == 0
+    assert [(x["kind"], x["end_ns"]) for x in s["alerts"]] == [("manual_halt", None)] and "人工停机" in page
+    assert [x["unfilled_e2"] for x in a["opportunities"]] == [200]
+    assert replay_section(r, venue.records(), (), run_id="r")["alerts"] == []
+
+
 def test_reason_seen_only_in_the_venue_record_is_marked_unverified():
     """记录侧改写原因时回报无从反驳，因此页面注明未核对；终态原因在回报里，注明已核对。"""
     r, ledger, venue = run([BOOK], intent())
