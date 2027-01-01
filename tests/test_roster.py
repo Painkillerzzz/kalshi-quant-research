@@ -4,7 +4,8 @@ import pytest
 import test_contracts as tc
 from test_contracts import BTC, ENV, T0, S, Tape, close_frame, closing, table, utc_ns
 
-from kqr.core.canonical import DEEPEST
+from kqr.catalog.types import ListingFailure
+from kqr.core.canonical import DEEPEST, digest
 
 
 def row(n, event=None, **kw):
@@ -322,6 +323,50 @@ def test_unreadable_nested_markets_leave_the_list_unproven_until_the_next_listin
     listing(t, 10, [row(1)])
     nested_events(t, 11, None)
     assert roster(t, 12).complete
+
+
+def receipt(t, at, *rows, kept, event="discovery_checked", **kw):
+    """与录制器所写的同形：市场集合没有变化，不另存原页。"""
+    shape = sorted([r["ticker"], r["event_ticker"], str(r["status"]), r["open_time"], r["close_time"]] for r in rows)
+    seqs = [r["ingest_seq"] for r in t.rows if r["raw_ref"] in kept]
+    body = {"path": "/markets", "event": event, "series": "SYNBTC", "pages": len(kept), "markets": len(rows), "min_close_ts": T0 // S - 300 + at, "requested_at_ns": T0 + at * S - S // 2,
+            "markets_sha256": digest(shape), "terms_sha256": "a", "kept_terms_sha256": "a", "kept_ingest_seqs": seqs}  # fmt: skip
+    return t.add(at, "rest_event", **{**body, **kw})
+
+
+def test_a_check_without_change_moves_the_list_forward():
+    t = Tape()
+    refs = listing(t, 0, [row(1)], [row(2)])
+    checked = receipt(t, 60, row(2), row(1), kept=refs)
+    r = roster(t, 65, 10 * S)
+    assert r.complete and (r.listed_at_ns, r.close_from_ns, r.pages, r.evidence_ids) == (T0 + 60 * S - S // 2, T0 - 240 * S, 2, (*refs, checked))
+    assert roster(t, 59, 10 * S).reason == "stale" and roster(t, 80, 10 * S).reason == "stale"
+    t.frame(70, "created", ticker="SYNBTC-E3-T")
+    receipt(t, 90, row(2), row(1), kept=refs)
+    assert roster(t, 95).unresolved == ("SYNBTC-E3-T",)
+
+
+@pytest.mark.parametrize(("bad", "why"), [
+    ({"markets_sha256": "0" * 64}, "receipt_unmatched"), ({"markets_sha256": None}, "receipt_unmatched"), ({"kept_ingest_seqs": []}, "receipt_unmatched"), ({"kept_ingest_seqs": [0]}, "receipt_unmatched"),
+    ({"kept_ingest_seqs": None}, "receipt_unreadable"), ({"requested_at_ns": None}, "receipt_unreadable"), ({"requested_at_ns": T0 + 61 * S}, "receipt_unreadable"),
+    ({"min_close_ts": T0 // S + 60}, "receipt_unreadable"), ({"min_close_ts": None}, "receipt_unreadable"), ({"pages": 0}, "receipt_unreadable"), ({"series": "SYNHIGH"}, None),
+    ({"event": "discovery_failed"}, "discovery_failed"), ({"event": "discovery_skipped", "state": "started"}, "discovery_skipped"), ({"event": "discovery_skipped", "state": "ended"}, None),
+])  # fmt: skip
+def test_a_check_that_does_not_match_the_kept_pages_moves_nothing(bad, why):
+    t = Tape()
+    refs = listing(t, 0, [row(1)])
+    ref = receipt(t, 60, row(1), kept=refs, **bad)
+    r = roster(t, 65, 10 * S)
+    assert (r.complete, r.reason, r.listed_at_ns) == (False, "stale", T0)
+    assert r.last_failure == (why and ListingFailure(T0 + 60 * S, why, ref))
+
+
+def test_a_check_cannot_stand_on_pages_that_were_never_a_whole_listing():
+    t = Tape()
+    half = page(t, 0, [row(1)], None, "a")
+    receipt(t, 60, row(1), kept=[half])
+    r = roster(t, 65)
+    assert (r.complete, r.listed_at_ns, r.last_failure.reason) == (False, None, "receipt_unmatched")
 
 
 @pytest.mark.parametrize("bad", [1.0, None, "0"])

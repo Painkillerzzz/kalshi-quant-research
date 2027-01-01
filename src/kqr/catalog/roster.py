@@ -7,9 +7,12 @@
 from bisect import bisect_right
 
 from kqr.catalog.types import CatalogEvent, ListingFailure
+from kqr.core.canonical import digest
 from kqr.core.visibility import Fact, FactTable
 
 NS = 10**9
+RECEIPTS = ("discovery_checked", "discovery_failed", "discovery_skipped")  # 录制器对目录查询的留痕
+SHAPE = ("ticker", "event_ticker", "status", "open_time", "close_time")
 
 
 class Sightings:
@@ -25,6 +28,7 @@ class Sightings:
         self._failures: dict[tuple, list[ListingFailure]] = {}
         self._blurred: dict[tuple, list[int]] = {}  # 事件内嵌的市场读不出的时刻
         self._listings: list[Fact] = []
+        self._kept: dict[tuple, tuple[tuple, frozenset, str | None]] = {}  # (环境, 系列, 各页的采集序号) → (各页证据, 合约, 市场集合的摘要)
 
     def market(self, rec: dict, series: str, ticker: str, doubt: str | None = None) -> None:
         now = rec["received_at_ns"]
@@ -55,9 +59,9 @@ class Sightings:
             self._tried.setdefault(entity, rec["received_at_ns"])
             self._fail(rec, entity, "unreadable_page")
 
-    def page(self, rec: dict, tickers: list[str], following) -> None:
+    def page(self, rec: dict, rows: list[dict], following) -> None:
         """只有按系列、至多以收盘时刻为下限的查询能列全。带其他条件的页只提供成员。"""
-        params = {k: v for k, v in rec["params"].items() if v is not None}
+        tickers, params = [r["ticker"] for r in rows], {k: v for k, v in rec["params"].items() if v is not None}
         cursor, series, floor, now = params.pop("cursor", None) or None, params.get("series_ticker"), params.get("min_close_ts"), rec["received_at_ns"]
         if not isinstance(series, str) or not series or set(params) - {"series_ticker", "limit", "min_close_ts"} or type(floor) not in (int, type(None)):
             return
@@ -83,15 +87,39 @@ class Sightings:
         if following and following in {cursor, *(p["cursor"] for p in chain)}:
             return self._fail(rec, entity, "cursor_repeated")
         start = now if asked is None else min(asked, now)
-        chain = [*chain, {"cursor": cursor, "next": following, "ref": rec["raw_ref"], "tickers": tickers, "received": now, "at": start}]
+        chain = [*chain, {"cursor": cursor, "next": following, "ref": rec["raw_ref"], "seq": rec["ingest_seq"], "rows": [[r.get(k) for k in SHAPE] for r in rows], "tickers": tickers, "received": now, "at": start}]
         at = chain[0]["at"]
         if following:
             self._open[key] = chain
         elif floor is not None and floor * NS > at:
             self._fail(rec, entity, "floor_after_request")
         else:
-            value = (None if floor is None else floor * NS, tuple(p["ref"] for p in chain), frozenset(seen.union(tickers)))
-            self._listings.append(Fact((rec["environment"], "listing", series), (at, now, rec["ingest_seq"], rec["raw_ref"]), value, rec["raw_ref"], now, "V1", at))
+            refs, listed = tuple(p["ref"] for p in chain), frozenset(seen.union(tickers))
+            self._kept[*entity, tuple(p["seq"] for p in chain)] = refs, listed, _shape([r for p in chain for r in p["rows"]])
+            self._whole(rec, entity, at, floor, len(chain), refs, listed)
+
+    def event_record(self, rec: dict) -> None:
+        """录制器的目录留痕。没有变化时不另存原页，只记所沿用的原页与市场集合的摘要；两者都对得上，才等于又走完一次。"""
+        what, series = rec.get("event"), rec.get("series")
+        if not isinstance(series, str) or not series:
+            return
+        entity, now = (rec["environment"], series), rec["received_at_ns"]
+        if what == "discovery_failed" or what == "discovery_skipped" and rec.get("state") == "started":
+            self._tried.setdefault(entity, now)
+            self._fail(rec, entity, what)
+        elif what == "discovery_checked":
+            self._tried.setdefault(entity, now)
+            at, floor, pages, seqs = (rec.get(k) for k in ("requested_at_ns", "min_close_ts", "pages", "kept_ingest_seqs"))
+            if not all(type(x) is int for x in (at, floor, pages)) or not isinstance(seqs, list) or not all(type(x) is int for x in seqs) or not 0 < pages or not floor * NS <= at <= now:
+                return self._fail(rec, entity, "receipt_unreadable")
+            refs, listed, shape = self._kept.get((*entity, tuple(seqs)), ((), frozenset(), None))
+            if shape is None or shape != rec.get("markets_sha256"):
+                return self._fail(rec, entity, "receipt_unmatched")
+            self._whole(rec, entity, at, floor, pages, (*refs, rec["raw_ref"]), listed)
+
+    def _whole(self, rec: dict, entity: tuple, at: int, floor: int | None, pages: int, refs: tuple, listed: frozenset) -> None:
+        now, value = rec["received_at_ns"], (None if floor is None else floor * NS, pages, refs, listed)
+        self._listings.append(Fact((entity[0], "listing", entity[1]), (at, now, rec["ingest_seq"], rec["raw_ref"]), value, rec["raw_ref"], now, "V1", at))
 
     def _fail(self, rec: dict, entity: tuple, reason: str) -> None:
         self._failures.setdefault(entity, []).append(ListingFailure(rec["received_at_ns"], reason, rec["raw_ref"]))
@@ -124,6 +152,13 @@ class Sightings:
             last = None
         blurred = a.age_from_ns is not None and any(since < at <= t for at in self._blurred.get((environment, series), []))
         return a, self._table.as_of(entity, t, max_age_ns=None).value, self._tried.get((environment, series), t + 1) <= t, last, blurred
+
+
+def _shape(rows: list[list]) -> str | None:
+    """市场集合、分组、状态与时间的摘要，与录制器 live.py 的 discovery_checked 同一算法。字段不全则为空，任何留痕都对不上。"""
+    if not all(type(x) is str for r in rows for i, x in enumerate(r) if SHAPE[i] != "status"):
+        return None
+    return digest(sorted([a, b, str(c), d, e] for a, b, c, d, e in rows))
 
 
 def _until(rows: list[tuple], t: int) -> list[tuple]:

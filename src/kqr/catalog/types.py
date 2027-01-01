@@ -153,7 +153,7 @@ class CatalogRoster:
     missing: tuple[str, ...]  # 已知未收盘，该次目录却没有列出
     unresolved: tuple[str, ...]  # 该次目录没有列出，又不能证明已收盘：只有帧提到、收盘读不出、有争议或归属不可证
     last_failure: ListingFailure | None  # 该次目录起点之后最近一次失败。不影响该次目录，也不刷新其龄期
-    evidence_ids: tuple[str, ...]  # 该次目录的各页
+    evidence_ids: tuple[str, ...]  # 该次目录的各页。没有变化而未另存时，为所沿用的各页与该次留痕
 
 
 @dataclass(frozen=True)

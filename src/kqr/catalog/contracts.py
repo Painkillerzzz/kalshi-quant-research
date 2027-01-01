@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import PageError, market_rows, source_definition
-from kqr.catalog.roster import Sightings
+from kqr.catalog.roster import RECEIPTS, Sightings
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
 from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, FeeQuery, PriceRange, RuleChange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
@@ -122,7 +122,7 @@ class ContractTable:
         self._sources: dict[tuple, dict[object, _Source]] = {}  # (环境, 合约) → 帧键，或目录页的更新时刻（无从得知为 0）→ 所称。只供 history
         self._facts: list[Fact] = []
         self._sightings, self._told = Sightings(), {}  # _told：(环境, 合约) → 已记下的（事件, 收盘）
-        kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
+        kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame") or r.get("event") in RECEIPTS]
         for r in kept:
             _instant(r["received_at_ns"], "received_at_ns")
         for rec in sorted(kept, key=lambda r: (r["received_at_ns"], r["ingest_seq"], r["raw_ref"])):
@@ -155,7 +155,7 @@ class ContractTable:
             a = self.contract_as_of(environment, ticker, t, max_age_ns=None)
             event, close = self._table.as_of((environment, "member", ticker), t, max_age_ns=None).value or (None, None)
             out.append(CatalogMember(ticker, event, close, at, ref, a.reason, a.detail, a.related_evidence))
-        floor, refs, tickers = whole or (None, (), frozenset())
+        floor, pages, refs, tickers = whole or (None, 0, (), frozenset())
         absent = [m for m in out if whole and m.first_seen_ns < listed.age_from_ns and m.ticker not in tickers and not self._sightings.over(environment, m.ticker, t)]
         missing = tuple(m.ticker for m in absent if m.close_time_ns is not None and m.close_time_ns >= t)
         unresolved = tuple(m.ticker for m in absent if m.close_time_ns is None)
@@ -165,7 +165,7 @@ class ContractTable:
             reason, detail = "conflict", "missing_known_markets" if missing else "unresolved_known_markets"
         elif reason is None and blurred:
             reason, detail = "unsupported", "unreadable_nested_markets"
-        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, len(refs), missing, unresolved, failure, refs)
+        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, pages, missing, unresolved, failure, refs)
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""
@@ -191,6 +191,8 @@ class ContractTable:
                 self._refresh(rec, lambda row, s: s["contract_terms_url"] == rec["url"])
         elif rec["kind"] == "ws_frame":
             self._frame(rec)
+        elif rec["kind"] != "rest_page":
+            self._sightings.event_record(rec)
         elif m := SERIES_PAGE.fullmatch(rec["path"]):
             self._series_page(rec, m[1])
         elif rec["path"] == "/events":
@@ -204,7 +206,7 @@ class ContractTable:
                     self._sightings.unreadable(rec)
                 raise
             if live:
-                self._sightings.page(rec, [r["ticker"] for r in rows], body.get("cursor"))
+                self._sightings.page(rec, rows, body.get("cursor"))
             for row in rows:
                 # 归属以行内事件代码为准，不靠请求补齐。证明不了归属的行不用，也不算看到市场
                 event = row.get("event_ticker")
