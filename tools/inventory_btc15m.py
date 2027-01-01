@@ -1,0 +1,342 @@
+"""BTC 15 分钟数据盘点：逐个刻钟、逐个决策点说明盘口、指数、合约规则、结算标签是否可用，缺什么，为什么缺。
+
+只读，不联网，不需要密钥。输出只有计数、时刻、原因与合约代码，不含价格、指数数值、目标价或结果；不求指数均值，也不与结算值比较。
+分母是日历上的每个刻钟乘以七个决策点，没有观测到挂牌的也留着。齐全只说明数据在，不说明许可准许把它用于研究或训练。
+
+用法（范围按收盘时刻，不含起点、含终点）：
+  python tools/inventory_btc15m.py --records <目录> [--records <目录> …] [--books <盘口标准层>] [--index-live <目录>] [--index-history <目录>]
+      [--notes notes.json] --from 2030-01-01T00:00:00Z --to 2030-01-02T00:00:00Z --out <新文件>
+--records 为含目录页、系列页、事件页、条款或生命周期帧的原始目录，可给多个。--books 须先用 python -m kqr.book.build 建好。没有给的来源写 not_checked，不算缺数。
+--notes 登记收到时刻不可信的时段：[{"source": "book" 或 "index", "from": …, "to": …, "effect": "unusable" 或 "upper_bound", "why": …}]。unusable 使回看窗口碰到它的决策点不可用，upper_bound 只作标记。
+逐份明细写入 --out，须在仓库与各输入目录之外；标准输出只有汇总。
+
+comparable 指三个模型可以同样本比较，须同时满足（原因前缀即所属来源，各来源给出最先遇到的一条）：
+- contract：决策时已能看到完整的合约定义与目标价。规则映射是否已经批准单列在 rule_mapping，这里假设登记中的都会批准；规则或条款变了而登记里没有的，仍为 needs_mapping。
+- book：30 秒内证明过连续、事后认证通过、买卖两侧都有报价。
+- index：最新可见的整秒不早于 5 秒前；回看 600 秒内没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
+- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。tier 为 V3 的只在历史接口见到，没有当时的收到时刻。
+逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
+settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
+
+已登记盲测的时段见 SEALED：只报告指数与盘口在不在，不查询结算，标签一律写 sealed。
+
+退出码：0 已出报告，与数据是否齐全无关；1 输入不可用或输出位置不合规。
+"""
+
+import argparse
+import hashlib
+import json
+import sys
+from collections import Counter, defaultdict
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from kqr.book.store import BookStore, StoreInvalid  # noqa: E402
+from kqr.build import _publish, _safe_output  # noqa: E402
+from kqr.catalog.contracts import ContractTable  # noqa: E402
+from kqr.catalog.mappings import APPROVALS  # noqa: E402
+from kqr.catalog.markets import PageError, market_rows  # noqa: E402
+from kqr.catalog.settlements import SettlementTable  # noqa: E402
+from kqr.core.canonical import loads, utc_ns  # noqa: E402
+from kqr.external.cfbench import CHANNEL, reading  # noqa: E402
+from kqr.external.cfbench_history import HOUR, iso  # noqa: E402
+from kqr.external.cfbench_history import read as read_history  # noqa: E402
+from kqr.ingest.absence import paused  # noqa: E402
+from kqr.ingest.auth import inside_repository  # noqa: E402
+from kqr.ingest.catalog import SIDES  # noqa: E402
+from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
+from kqr.models.btc15m.forward import MIN_COVERAGE  # noqa: E402
+
+SERIES, QUARTER, NS, DAY = "KXBTC15M", 900, 10**9, 86_400
+LEFT = (840, 600, 300, 120, 60, 30, 10)
+INDEX_BACK, INDEX_AGE, VOLATILITY = 600, 5, (60, 600)
+BOOK_BACK, BOOK_AGE, SETTLE = 60, 30, 60
+SEALED = (utc_ns("2027-01-02T00:00:00Z") // NS, utc_ns("2027-01-09T00:00:00Z") // NS)  # 收盘在 (起, 止] 内的已登记盲测
+KINDS = ("contract", "book", "index", "label")
+
+
+def second(text) -> int | None:
+    """整秒的时刻，否则为空。"""
+    try:
+        ns = utc_ns(text)
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return None
+    return None if ns % NS else ns // NS
+
+
+# ---- 读取 ----
+
+
+def relevant(rec: dict) -> bool:
+    """只留与本系列的定义和结算有关的记录，推送帧极多，不全部留在内存。"""
+    if rec["kind"] == "contract_terms":
+        return True
+    if rec["kind"] == "ws_frame":
+        return "_lifecycle" in rec["raw"] and f'"{SERIES}-' in rec["raw"]
+    return rec["kind"] == "rest_page" and SERIES in rec["raw"] and (rec["path"] in (*SIDES, "/events") or rec["path"] == f"/series/{SERIES}")
+
+
+def watched(reader: SegmentReader, seen: set[str]):
+    """逐条给出记录，顺带核对各输入来自同一环境，免得为此另读一遍。"""
+    for rec in reader.records():
+        seen.add(rec["environment"])
+        if len(seen) > 1:
+            raise ValueError(f"输入须来自同一环境，现有 {sorted(seen)}")
+        yield rec
+
+
+def version(reader: SegmentReader) -> dict:
+    """段以内容摘要命名且不可变，全部段名的摘要即可确定这次读了什么。未封段的内容不参与。"""
+    return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest(), "damaged_segments": len(reader.damaged_spans()), "unsealed": reader.unsealed}
+
+
+def listings(records) -> tuple[dict[int, set[str]], Counter]:
+    """{刻钟: 合约}。归属按收盘所在的刻钟，提早收盘的仍属原刻钟；同一合约前后所称的刻钟不同，各处都记。"""
+    out, skipped = defaultdict(set), Counter()
+    for rec in records:
+        if rec["kind"] != "rest_page" or rec["path"] not in SIDES:
+            continue
+        try:
+            rows = market_rows(rec["raw"])[0]
+        except PageError:
+            skipped["unreadable_page"] += 1
+            continue
+        for row in rows:
+            if str(row.get("event_ticker")).partition("-")[0] != SERIES:
+                continue
+            if (closes := second(row.get("close_time"))) is None:
+                skipped["unreadable_close"] += 1
+            else:
+                out[-(-closes // QUARTER) * QUARTER].add(row["ticker"])
+    return out, skipped
+
+
+class Index:
+    """各整秒的首次收到时刻。数值只用来判断同一秒是否自相矛盾，不留存。"""
+
+    def __init__(self, records, first: int, last: int):
+        self.first: dict[int, int] = {}
+        self.clash: dict[int, int] = {}  # 有矛盾的秒 → 得知时刻
+        self.unreadable, said = 0, {}
+        for rec in records:
+            if rec["kind"] != "ws_frame" or CHANNEL not in rec["raw"]:
+                continue
+            try:
+                message = loads(rec["raw"])
+                if message.get("type") != CHANNEL:
+                    continue
+                at, value, _ = reading(message)
+            except (ValueError, AttributeError, RecursionError):
+                self.unreadable += 1
+                continue
+            s, got = at // 1000, rec["received_at_ns"]
+            if at % 1000 or not first <= s <= last or abs(got // NS - s) > DAY:
+                continue
+            self.first[s] = min(got, self.first.get(s, got))
+            known = said.setdefault(s, {})
+            value = Decimal(value)
+            known[value] = min(got, known.get(value, got))
+        for s, known in said.items():
+            if len(known) > 1:
+                self.clash[s] = sorted(known.values())[1]
+
+    def at(self, t: int, close: int) -> tuple[dict, str | None]:
+        """(回看窗口的计数, 不可用的原因)。t 与 close 为 Unix 秒。"""
+        seen = lambda s: s in self.first and self.first[s] <= t * NS  # noqa: E731
+        span = range(t - INDEX_BACK + 1, t + 1)
+        visible = {s for s in range(t - INDEX_BACK - INDEX_AGE, t + 1) if seen(s)}
+        last = max(visible, default=None)
+        inside = [s for s in span if s in visible]
+        late = sum(s in self.first for s in span) - len(inside)
+        clash = {s for s in visible if self.clash.get(s, t * NS + 1) <= t * NS}
+        n = {"due": INDEX_BACK, "visible": len(inside), "late": late, "never": INDEX_BACK - len(inside) - late, "conflict": len(clash), "age_s": None if last is None else t - last}
+        if last is None:
+            return n, "not_yet_available"
+        pairs = lambda w: sum(s in visible and s - 1 in visible for s in range(last - w + 1, last + 1))  # noqa: E731
+        why = (
+            "stale" if t - last > INDEX_AGE else "conflict" if clash else "insufficient_history" if any(pairs(w) < MIN_COVERAGE * w for w in VOLATILITY)
+            else "settlement_gap" if any(s not in visible for s in range(close - SETTLE, min(close, last))) else None
+        )  # fmt: skip
+        return n, why
+
+    def window(self, close: int) -> dict:
+        due = range(close - SETTLE, close)
+        delays = [self.first[s] - s * NS for s in due if s in self.first]
+        return {"missing": SETTLE - len(delays), "after_close": sum(self.first[s] > close * NS for s in due if s in self.first), "conflict": sum(s in self.clash for s in due), "max_delay_ms": max(delays) // 10**6 if delays else None}
+
+
+def backfilled(root: Path) -> dict[int, set[int]]:
+    """{小时: 有可读数值的整秒}。"""
+    return {p.start_s: {ms // 1000 for ms, _ in p.points or () if ms % 1000 == 0} for p in read_history(root)}
+
+
+def read_notes(path: Path | None) -> list[tuple[str, int, int, str]]:
+    out = []
+    for x in json.loads(path.read_text()) if path else ():
+        a, b = second(x["from"]), second(x["to"])
+        if x["source"] not in ("book", "index") or x["effect"] not in ("unusable", "upper_bound") or a is None or b is None or a >= b or not x["why"]:
+            raise ValueError("登记的时段不合格")
+        out.append((x["source"], a, b, x["effect"]))
+    return out
+
+
+# ---- 判断 ----
+
+
+def label(table: SettlementTable, environment: str, ticker: str) -> tuple[str, str | None]:
+    """(状态, 证据等级)。只说有没有，不带出结果。"""
+    known, past = table.history(environment, ticker), table.unproven(environment, ticker)
+    now = known[-1] if known else None
+    if now and now.reason:
+        return now.reason, now.tier
+    content = lambda s: (s.result, s.yes_value_e4, s.final_value)  # noqa: E731
+    if len({content(s) for s in (*([now] if now and now.settled_at_ns else ()), *past)}) > 1:
+        return "conflict", "V3"
+    for s in (now, *past):
+        if s and s.settled_at_ns:
+            return "scalar" if s.result == "scalar" else "usable", s.tier
+    return ("not_final", (now or past[-1]).tier) if now or past else ("not_settled", None)
+
+
+def contract_at(table: ContractTable, environment: str, ticker: str, t: int, close: int) -> str | None:
+    a = table.contract_as_of(environment, ticker, t * NS, max_age_ns=None)
+    if not a.ok:
+        return a.reason
+    d = a.value.definition
+    if not close - QUARTER < d.close_time_ns / NS <= close:
+        return "other_quarter"
+    return "closed_early" if d.close_time_ns <= t * NS else "strike_pending" if d.strike_status != "known" or d.floor_strike is None else None
+
+
+def book_at(store: BookStore, environment: str, ticker: str, t: int) -> tuple[dict, str | None]:
+    def ask(at: int):
+        """(答案, 不可用的原因)。认证看在龄期上限下实际读到的那一路。"""
+        a = store.as_of((environment, "book", ticker), at * NS, max_age_ns=BOOK_AGE * NS)
+        return a, a.detail or a.reason if not a.ok else (doubt := store.lane_doubt(ticker, a.value.lane, at * NS)) and f"uncertified_{doubt.removeprefix('invalid_book:')}"
+
+    steps = [ask(at) for at in range(t - BOOK_BACK + 1, t + 1)]
+    a, why = steps[-1]
+    return {"steps": BOOK_BACK, "certified": sum(c is None for _, c in steps)}, why or (None if a.value.bids and a.value.asks else "one_sided")
+
+
+def touched(notes, source: str, since: int, until: int) -> set[str]:
+    return {effect for what, a, b, effect in notes if what == source and a <= until and since < b}
+
+
+def inventory(records: list[Path], books: Path | None, live: Path | None, history: Path | None, notes: list, first: int, last: int) -> tuple[dict, dict]:
+    readers = [SegmentReader(d) for d in records]
+    feed, past = (SegmentReader(d) if d else None for d in (live, history))
+    store = BookStore(books) if books else None
+    seen = {store.environment} if store else set()
+    versions = {"records": [version(r) for r in readers], "index_live": feed and version(feed), "index_history": past and version(past), "books": store and {"sha256": store.manifest["books_sha256"], "records_through_ns": store.manifest["records_through_ns"]}}
+    kept = [rec for r in readers for rec in watched(r, seen) if relevant(rec)]
+    index = Index(watched(feed, seen), first - QUARTER - INDEX_BACK - INDEX_AGE, last) if feed else None
+    if past:
+        next(watched(past, seen), None)
+    if not seen:
+        raise ValueError("输入里没有记录")
+    (environment,) = seen
+    mapping = [a for a in APPROVALS if (a.environment, a.series_ticker) == (environment, SERIES)]
+    contracts = ContractTable(kept, [replace(a, status="mapped") if a.status == "proposed" else a for a in mapping])
+    results = SettlementTable(kept)
+    listed, skipped = listings(kept)
+    hours = backfilled(history) if past else None
+    if past and version(SegmentReader(history)) != versions["index_history"]:
+        raise ValueError("读取期间回补目录有变化")
+    quiet, slots = paused(first, last), []
+    for close in range(first + QUARTER, last + 1, QUARTER):
+        names = sorted(listed.get(close, ()))
+        ticker = names[0] if len(names) == 1 and not any(ticker in others for q, others in listed.items() if q != close for ticker in names) else None
+        state = "listed" if ticker else "ambiguous" if names else "unobserved"
+        sealed = SEALED[0] < close <= SEALED[1]
+        said, tier = (None, None) if not ticker else ("sealed", None) if sealed else label(results, environment, ticker)
+        due = range(close - SETTLE, close)
+        whole = hours is not None and {s // HOUR * HOUR for s in due} <= hours.keys()
+        points = []
+        for left in LEFT:
+            t, why, flags, p = close - left, {}, [], {"left_s": left, "book": None, "index": None, "trades": "not_checked"}
+            if index:
+                p["index"], why["index"] = index.at(t, close)
+            else:
+                why["index"] = "not_checked"
+            if ticker:
+                why["contract"] = contract_at(contracts, environment, ticker, t, close)
+                why["label"] = None if said == "usable" else said
+                if store:
+                    p["book"], why["book"] = book_at(store, environment, ticker, t)
+                else:
+                    why["book"] = "not_checked"
+                for source, back in (("book", BOOK_BACK), ("index", INDEX_BACK)):
+                    effects = touched(notes, source, t - back, t)
+                    if "unusable" in effects and why[source] != "not_checked":
+                        why[source] = "receive_time_unusable"
+                    flags += [f"{source}:receive_time_upper_bound"] * ("upper_bound" in effects)
+            else:
+                why = {"contract": "ambiguous_listing" if names else "unobserved_listing"}
+            points.append({**p, "missing": [f"{k}:{why[k]}" for k in KINDS if why.get(k)], "flags": flags})
+        slots.append({
+            "close": iso(close), "state": state, "tickers": names, "in_maintenance": close in quiet, "label": {"state": said, "tier": tier},
+            "settlement_window": {"live": index and index.window(close), "history_missing": sum(s not in hours[s // HOUR * HOUR] for s in due) if whole else None}, "points": points,
+        })  # fmt: skip
+    head = {
+        "series": SERIES, "environment": environment, "from": iso(first), "to": iso(last), "inputs": versions, "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "rule_mapping": dict(Counter(a.status for a in mapping)), "skipped_rows": dict(skipped), "index_unreadable": index and index.unreadable,
+    }  # fmt: skip
+    return {**head, **summarised(slots)}, {**head, "slots": slots}
+
+
+def summarised(slots: list[dict]) -> dict:
+    points = [(s, p) for s in slots for p in s["points"]]
+
+    def group(of) -> dict:
+        out = {}
+        for s, p in points:
+            g = out.setdefault(of(s, p), {"planned": 0, "comparable": 0, "missing": Counter()})
+            g["planned"] += 1
+            g["comparable"] += not p["missing"]
+            g["missing"].update(p["missing"])
+        return out
+
+    states = Counter(s["state"] for s in slots)
+    return {
+        "slots": {"planned": len(slots), **{k: states[k] for k in ("listed", "unobserved", "ambiguous")}, "in_maintenance": sum(s["in_maintenance"] for s in slots)},
+        "labels": dict(Counter(s["label"]["state"] for s in slots if s["label"]["state"])),
+        "samples": {"planned": len(points), "comparable": sum(not p["missing"] for _, p in points)},
+        "first_missing": dict(Counter(p["missing"][0] for _, p in points if p["missing"])),  # 每个样本只计一次，与 comparable 合计等于分母
+        "flags": dict(Counter(f for _, p in points for f in p["flags"])),
+        "by_left": group(lambda s, p: str(p["left_s"])),
+        "by_close_hour": group(lambda s, p: s["close"][:13]),
+    }  # fmt: skip
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="盘点 KXBTC15M 的盘口、指数、合约规则与结算标签")
+    p.add_argument("--records", required=True, action="append", type=Path)
+    for name in ("books", "index-live", "index-history", "notes"):
+        p.add_argument(f"--{name}", type=Path)
+    p.add_argument("--from", dest="first", required=True)
+    p.add_argument("--to", dest="last", required=True)
+    p.add_argument("--out", required=True, type=Path)
+    a = p.parse_args(argv)
+    first, last = second(a.first), second(a.last)
+    if first is None or last is None or first % QUARTER or last % QUARTER or first >= last:
+        p.error("--from 与 --to 须为整刻钟且先后有序")
+    try:
+        if inside_repository(a.out.absolute().parent):
+            raise ValueError("明细不能写进仓库")
+        for d in (*a.records, a.books, a.index_live, a.index_history):
+            if d:
+                _safe_output(a.out, d)
+        summary, detail = inventory(a.records, a.books, a.index_live, a.index_history, read_notes(a.notes), first, last)
+        _publish(a.out, json.dumps(detail, ensure_ascii=False, indent=1) + "\n")
+    except (OSError, ValueError, KeyError, TypeError, StoreFailed, StoreInvalid) as e:
+        print(f"盘点中止：{type(e).__name__}" + (f"：{e}" if type(e) is ValueError else ""), file=sys.stderr)
+        return 1
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

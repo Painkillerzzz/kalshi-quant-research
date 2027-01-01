@@ -1,0 +1,306 @@
+"""BTC 15 分钟数据盘点：逐刻钟、逐决策点说明可用与否及原因。全部为合成数据。"""
+
+import importlib.util
+import json
+import re
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from test_book import Books
+from test_cfbench import tick
+from test_contracts import AVERAGE, GRID, TERMS, approve, series_body
+from test_rules import btc
+
+from kqr.book.build import write_books
+from kqr.catalog.rules import template
+from kqr.external.cfbench import HISTORY_PATH
+from kqr.ingest.segments import SegmentStore
+
+spec = importlib.util.spec_from_file_location("inventory_btc15m", Path(__file__).parents[1] / "tools/inventory_btc15m.py")
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+
+CLOSE = 1_893_510_000  # 2030-01-01T15:00:00Z
+OPEN, S = CLOSE - 900, 10**9
+LEFT = (840, 600, 300, 120, 60, 30, 10)
+MARKET = btc()["ticker"]
+STRIKE, FINAL = "60123.45", "60234.56"
+
+
+def iso(s):
+    return tool.iso(s)
+
+
+def row(**kw):
+    return {**btc(strike_type="greater_or_equal", floor_strike=Decimal(STRIKE)), "exchange_index": 2, "can_close_early": True, "latest_expiration_time": iso(CLOSE + 604_800), "settlement_timer_seconds": 1,
+            "price_ranges": GRID, "updated_time": iso(OPEN), "status": "active", "result": "", **kw}  # fmt: skip
+
+
+def settled_row(**kw):
+    return row(**{"updated_time": iso(CLOSE + 40), "status": "finalized", "result": "yes", "settlement_value_dollars": "1.0000", "expiration_value": FINAL, "settlement_ts": iso(CLOSE + 30), **kw})
+
+
+class World:
+    """一份各项齐全的合约，各用例改动其中一项。时刻一律为 Unix 秒。"""
+
+    def __init__(self, root):
+        self.root, self.env = root, "synthetic"
+        self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
+        self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
+        self.wrong = {}  # 源时刻 → 另一份不同的数值
+        self.book_gap, self.book_late = (), ()
+        self.levels = {"yes": [["0.4000", "10.00"]], "no": [["0.5000", "5.00"]]}
+        self.hours = (CLOSE - 7200, CLOSE - 3600, CLOSE)
+
+    def records(self):
+        d = self.root / "records"
+        with SegmentStore(d, environment=self.env) as s:
+            page = lambda at, path, body, **params: s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path, "params": params, "received_at_ns": at * S, "raw": json.dumps(body, default=float)})  # noqa: E731
+            page(OPEN - 900, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+            s.append({"kind": "contract_terms", "url": TERMS, "blob_sha256": "a" * 64, "size_bytes": 1, "received_at_ns": (OPEN - 899) * S})
+            page(OPEN - 898, "/events", {"events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC"}], "cursor": ""})
+            for at, path, *rows in self.pages:
+                page(at, path, {"markets": rows, "cursor": ""}, series_ticker="SYNBTC")
+        return d
+
+    def books(self):
+        t = Books().open(OPEN, markets=(MARKET,))
+        t.snap(OPEN + 1, 1, MARKET, levels=self.levels)
+        for n, at in enumerate((x for x in range(OPEN + 2, CLOSE) if x not in self.book_gap), 2):
+            t.delta(at, n, MARKET, **({"ts_ms": (at - 20) * 1000} if at in self.book_late else {}))
+        write_books(t.rows, self.root / "books")
+        return self.root / "books"
+
+    def live(self):
+        rows = [(s + late, s, "60000.25") for s, late in self.seconds.items()] + [(s + 0.4, s, v) for s, v in self.wrong.items()]
+        with SegmentStore(self.root / "live", environment=self.env) as s:
+            for n, (at, source, value) in enumerate(sorted(rows)):
+                s.append({"source": "kalshi_ws", "connection_instance_id": "c", "kind": "ws_frame", "received_at_ns": round(at * 1000) * 10**6, "raw": json.dumps(tick(source * 1000, value, seq=n))})
+        return self.root / "live"
+
+    def history(self):
+        with SegmentStore(self.root / "history", environment=self.env) as s:
+            for h in self.hours:
+                body = {"data": {"payload": [{"time": ms, "value": "60000.25"} for ms in range(h * 1000, (h + 3600) * 1000, 1000)]}}
+                s.append({"kind": "rest_page", "source": "kalshi_rest", "path": HISTORY_PATH, "params": {}, "period_start_s": h, "received_at_ns": (CLOSE + 9000) * S, "backfilled_at_ns": (CLOSE + 9000) * S, "visibility_tier": "V3", "raw": json.dumps(body)})
+        return self.root / "history"
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "SERIES", "SYNBTC")
+    monkeypatch.setattr(tool, "APPROVALS", (approve(template(row(), series_body("SYNBTC", "Synthetic Index")["series"]).fingerprint, AVERAGE, status="proposed"),))
+    return World(tmp_path)
+
+
+@pytest.fixture
+def take(world, capsys):
+    def go(*extra, first=OPEN - 900, last=CLOSE + 900, without=(), notes=None, out=None):
+        inputs = {"--records": world.records, "--books": world.books, "--index-live": world.live, "--index-history": world.history}
+        args = [str(x) for k, make in inputs.items() if k not in without for x in (k, make())]
+        if notes is not None:
+            (world.root / "notes.json").write_text(json.dumps(notes))
+            args += ["--notes", str(world.root / "notes.json")]
+        out = out or world.root / "out.json"
+        code = tool.main([*args, "--from", iso(first), "--to", iso(last), "--out", str(out), *extra])
+        text = capsys.readouterr()
+        if code:
+            return code, text.err
+        return json.loads(text.out), json.loads(out.read_text())
+
+    return go
+
+
+def slot(detail, close=CLOSE):
+    return next(c for c in detail["slots"] if c["close"] == iso(close))
+
+
+def missing(detail):
+    return {p["left_s"]: p["missing"] for p in slot(detail)["points"]}
+
+
+def test_a_complete_contract_is_usable_at_every_point_and_unlisted_quarters_stay_in_the_denominator(take):
+    summary, detail = take()
+    assert missing(detail) == {n: [] for n in LEFT}
+    assert summary["slots"] == {"planned": 3, "listed": 1, "unobserved": 2, "ambiguous": 0, "in_maintenance": 0}
+    assert summary["samples"] == {"planned": 21, "comparable": 7}
+    assert summary["by_left"]["840"] == {"planned": 3, "comparable": 1, "missing": {"contract:unobserved_listing": 2}}
+    c = slot(detail)
+    assert c["label"] == {"state": "usable", "tier": "V1"} and c["settlement_window"]["live"] == {"missing": 0, "after_close": 0, "conflict": 0, "max_delay_ms": 300}
+    assert c["settlement_window"]["history_missing"] == 0
+    assert c["points"][0]["index"] == {"due": 600, "visible": 599, "late": 1, "never": 0, "conflict": 0, "age_s": 1}
+    assert c["points"][1]["book"] == {"steps": 60, "certified": 60} and c["points"][1]["trades"] == "not_checked"
+    assert slot(detail, CLOSE + 900)["points"][0]["missing"] == ["contract:unobserved_listing"]
+
+
+def test_the_unapproved_rule_mapping_is_reported_once_and_not_as_missing_data(take):
+    summary, _ = take()
+    assert summary["rule_mapping"] == {"proposed": 1} and summary["samples"]["comparable"] == 7
+
+
+def test_rules_changed_since_the_review_are_missing(take, monkeypatch):
+    monkeypatch.setattr(tool, "APPROVALS", tuple(replace(a, terms_sha256="b" * 64) for a in tool.APPROVALS))
+    _, detail = take()
+    assert set(map(tuple, missing(detail).values())) == {("contract:needs_mapping",)}
+
+
+def test_a_target_published_late_is_missing_only_before_it_was_received(world, take):
+    world.pages.insert(0, (OPEN + 1, "/markets", row(floor_strike=None, strike_type=None, updated_time=iso(OPEN - 5))))
+    world.pages[1] = (OPEN + 400, "/markets", row(updated_time=iso(OPEN + 399)))
+    _, detail = take()
+    assert [n for n, why in missing(detail).items() if why == ["contract:strike_pending"]] == [840, 600]
+    assert missing(detail)[300] == []
+
+
+def test_a_listing_first_seen_after_the_close_is_not_visible_at_any_decision(world, take):
+    world.pages = [(CLOSE + 7200, "/historical/markets", settled_row())]
+    _, detail = take()
+    assert set(map(tuple, missing(detail).values())) == {("contract:not_yet_available",)} and slot(detail)["label"] == {"state": "usable", "tier": "V3"}
+
+
+def test_seconds_missing_from_the_settlement_window_only_affect_points_inside_it(world, take):
+    del world.seconds[CLOSE - 45]
+    world.seconds[CLOSE - 20] = 15
+    _, detail = take()
+    got = missing(detail)
+    assert got[60] == [] and got[30] == ["index:settlement_gap"] and got[10] == ["index:settlement_gap"]
+    last = slot(detail)["points"][-1]["index"]
+    assert (last["visible"], last["never"], last["late"]) == (597, 1, 2)
+    assert slot(detail)["settlement_window"]["live"] == {"missing": 1, "after_close": 0, "conflict": 0, "max_delay_ms": 15000}
+
+
+@pytest.mark.parametrize("change, left, reason", [
+    (lambda w: [w.seconds.pop(s) for s in range(CLOSE - 306, CLOSE - 298)], 300, "index:stale"),
+    (lambda w: [w.seconds.pop(s) for s in range(CLOSE - 330, CLOSE - 320)], 300, "index:insufficient_history"),
+    (lambda w: w.wrong.update({CLOSE - 400: "60000.26"}), 300, "index:conflict"),
+    (lambda w: [w.seconds.pop(s) for s in range(OPEN - 700, CLOSE - 290)], 300, "index:not_yet_available"),
+])  # fmt: skip
+def test_why_the_index_cannot_be_used(world, take, change, left, reason):
+    change(world)
+    assert missing(take()[1])[left] == [reason]
+
+
+def test_the_same_number_written_differently_is_not_a_conflict(world, take):
+    world.wrong[CLOSE - 400] = "60000.250"
+    assert missing(take()[1])[300] == []
+
+
+def test_a_book_gap_is_missing_until_the_next_snapshot(world, take):
+    world.book_gap = range(CLOSE - 340, CLOSE - 100)  # 序号照常连续，只是很久没有帧
+    got = missing(take()[1])
+    assert got[300] == ["book:stale"] and got[600] == [] and got[60] == []
+
+
+def test_a_book_that_reached_us_late_is_visible_but_not_certified(world, take):
+    """A 路晚了 20 秒才收到：当时看得到盘口，事后才知道它是旧的。"""
+    world.book_late = range(CLOSE - 310, CLOSE - 298)
+    _, detail = take()
+    assert missing(detail)[300] == ["book:uncertified_received_late"] and missing(detail)[120] == []
+    assert slot(detail)["points"][2]["book"]["certified"] < 60
+
+
+def test_a_contract_that_moved_to_another_quarter_belongs_to_neither(world, take):
+    world.pages.insert(0, (OPEN - 5, "/markets", row(close_time=iso(CLOSE + 900), updated_time=iso(OPEN - 6))))
+    summary, _ = take()
+    assert summary["slots"]["ambiguous"] == 2
+
+
+def test_a_one_sided_book_is_named(world, take):
+    world.levels = {"yes": [["0.4000", "10.00"]]}
+    assert missing(take()[1])[600] == ["book:one_sided"]
+
+
+def test_registered_intervals_with_unusable_receive_times_are_named(take):
+    notes = [{"source": "book", "from": iso(CLOSE - 310), "to": iso(CLOSE - 305), "effect": "unusable", "why": "disk"}, {"source": "index", "from": iso(CLOSE - 15), "to": iso(CLOSE), "effect": "upper_bound", "why": "slow"}]
+    summary, detail = take(notes=notes)
+    assert {n for n, why in missing(detail).items() if why == ["book:receive_time_unusable"]} == {300}  # 回看 60 秒内碰到即算
+    assert slot(detail)["points"][-1]["flags"] == ["index:receive_time_upper_bound"] and not slot(detail)["points"][0]["flags"]
+    assert summary["flags"] == {"index:receive_time_upper_bound": 1}
+
+
+def test_every_reason_is_listed_and_a_partition_keeps_one_each(world, take):
+    world.levels, world.pages = {"yes": [["0.4000", "10.00"]]}, world.pages[:1]
+    summary, detail = take()
+    assert missing(detail)[600] == ["book:one_sided", "label:not_settled"]
+    assert summary["by_left"]["600"]["missing"] == {"book:one_sided": 1, "label:not_settled": 1, "contract:unobserved_listing": 2}
+    assert summary["first_missing"] == {"book:one_sided": 7, "contract:unobserved_listing": 14}
+
+
+@pytest.mark.parametrize("page, state", [
+    (row(updated_time=iso(CLOSE + 50)), "withdrawn"),
+    (settled_row(updated_time=iso(CLOSE + 50), result="scalar", settlement_value_dollars="0.5000"), "scalar"),
+    (settled_row(updated_time=iso(CLOSE + 50), result="odd"), "invalid"),
+])  # fmt: skip
+def test_a_result_that_cannot_be_used_is_not_a_label(world, take, page, state):
+    world.pages.append((CLOSE + 70, "/markets", page))
+    _, detail = take()
+    assert slot(detail)["label"]["state"] == state and missing(detail)[840] == [f"label:{state}"]
+
+
+def test_a_result_without_a_settlement_time_is_not_final(world, take):
+    world.pages[1] = (CLOSE + 60, "/markets", settled_row(settlement_ts=None, status="determined"))
+    assert slot(take()[1])["label"]["state"] == "not_final"
+
+
+def test_sealed_quarters_report_recording_only_and_never_ask_for_the_result(world, take, monkeypatch):
+    monkeypatch.setattr(tool, "SEALED", (CLOSE - 900, CLOSE))
+    monkeypatch.setattr(tool, "label", lambda *a: pytest.fail("盲测段不得查询结算"))
+    summary, detail = take()
+    c = slot(detail)
+    assert c["label"] == {"state": "sealed", "tier": None} and set(map(tuple, missing(detail).values())) == {("label:sealed",)}
+    assert c["settlement_window"]["live"]["missing"] == 0 and summary["samples"]["comparable"] == 0
+
+
+def test_output_has_no_prices_index_values_or_results(take, world):
+    summary, detail = take()
+    text = json.dumps([summary, detail])
+    assert not re.search(r"60000|60123|60234|0\.4000|\"(yes|no)\"", text)
+
+
+def test_inputs_not_given_are_not_checked_rather_than_missing(take):
+    summary, detail = take(without=("--books", "--index-live", "--index-history"))
+    assert missing(detail)[840] == ["book:not_checked", "index:not_checked"] and summary["samples"]["comparable"] == 0
+    assert slot(detail)["settlement_window"] == {"live": None, "history_missing": None}
+
+
+def test_an_hour_never_backfilled_is_not_a_gap(world, take):
+    world.hours = ()
+    assert slot(take()[1])["settlement_window"]["history_missing"] is None
+
+
+def test_two_contracts_for_one_quarter_are_ambiguous(world, take):
+    world.pages.append((OPEN + 2, "/markets", row(ticker=MARKET + "X")))
+    summary, detail = take()
+    assert summary["slots"]["ambiguous"] == 1 and set(map(tuple, missing(detail).values())) == {("contract:ambiguous_listing",)}
+
+
+@pytest.mark.parametrize("without", [(), ("--books",), ("--books", "--index-live")])
+def test_environments_are_never_mixed(world, take, without):
+    world.env, index_history = "demo", world.history
+
+    def other():
+        world.env = "synthetic"
+        return index_history()
+
+    world.history = other
+    code, err = take(without=without)
+    assert code == 1 and "环境" in err
+
+
+def test_the_detail_is_never_written_into_a_data_directory_or_a_repository(world, take, tmp_path):
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    assert take(out=tmp_path / "repo" / "x.json")[0] == 1
+
+
+def test_inputs_are_identified_and_left_untouched(world, take):
+    summary, _ = take()
+    assert set(summary["inputs"]) == {"records", "books", "index_live", "index_history"}
+    assert all(re.fullmatch("[0-9a-f]{64}", v["sha256"]) for v in (*summary["inputs"]["records"], summary["inputs"]["books"], summary["inputs"]["index_live"]))
+    assert Decimal(summary["inputs"]["records"][0]["damaged_segments"]) == 0
+
+
+def test_the_range_must_fall_on_quarters(take):
+    with pytest.raises(SystemExit):
+        take(first=OPEN + 1)
