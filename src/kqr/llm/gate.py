@@ -1,0 +1,237 @@
+"""唯一入口的实现：准入、外发许可、预算、重试、工具循环、去重与审计。模型只能提出请求，能否执行、何时停止都由这里决定。"""
+
+import json
+import threading
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future
+from dataclasses import replace
+
+from kqr.llm.budget import Budget, Price, Spent
+from kqr.llm.contract import output_schema, parse_json, read_payload
+from kqr.llm.policy import Policy, Scope
+from kqr.llm.tools import Tool, calculate, pick
+from kqr.llm.types import GenerationRequest, GenerationResult, Generator, Message, Text, ToolCall, ToolResult, Usage
+from kqr.llm.wire import dumps, retryable
+
+OVERHEAD = 4096  # 供应商自行加入的提示，估计预留时的余量
+NOT_CONNECTED = "connect_failed"
+
+
+class Gate:
+    """实现 Predictor。generators 按执行方式给出构造函数，准入之后才调用，所以总开关关闭时不会加载凭据。"""
+
+    def __init__(self, policy: Policy, generators: Mapping[str, Callable[[], Generator]], budget: Budget, write: Callable[[str], object], clock: Callable[[], int], sleep: Callable[[int], object], *,
+                 tools: Iterable[Tool] = (), views: Callable[[GenerationRequest], object] | None = None, prices: Mapping[tuple[str, str], Price] | None = None, backoff_ns: int = 10**9):  # fmt: skip
+        self.policy, self.generators, self.budget, self.write, self.clock, self.sleep = policy, dict(generators), budget, write, clock, sleep
+        self.tools, self.views, self.prices = {t.spec.name: t for t in tools}, views, dict(prices or {})
+        self.backoff_ns, self.lock, self.seen, self.generator = backoff_ns, threading.Lock(), {}, None
+
+    def predict(self, request: GenerationRequest) -> GenerationResult:
+        """同一逻辑标识只执行一次，重复提交得到同一个结果，不会多出一票。"""
+        with self.lock:
+            old = self.seen.get(request.request_id)
+            if old is None:
+                future = Future()
+                self.seen[request.request_id] = (request.digest(), future)
+        if old is not None:
+            if old[0] != request.digest():
+                raise ValueError("同一逻辑标识用于不同的请求")
+            return old[1].result()
+        try:
+            result = self._run(request)
+        except BaseException as e:
+            future.set_exception(e)
+            raise
+        future.set_result(result)
+        return result
+
+    # ---- 准入与循环
+
+    def _run(self, request: GenerationRequest) -> GenerationResult:
+        scope = self.policy.scope(request.task_id, request.agent_id)
+        reason = self.policy.refusal(request) or self._tools_refused(request, scope)
+        if reason:
+            return self._done(request, request, [self._stop(request, "denied", reason)])
+        with self.lock:
+            if self.generator is None:
+                self.generator = self.generators[self.policy.mode]()
+        view = self.views(request) if request.tools else None
+        if view is not None and view.now_ns != request.decision_time_ns:
+            raise ValueError("视图没有绑定在决策时刻")
+        turns, calls, turn, spent = [], 0, request, Spent()
+        while True:
+            turn = self._send(turn, turns, spent)
+            last = turns[-1]
+            if last.final:
+                return self._done(request, turn, turns)
+            calls += len(last.tool_calls)
+            rounds = sum(not t.final for t in turns)
+            if rounds > request.limits.max_tool_rounds or calls > request.limits.max_tool_calls:
+                turns.append(self._stop(turn, "budget_exhausted", "tool_rounds" if rounds > request.limits.max_tool_rounds else "tool_calls"))
+                return self._done(request, turn, turns)
+            if late := self._no_time_or_request(turn, last, spent):  # 结果已来不及或不能再发给模型，就不执行工具
+                turns.append(self._stop(turn, *late))
+                return self._done(request, turn, turns)
+            began = self.clock()
+            results = tuple(self._tool(turn, scope, view, c) for c in last.tool_calls)
+            said = (Text(last.text, turn.sources),) if last.text else ()
+            messages = (*turn.messages, Message("assistant", (*said, *last.tool_calls), last.native), Message("tool", results))
+            at = self._next(turn, last.available_at_ns, self.clock() - began)
+            turn = replace(turn, messages=messages, issued_at_ns=min(at, request.deadline_ns))
+
+    def _no_time_or_request(self, turn: GenerationRequest, last: GenerationResult, spent: Spent) -> tuple[str, str] | None:
+        if last.available_at_ns >= turn.deadline_ns:
+            return "denied", "deadline_passed_before_sending"
+        cap = turn.limits.max_requests
+        return ("budget_exhausted", "prediction_requests") if cap is not None and spent.requests >= cap else None
+
+    def _next(self, turn: GenerationRequest, available_at_ns: int, elapsed_ns: int) -> int:
+        """下一次请求在时间线上的时刻。回放的时间线由记录决定，与这台机器的快慢无关。"""
+        if self.policy.mode == "replay":
+            return available_at_ns
+        return available_at_ns + elapsed_ns if turn.exploratory else self.clock()
+
+    def _send(self, turn: GenerationRequest, turns: list[GenerationResult], spent: Spent) -> GenerationRequest:
+        """发送一轮，含有界重试。每次尝试都重新核对外发许可与预算；结果依次加入 turns。"""
+        for n in range(turn.limits.max_attempts):
+            result = self._once(turn, spent)
+            turns.append(result)
+            if not retryable(result) or n + 1 == turn.limits.max_attempts:
+                break
+            wait = max(result.retry_after_ns or 0, self.backoff_ns << n)
+            if result.available_at_ns + wait >= turn.deadline_ns:
+                break
+            if self.policy.mode != "replay":
+                self.sleep(wait)
+            turn = replace(turn, issued_at_ns=min(self._next(turn, result.available_at_ns, wait), turn.deadline_ns))
+        return turn
+
+    def _once(self, turn: GenerationRequest, spent: Spent) -> GenerationResult:
+        if reason := self.policy.egress.denied(turn.sources, turn.model):
+            return self._stop(turn, "denied", reason)
+        price, online = self.prices.get((turn.model.provider, turn.model.model_id)), self.policy.mode == "online"
+        if online and price is None:
+            return self._stop(turn, "budget_exhausted", "price_unknown")
+        size = _ceiling(turn)
+        cost = price.cost(size, turn.limits.max_output_tokens) if online else 0
+        limits, tokens = turn.limits, size + turn.limits.max_output_tokens
+        caps = (("requests", spent.requests + 1, limits.max_requests), ("tokens", spent.tokens + tokens, limits.max_tokens), ("cost", spent.cost_microusd + cost, limits.max_cost_microusd if online else None))
+        over = next((f"prediction_{name}" for name, want, cap in caps if cap is not None and want > cap), None)
+        held = over or self.budget.reserve(turn.sample_id, tokens, cost, limits.timeout_ns)
+        if isinstance(held, str):
+            return self._stop(turn, "budget_exhausted", held)
+        actual, used = None, None
+        try:
+            self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 先记再发，中断后也查得到
+            result = self.generator.generate(turn)
+            unsent = result.attempts == 0 or result.reason == NOT_CONNECTED
+            u = result.usage
+            actual = 0 if unsent or not online and turn.model.provider == "fixture" else price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
+            used = 0 if unsent else u.total if u else None
+        finally:
+            self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0)
+            # 未知的按预留全额计
+            spent.add(1, tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
+        result = replace(result, cost_microusd=actual)
+        self._log("call", turn, **_outcome(result), latency_ns=result.completed_at_ns - result.started_at_ns)
+        return result
+
+    def _stop(self, turn: GenerationRequest, status: str, reason: str) -> GenerationResult:
+        now = max(self.clock(), turn.issued_at_ns)
+        self._log("denied", turn, status=status, reason=reason, at_ns=now)
+        return GenerationResult.of(turn, status, started_at_ns=now, completed_at_ns=now, reason=reason, cost_microusd=0, attempts=0)
+
+    def _done(self, request: GenerationRequest, last: GenerationRequest, turns: list[GenerationResult]) -> GenerationResult:
+        """整次预测的结果即最后一轮的结果，时刻与证据都对照最后一次发送的请求核对；用量与费用合计，任一轮未知则合计未知。"""
+        sent = [t for t in turns if t.attempts]
+        usages = [t.usage for t in sent if t.reason != NOT_CONNECTED]
+        costs = [t.cost_microusd for t in turns]
+        known = all(u is not None and u.total is not None for u in usages)
+        result = replace(
+            turns[-1], usage=Usage(sum(u.input_tokens for u in usages), sum(u.output_tokens for u in usages)) if known else None,
+            cost_microusd=None if None in costs else sum(costs), attempts=sum(t.attempts for t in sent), tool_evidence=last.tool_evidence, native=None,
+        )  # fmt: skip
+        result.check(request, last)
+        self._log("result", request, **_outcome(result), answered_digest=result.request_digest, attempts=result.attempts, available_at_ns=result.available_at_ns)
+        return result
+
+    # ---- 工具
+
+    def _tools_refused(self, request: GenerationRequest, scope: Scope) -> str | None:
+        if request.tools and not self.policy.harness_enabled:
+            return "harness_disabled"
+        for spec in request.tools:
+            tool = self.tools.get(spec.name)
+            if tool is None or tool.spec != spec or spec.name not in scope.tools or tool.source not in scope.sources:
+                return f"tool_not_permitted:{spec.name}"
+        return None
+
+    def _tool(self, turn: GenerationRequest, scope: Scope, view, call: ToolCall) -> ToolResult:
+        """执行模型提出的一次调用。拒绝与失败只把原因码告诉模型。"""
+        rows, seen, refused = [], [], None
+        sources = turn.sources
+        tool = self.tools.get(call.name) if call.name in {t.name for t in turn.tools} else None
+        if tool is None:
+            refused = "tool_not_permitted"
+        else:
+            schema = parse_json(tool.spec.parameters)
+            try:
+                args = read_payload(schema, call.arguments)
+            except ValueError:
+                refused = "bad_arguments"
+        if refused is None:
+            try:
+                if tool.query is None:
+                    rows = [{"result": calculate(args)}]
+                else:
+                    sources = (tool.source,)
+                    answers = tool.query(view, args)
+                    seen = [[r.answer.evidence_id, r.answer.available_at_ns, r.answer.tier] for r in answers if r.answer.evidence_id]
+                    if any(t is None or t > view.now_ns for _, t, _ in seen) or any(r.answer.ok and not r.answer.evidence_id for r in answers):
+                        refused = "future_evidence"
+                    allowed = tuple(f for f in tool.fields if f"{tool.source}.{f}" in scope.fields)
+                    rows = [_row(r, allowed) for r in answers]
+            except Exception as e:  # 工具出错只影响这一次调用，类型写入审计
+                refused = "tool_failed"
+                seen.append([type(e).__name__, None, None])
+        if refused:
+            content, evidence = {"error": refused}, ()
+        else:
+            content, evidence = {"rows": rows}, tuple(dict.fromkeys(r["evidence_id"] for r in rows if "evidence_id" in r))
+        self._log("tool", turn, tool=call.name[:64], call_id=call.call_id, refused=refused, evidence=seen, as_of_ns=turn.decision_time_ns, source=tool.source if tool else None, at_ns=self.clock())
+        return ToolResult(call.call_id, call.name, dumps(content), sources, evidence, refused is not None)
+
+    def _log(self, kind: str, request: GenerationRequest, **more) -> None:
+        """只记标识、时刻、来源、证据引用与结论，不记内容。"""
+        row = {
+            "kind": kind, "request_id": request.request_id, "request_digest": request.digest(), "task_id": request.task_id, "sample_id": request.sample_id, "agent_id": request.agent_id,
+            "round": request.round, "environment": request.environment, "mode": self.policy.mode, "provider": request.model.provider, "model_id": request.model.model_id,
+            "prompt_version": request.prompt_version, "snapshot_id": request.snapshot_id, "permission_digest": request.permission_digest, "decision_time_ns": request.decision_time_ns,
+            "exploratory": request.exploratory, "sources": request.sources,
+        }  # fmt: skip
+        line = dumps(row | more) + "\n"
+        with self.lock:
+            self.write(line)
+
+
+def _outcome(r: GenerationResult) -> dict:
+    return {
+        "status": r.status, "reason": r.reason, "served_version": r.served_version, "provider_request_id": r.provider_request_id, "cost_microusd": r.cost_microusd,
+        "usage": None if r.usage is None else {"input": r.usage.input_tokens, "output": r.usage.output_tokens}, "sources": r.sources,
+    }  # fmt: skip
+
+
+def _row(row, allowed: tuple[str, ...]) -> dict:
+    a = row.answer
+    out = {} if row.label is None else {"label": row.label}
+    if a.evidence_id:
+        out |= {"evidence_id": a.evidence_id, "available_at_ns": a.available_at_ns}
+    return out | (pick(a.value, allowed) if a.ok else {"missing": a.reason})
+
+
+def _ceiling(request: GenerationRequest) -> int:
+    """输入词元数的上限估计：一个词元至少占一个字节，再加供应商自带提示的余量。"""
+    text = [p.text if isinstance(p, Text) else p.content for p in request.labelled]
+    text += [p.arguments + p.name + p.call_id for m in request.messages for p in m.parts if isinstance(p, ToolCall)]
+    text += [m.native.payload for m in request.messages if m.native] + [t.name + t.description + t.parameters for t in request.tools]
+    return OVERHEAD + 64 * len(text) + sum(len(t.encode()) for t in text) + len(json.dumps(output_schema(request)).encode())

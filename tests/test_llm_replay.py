@@ -1,0 +1,101 @@
+"""合成替身与封存回放：离线、可复现；缺记录只报缺失，不改为在线调用；回放不缩短历史延迟。"""
+
+import hashlib
+import json
+from dataclasses import replace
+
+import pytest
+
+from kqr.llm.replay import Recorder, Replay, Scripted
+from kqr.llm.types import GenerationRequest, Message, ModelRef, Question, Text, ToolCall, ToolSpec
+from kqr.llm.wire import Reply
+
+Q = Question("SYN-1", "收盘不低于门槛", "rule-1", 10_000, ("yes", "no"))
+ANSWER = json.dumps({"probabilities": {"s0": 0.6, "s1": 0.4}, "abstain_reason": None, "evidence_ids": ["E1"], "rationale": ""})
+R = GenerationRequest("r1", "t", "s", "test", 100, 100, 5000, ModelRef("fixture", "m"), (Message("user", (Text("输入", ("syn:a",), ("E1",)),)),), "p1", "snap", "perm", question=Q)
+
+
+class Clock:
+    def __init__(self, now=100, step=25):
+        self.now, self.step = now, step
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+
+def scripted(reply=None, clock=None, **kw):
+    return Scripted(lambda request: reply or Reply(text=ANSWER), clock or Clock())
+
+
+def sealed(*requests, generator=None, may_store=lambda sources: True):
+    lines = []
+    recorder = Recorder(generator or scripted(), lines.append, may_store)
+    results = [recorder.generate(r) for r in requests]
+    text = "".join(lines)
+    return Replay(text, hashlib.sha256(text.encode()).hexdigest()), results, text
+
+
+def test_scripted_answers_go_through_the_same_checks_as_real_ones():
+    assert scripted().generate(R).forecast.probabilities == (0.6, 0.4)
+    assert scripted(Reply(text="不是 JSON")).generate(R).status == "malformed"
+    assert scripted(Reply("refused", "safety")).generate(R).status == "refused"
+
+
+def test_synthetic_answers_are_never_attributed_to_a_real_vendor():
+    asked = []
+    g = Scripted(lambda r: asked.append(r), Clock())
+    assert g.generate(replace(R, model=ModelRef("openai", "m"))).status == "unsupported" and asked == []
+
+
+def test_replay_returns_the_recorded_result():
+    replay, (original,), _ = sealed(R)
+    again = replay.generate(R)
+    assert replace(again, origin=None) == original and again.origin.request_id == "r1"
+    assert replay.generate(replace(R, request_id="r2")).request_id == "r2"
+
+
+@pytest.mark.parametrize("change", [{"permission_digest": "other"}, {"environment": "other"}, {"snapshot_id": "other"}, {"prompt_version": "p2"}, {"decision_time_ns": 99}, {"round": 1},
+                                    {"agent_id": "b"}, {"model": ModelRef("fixture", "m2")}, {"task_id": "t2"}, {"messages": (Message("user", (Text("输入", ("syn:b",), ("E1",)),)),)}])
+def test_any_difference_is_a_miss_and_never_an_online_call(change):
+    r = sealed(R)[0].generate(replace(R, **change))
+    assert (r.status, r.reason, r.forecast) == ("replay_missing", "not_recorded", None)
+
+
+def test_replay_does_not_shorten_latency():
+    replay, (original,), _ = sealed(R)
+    assert original.available_at_ns == 150
+    assert replay.generate(replace(R, issued_at_ns=110)).available_at_ns == 150  # 不早于原可用时刻
+    assert replay.generate(replace(R, issued_at_ns=1000)).available_at_ns == 1025  # 晚发出则加上原耗时
+    late = replay.generate(replace(R, issued_at_ns=4990))
+    assert (late.status, late.forecast) == ("late", None)
+
+
+def test_tool_turns_replay_without_native_output():
+    call = Reply(calls=(ToolCall("c1", "lookup", "{}"),))
+    asked = replace(R, tools=(ToolSpec("lookup", "查询", '{"type":"object","properties":{},"additionalProperties":false}'),))
+    replay, (original,), text = sealed(asked, generator=scripted(call))
+    assert replay.generate(asked).tool_calls == original.tool_calls and "native" not in text
+
+
+def test_content_whose_sources_forbid_storage_is_withheld():
+    replay, _, text = sealed(R, may_store=lambda sources: False)
+    assert "0.6" not in text and "syn:a" in text
+    assert (replay.generate(R).status, replay.generate(R).reason) == ("replay_missing", "content_withheld")
+
+
+def test_altered_or_conflicting_records_are_refused():
+    _, _, text = sealed(R)
+    good = hashlib.sha256(text.encode()).hexdigest()
+    with pytest.raises(ValueError, match="摘要"):
+        Replay(text.replace("0.6", "0.7"), good)
+    other = text + text.replace('"started_at_ns":125', '"started_at_ns":126')
+    with pytest.raises(ValueError, match="冲突"):
+        Replay(other, hashlib.sha256(other.encode()).hexdigest())
+    Replay(text + text, hashlib.sha256((text + text).encode()).hexdigest())
+
+
+def test_a_retry_replaces_the_retryable_failure_before_it():
+    replies = [Reply("rate_limited", "busy"), Reply(text=ANSWER)]
+    replay, (_, second), _ = sealed(R, R, generator=Scripted(lambda r: replies.pop(0), Clock()))
+    assert replace(replay.generate(R), origin=None) == second
