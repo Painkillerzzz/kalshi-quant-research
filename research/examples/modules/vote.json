@@ -1,0 +1,280 @@
+[
+ {
+  "graph_id": "local_pair",
+  "version": "1",
+  "scopes": [
+   "event"
+  ],
+  "inputs": [
+   {
+    "name": "request",
+    "kind": "features",
+    "scope": null,
+    "unit": ""
+   }
+  ],
+  "nodes": [
+   {
+    "node_id": "table",
+    "module": "toy_logistic",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 1000000,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "sequence",
+    "module": "toy_recurrent",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 2000000,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "mean",
+    "module": "mean_probability",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "members",
+      "source": "table"
+     },
+     {
+      "port": "members",
+      "source": "sequence"
+     }
+    ],
+    "scope": null,
+    "min_valid": {
+     "members": 2
+    },
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   }
+  ],
+  "output": "mean",
+  "entry": "module"
+ },
+ {
+  "graph_id": "vote",
+  "version": "1",
+  "scopes": [
+   "event"
+  ],
+  "inputs": [
+   {
+    "name": "request",
+    "kind": "features",
+    "scope": null,
+    "unit": ""
+   }
+  ],
+  "nodes": [
+   {
+    "node_id": "local",
+    "module": "local_pair",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "table",
+    "module": "toy_logistic",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 1000000,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "llm",
+    "module": "sealed_model",
+    "version": "1",
+    "params": {
+     "prompt": "v1"
+    },
+    "links": [
+     {
+      "port": "request",
+      "source": "input:request"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": 40000000,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 1,
+     "tokens": 500,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "local_vote",
+    "module": "top_choice",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "p",
+      "source": "local"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "table_vote",
+    "module": "top_choice",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "p",
+      "source": "table"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "llm_vote",
+    "module": "top_choice",
+    "version": "1",
+    "params": {},
+    "links": [
+     {
+      "port": "p",
+      "source": "llm"
+     }
+    ],
+    "scope": null,
+    "min_valid": {},
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   },
+   {
+    "node_id": "max_voting",
+    "module": "max_voting",
+    "version": "1",
+    "params": {
+     "rule": "plurality"
+    },
+    "links": [
+     {
+      "port": "members",
+      "source": "local_vote"
+     },
+     {
+      "port": "members",
+      "source": "table_vote"
+     },
+     {
+      "port": "members",
+      "source": "llm_vote"
+     }
+    ],
+    "scope": null,
+    "min_valid": {
+     "members": 2
+    },
+    "timeout_ns": null,
+    "duration_ns": 0,
+    "limits": {
+     "calls": 0,
+     "tokens": 0,
+     "cost_micro_usd": 0
+    },
+    "replica": 0
+   }
+  ],
+  "output": "max_voting",
+  "entry": "module"
+ }
+]

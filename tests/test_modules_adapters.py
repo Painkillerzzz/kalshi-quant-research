@@ -348,3 +348,12 @@ def test_别的时刻或委托环境的意图不能成为本次决定():
             decision_of(wrap(result, s), later, "synthetic")
     with pytest.raises(ValueError, match="环境"):
         decision_of(wrap(Result.ok(Intents((intent(),))), s), s, "replay")
+
+
+def test_决定只接受行情环境允许的委托环境():
+    """单独调用也挡住：合成样本的意图不得进 paper，即使意图与传入的环境一致。"""
+    s = subject()
+    e = lambda env: wrap(Result.ok(Intents((replace(intent(), environment=env),))), s)  # noqa: E731
+    assert decision_of(e("replay"), s, "replay").intents[0].environment == "replay"
+    with pytest.raises(ValueError, match="委托环境"):
+        decision_of(e("paper"), s, "paper")

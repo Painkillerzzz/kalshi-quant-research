@@ -36,6 +36,7 @@ class Settlement:
     available_at_ns: int | None
     tier: str
     reason: str | None = None
+    settled_at_coarse: bool = False  # settled_at_ns 只到秒，出自结算帧；目录页给的恰为整秒也算精确。determined_at_ns 只出自帧，一律只到秒
 
 
 class _Bad(ValueError):
@@ -229,7 +230,8 @@ class SettlementTable:
         if restates:
             self._said[key] = source if restart else source.merged(self._said.get(key))
         self._filled[key] = filled
-        new = replace(new, revision=0 if old is None else old.revision + (restart or corrected))
+        coarse = "settled_at_ns" in filled and not filled["settled_at_ns"][1]
+        new = replace(new, revision=0 if old is None else old.revision + (restart or corrected), settled_at_coarse=coarse)
         if old is None or replace(new, evidence_id=old.evidence_id, available_at_ns=old.available_at_ns) != old:
             self._known.setdefault(key, []).append(new)
 
