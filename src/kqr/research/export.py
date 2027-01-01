@@ -25,6 +25,7 @@ from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifes
 from kqr.replay.provenance import VenueLog, ledger_digest
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
+from kqr.research.settlements import check_content
 from kqr.research.stress import fee_table_sha256
 from kqr.research.trading import DAY, EquityPoint, FillPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
@@ -336,6 +337,7 @@ def _check_manifest(source: Source) -> None:
     r, c = source.result, source.config
     if any(e.entity[0] != c.environment for e in source.events):
         raise ValueError("输入混有其他环境的事件")
+    check_content(source.events)
     if problem := manifest_problem(r.manifest):
         raise ValueError(problem)
     expected = {k: plain(getattr(c, k)) for k in c.__dataclass_fields__} | {
