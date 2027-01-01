@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, SOURCES, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
+from kqr.core.canonical import digest, utc_ns
 from kqr.nba.fixtures import EntryPolicy, NbaCatalog, Quote, event_day
 from kqr.nba.rules import APPROVALS, RuleInvalid, fingerprint
 
@@ -179,6 +180,51 @@ def test_页面到达次序不改变证据集合_漏一页看得出():
     assert [(x.rows, x.more) for x in whole[0]] == [(1, False), (1, False), (2, False), (1, True)] and [v[3] for v in whole[1]] == [False, False, True]
     for missing in range(4):
         assert seen([i for i in range(4) if i != missing]) != whole
+
+
+OLD, NEW = "2030-01-04T05:00:00Z", "2030-01-04T06:00:00Z"
+DOUBTFUL = {  # 名称 → (各行, 游标, 逐版的（内容数、矛盾、存疑、分页、比赛标识）)
+    "同页两版加游标": ([milestone("AAABBB", iso(START - HOUR), OLD), milestone("AAABBB")], "next", [(1, False, False, True, ("game-AAABBB",)), (1, False, True, True, ("game-AAABBB",))]),
+    "同版双标识": ([milestone("AAABBB"), milestone("AAABBB", mid="other")], "", [(2, True, True, False, ("game-AAABBB", "other"))]),
+    "两版各一标识": ([milestone("AAABBB", updated=OLD), milestone("AAABBB", mid="other")], "", [(1, False, False, False, ("game-AAABBB",)), (1, False, True, False, ("other",))]),
+    "同版不同开赛时间加游标": ([milestone("AAABBB"), milestone("AAABBB", iso(START + HOUR))], "next", [(2, True, True, True, ("game-AAABBB",))]),
+    "同版一行读不出球队": ([milestone("AAABBB"), milestone("AAABBB", away_team_id=None)], "next", [(2, True, True, True, ("game-AAABBB",))]),
+}
+
+
+@pytest.mark.parametrize("rows, cursor, expected", DOUBTFUL.values(), ids=DOUBTFUL)
+def test_存疑页拒绝入样_审计仍逐行保留原始内容(rows, cursor, expected):
+    made = []
+    for given in (rows, rows[::-1]):
+        p = Pages().series(T0).markets(T0, pair_markets("AAABBB")).page(T0, "/milestones", {"milestones": given, "cursor": cursor}, related_event_ticker=E)
+        c = p.catalog()
+        e, (page,) = c.entry(E, T0, POLICY), c.fixture_pages(E, T0)
+        assert e.game is None and e.reason == "fixture_ambiguous"
+        assert [(len(v.contents), v.conflict, v.ambiguous, v.paged, v.fixture_ids) for v in e.fixture_versions] == expected
+        assert all(v.content_refs == (page.ref,) * len(v.contents) for v in e.fixture_versions) and {x for v in e.fixture_versions for x in v.contents} == {r.content_sha256 for r in page.observed}
+        assert {r.row_sha256 for r in page.observed} == {digest(m) for m in rows} and all(r.fixture.problem in (None, "teams_unknown") for r in page.observed)  # 双方原样都在，没有占位值
+        assert sorted(r.fixture.start_ns for r in page.observed if not r.fixture.problem) == sorted(utc_ns(m["start_date"]) for m in rows if m["details"]["away_team_id"])
+        made.append((page.observed, page.versions, page.doubtful, [replace(v, pages_sha256="") for v in e.fixture_versions]))  # 原文摘要随行序变化
+        before = e
+        p.markets(T0 + 1, pair_markets("AAABBB")).fixture(T0 + 1, "AAABBB")  # 晚到的完整页：同一版重送不能了结，也不改变此前的结论
+        later = p.catalog()
+        assert later.entry(E, T0, POLICY) == before and later.fixture_pages(E, T0) == (page,)
+        assert later.entry(E, T0 + 1, POLICY).reason == "fixture_ambiguous" and later.fixture_versions(E, T0 + 1)[-1].pages == 2
+        assert reason(p.fixture(T0 + 2, "AAABBB", updated="2030-01-04T07:00:00Z"), T0 + 2) is None  # 更新的完整版本才恢复
+    assert made[0] == made[1]
+
+
+def test_存疑页里较旧的一版与完整页矛盾时两种内容都在():
+    """旧版的矛盾不影响更新的版本，但那一版不再用于开赛历史。"""
+    p = standard().fixture(T0 + 1, "AAABBB", updated="2030-01-04T08:00:00Z")
+    rows = [milestone("AAABBB", iso(START + HOUR)), milestone("AAABBB", updated="2030-01-04T07:00:00Z")]
+    c = p.page(T0 + 2, "/milestones", {"milestones": rows, "cursor": "next"}, related_event_ticker=E).catalog()
+    first, middle, last = c.fixture_versions(E, T0 + 2)
+    assert (len(first.contents), first.conflict, first.ambiguous, len(set(first.content_refs))) == (2, True, False, 2)
+    assert (middle.ambiguous, middle.late, last.selected, last.conflict) == (True, True, True, False)
+    assert [at for at, *_ in c.start_history(E, T0 + 2)] == [T0 + 1] and [at for at, *_ in c.start_history(E, T0 + 1)] == [T0]
+    assert c.entry(E, T0 + 2, POLICY).game.start_ns == START
+    assert not c.fixture_versions(E, T0 + 1)[0].conflict
 
 
 def test_只列为相关赛事的里程碑不算本场():
