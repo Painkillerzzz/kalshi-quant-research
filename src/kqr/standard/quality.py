@@ -259,7 +259,7 @@ class _Lane:
     def __init__(self, name: str | None, markets: frozenset, planned, spots: dict, verdicts: FrameVerdicts, start: int, end: int):
         self.name = name  # 逻辑订阅标识
         self.wanted = [m for m in sorted(markets) if m in planned]
-        self.state = Continuity(sorted(markets), start, verdicts.conflicts, end)
+        self.state = Continuity(sorted(markets), start, verdicts.rejected, end)
         self.probe = SpotProbe({m: spots[m] for m in self.wanted if m in spots})
 
     def feed(self, rec: dict) -> None:
@@ -396,6 +396,8 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
         for c in connections if c["late_frames"]
     ]  # fmt: skip
     report = {"start_ns": start, "end_ns": end, "late_connections": late, "clock_setbacks": [{"from_ns": a, "to_ns": b, "unusable_from_ns": since, "evidence_ref": ref} for (a, b, _, ref), (_, since, *_) in zip(clock.spans, clock.halts()) if since < end and b > start], "receive_pauses": sorted(pauses, key=lambda x: (x["subscription_id"] or "", x["markets"])), "other_frame_anomalies": {m: v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    if verdicts.unproven:  # 只在有这种转记时出现，没有转记的录制报告不变
+        report["unproven_relays"] = dict(sorted(verdicts.unproven.items()))
     return {**report, "report_sha256": digest(report)}
 
 

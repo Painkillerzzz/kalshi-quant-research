@@ -54,7 +54,7 @@ CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只�
 
 @pytest.mark.parametrize("state", CASES)
 def test_every_group_must_actually_run(tmp_path, state):
-    """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的收集并运行五组。"""
+    """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的逐组收集并运行。"""
     (tmp_path / "tests").mkdir()
     for g in GROUPS:
         (tmp_path / g).write_text("def test_a(): pass\ndef test_b(): pass\n")

@@ -2,12 +2,14 @@
 
 from itertools import islice
 
+import pyarrow as pa
 import pytest
 from test_data_store import WORLDS, save
 
+from kqr.data.columnar import rebatched
 from kqr.data.manifest import License
 from kqr.data.store import Dataset
-from kqr.data.synthetic import DOMAINS, H, manifest
+from kqr.data.synthetic import DOMAINS, H, manifest, world
 
 
 @pytest.fixture(scope="module")
@@ -57,11 +59,45 @@ def test_batches_equal_slices_cell_by_cell_whatever_the_partitions(stored, domai
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
+@pytest.mark.parametrize("size", [7, 1000])
+def test_partitions_change_neither_the_order_nor_the_batches(stored, domain, size):
+    day, hour = (list(map(plain, d.batches(size))) for d in stored[domain])
+    assert day == hour
+
+
+@pytest.fixture(scope="module")
+def large(tmp_path_factory):
+    """单个分区的样本多于两次内部读取的行数。"""
+    root = tmp_path_factory.mktemp("large") / "d"
+    save(root, "btc15m", world("btc15m", size=100), partition_ns=10_000 * H)
+    return Dataset(root)
+
+
+@pytest.mark.parametrize("size", [255, 256, 257, 300])
+def test_batches_cross_the_internal_read_size(large, size):
+    d = large
+    want, got = list(d.slices()), list(d.batches(size))
+    assert len(want) > 512 and len(want) % size
+    assert [i for b in got for i in b.sample_ids.to_pylist()] == [s.sample.sample_id for s in want]
+    assert [len(b.sample_ids) for b in got] == [size] * (len(want) // size) + [len(want) % size]
+    assert plain(got[1]) == expected(d.features, want[size : 2 * size])
+
+
+def test_many_small_pieces_are_joined_once_per_batch(monkeypatch):
+    joins, real = [], pa.concat_tables
+    monkeypatch.setattr(pa, "concat_tables", lambda tables, **kw: joins.append(len(tables := list(tables))) or real(tables, **kw))
+    pieces = [pa.table({"x": [i]}) for i in range(1000)] + [pa.table({"x": list(range(1000, 2100))})]
+    got = [t["x"].to_pylist() for t in rebatched(pieces, 500)]
+    assert got == [list(range(i, min(i + 500, 2100))) for i in range(0, 2100, 500)]
+    assert sum(joins) <= len(pieces) + len(got)
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
 def test_batches_take_the_same_selection_as_slices(stored, domain):
     d = stored[domain][1]
     names = {d.features.features[0].name, d.features.sequences[-1].name}
     ids = [s.sample.sample_id for s in d.slices()]
-    for pick in ({"shard": (1, 3)}, {"columns": names}, {"sample_ids": ids[::3]}, {"start_ns": d.get(ids[5]).sample.decision_time_ns}, {"columns": (), "sample_ids": ids[:2]}):
+    for pick in ({"shard": (1, 3)}, {"columns": names}, {"sample_ids": ids[::3]}, {"start_ns": d.get(ids[5]).sample.decision_time_ns}, {"end_ns": d.get(ids[-1]).sample.decision_time_ns}, {"entities": {d.get(ids[3]).sample.entity}}, {"columns": (), "sample_ids": ids[:2]}):
         (b,) = d.batches(1000, **pick)
         assert plain(b) == expected(d.features, list(d.slices(**pick)))
     assert list(d.batches(5, sample_ids=[])) == []

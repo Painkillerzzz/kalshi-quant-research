@@ -9,9 +9,10 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 
-from kqr.core.canonical import digest, fixed
+from kqr.core.canonical import digest, fixed, loads
 from kqr.standard.continuity import LATE_MS, Continuity, _frame_key, judge_frames, ordered, whole
 from kqr.standard.quality import _overlay, _replay, _same_subscription, _survey, interruptions, timely
+from kqr.standard.relay import RELAYED, Determinations, frame_key
 from kqr.standard.trades import _from_record, merge_trades
 
 Row = tuple[str, dict]  # (表名, 行)
@@ -52,6 +53,12 @@ def _check_own(rec: dict) -> None:
         ok = ok and (sid is None or _text(sid)) and type(sub.get("use_yes_price")) is bool
     elif kind == "ws_event" and rec.get("event") == "snapshot_check":
         ok = ok and isinstance(rec.get("markets"), list) and all(map(_text, rec["markets"]))
+    elif kind == "ws_event" and rec.get("event") == RELAYED:
+        origin = rec.get("origin")
+        ok = ok and _text(rec.get("market_ticker")) and rec.get("state") in ("said", "withdrawn") and isinstance(origin, dict) and _text(origin.get("connection_instance_id"))
+        ok = ok and all(k in origin and (origin[k] is None or whole(origin[k])) for k in ("sid", "seq")) and storable(origin.get("ingest_seq"))
+    elif kind == "feed_open":
+        ok = ok and _text(rec.get("connection_instance_id"))
     if not ok:
         raise ValueError(f"录制记录 {rec.get('raw_ref')}（{kind}）的字段不合法")
 
@@ -147,12 +154,22 @@ class _Lane(Continuity):
                         "source_price_scale": "no_leg" if flip else "yes_leg", "price_raw": price, "count_raw": count})  # fmt: skip
         return out
 
+    def withdraw(self, market: str, key: tuple, rec: dict) -> None:
+        """别的连接上的判定已有矛盾，不论本路此刻有没有连接。"""
+        self._doubt(market, key, rec)
+
     def changes(self) -> Iterator[tuple[str, str, str | None]]:
         for name, m in self.markets.items():
             now = m.spans[-1][1], m.spans[-1][2]
             if now != self.shown[name]:
                 self.shown[name] = now
                 yield name, *now
+
+
+def states(lane: _Lane, rec: dict, why: str | None) -> Iterator[Row]:
+    for market, now, cause in lane.changes():
+        yield "book_states", {"lane": lane.name, "market": market, "available_at_ns": rec["received_at_ns"], "ingest_seq": rec["ingest_seq"],
+                              "state": now, "cause": why or cause, "evidence_ref": rec["raw_ref"]}  # fmt: skip
 
 
 class _Tape:
@@ -251,7 +268,10 @@ class _Tape:
 def book_rows(source) -> Iterator[Row]:
     """当时的盘口。任一行只取决于它自己与更早的记录。"""
     lanes, owner, live, tapes = {}, {}, {}, {}
+    feeds, facts = set(), Determinations()  # 只收全市场消息的连接，不属于任何一路盘口；其上此刻仍可作证的判定
     for rec in source():
+        if rec["kind"] == "feed_open":
+            feeds.add(rec["connection_instance_id"])
         if not rec["kind"].startswith("ws_"):
             continue
         at, seq, c, fed = rec["received_at_ns"], rec["ingest_seq"], rec.get("connection_instance_id"), []
@@ -272,9 +292,25 @@ def book_rows(source) -> Iterator[Row]:
             tapes.setdefault(name, _Tape())
         lane = owner.get(c)
         if lane is None:
-            if rec["kind"] == "ws_frame":
+            if rec["kind"] != "ws_frame":
+                continue
+            if c not in feeds:
                 yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "unknown_connection", "origin": "book"}
+                continue
+            try:
+                msg = loads(rec["raw"])
+            except ValueError:
+                continue
+            if gone := [m for state, m in facts.read(rec, msg) if state == "withdrawn"]:  # 不等录制端的撤回：它可能没来得及写下
+                key = frame_key(msg)
+                yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "unnumbered_determination" if key[0] is None else "sequence_conflict", "origin": "book"}
+                for x in lanes.values():
+                    for m in gone:
+                        x.withdraw(m, (c, *key), rec)
+                    yield from states(x, rec, None)
             continue
+        if rec["kind"] == "ws_event" and rec.get("event") == RELAYED and rec["state"] == "said" and not facts.proves(rec):
+            rec = {**rec, "state": "unproven"}
         lane.feed(rec)
         for q in lane.quarantine:
             yield "quarantine", {"raw_ref": q["raw_ref"], "reason": q["reason"], "origin": "book"}
@@ -288,14 +324,11 @@ def book_rows(source) -> Iterator[Row]:
                 yield "book_deltas", {**row, **levels[0]}
         if rec["kind"] == "ws_frame" and lane.last_seq is not None and lane.good_ref == rec["raw_ref"]:
             yield "book_proofs", {"lane": lane.name, "available_at_ns": at, "ingest_seq": seq}
-        damaged = rec["raw_ref"].startswith("damaged:")
         for x in (*fed, lane):
             (tape := tapes[x.name]).feed(rec, x)
             if now := tape.change():
                 yield "trade_proofs", {"lane": x.name, "available_at_ns": at, "ingest_seq": seq, **now, "evidence_ref": rec["raw_ref"]}
-            for market, now, cause in x.changes():
-                yield "book_states", {"lane": x.name, "market": market, "available_at_ns": at, "ingest_seq": seq, "state": now,
-                                      "cause": "damaged_segment" if damaged else cause, "evidence_ref": rec["raw_ref"]}  # fmt: skip
+            yield from states(x, rec, "damaged_segment" if rec["raw_ref"].startswith("damaged:") else None)
 
 
 def certified_rows(source, verdicts) -> Iterator[Row]:

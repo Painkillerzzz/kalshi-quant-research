@@ -110,7 +110,11 @@ class Exchange:
     @contextlib.asynccontextmanager
     async def serving(self):
         async with serve(self.talk, "127.0.0.1", 0, process_request=self.process) as s:
-            yield s.sockets[0].getsockname()[1]
+            try:
+                yield s.sockets[0].getsockname()[1]
+            finally:  # 被测端已结束。命令行在自己的事件循环里退出时不关套接字（真实进程退出时由系统关），不断开就要干等两次关闭时限，共 20 秒
+                for ws in self.sockets:
+                    ws.transport.abort()
 
 
 async def until(condition, timeout=5):
@@ -780,10 +784,111 @@ def test_a_directory_holding_both_channels_is_refused(tmp_path, capsys, fast_ms,
     for args in (["--data-dir", str(both)], ["--data-dir", str(one), "--against", str(both)]):
         assert report_main(args) == 1
         seen = capsys.readouterr()
-        assert seen.out == "" and "两种频道" in seen.err
+        assert seen.out == "" and "无法生成" in seen.err
     alone, compared = report(one), report(one, other)
     assert compared.pop("against")["common_times"] == 0 and compared == alone
     assert alone["quarter_average"]["incomplete"] == alone["trailing_average"]["incomplete"] == 1 and alone["missing_seconds"] == 1
+
+
+@pytest.mark.parametrize("value", ["100.25", "7"])
+@pytest.mark.parametrize("fast_first", [False, True])
+def test_a_full_standard_recording_mixed_with_the_fast_channel_is_refused(tmp_path, capsys, value, fast_first):
+    """标准频道不缺点时，同一秒给出相同或不同的值，不论先后，都拒绝。"""
+    slow = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000)) for s in range(3)]
+    fast = [(CLOSE + 1050, tick(CLOSE + 1000, value, channel=CHANNEL_5HZ))]
+    both, one = store_of(tmp_path / "both", *((fast, slow) if fast_first else (slow, fast))), store_of(tmp_path / "one", slow)
+    for args in (["--data-dir", str(both)], ["--data-dir", str(one), "--against", str(both)]):
+        assert report_main(args) == 1 and capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("bad", ["value", "time"])
+def test_an_unusable_push_of_the_other_channel_is_refused_too(tmp_path, bad):
+    """读不出或时间不可信的推送也计入帧数与异常数，同样不能混。"""
+    other = tick(CLOSE * 10**6 if bad == "time" else CLOSE, "n/a" if bad == "value" else "7", channel=CHANNEL_5HZ)
+    with pytest.raises(StoreFailed, match="两种频道"):
+        report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE)), (CLOSE + 60, other)]))
+
+
+def test_a_comparison_needs_the_standard_channel_against_the_fast_one(tmp_path, capsys):
+    """同一份数据自己对自己必然全部相等，不算核对。别名、两份标准、反过来传、没有推送的目录都拒绝。"""
+    slow, twin = (store_of(tmp_path / name, [(CLOSE + s * 1000, tick(CLOSE + s * 1000)) for s in range(3)]) for name in ("s", "twin"))
+    fast = store_of(tmp_path / "f", [(CLOSE + i * 200, tick(CLOSE + i * 200, channel=CHANNEL_5HZ)) for i in range(8)])
+    (tmp_path / "alias").symlink_to(slow)
+    with SegmentStore(tmp_path / "empty", environment="synthetic"):
+        pass
+    for main_dir, against in ((slow, slow), (slow, tmp_path / "alias"), (slow, twin), (fast, slow), (fast, fast), (slow, tmp_path / "empty"), (tmp_path / "empty", fast)):
+        assert report_main(["--data-dir", str(main_dir), "--against", str(against)]) == 1
+        assert capsys.readouterr().out == ""
+    assert report(slow, fast)["against"] == {"common_times": 2, "equal": 2} and report(fast)["ticks"] == 8
+
+
+def window(frm, to):
+    return ["--from", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(CLOSE // 1000 + frm)), "--to", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(CLOSE // 1000 + to))]
+
+
+def test_a_planned_window_counts_the_silence_at_both_ends(tmp_path, capsys):
+    """首末推送之外的静默只有对照计划起止才看得出来。窗口含起、不含止；窗口外的推送不计，但可供首个均值复算。"""
+    mean = f"{sum(range(40, 100)) / 60:.8f}"
+    lanes = [[(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(100 + s), seq=s + 61, **({"quarter": (RISING, 60), "trailing": (mean, 60)} if s == 0 else {}))) for s in range(-60, last)] for last in (3, 2)]
+    root = store_of(tmp_path / "d", *lanes)
+    assert report_main(["--data-dir", str(root), *window(0, 901)]) == 0
+    plan = json.loads(capsys.readouterr().out)["planned"]
+    assert (plan["seconds"], plan["missing_seconds"], plan["gaps"], plan["conflicts"]) == (901, 898, [{"from_s": CLOSE // 1000 + 3, "seconds": 898}], 0)
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 898, "missing_points": 898}} and (plan["missing_points"], plan["off_grid"]) == (898, 0)
+    assert plan["quarter_average"] == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1, missing=1)
+    assert plan["trailing_average"] == verdicts("minutes", "confirmed", bounds={"-60000..0": 1}, close_exclusive=1, missing=15)
+    early = report(root, window=(CLOSE - 90_000, CLOSE - 30_000))["planned"]
+    assert (early["missing_seconds"], early["gaps"]) == (30, [{"from_s": CLOSE // 1000 - 90, "seconds": 30}])
+
+
+def test_a_planned_window_with_nothing_in_it_is_all_missing(tmp_path):
+    with SegmentStore(tmp_path / "d", environment="synthetic"):
+        pass
+    plan = report(tmp_path / "d", window=(CLOSE, CLOSE + 900_000))["planned"]
+    assert plan["missing_seconds"] == 900 and plan["quarter_average"]["missing"] == 1 and plan["trailing_average"]["missing"] == 15
+
+
+@pytest.mark.parametrize("bad", ["value", "time"])
+def test_a_planned_window_over_unusable_fast_pushes_is_refused(tmp_path, capsys, bad):
+    """录错了频道，不能报成标准频道全缺；标准频道自身的坏推送照常计数，缺的照算。"""
+    push = lambda channel: [(CLOSE + 50, tick(CLOSE * 10**6 if bad == "time" else CLOSE, "n/a" if bad == "value" else "7", channel=channel))]  # noqa: E731
+    fast, slow = store_of(tmp_path / "f", push(CHANNEL_5HZ)), store_of(tmp_path / "s", push(CHANNEL))
+    assert report_main(["--data-dir", str(fast), *window(0, 60)]) == 1 and capsys.readouterr().out == ""
+    assert report(fast)["ticks"] == 0
+    r = report(slow, window=(CLOSE, CLOSE + MINUTE))
+    assert r["unreadable"] + r["unusable_times"] == 1 and r["planned"]["missing_seconds"] == 60
+
+
+def test_a_planned_window_counts_points_off_the_grid(tmp_path):
+    """每秒都有推送但都偏半秒：秒数不缺，能供复算的整秒点全缺。窗口外正常，不能替窗口内遮掩。"""
+    mean = f"{sum(range(40, 100)) / 60:.8f}"
+    close = {"quarter": (RISING, 60), "trailing": (mean, 60)}
+    usual = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(100 + s), **(close if s == 0 else {}))) for s in range(-60, 0)]
+    shifted = [(CLOSE + s * 1000 + 550, tick(CLOSE + s * 1000 + 500)) for s in range(60)]
+    r = report(store_of(tmp_path / "d", usual + shifted), window=(CLOSE, CLOSE + MINUTE))
+    plan = r["planned"]
+    assert (plan["missing_seconds"], plan["missing_points"], plan["off_grid"]) == (0, 60, 60) and r["missing_seconds"] == 0
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 0, "missing_points": 60}}
+    assert plan["quarter_average"]["missing"] == plan["trailing_average"]["missing"] == 1
+
+
+def test_a_planned_lane_that_never_appeared_is_all_missing(tmp_path, capsys):
+    root = store_of(tmp_path / "d", [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000)) for s in range(60)])
+    assert report_main(["--data-dir", str(root), *window(0, 60), "--lane", "BRTI#a", "--lane", "BRTI#b"]) == 0
+    plan = json.loads(capsys.readouterr().out)["planned"]
+    assert plan["missing_seconds"] == 0 and plan["lanes_expected"] == ["BRTI#a", "BRTI#b"]
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 0, "missing_points": 0}, "BRTI#b": {"missing_seconds": 60, "missing_points": 60}}
+    assert report(root, window=(CLOSE, CLOSE + MINUTE))["planned"]["lanes_expected"] is None
+    with pytest.raises(SystemExit):
+        report_main(["--data-dir", str(root), "--lane", "BRTI#a"])
+
+
+def test_a_planned_window_must_make_sense(tmp_path, capsys):
+    slow, fast = store_of(tmp_path / "s", [(CLOSE + 50, tick(CLOSE))]), store_of(tmp_path / "f", [(CLOSE + 50, tick(CLOSE, channel=CHANNEL_5HZ))])
+    for root, args in ((slow, window(60, 0)), (slow, window(0, 60)[:2]), (slow, ["--from", "x", "--to", "y"]), (fast, window(0, 60))):
+        with contextlib.suppress(SystemExit):
+            assert report_main(["--data-dir", str(root), *args]) == 1
+        assert capsys.readouterr().out == ""
 
 
 def test_averages_are_not_expected_of_the_fast_channel(tmp_path):
