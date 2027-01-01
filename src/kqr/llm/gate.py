@@ -76,10 +76,10 @@ class Gate:
             calls += len(last.tool_calls)
             rounds = sum(not t.final for t in turns)
             if rounds > request.limits.max_tool_rounds or calls > request.limits.max_tool_calls:
-                turns.append(self._stop(turn, "budget_exhausted", "tool_rounds" if rounds > request.limits.max_tool_rounds else "tool_calls"))
+                turns.append(self._cut(turn, last, "budget_exhausted", "tool_rounds" if rounds > request.limits.max_tool_rounds else "tool_calls"))
                 return self._done(request, turn, turns)
             if late := self._no_time_or_request(turn, last, spent):  # 结果已来不及或不能再发给模型，就不执行工具
-                turns.append(self._stop(turn, *late))
+                turns.append(self._cut(turn, last, *late))
                 return self._done(request, turn, turns)
             began = self.clock()
             results = tuple(self._tool(turn, scope, view, c) for c in last.tool_calls)
@@ -104,25 +104,46 @@ class Gate:
     def _send(self, turn: GenerationRequest, turns: list[GenerationResult], spent: Spent) -> GenerationRequest:
         """发送一轮，含有界重试。每次尝试都重新核对外发许可与预算；结果依次加入 turns。"""
         for n in range(turn.limits.max_attempts):
-            result = self._once(turn, spent)
+            result = self._once(turn, spent, n)
             turns.append(result)
-            if self.policy.mode == "replay" or not retryable(result) or n + 1 == turn.limits.max_attempts:
-                break
-            wait = max(result.retry_after_ns or 0, self.backoff_ns << n)
-            if result.available_at_ns + wait >= turn.deadline_ns:
+            if (wait := self._wait(turn, result, n)) is None:
                 break
             self.sleep(wait)
             turn = replace(turn, issued_at_ns=min(self._next(turn, result.available_at_ns, wait), turn.deadline_ns))
             self._count(asked=1)
         return turn
 
-    def _once(self, turn: GenerationRequest, spent: Spent) -> GenerationResult:
+    def _wait(self, turn: GenerationRequest, result: GenerationResult, n: int) -> int | None:
+        """第 n 次之后须等多久再试；不再试为空。回放读到的已是整轮，不再重试。"""
+        wait = max(result.retry_after_ns or 0, self.backoff_ns << n)
+        again = self.policy.mode != "replay" and retryable(result) and n + 1 < turn.limits.max_attempts and result.available_at_ns + wait < turn.deadline_ns
+        return wait if again else None
+
+    def _refuse(self, turn: GenerationRequest, n: int, status: str, reason: str) -> GenerationResult:
+        """发送之前在本地拒绝。也要封存，否则回放会把此前那次失败当成这一轮的结局。"""
+        result = self._stop(turn, status, reason)
+        self._seal(result, None, n, True, (0, 0, 0))
+        return result
+
+    def _seal(self, result: GenerationResult, price: Price | None, n: int, last: bool, counted: tuple[int, int, int]) -> None:
+        """许可查询、序列化与写入任一出错都停机。错误里只写类型，原文可能在异常信息里。"""
+        if self.recorder is None or self.policy.mode == "replay":
+            return
+        try:
+            self.recorder.seal(result, price, attempt=n, last=last, counted=counted)
+        except Exception as e:
+            fault = RecordFault(f"封存记录写不下去：{type(e).__name__}")
+            with self.lock:
+                self.fault = self.fault or fault
+            raise fault from None
+
+    def _once(self, turn: GenerationRequest, spent: Spent, n: int) -> GenerationResult:
         self._halted()
         if reason := self.policy.egress.denied(turn.sources, turn.model):
-            return self._stop(turn, "denied", reason)
+            return self._refuse(turn, n, "denied", reason)
         price, online = self.prices.get((turn.model.provider, turn.model.model_id)), self.policy.mode == "online"
         if online and price is None:
-            return self._stop(turn, "budget_exhausted", "price_unknown")
+            return self._refuse(turn, n, "budget_exhausted", "price_unknown")
         size = _ceiling(turn)
         cost = price.cost(size, turn.limits.max_output_tokens) if online else 0
         limits, tokens = turn.limits, size + turn.limits.max_output_tokens
@@ -130,12 +151,15 @@ class Gate:
         over = next((f"prediction_{name}" for name, want, cap in caps if cap is not None and want > cap), None)
         held = over or self.budget.reserve(turn.sample_id, tokens, cost, limits.timeout_ns)
         if isinstance(held, str):
-            return self._stop(turn, "budget_exhausted", held)
-        actual, used, admitted = 0, 0, False
+            return self._refuse(turn, n, "budget_exhausted", held)
+        actual, used, admitted, counted = 0, 0, False, None
         try:
             self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 放行点：先记再发，中断后也查得到。已停机或记不下就不发，预留全部退回
             actual, used, admitted = None, None, True
-            result = self.generator.generate(turn)
+            if self.policy.mode == "replay":
+                result, counted = self.generator.read(turn)
+            else:
+                result = self.generator.generate(turn)
             unsent = result.attempts == 0  # 只由本地给出，与供应商的错误码无关
             u = result.usage
             used = 0 if unsent else u.total if u else None
@@ -146,8 +170,7 @@ class Gate:
                 reached, actual, more = "unsent" if unsent else "sent", worth, {}
                 result = replace(result, cost_microusd=worth)
             self._count(pending=-1, unknown=int(reached == "sent" and result.status in UNKNOWN), **{reached: 1})
-            if self.recorder and self.policy.mode != "replay":
-                self.recorder.seal(result, price)
+            self._seal(result, price, n, self._wait(turn, result, n) is None, (1, tokens if used is None else used, cost if actual is None else actual if online else 0))
             self._log("call", turn, **_outcome(result), **more, reached=reached, latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
         except RecordFault as e:
             with self.lock:  # 先置停机再归还名额，排队者醒来时必已看到
@@ -155,14 +178,20 @@ class Gate:
             raise
         finally:
             self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0, admitted=admitted)
-            # 未知的按预留全额计
-            spent.add(int(admitted), tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
+            # 未知的按预留全额计。回放照当初的数目计，之后的本地判断才与当初一致
+            spent.add(*(counted or (int(admitted), tokens if used is None else used, cost if actual is None else actual if online else 0)), 0)
         return result
 
     def _stop(self, turn: GenerationRequest, status: str, reason: str) -> GenerationResult:
         now = max(self.clock(), turn.issued_at_ns)
         self._log("denied", turn, status=status, reason=reason, at_ns=now)
         return GenerationResult.of(turn, status, started_at_ns=now, completed_at_ns=now, reason=reason, cost_microusd=0, attempts=0)
+
+    def _cut(self, turn: GenerationRequest, last: GenerationResult, status: str, reason: str) -> GenerationResult:
+        """模型还要用工具，但到此为止。时刻即上一结果可用的时刻，不读本机时钟，回放才与当初一致。"""
+        self._log("denied", turn, status=status, reason=reason, at_ns=last.available_at_ns)
+        blank = dict.fromkeys(("text", "served_version", "provider_request_id", "usage", "retry_after_ns", "native"))
+        return replace(last, status=status, reason=reason, tool_calls=(), cost_microusd=0, attempts=0, **blank)
 
     def _done(self, request: GenerationRequest, last: GenerationRequest, turns: list[GenerationResult]) -> GenerationResult:
         """整次预测的结果即最后一轮的结果，时刻与证据都对照最后一次发送的请求核对；用量与费用合计，任一轮未知则合计未知。"""
@@ -237,12 +266,11 @@ class Gate:
             "prompt_version": request.prompt_version, "snapshot_id": request.snapshot_id, "permission_digest": request.permission_digest, "decision_time_ns": request.decision_time_ns,
             "exploratory": request.exploratory, "sources": request.sources,
         }  # fmt: skip
-        line = dumps(row | more) + "\n"
         with self.lock:
             if kind == "send":
                 self._halted()
             try:
-                self.write(line)
+                self.write(dumps(row | more) + "\n")
             except Exception as e:
                 self.fault = self.fault or RecordFault(f"审计写不下去：{type(e).__name__}")
                 raise self.fault from e

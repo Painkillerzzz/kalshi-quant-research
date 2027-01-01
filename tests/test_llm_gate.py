@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
@@ -16,8 +17,8 @@ from kqr.llm.gate import Gate
 from kqr.llm.policy import Egress, Policy, Scope
 from kqr.llm.replay import Recorder, Replay, Scripted
 from kqr.llm.tools import calculator, history, latest
-from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, Text, ToolCall, Usage
-from kqr.llm.wire import HttpResponse, Lost, NotSent, Reply, TimedOut, retryable
+from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, RecordFault, Text, ToolCall, Usage
+from kqr.llm.wire import HttpResponse, Lost, NotSent, Reply, TimedOut, dumps, retryable
 
 Q = Question("SYN-1", "收盘不低于门槛", "rule-1", 10_000, ("yes", "no"))
 SUBJECTS = {"SYN": ("test", "forecast", "SYN")}
@@ -102,7 +103,7 @@ class Bench:
 
 def seal(result, lines, price=None, keep=True):
     result = replace(result, cost_microusd=cost_of(result, price))
-    Recorder(lines.append, lambda sources: keep).seal(result, price)
+    Recorder(lines.append, lambda sources: keep).seal(result, price, attempt=0, last=True, counted=(1, 0, 0))
     return result
 
 
@@ -600,10 +601,122 @@ def test_a_sealed_run_replays_with_the_same_cost_usage_and_attempts(outcomes, co
     b.gate.recorder = Recorder(lines.append, lambda sources: True)
     was = b.ask(model=GPT, limits=limits)
     assert was.cost_microusd == cost and len(lines) == len(outcomes)
+    again, r = rerun(b, lines, limits=limits)
+    assert same(r, was) and again.gate.counts == Counts(asked=1, admitted=1, replayed=1)
+
+
+def rerun(b, lines, **kw):
+    """只凭封存记录重跑 b 的同一请求，价格表已经变了。"""
     again = replayed("".join(lines), rules=replace(b.policy, mode="replay"), prices={("openai", "gpt"): Price(9, 9)})
-    r = again.ask(model=GPT, limits=limits)
-    assert (r.status, r.reason, r.cost_microusd, r.usage, r.attempts) == (was.status, was.reason, was.cost_microusd, was.usage, was.attempts)
-    assert again.gate.counts == Counts(asked=1, admitted=1, replayed=1) and again.budget.total.cost_microusd == 0
+    r = again.ask(model=GPT, **kw)
+    assert again.budget.total.cost_microusd == 0 and again.gate.counts.sent == 0
+    return again, r
+
+
+def same(r, was):
+    fields = ("status", "reason", "available_at_ns", "attempts", "usage", "cost_microusd", "forecast")
+    return [getattr(r, k) for k in fields] == [getattr(was, k) for k in fields]
+
+
+SIZE = 10**5
+
+
+@pytest.mark.parametrize("limits, experiment, reason", [
+    ({"max_requests": 1}, {}, "prediction_requests"), ({"max_tokens": SIZE}, {}, "prediction_tokens"), ({"max_cost_microusd": SIZE}, {}, "prediction_cost"),
+    ({}, {"requests": 1}, "experiment_requests"), ({}, {"tokens": SIZE}, "experiment_tokens"), ({}, {"cost_microusd": SIZE}, "experiment_cost"),
+])  # fmt: skip
+@pytest.mark.parametrize("exploratory", [True, False])
+def test_a_retry_refused_locally_is_sealed_as_the_end_of_the_round(limits, experiment, reason, exploratory):
+    """首次限流，等待之后第二次在本地被拒：回放的结局、时刻、次数与未知费用都与当初相同，缺了末行即不完整。"""
+    lines, ask = [], {"limits": Limits(**({"max_output_tokens": SIZE // 2, "max_attempts": 2, "max_cost_microusd": 10**9} | limits)), "exploratory": exploratory}
+    b = live(LATER, OK)
+    b.gate.recorder, b.gate.budget = Recorder(lines.append, lambda sources: True), Budget(Caps(**({"requests": 50, "tokens": 10**7, "cost_microusd": 10**9} | experiment)), Caps(50, 10**7, 10**9))
+    was = b.ask(model=GPT, **ask)
+    assert (was.status, was.reason, was.attempts, was.cost_microusd, len(lines), len(b.left)) == ("budget_exhausted", reason, 1, None, 2, 1)
+    again, r = rerun(b, lines, **ask)
+    assert same(r, was) and again.gate.counts == Counts(asked=1, admitted=1, replayed=1)
+    assert rerun(b, lines[:1], **ask)[1].reason == "incomplete_record"
+
+
+@pytest.mark.parametrize("exploratory", [True, False])
+@pytest.mark.parametrize("spare, rows", [(0, 1), (1, 2), (100, 2)])
+def test_a_round_ending_at_the_deadline_replays_the_same(exploratory, spare, rows):
+    """等待之后恰好到期的不再重试，早一刻的仍重试。"""
+    lines, busy, long = [], HttpResponse(429, {"retry-after": "1"}, ""), replace(Q, resolves_at_ns=10**11)
+    b = live(busy, LATER)
+    b.gate.recorder = Recorder(lines.append, lambda sources: True)
+    first = live(busy).ask(model=GPT, exploratory=exploratory, question=long, deadline_ns=10**10, limits=Limits(max_cost_microusd=10**9))
+    ask = {"exploratory": exploratory, "deadline_ns": first.available_at_ns + 10**9 + spare, "question": long, "limits": Limits(max_attempts=2, max_cost_microusd=10**9)}
+    was = b.ask(model=GPT, **ask)
+    assert len(lines) == rows
+    assert same(rerun(b, lines, **ask)[1], was)
+
+
+def test_a_local_refusal_after_a_tool_round_is_reached_again_in_replay():
+    """前一轮用掉几次请求，回放也照当初的数目计，之后才会同样地停下。"""
+    lines, ask = [], {"tools": (FORECAST.spec,), "limits": Limits(max_attempts=3, max_requests=2, max_tool_rounds=2, max_tool_calls=3)}
+    b = Bench(Reply("rate_limited", "busy"), call())
+    b.gate.recorder = Recorder(lines.append, lambda sources: True)
+    was = b.ask(**ask)
+    again = replayed("".join(lines), rules=replace(b.policy, mode="replay"))
+    r = again.ask(**ask)
+    assert was.reason == "prediction_requests" and same(r, was) and again.audit("tool") == b.audit("tool") == []
+
+
+def test_a_refused_retry_that_may_not_be_stored_keeps_only_its_sources():
+    lines, ask = [], {"limits": Limits(max_attempts=2, max_requests=1, max_cost_microusd=10**9)}
+    b = live(LATER)
+    b.gate.recorder = Recorder(lines.append, lambda sources: False)
+    b.ask(model=GPT, **ask)
+    assert len(lines) == 2 and all("prediction_requests" not in x and "result" not in json.loads(x) for x in lines)
+    assert rerun(b, lines, **ask)[1].reason == "content_withheld"
+
+
+@pytest.mark.parametrize("broken", ["permission", "serialize", "write"])
+@pytest.mark.parametrize("known", [True, False])
+def test_any_fault_while_sealing_stops_those_still_waiting(broken, known, monkeypatch):
+    """并发上限 1，一个在途、一个排队：封存的哪一步出错都先停机再归还名额，且只坏一次也不恢复。"""
+    lines, left = [], [1]
+
+    def fail(ok):
+        def run(*args):
+            if left:
+                left.pop()
+                raise OSError("含有原文的说明")
+            return ok(*args)
+
+        return run
+
+    b = live(OK if known else LATER, OK)
+    recorder = Recorder(fail(lines.append) if broken == "write" else lines.append, fail(lambda sources: True) if broken == "permission" else lambda sources: True)
+    if broken == "serialize":
+        monkeypatch.setattr("kqr.llm.replay.dumps", fail(dumps))
+    queued, caps = threading.Event(), Caps(50, 10**7, 10**9, 1)
+
+    class Slots(Budget):
+        def reserve(self, sample_id, *args):
+            if sample_id == "s2":
+                queued.set()
+            held = super().reserve(sample_id, *args)
+            assert sample_id == "s2" or queued.wait(10)
+            return held
+
+    b.gate.recorder, b.gate.budget = recorder, Slots(caps, caps)
+    ask = {"model": GPT, "limits": Limits(max_cost_microusd=10**9)}
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(b.ask, **ask)
+        while not b.gate.budget.total.concurrency:
+            pass
+        second = pool.submit(b.ask, request_id="r2", sample_id="s2", **ask)
+        for f in (first, second):
+            with pytest.raises(RecordFault) as e:
+                f.result()
+            assert "原文" not in "".join(traceback.format_exception(e.value))
+    with pytest.raises(RecordFault, match="不再发送"):
+        b.ask(request_id="r3", **ask)
+    sent, total = b.audit("send"), b.gate.budget.total
+    assert len(sent) == 1 == total.requests and lines == [] and len(b.left) == 1 and total.concurrency == 0
+    assert total.cost_microusd == (10 if known else sent[0]["reserved_microusd"])
 
 
 @pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])
