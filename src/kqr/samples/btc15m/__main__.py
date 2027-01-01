@@ -2,9 +2,12 @@
 
   PYTHONPATH=src python -m kqr.samples.btc15m build --out <新目录> [--quarters 12] [--days 1] [--seed 1] [--clean]
   PYTHONPATH=src python -m kqr.data report <样本目录>/dataset        核对摘要并给出覆盖报告
+  PYTHONPATH=src python -m kqr.samples.btc15m compare --root <样本目录，至少 14 天> --out <新目录>
 
 build 写出 dataset（决策侧）与 labels（标签），二者应分开授权，另有 coverage.json（含事后核对，不得作为特征）。
-退出码：0 完成；1 输入或目录不可用。
+另有 synthetic.json，写明如何重建同一个合成环境。
+compare 写出逐样本预测 predictions.parquet、概率报告 report.json 与执行后报告 execution.json，两份报告互不引用。
+退出码：0 完成；1 输入或目录不可用；3 比较完成，但样本不足以给出区间。
 """
 
 import argparse
@@ -20,8 +23,10 @@ from kqr.data.report import coverage
 from kqr.data.store import Dataset, publish, write
 from kqr.data.vault import write_labels
 from kqr.data.view import build
-from kqr.samples.btc15m import synthetic
+from kqr.samples.btc15m import develop, synthetic
 from kqr.samples.btc15m.slices import Btc15m, audit_summary, index_facts, label_rows, universe
+
+WORLD = "synthetic.json"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -34,12 +39,18 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--seed", type=int, default=1)
     b.add_argument("--jobs", type=int, default=1)
     b.add_argument("--clean", action="store_true", help="不加入任何异常，用于核对校准")
+    d = sub.add_parser("compare", help="三个模型的同样本对照：概率与执行后指标")
+    d.add_argument("--root", type=Path, required=True)
+    d.add_argument("--out", type=Path, required=True)
+    d.add_argument("--seed", type=int, default=1)
     return a
 
 
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "compare":
+            return _compared(develop.run(args.root, args.out, seed=args.seed, world=_world(args.root)))
         _say(make(args.out, quarters=args.quarters, seed=args.seed, days=args.days, scenarios=("normal",) if args.clean else synthetic.SCENARIOS, jobs=args.jobs))
     except (OSError, ValueError) as e:
         print(f"失败: {e}", file=sys.stderr)
@@ -62,11 +73,21 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
         d = Dataset(tmp / "dataset")
         report = coverage(d) | {"index_seconds_after_the_fact": audit_summary(d.slices(columns=()), index_facts(w.ticks, synthetic.ENVIRONMENT))}
         (tmp / "coverage.json").write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        (tmp / WORLD).write_text(json.dumps(params) + "\n", encoding="utf-8")
         publish(tmp, out)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return {k: report[k] for k in ("snapshot_id", "samples", "selected", "excluded", "groups", "utc_days")}
+
+
+def _world(root: Path) -> synthetic.World | None:
+    """重建构建样本时的合成环境，供回放。没有说明文件的只比较概率。"""
+    path = root / WORLD
+    if not path.exists():
+        return None
+    params = json.loads(path.read_text(encoding="utf-8"))
+    return synthetic.world(**params | {"scenarios": tuple(params.get("scenarios", synthetic.SCENARIOS))})
 
 
 def _open(params: dict):
@@ -76,6 +97,12 @@ def _open(params: dict):
 def _commit() -> str:
     done = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
     return done.stdout.strip() if done.returncode == 0 else "unknown"
+
+
+def _compared(report: dict) -> int:
+    short = {n: r.get("log_loss", {}).get("mean") for n, r in report["models"].items()}
+    _say({k: report[k] for k in ("status", "note", "universe", "withheld")} | {"log_loss": short})
+    return 0 if all(x is not None for x in short.values()) and short else 3
 
 
 def _say(value) -> None:

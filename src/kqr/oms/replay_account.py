@@ -100,6 +100,10 @@ class ReplayAccount:
         """每次预留与每笔成交所用的费率公告，随运行结果一并留存。"""
         return self.oms.account.fee_evidence()
 
+    def facts(self) -> list[tuple[object, int]]:
+        """按入账次序的 (事实, 时刻)，供研究导出重放账本。"""
+        return self.oms.account.facts()
+
     def _new_evidence(self) -> tuple[dict, ...]:
         """上次以来新增的费率依据。先前搁置的成交可能在之后的调用中才入账，所以按新增取，不按本次的对象取。"""
         self._reported, rows = self.oms.account.fee_evidence_after(self._reported)

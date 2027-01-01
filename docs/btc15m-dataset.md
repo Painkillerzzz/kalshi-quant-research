@@ -22,7 +22,7 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 - 目标价取决策时可见的定义。公布之前写 `strike_pending`，样本照常入选，由模型自行放弃。规则不可用、决策时已提早收盘的写明原因后放弃。
 - 决策时无从知道一秒是迟到还是丢失，特征只区分两种：`settle_gap` 是最新可见秒之前缺的，`settle_awaited` 是之后到决策时刻还没到的。是迟到、从未收到还是尚未发生，只在事后核对里分开。
 - 真实的零（一侧没有挂单时的深度、波动为零、证明连续的逐笔窗口内没有成交）与缺失分开。
-- 逐笔与盘口是两个频道，盘口连续不能证明逐笔没有漏。逐笔统计只用逐笔频道自己的覆盖证明（`TradeFeed`）：窗口按成交时刻取最后一次证明之前的 60 秒，终点距决策多久写在 `trade_window_age`，可见时刻含那次证明。没有证明、证明过期或窗口内中断过的，统计一律写 `window_unproven`；已见到的成交仍留在 `trades`，由 `trade_feed` 逐秒标明哪些秒可能不全。本地时钟可以比交易所慢至多 5 秒；窗口起点以后有任何一笔的收到时刻比成交时刻早过 5 秒，时钟即不可信，证明作废，统计同样写 `window_unproven`。
+- 逐笔与盘口是两个频道，盘口连续不能证明逐笔没有漏。逐笔统计只用逐笔频道自己的覆盖证明（`TradeFeed`）：窗口按成交时刻取最后一次证明之前的 60 秒，终点距决策多久写在 `trade_window_age`，可见时刻含那次证明。没有证明、证明过期或窗口内中断过的，统计一律写 `window_unproven`；已见到的成交仍留在 `trades`，由 `trade_feed` 逐秒标明哪些秒可能不全。本地时钟可以比交易所慢至多 5 秒；窗口起点以后有任何一笔的收到时刻比成交时刻早过 5 秒，时钟即不可信，证明作废，统计同样写 `window_unproven`，并把触发作废的那一笔与原证明一起列为依据。证明与逐笔须出自同一个盘口库、同一环境，混用即报错。
 - 计划内每个刻钟、每份合约只许出现一次，定义与结算结果的计划收盘须与所属刻钟一致，否则报错且不留下目录。提早收盘另记实际收盘，须在本刻钟之内。结果所属事件须与公布时可见的合约定义一致。
 - 按决策时刻的 UTC 日分区。收盘都在刻钟上，所以同一合约的七行总在同一分区：零点收盘的合约归前一日。
 - 整段窗口推导的量，可见时刻取全部输入的最晚，证据只列最后一条；逐秒证据在 `index_path`。
@@ -36,6 +36,19 @@ PYTHONPATH=src python -m kqr.data report /tmp/btc15m/dataset               # 核
 - 合成盘口与指数无关，合成样本上任何模型与中价的差距都没有意义。
 
 上游项目怎么处理同样的问题、哪些没有采用，见 [external-btc15m.md](../research/external-btc15m.md)。
+
+## 三个模型的同样本对照
+
+```bash
+PYTHONPATH=src python -m kqr.samples.btc15m build --out /tmp/btc15m --days 14 [--clean]
+PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tmp/btc15m-compare
+```
+
+`PathSimulation` 为候选，对照 `MarketMid` 与 `RandomWalk`，参数固定，不在样本上挑选。切分、标签隔离、共同样本、按 UTC 日分块的区间与登记都由 `kqr.research.devset` 完成。训练段只用来定波动分界。`scorer/` 由评分端自留，含归档、登记库、逐样本的 `predictions.parquet` 与描述性的 `report.json`、执行后指标 `execution.json`；`fit/fold-N/` 是交给第 N 轮拟合方的样本，不含该轮答案。退出码 3 表示样本不足以给出区间。对照至少要 14 天；`build` 把合成参数写进 `synthetic.json`，`compare` 据此重建同一份盘口供回放。口径、试跑结果与上游对照见 [离线对照](../research/experiments/btc15m-offline.md)。
+
+`--clean` 的合成路径没有任何异常，且本身就是随机游走，可核对校准。默认的合成样本含强制平局与提早收盘，价格会突然跳到门槛上，所以模型在那些合约上的损失偏高，这是夹具造成的。
+
+三个模型也可作为策略模块使用：`kqr.samples.btc15m.modules.register` 按模型卡登记，`states` 给出状态表，指数缺失按规则并入 NO。答案与直接调用相同，由测试逐样本核对。
 
 ## 启动正式样本的最小条件
 
