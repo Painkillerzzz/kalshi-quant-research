@@ -256,8 +256,8 @@ class Metered(SegmentStore):
         self._published, self._written = published, written
         super().__init__(*a, **kw)
 
-    def _publish(self, *a, **kw):
-        name = super()._publish(*a, **kw)
+    def _promote(self, *a, **kw):
+        name = super()._promote(*a, **kw)
         self._published.append((name, time.monotonic()))
         return name
 

@@ -375,6 +375,8 @@ def _origin(path: Path) -> tuple[str, int]:
 
 
 class SegmentStore:
+    full = False  # 直接写盘没有待写队列，见 writer.py
+
     def __init__(self, root: Path, *, environment: str, config: dict | None = None, fault=lambda point: None, clock=time.time_ns):
         if environment not in ("prod", "demo", "synthetic"):
             raise ValueError("必须显式给出采集环境")
@@ -383,9 +385,9 @@ class SegmentStore:
         self._config = config or {}
         self._lock = claim_directory(self.root)
         os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
-        self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None)
-        self._file = None
-        self.failed = False
+        self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None, check_same_thread=False)  # 可整体交给写盘线程，见 writer.py。任一时刻只有一个线程使用
+        self._file, self._count = None, 0
+        self.failed = self._abandoned = False
         self._failure: Exception | None = None  # 首个写盘错误。其后各路的失败都归因于它
         self._synced = float("-inf")
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
@@ -413,23 +415,35 @@ class SegmentStore:
 
     def append(self, record: dict) -> dict:
         """写入一条记录。返回后尚不保证持久，须等 flush。"""
-        if self.failed:
-            raise StoreFailed(f"存储此前写入失败: {self._failure}") from self._failure
-        if self._file is None:
-            self._open_segment()
+        rec, line = self.prepare(record)
+        self.write(rec["ingest_seq"], line)
+        return rec
+
+    def prepare(self, record: dict) -> tuple[dict, bytes]:
+        """编上采集序号，给出记录与待写的一行。不碰磁盘。各行须按序号先后逐一交给 write。"""
+        self.check()
         rec = {**record, "ingest_seq": self._seq}
         if "raw" in rec:
             rec["raw_sha256"] = sha256(rec["raw"])
-        self._guard(lambda: self._file.write(_dump(rec)))
+        line = _dump(rec)
         self._seq += 1
+        return rec, line
+
+    def write(self, seq: int, line: bytes) -> None:
+        self.check()
+        if self._file is None:
+            self._open_segment(seq)
+        self._guard(lambda: self._file.write(line))
         self._count += 1
         self._fault("after_write")
-        return rec
+
+    def check(self) -> None:
+        if self.failed:
+            raise StoreFailed(f"存储此前写入失败: {self._failure}") from self._failure
 
     def put_blob(self, data: bytes) -> str:
         """先于引用它的记录落盘。相同内容只存一份。"""
-        if self.failed:
-            raise StoreFailed(f"存储此前写入失败: {self._failure}") from self._failure
+        self.check()
         name = sha256(data)
         self._guard(lambda: self._write_once(self.root / "blobs" / name, name, data))
         return name
@@ -468,8 +482,7 @@ class SegmentStore:
             self.flush()
             self._file.close()
             path, self._file = self._path, None
-            digest = self._guard(lambda: self._publish(path, path.read_bytes()))
-            self._guard(path.unlink)
+            digest = self._guard(lambda: self._promote(path))
         if checkpoints:
             self._guard(lambda: self._advance(checkpoints))
             self._fault("after_checkpoint")
@@ -492,7 +505,14 @@ class SegmentStore:
         row = self.db.execute("SELECT value FROM checkpoints WHERE stream=?", (stream,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def abandon(self, reason: str) -> None:
+        """另一线程仍卡在写盘中而必须退出时调用。不再碰文件与清单，目录锁留到进程结束；未落盘的记录没有保存。"""
+        self._failure = self._failure or TimeoutError(reason)
+        self.failed = self._abandoned = True
+
     def close(self) -> None:
+        if self._abandoned:
+            return
         try:
             if not self.failed:
                 self.seal()
@@ -523,8 +543,8 @@ class SegmentStore:
             self.failed, self._failure = True, self._failure or e
             raise StoreFailed(f"写盘失败，停止采集: {self._failure}") from self._failure
 
-    def _open_segment(self) -> None:
-        self._path = self.root / "open" / f"{self.recorder_instance_id}-{self._seq}.jsonl"
+    def _open_segment(self, first: int) -> None:
+        self._path = self.root / "open" / f"{self.recorder_instance_id}-{first}.jsonl"
         header = {
             "kind": "header",
             "format": FORMAT,
@@ -564,6 +584,23 @@ class SegmentStore:
         """未改名的临时文件没有被任何记录引用，其来源仍在 open/，可以删除。调用时已持有写锁。"""
         for d in ("sealed", "blobs"):
             clear_leftovers(self.root / d, ".tmp")
+
+    def _promote(self, path: Path) -> str:
+        """写完并已刷盘的段直接改名进入 sealed/，不再写第二遍。改名是原子的，中断时文件恰在其中一处：在 open/ 的下次接管，在 sealed/ 的下次补登记。"""
+        data = path.read_bytes()
+        name = sha256(data)
+        target = self.root / "sealed" / f"{name}.jsonl"
+        if target.exists():
+            raise StoreFailed(f"已有段文件 {name[:12]}，不应再次封出")  # 段头含录制实例与时刻，不会相同
+        os.chmod(path, 0o400)
+        self._fault("before_rename")
+        os.replace(path, target)
+        _fsync_dir(self.root / "sealed")
+        _fsync_dir(self.root / "open")
+        self._fault("after_seal")
+        self._register(name, data)
+        self._fault("after_manifest")
+        return name
 
     def _publish(self, source: Path, data: bytes) -> str:
         """以内容摘要命名并原子发布。重复执行结果相同。"""
