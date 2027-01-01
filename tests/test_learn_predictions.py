@@ -11,7 +11,7 @@ if HAVE["numpy"]:
     import numpy as np
 
     from kqr.learn.artifact import Artifact
-    from kqr.learn.predictions import Base, abstain, check, prediction, rows, stack
+    from kqr.learn.predictions import Base, Trained, abstain, check, prediction, rows, stack
     from kqr.learn.training import Scope, Split
 
 NOW = T0 + 99 * H
@@ -333,8 +333,32 @@ def test_stacking_checks_what_the_model_was_trained_on():
         with pytest.raises(ValueError, match=message):
             stacked(samples, splits, replace(base, rows=given, artifacts=models))
     given = [replace(base.rows[0], model_version="other"), *base.rows[1:]]
-    with pytest.raises(ValueError, match="模型"):  # 没有模型目录时，同一折也只许一个版本
-        stacked(samples, splits, replace(base, rows=given, artifacts=None))
+    with pytest.raises(ValueError, match="模型"):  # 同一折只许登记的那个版本
+        stacked(samples, splits, replace(base, rows=given))
+
+
+def test_external_models_need_a_training_record_unless_exploratory():
+    samples, splits, base = oof()
+    bare = replace(base, artifacts=None)
+    with pytest.raises(ValueError, match="训练登记"):
+        stacked(samples, splits, bare)
+    record = {k: Trained(a.model_id, a.version, a.fold, a.cutoff_ns, a.scope_sha256, a.snapshot_id) for k, a in base.artifacts.items()}
+    assert stacked(samples, splits, replace(base, artifacts=record)).shape == (4, 2)
+    leaked = Scope(1, CUT + 1, splits[1].scope.ids | splits[1].held)  # 行内声明全对，训练时却混入了第 1 折的测试样本
+    with pytest.raises(ValueError, match="训练名单"):
+        stacked(samples, splits, replace(base, artifacts=record | {1: replace(record[1], scope_sha256=leaked.digest())}))
+    loose = [replace(s, exploratory=True) for s in samples]
+    given = [replace(r, exploratory=True, request_digest=ask(s).digest()) for s, r in zip(loose, base.rows, strict=True)]
+    assert stacked(loose, splits, replace(bare, rows=given, requests=[ask(s) for s in loose])).shape == (4, 2)
+
+
+def test_mixed_events_of_one_sample_are_named_as_such():
+    samples, splits, base = oof()
+    mixed = [base.rows[0], replace(base.rows[0], event_ticker="F0"), *base.rows[1:]]
+    with pytest.raises(ValueError, match="按事件分次"):
+        checked(mixed, samples)
+    with pytest.raises(ValueError, match="按事件分次"):
+        stacked(samples, splits, replace(base, rows=mixed))
 
 
 def test_splits_keep_training_and_held_out_groups_apart():

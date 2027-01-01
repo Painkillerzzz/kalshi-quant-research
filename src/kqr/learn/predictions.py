@@ -76,6 +76,15 @@ def _bound(r: PredictionRow, s: Slice, row: UniverseRow, request: PredictionRequ
     return who
 
 
+def _one_event(given: Sequence[PredictionRow]) -> dict[str, PredictionRow]:
+    """按样本键建索引。一个样本可含多个事件，混在一起时样本键不唯一，须分开调用。"""
+    out: dict[str, PredictionRow] = {}
+    for r in given:
+        if (old := out.setdefault(r.sample_id, r)).event_ticker != r.event_ticker:
+            raise ValueError(f"同一样本混有事件 {old.event_ticker} 与 {r.event_ticker}，须按事件分次处理")
+    return out
+
+
 def check(
     given: Sequence[PredictionRow], slices: Sequence[Slice], *, output: str, outcomes: Outcomes | None, now_ns: int,
     universe: Sequence[UniverseRow], requests: Sequence[PredictionRequest], features: FeatureSet,
@@ -86,7 +95,7 @@ def check(
     """
     if not given:
         raise ValueError("没有任何预测")
-    by_id = {r.sample_id: r for r in given}
+    by_id = _one_event(given)
     if len(by_id) != len(given):
         raise ValueError("同一样本重复给出预测")
     if unknown := by_id.keys() - {s.sample.sample_id for s in slices}:
@@ -113,6 +122,18 @@ def check(
 
 
 @dataclass(frozen=True)
+class Trained:
+    """外部模型某一折的训练登记，字段与 Artifact 同义。须由我方按发给对方的训练数据登记，不能照抄对方随预测给出的声明。"""
+
+    model_id: str
+    version: str
+    fold: int
+    cutoff_ns: int
+    scope_sha256: str  # 实际训练名单的 Scope.digest()
+    snapshot_id: str
+
+
+@dataclass(frozen=True)
 class Base:
     """二级模型的一组输入列：一个基模型在各折的预测。requests 逐项对应样本。"""
 
@@ -121,7 +142,7 @@ class Base:
     output: str
     columns: tuple[str, ...]  # 冻结的列。分类为不含异常结算的状态名；数值为 "value" 与各分位水平，次序与预测相同
     outcomes: Outcomes | None  # 数值输出为空
-    artifacts: Mapping[int, Artifact] | None  # 折号 → 模型，用来核对实际的训练名单与快照。外部模型没有，写 None，此时训练名单只凭声明
+    artifacts: Mapping[int, Artifact | Trained] | None  # 折号 → 模型或训练登记，用来核对训练名单与快照。没有时写 None，只能用于探索性样本
     unit: str = ""
 
     def cells(self, r: PredictionRow, s: Slice) -> list[float]:
@@ -152,7 +173,7 @@ def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[
         raise ValueError("没有基模型，或折号重复")
     ids, used, blocks = [s.sample.sample_id for s in slices], {}, []
     for base in bases:
-        by_id = {r.sample_id: r for r in base.rows}
+        by_id = _one_event(base.rows)
         if len(set(ids)) != len(ids) or by_id.keys() != set(ids) or len(base.rows) != len(ids):
             raise ValueError("各模型的样本键须与样本完全一致")
         if len({r.model_id for r in base.rows}) > 1:
@@ -170,7 +191,7 @@ def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[
     return np.concatenate(blocks, axis=1)
 
 
-def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts: Mapping[int, Artifact] | None, versions: dict[int, str], who: str) -> None:
+def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts: Mapping[int, Artifact | Trained] | None, versions: dict[int, str], who: str) -> None:
     if r.mode != "out_of_fold":
         raise ValueError(f"{who} 不是折外预测")
     if (split := splits.get(r.fold)) is None:
@@ -179,8 +200,11 @@ def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts
         raise ValueError(f"{who} 不在第 {r.fold} 折的测试段，或分组与切分不符")
     if r.train_cutoff_ns != split.scope.cutoff_ns:
         raise ValueError(f"{who} 的训练截止与第 {r.fold} 折不符")
-    if artifacts is not None:
-        if (a := artifacts.get(r.fold)) is None or (a.model_id, a.fold) != (r.model_id, r.fold):
+    if artifacts is None:
+        if not s.exploratory:
+            raise ValueError(f"{who} 没有模型或训练登记，无法核对训练名单，只能用于探索性样本")
+    else:
+        if (a := artifacts.get(r.fold)) is None or (a.model_id, a.fold, a.cutoff_ns) != (r.model_id, r.fold, r.train_cutoff_ns):
             raise ValueError(f"{who} 没有对应的模型")
         if a.scope_sha256 != split.scope.digest():
             raise ValueError(f"第 {r.fold} 折模型的训练名单与冻结的切分不符")
