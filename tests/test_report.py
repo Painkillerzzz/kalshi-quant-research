@@ -565,34 +565,95 @@ def test_fee_fault_in_the_rebooked_entry_is_found_even_if_the_reversed_one_was_r
 
 
 def past(n):
-    """旧版文件，分别由 #18、#60 合入时的代码生成。"""
+    """旧版文件，分别由 #18、#60、#104 合入时的代码生成。"""
     from pathlib import Path
 
     return json.loads((Path(__file__).resolve().parents[1] / f"research/examples/report_input_v{n}.synthetic.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("n", [1, 2, 3])
 def test_older_files_still_read_with_the_same_numbers(n):
     """转换只改名与补空字段，不动数值，页面注明来源。"""
     old, untouched, came = past(n), past(n), f"report-input/{n}"
     new = {k: check_section(k, s) for k, s in old.items()}
     assert old == untouched
     for k, s in new.items():
-        assert (s["schema_version"], s["converted_from"]) == ("report-input/3", came)
+        assert (s["schema_version"], s["converted_from"], s["source"]) == ("report-input/4", came, {"schema_version": came, "sha256": digest(old[k])})
         now, runs = getattr(demo, k)(), ("evidence", "scenario_results")  # 样例的情景证据编号含情景名，单独比较
-        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": came}
+        for row in (*now.get("orders", []), *now.get("funnel", [])):  # 旧样例没有注明原因来源
+            row |= {x: None for x in ("unfilled_reason_source", "reason_source") if x in row}
+        now |= {"converted_from": came, "source": s["source"]} | ({"market_environment": None} if k == "account" else {})
+        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs}
         assert [(r["scenario"], r["grade"], r["net_e6"]) for r in s.get("scenario_results", [])] == [(r["scenario"], r["grade"], r["net_e6"]) for r in now.get("scenario_results", [])]
         assert check_section(k, s) == s
     assert [r["scenario"] for r in new["account"]["scenario_results"]] == ["base", "latency_x2", "visible_size_half", "worse_one_tick", "joint"]
-    assert f"由 {came} 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+    assert f"由 {came} 转换，原件摘要 {digest(old['account'])[:12]}" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
 
 
-def test_v1_file_already_converted_to_v2_keeps_its_first_origin():
-    s = past(2)["account"] | {"converted_from": "report-input/1"}
-    assert check_section("account", s)["converted_from"] == "report-input/1"
+@pytest.mark.parametrize("n", [2, 3])
+def test_file_already_converted_before_keeps_its_first_origin_as_a_claim(n):
+    """自称由更早版本转来的旧文件：实际读到的是它自己，摘要也是它的；更早的来源没有证据，页面写明。"""
+    s = past(n)["account"] | {"converted_from": "report-input/1"}
+    got = check_section("account", s)
+    assert (got["converted_from"], got["source"]) == ("report-input/1", {"schema_version": f"report-input/{n}", "sha256": digest(s)})
+    page = render(sections={"account": s})["account.html"]
+    assert f"由 report-input/{n} 转换，原件摘要 {digest(s)[:12]}" in page and "自称更早由 report-input/1 转来，未核对" in page
 
 
 @pytest.mark.parametrize("change", [
+    {"converted_from": None, "source": None},  # 抹去标记，冒充原生文件
+    {"converted_from": None},
+    {"source": None},
+    {"converted_from": "report-input/3"},  # 比实际读到的还新
+    {"source": {"schema_version": "report-input/4", "sha256": "0" * 64}},
+    {"source": {"schema_version": "report-input/2", "sha256": "short"}},
+])
+@pytest.mark.parametrize("name", ["account", "replay"])
+def test_conversion_marks_cannot_be_dropped_or_half_written(name, change):
+    """G4-REPORT-15：改标记不能让来源未注明的原因显得已核对。"""
+    with pytest.raises(InputRejected):
+        check_section(name, check_section(name, past(2)[name]) | change)
+
+
+def test_page_reads_the_original_not_a_converted_copy():
+    """转换后的副本可以自行填写摘要，页面无从核对，所以只收原件。"""
+    with pytest.raises(InputRejected, match="原件"):
+        render(sections={"account": check_section("account", past(2)["account"])})
+
+
+@pytest.mark.parametrize("name, rows, field", [("account", "orders", "unfilled_reason_source"), ("replay", "funnel", "reason_source")])
+def test_native_files_must_name_the_source_of_each_reason(name, rows, field):
+    s = getattr(demo, name)()
+    row = next(r for r in s[rows] if r[field])
+    row[field] = None
+    with pytest.raises(InputRejected, match="来源"):
+        check_section(name, s)
+
+
+BANNER = "合成数据：只用于验证"
+
+
+@pytest.mark.parametrize("account, market, synthetic, unknown", [
+    ("synthetic", "synthetic", True, False), ("synthetic", None, True, False), ("replay", "synthetic", True, False), ("paper", "synthetic", True, False),
+    ("replay", "prod", False, False), ("replay", None, False, True), ("prod", None, False, True),
+])
+def test_banner_follows_the_market_data_too(account, market, synthetic, unknown):
+    """账户环境不是合成，行情却是合成的，仍须在账户页与证据页顶部标明。"""
+    files = render(sections={"account": demo.account() | {"environment": account, "market_environment": market}})
+    for page in ("account.html", "evidence-account.html"):
+        top = files[page].split("<main>")[0]
+        assert (BANNER in top, "行情环境未注明" in top) == (synthetic, unknown)
+        assert ("历史回放" in top) == (account == "replay")
+
+
+@pytest.mark.parametrize("account, market", [("synthetic", "prod"), ("prod", "synthetic"), ("demo", "prod"), ("replay", "replay")])
+def test_impossible_pairs_of_environments_are_refused(account, market):
+    with pytest.raises(InputRejected, match="market_environment"):
+        check_section("account", demo.account() | {"environment": account, "market_environment": market})
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.update(schema_version="report-input/5"),
     lambda s: s.update(schema_version="report-input/4"),
     lambda s: s.update(schema_version=None),
     lambda s: s.update(schema_version=["report-input/1"]),
@@ -616,6 +677,16 @@ def test_newer_versions_refuse_v1_names():
             check_section("account", s | {"scenario": "delay_x2"})
 
 
+def test_v3_refuses_v4_vocabulary():
+    for name, change in (("account", {"market_environment": "synthetic"}), ("account", {"source": None}), ("replay", {"source": None})):
+        with pytest.raises(InputRejected):
+            check_section(name, past(3)[name] | change)
+    s = past(3)["replay"]
+    next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")["reason_source"] = "replay_trace"
+    with pytest.raises(InputRejected):
+        check_section("replay", s)
+
+
 @pytest.mark.parametrize("change", [{"state": "disputed"}, {"closure": None}])
 def test_v2_refuses_v3_vocabulary(change):
     s = past(2)["account"]
@@ -637,7 +708,7 @@ def ended(state, reason, filled, qty, why, closed):
     o = next(o for o in s["orders"] if o["state"] == "filled")
     rows = [f for f in s["fills"] if f["order_id"] == o["order_id"]]
     s["fills"] = [f for f in s["fills"] if f not in rows] + ([rows[0] | {"qty_e2": filled}] if filled else [])
-    o |= {"state": state, "qty_e2": qty, "unfilled_reason": why, "unfilled_model_e2": 0, "closure": {"reason": reason, "filled_e2": closed, "evidence_id": o["evidence_id"], "claims": []}}
+    o |= {"state": state, "qty_e2": qty, "unfilled_reason": why, "unfilled_reason_source": why and ("venue_report" if why == reason else "order_management"), "unfilled_model_e2": 0, "closure": {"reason": reason, "filled_e2": closed, "evidence_id": o["evidence_id"], "claims": []}}
     return s
 
 
@@ -779,12 +850,31 @@ def test_funnel_source_without_a_reason_is_refused(make):
         check_section("replay", s)
 
 
-def test_v1_funnel_reason_is_never_presented_as_verified():
-    """旧版没有来源：转换后仍为空，页面写明未注明，不算已核对。"""
-    s = past(1)["replay"]
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_funnel_reason_without_a_source_says_so_whatever_the_old_version(n):
+    """旧版没有来源：转换后仍为空，部分成交与未成交都写明未注明，不算已核对。"""
+    s = past(n)["replay"]
     assert {f["reason_source"] for f in check_section("replay", s)["funnel"]} == {None}
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"stage": stage} for stage in ("partially_filled", "unfilled")]
     page = render(sections={"replay": s})["replay.html"]
-    assert "ioc_remainder（来源未注明）" in page and "已核对" not in page
+    assert page.count("ioc_remainder（来源未注明）") == 2 and "已核对" not in page
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_old_funnel_keeps_named_and_unnamed_sources_apart(n):
+    s = past(n)["replay"]
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"reason_source": x} for x in (None, "venue_report", "venue_record")]
+    page = render(sections={"replay": s})["replay.html"]
+    assert [page.count(f"ioc_remainder（{x}）") for x in ("来源未注明", "回报已核对", "仅见于撮合记录，未核对")] == [1, 1, 1]
+
+
+def test_reason_derived_from_the_replay_record_is_named():
+    s = demo.replay()
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"stage": "unfilled", "reason": "not_arrived", "reason_source": "replay_trace"}]
+    assert "not_arrived（由回放记录推出）" in render(sections={"replay": s})["replay.html"]
 
 
 def test_same_funnel_reason_from_two_sources_stays_apart():

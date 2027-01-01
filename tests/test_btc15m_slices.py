@@ -146,9 +146,10 @@ class Store(synthetic.Books):
     """盘口库的形状：同一份快照既给盘口与逐笔，也给逐笔的覆盖证明，见 #136。"""
 
     environment, broken = "synthetic", False
+    kept = FactTable(W.feeds)  # 不可变，逐次答复共用
 
     def trade_coverage_as_of(self, market, decision_time_ns):
-        a = FactTable(W.feeds).as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
+        a = self.kept.as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
         return replace(a, value=None, reason="not_yet_available", detail="trade_gap") if self.broken else a
 
 

@@ -144,3 +144,11 @@ def test_each_row_is_one_result_or_one_withheld_note_for_its_own_key():
     for bad in (good | hidden, {"request": good["request"]}, good | {"request": "x"}, hidden | {"withheld": []}, good | {"说明": 1}):
         with pytest.raises(ValueError, match="记录"):
             load(json.dumps(bad) + "\n")
+
+
+@pytest.mark.parametrize("sources", ["syn:a", {"syn:a": 1}, [""], [" "], ["syn:a", 1], [], None])
+def test_withheld_sources_must_be_a_list_of_labels(sources):
+    row = json.loads(lines(GOOD, withhold={0})[0])
+    load(json.dumps(row | {"withheld": ["syn:a"]}))
+    with pytest.raises(ValueError, match="记录"):
+        load(json.dumps(row | {"withheld": sources}))

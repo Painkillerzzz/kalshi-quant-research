@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # 模型已接入（#120），缺任何一件都是误删或改名，算失败；全部删掉也一样
 # 每组用例逐个点名：只凭通配，整组删掉一组仍会通过。改名或增减用例组时同步改这里
-groups=(demo predictions sequences tabular torch) missing=()
+groups=(demo modules predictions sequences tabular torch) missing=()
 for part in src/kqr/learn/__main__.py tests/learn_samples.py "${groups[@]/#/tests/test_learn_}" requirements-ml.txt; do
   case "$part" in tests/test_learn_*) part+=.py ;; esac
   [ -e "$part" ] || missing+=("$part")

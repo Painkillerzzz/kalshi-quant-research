@@ -292,25 +292,56 @@ def test_a_full_queue_pauses_reading_but_not_the_loop(tmp_path, disk):
     assert told.count("receive_paused") == told.count("receive_continued") == 1
 
 
-def pauses(root, stops):
-    """{连接: [(停读, 恢复或空)]}。同时核对：每一次实际停读都落在本连接记录的停读之内。
-
-    不看收到时刻偏晚多少：机器繁忙时事件循环或对端迟迟得不到执行，没有停读的帧也会晚到。
-    """
+def paused_spans(records):
+    """({连接: [(停读, 恢复或空)]}, {逻辑订阅: 连接})。只认 started 与 ended，且每个终点恰好对应一个仍开放的起点。"""
     out, names = {}, {}
-    for r in rows(root):
+    for r in records:
         if r["kind"] == "ws_open":
             out[r["connection_instance_id"]] = []
             assert r["subscription_id"] not in names  # 每路只连一次
             names[r["subscription_id"]] = r["connection_instance_id"]
         elif r.get("event") == "receive_paused":
-            spans = out[r["connection_instance_id"]]
-            if r["state"] == "started":
-                assert not spans or spans[-1][1]
+            spans, state = out[r["connection_instance_id"]], r["state"]
+            still_open = bool(spans) and spans[-1][1] is None
+            assert (state, still_open) in (("started", False), ("ended", True)), (state, still_open)
+            if state == "started":
                 spans.append((r["received_at_ns"], None))
             else:
                 spans[-1] = (spans[-1][0], r["received_at_ns"])
                 assert abs(r["lasted_ms"] - (spans[-1][1] - spans[-1][0]) / 1e6) < 50
+    return out, names
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        ((("started", 0), ("ended", 1)), [(0, 10**9)]),
+        ((("started", 0),), [(0, None)]),  # 停读期间被取消，没有终点
+        ((("started", 0), ("ended", 1), ("ended", 2)), None),
+        ((("ended", 1),), None),
+        ((("started", 0), ("started", 1)), None),
+        ((("started", 0), ("paused", 1)), None),
+    ],
+    ids=["成对", "取消", "重复的终点", "没有起点", "重复的起点", "未知状态"],
+)
+def test_g1_disc_146_01_each_end_closes_one_open_start(states, expected):
+    """各终点的时长都与它自己的时刻相符，只有次序不对，也须被发现。"""
+    about = {"connection_instance_id": "c"}
+    records = [{"kind": "ws_open", "subscription_id": "a", **about}]
+    records += [{"kind": "ws_event", "event": "receive_paused", "state": s, "received_at_ns": t * 10**9, "lasted_ms": t * 1000, **about} for s, t in states]
+    if expected is None:
+        with pytest.raises(AssertionError):
+            paused_spans(records)
+    else:
+        assert paused_spans(records) == ({"c": expected}, {"a": "c"})
+
+
+def pauses(root, stops):
+    """{连接: [(停读, 恢复或空)]}。同时核对：每一次实际停读都落在本连接记录的停读之内。
+
+    不看收到时刻偏晚多少：机器繁忙时事件循环或对端迟迟得不到执行，没有停读的帧也会晚到。
+    """
+    out, names = paused_spans(rows(root))
     assert set(stops) == set(names) and all(stops.values())
     for name, times in stops.items():
         assert all(any(a <= at <= (b or float("inf")) for a, b in out[names[name]]) for at in times)
@@ -502,7 +533,7 @@ def test_a_steady_stream_is_read_without_gaps_in_the_periodic_checks(tmp_path):
 
     async def steps(store, ws, r):
         seq, end = 1, time.monotonic() + 1.2
-        while time.monotonic() < end:
+        while time.monotonic() < end or seq <= 101:  # 机器忙时发得慢，仍须发够一百条以上；核对间隔照样按上限检查
             for _ in range(3):
                 seq += 1
                 ws.put(change(seq))
