@@ -174,7 +174,7 @@ class Settled:
 def label(day, value=10_000, revision=0, at=None, evidence="ev-r", ticker=None, **kw):
     at = day * D + 12 * H if at is None else at
     result = {10_000: "yes", 0: "no", None: None}.get(value, "scalar")
-    return LabelRow(ENV, f"EV-{ticker or f'M{day}'}", ticker or f"M{day}", revision, "synthetic", result, value, None, None, (evidence,), "V1", at, **kw)
+    return LabelRow(ENV, f"EV-{ticker or f'M{day}'}", ticker or f"M{day}", revision, "synthetic", result, value, None, None if value is None else at, (evidence,), "V1", at, **kw)
 
 
 def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, labels=None, **kw):
@@ -679,6 +679,67 @@ def test_a_market_only_the_vault_knows_is_asked_about_even_without_a_definition(
     listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
     with pytest.raises(SettlementMismatch, match="N7"):
         go(desk(registry, Lab(books, names), listing=listing, labels=asked))
+
+
+def stated(field, ahead, kind=Kind.FUNDS_AVAILABLE):
+    """只改内层写明的时刻，外层来源时刻、可知时刻与证据都不动。"""
+    def change(w):
+        for n, x in enumerate(w.events):
+            if x.entity[1] == "M7" and x.kind is kind:
+                w.events[n] = replace(x, payload=replace(x.payload, **{field: getattr(x.payload, field) + ahead}))
+    return change
+
+
+@pytest.mark.parametrize("edit", [*(stated("paid_at_ns", x) for x in (1, 2 * H, 10 * D)), *(stated("determined_at_ns", x, Kind.RESULT) for x in (1, 2 * H))])
+@pytest.mark.parametrize("role, scenario", [(None, None), ("candidate", "base"), ("candidate", "latency_x2"), (NO_TRADE, "base")])
+def test_cash_is_never_released_before_the_stated_time(registry, store, edit, role, scenario):
+    """G5-EVAL-177-04：事件 12 时送达，内容却写明更晚才出结果或到账。账本按送达入账，现金会提前可用。"""
+    def change(setup, parts):
+        if role is None or (setup.role, setup.scenario) == (role, scenario):
+            edit(parts["world"])
+    with pytest.raises(SettlementMismatch, match="M7.*晚于"):
+        go(desk(registry, Lab(store(tape()), change=change)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+S = 10**9
+
+
+@pytest.mark.parametrize("stated_ns, at, precision, seen, ok", [
+    (5 * H, 5 * H, 1, 6 * H, True),  # 事件晚到
+    (5 * H - S, 5 * H, 1, 5 * H, True),  # 来源稍后才发布，时钟不必相等
+    (5 * H + S // 2, 5 * H, S, 5 * H + S // 2, True),  # 来源只到秒，内容更细
+    (5 * H + S // 2, 5 * H, S, 5 * H + S // 2 - 1, False),  # 在来源的精度之内，但收到时还没有到
+    (5 * H + S, 5 * H, S, 6 * H, False),  # 收到时已过，但来源发布时还没有到，只能是预告
+    (5 * H, None, 1, 5 * H, True), (5 * H + 1, None, 1, 5 * H, False),  # 没有来源时刻
+    (5 * H, 5 * H, 1, 5 * H - S, True),  # 来源时钟偏快，送达取较晚者
+])  # fmt: skip
+@pytest.mark.parametrize("kind", [Kind.RESULT, Kind.RESULT_CORRECTION, Kind.FUNDS_AVAILABLE])
+def test_the_stated_time_must_fit_the_source_and_the_delivery(kind, stated_ns, at, precision, seen, ok):
+    body = SettlementPaid(ENV, "M7", 0, stated_ns, "e") if kind is Kind.FUNDS_AVAILABLE else Determination(ENV, "M7", 0, 0, stated_ns, "e")
+    events = [Event("life", 1, kind, (ENV, "M7"), at, precision, seen, Tier.V1, "e", body)]
+    if ok:
+        return check_content(events)
+    with pytest.raises(SettlementMismatch, match="晚于"):
+        check_content(events)
+
+
+@pytest.mark.parametrize("rows, paid, ok", [
+    ([label(7)], 12 * H, True), ([label(7)], 20 * H, True),
+    ([label(7)], 12 * H - 1, False),  # 早于标签库所知的结算
+    ([replace(label(7), settled_at_ns=None)], 13 * H, False),  # 只有结果，没有结算时刻
+    ([replace(label(7), settled_at_ns=None), replace(label(7), observation=1, available_at_ns=7 * D + 14 * H)], 13 * H, False),  # 结算时刻 14 时才得知
+    ([replace(label(7), settled_at_ns=None), replace(label(7), observation=1, available_at_ns=7 * D + 14 * H)], 14 * H, True),
+    ([replace(label(7), settled_at_ns=7 * D + 15 * H)], 13 * H, False),
+])  # fmt: skip
+def test_a_payment_needs_the_settlement_to_be_known(rows, paid, ok):
+    """公布结果不等于资金可用：到账不得早于标签库所知的结算时刻，也不得在得知它之前送达。"""
+    at = 7 * D + paid
+    told = [result(), Event("life", 2, Kind.FUNDS_AVAILABLE, (ENV, "M7"), at, 1, at, Tier.V1, "ev-p", SettlementPaid(ENV, "M7", 0, at, "ev-p"))]
+    if ok:
+        return reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
 
 
 def test_late_payment_and_repeated_observation_are_still_accepted(registry, store):
