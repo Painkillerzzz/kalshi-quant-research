@@ -1708,3 +1708,57 @@ def test_a_process_that_read_the_books_can_exit(store):
     env = os.environ | {"PYTHONPATH": str(Path(kqr.__file__).parents[1])}
     for _ in range(12):
         subprocess.run([sys.executable, "-B", "-c", code, str(root), M1], env=env, check=True, timeout=60)
+
+
+def test_策略查询落后于交易所线时不从快照重新折叠(store, monkeypatch):
+    """回放里交易所线总比策略所见超前；两者共用一份进度时，每次查询都要重折一遍，耗时随增量数平方增长。"""
+    t, count = Books().open(0.05), 400
+    t.snap(0.1, 1)
+    for k in range(count):
+        t.delta(1 + k, 2 + k, d="1.00" if k % 2 == 0 else "-1.00")
+    s = store(t)
+    alone = [s.as_of(("synthetic", "book", M1), int((1 + k) * S), max_age_ns=None) for k in range(count)]
+
+    class Rows(list):
+        read = 0
+
+        def __getitem__(self, i):
+            if isinstance(i, slice):
+                Rows.read += len(range(*i.indices(len(self))))
+            return super().__getitem__(i)
+
+    s = BookStore(s.root)
+    (lane,) = s._lanes(M1)
+    lane.events.rows = Rows(lane.events.rows)
+    line, got = lane.changes(None), []
+    next(line), next(line)  # 开盘快照与首个增量
+    for k in range(count):
+        next(line, None)  # 交易所线先读到下一条
+        got.append(s.as_of(("synthetic", "book", M1), int((1 + k) * S), max_age_ns=None))
+    assert got == alone
+    assert Rows.read < 5 * count
+
+
+def test_交错读取与各自单独读取答案一致(store):
+    """两路交易所线与落后的时点查询交错进行，互不改动对方折叠到一半的簿；中途另有一份快照。"""
+    t = Books().open(0.05)
+    t.snap(0.1, 1)
+    for k in range(60):
+        if k == 30:
+            t.snap(30.5, 32)  # 此时恰回到开盘的簿，与折叠结果相符
+        t.delta(1 + k, 2 + k + (k >= 30), d="-1.00" if k % 2 else "1.00", price=f"0.{20 + k // 2 % 7}00")
+    root, entity = store(t).root, ("synthetic", "book", M1)
+    fresh = lambda: BookStore(root)  # noqa: E731
+    line = list(fresh().exchange_changes(M1, 0, 100 * S))
+    answers = [fresh().as_of(entity, k * S, max_age_ns=None) for k in range(1, 61)]
+    assert len(line) == 62 and len({a.value for a in answers}) > 50
+
+    s = fresh()
+    a, b = s.exchange_changes(M1, 0, 100 * S), s.exchange_changes(M1, 0, 100 * S)
+    one, two, asked = [next(a) for _ in range(5)], [], []
+    for k in range(1, 61):
+        one += [x for x in [next(a, None)] if x]
+        asked.append(s.as_of(entity, k * S, max_age_ns=None))
+        two += [x for x in [next(b, None)] if x]
+        assert s.as_of(entity, max(k - 9, 1) * S, max_age_ns=None) == answers[max(k - 9, 1) - 1]  # 往回查
+    assert (one + list(a), two + list(b), asked) == (line, line, answers)
