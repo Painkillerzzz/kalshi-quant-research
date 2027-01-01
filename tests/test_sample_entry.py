@@ -751,11 +751,81 @@ def test_the_stated_time_must_fit_the_source_and_the_delivery(kind, stated_ns, a
 def test_a_payment_needs_the_settlement_to_be_known(rows, paid, ok):
     """公布结果不等于资金可用：到账不得早于标签库所知的结算时刻，也不得在得知它之前送达。"""
     at = 7 * D + paid
-    told = [result(), Event("life", 2, Kind.FUNDS_AVAILABLE, (ENV, "M7"), at, 1, at, Tier.V1, "ev-p", SettlementPaid(ENV, "M7", 0, at, "ev-p"))]
+    told = [result(), payment(at, at, 1, at)]
     if ok:
-        return reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
+        assert is_sha256(reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D))
+        return
     with pytest.raises(SettlementMismatch, match="M7.*到账"):
         reconcile(told, Settled(only(7, *rows)), ENV, ["M7"], 7 * D, 8 * D)
+
+
+def payment(paid, at, precision, seen):
+    return Event("life", 2, Kind.FUNDS_AVAILABLE, (ENV, "M7"), at, precision, seen, Tier.V1, "ev-p", SettlementPaid(ENV, "M7", 0, paid, "ev-p"))
+
+
+NOON = 7 * D + 12 * H
+LATE = NOON + S // 2  # 标签 12 时整可知，写明的结算时刻却晚半秒：两处时钟不同
+FINE = [replace(label(7), settled_at_ns=LATE)]
+COARSE = [replace(label(7), settled_at_coarse=True)]  # 只知道在 12 时整起的一秒之内
+def refined(seen):
+    return [*COARSE, replace(FINE[0], observation=1, available_at_ns=seen)]
+
+
+@pytest.mark.parametrize("rows, paid, at, precision, seen, ok", [
+    (FINE, NOON, NOON, S, NOON, False),  # 来源只到秒，说明不了到账在结算之后
+    (FINE, LATE - 1, NOON, S, NOON + S, False), (FINE, LATE - 1, LATE - 1, 1, NOON + S, False),  # 早 1 ns，送达再晚也不能自证
+    (FINE, LATE, NOON, S, LATE, True), (FINE, LATE, LATE, 1, LATE, True),  # 恰好相等
+    (FINE, LATE + 1, NOON + 2 * S, S, NOON + 3 * S, True),  # 来源迟发，到账时刻合法
+    (FINE, LATE - 1, None, S, NOON + S, False), (FINE, LATE, None, S, LATE, True),  # 没有来源时刻
+    (COARSE, NOON, NOON, S, NOON + S, False), (COARSE, NOON + S - 2, NOON, S, NOON + S, False), (COARSE, NOON + S - 1, NOON, S, NOON + S, True),
+    (refined(LATE), LATE, NOON, S, LATE, True), (refined(LATE), LATE - 1, NOON, S, LATE, False),  # 同一秒内补足精度，送达时已知
+    (refined(LATE + 1), LATE, NOON, S, LATE, False),  # 送达之后才补足，当时不能证明
+])  # fmt: skip
+def test_the_precision_of_the_source_never_releases_cash_early(rows, paid, at, precision, seen, ok):
+    """G5-EVAL-177-05：精度说的是来源时间，不能用来放宽到账的下界。"""
+    told, labels = [result(), payment(paid, at, precision, seen)], Settled(only(7, *rows))
+    if ok:
+        assert is_sha256(reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D))
+        return
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
+
+
+@pytest.mark.parametrize("at", [NOON, None])
+@pytest.mark.parametrize("paid, rows, ok", [(NOON, FINE, False), (LATE - 1, FINE, False), (LATE, FINE, True), (LATE + H, FINE, True), (NOON, COARSE, False), (LATE, refined(LATE), True), (LATE, refined(LATE + 1), False)])
+@pytest.mark.parametrize("role, scenario", [(None, None), ("candidate", "base"), ("candidate", "latency_x2"), (NO_TRADE, "base")])
+def test_every_run_proves_its_cash_came_after_the_settlement(registry, store, at, paid, rows, ok, role, scenario):
+    def change(setup, parts):
+        w, here = parts["world"], role is None or (setup.role, setup.scenario) == (role, scenario)
+        for n, x in enumerate(w.events):
+            if x.entity[1] == "M7" and x.kind is Kind.FUNDS_AVAILABLE:
+                t = paid if here else NOON + 2 * H  # 其余各组合法
+                w.events[n] = replace(x, exchange_at_ns=at, exchange_precision_ns=S, available_at_ns=t, payload=replace(x.payload, paid_at_ns=t)) if at is None or t < NOON + S else replace(x, exchange_at_ns=t, available_at_ns=t, payload=replace(x.payload, paid_at_ns=t))
+    d = desk(registry, Lab(store(tape()), change=change), labels=Settled(only(7, *rows)))
+    if ok and role is None:  # 只改一组会使各组输入不同，另有拒绝
+        go(d)
+        return
+    with pytest.raises(SettlementMismatch if not ok else ValueError):
+        go(d)
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+def test_the_digest_names_the_observation_a_payment_relied_on():
+    """G5-EVAL-177-06：首次观测没有结算时刻，据以放行的是其后补齐的一次，摘要须随它改变。"""
+    bare = replace(label(7), settled_at_ns=None)
+    def proof(*later, paid=15 * H):
+        told = [result(), payment(7 * D + paid, 7 * D + paid, 1, 7 * D + paid)]
+        return reconcile(told, Settled(only(7, bare, *later)), ENV, ["M7"], 7 * D, 8 * D)
+    filled = replace(label(7), observation=1, available_at_ns=7 * D + 13 * H)
+    others = [
+        replace(filled, available_at_ns=7 * D + 14 * H), replace(filled, settled_at_ns=NOON + S), replace(filled, settled_at_coarse=True), replace(filled, evidence_ids=("ev-other",)),
+        replace(filled, evidence_ids=("ev-r", "ev-owner")), replace(filled, observation=2),
+    ]  # fmt: skip
+    assert len({proof(x) for x in [filled, *others]}) == 7
+    assert proof(filled) == proof(filled, label(7, 0, 1, 8 * D))  # 段尾之外的改判不影响本段
+    assert proof(filled) != proof(filled, paid=16 * H)
+    with pytest.raises(SettlementMismatch, match="M7.*到账"):
+        proof(replace(filled, available_at_ns=7 * D + 15 * H + 1))
 
 
 def test_late_payment_and_repeated_observation_are_still_accepted(registry, store):
