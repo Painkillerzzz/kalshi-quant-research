@@ -749,9 +749,10 @@ def alter(path, old, new):
     return data.replace(old, new)
 
 
+@pytest.mark.parametrize("change", [(b"777000", b"777600"), (b"777999", b"777001")], ids=["最早后移", "最晚前移"])
 @pytest.mark.parametrize("stuck", [False, True])
 @pytest.mark.parametrize("background", [False, True])
-def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, monkeypatch, background, stuck):
+def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, monkeypatch, background, stuck, change):
     """收到时刻变了一位，仍是合法的记录，raw 摘要也对。封段发现后移入 damaged/；移走失败的由下次接管认出。检查点不推进。"""
     root, real = tmp_path / "d", os.replace
     if stuck:
@@ -764,7 +765,7 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
             q.append({"kind": "note", "raw": "aaaa", "received_at_ns": 777000})
             q.append({"kind": "note", "raw": "bbbb", "received_at_ns": 777999})
             promote, changed = s._promote, []
-            s._promote = lambda path: (changed.append(alter(path, b"777000", b"777600")), promote(path))[1]
+            s._promote = lambda path: (changed.append(alter(path, *change)), promote(path))[1]
             if background:
                 q.seal()  # 错误在退出时报出
             else:
@@ -781,7 +782,12 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
             assert [r["raw"] for r in again.records()] == ["先前"]
     assert SegmentReader(root).segments == [good] and not list((root / "open").iterdir()) and (root / "damaged" / name).read_bytes() == changed[0]
     (span,) = SegmentReader(root).damaged_spans()
-    assert span["name"] == name and span["start_ns"] <= 777600 and span["end_ns"] >= 777999
+    assert span["name"] == name and span["start_ns"] == 100 and span["end_ns"] == segments.FOREVER  # 自上一条已封记录起；其后还没有记录
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "rest_page", "raw": "先取时刻、后写入", "received_at_ns": 777500})
+        s.append({"kind": "storage_event", "received_at_ns": 888000})
+    (span,) = SegmentReader(root).damaged_spans()
+    assert (span["start_ns"], span["end_ns"] >= 887999) == (100, True)
 
 
 def test_g1_109_01_an_interruption_while_sealing_is_still_adopted(tmp_path):
@@ -810,7 +816,7 @@ def test_g1_109_02_one_large_backlog_counts_as_progress(tmp_path, monkeypatch, s
 
     monkeypatch.setattr(segments, "CHUNK", 1000)
     monkeypatch.setattr(writer, "CHUNK", 1000)
-    monkeypatch.setattr(writer, "SYNC_BYTES", 2000)
+    monkeypatch.setattr(segments, "SYNC_BYTES", 2000)
     root, n = tmp_path / "d", 60
     with queued(root, stop_s=1, flush_interval_s=60) as q:
         with q._more:  # 写盘线程取走之前先全部入队
@@ -831,6 +837,36 @@ def test_g1_109_02_one_large_backlog_counts_as_progress(tmp_path, monkeypatch, s
         p.unlink()
     with contextlib.closing(SegmentStore(root, environment="synthetic")) as s:
         assert s.db.execute("SELECT * FROM raw_segments").fetchall() == listed and len(listed) == 1
+
+
+def test_g1_109_02_a_large_record_over_the_threshold_is_synced_in_parts(tmp_path, monkeypatch):
+    """已有将满一次的未刷数据，再来一条远超阈值的记录。慢盘按实际未刷的字节数耗时：每次刷盘都有上限，全部排空。"""
+    monkeypatch.setattr(segments, "CHUNK", 1000)
+    monkeypatch.setattr(segments, "SYNC_BYTES", 8000)
+    root, held, real = tmp_path / "d", [], segments.sync
+    with queued(root, stop_s=0.8, flush_interval_s=60) as q:
+        store = q._store
+
+        def sync(fd):
+            held.append(store._unsynced)
+            time.sleep(store._unsynced / 20_000)  # 每秒 2 万字节，一次刷完约需 2 秒
+            real(fd)
+
+        monkeypatch.setattr(segments, "sync", sync)
+        with q._more:
+            for i in range(7):
+                q.append({"kind": "note", "raw": "x" * 900, "received_at_ns": i})
+            q.append({"kind": "note", "raw": "y" * 32_000, "received_at_ns": 7})
+        began = time.monotonic()
+    assert time.monotonic() - began > 1.5 and 8000 <= max(held) < 8000 + 1000
+    assert [len(r["raw"]) for r in rows(root)] == [900] * 7 + [32_000]
+    listed = []
+    for _ in range(2):
+        with contextlib.closing(SegmentStore(root, environment="synthetic")) as s:
+            listed.append(s.db.execute("SELECT * FROM raw_segments").fetchall())
+        for p in root.glob("manifest.sqlite3*"):
+            p.unlink()
+    assert listed[0] == listed[1] and len(listed[0]) == 1
 
 
 def test_g1_109_02_one_record_larger_than_a_block_also_counts(tmp_path, monkeypatch):

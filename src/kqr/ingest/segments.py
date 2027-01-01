@@ -18,12 +18,14 @@ import sqlite3
 import stat
 import time
 import uuid
+from bisect import bisect_left
 from pathlib import Path
 
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 
 CHUNK = 2**20  # 一次写出或读回的字节数
+SYNC_BYTES = 8 * 2**20  # 写出这么多即刷盘一次，单条记录之内也一样：一次刷盘的量有上限，慢盘才看得出进展
 FORMAT = "raw-segment/1"  # 已冻结，不兼容的变更须换版本。/0 为早期试验格式，明确拒读
 
 SCHEMA = """
@@ -68,6 +70,7 @@ def read_regular(path: Path) -> bytes:
 PLAIN, PACKED = ".jsonl", ".jsonl.xz"
 ENCODING = "sealed-xz/1"
 PACKED_HEAD = b'{"encoding":"sealed-xz/1"}\n'
+FOREVER = 2**63 - 1
 _DIGEST_TAIL = re.compile(rb'"raw_sha256":"[0-9a-f]{64}"\}\n?\Z')
 _EMPTY_TAIL = b'"raw_sha256":""}\n'
 # 目录里一旦有压缩段就放这一份标记。早期版本不认识压缩段，清单丢失时会把目录当成空的，从零号重新写起；
@@ -417,6 +420,7 @@ class SegmentStore:
         self.failed = self._abandoned = False
         self._failure: Exception | None = None  # 首个写盘错误。其后各路的失败都归因于它
         self._synced = float("-inf")
+        self._unsynced = 0  # 已写出而未刷盘的字节数
         self.progress = 0  # 每写出、读回一块或刷盘、封段一次即加一，停机时据此分辨慢与卡死
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
         try:
@@ -466,8 +470,12 @@ class SegmentStore:
 
         def put():
             for at in range(0, len(data), CHUNK):
-                self._file.write(memoryview(data)[at : at + CHUNK])
+                part = memoryview(data)[at : at + CHUNK]
+                self._file.write(part)
+                self._unsynced += len(part)
                 self.progress += 1
+                if self._unsynced >= SYNC_BYTES:
+                    self._push()
 
         self._guard(put)
         self._tally.add(rows, data)
@@ -508,15 +516,15 @@ class SegmentStore:
         if self._file is None or unless_within_s and time.monotonic() - self._synced < unless_within_s:
             return
 
-        def push():
-            self._file.flush()
-            self._fault("before_fsync")
-            sync(self._file.fileno())
-
-        self._guard(push)
-        self._synced = time.monotonic()
-        self.progress += 1
+        self._guard(self._push)
         self._fault("after_fsync")
+
+    def _push(self) -> None:
+        self._file.flush()
+        self._fault("before_fsync")
+        sync(self._file.fileno())
+        self._synced, self._unsynced = time.monotonic(), 0
+        self.progress += 1
 
     def seal(self, checkpoints: dict | None = None) -> str | None:
         """封段、写清单，最后推进检查点。检查点永远不早于它依赖的数据。"""
@@ -606,7 +614,7 @@ class SegmentStore:
             _fsync_dir(self.root / "open")
 
         self._guard(create)
-        self._count, self._tally = 0, _Tally(header, line)
+        self._count, self._tally, self._unsynced = 0, _Tally(header, line), len(line)
 
     # ---- 封段与恢复 ----
 
@@ -822,6 +830,7 @@ class SegmentReader:
             except (OSError, EOFError, lzma.LZMAError, ValueError, KeyError, TypeError):
                 raise StoreFailed(f"段文件 {name[:12]} 不可读或内容损坏") from None
         self._names = [name for _, name in sorted(found)]
+        self._firsts = sorted(first for first, _ in found)
 
     @property
     def segments(self) -> list[str]:
@@ -840,7 +849,10 @@ class SegmentReader:
         return _read_sealed(self.root, name)
 
     def damaged_spans(self) -> list[dict]:
-        """每个损坏段可能覆盖的时段。起止取自其中仍完好的记录；一条都没有时为空，表示范围未知。
+        """每个损坏段可能覆盖的时段。段内的时刻已不可信（改动可能恰好是收到时刻，且仍是合法的记录），因此由前后仍完好的段划定：
+
+        起点不晚于此前最后一条已封记录的收到时刻，此前没有段的取 0；止点不早于其后首条即时写入的记录之前一刻，其后没有的没有终点。
+        REST 页先取时刻、后写入，读数偏低，不能用来定止点。段内完好的记录若在此之外（例如时钟回拨），再向外放宽。
 
         同一录制实例从同一序号写起的段仍在的，不算缺口：那是接管时由它封出的完整段，受损的只是留作证据的原件。
         """
@@ -849,6 +861,15 @@ class SegmentReader:
             if _origin(p) in self._origins:
                 continue
             rows = [r for x in read_regular(p).split(b"\n") if (r := _parse(x))]
-            times = [t for r in rows for t in (r.get("opened_at_ns"), r.get("received_at_ns")) if t is not None]
-            out.append({"name": p.name, "start_ns": min(times, default=None), "end_ns": max(times, default=None)})
+            times = [t for r in rows if (t := r.get("received_at_ns")) is not None]  # 段头的时刻是写盘时取的，积压时晚于其中的记录
+            at = bisect_left(self._firsts, _origin(p)[1])
+            before = next((t for name in reversed(self._names[:at]) if (t := self._last_time(name)) is not None), 0)
+            after = next((r["received_at_ns"] - 1 for name in self._names[at:] for r in self.segment(name) if r["kind"].startswith("ws_") or r["kind"] == "storage_event"), FOREVER)
+            out.append({"name": p.name, "start_ns": min([before, after, *times]), "end_ns": max([before, after, *times])})
         return out
+
+    def _last_time(self, name: str) -> int | None:
+        last = None
+        for r in self.segment(name):
+            last = last if r.get("received_at_ns") is None else r["received_at_ns"]
+        return last

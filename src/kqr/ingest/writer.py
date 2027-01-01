@@ -15,7 +15,6 @@ from kqr.ingest.segments import CHUNK, SegmentStore, StoreFailed
 
 SEAL = None  # 队列中的封段标记
 TICK_S = 0.25
-SYNC_BYTES = 16 * 2**20  # 写出这么多即刷盘一次，不等间隔：一次刷盘的量有上限，慢盘才看得出进展
 REMIND_S = 600.0
 
 
@@ -34,7 +33,7 @@ class BackgroundStore:
         self.flush_interval_s, self.late_s, self.stall_s, self.limit_bytes, self.spare_bytes, self.stop_s = flush_interval_s, late_s, stall_s, limit_bytes, spare_bytes, stop_s
         self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行, 索引) 或封段标记
         self._unsealed = 0  # 上次要求封段之后入队的条数
-        self._bytes = 0  # 尚未写入文件的字节数，含正在写的一批；已写入而未刷盘的不在内，至多约 SYNC_BYTES
+        self._bytes = 0  # 尚未写入文件的字节数，含正在写的一批；已写入而未刷盘的不在内，至多约 segments.SYNC_BYTES
         self._oldest: float | None = None  # 已取走而未落盘的最早一条的入队时刻
         self._oldest_ns: int | None = None  # 已取走而未落盘的各条中最早的收到时刻；与入队先后无关
         self._more = threading.Condition()
@@ -167,7 +166,7 @@ class BackgroundStore:
 
     def _work(self) -> None:
         try:
-            synced, unsynced = float("-inf"), 0
+            synced = float("-inf")
             while True:
                 with self._more:
                     while not self._queue and not self._closing:
@@ -189,17 +188,16 @@ class BackgroundStore:
                     last = self._closing and not self._queue
                 if batch:
                     self._store.write([(seq, line, at, index) for _, at, seq, line, index in batch])
-                    unsynced += size
                 with self._more:
                     self._bytes -= size
                     self._more.notify_all()
                 if sealing:
                     self._store.seal()
-                elif last or unsynced >= SYNC_BYTES or time.monotonic() - synced >= self.flush_interval_s:
+                elif last or time.monotonic() - synced >= self.flush_interval_s:
                     self._store.flush()
                 else:
                     continue
-                synced, unsynced = time.monotonic(), 0
+                synced = time.monotonic()
                 with self._more:
                     self._oldest = self._oldest_ns = None
                 if last:

@@ -87,7 +87,7 @@ def exchange(ports, go, frames: int, rate: float, pem: str, missing: int | None)
 
 
 def measure(frames: int, *, rate: float = 0, timeout_s: float = 600, missing: int | None = None) -> dict:
-    """任何一步失败或超过 timeout_s 都报错，不一直等。"""
+    """接收阶段超过 timeout_s，或任何一步失败，都报错，不一直等。其后的排空、清理与读回不另设期限。"""
     context = multiprocessing.get_context("spawn")
     ports, go = context.Queue(), context.Event()
     limit = time.monotonic() + timeout_s
@@ -122,6 +122,7 @@ def measure(frames: int, *, rate: float = 0, timeout_s: float = 600, missing: in
             await asyncio.gather(task, return_exceptions=True)
 
     with tempfile.TemporaryDirectory() as d:
+        trusted = os.environ.get("SSL_CERT_FILE")
         os.environ["SSL_CERT_FILE"] = pem = str(certificate(Path(d)))
         peer = context.Process(target=exchange, args=(ports, go, frames, rate, pem, missing), daemon=True)
         peer.start()
@@ -134,7 +135,10 @@ def measure(frames: int, *, rate: float = 0, timeout_s: float = 600, missing: in
             delays, segments = check(root, frames)
         finally:
             go.set()
-            del os.environ["SSL_CERT_FILE"]
+            if trusted is None:
+                del os.environ["SSL_CERT_FILE"]
+            else:
+                os.environ["SSL_CERT_FILE"] = trusted
             peer.terminate()
             peer.join()
     at = lambda q: delays[min(len(delays) - 1, int(q * len(delays)))]  # noqa: E731
@@ -170,6 +174,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="测量录制端的吞吐与延迟")
     p.add_argument("--frames", type=int, default=60_000)
     p.add_argument("--rate", type=float, default=0, help="每秒推送帧数，0 为尽快")
-    p.add_argument("--timeout", type=float, default=600, help="最多等多少秒")
+    p.add_argument("--timeout", type=float, default=600, help="接收阶段最多等多少秒")
     a = p.parse_args()
     print(json.dumps(measure(a.frames, rate=a.rate, timeout_s=a.timeout)))
