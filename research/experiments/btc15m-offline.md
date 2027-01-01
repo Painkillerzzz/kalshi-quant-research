@@ -30,7 +30,7 @@ PYTHONPATH=src python -m kqr.samples.btc15m build --out /tmp/btc15m --days 14
 PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tmp/btc15m-compare
 ```
 
-约 3 分钟。`predictions_sha256` 为 `185c04a902776aa2ee4e7724da05dd59c8b9f42378dc0f6efd4d482863d883d1`。
+约 3 分钟。`predictions_sha256` 为 `13efaf26332a8a3056f5cdb23dddcf8eb440059781eafabd0f06064948bf1d26`。
 
 ### 覆盖
 
@@ -95,6 +95,6 @@ PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tm
 
 1. [数据说明](../../docs/btc15m-dataset.md) 的“启动正式样本的最小条件”全部满足。待核准的规则映射只能用于探索，不得进入正式样本。
 2. 盘口逐次认证（#125、#136）已合入，逐笔统计与它的联调用例在 `tests/test_btc15m_bookstore.py`（合成帧），仍须在真实录制上核对；盘口来源核实与预测全集逐时刻核对合入。
-3. 波动率窗口统一：实验设计写的是 300、900、3600 秒，样本切片只带 600 步指数序列。须在登记前定下，不看结果。
+3. 波动率与历史窗口已统一到切片的 600 步指数之内，见[实验设计](btc15m.md)的参数网格；登记时照此冻结。
 4. 门槛、数量、延迟与费用改为事先登记的真实值，不进公开仓库。
 5. 足够多的日块。4 天的区间已宽到没有结论。
