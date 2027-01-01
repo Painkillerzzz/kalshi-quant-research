@@ -48,13 +48,22 @@ def test_a_complete_set_is_actually_checked(tmp_path):
     assert r.returncode == 7 and "reached" in r.stdout
 
 
-@pytest.mark.parametrize("content", ["", "def check_a(): pass\n", "def test_a(): pass\n"], ids=["空文件", "不可收集", "正常"])
-def test_an_unregistered_file_fails_before_installing(tmp_path, content):
-    """G0-CI-154-02：空的或收集不到的新文件不会出现在报告里，只能比对文件名。"""
+UNKNOWN = {"空文件": ("new", ""), "不可收集": ("new", "def check_a(): pass\n"), "正常": ("new", "def test_a(): pass\n"), "两组名相连": (" ".join(NAMES[:2]), ""), "名字含空白": (f"{NAMES[0]} ", "")}
+
+
+@pytest.mark.parametrize("case", UNKNOWN)
+def test_an_unregistered_file_fails_before_installing(tmp_path, case):
+    """G0-CI-154-02、171-01：空的或收集不到的新文件不会出现在报告里，只能逐个比对文件名。"""
+    name, content = UNKNOWN[case]
     (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_learn_new.py").write_text(content)
+    (tmp_path / "tests" / f"test_learn_{name}.py").write_text(content)
     r = run(tmp_path, PARTS)
-    assert r.returncode == 1 and "未登记" in r.stderr and "test_learn_new.py" in r.stderr and "reached" not in r.stdout
+    assert r.returncode == 1 and f"未登记的模型用例文件: tests/test_learn_{name}.py，" in r.stderr and "reached" not in r.stdout
+
+
+def test_no_variable_touches_a_non_ascii_character():
+    """bash 3.2（macOS 自带）会把中文首字节并入 $名字，提示变成乱码，set -u 下还会中途退出。"""
+    assert not re.findall(r"\$\w+[^\x00-\x7f]", SCRIPT.read_text(), re.A)
 
 
 def test_the_list_may_be_reordered_and_extended(tmp_path):
