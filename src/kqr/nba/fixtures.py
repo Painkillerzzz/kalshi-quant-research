@@ -11,11 +11,11 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
-from kqr.core.canonical import fixed, loads, utc_ns
+from kqr.core.canonical import digest, fixed, loads, sha256, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable
 from kqr.nba.rules import Approval, GameRule, RuleInvalid, approved, fingerprint
 
@@ -116,6 +116,33 @@ class Game:
 
 
 @dataclass(frozen=True)
+class FixturePage:
+    """一张含本场赛程的页。摘要取自原文，与收到的先后无关。"""
+
+    ref: str
+    sha256: str
+    rows: int  # 整页的里程碑条数
+    more: bool  # 页尾还有游标，即本页不全
+    versions: tuple[int, ...]  # 本页给出的各版来源更新时刻
+
+
+@dataclass(frozen=True)
+class FixtureVersion:
+    """决策时已知的一版赛程，供事后核对有没有漏页、迟到或矛盾。"""
+
+    updated_ns: int
+    selected: bool  # 来源最新的一版，入样判断依据它
+    conflict: bool  # 同一版出现过不同内容
+    late: bool  # 首次收到时已经见过更新的版本
+    paged: bool  # 有页面带着未取完的游标
+    contents: tuple[str, ...]  # 各种内容的摘要，已排序
+    first_seen_ns: int
+    last_seen_ns: int
+    pages: int
+    pages_sha256: str  # 全部页面的标识与摘要，与次序无关。逐页清单见 NbaCatalog.fixture_pages
+
+
+@dataclass(frozen=True)
 class Entry:
     """game 与 reason 恰有其一。"""
 
@@ -123,6 +150,7 @@ class Entry:
     game: Game | None
     reason: str | None
     evidence_ids: tuple[str, ...] = ()
+    fixture_versions: tuple[FixtureVersion, ...] = ()  # 决策时已知的全部版本，先旧后新，不论入样与否
 
 
 def event_day(event: str) -> date | None:
@@ -142,7 +170,7 @@ class NbaCatalog:
 
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
-        facts, self._starts, self._events = [], {}, {}
+        facts, self._starts, self._events, self._pages = [], {}, {}, {}
         self.event_of: dict[str, str] = {}  # 市场 → 比赛，取自目录页的字段，不拆解市场代码
         said: dict[tuple, set[Fixture]] = {}
         sources, self._terms, terms_url, documents = None, [], None, {}
@@ -163,7 +191,11 @@ class NbaCatalog:
                     self._terms.append((at, documents.get(terms_url)))
                 elif path == "/milestones" and "related_event_ticker" in params:
                     event = params["related_event_ticker"]
-                    for updated, versions in _fixtures(body, event).items():
+                    given = _fixtures(body, event)
+                    if given:
+                        page = FixturePage(ref, sha256(rec["raw"]), len(body["milestones"]), bool(body["cursor"]), tuple(sorted(given)))
+                        self._pages.setdefault(event, []).append((at, page, {u: {digest(asdict(f)) for f in found} for u, found in given.items()}))
+                    for updated, versions in given.items():
                         # 来源同一版给出两种内容，谁对谁错无从判断。此后重送其中任何一种都不能了结，只有更新的版本才恢复
                         known = said.setdefault((event, updated), set())
                         known |= versions
@@ -202,11 +234,31 @@ class NbaCatalog:
                 out.append((at, start, ref))
         return tuple(out)
 
+    def fixture_pages(self, event: str, decision_time_ns: int) -> tuple[FixturePage, ...]:
+        """当时已收到的全部赛程页，按标识排列。"""
+        return tuple(sorted((p for at, p, _ in self._pages.get(event, ()) if at <= decision_time_ns), key=lambda p: (p.ref, p.sha256)))
+
+    def fixture_versions(self, event: str, decision_time_ns: int) -> tuple[FixtureVersion, ...]:
+        groups: dict[int, list] = {}
+        for at, page, contents in self._pages.get(event, ()):
+            if at <= decision_time_ns:
+                for updated, found in contents.items():
+                    groups.setdefault(updated, []).append((at, page, found))
+        first = {u: min(at for at, *_ in rows) for u, rows in groups.items()}
+        out = []
+        for u, rows in sorted(groups.items()):
+            contents = tuple(sorted({c for *_, found in rows for c in found}))
+            out.append(FixtureVersion(
+                u, u == max(groups), len(contents) > 1, any(v > u and at < first[u] for v, at in first.items()), any(p.more for _, p, _ in rows), contents, first[u], max(at for at, *_ in rows),
+                len(rows), digest(sorted([p.ref, p.sha256] for _, p, _ in rows)),
+            ))  # fmt: skip
+        return tuple(out)
+
     def entry(self, event: str, decision_time_ns: int, policy: EntryPolicy) -> Entry:
-        t, evidence = decision_time_ns, []
+        t, evidence, versions = decision_time_ns, [], self.fixture_versions(event, decision_time_ns)
 
         def no(reason: str) -> Entry:
-            return Entry(event, None, reason, tuple(evidence))
+            return Entry(event, None, reason, tuple(evidence), versions)
 
         listed = self.facts.as_of((self.environment, "listing", event), t, max_age_ns=policy.max_listing_age_ns)
         evidence += [listed.evidence_id] if listed.evidence_id else []
@@ -250,7 +302,7 @@ class NbaCatalog:
         return Entry(event, Game(
             event, fixture.fixture_id, away.team_id, home.team_id, away.ticker, home.ticker, away.exchange_index, fixture.start_ns, original,
             eastern_day(fixture.start_ns).isoformat(), fixture.season_type, len(starts) - 1, rule, tuple(dict.fromkeys(evidence)),
-        ), None, tuple(dict.fromkeys(evidence)))  # fmt: skip
+        ), None, tuple(dict.fromkeys(evidence)), versions)  # fmt: skip
 
 
 def _text(row: dict, name: str) -> str:

@@ -238,6 +238,8 @@ def test_快照写出再读回_候选不变且改动即拒绝():
 def test_未批准的规则全部不可用():
     x = build(s.pages().rows, ENV, s.START, execution=s.EXECUTION, approvals=())
     assert {g["reason"] for g in x["games"]} == {"needs_mapping"}
+    for made in (x, slate()):  # 入样与否都带着赛程版本，供核对漏页与迟到
+        assert [[(v["selected"], v["conflict"], v["pages"]) for v in g["fixture_versions"]] for g in made["games"]] == [[(True, False, 2)]] * 3
 
 
 CONFIG = {"combine": {**vars(s.CONFIG), "budget_e6": None}, "step_e2": 100, "precision_e6": 100, "cash_e6": {}}
