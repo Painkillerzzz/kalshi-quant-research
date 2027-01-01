@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from kqr.core.canonical import digest, fixed
 from kqr.standard.continuity import Continuity, _frame_key, judge_frames, ordered, whole
-from kqr.standard.quality import _overlay, _replay, _same_subscription, _survey
+from kqr.standard.quality import _overlay, _replay, _same_subscription, _survey, interruptions, timely
 from kqr.standard.trades import _from_record, merge_trades
 
 Row = tuple[str, dict]  # (表名, 行)
@@ -200,15 +200,25 @@ def book_rows(source) -> Iterator[Row]:
 
 
 def certified_rows(source, verdicts) -> Iterator[Row]:
-    """每一路自己的事后有效区间，规则与质量报告相同。一路有效不能为另一路的簿担保，因此不合并。"""
+    """每一路自己的事后区间，不合并：一路有效不能为另一路的簿担保。
+
+    depth_intervals：序号连续、没有被推翻，因此交易所当时的深度可知，供交易所线。
+    certified_intervals：再扣除本机没有及时收到的时段，规则与质量报告相同，供认证。
+    """
     windows, last, open_window = [], -1, None
-    for rec in source():
-        last = rec["received_at_ns"]
-        if rec["raw_ref"].startswith("damaged:"):
-            open_window = open_window or (rec["raw_ref"], last)
-        elif open_window:
-            windows.append((*open_window, last))
-            open_window = None
+
+    def watched():
+        nonlocal last, open_window
+        for rec in source():
+            last = rec["received_at_ns"]
+            if rec["raw_ref"].startswith("damaged:"):
+                open_window = open_window or (rec["raw_ref"], last)
+            elif open_window:
+                windows.append((*open_window, last))
+                open_window = None
+            yield rec
+
+    halts = interruptions(watched())
     end = last + 1
     if open_window:
         windows.append((*open_window, end))
@@ -220,11 +230,12 @@ def certified_rows(source, verdicts) -> Iterator[Row]:
         for s in lane.state.finish(end):
             if s["start_ns"] < s["end_ns"]:
                 by_market.setdefault(s["market"], []).append(s)
-        for market, spans in sorted(by_market.items()):
-            for ref, a, b in windows:
-                spans = _overlay(spans, a, b, lambda s, r=ref: {} if s["state"] == "not_open" else {"state": "gap", "cause": "damaged_segment", "evidence_ref": r})
-            for s in spans:
-                yield "certified_intervals", {**s, "lane": lane_name(*key)}
+        for market, depth in sorted(by_market.items()):
+            for table, spans in (("depth_intervals", depth), ("certified_intervals", timely(depth, market, lane.state, halts))):
+                for ref, a, b in windows:
+                    spans = _overlay(spans, a, b, lambda s, r=ref: {} if s["state"] == "not_open" else {"state": "gap", "cause": "damaged_segment", "evidence_ref": r})
+                for s in spans:
+                    yield table, {**s, "lane": lane_name(*key)}
 
 
 def _withdrawals(source, conflicts: set) -> dict[str, int]:

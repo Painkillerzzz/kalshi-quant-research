@@ -3,7 +3,7 @@
 from bisect import bisect_left
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import HOUR_NS, LATE_NS, Continuity, FrameVerdicts, judge_frames, ordered
+from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, judge_frames, ordered
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -85,11 +85,22 @@ def _stale(spans: list[dict], late: list[list], cause: str) -> list[dict]:
     return out
 
 
-def interruptions(others, end: int) -> list[tuple]:
+def timely(spans: list[dict], market: str, c: Continuity, halts: list[tuple]) -> list[dict]:
+    """一路中一个市场的区间，扣除没有及时收到的时段。质量报告与盘口库的认证共用，须在 finish 之后调用。
+
+    扣除前后的差别只在本机何时收到：序号连续的部分，交易所当时的深度仍然可知。
+    """
+    spans = _stale(_stale(spans, c.paused, "receive_paused"), c.markets[market].late, "received_late")
+    for cause, a, b, ref in halts:
+        spans = _overlay(spans, a, b, lambda s, x={"state": "gap", "cause": cause, "evidence_ref": ref}: x if s["state"] == "valid" else {})
+    return spans
+
+
+def interruptions(others) -> list[tuple]:
     """录制进程自己记下的接收循环停顿，与没有结束的写盘积压：(原因, 起, 止, 证据)。对同一进程的各路都成立。
 
     停顿不超过迟到门槛的不算。积压最终追上的，收到时刻仍然准确；没有等到结束的，说明进程在积压中中断，
-    自最早一条未落盘的记录起，到下一个录制进程开始写入为止，其后各路本来就要等新快照。
+    自最早一条未落盘的记录起，到下一个录制进程开始写入为止，其后各路本来就要等新快照；没有下一个的，没有终点。
     """
     out, pending = [], {}  # 录制实例 → (起, 证据)
 
@@ -99,21 +110,21 @@ def interruptions(others, end: int) -> list[tuple]:
 
     for r in others:
         at = r.get("received_at_ns")
-        if at is None:
-            continue
         instance = r.get("recorder_instance_id")
+        if at is None or instance is None:
+            continue
         unfinished(at, instance)
         if r["kind"] != "storage_event":
             continue
         if r["event"] == "receive_stalled":
-            if r["lasted_ms"] * 10**6 >= LATE_NS:
+            if r["lasted_ms"] >= LATE_MS:
                 out.append(("receive_stalled", at - r["lasted_ms"] * 10**6 - 250 * 10**6, at, r["raw_ref"]))  # 按节拍测得，至多少计 0.25 秒
         elif r["event"] == "write_backlog":
             if r["state"] == "started":
                 pending[instance] = at - r["late_ms"] * 10**6, r["raw_ref"]
             else:
                 pending.pop(instance, None)
-    unfinished(end)
+    unfinished(FOREVER)
     return [x for x in out if x[1] < x[2]]
 
 
@@ -129,7 +140,7 @@ def _percentiles(seen: dict) -> dict:
             if count * 100 >= total * q:
                 out[f"p{q}_ms"] = ms
                 break
-    return out | {"over_5s": sum(n for ms, n in timed if ms * 10**6 > LATE_NS)}
+    return out | {"over_5s": sum(n for ms, n in timed if ms > LATE_MS)}
 
 
 def _same_subscription(a: dict, b: dict) -> bool:
@@ -254,6 +265,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
     spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks((others or source)()).items()}
     outcomes, closes, resumed = {}, [], []
+    halts = interruptions((others or source)())
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection = {c["connection"]: c for c in connections}
     for lane in scan.replay(connections, layers, spots, verdicts, start, end) if scan else _replay(source, connections, layers, spots, verdicts, start, end):
@@ -266,24 +278,23 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
         # 这是对区间的解释而不是计数：只要解释到本时段就列出，获知时刻可能晚于 end
         resumed += [x for x in c.resumptions if x["market"] in layers and x["valid_from_ns"] < end and x["known_at_ns"] >= start]
         for m in wanted:
+            # 抽检先逐路排除不可用的时段，再在各路之间选用
+            unusable = [(a, b) for _, a, b, *_ in (*windows, *halts)] + [(a, b) for a, b, _ in (*c.paused, *c.markets[m].late)] if m in spots else []
             for s in spots.get(m, []):  # 任一路独立可信的结论即可采用
-                outcome = probe.verdict(s, m, c, [w[1:] for w in windows])
+                outcome = probe.verdict(s, m, c, unusable)
                 outcomes[s["ref"]] = min(outcomes.get(s["ref"], outcome), outcome, key=lambda o: ("agreed", "differed", "incomparable").index(o[0]))
         for m in wanted:
             for k in checks[m]:
                 checks[m][k] += c.checks[m][k]
         for m in wanted:
-            layers[m].append(_stale(_stale(spans[m], c.paused, "receive_paused"), c.markets[m].late, "received_late"))
+            layers[m].append(timely(spans[m], m, c, halts))
             delays[m] += [{"subscription_id": lane.name, "hour_ns": h, **_percentiles(seen)} for h, seen in c.markets[m].delays.items()]
         if stops := [(max(a, start), min(b, end)) for a, b, _ in c.paused if a < end and b > start]:
             pauses.append({"subscription_id": lane.name, "markets": wanted, "pauses": len(stops), "paused_ns": sum(b - a for a, b in stops), "longest_ns": max(b - a for a, b in stops)})
 
-    halts = interruptions((others or source)(), end)
     result, totals = {}, dict.fromkeys(STATES, 0)
     for m, opened in sorted(plan["markets"].items()):
         spans = _best(layers[m], start, end) if layers[m] else [_span(start, end, "gap", "never_subscribed", "plan")]
-        for cause, a, b, ref in halts:
-            spans = _overlay(spans, a, b, lambda s, c=cause, r=ref: {"state": "gap", "cause": c, "evidence_ref": r} if s["state"] == "valid" else {})
         for name, a, b in windows:
             spans = _overlay(spans, a, b, lambda s, n=name: {} if s["state"] == "not_open" else {"state": "gap", "cause": "damaged_segment", "evidence_ref": f"damaged:{n}"})
         for a, b in plan.get("maintenance", []):

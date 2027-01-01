@@ -1375,3 +1375,99 @@ def test_a_market_missed_while_the_directory_was_skipped_stays_in_the_denominato
     tape.late(40, 2, 39.9)
     r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]], "SYN-NEW": [[10 * 10**9, 40 * 10**9]]}})
     assert r["markets"]["SYN-NEW"]["lost_ns"] == {"never_subscribed": 30 * 10**9} and r["total"]["expected_ns"] == 70 * 10**9
+
+
+@pytest.mark.parametrize("extra_ns,over", [(0, 0), (1, 1), (10**6, 1)])
+def test_g1_write_11_the_gap_and_the_count_use_one_criterion(extra_ns, over):
+    tape = begun()
+    rec = tape.late(20, 2, 15)
+    rec["received_at_ns"] = 20 * 10**9 + extra_ns
+    tape.late(30, 3, 29.9)
+    spans, m = timely(tape, 30)
+    assert m["receive_delay"][0]["over_5s"] == over == [c for *_, c in spans].count("received_late")
+    assert m["receive_delay"][0]["max_ms"] == 5000 + over
+
+
+def test_deltas_received_while_waiting_for_a_snapshot_count_and_still_expose_lateness():
+    """断号后等快照时收到的增量也计入负载；它若晚到，断号之前那段同样不是当时可见。"""
+    tape = begun()
+    tape.late(15, 2, 14.9)
+    tape.late(20, 4, 12)
+    tape.snap(30, 5, "SYN-M1")
+    spans, m = timely(tape, 30)
+    assert spans[:2] == [(0, 12, None), (12, 15, "received_late")] and m["receive_delay"][0]["deltas"] == 2
+
+
+def rest_check(tape, at, asked, levels):
+    rec = tape.add(at, "rest_page", None, path="/markets/SYN-M1/orderbook", params={}, requested_at_ns=int(asked * 10**9), raw=json.dumps({"orderbook_fp": {"yes_dollars": levels, "no_dollars": []}}), raw_sha256="0" * 64)
+    rec["source"] = "kalshi_rest"
+
+
+def late_lane(tape):
+    tape.late(20, 2, 12)
+
+
+def paused_lane(tape):
+    paused(tape, 12, "started")
+    paused(tape, 20, "ended")
+
+
+def stalled(tape):
+    tape.note(20, "receive_stalled", lasted_ms=7750)
+
+
+def backlogged(tape):
+    tape.note(20, "write_backlog", state="started", late_ms=8000)
+
+
+@pytest.mark.parametrize("fault,lane_only", [(late_lane, True), (paused_lane, True), (stalled, False), (backlogged, False)])
+@pytest.mark.parametrize("asked,at,usable", [(15, 15.1, False), (8, 9.9, True), (8, 10.5, False)])
+def test_g1_write_10_a_spot_check_never_relies_on_a_late_lane(fault, lane_only, asked, at, usable):
+    """12 至 20 秒没有及时收到。容差窗碰到这段即不下结论；另一路及时的，只采用另一路的结论。"""
+    tape = begun()
+    fault(tape)
+    tape.late(40, 3 if fault is late_lane else 2, 39.9)
+    other = begun("c2", lane="y")
+    other.late(40, 2, 39.9, "c2")
+    rest_check(tape, at, asked, [["0.4000", "10.00"]])
+    tape.rows = resequenced(tape.rows)
+    _, m = timely(tape, 40)
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(usable), "differed": 0, "incomparable": int(not usable)}
+    tape.rows = resequenced(tape.rows + other.rows)
+    _, m = timely(tape, 40)
+    good = usable or lane_only
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(good), "differed": 0, "incomparable": int(not good)}
+
+
+def resequenced(rows):
+    rows = sorted(rows, key=lambda r: r["received_at_ns"])
+    return [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+
+
+def test_g1_write_10_the_timely_lane_decides_even_when_it_differs():
+    tape = begun()
+    late_lane(tape)
+    other = begun("c2", lane="y")
+    other.late(12.1, 2, 12, "c2")
+    for t, seq, lane, conn in ((30, 3, tape, "c1"), (30, 3, other, "c2")):
+        lane.late(t, seq, 29.9, conn)
+    rest_check(tape, 15.1, 15, [["0.4000", "10.00"]])  # 与晚到那一路此刻仍未变化的簿相同，与及时那一路不同
+    tape.rows = resequenced(tape.rows + other.rows)
+    _, m = timely(tape, 30)
+    assert m["snapshot_checks"]["rest"] == {"agreed": 0, "differed": 1, "incomparable": 0}
+
+
+@pytest.mark.parametrize("edge", ["before", "after"])
+def test_g1_write_10_the_window_looks_past_the_edges_of_the_report(edge):
+    """容差窗越出报告时段的部分同样要可信：停读恰在报告开始前结束，或恰在报告结束后开始。"""
+    tape = begun()
+    if edge == "before":
+        paused(tape, 5, "started")
+        paused(tape, 9.5, "ended")
+        rest_check(tape, 10.2, 10.1, [["0.4000", "10.00"]])
+    else:
+        rest_check(tape, 29.9, 29.8, [["0.4000", "10.00"]])
+        paused(tape, 30.5, "started")
+    tape.snap(40, 2, "SYN-M1")
+    _, m = timely(tape, 30, start=10)
+    assert m["snapshot_checks"]["rest"]["incomparable"] == 1

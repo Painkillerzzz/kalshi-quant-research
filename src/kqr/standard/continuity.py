@@ -15,7 +15,8 @@ BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
 CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅上占用序号的控制消息：命令成功、命令出错、退订
 SEEN_LIMIT = 200_000
 HOUR_NS = 3600 * 10**9
-LATE_NS = 5 * 10**9  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见
+LATE_MS = 5_000  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见。晚到毫秒数向上取整，判据与统计用同一个数
+FOREVER = 2**63 - 1  # 没有终点的时段，由使用方裁到区间末尾
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
 
 
@@ -38,7 +39,7 @@ def whole(x) -> bool:
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
-    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}
+    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}，含等待快照时收到的
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
@@ -169,7 +170,7 @@ class Continuity:
     def finish(self, end_ns: int) -> list[dict]:
         """产出互斥且完备的区间。最后一个连续帧之后没有证据，记为缺口。"""
         out = []
-        self._resumed(end_ns)
+        self._resumed(FOREVER)
         for name, m in self.markets.items():
             if m.emptied:  # 始终没有说明：上一份快照至清空之间同样无法证实
                 m.revoke(m.emptied.since, m.emptied.at, "empty_unexplained", m.emptied.ref)
@@ -320,6 +321,8 @@ class Continuity:
         m = self.markets.get(name)
         if m is None:
             return self._isolate(rec, "unplanned_market")
+        if kind == "orderbook_delta":
+            self._delayed(m, rec, body.get("ts_ms"))
         if m.closed:
             return
         try:
@@ -338,7 +341,6 @@ class Continuity:
                 m.uncertain = False  # 仍有深度，说明市场未关闭
                 m.enter(self.good_ns, "valid", None, rec["raw_ref"])
             elif m.book is not None:
-                self._delayed(m, rec, body.get("ts_ms"))
                 key, change = level(body["side"], body["price_dollars"], body["delta_fp"])
                 left = m.book.get(key, 0) + change
                 if left < 0:
@@ -366,11 +368,11 @@ class Continuity:
         if self.end_ns is None:
             return
         at = rec["received_at_ns"]
+        ms = -(-at // 10**6) - ts_ms if whole(ts_ms) else None
         if self._counted(rec):
-            ms = at // 10**6 - ts_ms if whole(ts_ms) else None
             seen = m.delays.setdefault(at // HOUR_NS * HOUR_NS, {})
             seen[ms] = seen.get(ms, 0) + 1
-        if whole(ts_ms) and at - ts_ms * 10**6 > LATE_NS:
+        if ms is not None and ms > LATE_MS:
             start, ref = max(ts_ms * 10**6, self.opened_ns), rec["raw_ref"]
             while m.late and start <= m.late[-1][1]:  # 收到时刻递增，因此只会与末尾几段相接
                 a, _, ref = m.late.pop()

@@ -23,6 +23,7 @@ from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events, by_stream, exchange_line
 from kqr.standard.continuity import judge_frames, ordered
+from kqr.standard.quality import quality_report
 from kqr.standard.trades import merge_trades
 
 M1, M2 = "SYN-M1", "SYN-M2"
@@ -1064,3 +1065,108 @@ def test_store_of_the_previous_version_must_be_rebuilt(tmp_path, missing):
     (tmp_path / "o" / "manifest.json").write_text(json.dumps(old | {"books_sha256": digest(old)}))
     with pytest.raises(StoreInvalid, match="重建"):
         BookStore(tmp_path / "o")
+
+
+# ---- 收到不及时的时段：认证、选路、交易所线与策略各如何对待（G1-WRITE-03）----
+
+
+def note(t, at, event, **x):
+    rec = t.add(at, "storage_event", None, event=event, recorder_instance_id="r1", **x)
+    rec["source"] = "recorder"
+
+
+def faulty(fault, conn="c1", sub="a", t=None):
+    """0 秒建簿，12 至 20 秒没有及时收到，30 秒起连续。"""
+    t = t or Books()
+    t.open(0, conn, markets=(M1,), sub=sub)
+    t.snap(0, 1, conn=conn)
+    seq = 2
+    if fault == "received_late":
+        t.delta(20, 2, conn=conn, ts_ms=12_000)
+        seq = 3
+    elif fault == "receive_paused":
+        t.add(12, "ws_event", conn, event="receive_paused", state="started")
+        t.add(20, "ws_event", conn, event="receive_paused", state="ended")
+    elif fault == "receive_stalled":
+        note(t, 20, "receive_stalled", lasted_ms=7750)
+    elif fault == "write_backlog_open":
+        note(t, 20, "write_backlog", state="started", late_ms=8000)
+    t.delta(30, seq, conn=conn)
+    t.delta(40, seq + 1, conn=conn)
+    return t
+
+
+def in_order(t):
+    rows = sorted(t.rows, key=lambda r: r["received_at_ns"])
+    return [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+
+
+def reported(rows, end, markets=(M1,)):
+    return quality_report(rows, {"start_ns": 0, "end_ns": end * S, "markets": {m: [[0, end * S]] for m in markets}})["markets"]
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused", "receive_stalled", "write_backlog_open"])
+def test_g1_write_03_certificates_refuse_what_the_report_refuses(store, fault):
+    rows = in_order(faulty(fault))
+    s = store(None, rows=rows)
+    gap = ("invalid_book", fault)
+    assert s.certified_as_of(M1, 11 * S).ok and why(s.certified_as_of(M1, 15 * S)) == gap
+    for at, ok in ((12 * S - 1, True), (12 * S, False), (20 * S - 1, False), (20 * S + TIES, fault != "write_backlog_open"), (35 * S, fault != "write_backlog_open")):
+        assert s.certified_as_of(M1, at).ok is ok
+    spans = [(x["start_ns"], x["state"], x["cause"]) for x in reported(rows, 40)[M1]["intervals"]]
+    assert spans == [(0, "valid", None), (12 * S, "gap", fault)] + ([] if fault == "write_backlog_open" else [(20 * S, "valid", None)])
+    # 策略当时并不知道，照常看到过时的簿；交易所当时的深度仍然可知，晚到的变化按来源时间入线、按收到时刻得知
+    assert ask(s, 15).value.bids == ((4000, 1000),)
+    line = path(s)
+    assert not [x for x in line if isinstance(x[0], str) and x[0] != "unproven_tail"]
+    if fault == "received_late":
+        assert line[1] == (((4000, 1100),), 12 * S, 20 * S)
+
+
+@pytest.mark.parametrize("fault", ["received_late", "receive_paused"])
+def test_g1_write_03_certificates_fall_back_to_the_timely_lane(store, fault):
+    t = faulty(fault)
+    faulty(None, "c2", "b", t)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    lanes = {at: s.certified_as_of(M1, at * S).value.lane[0] for at in (11, 15, 25)}
+    assert lanes == {11: "a", 15: "b", 25: "a"} and ask(s, 15).value.lane[0] == "a"
+    assert {x["state"] for x in reported(rows, 40)[M1]["intervals"]} == {"valid"}
+
+
+def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
+    """随机的两路记录：任一时刻报告认为有效，当且仅当有一路的认证有效。"""
+    rng = random.Random(7)
+    seen = Counter()
+    for _ in range(12):
+        t = Books()
+        for conn, sub in (("c1", "a"), ("c2", "b")):
+            t.open(0, conn, markets=(M1,), sub=sub)
+            t.snap(0, 1, conn=conn)
+            at, seq = 0.0, 1
+            while at < 60:
+                at += rng.uniform(0.5, 6)
+                kind = rng.random()
+                if kind < 0.15:
+                    t.add(at, "ws_event", conn, event="receive_paused", state="started")
+                    at += rng.uniform(0.1, 8)
+                    t.add(at, "ws_event", conn, event="receive_paused", state="ended")
+                elif kind < 0.2:
+                    at += 9
+                    note(t, at, "receive_stalled", lasted_ms=rng.choice((3000, 7000)))
+                else:
+                    seq += 2 if kind < 0.27 else 1
+                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 7))) * 1000))
+                    if kind < 0.27:
+                        seq += 1
+                        t.snap(at + 0.2, seq, conn=conn)
+        rows = in_order(t)
+        s, spans = store(None, rows=rows), reported(rows, 60)[M1]["intervals"]
+        certified = [r for r in s.table("certified_intervals")]
+        for x in spans:
+            for at in {x["start_ns"] + 2000, (x["start_ns"] + x["end_ns"]) // 2}:
+                if x["start_ns"] + 2000 <= at < x["end_ns"] - 2000:
+                    own = {r["state"] for r in certified if r["start_ns"] <= at < r["end_ns"]}
+                    assert (x["state"] == "valid") == ("valid" in own), (at, x, own)
+                    seen[x["cause"]] += 1
+    assert {"received_late", "receive_paused", "receive_stalled", None} <= set(seen)
