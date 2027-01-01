@@ -236,6 +236,85 @@ def test_debate_statistics():
     assert (d.spread_before, d.spread_after) == (pytest.approx(0.6), pytest.approx(0.2))
 
 
+def debated(first, last, *yes):
+    """一个样本上三位成员首轮与末轮的 P(YES)，文本为放弃。"""
+    give = lambda p: {"abstain": p} if isinstance(p, str) else p  # noqa: E731
+    who = {k: Scripted(give(x), give(y)) for k, x, y in zip("abc", first, last, strict=True)}
+    d = go(samples=SAMPLES[:1], who=who, labels={"s0": label(SAMPLES[0], *yes)})[1].debates["trio"]
+    return d.changed_votes, d.to_correct, d.to_wrong, d.converged_wrong, d.gained_votes, d.lost_votes
+
+
+@pytest.mark.parametrize("first, last, yes, expected", [
+    ((0.5, 0.9, 0.9), (0.6, 0.9, 0.9), ["A"], (0, 0, 0, 0, 1, 0)),  # 平票变为正确的票，不是改对
+    ((0.6, 0.9, 0.9), (0.5, 0.9, 0.9), ["A"], (0, 0, 0, 0, 0, 1)),  # 反向也不是改错
+    ((0.5, 0.1, 0.1), (0.1, 0.1, 0.1), ["A"], (0, 0, 0, 0, 1, 0)),  # 原本没有两个不同的选项，不是由分歧收敛到错误
+    ((0.9, 0.1, 0.1), (0.1, 0.1, 0.1), ["A"], (1, 0, 1, 1, 0, 0)),  # 真正由分歧收敛到错误
+    ((0.1, 0.9, 0.9), (0.9, 0.9, 0.9), ["A"], (1, 1, 0, 0, 0, 0)),  # 真正改对
+    (("x", 0.9, 0.9), (0.1, 0.9, 0.9), ["A"], (0, 0, 0, 0, 1, 0)),  # 放弃变为错误的票，不是改错
+    ((0.9, 0.1, 0.1), ("x", 0.1, 0.1), ["A"], (0, 0, 0, 0, 0, 1)),  # 末轮不是全员有票，不算收敛
+])
+def test_ties_and_missing_votes_are_not_wrong_or_changed_votes(first, last, yes, expected):
+    """G5-AGENTS-118-08"""
+    assert debated(first, last, *yes) == expected
+
+
+class Forbidden(Scripted):
+    """基准与成员都不得在核对环境之前被用到。"""
+
+    def act(self, turn):
+        raise AssertionError("已派发")
+
+    def predict(self, request):
+        raise AssertionError("已预测")
+
+    def denied(self, sources, member):
+        raise AssertionError("已核对外发")
+
+
+@pytest.mark.parametrize("llm", [True, False])
+@pytest.mark.parametrize("baselines", [{"flat": "base"}, {}])
+@pytest.mark.parametrize("production", ["s0", "s3"])
+def test_mixed_environments_are_refused_before_anything_runs(production, baselines, llm):
+    """G5-AGENTS-118-07：没有标签的生产样本不能让合成评分挂在生产环境名下。"""
+    mixed = [sample(i, env="production", forward=True) if f"s{i}" == production else sample(i) for i in range(4)]
+    no = Forbidden()
+    with pytest.raises(ValueError, match="不同环境"):
+        run(replace(DESIGN, llm_enabled=llm, baselines=baselines, reference=None), mixed, {"flat": no}, dict.fromkeys("abc", no), no)
+
+
+@pytest.mark.parametrize("llm", [True, False])
+@pytest.mark.parametrize("baselines", [{"flat": "base"}, {}])
+@pytest.mark.parametrize("labelled", [(), ("s1",), ("s1", "s2"), ("s0", "s1", "s2", "s3")])
+@pytest.mark.parametrize("production", ["s0", "s3"])
+def test_scoring_checks_the_environment_of_every_sample(production, labelled, baselines, llm):
+    """即使运行记录来自别处，评分时仍按完整清单复核，与是否有标签无关。"""
+    design = replace(DESIGN, llm_enabled=llm, baselines=baselines, reference=None)
+    other = [sample(i, env="production", forward=True) for i in range(4)]
+    a, b = (run(design, xs, {"flat": Flat()}, agents(), OPEN) for xs in (SAMPLES, other))
+    pick = lambda xs, ys: [y if x.sample_id == production else x for x, y in zip(xs, ys, strict=True)]  # noqa: E731
+    mixed = replace(a, samples={k: (b if k == production else a).samples[k] for k in a.samples}, records=tuple(y if x.sample_id == production else x for x, y in zip(a.records, b.records, strict=True)))
+    with pytest.raises(ValueError, match="不同环境"):
+        evaluate(mixed, pick(SAMPLES, other), {k: LABELS[k] for k in labelled}, RS, alpha=0.05)
+
+
+@pytest.mark.parametrize("env", ["synthetic", "production"])
+def test_one_environment_is_named_whatever_is_labelled(env):
+    samples = [sample(i, env=env, forward=env == "production") for i in range(4)]
+    r = run(DESIGN, samples, {"flat": Flat()}, agents(), OPEN)
+    before, seen = flat(r.records), set()
+    for n in (0, 2, 4):
+        rep = evaluate(r, samples, {s.sample_id: LABELS[s.sample_id] for s in samples[:n]}, RS, alpha=0.05)
+        assert rep.environment == env and rep.arms["baseline/flat"].unsettled == 4 - n
+        seen.add(rep.samples_digest)
+    assert len(seen) == 1 and flat(r.records) == before
+
+
+def test_one_decision_cannot_appear_under_two_sample_ids():
+    again = replace(SAMPLES[0], sample_id="s9", tasks={"base": replace(SAMPLES[0].tasks["base"], sample_id="s9")})
+    with pytest.raises(ValueError, match="同一次决策"):
+        run(DESIGN, [*SAMPLES, again], {"flat": Flat()}, agents(), OPEN)
+
+
 def test_all_comparisons_enter_the_correction():
     _, rep = go()
     assert set(rep.comparisons) >= {"trio/mean_probability vs baseline/flat", "trio/debate/mean_probability vs trio/mean_probability", "trio/debate/mean_probability vs trio/repeat/mean_probability"}

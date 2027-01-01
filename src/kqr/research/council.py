@@ -21,7 +21,7 @@ from kqr.agents.council import CallBudget, Council, Debate, DebatePlan, Phase
 from kqr.agents.receipts import Receipts
 from kqr.agents.types import OK, Agent, Answer, Egress, Member, Statement, Task, _freeze, digest
 from kqr.core.strict import strict
-from kqr.models.interface import Abstention, Label, Prediction, ProbabilityModel, TrainingExample
+from kqr.models.interface import Abstention, Label, Prediction, PredictionRequest, ProbabilityModel, TrainingExample
 from kqr.research.experiment import Resampling
 from kqr.research.forecast import Comparison, ForecastReport, ScoreSet, compare, evaluate as evaluate_forecast, score
 from kqr.research.stats import TooFewBlocks
@@ -102,14 +102,15 @@ class Sample:
 
 @dataclass(frozen=True)
 class Pin:
-    """运行时固定的样本内容：分组，与各输入视图的任务摘要。摘要含状态表、规则版本、快照与请求。"""
+    """运行时固定的样本内容：环境、分组，与各输入视图的任务摘要。摘要含状态表、规则版本、快照与请求。"""
 
+    environment: str
     group_id: str
     tasks: Mapping[str, str]
 
     @classmethod
     def of(cls, s: Sample) -> "Pin":
-        return cls(s.group_id, {view: t.digest for view, t in sorted(s.tasks.items())})
+        return cls(_request(s).environment, s.group_id, {view: t.digest for view, t in sorted(s.tasks.items())})
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,11 @@ def run(design: Design, samples: Sequence[Sample], models: Mapping[str, Probabil
     samples = sorted(samples, key=lambda s: s.sample_id)
     if not samples or len({s.sample_id for s in samples}) != len(samples):
         raise ValueError("样本为空或重复")
+    pins = {s.sample_id: Pin.of(s) for s in samples}
+    _environment(pins)  # 在任何预测、调用与预留预算之前
+    decisions = [(m.ticker, _request(s).decision_time_ns) for s in samples for m in _request(s).markets]
+    if len(set(decisions)) != len(decisions):
+        raise ValueError("同一市场的同一次决策出现在多个样本中")
     council = Council(agents, egress, CallBudget(design.calls_per_sample, design.calls_total), receipts=receipts, require_evidence=design.require_evidence, mapper=mapper) if design.llm_enabled else None
     records, transcripts = [], []
     for s in samples:
@@ -170,7 +176,20 @@ def run(design: Design, samples: Sequence[Sample], models: Mapping[str, Probabil
             found, transcript = _panel(design, plan, s.tasks[plan.view], council)
             records += found
             transcripts.append(transcript)
-    return Run(design, tuple(records), tuple(transcripts), {s.sample_id: Pin.of(s) for s in samples})
+    return Run(design, tuple(records), tuple(transcripts), pins)
+
+
+def _request(s: Sample) -> PredictionRequest:
+    """各视图只有输入特征不同，环境、市场与决策时刻取任一视图即可。"""
+    return next(iter(s.tasks.values())).request
+
+
+def _environment(pins: Mapping[str, Pin]) -> str:
+    """整批样本的唯一环境，没有标签的也算在内。"""
+    found = {p.environment for p in pins.values()}
+    if len(found) != 1:
+        raise ValueError(f"不同环境的样本不能放在一批: {sorted(found)}")
+    return found.pop()
 
 
 def _baseline(design: Design, name: str, task: Task, model: ProbabilityModel) -> Record:
@@ -306,10 +325,12 @@ class DebateStats:
     samples: int  # 走完或提前一致的样本
     ended: Mapping[str, int]
     settled: int  # 其中已有结果的样本，以下三项只在这些样本上计
-    to_correct: int  # 由错改对的成员票
+    to_correct: int  # 由错改对的成员票。前后都须有票；平票、只弃权或作答无效都算没有票
     to_wrong: int
-    converged_wrong: int  # 原本有分歧，辩论后一致且错误
-    changed_votes: int
+    converged_wrong: int  # 原本至少投了两个不同的状态，辩论后全员投同一个错误状态
+    changed_votes: int  # 前后都有票且不同
+    gained_votes: int  # 原本没有票，辩论后有
+    lost_votes: int  # 原本有票，辩论后没有
     spread_before: float | None
     spread_after: float | None
 
@@ -356,7 +377,7 @@ def evaluate(run: Run, samples: Sequence[Sample], labels: Mapping[str, tuple[Lab
         except TooFewBlocks:
             compared[f"{a} vs {b}"] = None
     return Report(
-        run.design.digest, digest(run.samples), used[0].request.environment, unproven, run.design.prior_attempts + len(wanted),
+        run.design.digest, digest(run.samples), _environment(run.samples), unproven, run.design.prior_attempts + len(wanted),
         {arm: _arm(rows, by_id, view(arm), truth, scores.get(arm), resampling, alpha, attempts) for arm, rows in arms.items()}, compared,
         {p.name: _debate(run, p, by_id, truth) for p in run.design.panels if p.debate and run.design.llm_enabled}, {p.name: x for p in run.design.panels if (x := _repeated(p))},
     )  # fmt: skip
@@ -414,17 +435,20 @@ def _debate(run: Run, plan: PanelPlan, by_id, truth) -> DebateStats:
         old, new = ({a.member_id: a.statement for a in p.answers if a.statement} for p in (t.initial, t.debate.final))
         before.append(_spread(task, old))
         after.append(_spread(task, new))
-        votes = [(vote(old[m]), vote(new[m])) for m in old if m in new]
+        every = [tuple(vote(x[m.member_id]) if m.member_id in x else None for x in (old, new)) for m in plan.members]
+        votes = [(a, b) for a, b in every if a is not None and b is not None]
         n["changed"] += sum(a != b for a, b in votes)
+        n["gained"] += sum(a is None and b is not None for a, b in every)
+        n["lost"] += sum(a is not None and b is None for a, b in every)
         if t.sample_id not in truth:
             continue
         n["settled"] += 1
         right = truth[t.sample_id]
         n["correct"] += sum(a != right == b for a, b in votes)
         n["wrong"] += sum(a == right != b for a, b in votes)
-        one, two = {vote(s) for s in old.values()}, {vote(s) for s in new.values()}
-        n["converged"] += len(one) > 1 and len(two) == 1 and len(new) == len(plan.members) and right not in two and None not in two
-    return DebateStats(n["samples"], dict(sorted(ended.items())), n["settled"], n["correct"], n["wrong"], n["converged"], n["changed"], _mean(before), _mean(after))
+        one, two = {a for a, _ in every} - {None}, {b for _, b in every}
+        n["converged"] += len(one) > 1 and len(two) == 1 and not two & {right, None}
+    return DebateStats(n["samples"], dict(sorted(ended.items())), n["settled"], n["correct"], n["wrong"], n["converged"], n["changed"], n["gained"], n["lost"], _mean(before), _mean(after))
 
 
 def _truth(sample: Sample, labels: tuple[Label, ...]) -> str:
