@@ -1,4 +1,4 @@
-"""结算指数实测报告：python -m kqr.external.cfbench_report --data-dir <目录> [--against <5Hz 目录>]
+"""结算指数实测报告：python -m kqr.external.cfbench_report --data-dir <目录> [--against <5Hz 目录>] [--from <起> --to <止>]
 
 只读已封段，回答：源时间是否恰在整秒、有几位小数、缺了哪些秒、延迟多大、重连后是否补发，
 以及交易所给出的整刻钟均值对应哪种窗口端点。输出只有计数、时间与延迟，不含指数数值。
@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 
-from kqr.core.canonical import FIXED, loads
+from kqr.core.canonical import FIXED, loads, utc_ns
 from kqr.external.cfbench import AHEAD_MS, CHANNEL, CHANNEL_5HZ, INDEX, reading
 from kqr.ingest.segments import SegmentReader, StoreFailed
 from kqr.standard.continuity import whole
@@ -68,7 +68,7 @@ def _tick(record: dict, msg: dict) -> Tick:
 
 
 def read(root: Path) -> Iterator[tuple[str, object]]:
-    """依次产出 ("open" / "close" / "backlog" / "storage", 记录)、("frame", 连接)、("tick", Tick)、("seq", (连接, 序号))、("unreadable", 记录) 与 ("unusable_time", 记录)。"""
+    """依次产出 ("open" / "close" / "backlog" / "storage", 记录)、("frame", 连接)、("channel", 频道)、("tick", Tick)、("seq", (连接, 序号))、("unreadable", 记录) 与 ("unusable_time", 记录)。"""
     for r in SegmentReader(root).records():
         if r["kind"] in ("ws_open", "ws_close", "ws_backlog"):
             yield r["kind"].removeprefix("ws_"), r
@@ -82,21 +82,30 @@ def read(root: Path) -> Iterator[tuple[str, object]]:
             if whole(msg.get("seq")):
                 yield "seq", (r["connection_instance_id"], msg["seq"])
             if msg["type"] in (CHANNEL, CHANNEL_5HZ) and msg["msg"]["index_id"] == INDEX:
+                yield "channel", msg["type"]
                 x = _tick(r, msg)
                 yield ("tick", x) if _plausible(x) else ("unusable_time", r)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             yield "unreadable", r
 
 
-def _one_channel(root: Path) -> Iterator[tuple[str, object]]:
-    """两种频道混在一个目录时拒绝：5Hz 的值会补上标准频道缺的秒，或与它冲突，覆盖与均值的结论都不可信。"""
+def _one_channel(root: Path, wanted: str | None = None) -> Iterator[tuple[str, object]]:
+    """两种频道混在一个目录时拒绝：5Hz 的值会补上标准频道缺的秒，或与它冲突，覆盖与均值的结论都不可信。
+
+    值读不出或时间不可信的推送也算。给出 wanted 时，目录须有且只有该频道的推送。
+    """
     first = None
     for kind, x in read(root):
-        if kind == "tick":
-            first = x.averaged if first is None else first
-            if x.averaged != first:
-                raise StoreFailed(f"{root} 里有两种频道的推送，须分目录录制，用 --against 对照")
-        yield kind, x
+        if kind != "channel":
+            yield kind, x
+            continue
+        first = first or x
+        if x != first:
+            raise StoreFailed(f"{root} 里有两种频道的推送，须分目录录制，用 --against 对照")
+        if wanted and x != wanted:
+            raise StoreFailed(f"{root} 里是 {x} 的推送，此处须为 {wanted}")
+    if wanted and not first:
+        raise StoreFailed(f"{root} 里没有 {wanted} 的推送，无从对照")
 
 
 class _Backlogs:
@@ -211,7 +220,24 @@ def _storage(events: list[dict]) -> dict:
     }  # fmt: skip
 
 
-def report(root: Path, against: Path | None = None) -> dict:
+def _planned(start: int, end: int, values: dict, quarters: tuple, minutes: tuple, lanes: dict[str, _Lane]) -> dict:
+    """按计划的 [起, 止) 计数，首末推送之外的静默也算缺。窗口前一分钟的值只用来复算首个均值。"""
+    first, last = start // SECOND_MS, end // SECOND_MS
+    absent = lambda seconds: _gaps({s for s in seconds if first <= s < last} | {first - 1, last})  # noqa: E731
+    total = lambda gaps: sum(g["seconds"] for g in gaps)  # noqa: E731
+    gaps = absent({t // SECOND_MS for t in values})
+    averages = {}
+    for name, (found, bad), step, unit, protocol in (("quarter_average", quarters, QUARTER_MS, "quarters", "close_inclusive"), ("trailing_average", minutes, MINUTE_MS, "minutes", "close_exclusive")):
+        due = range(-(-start // step) * step, end, step)
+        averages[name] = _windows(values, {t: x for t, x in found.items() if start <= t < end}, {t for t in bad if start <= t < end}, due, unit, protocol)
+    return {
+        "from_ms": start, "to_ms": end, "seconds": last - first, "missing_seconds": total(gaps), "gaps": gaps[:MAX_GAPS],
+        "conflicts": sum(len(v) > 1 for t, v in values.items() if start <= t < end), "lanes": {name: total(absent(lane.seconds)) for name, lane in sorted(lanes.items())},
+    } | averages  # fmt: skip
+
+
+def report(root: Path, against: Path | None = None, window: tuple[int, int] | None = None) -> dict:
+    """window 为计划的 [起, 止) 毫秒，只用于每秒一条的标准频道。"""
     opened, last_seq, values = {}, {}, {}
     quarters, minutes = ({}, set()), ({}, set())  # 整刻钟与逐分钟的均值：(时点 → 读到的, 读不出的时点)
     averaged = set()  # 附带均值的频道有推送的时点
@@ -219,7 +245,7 @@ def report(root: Path, against: Path | None = None) -> dict:
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
     n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, stray_averages=0, unusable_times=0, seq_gaps=0)
-    for kind, x in _one_channel(root):
+    for kind, x in _one_channel(root, CHANNEL if against else None):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
             lane = lane_of[x["connection_instance_id"]] = lanes.setdefault(x["subscription_id"], _Lane())
@@ -275,9 +301,13 @@ def report(root: Path, against: Path | None = None) -> dict:
         "quarter_average": _windows(values, *quarters, due(QUARTER_MS), "quarters", "close_inclusive"), "trailing_average": _windows(values, *minutes, due(MINUTE_MS), "minutes", "close_exclusive"), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
         "storage": _storage(storage), "damaged_segments": len(SegmentReader(root).damaged_spans()),
     }  # fmt: skip
+    if window:
+        if values and not averaged:
+            raise StoreFailed("计划窗口只用于每秒一条的标准频道")
+        out["planned"] = _planned(*window, values, quarters, minutes, lanes)
     if against:
         fast = {}
-        for kind, x in _one_channel(against):
+        for kind, x in _one_channel(against, CHANNEL_5HZ):
             if kind == "tick":
                 fast.setdefault(x.source_ms, set()).add(Fraction(x.value))
         common = values.keys() & fast.keys()
@@ -288,10 +318,23 @@ def report(root: Path, against: Path | None = None) -> dict:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="结算指数实测报告，不含数值")
     p.add_argument("--data-dir", required=True, type=Path)
-    p.add_argument("--against", type=Path, help="5Hz 频道的目录，核对同一时刻的值是否一致")
+    p.add_argument("--against", type=Path, help="5Hz 频道的目录，核对同一时刻的值是否一致；--data-dir 须为标准频道")
+    p.add_argument("--from", dest="start", metavar="UTC", help="计划开始的时刻，整秒，例如 2027-01-01T10:04:00Z；与 --to 同时给出")
+    p.add_argument("--to", dest="end", metavar="UTC", help="计划结束的时刻，不含")
     a = p.parse_args(argv)
+    if (a.start is None) != (a.end is None):
+        p.error("--from 与 --to 须同时给出")
+    window = None
+    if a.start is not None:
+        try:
+            start, end = utc_ns(a.start), utc_ns(a.end)
+        except ValueError:
+            p.error("--from 与 --to 须为 UTC 时刻")
+        if start >= end or start % 10**9 or end % 10**9:
+            p.error("--from 须早于 --to，且都为整秒")
+        window = start // 10**6, end // 10**6
     try:
-        print(json.dumps(report(a.data_dir, a.against), ensure_ascii=False, indent=1))
+        print(json.dumps(report(a.data_dir, a.against, window), ensure_ascii=False, indent=1))
     except StoreFailed as e:
         print(f"无法生成：{e}", file=sys.stderr)
         return 1
