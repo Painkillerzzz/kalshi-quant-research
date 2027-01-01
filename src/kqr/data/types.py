@@ -25,9 +25,11 @@ from kqr.models.interface import EVIDENCED_REASONS, TOLERANCE, Feature, MarketTe
 
 ENVIRONMENTS = ("prod", "demo", "paper", "synthetic")
 SAMPLE_SCHEMA = "sample/1"
-# 前六项与可见性查询相同。其余: 该档没有挂单；交易暂停；未开盘；已收盘；比赛未开始；该来源未采集或无使用许可；对此样本无意义
-MISSING = (*REASONS, "no_level", "halted", "not_open", "closed", "not_started", "not_collected", "not_applicable")
-NEEDS_EVIDENCE = (*EVIDENCED_REASONS, "invalid_book", "no_level")  # 看到了证据才能得出的缺失原因
+# 可见性查询的六种之外，各项含义见 docs/data-access.md 第 4 节
+MISSING = (
+    *REASONS, "no_level", "halted", "not_open", "closed", "not_started", "strike_pending", "window_unproven", "insufficient_history", "not_collected", "not_applicable",
+)  # fmt: skip
+NEEDS_EVIDENCE = (*EVIDENCED_REASONS, "invalid_book", "no_level", "strike_pending")  # 看到了证据才能得出的缺失原因
 DTYPES = ("fixed", "float", "category", "bool")
 LABEL_FIELDS = frozenset({"result", "expiration_value", "settlement_value", "settlement_ts", "yes_value_e4", "final_value_raw"})
 Cell = int | float | str | bool | None
@@ -36,6 +38,17 @@ Cell = int | float | str | bool | None
 def text_sha256(value) -> str:
     """区分类型的摘要：1、1.0、"1"、true 与 null 各不相同。"""
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
+
+
+def _content(row) -> str:
+    """内容摘要，不含快照与证据所在位置。"""
+
+    def strip(x):
+        if isinstance(x, dict):
+            return {k: strip(v) for k, v in x.items() if k not in ("snapshot_id", "evidence_ids", "evidence_id")}
+        return [strip(v) for v in x] if isinstance(x, (list, tuple)) else x
+
+    return text_sha256(strip(asdict(row)))
 
 
 def _filled(*texts: str) -> bool:
@@ -50,7 +63,7 @@ def _filled(*texts: str) -> bool:
 class Sample:
     environment: str
     task: str  # 例如 btc15m、weather_high、nba_game
-    entity: tuple[str, ...]  # 类别在前，例如 ("event", 事件代码)、("station_day", 站点, 日期)、("slate", 赛日)
+    entity: tuple[str, ...]  # 类别在前，例如 ("slot", 系列, 收盘时刻)、("station_day", 站点, 日期)、("slate", 赛日)
     decision_time_ns: int
     definition: str  # 样本定义的名称与版本，规定决策时刻、分组与入选规则。规则改变即换版本
 
@@ -73,7 +86,7 @@ class UniverseRow:
 
     sample: Sample
     series_ticker: str
-    event_tickers: tuple[str, ...]
+    event_tickers: tuple[str, ...]  # 计划内但当时未观测到挂牌的为空，此时须写明放弃原因
     tickers: tuple[str, ...]  # 决策时已知的全部市场
     group_id: str  # 同组样本切分时不拆开
     expected_sources: tuple[str, ...]
@@ -81,16 +94,16 @@ class UniverseRow:
     excluded_known_at_ns: int | None = None
 
     def __post_init__(self):
-        if not _filled(self.series_ticker, self.group_id) or not self.event_tickers or not self.expected_sources:
-            raise ValueError("样本缺少系列、事件、分组或预期来源")
+        if not _filled(self.series_ticker, self.group_id) or not self.expected_sources:
+            raise ValueError("样本缺少系列、分组或预期来源")
         if any(len(set(x)) != len(x) for x in (self.event_tickers, self.tickers, self.expected_sources)):
             raise ValueError("事件、市场或来源重复")
         if (self.excluded is None) != (self.excluded_known_at_ns is None) or self.excluded == "":
             raise ValueError("放弃原因与得知时刻须同时给出")
         if self.excluded_known_at_ns is not None and self.excluded_known_at_ns > self.sample.decision_time_ns:
             raise ValueError("不能用事后才知道的原因剔除样本")
-        if self.selected and not self.tickers:
-            raise ValueError("入选的样本须有市场")
+        if self.selected and not (self.event_tickers and self.tickers):
+            raise ValueError("入选的样本须有事件与市场")
 
     @property
     def selected(self) -> bool:
@@ -188,6 +201,9 @@ class Sequence:
             raise ValueError(f"序列 {self.name} 为空时须写明原因，否则不得写")
         if any(a.key >= b.key for a, b in zip(self.steps, self.steps[1:], strict=False)):
             raise ValueError(f"序列 {self.name} 的步须按时刻与序号的顺序排列，不得重复")
+
+    def content_sha256(self) -> str:
+        return _content(self)
 
 
 # ---- 特征清单 ----
@@ -353,30 +369,36 @@ class Slice:
                 yield name, stamp.tier, stamp.visible_at_ns
 
     def content_sha256(self) -> str:
-        """内容摘要。不含快照与证据所在位置，因此重新分段、分区或并行重建后不变；取值、各时刻、修订与原因改变则变。"""
+        """重新分段、分区或并行重建后不变；取值、各时刻、修订与原因改变则变。"""
+        return _content(self)
 
-        def strip(x):
-            if isinstance(x, dict):
-                return {k: strip(v) for k, v in x.items() if k not in ("snapshot_id", "evidence_ids", "evidence_id")}
-            return [strip(v) for v in x] if isinstance(x, (list, tuple)) else x
+    def request(self, series_ticker: str, event_ticker: str, features: FeatureSet, names: Iterable[str] | None = None) -> PredictionRequest:
+        """接到既有的概率模型接口。names 为空时含全部特征与序列，请求摘要由此绑定全部输入。
 
-        return text_sha256(strip(asdict(self)))
-
-    def request(self, series_ticker: str, event_ticker: str, features: FeatureSet, names: tuple[str, ...] | None = None) -> PredictionRequest:
-        """接到既有统计模型的接口。只转静态数值特征，定点值在此换算；序列与类别不转。names 为空时取全部静态特征。"""
-        specs = {f.name: f for f in features.features}
-        out = []
-        for v in self.values:
-            if names is not None and v.name not in names:
-                continue
-            if specs[v.name].dtype not in ("fixed", "float"):
-                raise ValueError(f"{v.name} 不是数值特征")
-            number = None if v.value is None else float(Decimal(v.value).scaleb(-specs[v.name].places)) if specs[v.name].dtype == "fixed" else v.value
-            s = v.stamp
-            out.append(Feature(v.name, number, v.reason, *((s.evidence_ids, s.available_at_ns, s.tier, s.assumed_at_ns) if s else ())))
-        if names is not None and len(out) != len(set(names)):
+        定点值在此换算；类别写成“名称=取值”，值为 1；序列写成步数，以其内容摘要为证据标识，序列本身仍从切片读取。
+        """
+        wanted = {v.name for v in (*self.values, *self.sequences)} if names is None else set(names)
+        if wanted - {v.name for v in (*self.values, *self.sequences)}:
             raise ValueError("请求了清单之外的特征")
+        places = {f.name: f.places for f in features.features}
+        out = [_feature(v, places[v.name]) for v in self.values if v.name in wanted]
+        out += [_sequence_feature(q) for q in self.sequences if q.name in wanted]
         return PredictionRequest(self.sample.environment, series_ticker, event_ticker, self.terms, self.sample.decision_time_ns, self.feature_version, tuple(out), self.exploratory)
+
+
+def _feature(v: Value, places: int) -> Feature:
+    seen = (v.stamp.evidence_ids, v.stamp.available_at_ns, v.stamp.tier, v.stamp.assumed_at_ns) if v.stamp else ()
+    if isinstance(v.value, str):
+        return Feature(f"{v.name}={v.value}", 1.0, None, *seen)
+    return Feature(v.name, v.value if v.value is None or isinstance(v.value, float) else float(Decimal(int(v.value)).scaleb(-places)), v.reason, *seen)
+
+
+def _sequence_feature(q: Sequence) -> Feature:
+    stamps = [s.stamp for s in q.steps if s.stamp]
+    if not stamps:
+        return Feature(q.name, None, q.reason or q.steps[-1].reasons[0])
+    tier, latest = max(s.tier for s in stamps), max(s.visible_at_ns for s in stamps)
+    return Feature(q.name, float(len(q.steps)), None, (q.content_sha256(),), *((None, tier, latest) if tier == "V3" else (latest, tier)))
 
 
 # ---- 预测记录 ----
@@ -405,6 +427,7 @@ class PredictionRow:
     mode: str
     generated_at_ns: int  # 实际算完的时刻
     train_cutoff_ns: int | None = None  # 拟合所用信息的截止；无需拟合的为空
+    model_ready_at_ns: int | None = None  # 模型、参数与提示等全部冻结、可以运行的时刻。前向预测必填
     available_at_ns: int | None = None  # 仅 forward
     fold: int | None = None
     states: tuple[State, ...] = ()
@@ -424,6 +447,9 @@ class PredictionRow:
             raise ValueError("只有前向预测有可用时刻，且必须有")
         if self.mode == "forward" and not self.decision_time_ns <= self.generated_at_ns <= self.available_at_ns:
             raise ValueError("前向预测须在决策之后算完，算完之后才可用")
+        ready, cutoff = self.model_ready_at_ns, self.train_cutoff_ns
+        if self.mode == "forward" and (ready is None or ready > self.decision_time_ns or cutoff is not None and cutoff > ready):
+            raise ValueError("前向预测的模型须在决策之前就绪，且不早于训练截止")
         if (self.mode == "out_of_fold") != (self.fold is not None):
             raise ValueError("折外预测须写明折号，其他方式不得写")
         if self.train_cutoff_ns is not None and self.train_cutoff_ns > self.decision_time_ns:

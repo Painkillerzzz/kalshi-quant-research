@@ -76,9 +76,11 @@ def test_excluded_rows_keep_a_reason_known_by_the_decision():
         universe(excluded="book_gap")
 
 
-def test_a_selected_row_needs_a_market():
-    with pytest.raises(ValueError):
-        universe(tickers=())
+def test_only_an_excluded_row_may_lack_an_event_or_market():
+    for bad in (dict(tickers=()), dict(event_tickers=())):
+        with pytest.raises(ValueError):
+            universe(**bad)
+    assert not universe(event_tickers=(), tickers=(), excluded="not_listed", excluded_known_at_ns=T).selected
 
 
 # ---- 时点 ----
@@ -232,12 +234,30 @@ def test_content_digest_follows_value_time_and_reason(value):
 # ---- 接到既有概率模型接口 ----
 
 
+TERMS = MarketTerms("M1", "d", "greater_or_equal", "1", None, "USD", T + S, "raw:2", "V1", T - S)
+
+
 def test_slice_becomes_a_prediction_request_for_statistical_models():
-    terms = MarketTerms("M1", "d", "greater_or_equal", "1", None, "USD", T + S, "raw:2", "V1", T - S)
-    r = piece(terms=(terms,)).request("S", "E1", SET, names=("yes_bid_e4",))
+    r = piece(terms=(TERMS,)).request("S", "E1", SET, names=("yes_bid_e4",))
     assert (r.feature("yes_bid_e4").value, r.decision_time_ns, r.feature_version) == (0.42, T, SET.feature_version)
-    with pytest.raises(ValueError, match="数值"):
-        piece(terms=(terms,)).request("S", "E1", SET, names=("vol_bucket",))
+    with pytest.raises(ValueError, match="清单之外"):
+        piece(terms=(TERMS,)).request("S", "E1", SET, names=("nope",))
+
+
+def test_the_request_digest_covers_categories_and_sequences():
+    ask = lambda **kw: piece(terms=(TERMS,), **kw).request("S", "E1", SET)  # noqa: E731
+    r = ask()
+    assert r.feature("vol_bucket=low").value == 1 and r.feature("book").value == 2
+    bid, bucket = piece().values
+    changed = [ask(values=(bid, replace(bucket, value="high"))), ask(sequences=(Sequence("book", (step(T - 2 * S), step(T))),)), ask(sequences=(Sequence("book", (), "not_yet_available"),))]
+    assert len({x.digest() for x in (r, *changed)}) == 4
+    assert changed[1].feature("book").available_at_ns == T
+
+
+def test_sequence_digest_ignores_where_the_evidence_is_stored():
+    a = Sequence("book", (step(T),))
+    b = Sequence("book", (replace(step(T), stamp=replace(stamp(T), evidence_ids=("elsewhere",))),))
+    assert a.content_sha256() == b.content_sha256() != Sequence("book", (step(T - S),)).content_sha256()
 
 
 # ---- 预测 ----
@@ -246,7 +266,7 @@ def test_slice_becomes_a_prediction_request_for_statistical_models():
 def prediction(**kw):
     row = dict(
         sample_id=SAMPLE.sample_id, snapshot_id="snap", feature_version=SET.feature_version, group_id="E1", decision_time_ns=T, output="settlement",
-        model_id="m", model_version="1", request_digest="r", mode="forward", generated_at_ns=T + S, available_at_ns=T + S, train_cutoff_ns=T - S,
+        model_id="m", model_version="1", request_digest="r", mode="forward", generated_at_ns=T + S, available_at_ns=T + S, train_cutoff_ns=T - 2 * S, model_ready_at_ns=T - S,
         states=(State("up", 0.6, ("M1",)), State("down", 0.4), State("abnormal", 0.0, abnormal=True)),
     )  # fmt: skip
     return PredictionRow(**(row | kw))
@@ -272,6 +292,13 @@ def test_a_forward_prediction_is_usable_only_after_it_finished():
 def test_training_cutoff_must_not_pass_the_decision():
     with pytest.raises(ValueError, match="训练"):
         prediction(train_cutoff_ns=T + 1)
+
+
+def test_a_model_finished_after_the_decision_cannot_be_forward():
+    for bad in (T + 1, None, T - 3 * S):  # 决策后才就绪；没有写；早于训练截止
+        with pytest.raises(ValueError, match="就绪"):
+            prediction(model_ready_at_ns=bad)
+    assert prediction(mode="offline", available_at_ns=None, model_ready_at_ns=T + S)
 
 
 def test_out_of_fold_predictions_name_their_fold():
