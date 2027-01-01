@@ -4,7 +4,7 @@ Kalshi 预测市场的量化研究基础设施：只读采集、点时可见数�
 
 目标是从任意一笔模拟交易反查决策时可见的信息、价格与数量、模型版本、成交假设、费用和资金变化。先证明结果可信，再判断是否值得投入资金。研究结论可以是放弃策略。
 
-G0 设计已通过 PM 审核，G1 的只读采集离线部分已通过，质量与恢复第一批附条件通过，第二批待审核。只有采集代码，没有交易能力。进度见 [STATUS.md](STATUS.md)。
+G0 设计已通过 PM 审核，其余阶段均未验收。没有真实下单能力。进度见 [STATUS.md](STATUS.md)。
 
 ## 阅读顺序
 
@@ -18,6 +18,7 @@ G0 设计已通过 PM 审核，G1 的只读采集离线部分已通过，质量�
 | 下一阶段如何验收 | [docs/g1-acceptance.md](docs/g1-acceptance.md) |
 | 规则映射 | [BTC 15 分钟](research/rule-mapping-btc15m.md)，[天气日最高温](research/rule-mapping-weather-high.md)，[逐项证据](research/rule-mapping-evidence.md) |
 | 外部数据与开源项目 | [research/data-sources.md](research/data-sources.md)，[research/external-repos.md](research/external-repos.md) |
+| 提审须附的内容与开源对照 | [docs/review-report.md](docs/review-report.md) |
 | 计划、决策、风险 | [PLAN.md](PLAN.md)，[DECISIONS.md](DECISIONS.md)，[RISKS.md](RISKS.md) |
 
 ## 自检

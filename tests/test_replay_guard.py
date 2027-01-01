@@ -169,14 +169,14 @@ class Stopping(Accounts):
         return GateResult((Submission(f"a:cancel:{self.sent}", (ENV, ticker(0)), body),))
 
 
-def stopped(seed, patient=True, account=None, stop_ms=1001):
+def stopped(seed, patient=True, account=None, stop_ms=1001, **a):
     """两个市场各挂一张；收到停机信号即撤 a，默认在决策后 1 毫秒，撤单可能先于委托到达。乙市场 3 秒到期。"""
     stop = Event("stop", 1, Kind.RESULT, (ENV, ticker(0)), 1000 * MS, MS, stop_ms * MS, Tier.V1, "stop")
     events = [market_event(0, 1, 100, Kind.BOOK, F1), market_event(1, 1, 100, Kind.BOOK, F1), stop]
     cfg = config(end_ns=5000 * MS, latency=LatencyModel(10 * MS, 40 * MS, 30 * MS, 200 * MS), seed=seed)
     account = account or Stopping(patient)
     venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
-    plan = FixedIntents({1000 * MS: tuple(replace(i, environment=account.orders) for i in (gtc(0, "a"), gtc(1, "b", until_ms=3000)))}, cfg.decision_times())
+    plan = FixedIntents({1000 * MS: tuple(replace(i, environment=account.orders) for i in (replace(gtc(0, "a"), **a), gtc(1, "b", until_ms=3000)))}, cfg.decision_times())
     return run(events, plan, cfg, venue, account), account, venue
 
 
@@ -227,3 +227,45 @@ def test_策略撤在途委托时同样核对账户环境():
     venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
     with pytest.raises(ValueError, match="环境"):
         run(events, plan, cfg, venue, Mixed())
+
+
+# 从未送出的委托（G4-CHAIN-07）
+
+
+class Lenient(Accounts):
+    """不核对撤单对象，原样放行，用来检验调度器自己的核对。"""
+
+    def on_intents(self, intents, now_ns):
+        cancels = tuple(Submission(f"c:{i.intent_id}", (ENV, ticker(0)), i) for i in intents if isinstance(i, CancelRequested))
+        out = super().on_intents([i for i in intents if not isinstance(i, CancelRequested)], now_ns)
+        return GateResult(out.submissions + cancels, out.rejections)
+
+
+@pytest.mark.parametrize("environment", [ENV, "paper"])
+def test_策略撤从未送出的委托即终止_不等下一决策才发同号原单(environment):
+    cfg, account, reached = config(end_ns=3000 * MS), Lenient(), []
+
+    class Seen(SimVenue):
+        def on_submission(self, s, at_ns):
+            reached.append(s.request_id)
+            return super().on_submission(s, at_ns)
+
+    plan = FixedIntents({1000 * MS: (CancelRequested(environment, "a", "x"),), 2000 * MS: (gtc(0, "a", at_ms=2000),)}, cfg.decision_times())
+    with pytest.raises(ValueError, match="委托 a 从未送出"):
+        run([market_event(0, 1, 100, Kind.BOOK, F1)], plan, cfg, Seen(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), account)
+    assert reached == [] and cash(account.ledger) == (CASH, 0)
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_部分成交后撤余量_成交不回滚_剩余冻结只释放一次(cancel_first):
+    """限价 5500 买 4 张，对手只有 2 张：成 2 挂 2。撤单先到则被拒后补撤，后到则一次撤成。"""
+    buy4 = dict(limit_yes_e4=5500, count_e2=400)
+    names = lambda r: [a["request_id"] for a in rows(r, "arrival")]  # noqa: E731
+    seed = next(s for s in range(50) if (names(stopped(s, **buy4)[0]).index("a:cancel:1") < names(stopped(s, **buy4)[0]).index("a")) is cancel_first)
+    r, account, venue = stopped(seed, **buy4)
+    account.ledger.audit()
+    a = venue.record("a")
+    assert (a.filled_e2, a.cause, account.sent > 1) == (200, "user", cancel_first)
+    kinds = [t["report"]["kind"] for t in rows(r, "report") if t["report"]["request_id"].startswith("a")]
+    assert kinds.count("fill") == kinds.count("closed") == 1
+    assert cash(account.ledger) == (CASH - 1_114_800, 0) and dict(account.ledger.positions())

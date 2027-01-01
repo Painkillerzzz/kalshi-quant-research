@@ -9,7 +9,7 @@ from test_book import EVIDENCE, M1, M2, S, Books, faulty, in_order, noisy, resta
 from test_replay_book_chain import SETTLED, quiet_until, recorded, recorded_for
 from test_replay_chain import ENV, MS, RULES, LedgerAccount, intent
 from test_replay_chain import TICKER as CHAIN_TICKER
-from test_replay_full_chain import TICKER, BuyWhenDiscovered, Contracts, catalog, lifecycle, rules_from, settlement_events
+from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog, lifecycle, rules_from, settlement_events
 
 from kqr.book.rules import BUILDER_SHA256
 from kqr.book.store import StoreInvalid
@@ -22,6 +22,7 @@ from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, valid_runs, verify_book_events
 from kqr.replay.provenance import require_sample as strict_sample
 from kqr.replay.timeline import book_events
+from kqr.sim.contracts import VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -303,7 +304,7 @@ def test_正式撮合与账本经可信入口运行后可收入样本(store):  #
     books, contracts = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER))), catalog(1500)
     config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {"contract": "1" * 64}, "test")
     account, venue = LedgerAccount(), SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
-    r, record = replay_from_books(config, books.root, sha(books), [TICKER], 8000 * MS, settlement_events(lifecycle()), {"contract": Contracts(contracts)}, BuyWhenDiscovered(), venue, account)
+    r, record = replay_from_books(config, books.root, sha(books), [TICKER], 8000 * MS, settlement_events(lifecycle()), {"contract": VisibleContracts(contracts)}, BuyWhenDiscovered(), venue, account)
     account.ledger.audit()
     assert [x["report"]["kind"] for x in r.trace if x["type"] == "report"][-1] == "closed" and venue.record("i1").filled_e2 > 0
     require_sample(r, record, [TICKER])

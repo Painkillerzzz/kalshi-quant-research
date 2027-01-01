@@ -137,7 +137,8 @@ class Store:
         return row and row[0]
 
     def set_meta(self, key: str, value: str) -> None:
-        self._write("INSERT INTO oms_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        if self.meta(key) != value:
+            self._write("INSERT INTO oms_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     def event(self, kind: str, intent_id: str | None, body: dict) -> int:
         return self._write(

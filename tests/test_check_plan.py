@@ -65,3 +65,10 @@ def test_dependency_must_name_a_real_stage(found, fake):
     assert len(rows) == 2 and all("G1" in r for r in rows)
     start, end = text.index(rows[0]), text.index(rows[1]) + len(rows[1])
     assert found(text[start:end], text[start:end].replace(rows[0], rows[0].replace("G1", fake)).replace(rows[1], rows[1].replace("G1", fake))) == [f"PLAN.md 出现不存在的阶段编号 {fake}"]
+
+
+@pytest.mark.parametrize("fake", ["G10", "G01"])
+@pytest.mark.parametrize("which", [0, 1], ids=["阶段表", "合入与验收表"])
+def test_fake_stage_in_one_table_is_reported(found, fake, which):
+    row = [line for line in (ROOT / "PLAN.md").read_text(encoding="utf-8").splitlines() if line.startswith("| G2")][which]
+    assert found(row, row.replace("G1", fake)) == [f"PLAN.md 出现不存在的阶段编号 {fake}"]
