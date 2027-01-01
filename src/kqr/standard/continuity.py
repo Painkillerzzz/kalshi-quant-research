@@ -15,7 +15,7 @@ from kqr.standard.relay import DETERMINATIONS, LIFECYCLE, RELAYED, Audit, frame_
 ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
 CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅上占用序号的控制消息：命令成功、命令出错、退订
-SEEN_LIMIT = 200_000
+SEEN_LIMIT = 20_000  # 在线录制每条连接记住的键数。每条约 440 字节，长开的连接都会写满；更早的键只记最大序号，见 _admissible
 HOUR_NS = 3600 * 10**9
 LATE_MS = 5_000  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见。晚到毫秒数向上取整，判据与统计用同一个数
 FOREVER = 2**63 - 1  # 没有终点的时段，由使用方裁到区间末尾
@@ -138,7 +138,9 @@ class Continuity:
         self.conflicted = conflicted
         self.acknowledged = False
         self.book_command: int | None = None
-        self.seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场, 时刻)
+        self.seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场, 时刻)，只留最近的
+        self.kept: dict = {}  # 同上，已移出 seen 的本路市场判定：日后仍可能被矛盾的帧撤回
+        self.forgotten: dict[int, int] = {}  # sid → 已移出的最大序号
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
@@ -229,7 +231,8 @@ class Continuity:
         self.acknowledged = False
         self.book_command = rec.get("book_command_id")
         self.conflated = bool((rec.get("subscription") or {}).get("update_interval_ms"))
-        self.seen.clear()
+        for known in (self.seen, self.kept, self.forgotten):
+            known.clear()
         self.need_snapshot = self.need_reconnect = False
         self._resync(rec)
 
@@ -480,22 +483,26 @@ class Continuity:
 
         原样重复送达的帧直接忽略；同键不同内容的帧全部留痕，且不得影响状态。
         重算时冲突名单已知，首条即被排除；在线时只能在第二条到达后撤回首条的作用。
+        在线只记最近的键。同一订阅的序号递增，不大于已忘记的最大序号而又查不到的，无从核对，按冲突处理。
         """
         sid, seq = msg.get("sid"), msg.get("seq")
         if not whole(sid) or not whole(seq):
             return True
         named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == LIFECYCLE and body.get("event_type") in DETERMINATIONS else None
-        first = self.seen.get((sid, seq))
+        first = self.seen.get((sid, seq)) or self.kept.get((sid, seq))
         if self.conflicted is not None:
             if rec["raw_ref"] not in self.conflicted:
                 return True
         else:
-            if first is None:
+            if first is None and seq > self.forgotten.get(sid, seq - 1):
                 self.seen[sid, seq] = (rec["raw_sha256"], named, rec["received_at_ns"])
                 if len(self.seen) > SEEN_LIMIT:
-                    self.seen.popitem(last=False)  # 更早的重复会按冲突处理，结果偏保守
+                    old, was = self.seen.popitem(last=False)
+                    self.forgotten[old[0]] = max(old[1], self.forgotten.get(old[0], old[1]))
+                    if was[1] in self.markets:
+                        self.kept[old] = was
                 return True
-            if first[0] == rec["raw_sha256"]:
+            if first and first[0] == rec["raw_sha256"]:
                 return False
         self._isolate(rec, "sequence_conflict")
         for market in {named, first[1] if first else None} - {None}:

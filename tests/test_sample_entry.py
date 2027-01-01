@@ -23,6 +23,7 @@ from kqr.core.canonical import digest, is_sha256
 from kqr.data.hindsight import LabelRow
 from kqr.data.vault import Vault, write_labels
 from kqr.ingest.segments import SegmentStore
+from kqr.ledger.book import Book
 from kqr.ledger.fees import terms_from_version
 from kqr.ledger.types import CancelRequested, CashMove, Determination, SettlementPaid
 from kqr.replay.api import Decision, Event, Kind, Tier
@@ -104,6 +105,19 @@ class OpenRules(StubRules):
         return grade
 
 
+class Recorded:
+    """运行结束时交出账本与全部事实，见 RecordedAccount。其余原样转交。"""
+
+    def __init__(self, inner):
+        self._inner, self.ledger = inner, inner.book
+
+    def facts(self):
+        return self._inner.facts
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 class Lab:
     def __init__(self, books, names=("M",), change=lambda setup, parts: None):
         self.books, self.names, self.change = books, names, change
@@ -119,15 +133,15 @@ class Lab:
         w.terms = terms_from_version(setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value, 100)
         config = ReplayConfig(setup.environment, setup.start_ns, setup.decision_end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
         strategy = NeverTrade() if setup.role == NO_TRADE else Reader(w.plan, config.decision_times(), setup.fit_cutoff_ns)
-        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r, "rules": OpenRules(*markets)}
+        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r, "rules": OpenRules(*markets), "account": Recorded, "told": lambda book, facts: (book, facts)}
         parts["again"] = parts["rules"]
         self.change(setup, parts)
         account, books = w.account(w), parts["books"]
         venue = lambda rules: SimVenue.from_contracts(rules, lambda t, at: Grade.C, model=setup.fill)  # noqa: E731
         until = setup.end_ns
-        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(parts["rules"]), account, max_age_ns=parts["age"])
+        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(parts["rules"]), parts["account"](account), max_age_ns=parts["age"])
         events = [*w.events, *(e for m in parts["markets"] for e in book_events((ENV, m), books.window(m, setup.start_ns, until)[1]))]
-        return Completed(account.book, account.facts, Source(result, config, tuple(events), venue(parts["again"]), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
+        return Completed(*parts["told"](account.book, account.facts), Source(result, config, tuple(events), venue(parts["again"]), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
 
 
 def gated(threshold="0.9", **kw):
@@ -210,6 +224,7 @@ def test_a_sample_is_taken_from_the_registered_books(registry, store):
     out = go(desk(registry, Lab(store(tape())), e=e))
     m = out[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "22", "0")
+    assert (m["book_coverage:orders"], m["book_coverage:orders_invalid"], m["trade_reads"]) == ("2", "0", "0")
     assert float(m["book_coverage"]) == pytest.approx(11 / 12) and not rejected(e, out)
     assert out[0].report.daily_net_e6 == (500_000, 500_000)
     found = registry._bodies("finish")[0]["evidence"]
@@ -505,6 +520,13 @@ def test_a_halted_market_stays_in_the_denominator_and_its_record_is_rebuilt(regi
     assert [r["status"] for r in registry._bodies("finish")][-2:] == ["failed"] * 2
 
 
+def test_orders_sent_while_the_book_was_invalid_are_counted(registry, store):
+    def halt(setup, parts):
+        parts["world"].event(7 * D + 3 * H // 2, Kind.MARKET_HALT, None, "M7", stream="status")  # 1 时有效，2 时下单已停牌
+    m = go(desk(registry, Lab(store(tape()), change=halt), e=gated("0.4")))[0].metrics
+    assert (m["book_coverage:valid"], m["book_coverage:orders"], m["book_coverage:orders_invalid"]) == ("12", "2", "1")
+
+
 def test_the_rebuilt_venue_must_state_the_same_rules(registry, store):
     def change(setup, parts):
         parts["again"] = OpenRules(*parts["markets"])
@@ -695,6 +717,29 @@ def test_a_market_only_the_vault_knows_is_asked_about_even_without_a_definition(
     listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
     with pytest.raises(SettlementMismatch, match="N7"):
         go(desk(registry, Lab(books, names), listing=listing, labels=asked))
+
+
+def split_deposit(book, facts):
+    """事后另造一份自洽的账：期初入金拆成两笔，总额不变。"""
+    (first, at), *rest = facts
+    half = first.amount_e6 // 2
+    facts = [(replace(first, amount_e6=half), at), (replace(first, move_id="D0b", amount_e6=first.amount_e6 - half, evidence_id="ev-b"), at), *rest]
+    again = Book(ENV, book.precision, book.precision_verified)
+    for f, t in facts:
+        again.apply(f, t)
+    return again, facts
+
+
+@pytest.mark.parametrize("edit", [{"told": split_deposit}, {"account": lambda account: account}])
+@pytest.mark.parametrize("role", ["candidate", NO_TRADE])
+def test_the_books_scored_are_those_of_the_run(registry, store, edit, role):
+    """账本与事实在运行之后才由接入方交来，自洽不等于出自这次运行：须与入口当时记下的摘要相同。账户交不出事实的，同样不能收样。"""
+    def change(setup, parts):
+        if setup.role == role:
+            parts.update(edit)
+    with pytest.raises(Unverified, match="账本事实"):
+        go(desk(registry, Lab(store(tape()), change=change)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
 
 
 def stated(field, ahead, kind=Kind.FUNDS_AVAILABLE):
