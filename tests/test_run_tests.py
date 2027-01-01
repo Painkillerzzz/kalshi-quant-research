@@ -64,3 +64,25 @@ def test_many_cases_in_any_order_are_counted_and_the_one_unfinished_is_named():
     check = load().check
     assert check(names, reports) == ({"收集": 50_000, "执行": 50_000}, [])
     assert check(names, reports[:-1]) == ({"收集": 50_000, "执行": 49_999}, ["没有跑完 n0"])
+
+
+def test_known_files_use_their_history_and_unknown_ones_are_estimated_by_size():
+    sizes = {"test_a.py": 100, "test_b.py": 1000, "test_new.py": 1500}
+    cost = load().estimator(sizes, {"test_a.py": 1, "test_b.py": 30, "test_gone.py": 99})
+    assert [cost(n) for n in sizes] == [1, 30, 30]  # 每字节 0.01 与 0.03 秒，中位数 0.02
+    bare = load().estimator(sizes, {})
+    assert sorted(sizes, key=bare) == ["test_a.py", "test_b.py", "test_new.py"]
+
+
+@pytest.mark.parametrize("text", [None, "", "[]", "null", '{"test_a.py": "x", "test_b.py": null, "test_c.py": -1, "test_d.py": NaN}', f'{{"test_a.py": {10**400}}}', "[" * 200_000])
+def test_unusable_history_never_changes_what_runs(tmp_path, text):
+    """历史文件缺失或损坏时照常全跑。"""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    shutil.copy(TOOL, tmp_path / "tools")
+    if text is not None:
+        (tmp_path / "tools/test_seconds.json").write_text(text)
+    for n in "ab":
+        (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
+    assert r.returncode == 0 and "2 个文件，收集 2 项，执行 2 项" in r.stdout, r.stdout + r.stderr
