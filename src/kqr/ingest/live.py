@@ -215,9 +215,12 @@ class Live:
             terms = digest(sorted(([r["ticker"], source_definition(r)] for r in rows), key=lambda x: x[0]))
         except Exception as e:  # 只含网络与解析；落盘在下面，其错误照常终止录制
             now = time.monotonic()
+            reason = str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__
+            if not self.store.full:
+                self.store.append({"kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_failed", "series": series, "reason": reason, "received_at_ns": time.time_ns()})
             if now - self._failing.get(series, float("-inf")) >= DISCOVERY_REMIND_S:
                 self._failing[series] = now
-                _notice("discovery_failed", series, str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__)
+                _notice("discovery_failed", series, reason)
         else:
             skipping = self.store.full
             if skipping != (series in self._skipping):
@@ -228,12 +231,18 @@ class Live:
             # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
-            last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
+            last_shape, last_terms, at, kept = self._shape.get(series, (None, None, 0.0, []))
             if not skipping and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
-                for p in pages:
-                    r = p.response
-                    self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
-                self._shape[series] = shape, terms, time.monotonic()
+                kept = []
+                for r in (p.response for p in pages):
+                    kept.append(self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text})["ingest_seq"])
+                self._shape[series] = shape, terms, time.monotonic(), kept
+            elif not skipping:  # 没有另存，也要留下查过的证据，事后才分得清“没有变化”与“没有查到”
+                self.store.append({
+                    "kind": "rest_event", "source": "kalshi_rest", "path": "/markets", "event": "discovery_checked", "series": series, "pages": len(pages), "markets": len(rows), "min_close_ts": pages[0].response.params["min_close_ts"],
+                    "requested_at_ns": pages[0].response.requested_at_ns, "received_at_ns": pages[-1].response.received_at_ns,
+                    "markets_sha256": digest([list(x) for x in shape]), "terms_sha256": terms, "kept_terms_sha256": last_terms, "kept_ingest_seqs": kept,
+                })  # fmt: skip
             if not skipping:
                 self._merge(series, rows)
         now = self.public.clock()

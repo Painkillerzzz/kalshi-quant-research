@@ -29,7 +29,7 @@ from kqr.catalog.markets import PageError
 from kqr.core.canonical import utc_ns
 from kqr.ingest.auth import KeyRefused, load_signer
 from kqr.ingest.live import Live, LiveConfig, due, main
-from kqr.ingest.rest import WS_PATH, Endpoint, ReadClient, RequestRefused
+from kqr.ingest.rest import WS_PATH, Endpoint, ReadClient, RequestFailed, RequestRefused
 from kqr.ingest.scopes import ScopeRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed, load_segment
 from kqr.ingest.ws import CaptureStopped, Recorder
@@ -515,6 +515,44 @@ def test_a_directory_that_was_not_kept_is_not_acted_upon(tmp_path, keys, monkeyp
     assert not any("SYNB-2" in p for p in pages) and "SYNB-3" in pages[-1]
     opened = {m for r in rows if r["kind"] == "ws_open" for m in r["subscription"]["market_tickers"]}
     assert opened == {"SYNB-1-T", "SYNB-3-T"}
+
+
+def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
+    """没有变化的查询留一条小记录，指向所沿用的原页；查询失败也留痕。事后分得清“没有变化”与“没有查到”。"""
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod, "TERMS_EVERY_S", 3600)
+    ex = Exchange()
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    ex.rows[0] |= {"rules_primary": "甲"}
+
+    async def polls(n):
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + n)
+
+    async def steps(live):
+        await until(lambda: live._shape.get("SYNB"))
+        await polls(6)
+        ex.rows[0]["rules_primary"] = "乙"  # 定义变了，但在限频之内，暂不另存
+        await polls(6)
+        listing = live._list
+        live._list = lambda series: (_ for _ in ()).throw(RequestFailed("查询失败"))
+        await until(lambda: "SYNB" in live._failing)
+        live._list = listing
+        await polls(4)
+
+    rows = [r for r in SegmentReader(live_run(tmp_path, keys, ex, steps, copies=1)).records()]
+    pages = {r["ingest_seq"]: r for r in rows if r["kind"] == "rest_page" and r["path"] == "/markets"}
+    assert all(r["requested_at_ns"] <= r["received_at_ns"] for r in pages.values())
+    checks = [r for r in rows if r.get("event") == "discovery_checked" and r["series"] == "SYNB"]
+    assert len(checks) >= 4 and all(r["requested_at_ns"] <= r["received_at_ns"] and (r["pages"], r["markets"]) == (1, 1) and isinstance(r["min_close_ts"], int) for r in checks)
+    assert len({r["markets_sha256"] for r in checks}) == 1 and len({tuple(r["kept_ingest_seqs"]) for r in checks}) == 1
+    kept = [pages[n] for n in checks[0]["kept_ingest_seqs"]]
+    assert len(kept) == 1 and "SYNB-1-T" in kept[0]["raw"] and kept[0]["received_at_ns"] <= checks[0]["requested_at_ns"]
+    same = [r["terms_sha256"] == r["kept_terms_sha256"] for r in checks]
+    assert same[0] and not same[-1] and same == sorted(same, reverse=True)  # 定义已变而未另存的，也看得出来
+    failed = [r for r in rows if r.get("event") == "discovery_failed" and r["series"] == "SYNB"]
+    assert failed and failed[0]["reason"] == "查询失败"
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
