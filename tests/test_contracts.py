@@ -396,6 +396,36 @@ def test_proposed_and_blocked_mappings_do_not_unlock_a_contract():
         assert ask(table(t.rows, approvals=[other]), 0).reason == "needs_mapping"  # 不跨环境、不跨系列
 
 
+def test_exploration_unlocks_only_proposed_mappings_of_the_named_series_and_says_so():
+    """每份合约都带着映射状态，不会与已批准的混为一谈；其余条件（登记的键、事件归属、争议）照旧。"""
+    t = Tape()
+    t.markets(0, known())
+    t.markets(0, common(high(kind="less")), series="SYNHIGH")
+    good, weather, *_rest = approvals()
+    proposed, other = (replace(a, status="proposed") for a in (good, weather))
+    look = lambda a, **kw: ask(table(t.rows, approvals=a, **kw), 0)  # noqa: E731
+    a = look([proposed], exploratory=["SYNBTC"])
+    assert a.ok and a.value.mapping_status == "proposed" and replace(a.value, mapping_status="mapped") == look([good]).value
+    assert look([good], exploratory=["SYNBTC"]).value.mapping_status == "mapped"
+    assert ask(table(t.rows, approvals=[proposed, other], exploratory=["SYNBTC"]), 0, common(high(kind="less"))["ticker"]).reason == "needs_mapping"
+    refused = [look([proposed]), look([proposed], exploratory=["SYNHIGH"]), look([replace(good, status="blocked")], exploratory=["SYNBTC"]), look([], exploratory=["SYNBTC"])]
+    refused += [look([replace(proposed, **{n: v})], exploratory=["SYNBTC"]) for n, v in (("environment", "prod"), ("template_fingerprint", "0" * 64), ("terms_sha256", "b" * 64))]
+    assert {a.reason for a in refused} == {"needs_mapping"}
+    with pytest.raises(ValueError):
+        table(t.rows, exploratory="SYNBTC")
+
+
+def test_exploration_still_waits_for_the_event_record_and_stops_at_disputes():
+    (good, *_rest), t = approvals(), Tape(reference=False)
+    t.page(0, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
+    t.terms(0, "a" * 64)
+    t.markets(0, known())
+    t.events(10, (btc()["event_ticker"], "SYNBTC"))
+    t.events(20, (btc()["event_ticker"], "OTHER"))
+    c = table(t.rows, approvals=[replace(good, status="proposed")], exploratory=["SYNBTC"])
+    assert [ask(c, at).reason for at in (5, 10, 20)] == ["not_yet_available", None, "conflict"]
+
+
 def test_every_part_of_the_registration_key_must_match():
     rows = [(known(), "SYNBTC")] + [(common(high(kind=k)), "SYNHIGH") for k in ("less", "greater", "between")]
     for (row, series), good in zip(rows, approvals(), strict=True):

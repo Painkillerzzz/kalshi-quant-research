@@ -76,13 +76,14 @@ class DailyHighRule:
 
 @dataclass(frozen=True)
 class Contract:
-    """contract_as_of 的返回值。规则模板未经批准时不返回，原因为 needs_mapping。"""
+    """contract_as_of 的返回值。规则模板未经批准时默认不返回，原因为 needs_mapping；探索用途见 mapping_status。"""
 
     definition: ContractDefinition
     comparison: Literal["greater", "greater_or_equal", "less", "less_or_equal", "between"]  # 由规则文本与 strike_type 共同确认
     payout_model: Literal["binary_1usd"]
     rule: AverageRule | DailyHighRule
     market_day: str | None  # 天气合约的观测日，ISO 日期
+    mapping_status: Literal["mapped", "proposed"] = "mapped"  # proposed 只在查询方声明探索用途时出现，结果不得用于验收、正式样本外结论或交易
 
 
 @dataclass(frozen=True)
