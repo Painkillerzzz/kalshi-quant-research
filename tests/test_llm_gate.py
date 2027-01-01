@@ -730,7 +730,8 @@ def test_any_fault_in_the_records_stops_those_still_waiting_and_shows_no_content
     b = live(OK if known else LATER, OK)
     write, may_store, kind = rows.append, lambda sources: True, broken.rpartition("_")[2]
     if broken == "construct":
-        b.gate.generators["online"] = fail(b.gate.generators["online"])
+        make, made = fail(b.gate.generators["online"]), []
+        b.gate.generators["online"] = lambda: made.append(1) or make()
     elif broken == "seal_permission":
         may_store = fail(may_store)
     elif broken == "seal_write":
@@ -768,6 +769,7 @@ def test_any_fault_in_the_records_stops_those_still_waiting_and_shows_no_content
     if len(sent) < 2:
         assert budget.total.cost_microusd == sum(10 if known else x["reserved_microusd"] for x in sent)
     assert rows == [] or not broken.startswith("seal")
+    assert broken != "construct" or made == [1]  # 停机后不再构造，也就不再碰凭据
 
 
 @pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])
