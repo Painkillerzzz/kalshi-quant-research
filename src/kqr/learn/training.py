@@ -157,10 +157,25 @@ class Permit:
     def __init__(self, access):
         self.access, self._use = access, getattr(access, "use", None)
 
-    def __call__(self, rows: Iterable[Slice] | None = None) -> None:
+    def same(self) -> None:
         if (now := getattr(self.access, "use", None)) != self._use:
             raise PermissionError(f"数据的用途在途中由 {self._use} 改为 {now}")
+
+    def __call__(self, rows: Iterable[Slice] | None = None) -> None:
+        self.same()
         still_allowed(self.access, rows)
+
+    def reading(self, parts: Iterable) -> Iterator:
+        """逐份读取。每份在读之前与读到之后都核对用途，所以用途一变就不再读，也不处理刚读到的。许可由数据集在读取时自行核对。"""
+        parts = iter(parts)
+        while True:
+            self.same()
+            try:
+                part = next(parts)
+            except StopIteration:
+                return
+            self.same()
+            yield part
 
 
 def _dataset(access) -> bool:

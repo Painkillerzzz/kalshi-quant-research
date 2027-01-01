@@ -104,7 +104,7 @@ def stream(
     permit()
     version = access.features.feature_version
     if not shuffle:
-        for b in access.batches(batch_size, sample_ids=sample_ids, shard=shard):
+        for b in permit.reading(access.batches(batch_size, sample_ids=sample_ids, shard=shard)):
             permit()
             yield collate(join, b, version)
         return
@@ -113,7 +113,7 @@ def stream(
     for_training(access)
     join.fitted_on(Source(shuffle[1].digest(), access.snapshot_id, version))
     rng = np.random.default_rng([shuffle[0], *shard])
-    for b in access.batches(segment(batch_size, buffer), sample_ids=sample_ids, shard=shard):
+    for b in permit.reading(access.batches(segment(batch_size, buffer), sample_ids=sample_ids, shard=shard)):
         whole = collate(join, b, version)
         order = rng.permutation(len(whole.ids))
         for k in range(0, len(order), batch_size):

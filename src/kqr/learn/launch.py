@@ -210,6 +210,7 @@ class Launcher:
         return named
 
     def _read(self, wanted: Mapping[str, object], groups: Mapping[str, str], still: Callable[..., None]) -> tuple[Slice, ...]:
+        still()
         rows = list(self.access.slices(sample_ids=frozenset(wanted))) if wanted else []
         still(rows)
         roster(s.sample.sample_id for s in rows)
