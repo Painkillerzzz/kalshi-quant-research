@@ -206,15 +206,18 @@ def _settled(s: Study, src: Sources, rows: list[Sample], at: int) -> dict[facts.
 
 
 def _contradiction(s: Study, src: Sources, rows: list[Sample], at: int) -> str | None:
-    """同一站日已公布的结算是否互相矛盾。尚未公布的不算。"""
-    tickers = sorted({m.ticker for x in rows if x.event for m in x.event.markets})
-    known = [y for t in tickers if (y := src.settlements.known_at(s.environment, t, at))]
-    if bad := next((y.reason for y in known if y.reason), None):
+    """同一站日已公布的结算是否互相矛盾。看各次决策所见的全部市场，有一处矛盾，较早的子集也不可信；尚未公布的不算矛盾。"""
+    events = list(dict.fromkeys(x.event for x in rows if x.event))
+    known = {t: y for t in sorted({m.ticker for e in events for m in e.markets}) if (y := src.settlements.known_at(s.environment, t, at))}
+    if bad := next((y.reason for y in known.values() if y.reason), None):
         return f"label_{bad}"
-    if len({y.final_value for y in known if y.final_value}) > 1:
+    if len({y.final_value for y in known.values() if y.final_value}) > 1:
         return "final_value_differs"
-    if len({y.day.scalar for y in _settled(s, src, rows, at).values()}) > 1:
-        return "abnormal_differs"  # 有的决策所见的市场全部正常结算，另一些含异常支付
+    results = Counter(y.result for y in known.values())
+    if results["scalar"] and any(not y.day.scalar for y in _settled(s, src, rows, at).values()):
+        return "abnormal_differs"  # 有的决策所见的市场全部正常结算，另一些市场却是异常支付
+    if (not results["scalar"] and results["yes"] > 1) or any(facts.clash(e, [known[m.ticker] for m in e.markets if m.ticker in known]) for e in events):
+        return "label_inconsistent"  # 分桶互斥，至多一个 YES，且须与最终值相符
     return None
 
 

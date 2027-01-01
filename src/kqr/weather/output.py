@@ -13,13 +13,19 @@ from kqr.weather.config import Study
 from kqr.weather.sources import InputRejected
 
 KEYS = {"universe": ("sample_id",), "features": ("sample_id",), "predictions": ("sample_id", "model"), "traces": ("sample_id",), "labels": ("group_id",)}
-CODE = ("core", "external", "catalog", "ingest", "models/weather_high", "weather")
+CODE = ("core", "external", "catalog", "ingest", "models/interface.py", "models/weather_high", "weather")
+
+
+def sources() -> list[Path]:
+    """参与重建的全部源文件。"""
+    root = Path(kqr.__file__).parent
+    return [p for part in CODE for p in ([root / part] if part.endswith(".py") else sorted((root / part).rglob("*.py")))]
 
 
 def code_sha256() -> str:
-    """参与重建的全部源文件。同一输入换了代码，结果可能不同，因此写进清单。"""
+    """同一输入换了代码，结果可能不同，因此写进清单。"""
     root = Path(kqr.__file__).parent
-    return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for part in CODE for p in sorted((root / part).rglob("*.py"))})
+    return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sources()})
 
 
 def target(out: Path, environment: str, guarded: list[Path]) -> Path:

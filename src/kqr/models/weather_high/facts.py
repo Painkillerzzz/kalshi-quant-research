@@ -5,7 +5,7 @@ models 只依赖 core，所以这里不导入上游类型：合约为 kqr.catalo
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Protocol
@@ -188,23 +188,31 @@ def label(e: Event, settlements: Sequence) -> Labels | core.Absent:
     if None in known.values():
         return core.Absent("label_time_unknown")
     ordered = [rows[m.ticker] for m in e.markets]
-    finals = {s.final_value for s in ordered if s.final_value}
-    if len(finals) > 1:
+    if clash(e, ordered):
         return core.Absent("label_inconsistent")
+    finals = {s.final_value for s in ordered if s.final_value}
     last = max(ordered, key=lambda s: (known[s.ticker], s.ticker))
     day = core.Label(e.day, next(iter(finals), None), any(s.result == "scalar" for s in ordered), known[last.ticker], e.regime, max(s.tier for s in ordered), last.evidence_id)
-    if not day.scalar and not _agrees(e, day, ordered):
-        return core.Absent("label_inconsistent")
     markets = tuple(
         MarketLabel(s.ticker, s.result, s.evidence_id, s.tier, *((None, known[s.ticker]) if s.tier == "V3" else (known[s.ticker], None))) for s in ordered
     )
     return Labels(day, markets)
 
 
-def _agrees(e: Event, day: core.Label, rows: Sequence) -> bool:
-    """整数最终值须恰好解释每个市场的结果；没有整数最终值时，至多一个市场为 YES。"""
-    yes = {s.ticker for s in rows if s.result == "yes"}
-    if day.whole is None:
-        return len(yes) <= 1
-    ranges = [bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in e.markets]
-    return yes == {b.ticker for b in ranges if (b.lo is None or day.whole >= b.lo) and (b.hi is None or day.whole <= b.hi)}
+def clash(e: Event, settlements: Iterable) -> bool:
+    """已有结果的市场是否互相矛盾。不要求每个市场都有结果，因此能与尚未齐备区分开。
+
+    最终值只能有一种，整数最终值须恰好解释每个已知结果；没有整数最终值时，至多一个市场为 YES。含标量支付时不以最终值核对。
+    """
+    rows = [s for s in settlements if s.result is not None]
+    finals = {s.final_value for s in rows if s.final_value}
+    if len(finals) > 1:
+        return True
+    if any(s.result == "scalar" for s in rows):
+        return False
+    yes, whole = {s.ticker for s in rows if s.result == "yes"}, core.whole(next(iter(finals), None))
+    if whole is None:
+        return len(yes) > 1
+    known = {s.ticker for s in rows}
+    ranges = [bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in e.markets if m.ticker in known]
+    return yes != {b.ticker for b in ranges if (b.lo is None or whole >= b.lo) and (b.hi is None or whole <= b.hi)}

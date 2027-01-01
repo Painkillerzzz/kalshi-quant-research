@@ -268,6 +268,15 @@ def test_during_the_day_the_target_is_the_remaining_observed_high():
     assert mdl.sample(f, everything[:-3], label(DAY, "68")) is None
 
 
+def test_the_reference_model_allows_settlement_below_the_observed_floor():
+    """simple 的观测下限是带结算误差的代理，不是硬下限。日终且无预报时，整数分布即下限加一个固定的误差分布。"""
+    params = mdl.Params(window_days=30, shrink=10, prior_sd_f=3.0, min_samples=2, regimes=("W3",), confidence=0.9)
+    p = mdl.predict(mdl.SIMPLE, params, feats(END + H // 2, [], hourly(START, END)), six(), (), ())
+    chance = {d - p.features.floor: q for d, q in p.pmf}
+    assert chance == pytest.approx({**dict.fromkeys(range(-3, 7), 0.1 / 3), 0: 1.1 / 3, 1: 1.1 / 3})
+    assert sum(q for d, q in chance.items() if d < 0) == pytest.approx(0.1)
+
+
 @pytest.mark.parametrize("value", [None, "47.5", "46 to 47"])
 def test_final_value_that_is_not_whole_yields_no_residual(value):
     f = feats(START - 2 * H, [run(START - 5 * H, START - 3 * H)])

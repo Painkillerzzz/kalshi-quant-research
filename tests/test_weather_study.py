@@ -1,7 +1,10 @@
 """由原始段文件重建站日样本，追溯到概率。全部为合成数据。"""
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -305,6 +308,42 @@ def test_a_day_whose_settlements_contradict_is_left_out_of_training(root, tmp_pa
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
 
 
+def wrong_winner(place):
+    """第二批结算中第 place 个本不应获胜的市场改为 YES，赔付同步改成 1 美元，最终值不动。"""
+    seen = []
+
+    def change(i, m):
+        if m["result"] == "no":
+            seen.append(i)
+            if len(seen) == place + 1:
+                return {**m, "result": "yes", "settlement_value_dollars": "1.0000"}
+        return m
+
+    return change
+
+
+@pytest.mark.parametrize("settled", [(2, 6), (2, 5)], ids=["all_settled", "one_still_missing"])
+@pytest.mark.parametrize("place", [0, 1])
+def test_buckets_that_contradict_their_common_final_value_leave_the_day_out(root, built, tmp_path, settled, place):
+    """每个市场的结果与赔付自洽，最终值也只有一种，但多出一个 YES。头两个市场的子集不得再用于训练，哪怕还有市场没有结果。"""
+    s, src = grow(root, tmp_path / "catalog", settled=settled, change=wrong_winner(place))
+    assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
+    made = dataset.build(s, src)
+    (gap,) = made["coverage"]["gaps"]["training"]
+    assert (gap["group_id"], gap["reason"], gap["samples"]) == (f"KNYC/{GROWN}", "label_inconsistent", 5)
+    assert len(gap["evidence"]) == settled[1] and len({e["final_value"] for e in gap["evidence"]}) == 1 and all(e["reason"] is None and e["evidence"] for e in gap["evidence"])
+    assert label(made, GROWN)["training_excluded"] == "label_inconsistent" and label(made, GROWN)["missing"]
+    left_out = {r["day"]: r["contradictory"] for r in made["coverage"]["training"] if (r["station"], r["layer"]) == ("KNYC", "forward")}
+    assert left_out["2030-03-04"] == [] and left_out["2030-03-05"] == left_out["2030-03-06"] == [{"group_id": f"KNYC/{GROWN}", "reason": "label_inconsistent"}]
+    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5 and scores(made, "KMDW") == scores(built, "KMDW")
+
+
+def test_a_scalar_result_taints_the_earlier_subset_before_every_market_is_settled(root, tmp_path):
+    """晚列的市场只公布了一个异常支付、其余仍无结果时，正常结算的子集已不可信。"""
+    s, src = grow(root, tmp_path / "catalog", settled=(2, 3), change=lambda i, m: {**m, "result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""})
+    assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
+
+
 # ---- 拟合时刻的边界 ----
 
 
@@ -379,6 +418,13 @@ def test_candidates_labels_and_learned_days_are_counted_apart(root, built, tmp_p
 
 
 # ---- 命令 ----
+
+
+def test_the_code_digest_covers_every_module_the_command_loads():
+    code = "import sys, kqr.weather.__main__, kqr.weather.output as o; print(*[m.__file__ for n, m in sys.modules.items() if n.startswith('kqr') and getattr(m, '__file__', None)], sep='\\n')"
+    loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}).stdout.split()
+    packages = {p for p in loaded if p.endswith("__init__.py") and not Path(p).read_text().strip()}  # 空的包文件不影响结果
+    assert set(loaded) - packages <= {str(p) for p in output.sources()}
 
 
 @pytest.fixture(scope="module")
