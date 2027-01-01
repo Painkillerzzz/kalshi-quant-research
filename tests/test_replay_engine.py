@@ -14,11 +14,11 @@ from types import SimpleNamespace
 import pytest
 from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, book, buy, ev, visible_books
 
-from kqr.core.canonical import sha256
+from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Fact, FactTable
 from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
-from kqr.replay.engine import ReplayConfig, replay, tie_sensitivity
+from kqr.replay.engine import ReplayConfig, manifest_problem, replay, tie_sensitivity
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import Feed, TooManyUndecided, book_events
 
@@ -672,3 +672,44 @@ def test_没有同窗长串时缓存不随条数增长():
 def test_缓存限额须为正整数(bad):
     with pytest.raises((TypeError, ValueError)):
         config(max_undecided=bad)
+
+
+# G4-STREAM-05：外来清单与事件的类型
+
+
+@pytest.mark.parametrize("name", ["stream", "evidence_id"])
+@pytest.mark.parametrize("bad", [1.5, 7, True, b"x", ("a",)])
+def test_来源与证据标识只接受文本(name, bad):
+    with pytest.raises(TypeError):
+        replace(ev(1, 100), **{name: bad})
+
+
+ROW = {"count": 1, "kinds": {"book": 1}, "sha256": "a" * 64}
+
+
+@pytest.mark.parametrize("row", [
+    {**ROW, "count": True}, {**ROW, "kinds": {"book": True}}, {**ROW, "count": 1.0}, {**ROW, "count": 0, "kinds": {}}, {**ROW, "count": 0, "kinds": {"book": 0}},
+    {**ROW, "count": -1, "kinds": {"book": -1}}, {**ROW, "kinds": {"book": 2, "trade": -1}}, {**ROW, "kinds": {"candle": 1}}, {**ROW, "kinds": [["book", 1]]},
+    {**ROW, "sha256": "A" * 64}, {**ROW, "sha256": "a" * 63}, {**ROW, "sha256": 7}, {**ROW, "extra": 1},
+    {"count": 1, "kinds": {"book": 1}}, {"count": 1, "sha256": "a" * 64}, {"kinds": {"book": 1}, "sha256": "a" * 64}, None, [],
+])  # fmt: skip
+def test_来源一节的类型不对时指明问题而不是抛出别的错误(row):
+    """汇总、总数都按改后的内容重算，只有类型或字段不对。"""
+    good = run([ev(1, 100, book((5000, 100)))])[0].manifest
+    assert manifest_problem(good) is None and manifest_problem({**good, "streams": {"ws": ROW}, "events_sha256": digest({"ws": ROW})}) is None
+    streams = {"ws": row}
+    count = row["count"] if isinstance(row, dict) and "count" in row else 1
+    try:
+        summed = digest(streams)
+    except TypeError:  # 浮点等本就不能求摘要
+        summed = "0" * 64
+    assert "来源" in manifest_problem({**good, "streams": streams, "events_sha256": summed, "event_count": count})
+
+
+@pytest.mark.parametrize("change", [{"streams": None}, {"streams": []}, {"streams": {7: ROW}}, {"event_count": True}, {"tie_policy": []}, {"stream_order": None}])
+def test_清单缺字段或整节类型不对时同样指明问题(change):
+    good = run([ev(1, 100, book((5000, 100)))])[0].manifest
+    assert manifest_problem({**good, **change})
+    for name in change:
+        assert manifest_problem({k: v for k, v in good.items() if k != name})
+    assert manifest_problem({k: v for k, v in good.items() if k != "events_sha256"}) and manifest_problem([]) and manifest_problem(None)
