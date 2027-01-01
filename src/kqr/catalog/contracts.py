@@ -11,8 +11,9 @@ from datetime import UTC, datetime
 
 from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import PageError, market_rows, source_definition
+from kqr.catalog.roster import Sightings
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
-from kqr.catalog.types import AverageRule, Contract, ContractDefinition, FeeQuery, PriceRange, RuleChange
+from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, FeeQuery, PriceRange, RuleChange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable, _instant
 
@@ -52,28 +53,32 @@ class _Claim:
     others: tuple[str, ...] = ()  # 同一内容的重送，与争议的其余各方
 
 
+def _frozen(value):
+    """可作键的同一内容：两值相等当且仅当所得相等，数字的不同写法仍相等。"""
+    if isinstance(value, dict):
+        return dict, frozenset((k, _frozen(v)) for k, v in value.items())
+    return (list, tuple(map(_frozen, value))) if isinstance(value, list) else value
+
+
 class _Source:
     """同一出处给出的各份不同内容：同一帧键的帧，或同一市场同一更新时刻的目录页。多于一份即自相矛盾，与收到次序及其间收到什么无关。"""
 
     def __init__(self):
-        self.versions: list[list] = []  # [内容, 所称, 各次收到的引用]
+        self.versions: dict[object, list] = {}  # 内容 → [所称, 各次收到的引用]，按首次收到的次序
 
     def add(self, content, claim: _Claim) -> None:
-        for v in self.versions:
-            if v[0] == content:
-                v[2].append(claim.evidence_id)
-                if claim.span and v[1].span and claim.span[1] < v[1].span[1]:
-                    v[1] = claim  # 同一时刻写得更精确
-                return
-        self.versions.append([content, claim, [claim.evidence_id]])
+        v = self.versions.setdefault(_frozen(content), [claim, []])
+        v[1].append(claim.evidence_id)
+        if claim.span and v[0].span and claim.span[1] < v[0].span[1]:
+            v[0] = claim  # 同一时刻写得更精确
 
     def claims(self, timed: bool = True) -> list[_Claim]:
         """各方都不作证，改记一段各字段都未知的争议。timed 为假表示这些内容没有共同的来源时刻，彼此不算矛盾。"""
         if not timed or len(self.versions) < 2:
-            return [replace(c, others=tuple(refs)) for _, c, refs in self.versions]
-        sides = [c for _, c, _ in self.versions]
+            return [replace(c, others=tuple(refs)) for c, refs in self.versions.values()]
+        sides = [c for c, _ in self.versions.values()]
         span = None if any(c.span is None for c in sides) else (min(c.span[0] for c in sides), max(c.span[1] for c in sides))
-        return [_Claim(span, None, sides[0].known_at_ns, sides[0].evidence_id, tuple(r for _, _, refs in self.versions for r in refs))]
+        return [_Claim(span, None, sides[0].known_at_ns, sides[0].evidence_id, tuple(r for _, refs in self.versions.values() for r in refs))]
 
 
 @dataclass
@@ -116,6 +121,7 @@ class ContractTable:
         self._disputes: dict[tuple, _Dispute] = {}
         self._sources: dict[tuple, dict[object, _Source]] = {}  # (环境, 合约) → 帧键，或目录页的更新时刻（无从得知为 0）→ 所称。只供 history
         self._facts: list[Fact] = []
+        self._sightings, self._told = Sightings(), {}  # _told：(环境, 合约) → 已记下的（事件, 收盘）
         kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
         for r in kept:
             _instant(r["received_at_ns"], "received_at_ns")
@@ -125,6 +131,7 @@ class ContractTable:
             except (PageError, _Unreadable) as e:
                 self.rejected.append({"raw_ref": rec["raw_ref"], "reason": str(e)})
         self._table = FactTable(self._facts)
+        self._sightings.close()
 
     # ---- 查询 ----
 
@@ -136,6 +143,24 @@ class ContractTable:
         if a.value.reason:
             return replace(a, value=None, reason=a.value.reason, detail=a.value.detail, related_evidence=a.value.against)
         return replace(a, value=a.value.contract)
+
+    def roster_as_of(self, environment: str, series: str, decision_time_ns: int, *, max_listing_age_ns: int | None) -> CatalogRoster:
+        """只用当时已收到的现行目录页、帧与事件记录。历史目录只列已结算的市场，不在此列。"""
+        t, out = decision_time_ns, []
+        listed, whole, tried = self._sightings.listing(environment, series, t, max_listing_age_ns)
+        for ticker, at, ref, doubt in self._sightings.members(environment, series, t):
+            if doubt:
+                out.append(CatalogMember(ticker, None, None, at, ref, "unsupported", doubt))
+                continue
+            a = self.contract_as_of(environment, ticker, t, max_age_ns=None)
+            event, close = self._table.as_of((environment, "member", ticker), t, max_age_ns=None).value or (None, None)
+            out.append(CatalogMember(ticker, event, close, at, ref, a.reason, a.detail, a.related_evidence))
+        floor, refs, tickers = whole or (None, (), frozenset())
+        missing = tuple(m.ticker for m in out if whole and m.first_seen_ns < listed.age_from_ns and (m.close_time_ns or 0) >= max(t, floor or 0) and m.ticker not in tickers)
+        named = {m.event_ticker for m in out}
+        reason = listed.reason or ("conflict" if missing else None)
+        detail = {"not_yet_available": "listing_incomplete" if tried else "never_listed", "conflict": "missing_known_markets"}.get(reason)
+        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, len(refs), missing, refs)
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""
@@ -166,16 +191,24 @@ class ContractTable:
         elif rec["path"] == "/events":
             self._belong(rec, _loads(rec["raw"]).get("events"))
         elif rec["path"] in ("/markets", "/historical/markets"):
-            rows, _ = market_rows(rec["raw"])
-            asked = rec["params"].get("series_ticker")
+            rows, body = market_rows(rec["raw"])
+            asked, live = rec["params"].get("series_ticker"), rec["path"] == "/markets"
+            if live:
+                self._sightings.page(rec, [r["ticker"] for r in rows], body.get("cursor"))
             for row in rows:
                 # 归属以行内事件代码为准，不靠请求补齐。证明不了归属的行不用，也不算看到市场
                 event = row.get("event_ticker")
                 if not isinstance(event, str) or not event:
+                    if live and asked:
+                        self._sightings.market(rec, asked, row["ticker"])
                     self._page_row(rec, row, str(asked or ""))  # 缺必需字段：停用该市场，不会产生定义
                 elif not (series := event.partition("-")[0]) or asked and series != asked:
-                    self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": row["ticker"], "reason": "series_mismatch" if series else "series_unproven"})
+                    self.rejected.append({"raw_ref": rec["raw_ref"], "ticker": row["ticker"], "reason": (doubt := "series_mismatch" if series else "series_unproven")})
+                    if live and asked:
+                        self._sightings.market(rec, asked, row["ticker"], doubt)
                 else:
+                    if live:
+                        self._sightings.market(rec, series, row["ticker"])
                     self._page_row(rec, row, series)
 
     def _series_page(self, rec: dict, name: str) -> None:
@@ -195,6 +228,7 @@ class ContractTable:
             raise _Unreadable("unreadable_events")
         changed = set()
         for row in rows:
+            self._sightings.event(rec, row["series_ticker"], row["event_ticker"])
             said = self._belongs.setdefault((rec["environment"], row["event_ticker"]), {}).setdefault(row["series_ticker"], {})
             if frame not in said:
                 if not said or frame is None:
@@ -265,6 +299,8 @@ class ContractTable:
         span = (sent * 10**6, (sent + 1) * 10**6) if type(sent) is int else None
         sent = span[0] if span else rec["received_at_ns"]
         patch = _patch(body) if kind == "market_lifecycle_v2" and name else None
+        if kind == "market_lifecycle_v2" and name:
+            self._sightings.market(rec, name.partition("-")[0], name)  # 帧不给出系列，按代码前缀归入
         claim = _Claim(span, patch or {}, rec["received_at_ns"], rec["raw_ref"])
         if first := self._frames.get(key):
             sha, first_ref, first_kind, first_name, first_sent, source = first
@@ -309,11 +345,17 @@ class ContractTable:
             self._emit(rec, env, ticker, m)
 
     def _emit(self, rec: dict, env: str, ticker: str, m: _Market) -> None:
-        now = rec["received_at_ns"]
-        if d := self._disputes.get((env, ticker)):
+        now, d = rec["received_at_ns"], self._disputes.get((env, ticker))
+        row = m.current
+        event = row.get("event_ticker")
+        said = (event if isinstance(event, str) and event else None, None if d else _value("close_time", row.get("close_time"))[0])
+        if self._told.get((env, ticker)) != said:
+            self._told[env, ticker] = said
+            self._facts.append(Fact((env, "member", ticker), _order(rec), said, rec["raw_ref"], now, "V1", m.seen_ns))
+        if d:
             self._facts.append(Fact((env, "contract", ticker), _order(rec), d.seen, d.evidence_id, now, "V1", m.seen_ns))
             return
-        seen, definition = self._judge(env, m.current, now)
+        seen, definition = self._judge(env, row, now)
         if definition:
             self._observe(rec, definition, "V1")
         self._facts.append(Fact((env, "contract", ticker), _order(rec), seen, rec["raw_ref"], now, "V1", m.seen_ns))

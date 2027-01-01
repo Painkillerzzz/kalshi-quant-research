@@ -11,6 +11,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from test_rules import btc, high
 
+from kqr.catalog import contracts
 from kqr.catalog.contracts import ContractTable, as_row
 from kqr.catalog.fees import FeeTable
 from kqr.catalog.mappings import APPROVALS, Approval
@@ -1192,6 +1193,41 @@ def test_three_versions_of_one_frame_void_every_market_they_name(order):
     for ticker in (BTC, "SYNBTC-OTHER"):
         got = [(h.reason, h.after_ns, {h.evidence_id, *h.related_evidence}) for h in c.history(ENV, ticker) if h.field == "price_ranges"]
         assert got[1:] == [("conflict", U13, refs)]
+
+
+@pytest.mark.parametrize("how", ["page", "frame"])
+def test_a_flood_of_versions_and_repeats_keeps_one_gap_and_every_reference(how):
+    """同一出处 300 份异文，各重送一次：区间、证据集合与当前答复同只有两份时一样。"""
+    send = lambda t, n: (  # noqa: E731
+        t.markets(40, closing("14:50:00", "14:00:10", custom_strike={"n": [n]})) if how == "page" else close_frame(t, 40, "14:50:00", sent=10, note=n)
+    )
+    def run(count):  # noqa: E306
+        t = Tape()
+        t.markets(0, closing("15:00:00", "13:00:00"))
+        refs = {send(t, n) for _ in range(2) for n in range(count)}
+        c = table(t.rows)
+        got = [h for h in c.history(ENV, BTC) if h.reason]
+        assert all({h.evidence_id, *h.related_evidence} == refs and len(h.related_evidence) == len(refs) - 1 for h in got)
+        return [(h.field, h.reason, h.after_ns, h.by_ns) for h in got], ask(c, 50).reason, ask(c, 39).value
+
+    assert run(300) == run(2) and run(2)[1] == "conflict"
+
+
+def test_finding_a_version_does_not_compare_it_with_every_other():
+    compared = []
+
+    class Text(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            compared.append(1)
+            return str.__eq__(self, other)
+
+    source = contracts._Source()
+    for n in range(1000):
+        source.add({"rules_primary": Text(f"v{n}")}, contracts._Claim(None, None, n, str(n)))
+    source.add({"rules_primary": Text("v7")}, contracts._Claim(None, None, 1000, "again"))
+    assert len(compared) < 100 and len(source.claims()[0].others) == 1001
 
 
 def test_history_ignores_notation_labels_historical_rows_and_input_order():
