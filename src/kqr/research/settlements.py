@@ -79,7 +79,7 @@ def reconcile(events: Iterable[Event], labels: Settlements, environment: str, ex
 
     各版按修订号对应，到账引用的也是修订号，须是标签库已有的一版，
     且写明的到账时刻不早于送达时已知的结算时刻：公布结果不等于资金可用。来源时间的精度不能用来放宽；
-    结算时刻只到秒的，到账须不早于那一秒的最后一刻，除非送达时已补足精度。据以放行的那次观测记入摘要。
+    停用的一版没有结果，写有结算时刻也不能作依据；其后才被更正或撤回的不受影响。结算时刻只到秒的，到账须不早于那一秒的最后一刻，除非送达时已补足精度。据以放行的那次观测记入摘要。
     `expected` 为本段内目录列为未收盘的市场，含定义不可用的，它们也在分母里；另核对事件中出现的全部市场；后者在本段开始前已有结算、回放又没有重述的，与本段无关，只有到账的仍须有依据并记入摘要。
     标签库已知而回放没有的同样拒绝，否则漏送不利的结算只会显示为未结持仓。
     """
@@ -111,8 +111,8 @@ def reconcile(events: Iterable[Event], labels: Settlements, environment: str, ex
         relied = []
         for revision, at, delivered, evidence in paid.get(ticker, ()):
             r = next((r for r in reversed(dated.get(revision, ())) if r.available_at_ns <= delivered), None)
-            if r is None or at < r.settled_at_ns + (SECOND - 1 if r.settled_at_coarse else 0):
-                raise SettlementMismatch(f"{ticker} 第 {revision} 版的到账没有依据：送达时标签库还没有这一版的结算时刻，或不能证明到账在结算之后")
+            if r is None or r.result is None or at < r.settled_at_ns + (SECOND - 1 if r.settled_at_coarse else 0):
+                raise SettlementMismatch(f"{ticker} 第 {revision} 版的到账没有依据：这一版没有结果（已停用），或送达时标签库还没有它的结算时刻，或不能证明到账在结算之后")
             relied.append([revision, at, delivered, evidence, _content(r)])
         if ticker not in expected and ticker not in replayed and all(r.available_at_ns < start_ns for r in first.values()):
             if relied:

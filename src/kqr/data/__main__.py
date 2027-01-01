@@ -11,7 +11,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from kqr.data.manifest import License
+from kqr.data.manifest import read_registry
 from kqr.data.report import coverage
 from kqr.data.store import Dataset, write
 from kqr.data.synthetic import DOMAINS, manifest, opener, world
@@ -43,7 +43,7 @@ def main(argv=None) -> int:
         write(args.out / "dataset", m, w.extractor.features, w.universe, slices)
         out = write_labels(args.out / "labels", w.labels, w.targets) | {"dataset": str(args.out / "dataset")}
     elif args.command == "report":
-        now = args.licenses and (lambda: {k: License(**v) for k, v in json.loads(args.licenses.read_text(encoding="utf-8")).items()})
+        now = args.licenses and partial(read_registry, args.licenses)
         out = coverage(Dataset(args.dataset, licenses=now))
     else:
         one, two = ({s.sample.sample_id: s.content_sha256() for s in Dataset(x).slices()} for x in (args.first, args.second))

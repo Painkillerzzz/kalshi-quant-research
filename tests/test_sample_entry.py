@@ -936,6 +936,33 @@ def test_an_older_market_may_still_be_paid_within_the_window(registry, store):
     go(desk(registry, Lab(store(tape()), change=change), labels=Settled(old_rows())))
 
 
+def withdrawn(r):
+    return replace(r, result=None, yes_value_e4=None, reason="withdrawn")
+
+
+@pytest.mark.parametrize("later", [(), (replace(label(1), revision=1, available_at_ns=3 * D),)])  # 其后是否另有有效的一版，都不能替它作证
+def test_a_version_without_a_result_cannot_justify_a_payment(registry, store, later):
+    """G5-EVAL-177-09：停用的一版也可以写有结算时刻，有时刻不等于有结果。没有到账时，它与本段无关。"""
+    rows = only(1, withdrawn(label(1)), *later)
+    pays = [True]
+    def change(setup, parts):
+        if pays and setup.start_ns <= 7 * D < setup.end_ns:
+            old_payment(parts["world"])
+    d = desk(registry, Lab(store(tape()), change=change), labels=Settled(rows))
+    with pytest.raises(SettlementMismatch, match="M1.*到账"):
+        go(d)
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+    pays.clear()
+    go(d)
+
+
+def test_a_version_later_superseded_may_still_have_been_paid(registry, store):
+    def change(setup, parts):
+        if setup.start_ns <= 7 * D < setup.end_ns:
+            old_payment(parts["world"])
+    go(desk(registry, Lab(store(tape()), change=change), labels=Settled(only(1, label(1), withdrawn(replace(label(1), revision=1, available_at_ns=3 * D))))))
+
+
 class Swapping(Settled):
     """第 `turn` 次索取起，补齐结算时刻的那次观测换了证据。"""
 
