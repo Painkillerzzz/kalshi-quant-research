@@ -227,27 +227,36 @@ def splits(w: World) -> tuple[Fold, ...]:
     return tuple(Fold(Scope(a.fold.index, a.fold.fit_time_ns, names(a.train)), names(a.validation), names(a.test), a.excluded) for a in found)
 
 
-def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3, tally: Tally | None = None) -> Artifact:
+def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3) -> Artifact:
     """path 为 table 或 deep。标签只取训练段。"""
-    scope, features = fold.scope, w.access.features
-    samples = list(w.access.slices(sample_ids=scope.ids))
-    targets = Targets.of(scope, {i: w.labels[i] for i in scope.ids}, samples)
-    static = TabularPrep.fit(features, samples, scope)
+    samples = tuple(w.access.slices(sample_ids=fold.scope.ids))
+    targets = Targets.of(fold.scope, {i: w.labels[i] for i in fold.scope.ids}, samples)
+    return _fit(w.access, fold.scope, samples, targets, w.states, path, seed=seed, epochs=epochs, tally=Tally(targets.lookup()))
+
+
+def fit_round(r, path: str, *, epochs: int = 3) -> Artifact:
+    """开发集一轮的训练，只用 kqr.learn.launch.Round 给出的样本、目标与登记。"""
+    return _fit(Memory(r.features, r.samples, r.snapshot_id), r.scope, r.samples, r.targets, r.states, path, seed=r.seed, epochs=epochs, tally=r.tally)
+
+
+def _fit(access: Memory, scope: Scope, samples: tuple[Slice, ...], targets: Targets, states: tuple[str, ...], path: str, *, seed: int, epochs: int, tally: Tally) -> Artifact:
+    static = TabularPrep.fit(access.features, samples, scope)
     preps, config = {"static": static.to_json()}, {"path": path}
     if path == "table":
         x = static.transform(samples).take(targets.ids).x
-        arrays = SoftmaxLinear(len(w.states)).fit(x, targets.y, targets.weight).state()
+        tally.whole(targets.ids, targets.y, targets.weight)
+        arrays = SoftmaxLinear(len(states)).fit(x, targets.y, targets.weight).state()
     else:
         from kqr.learn import demo_net
 
-        series = SeriesPrep.fit(features, samples, scope)
+        series = SeriesPrep.fit(access.features, samples, scope)
         preps["series"] = series.to_json()
         join = Collator(static, series)
-        config |= {"epochs": epochs, "width": demo_net.WIDTH, "loader": demo_net.loader(w.access, join, targets, scope, seed=seed).config()}
-        arrays = demo_net.fit(w.access, join, targets, scope, len(w.states), seed=seed, epochs=epochs, tally=tally)
+        config |= {"epochs": epochs, "width": demo_net.WIDTH, "loader": demo_net.loader(access, join, targets, scope, seed=seed).config()}
+        arrays = demo_net.fit(access, join, targets, scope, len(states), seed=seed, epochs=epochs, tally=tally)
     return Artifact(
-        model_id=f"demo-{path}", output="settlement", states=w.states, unit="", feature_version=features.feature_version, fold=scope.fold, cutoff_ns=scope.cutoff_ns, scope_sha256=scope.digest(),
-        training_digest=targets.digest, training_samples=len(targets.ids), snapshot_id=w.access.snapshot_id, seed=seed, config=config, preps=preps, arrays=arrays, code="demo", environment=runtime(),
+        model_id=f"demo-{path}", output="settlement", states=states, unit="", feature_version=access.features.feature_version, fold=scope.fold, cutoff_ns=scope.cutoff_ns, scope_sha256=scope.digest(),
+        training_digest=targets.digest, training_samples=len(targets.ids), snapshot_id=access.snapshot_id, seed=seed, config=config, preps=preps, arrays=arrays, code="demo", environment=runtime(),
         ready_at_ns=time.time_ns(), exploratory=False,
     )  # fmt: skip
 

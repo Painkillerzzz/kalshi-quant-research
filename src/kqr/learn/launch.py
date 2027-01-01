@@ -7,6 +7,7 @@
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from types import MappingProxyType
 
 import numpy as np
 
@@ -54,7 +55,7 @@ def state_of(named: Sequence[tuple[str, tuple[str, ...]]], labels: Sequence[Labe
 
 def table(r: Round) -> tuple[Artifact, Run]:
     """表格基线：只用标量特征的多分类线性模型，缺失值由训练段填补并另给掩码列。"""
-    r.tally.whole(r.targets.ids)
+    r.tally.whole(r.targets.ids, r.targets.y, r.targets.weight)
     prep = TabularPrep.fit(r.features, r.samples, r.scope)
     model = SoftmaxLinear(len(r.states)).fit(prep.transform(r.samples).take(r.targets.ids).x, r.targets.y, r.targets.weight)
     a = Artifact(
@@ -65,28 +66,67 @@ def table(r: Round) -> tuple[Artifact, Run]:
     return a, lambda slices: model.predict(prep.transform(slices).x)
 
 
+@dataclass(frozen=True)
+class Batch:
+    """一次试验的一折，全部模型都作答并核对完才生成。"""
+
+    split: Split
+    artifacts: Mapping[str, Artifact]
+    rows: Mapping[str, tuple[PredictionRow, ...]]
+
+
+@dataclass(frozen=True)
+class Results:
+    """同一次试验已完成的各折，可直接交给 predictions.stack。每次读取都是新的容器，改动不影响留存的一份。"""
+
+    folds: Mapping[int, Batch]
+
+    @property
+    def artifacts(self) -> dict[str, dict[int, Artifact]]:
+        return {name: {k: b.artifacts[name] for k, b in self.folds.items()} for name in self._names()}
+
+    @property
+    def rows(self) -> dict[str, list[PredictionRow]]:
+        return {name: [x for b in self.folds.values() for x in b.rows[name]] for name in self._names()}
+
+    def splits(self) -> tuple[Split, ...]:
+        return tuple(b.split for b in self.folds.values())
+
+    def _names(self) -> tuple[str, ...]:
+        return tuple(next(iter(self.folds.values())).artifacts) if self.folds else ()
+
+
+def _trial(job: Job) -> tuple:
+    return job.evaluate_on, job.seed, tuple(sorted(job.params.items()))
+
+
 @dataclass
 class Launcher:
-    """每轮为每个名称训练一个模型并作答。跑完后 artifacts、rows、splits() 可直接交给 predictions.stack。"""
+    """每轮为每个名称训练一个模型并作答，按试验（评估段、种子、参数）与折整批留存。
+
+    同一试验的同一折重跑时先清掉旧批次，中途失败即没有这一折；别的试验不受影响。
+    """
 
     access: DataAccess
     universe: Mapping[str, UniverseRow]  # 样本 → 全集中的一行
     states: tuple[str, ...]
     outcomes: Outcomes
     fits: Mapping[str, Fit]
+    labels_version: str  # 标签库的版本，取自其发布清单，照录进取样记录。这里只能核对标签内容，不能核实这个名称
     required: tuple[str, ...] = ()  # 缺了就不作答的标量特征；其余缺失由训练段填补并另给掩码列
-    artifacts: dict[str, dict[int, Artifact]] = field(default_factory=dict, init=False)
-    _rows: dict[str, dict[int, list[PredictionRow]]] = field(default_factory=dict, init=False, repr=False)
-    _splits: dict[int, Split] = field(default_factory=dict, init=False, repr=False)
+    _done: dict[tuple, dict[int, Batch]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        if not self.labels_version.strip():
+            raise ValueError("须写明标签库的版本")
         if unknown := set(self.required) - {c.name for c in self.access.features.features}:
             raise ValueError(f"必需特征不在清单中: {sorted(unknown)}")
 
     def __call__(self, job: Job) -> dict[str, dict[str, Prediction | Abstention]]:
+        self._clear(job)
         for_training(self.access)
         scope = Scope(job.fold.index, job.fold.fit_time_ns, frozenset(job.training))
-        samples = self._read(job.training)
+        samples = self._read(job.training, job.groups)
         values, excluded = {}, {}
         for s in samples:
             i = s.sample.sample_id
@@ -99,28 +139,47 @@ class Launcher:
         targets = Targets.of(scope, values, samples)
         if not targets.ids:
             raise ValueError(f"第 {scope.fold} 轮没有可用的训练目标")
-        r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, job.params, job.seed, Tally(()))
+        r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, MappingProxyType(dict(job.params)), job.seed, Tally({}))
         fitted = {name: self._fit(name, fit, r, intake) for name, fit in self.fits.items()}  # 全部训练完才读取待答样本
-        asked = self._read(job.questions)
+        asked = self._read(job.questions, job.groups)
         requests, rows = [job.questions[s.sample.sample_id] for s in asked], [self.universe[s.sample.sample_id] for s in asked]
-        self._splits[scope.fold] = Split(scope, frozenset(job.questions), {s.sample.sample_id: s.group_id for s in (*samples, *asked)})
-        out = {}
+        split = Split(scope, frozenset(job.questions), {i: job.groups[i] for i in (*job.training, *job.questions)})
+        out, rows_of = {}, {}
         for name, (a, run) in fitted.items():
             given = Predictor(a, run, self.outcomes, lambda s: job.questions[s.sample.sample_id])(asked, mode="out_of_fold")
             made = [abstain(x, reason) if (reason := self._missing(s)) else x for (x, _), s in zip(given, asked, strict=True)]
             if made:
                 check(made, asked, output=a.output, outcomes=self.outcomes, now_ns=time.time_ns(), universe=rows, requests=requests, features=self.access.features, model=a)
-            self.artifacts.setdefault(name, {})[scope.fold] = a
-            self._rows.setdefault(name, {})[scope.fold] = made
+            rows_of[name] = tuple(made)
             out[name] = {x.sample_id: prediction(x, q, a.card()) for x, q in zip(made, requests, strict=True)}
+        self._done.setdefault(_trial(job), {})[scope.fold] = Batch(split, {name: a for name, (a, _) in fitted.items()}, rows_of)
         return out
+
+    def results(self, job: Job) -> Results:
+        """job 所属试验已完成的各折，按折号排列。没有完成过的报 KeyError。"""
+        return Results(dict(sorted(self._done[_trial(job)].items())))
+
+    def _clear(self, job: Job) -> None:
+        kept = self._done.pop(_trial(job), {})
+        kept.pop(job.fold.index, None)
+        if kept:
+            self._done[_trial(job)] = kept
+
+    def _only(self) -> Results:
+        if len(self._done) > 1:
+            raise ValueError("留存了不止一次试验，请用 results(job) 点名")
+        return Results(dict(sorted(next(iter(self._done.values()), {}).items())))
+
+    @property
+    def artifacts(self) -> dict[str, dict[int, Artifact]]:
+        return self._only().artifacts
 
     @property
     def rows(self) -> dict[str, list[PredictionRow]]:
-        return {name: [x for _, made in sorted(by_fold.items()) for x in made] for name, by_fold in self._rows.items()}
+        return self._only().rows
 
     def splits(self) -> tuple[Split, ...]:
-        return tuple(self._splits[k] for k in sorted(self._splits))
+        return self._only().splits()
 
     def _missing(self, s: Slice) -> str | None:
         return next((f"missing:{v.name}:{v.reason}" for v in s.values if v.name in self.required and v.value is None), None)
@@ -131,7 +190,7 @@ class Launcher:
             raise ValueError("样本的状态表与登记的次序不符")
         return named
 
-    def _read(self, wanted: Mapping[str, object]) -> tuple[Slice, ...]:
+    def _read(self, wanted: Mapping[str, object], groups: Mapping[str, str]) -> tuple[Slice, ...]:
         rows = list(self.access.slices(sample_ids=frozenset(wanted))) if wanted else []
         roster(s.sample.sample_id for s in rows)
         found = {s.sample.sample_id: s for s in rows}
@@ -139,33 +198,37 @@ class Launcher:
             raise ValueError(f"读到 {len(extra)} 个没有要求的样本，例如 {min(extra)}")
         if missing := wanted.keys() - found.keys():
             raise ValueError(f"开发集中有 {len(missing)} 个样本在特征数据里读不到，例如 {min(missing)}")
+        if moved := [i for i in wanted if found[i].group_id != groups[i]]:
+            raise ValueError(f"{len(moved)} 个样本的分组与开发集冻结的不符，例如 {min(moved)}")
         return tuple(found[i] for i in wanted)
 
     def _evidence(self, samples: Sequence[Slice], training: Mapping[str, TrainingExample], scope: Scope) -> dict:
         """拟合时可见的输入与标签。同一样本键的标签或特征修订后摘要即不同，与读取次序无关。"""
-        inputs, labels, latest = [], [], 0
+        inputs, labels, groups, latest = [], [], [], 0
         for s in samples:
             i = s.sample.sample_id
             e = training[i]
             if s.request(self.universe[i], self.access.features).digest() != (asked := e.request.digest()):
                 raise ValueError(f"训练样本 {i} 的切片与开发集冻结的请求不符")
+            if e.group_id != s.group_id:
+                raise ValueError(f"训练样本 {i} 的分组与开发集冻结的不符")
             known = e.known_at_ns(exploratory=s.exploratory)
             if known is None or known > scope.cutoff_ns:
                 raise ValueError(f"训练样本 {i} 的标签在拟合截止时还不可见")
             latest = max(latest, known)
             inputs.append([i, asked])
+            groups.append([i, e.group_id])
             labels.append([i, sorted((asdict(x) for x in e.labels), key=lambda x: x["ticker"])])
-        return {"inputs_sha256": digest(sorted(inputs)), "labels_sha256": digest(sorted(labels, key=lambda x: x[0])), "labels_latest_ns": latest}
+        return {"inputs_sha256": digest(sorted(inputs)), "groups_sha256": digest(sorted(groups)), "labels_version": self.labels_version, "labels_sha256": digest(sorted(labels, key=lambda x: x[0])), "labels_latest_ns": latest}
 
     def _fit(self, name: str, fit: Fit, r: Round, intake: Mapping[str, object]) -> tuple[Artifact, Run]:
-        r = replace(r, tally=Tally(r.targets.ids))
-        a, run = fit(r)
+        a, run = fit(own := replace(r, targets=replace(r.targets), tally=Tally(r.targets.lookup())))  # 各模型各拿一份，互不影响
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")
         if not a.exploratory and any(s.exploratory for s in r.samples):
             raise ValueError(f"{name} 用了探索性样本训练，须标为探索性")
-        used = r.tally.settle()
+        used = own.tally.settle()
         if a.training_samples != used["used"]:
             raise ValueError(f"{name} 的模型自报的样本数 {a.training_samples} 与实际登记的 {used['used']} 不符")
         everyone = roster(s.sample.sample_id for s in r.samples)

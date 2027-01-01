@@ -51,7 +51,7 @@ def loader(access: DataAccess, collate: Collator, targets: Targets, scope: Scope
 
 def fit(access: DataAccess, collate: Collator, targets: Targets, scope: Scope, classes: int, *, seed: int, epochs: int, tally: Tally | None = None) -> dict[str, np.ndarray]:
     torch.manual_seed(seed)
-    tally = tally or Tally(targets.ids)
+    tally = tally or Tally(targets.lookup())
     data = loader(access, collate, targets, scope, seed=seed)
     net = _net(next(iter(data)), classes)
     optimizer = torch.optim.Adam(net.parameters(), lr=0.01)

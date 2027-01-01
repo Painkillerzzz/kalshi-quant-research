@@ -22,6 +22,7 @@ if HAVE["numpy"]:
     from kqr.research.registry import Registry
 
 ROOT = Path(__file__).resolve().parents[1]
+LABELS = "labels-v1"
 DOMAINS = ["btc15m", "weather_high", "nba_game"]
 
 
@@ -50,18 +51,18 @@ def case(request, tmp_path_factory):
         yield w, registry, freeze(registry, e.experiment_id, samples, Labels({s.sample.sample_id: demo.example(w, s).labels for s in slices}))
 
 
-def deep(w, r):
-    a = demo.train(w, r, "deep", seed=r.seed, epochs=2, tally=r.tally)
+def deep(r):
+    a = demo.fit_round(r, "deep", epochs=2)  # 只用 Round 给的内容，不碰 World
     return a, partial(demo.predict, a)
 
 
 def launcher(w, **fits):
-    return Launcher(w.access, w.universe, w.states, w.outcomes, fits or {"model": table})
+    return Launcher(w.access, w.universe, w.states, w.outcomes, fits or {"model": table}, LABELS)
 
 
 def test_every_fold_is_trained_answered_and_scored(case):
     w, registry, dev = case
-    run = launcher(w, model=partial(deep, w) if HAVE["torch"] else table, table=table)
+    run = launcher(w, model=deep if HAVE["torch"] else table, table=table)
     report = describe(registry, dev, run, params={}, seed=1, code_commit="test")
     assert report["universe"]["common_coverage"] == 1 and {len(x) for x in run.artifacts.values()} == {len(dev.allocations)}
     assert {a.fold for a in run.artifacts["table"].values()} == {a.fold.index for a in dev.allocations}
@@ -80,7 +81,7 @@ def test_fitting_reads_only_this_folds_training_and_questions(case):
             return w.access.slices(sample_ids=sample_ids)
 
     job = dev.job(0, "test", params={}, seed=1)
-    Launcher(Watched(), w.universe, w.states, w.outcomes, {"model": table})(job)
+    Launcher(Watched(), w.universe, w.states, w.outcomes, {"model": table}, LABELS)(job)
     assert asked == [set(job.training), set(job.questions)]
 
 
@@ -113,14 +114,14 @@ def test_declared_features_lead_to_abstention_with_the_reason(case):
     missing = lambda ids: {name: {i for i in ids for v in rows[i].values if v.name == name and v.value is None} for name in (v.name for v in rows[min(ids)].values)}  # noqa: E731
     name, expected = max(missing(job.questions).items(), key=lambda x: len(x[1]))
     assert expected
-    run = Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, required=(name,))
+    run = Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, LABELS, required=(name,))
     answers = run(job)["model"]
     refused = {i: a.reason for i, a in answers.items() if isinstance(a, Abstention)}
     assert refused.keys() == expected and all(x.startswith(f"missing:{name}:") and not x.endswith(":") for x in refused.values()) and answers.keys() == job.questions.keys()
     assert run.artifacts["model"][0].training_samples == len(job.training.keys() - missing(job.training)[name])
     assert not any(isinstance(a, Abstention) for a in launcher(w)(job)["model"].values())
     with pytest.raises(ValueError, match="不在清单"):
-        Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, required=("typo",))
+        Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, LABELS, required=("typo",))
 
 
 def test_access_opened_for_another_use_is_refused(case):
@@ -130,7 +131,7 @@ def test_access_opened_for_another_use_is_refused(case):
         use = "local_use"
 
     with pytest.raises(PermissionError, match="训练用途"):
-        Launcher(Local(w.access.features, w.access.rows), w.universe, w.states, w.outcomes, {"model": table})(dev.job(0, "test", params={}, seed=1))
+        Launcher(Local(w.access.features, w.access.rows), w.universe, w.states, w.outcomes, {"model": table}, LABELS)(dev.job(0, "test", params={}, seed=1))
 
 
 def test_missing_slices_and_mismatched_artifacts_are_refused(case):
@@ -139,7 +140,7 @@ def test_missing_slices_and_mismatched_artifacts_are_refused(case):
     gone = min(job.training)
     partial_access = demo.Memory(w.access.features, tuple(s for s in w.access.slices() if s.sample.sample_id != gone))
     with pytest.raises(ValueError, match="读不到"):
-        Launcher(partial_access, w.universe, w.states, w.outcomes, {"model": table})(job)
+        Launcher(partial_access, w.universe, w.states, w.outcomes, {"model": table}, LABELS)(job)
     if later.fold.index != job.fold.index:
         kept = {}
         launcher(w, model=lambda r: kept.setdefault("x", table(r)))(later)
@@ -182,7 +183,7 @@ def test_reading_a_sample_twice_or_one_not_asked_for_is_refused(case):
     other = w.access.get(min(job.questions))
     for change, message in ((lambda x: [x[0], *x], "重复"), (lambda x: [*x, other], "没有要求")):
         with pytest.raises(ValueError, match=message):
-            Launcher(Reader(w, change), w.universe, w.states, w.outcomes, {"model": table})(job)
+            Launcher(Reader(w, change), w.universe, w.states, w.outcomes, {"model": table}, LABELS)(job)
 
 
 def test_preprocessors_and_targets_refuse_a_repeated_sample(case):
@@ -200,15 +201,16 @@ def test_training_that_is_not_fully_counted_is_refused(case):
     w, job = first(case)
 
     def silent(r):  # 不经登记就训练
-        return table(replace(r, tally=Tally(r.targets.ids)))
+        return table(replace(r, tally=Tally(r.targets.lookup())))
 
     def miscounted(r):
         a, run = table(r)
         return replace(a, training_samples=a.training_samples - 1), run
 
     def partial_pass(r):
-        next(iter(r.tally.passing([r.targets.ids[:1], r.targets.ids[1:]], ids=tuple)))
-        return table(replace(r, tally=Tally(r.targets.ids)))
+        rows = [(i, *v) for i, v in r.targets.lookup().items()]
+        next(iter(r.tally.passing([rows[:1], rows[1:]], read=columns)))
+        return table(replace(r, tally=Tally(r.targets.lookup())))
 
     for fit, message in ((silent, "没有完整"), (miscounted, "样本数"), (partial_pass, "没有完整")):
         with pytest.raises(ValueError, match=message):
@@ -227,28 +229,41 @@ def test_preprocessor_roster_is_compared_with_the_samples_read(case):
         launcher(w, model=fewer)(job)
 
 
+def columns(rows):
+    return zip(*rows, strict=True)
+
+
 def test_each_pass_gives_every_sample_exactly_once():
-    ids = ("a", "b", "c")
-    go = lambda t, *batches: list(t.passing(batches, ids=tuple))  # noqa: E731
-    t = Tally(ids)
-    go(t, ("c", "a"), ("b",))
-    go(t, ("b",), ("a", "c"))
-    assert t.settle() | {"used_sha256": ""} == {"passes": 2, "used": 3, "used_sha256": "", "skipped": {}}
-    for batches, message in (((("a", "a"), ("b",)), "重复"), ((("a", "b"), ("b", "c")), "重复"), ((("a", "b"),), "缺少"), ((("a", "b", "c", "d"),), "名单外")):
+    want = {"a": (0, 0.5), "b": (1, 0.5), "c": (1, 1.0)}
+    go = lambda t, *batches: list(t.passing([[(i, *want.get(i, (0, 1.0))) for i in b] for b in batches], read=columns))  # noqa: E731
+    t = Tally(want)
+    go(t, "ca", "b")
+    go(t, "b", "ac")
+    got = t.settle()
+    assert (got["passes"], got["used"], got["skipped"]) == (2, 3, {})
+    for batches, message in ((("aa", "b"), "重复"), (("ab", "bc"), "重复"), (("ab",), "缺少"), (("abcd",), "名单外")):
         with pytest.raises(ValueError, match=message):
-            go(Tally(ids), *batches)
+            go(Tally(want), *batches)
     with pytest.raises(ValueError, match="没有完整"):
-        Tally(ids).settle()
-    t = Tally(ids)
+        Tally(want).settle()
+    t = Tally(want)
     t.skip(["b"], "no_trades")
-    go(t, ("c", "a"))
+    go(t, "ca")
     assert t.settle()["used"] == 2 and t.settle()["skipped"]["no_trades"]["count"] == 1
     with pytest.raises(ValueError, match="名单外"):
-        go(t, ids)
+        go(t, "abc")
     with pytest.raises(ValueError, match="开始之后"):
         t.skip(["a"], "late")
     with pytest.raises(ValueError, match="名单外"):
-        Tally(ids).skip(["x"], "typo")
+        Tally(want).skip(["x"], "typo")
+
+
+def test_a_pass_with_other_targets_or_weights_is_refused():
+    want = {"a": (0, 0.5), "b": (1, 1 / 3)}
+    for changed, message in (({"a": (1, 0.5)}, "目标"), ({"b": (1, 1.0)}, "权重")):
+        with pytest.raises(ValueError, match=message):
+            Tally(want).whole(*columns((i, *v) for i, v in (want | changed).items()))
+    Tally(want).whole(("a", "b"), (0, 1), (0.5, float.fromhex("0x1.555556p-2")))  # 单精度的三分之一
 
 
 @needs("torch")
@@ -265,16 +280,16 @@ def test_overlapping_loader_shards_are_caught(case):
     join = Collator(TabularPrep.fit(w.access.features, rows, fold.scope), SeriesPrep.fit(w.access.features, rows, fold.scope))
     loader = lambda shard: DataLoader(demo_net.SliceDataset(w.access, join, batch_size=32, targets=targets, shard=shard), batch_size=None)  # noqa: E731
     read = lambda *shards: (b for shard in shards for b in loader(shard))  # noqa: E731
-    list((t := Tally(targets.ids)).passing(read((1, 2), (0, 2))))
+    list((t := Tally(targets.lookup())).passing(read((1, 2), (0, 2))))
     assert t.settle()["used"] == len(targets.ids)
     for shards, message in ((((0, 2), (1, 2), (0, 2)), "重复"), (((0, 2),), "缺少")):
         with pytest.raises(ValueError, match=message):
-            list(Tally(targets.ids).passing(read(*shards)))
+            list(Tally(targets.lookup()).passing(read(*shards)))
 
 
 def test_intake_is_recorded_and_ignores_reading_order(case):
     w, job = first(case)
-    a, b = (Launcher(Reader(w, change), w.universe, w.states, w.outcomes, {"model": table}) for change in (lambda x: x, lambda x: x[::-1]))
+    a, b = (Launcher(Reader(w, change), w.universe, w.states, w.outcomes, {"model": table}, LABELS) for change in (lambda x: x, lambda x: x[::-1]))
     a(job), b(replace(job, training=dict(reversed(job.training.items()))))
     a, b = a.artifacts["model"][0], b.artifacts["model"][0]
     assert a.intake == b.intake and a.version == b.version
@@ -308,3 +323,136 @@ def test_training_slice_that_differs_from_the_frozen_request_is_refused(case):
     features[k] = replace(features[k], value=12_345.0)
     with pytest.raises(ValueError, match="训练样本.*请求"):
         launcher(w)(replace(job, training=job.training | {i: replace(e, request=replace(e.request, features=tuple(features)))}))
+
+
+# ---- 冻结的分组、互不影响的训练、整批发布 ----
+
+
+def regrouped(w, rename):
+    """切片与全集同步改分组，样本键、请求与标签不变。"""
+    rows = tuple(replace(s, group_id=rename(s)) for s in w.access.slices())
+    universe = {s.sample.sample_id: replace(w.universe[s.sample.sample_id], group_id=s.group_id) for s in rows}
+    return Launcher(demo.Memory(w.access.features, rows), universe, w.states, w.outcomes, {"model": table}, LABELS)
+
+
+def test_groups_split_or_merged_after_freezing_are_refused(case):
+    w, job = first(case)
+    training, held = min(job.training), min(job.questions)
+    others = {job.groups[i] for i in job.training} - {job.groups[training]}
+    for i, name in ((training, "split"), (training, min(others)), (held, "split")):
+        with pytest.raises(ValueError, match="分组"):
+            regrouped(w, lambda s: name if s.sample.sample_id == i else s.group_id)(job)
+    regrouped(w, lambda s: s.group_id)(job)
+    renamed = {i: replace(e, group_id="other") if i == training else e for i, e in job.training.items()}
+    with pytest.raises(ValueError, match="分组"):
+        launcher(w)(replace(job, training=renamed))
+
+
+def test_groups_and_weights_are_bound_to_the_model(case):
+    w, job = first(case)
+    i = min(job.training)
+    one, two = launcher(w), regrouped(w, lambda s: "split" if s.sample.sample_id == i else s.group_id)
+    one(job)
+    two(replace(job, groups=job.groups | {i: "split"}, training=job.training | {i: replace(job.training[i], group_id="split")}))
+    a, b = one.artifacts["model"][0], two.artifacts["model"][0]
+    alone = sum(g == job.groups[i] for k, g in job.groups.items() if k in job.training) == 1
+    assert a.intake["groups_sha256"] != b.intake["groups_sha256"] and (a.intake["weights_sha256"] == b.intake["weights_sha256"]) == alone and a.version != b.version
+
+
+@pytest.mark.parametrize("field", ["y", "weight"])
+def test_one_fit_cannot_change_what_the_next_one_trains_on(case, field):
+    w, job = first(case)
+
+    def rude(r):
+        x = getattr(r.targets, field)
+        with pytest.raises(ValueError):
+            x[:] = 1 - x
+        with pytest.raises(ValueError):
+            x.setflags(write=True)
+        with pytest.raises(TypeError):
+            r.params["seed"] = "changed"
+        object.__setattr__(r.targets, field, 1 - x)  # 绕过冻结也只影响自己
+        return table(r)
+
+    with pytest.raises(ValueError, match="目标|权重"):
+        launcher(w, rude=rude)(job)
+
+    def polite(r):
+        object.__setattr__(r.targets, field, 1 - (kept := getattr(r.targets, field)))
+        object.__setattr__(r.targets, field, kept)
+        return table(r)
+
+    versions = set()
+    for fits in ({"a": polite, "table": table}, {"table": table, "a": polite}, {"table": table}):
+        run = launcher(w, **fits)
+        run(job)
+        versions.add(run.artifacts["table"][0].version)
+    assert len(versions) == 1
+
+
+def test_a_failed_attempt_leaves_nothing_mixed(case):
+    w, job = first(case)
+    broken = []
+
+    def fragile(r):
+        a, run = table(r)
+        return a, lambda s: 1 / 0 if broken else run(s)
+
+    run = launcher(w, model=table, fragile=fragile)
+    run(job)
+    old = run.results(job)
+    assert run.results(job).rows == old.rows == run.rows and run.splits() == old.splits()
+    broken.append(1)
+    other = replace(job, seed=2)
+    with pytest.raises(ZeroDivisionError):
+        run(other)
+    assert run.results(job).rows == old.rows and {a.seed for x in run.artifacts.values() for a in x.values()} == {job.seed}
+    with pytest.raises(KeyError):
+        run.results(other)
+    with pytest.raises(ZeroDivisionError):  # 同一试验重跑失败：这一折整批清掉
+        run(job)
+    with pytest.raises(KeyError):
+        run.results(job)
+    broken.clear()
+    run(job), run(other)
+    assert {a.seed for x in run.results(other).artifacts.values() for a in x.values()} == {2} and run.results(job).rows.keys() == {"model", "fragile"}
+    with pytest.raises(ValueError, match="不止一次试验"):
+        run.artifacts  # noqa: B018
+
+
+def test_changing_returned_results_does_not_change_the_kept_ones(case):
+    w, job = first(case)
+    run = launcher(w)
+    run(job)
+    run.rows["model"].clear(), run.artifacts["model"].clear()
+    assert run.rows["model"] and run.artifacts["model"]
+
+
+@needs("torch")
+def test_deep_path_handles_abnormal_settlement_and_missing_features(case):
+    w, _, dev = case
+    job = dev.job(0, "test", params={}, seed=1)
+    i = min(job.training)
+    e = job.training[i]
+    job = replace(job, training=job.training | {i: replace(e, labels=(replace(e.labels[0], result="scalar"), *e.labels[1:]))})
+    rows = list(w.access.slices(sample_ids=job.training.keys() | job.questions.keys()))
+    name = max((v.name for v in rows[0].values), key=lambda n: sum(v.value is None for s in rows for v in s.values if v.name == n))
+    run = Launcher(w.access, w.universe, w.states, w.outcomes, {"model": deep}, LABELS, required=(name,))
+    answers = run(job)["model"]
+    a = run.artifacts["model"][0]
+    dropped = sum(x["count"] for x in a.intake["excluded"].values())
+    assert dropped >= 1 and a.training_samples == a.intake["used"] == len(job.training) - dropped and a.intake["passes"] == 2
+    assert {k for k, x in answers.items() if isinstance(x, Abstention)} == {s.sample.sample_id for s in rows if s.sample.sample_id in job.questions for v in s.values if v.name == name and v.value is None}
+
+
+def test_label_store_version_is_recorded(case):
+    w, job = first(case)
+    with pytest.raises(ValueError, match="标签库"):
+        Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, " ")
+    versions = set()
+    for name in ("labels-v1", "labels-v2"):
+        run = Launcher(w.access, w.universe, w.states, w.outcomes, {"model": table}, name)
+        run(job)
+        assert run.artifacts["model"][0].intake["labels_version"] == name
+        versions.add(run.artifacts["model"][0].version)
+    assert len(versions) == 2

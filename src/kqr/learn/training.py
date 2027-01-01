@@ -86,8 +86,9 @@ class Tally:
     每一遍都须恰好给出名单内的全部样本各一次；要调权重用样本权重，不用重复样本。有意不用的样本先以 skip 写明原因。
     """
 
-    def __init__(self, ids: Iterable[str]):
-        self._ids, self._skipped = frozenset(ids), {}
+    def __init__(self, given: Mapping[str, tuple[int | float, float]]):
+        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。"""
+        self._given, self._ids, self._skipped = dict(given), frozenset(given), {}
         self._started = self._passes = 0
 
     def skip(self, ids: Iterable[str], reason: str) -> None:
@@ -99,31 +100,38 @@ class Tally:
         self._ids -= ids
         self._skipped.setdefault(reason, set()).update(ids)
 
-    def passing(self, batches: Iterable, *, ids: Callable[[object], Iterable[str]] = lambda b: b["sample_id"]) -> Iterator:
-        """包住一遍训练的全部批次。默认读 SliceDataset 的批次。"""
+    def passing(self, batches: Iterable, *, read: Callable[[object], Iterable] = lambda b: (b["sample_id"], b["y"], b["weight"])) -> Iterator:
+        """包住一遍训练的全部批次。read 从一个批次取出样本键、目标与权重，默认读 SliceDataset 的批次。"""
         self._started += 1
         seen = set()
         for b in batches:
-            now = list(ids(b))
+            ids, *given = read(b)
+            now = list(ids)
             if outside := set(now) - self._ids:
                 raise ValueError(f"训练批次里有 {len(outside)} 个名单外或已跳过的样本，例如 {min(outside)}")
             if len(now) != len(set(now)) or seen & set(now):
                 raise ValueError("同一遍训练里有样本重复")
+            for what, k, found in zip(("目标", "权重"), (0, 1), given, strict=True):
+                want = np.array([self._given[i][k] for i in now])
+                if want.dtype.kind == "f":  # 张量是单精度
+                    want, found = want.astype(np.float32), np.asarray(found, np.float32)
+                if not np.array_equal(want, np.asarray(found)):
+                    raise ValueError(f"训练批次里的{what}与本轮给出的不符")
             seen |= set(now)
             yield b
         if seen != self._ids:
             raise ValueError(f"这一遍训练缺少 {len(self._ids - seen)} 个样本")
         self._passes += 1
 
-    def whole(self, ids: Iterable[str]) -> None:
+    def whole(self, ids: Iterable[str], y, weight) -> None:
         """一次交给模型的整张表，算一遍。"""
-        for _ in self.passing([ids], ids=tuple):
+        for _ in self.passing([(ids, y, weight)], read=tuple):
             pass
 
     def settle(self) -> dict:
         if not self._passes or self._passes != self._started:
             raise ValueError(f"没有完整登记训练所用的样本：开始 {self._started} 遍，完整的 {self._passes} 遍")
-        return {"passes": self._passes, "used": len(self._ids), "used_sha256": roster(self._ids), "skipped": counted(self._skipped)}
+        return {"passes": self._passes, "used": len(self._ids), "used_sha256": roster(self._ids), "weights_sha256": digest([[i, repr(self._given[i][1])] for i in sorted(self._ids)]), "skipped": counted(self._skipped)}
 
 
 def still_allowed(access) -> None:
@@ -173,6 +181,13 @@ class Targets:
     scope_sha256: str
     snapshot_id: str
     feature_version: str
+
+    def __post_init__(self):
+        """数组取自不可写的内存，原地改动即报错，也不能重新打开写入。"""
+        for k in ("y", "weight"):
+            x = getattr(self, k)
+            if x.size:
+                object.__setattr__(self, k, np.frombuffer(x.tobytes(), x.dtype).reshape(x.shape))
 
     @classmethod
     def of(cls, scope: Scope, values: Mapping[str, int | float], slices: Iterable[Slice]) -> "Targets":
