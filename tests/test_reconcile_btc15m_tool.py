@@ -285,6 +285,30 @@ def test_a_capture_that_proves_less_than_the_whole_list_excuses_nothing(check, s
     assert (code, out["quarters_confirmed_unlisted"], out["anomaly_denominator"]) == (0, 1, 3)
 
 
+@frozen_or_not
+@pytest.mark.parametrize("first", [True, False])
+def test_one_capture_that_saw_the_event_outweighs_another_that_did_not(check, second_quarter_paused, frozen, first, tmp_path):
+    """见到它的那次点查没有写明时间，因而不成立；另一次一切正常。仍缺一份，没有分母。"""
+    rows, name = but(1), event_name("KXBTC15M", ENDS[1])
+    with SegmentStore(tmp_path / "a", environment="synthetic") as s:
+        if not first:
+            prove_absent(s, ends(1), run_id="b")
+        s.append({"kind": "rest_page", "path": f"/events/{name}", "params": {}, "run_id": "x", "series": "KXBTC15M", "requested_at_ns": 1, "received_at_ns": 2, "raw": json.dumps({"event": {"event_ticker": name, "series_ticker": "KXBTC15M"}})})
+        if first:
+            prove_absent(s, ends(1), run_id="b")
+    code, out, _ = check(rows, *frozen, "--absence-dir", str(tmp_path / "a"), captures=[{"live": rows}])
+    assert (code, out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["quarters_missing"], out["anomaly_denominator"]) == (3, 1, 0, 1, None) and "event_exists" in out["absence_problems"]
+
+
+@frozen_or_not
+def test_a_market_filed_under_the_event_of_a_paused_quarter_is_not_excused(check, second_quarter_paused, frozen):
+    """市场目录里有一份挂在该事件名下，收盘却写在范围之外。"""
+    rows = but(1)
+    stray = {**contract(ENDS[3]), "ticker": "KXBTC15M-STRAY", "event_ticker": event_name("KXBTC15M", ENDS[1]), "close_time": iso(ENDS[3] + 86400)}
+    code, out, _ = check(rows, *frozen, captures=[{"live": [*rows, stray]}], evidence={"listed": ends(1)})
+    assert (code, out["quarters_unobserved"], out["quarters_confirmed_unlisted"], out["anomaly_denominator"]) == (3, 0, 0, None)
+
+
 def test_evidence_from_another_environment_is_refused(check, second_quarter_paused, tmp_path):
     with SegmentStore(tmp_path / "a", environment="demo") as s:
         prove_absent(s, ends(1))

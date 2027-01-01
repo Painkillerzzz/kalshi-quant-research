@@ -104,6 +104,64 @@ def test_an_event_seen_by_any_capture_outweighs_a_later_denial(tmp_path, good):
     assert q not in judge([*with_it, *good])[0] and judge([*with_it, *good])[0] == QUIET - {q}
 
 
+ODD = [None, "x", "2026-12-10T07:40:00.5Z", 7, iso(FIRST - 86400), iso(FIRST + QUARTER)]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("where", ["lookup", "enumeration"])
+@pytest.mark.parametrize("strike", ODD)
+def test_an_event_named_for_the_quarter_blocks_it_whatever_its_time_says(good, swap, where, strike):
+    """A 批见到了候选的代码，时间缺失、读不出或对不上，所以 A 不成立。B 批一切正常而答 404。见到过的优先，只影响这一个。"""
+    q = sorted(QUIET)[2]
+    name = event_name(SERIES, q)
+    odd = {**event(name, q), "strike_date": strike}
+    page = {**good[0], "run_id": "a", "path": "/events" if where == "enumeration" else f"/events/{name}", "raw": json.dumps({"events": [odd], "cursor": ""} if where == "enumeration" else {"event": odd})}
+    page["ingest_seq"] = 10**6 if swap else -1
+    page["params"] = page["params"] if where == "enumeration" else {}
+    proven, problems = judge([*good, page] if swap else [page, *good])
+    assert proven == QUIET - {q} and "event_exists" in problems
+
+
+@pytest.mark.parametrize("change", [{"raw": "{"}, {"raw": "[]"}, {"raw": "{}"}, {"run_id": None}, {"series": "OTHER"}])
+def test_an_answered_lookup_blocks_its_quarter_even_if_unreadable_or_unlabelled(good, change):
+    q = min(QUIET)
+    page = {**good[0], "run_id": "a", "path": f"/events/{event_name(SERIES, q)}", "params": {}, "raw": "{}", **change}
+    assert judge([page, *good])[0] == QUIET - {q}
+
+
+@pytest.mark.parametrize(("seen", "blocked"), [
+    ({"event_ticker": "SYN15M-ODD", "strike_date": iso(min(QUIET) - 60)}, {min(QUIET)}),
+    ({"event_ticker": None, "strike_date": iso(min(QUIET))}, {min(QUIET)}),
+    ({"event_ticker": "SYN15M-ODD", "strike_date": None}, QUIET),  # 说不清是哪一个
+    ({"event_ticker": "SYN15M-ODD", "strike_date": iso(FIRST)}, set()),
+    ({"event_ticker": "SYN15M-26DEC010000", "strike_date": None}, set()),
+    ({"event_ticker": "OTHER-1", "series_ticker": "OTHER", "strike_date": iso(min(QUIET))}, set()),
+])  # fmt: skip
+def test_a_doubtful_event_blocks_only_what_it_may_be(good, seen, blocked):
+    page = {**good[0], "run_id": "a", "raw": json.dumps({"events": [event("x", 0) | seen], "cursor": ""})}
+    assert judge([page, *good])[0] == QUIET - blocked
+
+
+def last_of(good, path):
+    return max(i for i, r in enumerate(good) if r["path"].startswith(path))
+
+
+@pytest.mark.parametrize("change", [{"status": None}, {"status": 500}, {"status": "404"}, {"status": 404.0}, {"status": True}, {"kind": "ws_frame"}, {"event": "gone"}, {"path": "/events/"}, {"path": "/markets/X"}, {"path": None}, {"requested_at_ns": 2**70}, {"received_at_ns": None}])
+def test_a_denial_must_be_a_recorded_404_of_that_very_lookup(good, change):
+    n = next(i for i, r in enumerate(good) if r.get("event") == "not_found")
+    bad = [{**r, "run_id": "a"} for r in spoil(good, n, **change)]
+    assert judge(bad)[0] == set() and judge([*bad, *good])[0] == QUIET and judge([*good, *bad])[0] == QUIET
+
+
+@pytest.mark.parametrize("which", ["first page", "middle page", "control before", "control after", "lookup"])
+def test_every_request_the_proof_rests_on_is_late_enough(good, which):
+    q = max(QUIET)
+    lookups = [i for i, r in enumerate(good) if r["path"] != "/events"]
+    n = {"first page": 0, "middle page": 1, "control before": lookups[0], "control after": lookups[-1], "lookup": lookups[-2]}[which]
+    early = [{**r, "run_id": "a"} for r in spoil(good, n, requested_at_ns=(q + MARGIN) * NS - 1)]
+    assert judge(early) == (QUIET - {q}, ["asked_too_early"]) and judge([*early, *good])[0] == QUIET
+
+
 def test_the_enumeration_must_agree_with_the_market_list_event_by_event(good):
     some = dict(list(LISTED.items())[1:])
     for closes in (some, LISTED | {"SYN15M-X": LAST}, {k: v + (k in some) for k, v in LISTED.items()}):
@@ -156,7 +214,7 @@ def raw(r, **kw):
     (lambda g: spoil(g, 0, raw="{"), "unreadable_evidence"),
     (lambda g: spoil(g, 0, raw=json.dumps({"events": [{**event("SYN15M-1", 0), "series_ticker": "OTHER"}], "cursor": ""})), "unreadable_evidence"),
     (lambda g: spoil(g, len(g) - 1, raw=json.dumps({"event": event("SYN15M-1", 0)})), "unreadable_evidence"),
-    (lambda g: spoil(g, 0, requested_at_ns=None), "request_time_missing"),
+    (lambda g: spoil(g, 0, requested_at_ns=None), "request_time_unusable"),
     (lambda g: [{k: v for k, v in r.items() if k != "run_id"} for r in g], "no_evidence"),
     (lambda g: [{**r, "series": "OTHER"} for r in g], "no_evidence"),
     (lambda g: [], "no_evidence"),

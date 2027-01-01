@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.core.canonical import FIXED, utc_ns  # noqa: E402
 from kqr.external.cfbench_history import HOUR, read  # noqa: E402
-from kqr.ingest.absence import MARGIN, paused, prove  # noqa: E402
+from kqr.ingest.absence import MARGIN, event_name, paused, prove  # noqa: E402
 from kqr.ingest.catalog import SIDES, verify_runs  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
@@ -148,7 +148,7 @@ def unobserved(records, quiet: set[int], first: int, last: int) -> tuple[set[int
     if any(None in c or len(c) > 1 for c in closes.values()):
         return set(), None
     known = {e: c for e, (c,) in closes.items() if first < c <= last}
-    return {q for q in quiet if any((q + MARGIN) * NS <= t for t in began) and not any(q - QUARTER < c <= q for c in known.values())}, known
+    return {q for q in quiet if any((q + MARGIN) * NS <= t for t in began) and event_name(SERIES, q) not in closes and not any(q - QUARTER < c <= q for c in known.values())}, known
 
 
 def one_environment(*readers: SegmentReader) -> str:

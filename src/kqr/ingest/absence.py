@@ -9,6 +9,7 @@
 """
 
 import argparse
+import re
 import sys
 import time
 import uuid
@@ -70,18 +71,19 @@ def prove(records, series: str, quiet: set[int], closes: dict[str, int], first: 
     """(quiet 中证实没有挂牌的刻钟, 没有通过的原因)。closes 为市场目录在 (first, last] 内见到的全部事件代码与收盘时刻。
 
     同一次取证须全部成立：枚举从首页接到末页；范围内每个事件的代码都符合 event_name；枚举与市场目录的事件恰好相同，收盘也相同。
-    逐个刻钟还须：枚举与任何一次点查都没有见到它；点查为 404；同次点查两侧对照都查到；枚举与点查都在收盘一小时之后才开始。
+    逐个刻钟还须：点查为 404；同次点查两侧对照都查到；枚举各页、该点查与对照都在收盘一小时之后才请求。
+    见到过的优先于没有见到：任何一条记录提到某个候选，不论所在的那次取证是否成立、先后如何，它都不算证实。
     """
     runs: dict[str, list[dict]] = {}
+    proven, problems, contradicted = set(), set(), set()
     for rec in records:
-        if rec.get("series") == series and "run_id" in rec and (rec["kind"] == "rest_page" or rec.get("event") == "not_found"):
+        contradicted |= _mentioned(rec, series, quiet)
+        if rec.get("series") == series and "run_id" in rec:
             runs.setdefault(rec["run_id"], []).append(rec)
-    proven, seen, problems = set(), set(), set()
     for recs in runs.values():
         listed, began, found, gone, why = _read(sorted(recs, key=lambda r: r["ingest_seq"]), series)
         inside = {e: c for e, c in listed.items() if c is None or first < c <= last}
-        seen |= {c for c in (*listed.values(), *found.values()) if c is not None}
-        if any(c is None or event_name(series, c) != e for e, c in (*inside.items(), *found.items())):
+        if any(c is None or event_name(series, c) != e for e, c in (*inside.items(), *((e, c) for e, (c, _) in found.items()))):
             why.add("event_name_unproven")
         if inside != closes:
             why.add("events_disagree_with_markets")
@@ -89,18 +91,48 @@ def prove(records, series: str, quiet: set[int], closes: dict[str, int], first: 
         if why:
             continue
         for q in quiet:
-            at, sides = gone.get(event_name(series, q)), controls(_block(q, quiet))
-            if at is None or min(at, began) < (q + MARGIN) * NS:
-                problems.add("not_looked_up" if at is None else "asked_too_early")
-            elif any(found.get(event_name(series, c)) != c for c in sides):
+            at, sides = gone.get(event_name(series, q)), [(c, found.get(event_name(series, c))) for c in controls(_block(q, quiet))]
+            if at is None:
+                problems.add("not_looked_up")
+            elif any(f is None or f[0] != c for c, f in sides):
                 problems.add("control_not_found")
+            elif min(at, began, *(f[1] for _, f in sides)) < (q + MARGIN) * NS:
+                problems.add("asked_too_early")
             else:
                 proven.add(q)
     if not runs:
         problems.add("no_evidence")
-    if contradicted := {q for q in quiet if any(q - QUARTER < c <= q for c in seen)}:
+    if contradicted:
         problems.add("event_exists")
     return proven - contradicted, sorted(problems)
+
+
+def _mentioned(rec: dict, series: str, quiet: set[int]) -> set[int]:
+    """一条记录所提到的候选刻钟。代码相符或时间落入都算，另一项缺失、读不出或对不上也算。本系列的事件若代码与时间都说不清，可能是任何一个。"""
+    path, names = str(rec.get("path")), {event_name(series, q): q for q in quiet}
+    if rec["kind"] != "rest_page" or not path.startswith("/events"):
+        return set()
+    out = {q for name, q in names.items() if path == f"/events/{name}"}  # 点查有了答复，内容读不出也不能算没有
+    try:
+        body = loads(rec["raw"])
+    except (ValueError, TypeError, KeyError):
+        return out
+    rows = [body.get("event"), *(body["events"] if isinstance(body.get("events"), list) else [])] if isinstance(body, dict) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("event_ticker")
+        name = name if isinstance(name, str) else ""
+        if row.get("series_ticker") != series and not name.startswith(f"{series}-"):
+            continue
+        try:
+            at = utc_ns(row["strike_date"])
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            at = None
+        out |= {q for q in quiet if name == event_name(series, q) or at is not None and (q - QUARTER) * NS < at <= q * NS}
+        if at is None and not re.fullmatch(re.escape(series) + r"-\d\d[A-Z]{3}\d{6}", name):
+            return set(quiet)
+    return out
 
 
 def _block(q: int, quiet: set[int]) -> set[int]:
@@ -114,46 +146,51 @@ def _block(q: int, quiet: set[int]) -> set[int]:
 
 
 def _read(recs: list[dict], series: str) -> tuple[dict, int, dict, dict, set]:
-    """一次取证的内容：(枚举到的事件与收盘, 枚举开始的时刻, 点查到的, 点查为 404 的与时刻, 不成立的原因)。"""
-    listed, found, gone, why, following, used, began, first_key, ended = {}, {}, {}, set(), None, set(), None, None, False
+    """一次取证的内容：(枚举到的事件与收盘, 枚举各页最早的请求时刻, 点查到的事件与（收盘, 请求时刻）, 点查为 404 的与请求时刻, 不成立的原因)。"""
+    listed, found, gone, why, asked_at, used, following, first_key, ended = {}, {}, {}, set(), [], set(), None, None, False
     for n, rec in enumerate(recs):
-        asked, path = rec.get("requested_at_ns"), rec["path"]
-        if type(asked) is not int:
-            why.add("request_time_missing")
-            asked = 0
-        if rec["kind"] != "rest_page":
-            gone[path.removeprefix("/events/")] = asked
+        asked, received, path = rec.get("requested_at_ns"), rec.get("received_at_ns"), rec.get("path")
+        if type(asked) is not int or type(received) is not int or asked > received:
+            why.add("request_time_unusable")
+            continue
+        params = {k: v for k, v in rec["params"].items() if v is not None} if isinstance(rec.get("params"), dict) else {}
+        name = path.removeprefix("/events/") if isinstance(path, str) and path.startswith("/events/") else None
+        if rec["kind"] == "rest_event" and rec.get("event") == "not_found" and type(rec.get("status")) is int and rec["status"] == 404 and name:
+            gone[name] = min(asked, gone.get(name, asked))
             continue
         try:
-            body = loads(rec["raw"])
-            rows = body["events"] if path == "/events" else [body["event"]]
-            events = {r["event_ticker"]: _instant(r.get("strike_date")) for r in rows}
-            if any(r["series_ticker"] != series for r in rows) or not all(isinstance(e, str) and e for e in events):
+            if rec["kind"] != "rest_page" or path != "/events" and (not name or params):
                 raise ValueError
-            if path != "/events":
-                if list(events) != [path.removeprefix("/events/")]:
+            body = loads(rec["raw"])
+            rows = [body["event"]] if name else body["events"]
+            events = {r["event_ticker"]: _instant(r.get("strike_date")) for r in rows}
+            if len(events) != len(rows) or any(r["series_ticker"] != series for r in rows) or not all(isinstance(e, str) and e for e in events):
+                raise ValueError
+            if name:
+                if list(events) != [name] or name in found:
                     raise ValueError
-                found |= events
+                found[name] = events[name], asked
                 continue
             after = next_cursor(body)
         except (ValueError, KeyError, TypeError, AttributeError, PaginationError):
             why.add("unreadable_evidence")
             continue
-        params = {k: v for k, v in rec["params"].items() if v is not None}
         cursor, limit = params.pop("cursor", None), params.get("limit")
-        began = asked if began is None else began
+        asked_at.append(asked)
         first_key = first_key or next(iter(events), None)
         if set(params) != {"series_ticker", "limit"} or params["series_ticker"] != series or type(limit) is not int or limit < 1:
             why.add("filtered")
         if cursor != following or (n and cursor is None) or cursor in used or cursor and (first_key in events or not events.keys() - listed.keys() and events):
             why.add("enumeration_broken")
+        if any(listed.get(e, c) != c for e, c in events.items()):
+            why.add("enumeration_conflict")  # 同一代码两种收盘
         used.add(cursor)
         listed |= events
         following = after
         ended = after is None
     if not ended:
         why.add("enumeration_incomplete")
-    return listed, began or 0, found, gone, why
+    return listed, min(asked_at, default=0), found, gone, why
 
 
 def _instant(text) -> int | None:
