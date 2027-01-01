@@ -70,12 +70,24 @@ def test_trd_136_05_a_promise_stands_after_its_proof_has_ended(check):
     t.trade(T0 + 20, "b", 2)  # 已承诺 2 至 19 秒
     event(21, "channel_degraded")
     event(22, "channel_recovered")
-    t.trade(T0 + 23, "b", 3, ts_ms=(T0 + 10) * 1000)  # 已知的编号，不是新成交
+    t.trade(T0 + 23, "b", 3, ts_ms=(T0 + 20) * 1000)  # 同一笔又送来一次，不是新成交
     t.trade(T0 + 24, "late", 4, ts_ms=(T0 + 15) * 1000)
     t.trade(T0 + 25, "late", 5, ts_ms=(T0 + 15) * 1000)
     t.trade(T0 + 60, "c", 6)
     code, out, _ = check(t)
     assert code == 3 and out["promises_broken"] == 1
+
+
+@pytest.mark.parametrize("conn", ["c1", "c2"], ids=["同一连接", "另一连接"])
+@pytest.mark.parametrize("change, broken", [({}, 0), ({"m": M2}, 1), ({"count": "9.00"}, 1), ({"ts_ms": (T0 + 16) * 1000}, 1)], ids=["原样重发", "另一市场", "数量不同", "时刻不同"])
+def test_trd_136_06_the_same_trade_id_counts_as_known_only_when_everything_matches(conn, change, broken):
+    """没有依据认定成交编号跨市场、跨订阅唯一，因此只有市场与内容全同才算同一笔。"""
+    t = Books().open(T0).open(T0, "c2", sub="b")
+    t.trade(T0 + 1, "a", 1)
+    t.trade(T0 + 15, "same", 2)
+    t.trade(T0 + 30, "b", 3)  # 已承诺 2 至 29 秒
+    t.trade(T0 + 31, "same", 4 if conn == "c1" else 1, conn=conn, **{"ts_ms": (T0 + 15) * 1000, **change})
+    assert tool.examine(in_order(t))["promises_broken"] == broken
 
 
 def test_a_promise_is_broken_by_what_another_lane_heard_but_only_for_its_own_markets(check):

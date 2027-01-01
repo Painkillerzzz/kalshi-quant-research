@@ -24,7 +24,7 @@ LAGS = ((0, "in_order"), (100, "within_100ms"), (1000, "within_1s"), (5000, "wit
 def examine(records) -> dict:
     count, causes, disorder, worst = Counter(), Counter(), Counter(), 0
     lanes, latest, proofs, markets = {}, {}, {}, {}  # 连接 → 路；订阅 → 已见最晚成交时刻；路 → 当前证明；订阅 → 见过的市场
-    covers, promised, heard = {}, {}, set()  # 路 → 市场；路 → 说过收全的各段，证明作废后仍算数；已见过的成交编号，只留散列
+    covers, promised, heard = {}, {}, set()  # 路 → 市场；路 → 说过收全的各段，证明作废后仍算数；已见过的成交，只留散列
     edges, spans, proven, rows = [None, None], {}, Counter(), ListDigest()
 
     def watched():
@@ -46,8 +46,9 @@ def examine(records) -> dict:
                 trades = []
             for trade_id, t in trades:
                 count["trade_frames"] += 1
-                fresh = hash(trade_id) not in heard  # 重发与另一路的同一笔不是新成交
-                heard.add(hash(trade_id))
+                key = hash((trade_id, *sorted(t.items())))  # 含市场与全部内容。编号未必跨市场唯一，只有全同的才是重发或另一路的同一笔
+                fresh = key not in heard
+                heard.add(key)
                 sub, ms = (conn, json.loads(r["raw"]).get("sid")), t["trade_time_ms"]
                 markets.setdefault(sub, set()).add(t["ticker"])
                 if t["is_block_trade"]:
