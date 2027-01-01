@@ -83,6 +83,10 @@ def source_sha256() -> str:
     return digest({str(p.relative_to(root)): sha256(p.read_bytes()) for p in sorted(root.rglob("*.py"))})
 
 
+class TooManyGuardCancels(RuntimeError):
+    """账户对同一委托自行撤单的次数超过限额。撤单被拒的回报又引出下一次撤单，不设限则永远跑不完。"""
+
+
 @dataclass(frozen=True)
 class ReplayConfig:
     environment: str
@@ -96,14 +100,15 @@ class ReplayConfig:
     inputs: Mapping[str, str]  # 每个可见数据源的输入摘要，键与 sources 相同
     code_version: str
     max_undecided: int = 10_000  # 每个来源同时留在内存里的事件上限；超过即终止运行，不截断
+    max_guard_cancels: int = 10  # 账户对同一委托自行撤单（含补撤）的次数上限；超过即终止运行，不截断
 
     def __post_init__(self):
         if self.environment not in ENVIRONMENTS:
             raise ValueError("环境缺失或未知")
-        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed", "max_undecided") if type(getattr(self, n)) is not int]:
+        if bad := [n for n in ("start_ns", "end_ns", "step_ns", "seed", "max_undecided", "max_guard_cancels") if type(getattr(self, n)) is not int]:
             raise TypeError(f"须为整数: {bad}")
-        if self.max_undecided <= 0:
-            raise ValueError("缓存限额须为正")
+        if self.max_undecided <= 0 or self.max_guard_cancels <= 0:
+            raise ValueError("缓存与撤单限额须为正")
         if self.step_ns <= 0 or self.end_ns <= self.start_ns or not self.code_version:
             raise ValueError("决策时段或代码版本不合法")
         object.__setattr__(self, "tie_policy", TiePolicy(self.tie_policy))
@@ -168,6 +173,8 @@ class _Run:
         self.heap: list[tuple] = []
         self.order = self.sent = 0
         self.last_book: dict = {}
+        self.ordered: dict[str, tuple] = {}  # 已送出的委托 → 市场
+        self.guarded: Counter = Counter()  # 账户对各委托自行撤单的次数
         self.timers: list[int] = []  # 已排定的唤醒时刻，由晚到早；只有早于全部已排定的才新增
         reverse = config.tie_policy is TiePolicy.ADVERSE_LAST
         streams = by_stream(events)
@@ -279,13 +286,20 @@ class _Run:
 
     def guard(self, at_ns, cause: str) -> None:
         """账户自行核对停机条件，只能撤单。不经过策略，但同样计入计算延迟：核对也要时间，且撤得晚对本方不利。"""
-        if (check := getattr(self.account, "on_clock", None)) is None:
+        if (check := getattr(self.account, "on_clock", None)) is None:  # 见 GuardedAccount
             return
         gate = check(at_ns)
         if not isinstance(gate, GateResult):
             raise TypeError("账户核对没有返回 GateResult")
         if gate.rejections or not all(isinstance(s.body, CancelRequested) for s in gate.submissions):
             raise ValueError("账户核对只能撤单，不得发出新单或拒绝意图")
+        for s in gate.submissions:  # 委托有限、每张的次数有限，所以自动撤单引出的回报链必然终止
+            name = s.body.intent_id
+            if self.ordered.get(name) != s.entity:
+                raise ValueError(f"账户自行撤单 {s.request_id} 的委托 {name} 从未送往该市场")
+            self.guarded[name] += 1
+            if self.guarded[name] > self.c.max_guard_cancels:
+                raise TooManyGuardCancels(f"委托 {name} 在 {at_ns} 第 {self.guarded[name]} 次自行撤单，超过限额 {self.c.max_guard_cancels}")
         if gate.submissions or gate.evidence:
             self.log(at_ns, "guard", cause=cause, submissions=plain(gate.submissions))
             self.evidence(at_ns, "guard", gate.evidence)
@@ -315,6 +329,10 @@ class _Run:
         self.log(at_ns, "gate", submissions=plain(gate.submissions), rejections=plain(gate.rejections))
         self.evidence(at_ns, "gate", gate.evidence)
         self.send(gate.submissions, at_ns, index)
+        for s in gate.submissions:
+            if not isinstance(s.body, CancelRequested):
+                name = s.body.get("intent_id") if isinstance(s.body, Mapping) else getattr(s.body, "intent_id", None)
+                self.ordered.setdefault(name, s.entity)
 
     def send(self, submissions, at_ns, key: int) -> None:
         """key 与请求标识一起决定抖动：策略的请求用决策序号，账户核对用当时的时刻。"""

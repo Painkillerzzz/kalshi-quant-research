@@ -6,10 +6,15 @@ import pytest
 from replay_stubs import ENV, MARKET, MS, StubAccount, StubVenue, buy, ev
 from test_replay_engine import config, fixed, rows
 from test_replay_engine import run as full_run
+from test_replay_rules import CASH, F1, RULES, Accounts, cash, gtc, ticker
+from test_replay_rules import ev as market_event
 
 from kqr.ledger.types import CancelRequested
-from kqr.replay.api import GateResult, Kind, LatencyModel, Report, Submission
-from kqr.replay.baselines import NeverTrade
+from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Report, Submission, Tier
+from kqr.replay.baselines import FixedIntents, NeverTrade
+from kqr.replay.engine import TooManyGuardCancels
+from kqr.sim.evidence import Grade
+from kqr.sim.venue import SimVenue
 
 
 def run(events, strategy=None, cfg=None, venue=None, account=None):
@@ -62,13 +67,13 @@ def test_每次送达之后与每个决策取账户快照之前各核对一次()
     assert rows(r, "guard") == []  # 没有请求就不留记录
 
 
-@pytest.mark.parametrize("at, cause", [(1000, "decision"), (1500, "account_event")])
+@pytest.mark.parametrize("at, cause", [(2000, "decision"), (1500, "account_event")])
 def test_核对返回的撤单按发单延迟到达_单独成一类并计入结论(at, cause):
     settled = ev(1, 1400, {"result": "yes"}, kind=Kind.RESULT, stream="res", seen=1500)
-    go = lambda acts: run([settled], cfg=config(latency=LatencyModel(100 * MS, 200 * MS, 50 * MS)), venue=Cancelling(), account=Guarded(acts=acts))  # noqa: E731
+    go = lambda acts: run([settled], fixed(1000), config(end_ns=2001 * MS, latency=LatencyModel(100 * MS, 200 * MS, 50 * MS)), venue=Cancelling(), account=Guarded(acts=acts))  # noqa: E731
     note = {"fee_version_id": "f1"}
     r = go({at: GateResult((cancel(),), (), (note,))})
-    (guard,), (arrival,) = rows(r, "guard"), rows(r, "arrival")
+    (guard,), (_, arrival) = rows(r, "guard"), rows(r, "arrival")
     assert (guard["at_ns"], guard["cause"]) == (at * MS, cause) and guard["submissions"][0]["request_id"] == "i1:cancel:1"
     assert arrival["at_ns"] == (at + 300) * MS and arrival["request_id"] == "i1:cancel:1"
     after = r.trace[guard["seq"] + 1]
@@ -91,14 +96,96 @@ def test_回报送达触发的撤单注明来源():
         GateResult((Submission("i2", MARKET, buy("i2")),)),
         GateResult((cancel(),), (("i1", "loss_limit"),)),
         GateResult((cancel(entity=("prod", MARKET[1])),)),
+        GateResult((cancel(entity=(ENV, "KXSYN-B")),)),
+        GateResult((cancel(intent_id="never_sent"),)),
         None,
     ],
 )
-def test_核对只能撤单_新单_拒绝或其他环境即终止(bad):
+def test_核对只能撤单_新单_拒绝_其他市场或从未送出的委托即终止(bad):
     with pytest.raises((ValueError, TypeError)):
-        run([], venue=Cancelling(), account=Guarded(acts={1000: bad}))
+        run([], fixed(1000), config(end_ns=2001 * MS), Cancelling(), Guarded(acts={2000: bad}))
 
 
 def test_没有实现核对的账户照常运行_与返回空时记录相同():
     plain, guarded = (run([], fixed(1000), account=a) for a in (StubAccount(), Guarded()))
     assert plain.trace == guarded.trace and plain.outcome_sha256 == guarded.outcome_sha256
+
+
+# 补撤必须有限（G4-CHAIN-05）
+
+
+@dataclass
+class Stubborn(Guarded):
+    """每次核对都换一个请求号再撤同一委托，从不等回报。"""
+
+    sent: int = 0
+
+    def on_clock(self, now_ns):
+        if not self.log:
+            return GateResult()
+        self.sent += 1
+        return GateResult((cancel(f"i1:cancel:{self.sent}"),))
+
+
+@pytest.mark.parametrize("latency", [LatencyModel(0, 0, 0), LatencyModel(10 * MS, 40 * MS, 30 * MS, 5 * MS)])
+def test_不断换请求号的撤单超过限额即报错_零延迟也不会卡死(latency):
+    account, venue = Stubborn(), Cancelling()
+    with pytest.raises(TooManyGuardCancels, match="委托 i1 .*第 4 次.*限额 3"):
+        run([], fixed(1000), config(latency=latency, max_guard_cancels=3), venue, account)
+    assert account.sent == 4 and len(venue.calls) <= 4
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.0])
+def test_撤单限额须为正整数(bad):
+    with pytest.raises((ValueError, TypeError)):
+        config(max_guard_cancels=bad)
+
+
+class Stopping(Accounts):
+    """收到停机信号后撤 a；被拒而又没有终态时补撤。"""
+
+    def __init__(self, patient=True):
+        super().__init__()
+        self.patient, self.sent, self.want = patient, 0, False
+
+    def on_account_event(self, event, now_ns):
+        self.want = True
+
+    def on_report(self, report, now_ns):
+        super().on_report(report, now_ns)
+        self.want |= report.kind == "cancel_rejected"
+
+    def on_clock(self, now_ns):
+        if not self.want:
+            return GateResult()
+        self.want, self.sent = not self.patient, self.sent + 1
+        body = CancelRequested(ENV, "a", "stop")
+        self.ledger.apply(body, now_ns)
+        return GateResult((Submission(f"a:cancel:{self.sent}", (ENV, ticker(0)), body),))
+
+
+def stopped(seed, patient=True):
+    """两个市场各挂一张；决策后 1 毫秒收到停机信号，撤单可能先于委托到达。乙市场 3 秒到期。"""
+    stop = Event("stop", 1, Kind.RESULT, (ENV, ticker(0)), 1000 * MS, MS, 1001 * MS, Tier.V1, "stop")
+    events = [market_event(0, 1, 100, Kind.BOOK, F1), market_event(1, 1, 100, Kind.BOOK, F1), stop]
+    cfg = config(end_ns=5000 * MS, latency=LatencyModel(10 * MS, 40 * MS, 30 * MS, 200 * MS), seed=seed)
+    account, venue = Stopping(patient), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+    plan = FixedIntents({1000 * MS: (gtc(0, "a"), gtc(1, "b", until_ms=3000))}, cfg.decision_times())
+    return run(events, plan, cfg, venue, account), account, venue
+
+
+def test_撤单先到被拒后补撤成功_预留只释放一次_其他市场照常到期():
+    early = [s for s in range(20) if [a["request_id"] for a in rows(stopped(s)[0], "arrival")].index("a:cancel:1") < [a["request_id"] for a in rows(stopped(s)[0], "arrival")].index("a")]
+    assert early  # 抖动确实能让撤单先到
+    r, account, venue = stopped(early[0])
+    account.ledger.audit()
+    assert 2 <= account.sent <= 10 and len(rows(r, "guard")) == account.sent
+    a, b = venue.record("a"), venue.record("b")
+    assert (a.cause, b.cause, b.closed_at_ns) == ("user", "expired", 3000 * MS + 1)
+    assert account.results == ["applied", "applied"] and cash(account.ledger) == (CASH, 0)
+    assert r.trace_sha256 == stopped(early[0])[0].trace_sha256
+
+
+def test_正式撮合下不等回报的撤单同样报错而不是返回结果():
+    with pytest.raises(TooManyGuardCancels):
+        stopped(1, patient=False)
