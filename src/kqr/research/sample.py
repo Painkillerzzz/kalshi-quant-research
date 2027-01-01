@@ -5,7 +5,7 @@
 """
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 
@@ -69,24 +69,31 @@ def recheck_venue(result: ReplayResult, record: Mapping, venue: SimVenue, rebuil
 
 
 def trade_reads(result: ReplayResult, record: Mapping, books: BookStore) -> dict[str, int]:
-    """策略逐次查询的逐笔有没有连续证明，由已核实的库逐次重算。
+    """策略逐次查询的逐笔有没有连续证明，由已核实的库逐次重算。只供诊断，不作门槛，也不能据此断定某段时间没有成交。
 
-    证明只随下一笔成交前移，其后的静默不算已证明，因此不作门槛，只列数：`trade_reads` 为查过逐笔的（决策，市场）数；
-    `proven` 为当时有证明、且证明早于所查下限开始的；`unbounded` 为没有给下限的，是否盖住所用的时段由特征一侧自己核对；
-    `tail_max_ns` 为有证明的各次里，证明止点到可见时刻的最长间隔。
+    查询按可见时刻取，证明按成交时刻计，且只随下一笔成交前移，其后的静默不算已证明。`trade_reads` 为查过逐笔的（决策，市场）数，其中：
+    `history` 当时已有某段连续证明，不论是否盖住所查的时段；`unbounded` 有不给下限的查询，是否盖住所用时段由特征一侧自己核对；
+    `bounded` 有给了下限的查询，只看回看最长的一次；`proven` 为 `bounded` 中证明不晚于下限开始、且止于下限之后的，即与所查时段相交；
+    `tail_max_ns` 为 `bounded` 各次所查时段末尾没有证明的最长一段，完全没有盖住的计整段。
     """
     start, step, stress = result.manifest["start_ns"], result.manifest["step_ns"], result.manifest["latency"]["feed_stress_ns"]
-    out = dict.fromkeys(("trade_reads", "trade_reads:proven", "trade_reads:unbounded", "trade_reads:tail_max_ns"), 0)
+    found = Counter({"trade_reads": 0} | {f"trade_reads:{k}": 0 for k in ("history", "unbounded", "bounded", "proven", "tail_max_ns")})
     for market, runs in record["policy_trades"].items():
-        for a, b, back in runs:
-            out["trade_reads"] += b - a
-            out["trade_reads:unbounded"] += (b - a) * (back is None)
+        for a, b, back, unbounded in runs:
+            found["trade_reads"] += b - a
+            found["trade_reads:unbounded"] += (b - a) * unbounded
+            found["trade_reads:bounded"] += (b - a) * (back is not None)
             for now in range(start + a * step, start + b * step, step):
-                proof = books.trade_coverage_as_of(market, now - stress)
-                if proof.ok and (back is None or proof.value.since_ns <= now - back):
-                    out["trade_reads:proven"] += 1
-                    out["trade_reads:tail_max_ns"] = max(out["trade_reads:tail_max_ns"], now - stress - proof.value.proved_ns)
-    return out
+                known = now - stress
+                proof = books.trade_coverage_as_of(market, known)
+                found["trade_reads:history"] += proof.ok
+                if back is None:
+                    continue
+                since = now - back
+                end = max(since, proof.value.proved_ns) if proof.ok else since
+                found["trade_reads:proven"] += end > since and proof.value.since_ns <= since
+                found["trade_reads:tail_max_ns"] = max(found["trade_reads:tail_max_ns"], known - end)
+    return dict(found)
 
 
 def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books: BookStore, venue: SimVenue, rebuilt: Mapping[str, tuple]) -> tuple[dict[str, int], dict[str, str]]:
