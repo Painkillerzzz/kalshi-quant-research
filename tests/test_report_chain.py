@@ -45,9 +45,9 @@ CASH = 100_000_000
 class Desk:
     """最薄的账户接入：预留即批准。reduce 为真时批准一半，用于核对缩量。"""
 
-    def __init__(self, reduce=False):
-        self.ledger, self.config, self.reduce = Ledger(ENV, 100, False), {"cash_e6": CASH}, reduce
-        self.ledger.apply(CashMove(ENV, "deposit", "external_flow", 0, CASH, "synthetic"), 0)
+    def __init__(self, reduce=False, environment=ENV):
+        self.ledger, self.config, self.reduce, self.environment = Ledger(environment, 100, False), {"cash_e6": CASH}, reduce, environment
+        self.ledger.apply(CashMove(environment, "deposit", "external_flow", 0, CASH, "synthetic"), 0)
 
     def view(self, now_ns):
         return None
@@ -80,6 +80,22 @@ class Deaf(Desk):
     def on_report(self, report, now_ns):
         if not isinstance(report.body, OrderClosed):
             super().on_report(report, now_ns)
+
+
+class Stops(Desk):
+    """账户自行撤单：first 起每次核对都撤一次，编号各不相同，至多 times 次。"""
+
+    def __init__(self, first, times, environment=ENV):
+        super().__init__(environment=environment)
+        self.first, self.times, self.sent = first * MS, times, 0
+
+    def on_clock(self, now_ns):
+        if now_ns < self.first or self.sent == self.times or self.ledger.order("i1") is None:
+            return GateResult()
+        self.sent += 1
+        body = CancelRequested(self.environment, "i1", "stop")
+        self.ledger.apply(body, now_ns)
+        return GateResult((Submission(f"stop:{self.sent}", (ENV, T), body),))
 
 
 class DropsFills(Desk):
@@ -290,7 +306,7 @@ def test_facts_of_another_environment_never_reach_the_report():
     foreign = [replace(x, intent=replace(x.intent, environment="paper")) for x in venue.records()]
     with pytest.raises(ValueError, match="不是同一份委托"):
         account_section(ledger, foreign, r.trace, run_id="x", end_ns=9000 * MS)
-    with pytest.raises(ValueError, match="账本预留"):
+    with pytest.raises(ValueError, match="账户环境"):
         account_section(Ledger("replay", 100, True), venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
 
 
@@ -741,6 +757,350 @@ def test_funnel_never_merges_one_reason_from_two_sources():
     assert sorted((f["reason_source"], f["count"]) for f in rows if f["reason"] == "ioc_remainder" and f["stage"] in ("filled", "partially_filled", "unfilled")) == [("venue_record", 1), ("venue_report", 1)]
 
 
+@pytest.mark.parametrize("order_first", [True, False])
+def test_cancels_sent_by_the_account_itself_are_matched_by_request(order_first):
+    """账户自行撤单记在 guard 里：同一委托撤两次、撤单先于委托到达都能对上；不算意图，也不因此告警。"""
+    r, ledger, venue = run([BOOK], intent(tif="gtc", valid_until_ns=4900 * MS), gtc="rest", account=Stops(2000, 2), **({} if order_first else {"jitter": 1500, "seed": 56}))
+    sent = [s["request_id"] for t in r.trace if t["type"] == "guard" for s in t["submissions"]]
+    assert sent == ["stop:1", "stop:2"] and set(sent) <= set(arrived := [t["request_id"] for t in r.trace if t["type"] == "arrival"])
+    assert (arrived[0] == "request:i1") == order_first
+    page = replay_section(r, venue.records(), (), run_id="r")
+    got = {(f["stage"], f["reason"]): f["count"] for f in page["funnel"]}
+    assert got["intent", None] == got["approved", None] == 1 and page["alerts"] == []
+    s = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    assert [(o["order_id"], o["state"], o["unfilled_reason"]) for o in s["orders"]] == [("i1", "canceled", "user")] and s["alerts"] == []
+    with pytest.raises(ValueError, match="没有送出记录"):
+        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "guard")), venue.records())
+    posing = tuple(t | {"type": "guard"} if t["type"] == "gate" else t for t in r.trace)  # 新单冒充账户自行撤单，会绕过意图与风控的计数
+    with pytest.raises(ValueError, match="只能撤单"):
+        funnel(cut(r, posing), venue.records())
+
+
+@pytest.fixture(scope="module")
+def two_orders():
+    return both_stopped(ENV)
+
+
+@pytest.fixture(scope="module")
+def split_orders():
+    """合成行情配 replay 账户：两种环境本来就可以不同。"""
+    return both_stopped("replay")
+
+
+def both_stopped(environment):
+    """两张挂单，各由账户自行撤一次；每次请求单独成批，便于改写记录。"""
+
+    class Both(Stops):
+        def on_clock(self, now_ns):
+            if now_ns < self.first or self.sent == 2:
+                return GateResult()
+            self.sent += 1
+            body = CancelRequested(environment, f"i{self.sent}", "stop")
+            self.ledger.apply(body, now_ns)
+            return GateResult((Submission(f"stop:{self.sent}", (ENV, T), body),))
+
+    rest = {"tif": "gtc", "valid_until_ns": 4900 * MS, "environment": environment}
+    return run([BOOK], intent("i1", **rest), intent("i2", **rest), gtc="rest", account=Both(2000, 2, environment))
+
+
+def both_pages(two_orders, change):
+    """改写回放记录后生成两页。两页须同样接受或同样拒绝；返回拒绝的原因，接受则为空。"""
+    r, ledger, venue = two_orders
+    trace = copy.deepcopy(list(r.trace))
+    change(trace, [t for t in trace if t["type"] == "guard"], next(t for t in trace if t["type"] == "gate" and t["submissions"]))
+    forged, out = cut(r, tuple(trace)), []
+    for page in (lambda: funnel(forged, venue.records()), lambda: account_section(ledger, venue.records(), forged.trace, run_id="x", end_ns=9000 * MS, market_environment=ENV)):
+        try:
+            page()
+            out.append(None)
+        except ValueError as e:
+            out.append(str(e))
+    assert out[0] == out[1]
+    return out[0]
+
+
+def rename(guard, name):
+    guard["submissions"][0]["request_id"] = name
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: g[0]["submissions"].append(g[1]["submissions"][0] | {"request_id": "stop:1"}),  # 同批
+    lambda t, g, gate: rename(g[1], "stop:1"),  # 跨批
+    lambda t, g, gate: rename(g[0], "request:i1"),  # 与风控放行的委托同号
+    lambda t, g, gate: gate["submissions"].append(g[0]["submissions"][0] | {"body": g[1]["submissions"][0]["body"]}),  # 风控与账户各撤一张
+    lambda t, g, gate: g[0]["submissions"].append(g[0]["submissions"][0] | {"entity": [ENV, "OTHER"]}),
+    lambda t, g, gate: g[0]["submissions"].append(g[0]["submissions"][0] | {"body": g[0]["submissions"][0]["body"] | {"evidence_id": "other"}}),
+], ids=["batch", "later-batch", "order-and-cancel", "gate-and-guard", "entity", "evidence"])  # fmt: skip
+def test_one_request_id_cannot_carry_two_contents(two_orders, change):
+    """G4-REPORT-16：后一份不得覆盖前一份。"""
+    assert "两份不同的内容" in both_pages(two_orders, change)
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: None,
+    lambda t, g, gate: g[0]["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: g[1]["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: gate["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: gate["submissions"].append(copy.deepcopy(gate["submissions"][0])),
+], ids=["as-is", "batch", "later-batch", "gate-and-guard", "order"])  # fmt: skip
+def test_resending_the_same_request_is_idempotent(two_orders, change):
+    r, _, venue = two_orders
+    assert both_pages(two_orders, change) is None
+    trace = copy.deepcopy(list(r.trace))
+    change(trace, [t for t in trace if t["type"] == "guard"], next(t for t in trace if t["type"] == "gate" and t["submissions"]))
+    assert funnel(cut(r, tuple(trace)), venue.records()) == funnel(r, venue.records())  # 重发不重复计数
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda t, g, gate: g[0]["submissions"][0].update(body={}), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0].update(body=None), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].pop("evidence_id"), "既不是委托也不是撤单"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].update(intent_id="ghost"), "从未送出"),
+    (lambda t, g, gate: t.insert(0, t.pop(t.index(g[0]))), "从未送出"),  # 撤单先于委托送出
+    (lambda t, g, gate: g[0]["submissions"][0].update(entity=[ENV, "OTHER"]), "市场或环境"),
+    (lambda t, g, gate: g[0]["submissions"][0]["body"].update(environment="prod"), "市场或环境"),
+    (lambda t, g, gate: next(a for a in t if a["type"] == "arrival" and a["request_id"] == "stop:1").update(entity=[ENV, "OTHER"]), "市场或环境"),
+    (lambda t, g, gate: gate["submissions"].append(gate["submissions"][0] | {"request_id": "again"}), "两个请求编号"),
+], ids=["empty", "none", "partial", "ghost", "too-early", "entity", "environment", "arrival", "renumbered"])  # fmt: skip
+def test_request_must_be_an_order_or_a_cancel_of_a_sent_one(two_orders, change, why):
+    """G4-REPORT-17：编号存在还不够，内容、目标与送出次序都须成立。"""
+    assert why in (both_pages(two_orders, change) or "")
+
+
+def first(trace, kind, request):
+    """该请求的第一条到达或回报记录。"""
+    return next(t if kind == "arrival" else t["report"] for t in trace if t["type"] == kind and (t if kind == "arrival" else t["report"])["request_id"] == request)
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: None,
+    lambda t, g, gate: g[1]["submissions"].append(copy.deepcopy(g[0]["submissions"][0])),
+    lambda t, g, gate: gate["submissions"].append(copy.deepcopy(gate["submissions"][0])),
+], ids=["guard", "cancel-resent", "order-resent"])  # fmt: skip
+def test_market_and_account_environments_may_differ(split_orders, change):
+    """G4-REPORT-18：合成行情配 replay 账户是合法组合，不得因两者不同而拒绝。"""
+    assert both_pages(split_orders, change) is None
+
+
+@pytest.mark.parametrize("account", ["replay", "paper"])
+@pytest.mark.parametrize("seed", [None, 56])
+def test_split_environments_with_a_plain_order_or_an_early_cancel(account, seed):
+    plain = run([BOOK], intent(environment=account), account=Desk(environment=account))
+    early = run([BOOK], intent(tif="gtc", valid_until_ns=4900 * MS, environment=account), gtc="rest", account=Stops(2000, 2, account), jitter=1500, seed=56)
+    r, ledger, venue = early if seed else plain
+    assert ([t["request_id"] for t in r.trace if t["type"] == "arrival"][0] == "stop:1") == bool(seed)
+    assert both_pages((r, ledger, venue), lambda *_: None) is None
+    s = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    assert s["environment"] == account and "合成行情" in render(sections={"account": s})["account.html"]  # 账户环境不是合成，也须标明输入是合成的
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: gate["submissions"][0].update(entity=["prod", T]),
+    lambda t, g, gate: gate["submissions"][0].update(entity=[ENV, "OTHER"]),
+    lambda t, g, gate: gate["submissions"][0]["body"].update(environment=ENV),
+    lambda t, g, gate: gate["submissions"][0]["body"]["market"].update(ticker="OTHER"),
+    lambda t, g, gate: g[0]["submissions"][0].update(entity=["prod", T]),
+    lambda t, g, gate: g[0]["submissions"][0].update(entity=["replay", T]),
+    lambda t, g, gate: g[0]["submissions"][0].update(entity=[ENV, "OTHER"]),
+    lambda t, g, gate: g[0]["submissions"][0]["body"].update(environment=ENV),
+    lambda t, g, gate: first(t, "arrival", "request:i1").update(entity=["prod", T]),
+    lambda t, g, gate: first(t, "report", "request:i1").update(entity=["prod", T]),
+    lambda t, g, gate: first(t, "report", "request:i1").update(entity=[ENV, "OTHER"]),
+    lambda t, g, gate: next(x["report"] for x in t if x["type"] == "report" and x["report"]["kind"] == "fill")["body"].update(environment=ENV),
+    lambda t, g, gate: next(x["report"] for x in t if x["type"] == "report" and x["report"]["kind"] == "fill")["body"].update(ticker="OTHER"),
+    lambda t, g, gate: next(x["report"] for x in t if x["type"] == "report" and x["report"]["kind"] == "closed")["body"].update(environment=ENV),
+], ids=["order-data", "order-ticker", "order-account", "order-body-ticker", "cancel-data", "cancel-data-as-account", "cancel-ticker", "cancel-account", "arrival-data",
+        "report-data", "report-ticker", "fill-account", "fill-ticker", "closed-account"])  # fmt: skip
+def test_each_environment_and_market_is_checked_on_its_own(split_orders, change):
+    assert "市场或环境" in (both_pages(split_orders, change) or "")
+
+
+def test_an_order_in_flight_is_checked_against_the_manifest_and_the_ledger():
+    """唯一一张委托还在途，没有到达可比：行情环境只能与清单比，账户环境只能与账本比。"""
+    r, _, _ = run([BOOK], intent(environment="replay"), account=Desk(environment="replay"))
+    desk = Desk(environment="replay")
+    desk.on_intents((intent(environment="replay"),), 1000 * MS)
+    ledger = desk.ledger
+    cut_at = next(n for n, t in enumerate(r.trace) if t["type"] == "gate") + 1
+    empty = type("Venue", (), {"records": lambda self: ()})()
+    base = (cut(r, r.trace[:cut_at]), ledger, empty)
+    assert both_pages(base, lambda *_: None) is None
+    assert "行情环境" in both_pages(base, lambda t, g, gate: gate["submissions"][0].update(entity=["prod", T]))
+    forged = copy.deepcopy(list(base[0].trace))
+    forged[-1]["submissions"][0]["body"]["environment"] = "paper"
+    with pytest.raises(ValueError, match="账户环境"):
+        account_section(ledger, (), forged, run_id="x", end_ns=9000 * MS)
+
+
+@pytest.fixture(scope="module")
+def late_cancels():
+    """两张委托都已了结，再由账户自行各撤一次，都被拒；另有一次由策略提出。"""
+
+    class Late(Stops):
+        def on_clock(self, now_ns):
+            if now_ns < self.first or self.sent == 2:
+                return GateResult()
+            self.sent += 1
+            return GateResult((Submission(f"stop:{self.sent}", (ENV, T), CancelRequested(ENV, f"i{self.sent}", "stop")),))
+
+    return run([BOOK], intent("i1"), intent("i2"), later={4000 * MS: (CancelRequested(ENV, "i1", "user"),)}, account=Late(2000, 2))
+
+
+def submission(trace, request):
+    return next(s for t in trace if t["type"] in ("gate", "guard") for s in t["submissions"] if s["request_id"] == request)
+
+
+def drop(trace, kind, request):
+    trace.remove(next(t for t in trace if t["type"] == kind and (t if kind == "arrival" else t["report"])["request_id"] == request))
+
+
+@pytest.mark.parametrize("request_id, other", [("stop:1", "stop:2"), ("cancel:i1", "stop:2")], ids=["guard", "gate"])
+@pytest.mark.parametrize("change, why", [
+    (lambda t, me, other: None, None),
+    (lambda t, me, other: submission(t, me)["body"].update(intent_id="i2"), "与它答复的请求不同"),
+    (lambda t, me, other: first(t, "report", me)["body"].update(intent_id="i2"), "与它答复的请求不同"),
+    (lambda t, me, other: first(t, "report", me).update(request_id=other), "与它答复的请求不同"),
+    (lambda t, me, other: first(t, "report", me).update(request_id="request:i1"), "与它答复的请求不同"),
+    (lambda t, me, other: first(t, "report", me).update(request_id="ghost"), "与它答复的请求不同"),
+    (lambda t, me, other: first(t, "report", me).update(entity=[ENV, "OTHER"]), "市场或环境"),
+    (lambda t, me, other: first(t, "report", me)["body"].update(cause="unknown_order"), "没有对应的到达"),
+    (lambda t, me, other: first(t, "report", me).update(occurred_at_ns=first(t, "report", me)["occurred_at_ns"] + 1), "没有对应的到达"),
+    (lambda t, me, other: drop(t, "arrival", me), "没有对应的到达"),
+    (lambda t, me, other: drop(t, "report", me), None),  # 回报还在途
+    (lambda t, me, other: (drop(t, "arrival", me), drop(t, "report", me)), None),  # 请求还在途
+    (lambda t, me, other: t.append(copy.deepcopy(next(x for x in t if x["type"] == "report" and x["report"]["request_id"] == me))), None),  # 同一回报再次送达
+    (lambda t, me, other: t.append({"type": "report", "at_ns": t[-1]["at_ns"], "report": first(t, "report", me) | {"report_id": "more"}}), "没有对应的到达"),
+], ids=["as-is", "target", "reported-target", "other-cancel", "an-order", "ghost", "market", "cause", "time", "no-arrival", "reply-in-flight", "in-flight", "redelivered",
+        "one-too-many"])  # fmt: skip
+def test_a_refused_cancel_must_answer_the_cancel_that_was_sent(late_cancels, change, why, request_id, other):
+    """G4-REPORT-19：拒撤回报带着撤单编号与目标，须与送出、到达一致。"""
+    got = both_pages(late_cancels, lambda t, g, gate: change(t, request_id, other))
+    assert got is None if why is None else why in (got or ""), got
+
+
+def test_a_resent_cancel_may_be_refused_once_per_arrival():
+    """同一撤单重发，先于委托到达时不认识，之后又因已了结被拒：两次答复不同，各对应一次到达。"""
+
+    class Twice(Desk):
+        due = [2000 * MS, 6000 * MS, 10**18]
+
+        def on_clock(self, now_ns):
+            if now_ns < self.due[0]:
+                return GateResult()
+            self.due.pop(0)
+            return GateResult((Submission("stop:1", (ENV, T), CancelRequested(ENV, "i1", "stop")),))
+
+    r, ledger, venue = run([BOOK], intent(), account=Twice(), jitter=1500, seed=56)
+    causes = [t["report"]["body"]["cause"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "cancel_rejected"]
+    assert sorted(causes) == ["already_closed", "unknown_order"]
+    assert both_pages((r, ledger, venue), lambda *_: None) is None
+    assert "没有对应的到达" in both_pages((r, ledger, venue), lambda t, g, gate: drop(t, "arrival", "stop:1"))
+
+
+def again(trace, kind, request, **change):
+    """在同一请求的第一条到达或回报之后，按时刻插入一份改动过的副本。"""
+    row = copy.deepcopy(next(t for t in trace if t["type"] == kind and (t if kind == "arrival" else t["report"])["request_id"] == request)) | change
+    trace.insert(next((n for n, t in enumerate(trace) if t["at_ns"] > row["at_ns"]), len(trace)), row)
+
+
+@pytest.mark.parametrize("request_id", ["request:i1", "stop:1"])
+@pytest.mark.parametrize("change", [{}, {"at_ns": 2500 * MS}, {"entity": [ENV, "OTHER"]}, {"entity": ["prod", T]}, {"request_id": "ghost"}], ids=["same-time", "later", "ticker", "data", "ghost"])
+def test_one_sending_arrives_at_most_once(two_orders, request_id, change):
+    """G4-REPORT-104-02：多出的到达不得静默忽略，逐字段相同的也不行，因为每次送出只到达一次。"""
+    got = both_pages(two_orders, lambda t, g, gate: again(t, "arrival", request_id, **change))
+    assert {"entity": "市场或环境", "request_id": "没有送出记录"}.get(next(iter(change), None), "到达次数多于送出次数") in (got or "")
+
+
+def test_arrivals_out_of_time_order_are_refused(two_orders):
+    """首次到达按记录次序认定，所以次序与时刻须一致。"""
+
+    def late(t, g, gate):
+        first(t, "arrival", "request:i1")["at_ns"] = 2500 * MS
+
+    assert "时刻倒退" in (both_pages(two_orders, late) or "")
+
+
+def test_an_arrival_cannot_precede_its_sending(two_orders):
+    def early(t, g, gate):
+        row = next(x for x in t if x["type"] == "arrival" and x["request_id"] == "stop:1")
+        t.remove(row)
+        t.insert(t.index(g[0]), row)
+
+    assert "没有送出记录" in (both_pages(two_orders, early) or "")
+
+
+@pytest.fixture(scope="module")
+def resent():
+    """委托首次即连发两份（同刻到达），下一次决策又重发一份：交易所受理第一份，其余答复重复。"""
+
+    class Resends(Desk):
+        def on_intents(self, intents, now_ns):
+            gate = super().on_intents(intents, now_ns)
+            self.first = getattr(self, "first", gate.submissions[0])
+            return replace(gate, submissions=(*gate.submissions, self.first))
+
+    return run([BOOK], intent("i1"), later={3000 * MS: (intent("i2", decided_at_ns=3000 * MS, valid_until_ns=4000 * MS),)}, account=Resends())
+
+
+def duplicates(trace):
+    return [t["report"] for t in trace if t["type"] == "report" and t["report"]["kind"] == "duplicate"]
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda t, g, gate: None, None),
+    (lambda t, g, gate: t.remove(next(x for x in t if x["type"] == "report" and x["report"]["kind"] == "duplicate")), None),  # 回报还在途
+    (lambda t, g, gate: gate["submissions"].pop(), "到达次数多于送出次数"),
+    (lambda t, g, gate: gate["submissions"][1]["body"].update(count_e2=100), "两份不同的内容"),
+    (lambda t, g, gate: gate["submissions"][1].update(entity=[ENV, "OTHER"]), "两份不同的内容"),
+    (lambda t, g, gate: again(t, "arrival", "request:i1"), "到达次数多于送出次数"),
+    (lambda t, g, gate: duplicates(t)[1].update(occurred_at_ns=duplicates(t)[1]["occurred_at_ns"] + 1), "没有对应的到达"),
+    (lambda t, g, gate: duplicates(t)[1].update(occurred_at_ns=duplicates(t)[0]["occurred_at_ns"]), "没有对应的到达"),
+    (lambda t, g, gate: duplicates(t)[0]["body"].update(cause="content_differs"), "没有对应的到达"),
+    (lambda t, g, gate: first(t, "report", "request:i1").update(occurred_at_ns=duplicates(t)[1]["occurred_at_ns"]), "没有对应的到达"),  # 受理只在首次到达时
+    (lambda t, g, gate: drop(t, "arrival", "request:i1"), "没有对应的到达"),
+], ids=["as-is", "reply-in-flight", "sent-once", "content", "market", "extra", "reply-time", "reply-to-the-other", "reply-cause", "accepted-later", "arrived-once"])  # fmt: skip
+def test_a_resent_order_is_accepted_once_and_then_answered_as_a_duplicate(resent, change, why):
+    r, _, venue = resent
+    at = [t["at_ns"] for t in r.trace if t["type"] == "arrival" and t["request_id"] == "request:i1"]
+    assert len(at) == 3 and at[0] == at[1] < at[2] and len(duplicates(r.trace)) == 2
+    got = both_pages(resent, change)
+    assert got is None if why is None else why in (got or ""), got
+    assert funnel(r, venue.records())["approved", None] == 2  # 重发不重复计数
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, g, gate: g[0]["submissions"][0]["body"].update(intent_id="i2"),
+    lambda t, g, gate: drop(t, "arrival", "stop:1"),
+], ids=["target", "no-arrival"])  # fmt: skip
+def test_an_order_closed_by_a_cancel_needs_that_cancel_to_arrive(two_orders, change):
+    """撤成的终态用原单编号答复，不能当作撤单的编号；但撤单须在终态那一刻到达，且目标是这张委托。"""
+    assert "没有在终结时到达的撤单" in (both_pages(two_orders, change) or "")
+
+
+def test_halt_on_the_real_account_reaches_the_dashboard(make):
+    """停机后由正式账户撤掉挂单：订单管理、正式账本、回放与看板一致，停机告警来自订单管理，不来自撤单记录。"""
+    account = make()
+    account.on_clock = lambda now_ns: GateResult()
+
+    def on_clock(now_ns):
+        if now_ns < 2000 * MS or account.oms.order("i1").cancel_requested:
+            return GateResult()
+        account._now = now_ns
+        account.oms.halt("演练", "op:1")
+        return account.on_intents((CancelRequested(ENV, "i1", "op:1"),), now_ns)
+
+    account.on_clock = on_clock
+    r, venue = oms_run(market()[:1], replace(chain_intent("gtc"), valid_until_ns=4900 * MS), gtc="rest", account=account)
+    guard = [t for t in r.trace if t["type"] == "guard"]
+    assert [len(g["submissions"]) for g in guard] == [1]
+    s, a, page = shown(account, records=venue.records(), trace=r.trace)
+    (o,) = s["orders"]
+    assert (o["state"], o["closure"]["reason"], o["closure"]["filled_e2"]) == ("canceled", "cancelled", 200) and s["equity"][-1]["cash_reserved_e6"] == 0
+    assert [(x["kind"], x["end_ns"]) for x in s["alerts"]] == [("manual_halt", None)] and "人工停机" in page
+    assert [x["unfilled_e2"] for x in a["opportunities"]] == [200]
+    assert replay_section(r, venue.records(), (), run_id="r")["alerts"] == []
+
+
 def test_reason_seen_only_in_the_venue_record_is_marked_unverified():
     """记录侧改写原因时回报无从反驳，因此页面注明未核对；终态原因在回报里，注明已核对。"""
     r, ledger, venue = run([BOOK], intent())
@@ -766,7 +1126,7 @@ def test_only_an_order_without_an_arrival_is_not_arrived():
     with pytest.raises(ValueError, match="没有送出记录"):
         funnel(cut(r, tuple(t for t in r.trace if t["type"] != "gate")), ())
     with pytest.raises(ValueError, match="未到达的委托却有回报"):
-        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "arrival")), ())
+        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "arrival" and not (t["type"] == "report" and t["report"]["kind"] == "cancel_rejected"))), ())
 
 
 def test_scenario_names_are_the_same_everywhere():
