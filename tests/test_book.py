@@ -1134,6 +1134,54 @@ def test_g1_write_03_certificates_fall_back_to_the_timely_lane(store, fault):
     assert {x["state"] for x in reported(rows, 40)[M1]["intervals"]} == {"valid"}
 
 
+def states(intervals):
+    """[(起, 状态, 原因)]，相邻同状态同原因的合并；起点取整到毫秒，以略去为排序而推迟的纳秒。"""
+    out = []
+    for x in sorted(intervals, key=lambda x: x["start_ns"]):
+        row = round(x["start_ns"] / 1e6), x["state"], x["cause"]
+        if round(x["end_ns"] / 1e6) > row[0] and (not out or out[-1][1:] != row[1:]):
+            out.append(row)
+    return out
+
+
+@pytest.mark.parametrize("extra,late", [(0, False), (1, True)])
+@pytest.mark.parametrize("crowd", [1, 50])
+def test_g1_write_03_ordering_never_makes_a_delta_late(store, extra, late, crowd):
+    """同一纳秒先收到若干条无关记录，再收到恰好晚 5 秒的增量：排序推迟的纳秒不计入延迟；真实多 1 纳秒则两侧都降级。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    at = 17 * S + extra
+    for _ in range(crowd):
+        note(t, 17, "heartbeat")
+        t.rows[-1]["received_at_ns"] = at
+    t.delta(17, 2, ts_ms=12_000)
+    t.rows[-1]["received_at_ns"] = at
+    t.delta(30, 3)
+    rows = in_order(t)
+    s = store(None, rows=rows)
+    assert s.certified_as_of(M1, 15 * S).ok is not late
+    (report,) = reported(rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+    assert report["receive_delay"][0]["over_5s"] == late
+
+
+def test_g1_write_03_a_clock_set_back_is_refused_by_both(store):
+    """20 秒后回拨到 17 秒：两侧同样从 12 秒起不可用，到读数追上为止。策略线的时刻仍严格递增。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(20, 2)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(18, 4, ts_ms=18_000)
+    t.delta(30, 5)
+    s = store(t)
+    assert {why(s.certified_as_of(M1, at * S)) for at in (13, 16, 19)} == {("invalid_book", "clock_went_back")}
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok
+    (report,) = reported(t.rows, 30).values()
+    assert states(report["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "clock_went_back"), (20_000, "valid", None)]
+    times = [r["available_at_ns"] for r in s.table("book_deltas")]
+    assert times == sorted(set(times))
+
+
 def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
     """随机的两路记录：任一时刻报告认为有效，当且仅当有一路的认证有效。"""
     rng = random.Random(7)
@@ -1145,7 +1193,8 @@ def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
             t.snap(0, 1, conn=conn)
             at, seq = 0.0, 1
             while at < 60:
-                at += rng.uniform(0.5, 6)
+                at += rng.choice((rng.uniform(0.5, 6), 1.0))  # 两路常在同一刻收到
+                at = round(at, rng.choice((0, 3)))
                 kind = rng.random()
                 if kind < 0.15:
                     t.add(at, "ws_event", conn, event="receive_paused", state="started")
@@ -1156,7 +1205,7 @@ def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
                     note(t, at, "receive_stalled", lasted_ms=rng.choice((3000, 7000)))
                 else:
                     seq += 2 if kind < 0.27 else 1
-                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 7))) * 1000))
+                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 5, 7))) * 1000))
                     if kind < 0.27:
                         seq += 1
                         t.snap(at + 0.2, seq, conn=conn)

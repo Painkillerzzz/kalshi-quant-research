@@ -21,7 +21,7 @@ from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
 from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
 from kqr.standard.continuity import judge_frames, ordered
-from kqr.standard.quality import quality_report
+from kqr.standard.quality import Setbacks, quality_report
 
 M1, M2 = "SYN-M1", "SYN-M2"
 S = 10**9
@@ -173,7 +173,7 @@ def test_g1_13_either_side_covers_and_only_common_loss_is_a_gap():
         if t == 70:
             opened(tape, 70, "c3", sub="a")
             tape.delta(100, 3, M1, "c3")
-    r = quality_report(sorted(tape.rows, key=lambda x: x["ingest_seq"]), plan(100))
+    r = quality_report(resequenced(tape.rows), plan(100))  # 采集序号与收到先后一致，否则等于时钟回拨
     assert seconds(r) == [("valid", None, 0, 50), ("gap", "connection_closed", 50, 70), ("valid", None, 70, 100)]
 
 
@@ -1223,7 +1223,7 @@ def test_g1_write_03_continuous_but_late_is_not_valid():
     tape.late(30, 6, 26)  # 晚 4 秒，在门槛之内
     spans, m = timely(tape, 30)
     assert spans == [(0, 12, None), (12, 20, "received_late"), (20, 30, None)]
-    assert m["receive_delay"] == [{"subscription_id": "x", "hour_ns": 0, "deltas": 4, "untimed": 0, "p50_ms": 500, "p95_ms": 8000, "p99_ms": 8000, "max_ms": 8000, "over_5s": 2}]  # 恰在报告结束时收到的不计入本报告
+    assert m["receive_delay"] == [{"subscription_id": "x", "hour_ns": 0, "deltas": 4, "untimed": 0, "unverified": 0, "rejected": 0, "p50_ms": 500, "p95_ms": 8000, "p99_ms": 8000, "max_ms": 8000, "over_5s": 2}]  # 恰在报告结束时收到的不计入本报告
 
 
 def test_late_periods_join_and_never_start_before_the_connection():
@@ -1341,8 +1341,8 @@ def test_delay_percentiles_are_observed_values_per_subscription_and_hour():
     tape.delta(3601, 103, "SYN-M1")
     _, m = timely(tape, 3602)
     assert m["receive_delay"] == [
-        {"subscription_id": "x", "hour_ns": 0, "deltas": 100, "untimed": 0, "p50_ms": 500, "p95_ms": 950, "p99_ms": 990, "max_ms": 1000, "over_5s": 0},
-        {"subscription_id": "x", "hour_ns": 3600 * 10**9, "deltas": 2, "untimed": 1, "p50_ms": 7000, "p95_ms": 7000, "p99_ms": 7000, "max_ms": 7000, "over_5s": 1},
+        {"subscription_id": "x", "hour_ns": 0, "deltas": 100, "untimed": 0, "unverified": 0, "rejected": 0, "p50_ms": 500, "p95_ms": 950, "p99_ms": 990, "max_ms": 1000, "over_5s": 0},
+        {"subscription_id": "x", "hour_ns": 3600 * 10**9, "deltas": 2, "untimed": 1, "unverified": 0, "rejected": 0, "p50_ms": 7000, "p95_ms": 7000, "p99_ms": 7000, "max_ms": 7000, "over_5s": 1},
     ]
 
 
@@ -1395,7 +1395,7 @@ def test_deltas_received_while_waiting_for_a_snapshot_count_and_still_expose_lat
     tape.late(20, 4, 12)
     tape.snap(30, 5, "SYN-M1")
     spans, m = timely(tape, 30)
-    assert spans[:2] == [(0, 12, None), (12, 15, "received_late")] and m["receive_delay"][0]["deltas"] == 2
+    assert spans[:2] == [(0, 12, None), (12, 15, "received_late")] and [m["receive_delay"][0][k] for k in ("deltas", "unverified")] == [2, 1]
 
 
 def rest_check(tape, at, asked, levels):
@@ -1471,3 +1471,61 @@ def test_g1_write_10_the_window_looks_past_the_edges_of_the_report(edge):
     tape.snap(40, 2, "SYN-M1")
     _, m = timely(tape, 30, start=10)
     assert m["snapshot_checks"]["rest"]["incomparable"] == 1
+
+
+def test_g1_write_12_every_delta_is_counted_once_and_quarantined_ones_apart():
+    """正常、负深度而迟到、等待快照、原样重复、同号冲突混合。隔离的不进延迟统计，但它暴露的迟到仍然降级。"""
+    tape = begun()
+    good = [tape.late(5, 2, 4.9)]
+    bad = tape.late(20, 3, 12)
+    body = json.loads(bad["raw"])
+    body["msg"]["delta_fp"] = "-50.00"
+    bad["raw"] = json.dumps(body)
+    bad["raw_sha256"] = sha256(bad["raw"])
+    waiting = [tape.late(21, 4, 20.8)]
+    tape.rows.append({**waiting[0], "received_at_ns": 22 * 10**9, "ingest_seq": len(tape.rows), "raw_ref": f"t:{len(tape.rows)}"})
+    tape.snap(25, 5, "SYN-M1")
+    good += [tape.late(26, 6, 25.7), tape.delta(27, 7, "SYN-M1")]
+    tape.late(30, 8, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans[:2] == [(0, 5, None), (5, 20, "inconsistent_book")] or spans[:2] == [(0, 12, None), (12, 20, "received_late")]
+    assert not any(c is None and b > 12 and a < 25 for a, b, c in spans)
+    d = m["receive_delay"][0]
+    assert (d["deltas"], d["unverified"], d["rejected"], d["untimed"], d["over_5s"], d["max_ms"]) == (len(good) + len(waiting), len(waiting), 1, 1, 0, 300)
+    assert m["frame_anomalies"][0]["duplicates"] == 1
+
+
+@pytest.mark.parametrize("back,expected", [(0, [(0, 40, None)]), (3, [(0, 12, None), (12, 20, "clock_went_back"), (20, 40, None)])])
+def test_a_clock_set_back_makes_the_ambiguous_period_a_gap(back, expected):
+    """20 秒后回拨到 17 秒。真实晚了 7 秒的一条只测得 4 秒，因此缺口还要再往前 5 秒。"""
+    tape = begun()
+    tape.late(20, 2, 19.9)
+    tape.late(20 - back, 3, 13 if back else 19.9)
+    tape.late(40, 4, 39.9)
+    spans, _ = timely(tape, 40)
+    assert spans == expected
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]]}})
+    assert r["clock_setbacks"] == ([{"from_ns": 17 * 10**9, "to_ns": 20 * 10**9, "evidence_ref": "t:4"}] if back else [])
+    rest_check(tape, 10.2, 10.1, [["0.4000", "10.00"]])
+    tape.rows.insert(3, tape.rows.pop())
+    tape.rows = [{**x, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, x in enumerate(tape.rows)]
+    assert timely(tape, 40)[1]["snapshot_checks"]["rest"] == ({"agreed": 0, "differed": 0, "incomparable": 1} if back else {"agreed": 1, "differed": 0, "incomparable": 0})
+
+
+def test_setbacks_do_not_depend_on_where_the_records_are_split():
+    rng = random.Random(3)
+    for _ in range(300):
+        at, rows = 50, []
+        for i in range(30):
+            at = max(0, at + rng.choice((0, 1, 2, 3, 3, 5, -4, -9)))
+            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}"})
+        whole = Setbacks()
+        for x in rows:
+            whole.saw(x)
+        joined, cuts = Setbacks(), sorted(rng.choices(range(31), k=4))
+        for a, b in zip([0, *cuts], [*cuts, 30]):
+            part = Setbacks()
+            for x in rows[a:b]:
+                part.saw(x)
+            joined.then(part)
+        assert joined == whole

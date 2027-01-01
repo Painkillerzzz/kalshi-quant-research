@@ -1,9 +1,10 @@
 """质量报告。每个市场的计划时段被切成互斥且完备的区间，纳秒数严格守恒。"""
 
 from bisect import bisect_left
+from dataclasses import dataclass, field
 
 from kqr.core.canonical import digest
-from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, judge_frames, ordered
+from kqr.standard.continuity import FOREVER, HOUR_NS, LATE_MS, Continuity, FrameVerdicts, arrival, join_span, judge_frames, ordered
 from kqr.standard.spot import SpotProbe, spot_checks
 
 STATES = ("valid", "gap", "resync", "maintenance", "not_open")
@@ -12,7 +13,7 @@ KNOWN_CAUSES = {
     "not_connected", "never_subscribed", "recorder_killed", "connection_closed", "sequence_gap", "sequence_conflict", "missing_seq",
     "unreadable_frame", "resubscribed", "server_error_10", "server_error_25", "unsubscribed", "ack_conflict", "inconsistent_book",
     "close_unproven", "awaiting_snapshot", "damaged_segment", "unproven_tail", "snapshot_mismatch", "empty_unexplained",
-    "received_late", "receive_stalled", "receive_paused", "write_backlog_open",
+    "received_late", "receive_stalled", "receive_paused", "write_backlog_open", "clock_went_back",
 }  # fmt: skip
 # 已证明收盘是市场自身的事实，对所有订阅成立，因此先于任一订阅的空簿
 RANK = {"not_open": 0, "valid": 1, "resync": 2, "gap": 3}
@@ -109,7 +110,7 @@ def interruptions(others) -> list[tuple]:
             out.append(("write_backlog_open", pending[k][0], until, pending.pop(k)[1]))
 
     for r in others:
-        at = r.get("received_at_ns")
+        at = arrival(r)
         instance = r.get("recorder_instance_id")
         if at is None or instance is None:
             continue
@@ -128,11 +129,56 @@ def interruptions(others) -> list[tuple]:
     return [x for x in out if x[1] < x[2]]
 
 
+@dataclass
+class Setbacks:
+    """本机时钟回拨的时段，由推送连接的记录看出：它们在收到时即刻记下，读数本应不减。其他记录可能先取时刻、后写入，不作依据。
+
+    回拨的时段为 [最低读数, 此前最高读数]，这段读数出现过两次，分不清先后；真实的迟到也可能少计，至多少计回拨的幅度。
+    少计之后仍在门槛之内的，其变化时刻必不早于最低读数减去门槛，因此不可用的时段再往前放宽一个门槛。
+    """
+
+    low: tuple | None = None  # (最低读数, 采集序号, 引用)
+    high: int | None = None
+    spans: list = field(default_factory=list)  # [最低, 此前最高, 采集序号, 引用]，互不相交
+
+    def saw(self, rec: dict) -> None:
+        at = arrival(rec)
+        if at is None or not rec["kind"].startswith("ws_"):
+            return
+        here = at, rec["ingest_seq"], rec["raw_ref"]
+        if self.low is None or at < self.low[0]:
+            self.low = here
+        if self.high is None or at >= self.high:
+            self.high = at
+        else:
+            self._add(here, self.high)
+
+    def then(self, later: "Setbacks") -> None:
+        """接上其后一段记录的汇总，结果与逐条看过相同。"""
+        if later.low is None:
+            return
+        if self.high is not None and later.low[0] < self.high:
+            self._add(later.low, self.high)
+        for low, high, seq, ref in later.spans:
+            self._add((low, seq, ref), high)
+        self.low = later.low if self.low is None else min(self.low, later.low)
+        self.high = later.high if self.high is None else max(self.high, later.high)
+
+    def _add(self, here: tuple, high: int) -> None:
+        while self.spans and here[0] <= self.spans[-1][1]:
+            low, top, seq, ref = self.spans.pop()
+            here, high = min(here, (low, seq, ref)), max(high, top)
+        self.spans.append([here[0], high, *here[1:]])
+
+    def halts(self) -> list[tuple]:
+        return [("clock_went_back", low - LATE_MS * 10**6, high, ref) for low, high, _, ref in self.spans]
+
+
 def _percentiles(seen: dict) -> dict:
     """{晚到的毫秒数: 增量数} → 分位数，按最近秩取实际出现过的值。没有交易所时刻的单独计数。"""
-    timed = sorted((ms, n) for ms, n in seen.items() if ms is not None)
+    timed = sorted((ms, n) for ms, n in seen.items() if type(ms) is int)
     total = sum(n for _, n in timed)
-    out = {"deltas": total + seen.get(None, 0), "untimed": seen.get(None, 0), "p50_ms": None, "p95_ms": None, "p99_ms": None, "max_ms": timed[-1][0] if timed else None}
+    out = {"deltas": total + seen.get(None, 0), "untimed": seen.get(None, 0), "unverified": seen.get("unverified", 0), "rejected": seen.get("rejected", 0), "p50_ms": None, "p95_ms": None, "p99_ms": None, "max_ms": timed[-1][0] if timed else None}
     for q in (50, 95, 99):
         count = 0
         for ms, n in timed:
@@ -173,15 +219,16 @@ class Connections:
         return list(self._opened.values())
 
 
-def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dict], list[tuple]]:
-    """一次读完：按打开顺序列出连接、其声明的逻辑订阅、被取代之后仍在报告时段内到达的帧数，以及每个损坏段的影响范围。
+def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dict], list[tuple], Setbacks]:
+    """一次读完：按打开顺序列出连接、其声明的逻辑订阅、被取代之后仍在报告时段内到达的帧数，每个损坏段的影响范围，以及时钟回拨。
 
     损坏段之后、下一条已封记录之前的时段同样没有证据，一并算入。范围未知时取整个报告时段。
     """
-    connections = Connections()
+    connections, clock = Connections(), Setbacks()
     ends = sorted(d["end_ns"] for d in damages if d["start_ns"] is not None)
     following = [end] * len(ends)  # 每条记录只归入最近的一个损坏段，最后再向前取最小，因此不随损坏段数变慢
     for rec in source():
+        clock.saw(rec)
         at = rec.get("received_at_ns") or 0
         if (i := bisect_left(ends, at) - 1) >= 0 and at < following[i]:
             following[i] = at
@@ -190,7 +237,7 @@ def _survey(source, damages: list[dict], start: int, end: int) -> tuple[list[dic
         elif rec["kind"] == "ws_frame" and start <= at < end:
             connections.arrived(rec.get("connection_instance_id"))
     windows = [(d["name"], start, end) if d["start_ns"] is None else (d["name"], d["start_ns"], min(following[bisect_left(ends, d["end_ns"]) :])) for d in damages]
-    return connections.listed(), windows
+    return connections.listed(), windows, clock
 
 
 class _Lane:
@@ -260,12 +307,12 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
     layers, delays = {m: [] for m in plan["markets"]}, {m: [] for m in plan["markets"]}
     pauses = []
     verdicts = verdicts or judge_frames(source)
-    connections, windows = scan.survey(damages) if scan else _survey(source, damages, start, end)
+    connections, windows, clock = scan.survey(damages) if scan else _survey(source, damages, start, end)
     anomalies = _by_hour(verdicts.anomalies, start, end)
     # 各项计数一律按收到时刻归入 [start, end)，相邻两份报告不会重复计同一事件
     spots = {m: [s for s in v if start <= s["at"] < end] for m, v in spot_checks((others or source)()).items()}
     outcomes, closes, resumed = {}, [], []
-    halts = interruptions((others or source)())
+    halts = interruptions((others or source)()) + clock.halts()
     checks, differences = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in layers}, []
     by_connection = {c["connection"]: c for c in connections}
     for lane in scan.replay(connections, layers, spots, verdicts, start, end) if scan else _replay(source, connections, layers, spots, verdicts, start, end):
@@ -335,7 +382,7 @@ def quality_report(records, plan: dict, damages: list[dict] = (), verdicts: Fram
          "reason": "same_subscription" if None not in (c["id"], by_connection[c["superseded_by"]]["id"]) else "identity_undeclared"}
         for c in connections if c["late_frames"]
     ]  # fmt: skip
-    report = {"start_ns": start, "end_ns": end, "late_connections": late, "receive_pauses": sorted(pauses, key=lambda x: (x["subscription_id"] or "", x["markets"])), "other_frame_anomalies": {m: v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
+    report = {"start_ns": start, "end_ns": end, "late_connections": late, "clock_setbacks": [{"from_ns": a, "to_ns": b, "evidence_ref": ref} for a, b, _, ref in clock.spans if a < end and b >= start], "receive_pauses": sorted(pauses, key=lambda x: (x["subscription_id"] or "", x["markets"])), "other_frame_anomalies": {m: v for m, v in anomalies.items() if m not in layers}, "explained_closes": sorted(closes, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "explained_resumptions": sorted(resumed, key=lambda x: (x["known_at_ns"], x["evidence_ref"])), "snapshot_differences": sorted(differences, key=lambda d: (d["at_ns"], d["evidence_ref"])), "total": _summary(totals, lost), "markets": result}
     return {**report, "report_sha256": digest(report)}
 
 

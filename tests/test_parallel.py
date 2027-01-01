@@ -22,7 +22,7 @@ MARKETS = ["SYN-A", "SYN-B", "SYN-C"]
 
 
 def tape(rng: random.Random, n: int) -> list[dict]:
-    """三路订阅交错，含重复、冲突、倒退、断号、坏帧、换连接、未声明身份、被取代后的迟到帧、空连接标识与抽检。"""
+    """三路订阅交错，含重复、冲突、倒退、断号、坏帧、换连接、时钟回拨、未声明身份、被取代后的迟到帧、空连接标识与抽检。"""
     out, at, made = [], 0, 0
     live, old = {}, []
 
@@ -55,6 +55,8 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         connect(lane)
     for i in range(n):
         at += rng.randrange(S // 2)
+        if rng.random() < 0.02:  # 时钟回拨
+            at = max(0, at - rng.randrange(8 * S))
         c, x = live[rng.randrange(3)], rng.random()
         m = rng.choice(c["markets"])
         if x < 0.55:
@@ -155,17 +157,18 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
 
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
-    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0}
+    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0, "回拨": 0}
     for seed in range(40):
         rows = [{**r, "ingest_seq": i, "raw_ref": str(i), "raw_sha256": r.get("raw"), "environment": "synthetic"} for i, r in enumerate(tape(random.Random(seed), 160))]
         v = judge_frames(ordered(rows))
-        connections, _ = _survey(ordered(rows), [], 0, 10**18)
+        connections, _, clock = _survey(ordered(rows), [], 0, 10**18)
         reached["跨段重复"] += bool(v.duplicates)
         reached["冲突"] += bool(v.conflicts)
         reached["迟到"] += any(c["late_frames"] for c in connections)
         end = rows[-1]["received_at_ns"] + 1
         lost = quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
         reached["收到偏晚"] += "received_late" in lost
+        reached["回拨"] += bool(clock.spans)
         reached["停读"] += "receive_paused" in lost
         reached["取代"] += any(c["superseded_by"] for c in connections)
     assert reached.pop("停读") >= 10 and min(reached.values()) >= 30, reached

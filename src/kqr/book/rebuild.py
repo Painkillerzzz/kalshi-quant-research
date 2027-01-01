@@ -72,7 +72,7 @@ def timeline(records, damages: list[dict]) -> Callable[[], Iterator[dict]]:
         now, live, waiting, seq = -1, {}, placed[::-1], -1
 
         def broken(start: int, name: str, seq: int) -> Iterator[dict]:
-            about = {"ingest_seq": seq, "raw_ref": f"damaged:{name}", "environment": None}
+            about = {"ingest_seq": seq, "raw_ref": f"damaged:{name}", "environment": None, "arrived_at_ns": None}
             yield {**about, "kind": DAMAGE, "received_at_ns": max(now + 1, start)}
             for i, c in enumerate(live, 1):
                 yield {**about, "kind": "ws_close", "connection_instance_id": c, "received_at_ns": max(now + 1, start) + i}
@@ -222,7 +222,8 @@ def certified_rows(source, verdicts) -> Iterator[Row]:
     end = last + 1
     if open_window:
         windows.append((*open_window, end))
-    connections, _ = _survey(source, [], 0, end)
+    connections, _, clock = _survey(source, [], 0, end)
+    halts += clock.halts()
     keys = dict.fromkeys((c["id"], c["markets"]) for c in connections)
     planned = {m for _, markets in keys for m in markets}
     for key, lane in zip(keys, _replay(source, connections, planned, {}, verdicts, 0, end), strict=True):

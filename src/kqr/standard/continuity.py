@@ -39,7 +39,7 @@ def whole(x) -> bool:
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
-    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}，含等待快照时收到的
+    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}；另以 rejected、unverified 计数
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
@@ -69,6 +69,20 @@ class _Market:
         while self.spans and self.spans[-1][0] >= start:
             self.spans.pop()
         self.spans += [(start, "gap", cause, ref), (stop, *after[1:]), *reversed(later)]
+
+
+def arrival(rec: dict) -> int | None:
+    """本机时钟在收到时的读数。重建盘口时 received_at_ns 换成了严格递增的可见时刻，原读数另存；没有读数的插入标记为空。"""
+    return rec["arrived_at_ns"] if "arrived_at_ns" in rec else rec.get("received_at_ns")
+
+
+def join_span(spans: list, start: int, end: int, ref: str) -> None:
+    """并入互不相交、按时间排列的 [起, 止, 首个证据]。时钟回拨时新的一段可能更早，与其后各段并成一段。"""
+    while spans and start <= spans[-1][1]:
+        a, b, ref = spans.pop()
+        start, end = min(start, a), max(end, b)
+    if start < end:
+        spans.append([start, end, ref])
 
 
 def level(side, price, count) -> tuple[tuple[str, int], int]:
@@ -321,8 +335,9 @@ class Continuity:
         m = self.markets.get(name)
         if m is None:
             return self._isolate(rec, "unplanned_market")
-        if kind == "orderbook_delta":
-            self._delayed(m, rec, body.get("ts_ms"))
+        ms = self._delayed(m, rec, body.get("ts_ms")) if kind == "orderbook_delta" else None
+        if kind == "orderbook_delta" and (m.closed or m.book is None):
+            self._tally(m, rec, ms, "unverified")
         if m.closed:
             return
         try:
@@ -354,36 +369,43 @@ class Continuity:
                 else:
                     m.book.pop(key, None)
                 m.had_depth = bool(m.book)
+                self._tally(m, rec, ms)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             # 只影响该市场：订阅序号仍连续
             self._isolate(rec, "inconsistent_book")
+            if kind == "orderbook_delta":
+                self._tally(m, rec, ms, "rejected")
             at, ref = self._previous_good
             m.book = m.empty_since = None
             m.enter(at, "gap", "inconsistent_book", ref)
             m.enter(self.good_ns, "resync", "awaiting_snapshot", rec["raw_ref"])
             self.need_snapshot = True
 
-    def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> None:
-        """增量的交易所时刻与收到时刻之差，含网络与两端时钟差。起点不早于本连接打开：更早的变化已含在快照里。在线录制不累计。"""
-        if self.end_ns is None:
+    def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> int | None:
+        """增量晚到的毫秒数，含网络与两端时钟差；没有交易所时刻的为空。超过门槛的记下时段，与该增量之后是否可用无关。在线录制不判定。
+
+        晚到多少只看本机时钟的原读数，不受为排序而推迟的可见时刻影响；时段的终点则用可见时刻。
+        起点不早于本连接打开：更早的变化已含在快照里。时钟回拨期间的读数不可靠，由 quality.Setbacks 整段处理。
+        """
+        if self.end_ns is None or not whole(ts_ms):
+            return None
+        ms = -(-arrival(rec) // 10**6) - ts_ms
+        if ms > LATE_MS and (start := max(ts_ms * 10**6, self.opened_ns)) < rec["received_at_ns"]:
+            join_span(m.late, start, rec["received_at_ns"], rec["raw_ref"])
+        return ms
+
+    def _tally(self, m: _Market, rec: dict, ms: int | None, mark: str | None = None) -> None:
+        """每条属于本市场的增量恰好计一次。rejected 已隔离，只计条数，不进延迟统计；unverified 没有簿可供核对，照常统计并另计条数。"""
+        if self.end_ns is None or not self._counted(rec):
             return
-        at = rec["received_at_ns"]
-        ms = -(-at // 10**6) - ts_ms if whole(ts_ms) else None
-        if self._counted(rec):
-            seen = m.delays.setdefault(at // HOUR_NS * HOUR_NS, {})
-            seen[ms] = seen.get(ms, 0) + 1
-        if ms is not None and ms > LATE_MS:
-            start, ref = max(ts_ms * 10**6, self.opened_ns), rec["raw_ref"]
-            while m.late and start <= m.late[-1][1]:  # 收到时刻递增，因此只会与末尾几段相接
-                a, _, ref = m.late.pop()
-                start = min(start, a)
-            if start < at:
-                m.late.append([start, at, ref])
+        seen = m.delays.setdefault(rec["received_at_ns"] // HOUR_NS * HOUR_NS, {})
+        for key in ([mark] if mark else []) + ([ms] if mark != "rejected" else []):
+            seen[key] = seen.get(key, 0) + 1
 
     def _resumed(self, at: int) -> None:
         """停读到此为止：已读完积下的内容，或连接已经结束。"""
-        if self.pausing and self.pausing[0] < at:
-            self.paused.append([self.pausing[0], at, self.pausing[1]])
+        if self.pausing:
+            join_span(self.paused, *sorted((self.pausing[0], at)), self.pausing[1])
         self.pausing = None
 
     def _check(self, m: _Market, name: str, book: dict, rec: dict) -> None:
