@@ -216,6 +216,10 @@ class VisibleState(Protocol):
         """截至当前时刻可见的公开逐笔。"""
         ...
 
+    def trade_coverage(self, market: str) -> Answer:
+        """截至当前时刻能证明逐笔已收全的时段（`kqr.book.types.TradeCoverage`）。没有逐笔不等于没有成交，要先看它。"""
+        ...
+
 
 class Strategy(Protocol):
     """只接收这四个参数。抛出异常按放弃处理并留痕。"""
