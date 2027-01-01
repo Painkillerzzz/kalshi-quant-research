@@ -165,6 +165,12 @@ class BookStore:
         _instant(at_ns, "查询时刻")
         return self._answer(market, at_ns, None, True)
 
+    def lane_doubt(self, market: str, lane: str, at_ns: int) -> str | None:
+        """该时刻可见的簿取自 lane 时，这一路事后不获认证的原因。获认证为 None。别的路是否获认证不影响它。"""
+        _instant(at_ns, "查询时刻")
+        c = next(b for b in self._lanes(market) if b.lane == lane).certificate(at_ns)
+        return None if c and c["state"] == "valid" else f"invalid_book:{c['cause'] if c else 'outside_records'}"
+
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         _window(start_ns, end_ns)  # 不写成生成器，使不合法的窗口在调用时即被拒绝
         first, stop = (bisect_left(self._bounds(market), t, key=lambda x: x[0]) for t in (start_ns, end_ns))
