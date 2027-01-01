@@ -13,12 +13,13 @@ from math import ceil
 
 from kqr.ledger.fees import model_fee
 from kqr.ledger.types import own_price_e4
-from kqr.nba.fixtures import Game
+from kqr.nba.fixtures import Game, event_day
 from kqr.nba.forecasts import GameForecast
 
 PPM = 1_000_000
 UNIT_E6 = 10**12  # 没有预算时，以一个固定单位作归一化，只有占比有意义
 ALLOCATORS = ("flat", "equal", "risk_limited")
+KINDS = ("game", "team", "day", "original_day", "total")  # 改期的场次同时占用当时所知赛日与原定赛日两组的限额，账户一侧同此
 Level = tuple[int, int]
 
 
@@ -116,7 +117,7 @@ class Plan:
     rows: tuple[Row, ...]
     orders: tuple[Order, ...]
     budget_e6: int | None
-    exposure: Mapping[str, Mapping[str, int]]  # 含已有持仓与委托的最大占用，按 game、team、day、total
+    exposure: Mapping[str, Mapping[str, int]]  # 含已有持仓与委托的最大占用，按 KINDS
 
 
 def hold_e6(rate: Fraction, outcome_side: str, limit_yes_e4: int, count_e2: int, step_e2: int, precision_e6: int) -> int:
@@ -153,8 +154,13 @@ def _sized(leg: Leg, rate: Fraction, room_e6: int, step_e2: int, precision_e6: i
     return best
 
 
+def original_day(event: str, day: str) -> str:
+    """原定赛日，取自事件代码，不随改期而变。代码里读不出日期的按所知赛日。"""
+    return str(event_day(event) or day)
+
+
 def _groups(event: str, teams: Iterable[str], day: str) -> list[tuple[str, str]]:
-    return [("game", event), *(("team", t) for t in sorted(teams)), ("day", day), ("total", "all")]
+    return [("game", event), *(("team", t) for t in sorted(teams)), ("day", day), ("original_day", original_day(event, day)), ("total", "all")]
 
 
 def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings: Iterable[Holding], config: Config, *, cash_e6: Mapping[int, int], step_e2: int, precision_e6: int) -> Plan:
@@ -212,7 +218,7 @@ def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings:
                 left -= sized[2]
         planned = int(amounts[e]) - left
         rows[e] = Row(**{**vars(rows[e]), "planned_e6": planned, "reason": None if planned else "below_one_step" if int(wanted[e]) > rows[e].held_e6 and rows[e].target_e6 else "at_limit"})
-    exposure = {kind: {} for kind in ("game", "team", "day", "total")}
+    exposure = {kind: {} for kind in KINDS}
     extra = {(g, e): rows[e].planned_e6 for e, (c, *_) in chosen.items() for g in _groups(e, c.game.teams, c.game.game_day)}
     for (kind, name), v in [*held.items(), *((g, v) for (g, _), v in extra.items())]:
         exposure[kind][name] = exposure[kind].get(name, 0) + v
@@ -230,9 +236,9 @@ def _rooms(chosen, held, config: Config, base: int, cash_e6: Mapping[int, int]) 
     """各组还能新增多少。等额对照只受总额与现金约束，用来显示集中度限额的作用。"""
     caps = {"total": config.total_cap_ppm}
     if config.allocator == "risk_limited":
-        caps |= {"game": config.game_cap_ppm, "team": config.team_cap_ppm, "day": config.day_cap_ppm}
+        caps |= {"game": config.game_cap_ppm, "team": config.team_cap_ppm, "day": config.day_cap_ppm, "original_day": config.day_cap_ppm}
     groups = {g for e, (c, *_) in chosen.items() for g in _groups(e, c.game.teams, c.game.game_day) if g[0] in caps}
-    out = [(g, Fraction(base * caps[g[0]], PPM) - held.get(g, 0)) for g in sorted(groups, key=lambda g: (("game", "team", "day", "total").index(g[0]), g[1]))]
+    out = [(g, Fraction(base * caps[g[0]], PPM) - held.get(g, 0)) for g in sorted(groups, key=lambda g: (KINDS.index(g[0]), g[1]))]
     if config.budget_e6 is not None:
         out += [(("shard", str(s)), Fraction(cash_e6.get(s, 0))) for s in sorted({c.game.exchange_index for c, *_ in chosen.values()})]
     return out
@@ -265,7 +271,8 @@ def stress(stakes: Iterable[Stake], shocks_ppm: tuple[int, ...] = (50_000, 100_0
         raise ValueError("同一场须先合并为一个方向")
     cost, by_day = sum(s.cost_e6 for s in rows), {}
     for s in rows:
-        by_day[s.game_day] = by_day.get(s.game_day, 0) - s.cost_e6
+        for day in (("day", s.game_day), ("original_day", original_day(s.event_ticker, s.game_day))):  # 两种归法取较坏的一天
+            by_day[day] = by_day.get(day, 0) - s.cost_e6
     expected = lambda cut: int(sum(max(Fraction(0), s.p_win - cut) * s.count_e2 * 10_000 - s.cost_e6 for s in rows) // 1)  # noqa: E731
     return {
         "all_lose_e6": -cost, "worst_day_e6": min(by_day.values(), default=0), "all_win_e6": sum(s.count_e2 * 10_000 for s in rows) - cost,

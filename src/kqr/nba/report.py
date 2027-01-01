@@ -8,7 +8,7 @@ from fractions import Fraction
 from math import floor
 
 from kqr.core.canonical import digest
-from kqr.nba.combine import PPM, UNIT_E6, Candidate, Config, Plan, Stake, stress
+from kqr.nba.combine import KINDS, PPM, UNIT_E6, Candidate, Config, Plan, Stake, original_day, stress
 
 LIMITS = (
     "相关性没有证据：不假设各场独立，最坏情形按全部输光，另给共同不利冲击",
@@ -23,13 +23,14 @@ def share(part: int, whole: int) -> int | None:
 
 def group_cost(costs: dict[str, int], teams: dict[str, tuple[str, str]], days: dict[str, str]) -> dict:
     """各层占用与集中度。team 一项同一场计入两队。"""
-    out = {"game": dict(sorted(costs.items())), "team": defaultdict(int), "day": defaultdict(int), "total": sum(costs.values())}
+    out = {"game": dict(sorted(costs.items())), "team": defaultdict(int), "day": defaultdict(int), "original_day": defaultdict(int), "total": sum(costs.values())}
     for e, cost in costs.items():
         for t in teams[e]:
             out["team"][t] += cost
         out["day"][days[e]] += cost
+        out["original_day"][original_day(e, days[e])] += cost
     largest = {d: max(c for e, c in costs.items() if days[e] == d) for d in out["day"]}
-    return {**out, "team": dict(sorted(out["team"].items())), "day": dict(sorted(out["day"].items())),
+    return {**out, "team": dict(sorted(out["team"].items())), "day": dict(sorted(out["day"].items())), "original_day": dict(sorted(out["original_day"].items())),
             "largest_game_share_of_day_ppm": {d: share(largest[d], out["day"][d]) for d in sorted(largest)}}  # fmt: skip
 
 
@@ -40,7 +41,7 @@ def opportunities(p: Plan) -> list[dict]:
 
 def constraints(config: Config) -> list[str]:
     """该分配实际受哪些约束。等额不受集中度限额，所以与风险受限的差别不全来自算法，也来自约束。"""
-    return {"flat": [], "equal": ["total"], "risk_limited": ["game", "team", "day", "total"]}[config.allocator] + (["shard_cash"] if config.budget_e6 is not None and config.allocator != "flat" else [])
+    return {"flat": [], "equal": ["total"], "risk_limited": list(KINDS)}[config.allocator] + (["shard_cash"] if config.budget_e6 is not None and config.allocator != "flat" else [])
 
 
 def chances(plans: list[Plan], config: Config) -> dict:
