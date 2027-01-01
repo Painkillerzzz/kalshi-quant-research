@@ -65,6 +65,10 @@ PYTHONPATH=src .venv/bin/python -m kqr.external --environment prod --config exam
 
 常驻运行，重启后自动续上；加 `--once` 只执行一次。目录须与盘口录制分开。
 
+## 重建天气样本
+
+由原始预报批次到分桶概率，可逐条追溯。合成数据可直接运行，步骤见 [docs/weather-study.md](docs/weather-study.md)。
+
 ## 录制行情
 
 需要只读密钥与常驻机器，步骤见 [docs/recording-machine.md](docs/recording-machine.md)。

@@ -62,6 +62,8 @@ class Model:
 
         self._kind, self._params, self._station, self._regime, self._product = kind, params, station, regime, product
         self._samples, self._outcomes = known(s for s in samples if s.product == product), known(outcomes)
+        if kind == core.SIMPLE:
+            self._samples, self._outcomes = [], []
         rows = [*self._samples, *self._outcomes]
         self.card = api.ModelCard(
             model_id=f"weather_high/{kind}", model_version=str(core.VERSION), calibration_version="raw", feature_version=feature_version(station, regime, product),
@@ -82,17 +84,25 @@ class Model:
         except BucketError:
             return api.Abstention.answer(req, "buckets_not_a_partition")
 
-        f = _features(self._station, self._regime, self._product, req)
         evidence = tuple(dict.fromkeys(e for x in req.features for e in x.evidence_ids))
-        p = core.predict(self._kind, self._params, f, table, self._samples, self._outcomes, self.card.fit_time_ns)
+        p, f = self._run(req, table)
         if isinstance(p, core.Absent):
             return api.Abstention.answer(req, p.reason, evidence)
         states = [api.State(b.ticker, b.p, (b.ticker,)) for b in p.buckets]
         states += [api.State("between_buckets", p.p_gap), api.State("abnormal", p.p_abnormal, abnormal=True)]
         return api.Prediction.answer(
-            req, card=self.card, states=tuple(states), intervals={b.ticker: (b.low, b.high) for b in p.buckets}, interval_level=str(self._params.confidence),
+            req, card=self.card, states=tuple(states), intervals={b.ticker: (b.low, b.high) for b in p.buckets}, interval_level=None if self._kind == core.SIMPLE else str(self._params.confidence),
             evidence_ids=evidence, strata={"phase": f.phase, "slot_h": str(f.slot_h)}, quality_flags=f.flags,
         )  # fmt: skip
+
+    def degrees(self, req: api.PredictionRequest) -> tuple[tuple[int, float], ...]:
+        """正常结算条件下的逐度分布，供追溯与核对。只用于 predict 已给出概率的请求。"""
+        p, _ = self._run(req, partition(bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in req.markets))
+        return p.pmf
+
+    def _run(self, req: api.PredictionRequest, table: tuple) -> tuple[core.Prediction | core.Absent, core.Features]:
+        f = _features(self._station, self._regime, self._product, req)
+        return core.predict(self._kind, self._params, f, table, self._samples, self._outcomes, self.card.fit_time_ns), f
 
 
 def _features(station: Station, regime: str, product: str, req: api.PredictionRequest) -> core.Features:
@@ -141,7 +151,7 @@ class Trainer:
 
     def fit(self, examples: Sequence[api.TrainingExample], *, fit_time_ns: int, params: Mapping[str, str], seed: int) -> Model:
         names = {"kind", "window_days", "shrink", "prior_sd_f", "min_samples", "regimes", "confidence"}
-        if set(params) != names or params["kind"] not in (core.EMPIRICAL, core.ROLLING, core.NOWCAST):
+        if set(params) != names or params["kind"] not in (core.EMPIRICAL, core.ROLLING, core.NOWCAST, core.SIMPLE):
             raise ValueError("参数名不符或模型未知")
         p = core.Params(int(params["window_days"]), int(params["shrink"]), float(params["prior_sd_f"]), int(params["min_samples"]),
                         tuple(params["regimes"].split(",")), float(params["confidence"]))  # fmt: skip

@@ -1,0 +1,115 @@
+"""由采集目录读入并核对原始记录，建立各张事实表。只读，不联网。"""
+
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+from kqr.catalog.contracts import ContractTable
+from kqr.catalog.mappings import Approval
+from kqr.catalog.markets import PageError, market_rows
+from kqr.catalog.rules import MONTHS
+from kqr.catalog.settlements import SettlementTable
+from kqr.core.canonical import digest, sha256
+from kqr.external import gfs
+from kqr.external.batches import Batch, assess, plan_from_record
+from kqr.external.facts import STATIONS as SPOTS
+from kqr.external.facts import WeatherFacts
+from kqr.ingest.evidence import verify_evidence
+from kqr.models.weather_high.day import STATIONS, climate_day
+from kqr.weather.config import Study
+
+H = 3600 * 10**9
+LOOKBACK = 72 * H  # 首个决策之前再读多久的预报批次。模型最多用 24 小时前初始化的批次，其余只为如实给出“过旧”
+WEATHER = ("batch_plan", "external_object", "external_text", "schedule_event")
+
+
+class InputRejected(ValueError):
+    """输入不完整、不一致，或与配置不符。"""
+
+
+@dataclass(frozen=True)
+class Sources:
+    weather: WeatherFacts
+    contracts: ContractTable
+    settlements: SettlementTable
+    batches: dict[str, list[Batch]]  # 批次编号 → 前向与回补各自的判定
+    listed: dict[str, dict[str, int]]  # 事件 → 市场 → 首次在目录页看到的时刻
+    texts: list[dict]
+    inputs: list[dict]
+
+
+def _received(r: dict) -> int | None:
+    return r.get("received_at_ns") or r.get("backfilled_at_ns")
+
+
+def _read(root: Path, role: str, s: Study, inputs: list[dict]) -> Iterator[dict]:
+    """核对整个目录的证据，再逐条给出截止时刻之前收到的记录。"""
+    evidence = verify_evidence(root)
+    inputs.append({"role": role, "segments": len(evidence.reader.segments), "evidence_sha256": digest(evidence.files), "damaged": evidence.reader.damaged_spans()})
+    for r in evidence.reader.records():
+        if r["environment"] != s.environment:
+            raise InputRejected(f"{role} 目录的环境为 {r['environment']}，配置为 {s.environment}")
+        at = _received(r)
+        if at is None or at < s.data_until_ns:
+            yield r
+
+
+def _catalog(r: dict) -> bool:
+    """盘口帧占录制的绝大多数，与目录无关，读入即弃。"""
+    return r["kind"] in ("rest_page", "contract_terms") or (r["kind"] == "ws_frame" and "market_lifecycle_v2" in r["raw"])
+
+
+def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
+    inputs, days = [], [climate_day(STATIONS[p.station], s.first_day)[0] for p in s.places]
+    first, horizon = min(days) + min(s.decision_hours) * H - LOOKBACK, gfs.horizon(s.capture.hours, s.capture.fields)
+    plans, rows = {}, []
+    for r in _read(weather_dir, "weather", s, inputs):
+        if r["kind"] == "batch_plan":
+            plan = plan_from_record(r)
+            if not first <= gfs.run_ns(plan.run_id) < s.data_until_ns:
+                continue
+            plans[plan.plan_id] = plan
+        if r["kind"] in WEATHER and (r["kind"] != "external_object" or r["plan_id"] in plans):
+            rows.append(r)
+    root = Path(weather_dir) / "blobs"
+
+    def blob(name: str) -> bytes:
+        data = (root / name).read_bytes()
+        if sha256(data) != name:
+            raise InputRejected(f"对象 {name[:12]} 摘要不符")
+        return data
+
+    external = [r for r in rows if r["kind"] in ("batch_plan", "external_object")]
+    keys = sorted({p.batch for p in plans.values() if p.batch[1:4] == ("noaa_gfs", "gfs_0p25", horizon)})
+    spots = {p.station: SPOTS[p.station] for p in s.places}
+    catalog = [r for i, d in enumerate(catalog_dirs) for r in _read(d, f"catalog-{i}", s, inputs) if _catalog(r)]
+    return Sources(
+        WeatherFacts(rows, blob, spots, horizon=horizon), ContractTable(catalog, approvals), SettlementTable(catalog), {k[4]: assess(_of(external, k), k) for k in keys},
+        _listed(catalog, s), [r for r in rows if r["kind"] in ("external_text", "schedule_event")], inputs,
+    )  # fmt: skip
+
+
+def _of(rows: list[dict], key: tuple) -> list[dict]:
+    mine = {r["plan_id"] for r in rows if r["kind"] == "batch_plan" and plan_from_record(r).batch == key}
+    return [r for r in rows if r["plan_id"] in mine]
+
+
+def event_ticker(series: str, day: date) -> str:
+    return f"{series}-{day:%y}{MONTHS[day.month - 1]}{day.day:02}"
+
+
+def _listed(catalog: list[dict], s: Study) -> dict[str, dict[str, int]]:
+    """只认现行目录页。事件实际归属的系列与观测日，由合约定义另行核对。"""
+    out = {event_ticker(p.series, day): {} for p in s.places for day in s.days}
+    for r in catalog:
+        if r["kind"] != "rest_page" or r["path"] != "/markets":
+            continue
+        try:
+            rows, _ = market_rows(r["raw"])
+        except PageError:
+            continue  # 坏页由合约表整页隔离
+        for m in rows:
+            if (seen := out.get(m.get("event_ticker"))) is not None:
+                seen[m["ticker"]] = min(seen.get(m["ticker"], r["received_at_ns"]), r["received_at_ns"])
+    return out

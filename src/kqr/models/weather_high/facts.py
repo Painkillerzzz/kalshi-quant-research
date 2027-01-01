@@ -118,11 +118,12 @@ def event(answers: Sequence[Answer]) -> Event:
     return Event(environment, series, ticker, station, date.fromisoformat(day), rule.regime, terms)
 
 
-def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2") -> core.Features | core.Absent:  # fmt: skip
+def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2", assumed_delay_ns: int | None = None) -> core.Features | core.Absent:  # fmt: skip
     """读到的批次有一个不属于 product 即放弃，不挑选。
 
     只读仍可使用的批次，逐时回放因此不随历史变长而变慢。窗口内一个也没有时逐次加倍回看，找到为止，以便如实给出原因。
     声明的版本启用之前的批次属于别的版本，不读。
+    assumed_delay_ns 只供探索，此时 query 可另外给出没有可见时间的 V3 批次，见 core.features。
     """
     start, end = climate_day(station, day)
     found, back = (), core.MAX_RUN_AGE
@@ -150,7 +151,7 @@ def features(query: WeatherQuery, environment: str, station: Station, day: date,
     ]
     # 冲突的读数按没有温度处理，由断档规则决定是否放弃
     readings = [Obs(at, a.value.temperature_c if a.ok else None, a.available_at_ns, a.tier, a.evidence_id) for at, a in seen]
-    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=product.step_ns, product=product.key)
+    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=product.step_ns, assumed_delay_ns=assumed_delay_ns, product=product.key)
 
 
 def _mismatch(a: Answer, decision_ns: int, reason: str = "facts_mismatch") -> core.Absent:
