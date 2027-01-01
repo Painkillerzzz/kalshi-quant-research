@@ -376,29 +376,32 @@ def unsaid(ticker):
     return {"kind": "ws_frame", "environment": ENV, "received_at_ns": 0, "ingest_seq": 10**6, "raw_ref": "unsaid", "raw": raw, "raw_sha256": "x", "connection_instance_id": "c1"}
 
 
-def untraded(store, rows, snap=None, grade=Grade.C, edge=Edge.LATE, extra=()):  # noqa: F811
-    """两市场都有认证完好的盘口，策略始终空仓。1 至 7 秒每秒一次决策。rows 为目录里各市场的字段，缺省 2 秒起有据、5 秒收盘；snap 为各市场首份盘口的时刻。"""
+def untraded(store, rows, snap=None, grade=Grade.C, edge=Edge.LATE, extra=(), updates=(), events=(), max_age=None, strategy=None, venues=None):  # noqa: F811
+    """两市场都有认证完好的盘口，策略始终空仓。1 至 7 秒每秒一次决策。rows 为目录里各市场的字段，缺省 2 秒起有据、5 秒收盘；snap 为各市场首份盘口的时刻，updates 为其后的（时刻，市场），max_age 为撮合自己的快照龄期上限。"""
     tape = Books().open(0.05, markets=(TICKER, OTHER))
     for n, (at, ticker) in enumerate(sorted((({} if snap is None else snap).get(x, 0.1), x) for x in (TICKER, OTHER))):
         tape.snap(at, n + 1, ticker, levels=LEVELS)
-    for n, ticker in enumerate((TICKER, OTHER)):
-        quiet_until(tape, 8, n + 3, ticker)
+    for n, (at, ticker) in enumerate([*updates, (8, TICKER), (8, OTHER)]):
+        quiet_until(tape, at, n + 3, ticker)
     books, t = store(tape), Tape()
     base = {**ROW, "close_time": "1970-01-01T00:00:05Z", "updated_time": STATED}
     t.markets(0, *(common({**base, "ticker": x}, **{"exchange_index": 0, "updated_time": STATED, **kw}) for x, kw in rows.items()), series="SYNHIGH")
     source = ExchangeRules(table([*t.rows, *extra], approvals=APPROVED), ENV, [TICKER, OTHER], edge)
     config = ReplayConfig(ENV, 1000 * MS, 7001 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {}, "test")
-    return replay_from_books(config, books.root, sha(books), [TICKER, OTHER], 8000 * MS, [], {}, NeverTrade(), SimVenue.from_contracts(source, lambda *_: grade), LedgerAccount())
+    venue = SimVenue.from_contracts(source, lambda *_: grade, max_snapshot_age_ns=max_age)
+    if venues is not None:
+        venues.append(venue)
+    return replay_from_books(config, books.root, sha(books), [TICKER, OTHER], 8000 * MS, events, {}, strategy or NeverTrade(), venue, LedgerAccount())
 
 
 AT_8 = "1970-01-01T00:00:08Z"
-NORMAL = [[0, 1, "unknown"], [1, 4, None], [4, 7, "closed"]]
+NORMAL = [[0, 1, "unknown"], [1, 4, None], [4, 7, "market_closed"]]
 
 
 @pytest.mark.parametrize("edge", Edge)
 def test_规则与盘口都可用时空仓可以收入样本_分母不变(store, edge):  # noqa: F811
     r, record = untraded(store, {TICKER: {}, OTHER: {}}, edge=edge)
-    assert record["rule_coverage"] == {TICKER: NORMAL, OTHER: NORMAL}
+    assert record["venue_coverage"] == {TICKER: NORMAL, OTHER: NORMAL}
     require_sample(r, record, [TICKER, OTHER], joint=True)
     assert joint_coverage(r, record, [TICKER, OTHER]) == {"decisions": 7, "joint": 3, "runs": [[1, 4]]}
 
@@ -407,13 +410,13 @@ def test_规则与盘口都可用时空仓可以收入样本_分母不变(store,
     ({"rows": {OTHER: {}}}, [[0, 7, "unknown"]]),  # 目录里没有这个市场，但它在请求的名单内
     ({"rows": {TICKER: {}, OTHER: {}}, "extra": [unsaid(TICKER)]}, [[0, 1, "unknown"], [1, 7, "undated"]]),
     ({"rows": {TICKER: {"price_ranges": None}, OTHER: {}}}, [[0, 1, "unknown"], [1, 7, "unsupported"]]),
-    ({"rows": {TICKER: {"open_time": AT_8, "close_time": "1970-01-01T00:00:09Z"}, OTHER: {}}}, [[0, 1, "unknown"], [1, 7, "not_open"]]),
-    ({"rows": {TICKER: {}, OTHER: {}}, "snap": {TICKER: 5.5}}, NORMAL),  # 规则 2 至 5 秒可用，盘口 5.5 秒起才有，两者错开
+    ({"rows": {TICKER: {"open_time": AT_8, "close_time": "1970-01-01T00:00:09Z"}, OTHER: {}}}, [[0, 1, "unknown"], [1, 7, "market_not_open"]]),
+    ({"rows": {TICKER: {}, OTHER: {}}, "snap": {TICKER: 5.5}}, [[0, 1, "unknown"], [1, 4, "no_book"], [4, 7, "market_closed"]]),  # 规则 2 至 5 秒可用，盘口 5.5 秒起才有，两者错开
 ])  # fmt: skip
 def test_没有一次决策时规则与盘口同时可用即不收_不论是否下单(store, kw, rows):  # noqa: F811
     r, record = untraded(store, **kw)
     assert TICKER in record["rules"]["markets"] and not any(t["type"] == "arrival" for t in r.trace)
-    assert record["rule_coverage"][TICKER] == rows and any(row[2] for row in record["coverage"][TICKER])
+    assert record["venue_coverage"][TICKER] == rows and any(row[2] for row in record["coverage"][TICKER])
     require_sample(r, record, [OTHER])
     for targets in ([TICKER], [TICKER, OTHER]):  # 联合样本只缺一腿也不收
         for joint in (False, True):
@@ -432,9 +435,77 @@ def test_各腿规则各自可用但不同时_联合样本不收(store):  # noqa
 
 def test_证据等级不足以撮合时同样不收(store):  # noqa: F811
     r, record = untraded(store, {TICKER: {}, OTHER: {}}, grade=Grade.A)
-    assert record["rule_coverage"][TICKER] == [[0, 1, "unknown"], [1, 4, "evidence_below_b"], [4, 7, "closed"]]
+    assert record["venue_coverage"][TICKER] == [[0, 1, "unknown"], [1, 4, "evidence_below_b"], [4, 7, "market_closed"]]
     with pytest.raises(Unverified, match="可用盘口"):
         require_sample(r, record, [TICKER])
+
+
+BOTH = {TICKER: {}, OTHER: {}}
+SNAP_AT = 100 * MS + 1  # 首份快照在交易所线上生效的时刻
+
+
+@pytest.mark.parametrize("grade, max_age, updates, runs, reason", [
+    (Grade.B, 1000 * MS, (), [], "book_stale"),
+    (Grade.B, 2000 * MS - SNAP_AT, (), [[1, 2]], None),  # 2 秒的决策恰好等于上限
+    (Grade.B, 2000 * MS - SNAP_AT - 1, (), [], "book_stale"),
+    (Grade.B, 1000 * MS, [(3.5, TICKER)], [[3, 4]], "book_stale"),  # 更新后恢复
+    (Grade.B, 1000 * MS, [(3.5, OTHER)], [], "book_stale"),  # 更新的是另一腿
+    (Grade.C, 1000 * MS, (), [[1, 4]], None),  # 上限只约束 B 级
+])  # fmt: skip
+def test_撮合自己的快照龄期也计入有效决策(store, grade, max_age, updates, runs, reason):  # noqa: F811
+    """策略不限龄、始终空仓。撮合按簿在交易所线上生效的时刻计龄，与策略收到的时刻无关。"""
+    r, record = untraded(store, BOTH, grade=grade, max_age=max_age, updates=updates)
+    assert valid_runs(r, record, [TICKER]) == {TICKER: runs} and record["venue_coverage"][TICKER][1][2] == reason
+    assert all(row[2] and row[4] is None for row in record["coverage"][TICKER])  # 盘口本身与策略所见都没有问题
+    if runs:
+        return require_sample(r, record, [TICKER])
+    with pytest.raises(Unverified, match=f"可用盘口：.*{TICKER}"):
+        require_sample(r, record, [TICKER, OTHER], joint=True)
+    if any(m == OTHER for _, m in updates):
+        require_sample(r, record, [OTHER])
+    venues = []  # 对照：同样条件下的真实委托确实因此不成交
+    order = replace(intent(), market=replace(intent().market, ticker=TICKER), decided_at_ns=2000 * MS, valid_until_ns=3000 * MS)
+    untraded(store, BOTH, grade=grade, max_age=max_age, updates=updates, venues=venues, strategy=FixedIntents({2000 * MS: (order,)}, range(1000 * MS, 7001 * MS, 1000 * MS)))
+    assert (venues[0].record("i1").cause, venues[0].record("i1").filled_e2) == ("book_stale", 0)
+
+
+def status(*steps, ticker=TICKER):
+    return [Event("status", n, kind, (ENV, ticker), ms * MS, 1, ms * MS, Tier.V1, f"s{n}") for n, (ms, kind) in enumerate(steps)]
+
+
+@pytest.mark.parametrize("steps, runs, rows", [
+    ([(1500, Kind.MARKET_HALT)], [], [[0, 1, "unknown"], [1, 4, "market_halted"], [4, 7, "market_closed"]]),
+    ([(1500, Kind.MARKET_HALT), (3500, Kind.MARKET_OPEN)], [[3, 4]], [[0, 1, "unknown"], [1, 3, "market_halted"], [3, 4, None], [4, 7, "market_closed"]]),
+    ([(2500, Kind.MARKET_HALT)], [[1, 2]], [[0, 1, "unknown"], [1, 2, None], [2, 4, "market_halted"], [4, 7, "market_closed"]]),  # 终态不回填此前
+    ([(2500, Kind.MARKET_CLOSE)], [[1, 2]], [[0, 1, "unknown"], [1, 2, None], [2, 7, "market_closed"]]),  # 目录的计划收盘更晚
+])  # fmt: skip
+def test_停牌与提前关闭按实际应用的次序计入有效决策(store, steps, runs, rows):  # noqa: F811
+    r, record = untraded(store, BOTH, events=status(*steps))
+    assert record["venue_coverage"] == {TICKER: rows, OTHER: NORMAL}
+    assert joint_coverage(r, record, [TICKER, OTHER])["runs"] == valid_runs(r, record, [TICKER])[TICKER] == runs  # 一腿停即中断交集
+    require_sample(r, record, [OTHER])
+    if runs:
+        return require_sample(r, record, [TICKER, OTHER], joint=True)
+    with pytest.raises(Unverified, match=f"可用盘口：{TICKER}$"):
+        require_sample(r, record, [TICKER])
+
+
+def test_询问撮合不影响回放结果(store, monkeypatch):  # noqa: F811
+    order = replace(intent(), market=replace(intent().market, ticker=TICKER), decided_at_ns=2000 * MS, valid_until_ns=3000 * MS)
+    run = lambda: untraded(store, BOTH, strategy=FixedIntents({2000 * MS: (order,)}, range(1000 * MS, 7001 * MS, 1000 * MS)))[0]  # noqa: E731
+    asked = run()
+    monkeypatch.setattr(SimVenue, "untradable", lambda *_: None)
+    silent = run()
+    assert (asked.trace_sha256, asked.manifest_sha256) == (silent.trace_sha256, silent.manifest_sha256) and any(t["type"] == "arrival" for t in asked.trace)
+
+
+def test_询问撮合时出错须终止运行_不得当作策略放弃(store):  # noqa: F811
+    class Broken(StubVenue):
+        def untradable(self, ticker, at_ns):
+            raise ValueError("撮合内部错误")
+
+    with pytest.raises(ValueError, match="撮合内部错误"):
+        through(store(tape()), [M1], venue=Broken())
 
 
 def test_规则覆盖记录不完整时一律拒绝(store):  # noqa: F811
@@ -443,9 +514,9 @@ def test_规则覆盖记录不完整时一律拒绝(store):  # noqa: F811
     for rows in ([[0, 6, None]], [[0, 8, None]], [[1, 7, None]], [[0, 3, None], [4, 7, None]], [], [[0, 7]], [[0, 7, ""]], [[0, 7, True]], [[False, 7, None]]):
         for check in (require_sample, joint_coverage, valid_runs):
             with pytest.raises(Unverified, match="覆盖记录"):
-                check(r, resealed(record, rule_coverage={TICKER: rows, OTHER: whole}), [OTHER])
+                check(r, resealed(record, venue_coverage={TICKER: rows, OTHER: whole}), [OTHER])
     with pytest.raises(Unverified, match="市场不一致"):
-        require_sample(r, resealed(record, rule_coverage={OTHER: whole}), [OTHER])
+        require_sample(r, resealed(record, venue_coverage={OTHER: whole}), [OTHER])
 
 
 def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # noqa: F811

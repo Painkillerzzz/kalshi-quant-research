@@ -186,13 +186,11 @@ class SimVenue:
     # 查询
 
     def untradable(self, ticker: str, at_ns: int) -> str | None:
-        """按合约规则与证据等级，此刻到达的任何委托都会被拒的原因，可以成交时为空。盘口、停牌事件与委托本身的问题不在此列。"""
-        rules = self._rules_at(ticker, at_ns)
-        if rules is None:
-            return (self.rule_source and self.rule_source.unusable(ticker, at_ns)) or "unknown"
-        if not rules.open_ns <= at_ns < rules.close_ns:
-            return "not_open" if at_ns < rules.open_ns else "closed"
-        return None if self._grade_at(ticker, at_ns) >= Grade.B else "evidence_below_b"
+        """以目前已应用的事件为准，此刻到达的任何委托都不能成交的原因，可能成交时为空。与成交用同一套判断，不改变状态；委托本身的问题不在此列。"""
+        market, rules, grade = self._markets.get(ticker) or _Market(), self._rules_at(ticker, at_ns), self._grade_at(ticker, at_ns)
+        if rules is None and self.rule_source is not None:
+            return self.rule_source.unusable(ticker, at_ns) or "unknown_market"
+        return self._shut(market, rules, at_ns) or ("evidence_below_b" if grade < Grade.B else self._book_problem(market, grade, at_ns))
 
     def record(self, intent_id: str) -> OrderRecord | None:
         """查单，用于丢失回报后的核对与归因。"""
@@ -363,12 +361,8 @@ class SimVenue:
 
     def _evaluate(self, intent: Intent, market: _Market, rules: MarketRules | None, grade: Grade, at_ns: int) -> _Outcome:
         nothing = Match((), 0, intent.count_e2)
-        refusal = (
-            "unknown_market" if rules is None
-            else "market_closed" if market.status is Kind.MARKET_CLOSE or at_ns >= rules.close_ns
-            else "market_not_open" if at_ns < rules.open_ns
-            else "market_halted" if market.status is Kind.MARKET_HALT
-            else "expired" if at_ns > intent.valid_until_ns
+        refusal = self._shut(market, rules, at_ns) or (
+            "expired" if at_ns > intent.valid_until_ns
             else "invalid_price" if not rules.grid.contains(intent.limit_yes_e4)
             else "invalid_count" if intent.count_e2 % rules.count_step_e2
             else "gtc_disabled" if intent.tif == "gtc" and self._gtc == "reject"
@@ -387,6 +381,15 @@ class SimVenue:
             return _Outcome(grade, nothing, e.cause)
         crosses = barrier is not None and (barrier <= order.limit_yes_e4 if order.side == "yes" else barrier >= order.limit_yes_e4)
         return _Outcome(grade, result, "self_trade_prevented" if crosses and result.unfilled_e2 else None)
+
+    @staticmethod
+    def _shut(market: _Market, rules: MarketRules | None, at_ns: int) -> str | None:
+        """市场此刻不接受任何委托的原因。"""
+        return ("unknown_market" if rules is None
+                else "market_closed" if market.status is Kind.MARKET_CLOSE or at_ns >= rules.close_ns
+                else "market_not_open" if at_ns < rules.open_ns
+                else "market_halted" if market.status is Kind.MARKET_HALT
+                else None)
 
     def _book_problem(self, market: _Market, grade: Grade, at_ns: int) -> str | None:
         if market.invalid:
