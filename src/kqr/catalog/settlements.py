@@ -39,6 +39,14 @@ class Settlement:
     settled_at_coarse: bool = False  # settled_at_ns 只到秒，出自结算帧；目录页给的恰为整秒也算精确。determined_at_ns 只出自帧，一律只到秒
 
 
+@dataclass(frozen=True)
+class Dispute:
+    """来源自相矛盾，双方都不能作为结果的证据。"""
+
+    evidence_ids: tuple[str, ...]  # 各方的证据，按收到先后
+    available_at_ns: int  # 看到矛盾的时刻
+
+
 class _Bad(ValueError):
     pass
 
@@ -81,9 +89,10 @@ class SettlementTable:
         self._denied: dict[tuple, int] = {}  # 不迟于此刻的内容已被否定：之后有过撤回、更正、矛盾，或目录页显示尚无结果
         self._filled: dict[tuple, dict[str, tuple[_Source, bool]]] = {}  # 各补充字段的（来源, 是否精确）。帧的时刻只到秒，不精确
         self._since: dict[tuple, _Source] = {}  # 当前结果若由更正或恢复而来，其来源；不能证明更晚的结算帧说的是旧结果
-        self._frames: dict[tuple, tuple[str, int, set[str]]] = {}  # 帧键 → (合约, 发出时刻, 见过的摘要)
+        self._frames: dict[tuple, tuple[str | None, int, set[str], str, bool]] = {}  # 帧键 → (合约, 发出时刻, 见过的摘要, 证据, 是否说到结算)。事件帧没有合约
         self._heard: dict[tuple, set[tuple]] = {}  # 各合约已处理过的（发出时刻, 内容）
         self._disputes: dict[tuple, int] = {}  # 来源自相矛盾的合约 → 双方来源时刻的较晚者。只有更晚的目录页能解除
+        self._contested: dict[tuple, list[tuple[int, Dispute | None]]] = {}  # 涉及结算的矛盾，按（得知时刻, 内容）记录，空为已解除
         self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
         self._audit: list[dict] = []
         kept = [r for r in records if r["kind"] == "ws_frame" or (r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets"))]
@@ -100,6 +109,11 @@ class SettlementTable:
         """到该时刻为止收到的最后一条。reason 不为空时不得当作结果使用。"""
         _instant(time_ns, "time_ns")
         return next((s for s in reversed(self.history(environment, ticker)) if s.available_at_ns <= time_ns), None)
+
+    def disputed_at(self, environment: str, ticker: str, time_ns: int) -> Dispute | None:
+        """到该时刻为止尚未解除、涉及结算的矛盾。known_at 在矛盾之前没有结果时仍为空，单凭它分不清未公布与不可信。"""
+        _instant(time_ns, "time_ns")
+        return next((d for at, d in reversed(self._contested.get((environment, ticker), ())) if at <= time_ns), None)
 
     def history(self, environment: str, ticker: str) -> tuple[Settlement, ...]:
         return tuple(self._known.get((environment, ticker), ()))
@@ -125,7 +139,8 @@ class SettlementTable:
                 self._paged[key] = max(self._paged.get(key, 0), said)
                 if said <= self._disputes.get(key, -1):
                     continue
-                self._disputes.pop(key, None)
+                if self._disputes.pop(key, None) is not None and key in self._contested:
+                    self._contested[key].append((rec["received_at_ns"], None))
             try:
                 new = _from_page(rec, row, live)
             except _Bad as e:
@@ -150,21 +165,28 @@ class SettlementTable:
             msg = loads(rec["raw"])
         except ValueError:
             return  # 无法辨认的帧由质量报告统计
-        body = msg.get("msg") if isinstance(msg, dict) and msg.get("type") == "market_lifecycle_v2" else None
-        if not isinstance(body, dict) or not isinstance(ticker := body.get("market_ticker"), str):
+        kind, body = (msg.get("type"), msg.get("msg")) if isinstance(msg, dict) else (None, None)
+        if kind not in ("market_lifecycle_v2", "event_lifecycle") or not isinstance(body, dict):
+            return
+        # 事件帧与市场帧同在一个频道，共用帧键。它不给出结果，但能与结果帧撞号，因此也要登记
+        ticker = body.get("market_ticker") if kind == "market_lifecycle_v2" else None
+        if ticker is None and not all(type(msg.get(k)) is int for k in ("sid", "seq")) or not isinstance(ticker, str | None):
             return
         env, now = rec["environment"], rec["received_at_ns"]
         sent = msg.get("sending_ts_ms")
         said = sent * 10**6 if type(sent) is int else now
         frame = (env, rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
-        first, first_said, shas = self._frames.setdefault(frame, (ticker, said, set()))
+        settles = ticker is not None and body.get("event_type") in ("determined", "settled")
+        first, first_said, shas, first_ref, first_settles = self._frames.setdefault(frame, (ticker, said, set(), rec["raw_ref"], settles))
         if (sha := rec["raw_sha256"]) in shas:
-            return self._note(rec, ticker, "redelivered_frame")  # 同一帧只算一次
+            return self._note(rec, ticker, "redelivered_frame") if ticker else None  # 同一帧只算一次
         shas.add(sha)
         if len(shas) > 1:
-            self._note(rec, ticker, "conflicting_frame")
-            for key in {(env, first), (env, ticker)}:
-                self._dispute(key, max(said, first_said), rec["raw_ref"], now)
+            self._note(rec, ticker or first, "conflicting_frame")
+            for name in {first, ticker} - {None}:
+                self._dispute((env, name), max(said, first_said), (first_ref, rec["raw_ref"]), now, settles or first_settles)
+            return
+        if ticker is None:
             return
         key = (env, ticker)
         if key in self._disputes:
@@ -243,12 +265,17 @@ class SettlementTable:
         if source.repeat:
             return self._superseded(new)
         self._audit.append({"environment": new.environment, "ticker": new.ticker, "reason": "unordered_contradiction", "evidence_ref": new.evidence_id})
-        self._dispute(key, max(source.said, old.said), new.evidence_id, new.available_at_ns)
+        self._dispute(key, max(source.said, old.said), (self._last(key).evidence_id, new.evidence_id), new.available_at_ns, True)
 
-    def _dispute(self, key: tuple, until: int, ref: str, now: int) -> None:
+    def _dispute(self, key: tuple, until: int, refs: tuple[str, ...], now: int, settles: bool) -> None:
+        """settles：双方至少有一份说到结算。与结算无关的矛盾，只在推翻了已知结果时才记为涉及结算。"""
         if self._paged.get(key, 0) <= until:
             self._disputes[key] = max(self._disputes.get(key, 0), until)
-            self._stop(key, "conflict", until, ref, now)
+            if settles or (last := self._last(key)) is not None and not last.reason:
+                log = self._contested.setdefault(key, [])
+                before = log[-1][1] if log else None
+                log.append((now, Dispute(tuple(dict.fromkeys((*(before.evidence_ids if before else ()), *refs))), before.available_at_ns if before else now)))
+            self._stop(key, "conflict", until, refs[-1], now)
 
     def _stop(self, key: tuple, reason: str, said: int, ref: str, now: int) -> None:
         """已知的结果不再可信。尚无结果时也记下时刻，免得迟到的旧结果被当真。"""

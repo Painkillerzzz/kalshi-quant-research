@@ -137,7 +137,7 @@ def _predict(s: Study, src: Sources, samples: list[Sample]) -> tuple[dict[str, l
     out, fits = {}, []
     for (code, layer, day), rows in days.items():
         fit, regime = min(x.decision_ns for x in rows), rows[0].regime
-        past = [x for (c, k, d), xs in days.items() if c == code and k in (FORWARD, layer) and d < day for x in xs if x.event and x.regime == regime]
+        past = [x for (c, k, d), xs in days.items() if c == code and k in (FORWARD, layer) and d < day for x in xs if x.event and x.regime == regime and x.decision_ns < fit]  # 决策时刻可跨日重叠，站日更早不等于决策更早
         if layer == EXPLORATORY:  # 同一决策两层都有时，取本层那份
             past = list({(x.day, x.hour): x for x in sorted(past, key=lambda x: x.layer == layer)}.values())
         examples, judged = _teach(s, src, past, fit)
@@ -164,8 +164,8 @@ def _fit_row(s: Study, like: Sample, fit: int, candidates: set[date], examples: 
 
 
 def _in_window(s: Study, x: Sample, fit: int) -> bool:
-    """候选比模型的窗口多取两天，免得首尾的决策因时刻不同被漏掉；模型自己再按站日之差收紧。"""
-    return fit - x.decision_ns <= (int(s.params["window_days"]) + 2) * 24 * H
+    """候选比模型的窗口多取两天，免得首尾的决策因时刻不同被漏掉；模型自己再按站日之差收紧。拟合时尚未到来的决策，连同它当时才看到的合约，都不算。"""
+    return 0 < fit - x.decision_ns <= (int(s.params["window_days"]) + 2) * 24 * H
 
 
 def _examples(s: Study, src: Sources, past: list[Sample], fit: int) -> list[api.TrainingExample]:
@@ -211,6 +211,8 @@ def _contradiction(s: Study, src: Sources, rows: list[Sample], at: int) -> str |
     known = {t: y for t in sorted({m.ticker for e in events for m in e.markets}) if (y := src.settlements.known_at(s.environment, t, at))}
     if bad := next((y.reason for y in known.values() if y.reason), None):
         return f"label_{bad}"
+    if any(src.settlements.disputed_at(s.environment, m.ticker, at) for e in events for m in e.markets):
+        return "label_conflict"  # 结果首次收到时就与另一份内容撞号，从未成为可用的结果，不同于尚未公布
     if len({y.final_value for y in known.values() if y.final_value}) > 1:
         return "final_value_differs"
     results = Counter(y.result for y in known.values() if y.result)
@@ -401,12 +403,18 @@ def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
     out = []
     for k, rows in days.items():
         if why := _contradiction(s, src, rows, at):
-            known = [y for t in sorted({m.ticker for x in rows for m in x.event.markets}) if (y := src.settlements.known_at(s.environment, t, at))]
-            out.append({
-                "group_id": k, "reason": why, "samples": len(rows),
-                "evidence": [{"ticker": y.ticker, "result": y.result, "final_value": y.final_value, "reason": y.reason, "evidence": y.evidence_id, "available_at_ns": y.available_at_ns} for y in known],
-            })  # fmt: skip
+            found = (_settlement(s, src, t, at) for t in sorted({m.ticker for x in rows for m in x.event.markets}))
+            out.append({"group_id": k, "reason": why, "samples": len(rows), "evidence": [e for e in found if e]})
     return out
+
+
+def _settlement(s: Study, src: Sources, ticker: str, at: int) -> dict | None:
+    """一个市场届时所知的结算及证据。disputed 列出互相矛盾的各方证据。"""
+    y, d = src.settlements.known_at(s.environment, ticker, at), src.settlements.disputed_at(s.environment, ticker, at)
+    row = {"ticker": ticker, "disputed": list(d.evidence_ids) if d else []}
+    if y:
+        return {**row, "result": y.result, "final_value": y.final_value, "reason": y.reason, "evidence": y.evidence_id, "available_at_ns": y.available_at_ns}
+    return {**row, "result": None, "final_value": None, "reason": "conflict", "evidence": d.evidence_ids[-1], "available_at_ns": d.available_at_ns} if d else None
 
 
 def _seen(src: Sources, x: Sample) -> tuple[list[str], list[str]]:

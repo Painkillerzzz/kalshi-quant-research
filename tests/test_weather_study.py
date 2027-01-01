@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from kqr.catalog.rules import settles_yes
 from kqr.core.canonical import sha256
 from kqr.external.facts import STATIONS as SPOTS
 from kqr.external.grib import point
@@ -196,8 +197,8 @@ def test_the_same_group_covers_every_bucket_of_a_station_day(built):
 GROWN = date(2030, 3, 2)
 
 
-def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, early=lambda m: m, gap=30 * H, wait=0, extra=(), **changes):
-    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚 gap。early、change 分别改动第一次与第二次公布的结算，wait 推迟两次公布，extra 为另加的记录。"""
+def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, early=lambda m: m, gap=30 * H, wait=0, extra=(), times=(8, 13), **changes):
+    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚 gap。early、change 分别改动第一次与第二次公布的结算，wait 推迟两次公布，extra 为另加的记录，times 为两次补列的时刻。"""
     start, _ = climate_day(STATIONS["KNYC"], GROWN)
     event = sources.event_ticker("SYNHIGHNY", GROWN)
 
@@ -210,7 +211,7 @@ def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, ear
                     continue
                 page = lambda ms: synthetic._page("/markets", {"markets": ms, "cursor": ""}, series_ticker="SYNHIGHNY")  # noqa: E731
                 if at < start:
-                    for n, when in zip(listed, (at, start + 8 * H, start + 13 * H), strict=True):
+                    for n, when in zip(listed, (at, *(start + h * H for h in times)), strict=True):
                         yield when, page(found[:n])
                 else:
                     first, last = settled
@@ -372,12 +373,12 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, t
 # ---- 推送帧的筛选 ----
 
 
-def pushed(at, seq, body, kind="market_lifecycle_v2", escaped=False):
+def pushed(at, seq, body, kind="market_lifecycle_v2", escaped=False, sid=1, conn="synthetic-1"):
     """一条推送帧。escaped 时类型名的下划线写作 \\u005f，含义不变。"""
-    raw = json.dumps({"type": kind, "sid": 1, "seq": seq, "sending_ts_ms": at // 10**6, "msg": body})
+    raw = json.dumps({"type": kind, "sid": sid, "seq": seq, "sending_ts_ms": at // 10**6, "msg": body})
     raw = raw.replace(kind, kind.replace("_", "\\u005f")) if escaped else raw
     assert json.loads(raw)["type"] == kind
-    return at, {"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "synthetic-1", "raw": raw, "raw_sha256": sha256(raw)}
+    return at, {"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": conn, "raw": raw, "raw_sha256": sha256(raw)}
 
 
 def determined(at, seq, place, result, value, escaped):
@@ -387,7 +388,7 @@ def determined(at, seq, place, result, value, escaped):
 
 def outcome(made):
     """不含证据编号的全部结论。编号含文件摘要，编码一变就不同，只数个数。"""
-    drop = lambda rows: [{**r, "evidence": [{k: v for k, v in e.items() if k != "evidence"} for e in r["evidence"]]} for r in rows]  # noqa: E731
+    drop = lambda rows: [{**r, "evidence": [{**e, "evidence": bool(e["evidence"]), "disputed": len(e["disputed"])} for e in r["evidence"]]} for r in rows]  # noqa: E731
     gaps = {**made["coverage"]["gaps"], "training": drop(made["coverage"]["gaps"]["training"])}
     labels = [(r["group_id"], r["missing"], r["training_excluded"], r["final_f"]) for r in made["labels"]]
     return scores(made, "KNYC", "KMDW"), made["coverage"]["training"], made["coverage"]["markets"], gaps, labels
@@ -435,6 +436,75 @@ def test_a_series_proven_only_by_an_event_frame_is_read(root, built, tmp_path, e
     made = rebuild_with(root / "weather", tmp_path / "catalog", **SHORT)
     assert {r["contract_problem"] for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}"} == {None}
     assert one_fit(made, date(2030, 3, 5)) == one_fit(built, date(2030, 3, 5))
+
+
+LATE = {"last_day": "2030-03-06", "data_until": "2030-03-07T18:00:00Z"}
+
+
+def collided(root, out, at, event_first, escaped=False, extra=(), **other):
+    """前五桶由目录页结算，第六桶只由推送帧给出；at 时另一类帧以同一个帧键到来。other 可改第二类帧的订阅或连接。"""
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    value = synthetic.final_f("KNYC", GROWN)
+    last = synthetic.markets("KNYC", GROWN, 0)[5]
+    won = settles_yes(last["strike_type"], *(None if last.get(k) is None else str(last[k]) for k in ("floor_strike", "cap_strike")), value)
+    result = ("yes", "1.0000") if won else ("no", "0.0000")
+    created = lambda t, **kw: pushed(t, 7, {"event_ticker": "SYNHIGHNY-30MAR30", "series_ticker": "SYNHIGHNY"}, "event_lifecycle", escaped, **kw)  # noqa: E731
+    early = start + 40 * H
+    frames = [created(early, **other), determined(at, 7, 5, *result, escaped)] if event_first else [determined(early, 7, 5, *result, escaped), created(at, **other)]
+    return dataset.build(*grow(root, out, listed=(6, 6, 6), settled=(5, 5), gap=2000 * H, extra=[*frames, *extra], **LATE))
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("event_first", [False, True])
+def test_a_result_frame_colliding_with_an_event_frame_teaches_nothing(root, tmp_path, event_first, offset):
+    """两类帧同在一个频道。同一帧键给出两份内容时，结果帧也不能作证；冲突收到之前的拟合不变。"""
+    at, day = climate_day(STATIONS["KNYC"], GROWN)[0] + 66 * H + offset, date(2030, 3, 5)
+    made, same = (collided(root, tmp_path / str(e), at, event_first, e) for e in (False, True))
+    assert outcome(made) == outcome(same)
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_conflict"}]
+    now, later = one_fit(made, day)[0], one_fit(made, date(2030, 3, 6))[0]
+    assert now["contradictory"] == (left_out if offset < 0 else []) and later["contradictory"] == left_out
+    assert now["labelled_days"] == (8 if offset >= 0 and not event_first else 7) and later["labelled_days"] == 8  # 其余站日照常
+    (gap,) = made["coverage"]["gaps"]["training"]
+    (row,) = [e for e in gap["evidence"] if e["reason"]]
+    assert (gap["reason"], gap["samples"], len(gap["evidence"])) == ("label_conflict", 5, 6)
+    assert (row["reason"], row["result"], row["available_at_ns"]) == ("conflict", None, at) and len(set(row["disputed"])) == 2
+
+
+@pytest.mark.parametrize("other", [{"sid": 2}, {"conn": "synthetic-2"}])
+def test_the_same_number_on_another_subscription_is_not_a_collision(root, tmp_path, other):
+    made = collided(root, tmp_path / "catalog", climate_day(STATIONS["KNYC"], GROWN)[0] + 50 * H, False, **other)
+    assert made["coverage"]["gaps"]["training"] == [] and one_fit(made, date(2030, 3, 5))[0]["labelled_days"] == 8
+
+
+def test_a_newer_page_restores_the_day_only_once_received(root, tmp_path):
+    """冲突之后才生成的目录页能独立证明结果，从收到时起恢复，不回溯。"""
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    page_at = start + 70 * H
+    rows = [r for s in synthetic.PLACES for r in synthetic._catalog(s)]
+    final = next(json.loads(r["raw"])["markets"] for _, r in rows if r.get("path") == "/markets" and sources.event_ticker("SYNHIGHNY", GROWN) in r["raw"] and '"finalized"' in r["raw"])
+    page = synthetic._page("/markets", {"markets": [{**m, "updated_time": synthetic._iso(page_at)} for m in final], "cursor": ""}, series_ticker="SYNHIGHNY")
+    made = collided(root, tmp_path / "catalog", start + 50 * H, False, extra=[(page_at, page)])
+    assert [len(one_fit(made, d)[0]["contradictory"]) for d in (date(2030, 3, 5), date(2030, 3, 6))] == [1, 0] and made["coverage"]["gaps"]["training"] == []
+
+
+@pytest.mark.parametrize("third,listed,expected", [(21, 20, (1, 0)), (18, 18, (1, 0)), (17, 17, (0, 1))])
+def test_a_fit_never_counts_a_decision_that_had_not_happened(root, tmp_path, third, listed, expected):
+    """决策时刻可跨日重叠。前一日第三次决策不早于本日首次拟合时，不论数据截到何时都不进该次拟合的统计。"""
+    start, tables = climate_day(STATIONS["KNYC"], GROWN)[0], {}
+    for hours in ([-6, 6, third], [third, 6, -6]):
+        for until in (19, 22, 60):
+            text = datetime.fromtimestamp((start + until * H) // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            made = dataset.build(*grow(root, tmp_path / f"{hours[0]}-{until}", listed=(0, 6, 6), times=(listed, listed), decision_hours=hours, data_until=text, last_day="2030-03-04"))
+            tables[hours[0], until] = made
+    early = lambda t, *stations: [r for r in t["coverage"]["training"] if r["station"] in stations and r["fit_ns"] < start + 19 * H]  # noqa: E731
+    for t in tables.values():
+        row = next(r for r in early(t, "KNYC") if r["day"] == "2030-03-03" and r["layer"] == "forward")
+        assert row["fit_ns"] == start + 18 * H and (row["days_without_contract"], row["unlabelled_days"]) == expected
+        key = lambda r: (r["station"], r["layer"], r["day"])  # noqa: E731
+        assert sorted(early(t, "KNYC", "KMDW"), key=key) == sorted(early(tables[-6, 19], "KNYC", "KMDW"), key=key)
+        mine = {k: v for k, v in scores(t, "KNYC", "KMDW").items() if v[2] < start + 19 * H and k in scores(tables[-6, 19], "KNYC", "KMDW")}
+        assert mine == {k: v for k, v in scores(tables[-6, 19], "KNYC", "KMDW").items() if k in mine} and mine
 
 
 # ---- 拟合时刻的边界 ----
