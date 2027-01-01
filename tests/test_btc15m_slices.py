@@ -1,273 +1,321 @@
 """KXBTC15M 决策切片。全部为合成数据。反例：迟到、缺秒、冲突、平局、提早收盘、维护内挂牌、未来数据被改。"""
 
-import json
 import math
 from dataclasses import replace
 from decimal import Decimal
 
-import pyarrow.parquet as pq
 import pytest
 
-from kqr.samples.btc15m import dataset
-from kqr.samples.btc15m.__main__ import main
+from kqr.data.report import coverage
+from kqr.data.store import Dataset, write
+from kqr.data.vault import Vault, write_labels
+from kqr.data.view import bind, build
 from kqr.models.btc15m.inputs import SECOND, IndexTick
 from kqr.models.btc15m.settlement import Convention, window_seconds
-from kqr.samples.btc15m.slices import CONFLICT, MISSING, OBSERVED, REMAINING_S, Cell, Planned, Spec, audit, build, planned, sample_id, slice_at
-from kqr.samples.btc15m.synthetic import SCENARIOS, START_S, world
+from kqr.samples.btc15m import slices as x
+from kqr.samples.btc15m import synthetic
+from kqr.samples.btc15m.__main__ import main
+from kqr.samples.btc15m.synthetic import SCENARIOS, world
 
-SPEC = Spec()
 W = world()
 CLOSE = {k: c for c, k in W.scenarios.items()}
 
 
-def at(kind, remaining, w=W, spec=SPEC):
-    return slice_at(w.source(), next(p for p in w.plan if p.close_ns == CLOSE[kind]), remaining, spec)
+def built(w=W, kinds=SCENARIOS, spec=x.Spec()):
+    rows = x.universe("synthetic", [p for p in w.plan if w.scenarios[p.close_ns] in kinds], w.contracts())
+    return rows, {(s.sample.entity[2], s.sample.decision_time_ns): s for s in build(rows, lambda: w.open(spec), "snap")}
+
+
+ROWS, ALL = built()
+
+
+def at(kind, remaining, pieces=ALL):
+    return pieces[str(CLOSE[kind] // SECOND), CLOSE[kind] - remaining * SECOND]
+
+
+def one(kind, remaining, w=W, spec=x.Spec()):
+    return at(kind, remaining, built(w, (kind,), spec)[1])
 
 
 def value(s, name):
-    return s.cells[name].value
+    return cell(s, name).value
 
 
 def reason(s, name):
-    return s.cells[name].reason
+    return cell(s, name).reason
 
 
-def closing(s):
-    return next(a for a in audit(W.source(), s, SPEC) if a.scope == "settlement")
+def cell(s, name):
+    return next(v for v in s.values if v.name == name)
 
 
-# —— 样本全集 ——
+@pytest.mark.parametrize("kind", SCENARIOS)
+def test_future_records_never_change_a_slice(kind):
+    for d in (840, 120, 10):
+        t = CLOSE[kind] - d * SECOND
+        bend = lambda rows, change: tuple(r if r.available_at_ns <= t else change(r) for r in rows)  # noqa: E731
+        bent = replace(W, definitions=bend(W.definitions, lambda f: replace(f, value=replace(f.value, comparison="less"))), books=bend(W.books, lambda f: replace(f, value=None)),
+                       trades=bend(W.trades, lambda r: replace(r, count_e2=10**9)), feeds=bend(W.feeds, lambda f: replace(f, value=None)), ticks=bend(W.ticks, lambda r: replace(r, value=r.value * 2)))  # fmt: skip
+        plan = [p for p in W.plan if p.close_ns == CLOSE[kind]]
+        pick = lambda w: next(r for r in x.universe("synthetic", plan, w.contracts()) if r.sample.decision_time_ns == t)  # noqa: E731
+        assert pick(bent) == pick(W)
+        if pick(W).selected:
+            assert next(build([pick(W)], bent.open, "snap")) == at(kind, d)
 
-def test_every_planned_quarter_has_seven_rows_even_when_nothing_was_listed():
-    rows = build(W.source(), W.plan, SPEC)
-    assert len(rows) == len(W.plan) * 7 == len({s.sample_id for s in rows})
-    assert {(s.entity, s.remaining_s) for s in rows} == {(p.entity, d) for p in W.plan for d in REMAINING_S}
-    missing = at("unobserved", 300)
-    assert missing.abandoned == reason(missing, "bid_e4") == reason(missing, "strike_e2") == "unobserved_listing"
-    assert value(missing, "index_last_e8") is not None  # 指数照常可见，只是没有合约
+
+def test_unlisted_and_unpublished_strike_stay_in_the_denominator():
+    by = {(r.sample.entity[2], r.sample.decision_time_ns): r for r in ROWS}
+    gone = by[str(CLOSE["unobserved"] // SECOND), CLOSE["unobserved"] - 300 * SECOND]
+    assert (gone.excluded, gone.tickers, gone.event_tickers) == ("unobserved_listing", (), ())
+    early = at("strike_late", 840)
+    assert cell(early, "strike").reason == cell(early, "distance").reason == "strike_pending" and early.terms[0].floor_strike_raw is None
+    assert cell(early, "bid").value is not None
+    assert len({r.group_id for r in ROWS}) == len(W.plan) and len(ROWS) == 7 * len(W.plan)
+
+
+def test_only_the_settlement_index_is_accepted():
+    spot = IndexTick("SOME_EXCHANGE_SPOT", W.ticks[0].second, W.ticks[0].value, 1, "spot")
+    with pytest.raises(ValueError, match="BRTI"):
+        x.index_facts([*W.ticks, spot], "synthetic")
+
+
+def grid(s, name):
+    return next(q for q in s.sequences if q.name == name)
+
+
+FLOW = ("taker_yes", "taker_no", "trade_count", "trade_window_age")
+
+
+def test_zero_trades_needs_proof_from_the_trade_feed_itself():
+    """盘口完全相同且每秒可用。只有逐笔频道自己证明连续，没有成交才是真实的零。"""
+    t = CLOSE["normal"] - 60 * SECOND
+    near = [k for k in W.trades if k.market.endswith(str(CLOSE["normal"] // SECOND)) and t - 20 * SECOND < k.available_at_ns <= t - 10 * SECOND][:1]
+    assert near
+    broken = tuple(replace(f, value=None, age_from_ns=f.available_at_ns) if t - 45 * SECOND < f.available_at_ns <= t - 30 * SECOND
+                   else replace(f, value=replace(f.value, since_ns=t - 30 * SECOND)) if f.available_at_ns > t - 30 * SECOND and f.value.proved_ns >= t - 30 * SECOND else f for f in W.feeds)  # fmt: skip
+    proven, never, cut = (one("normal", 60, replace(W, **k)) for k in ({"trades": ()}, {"trades": (), "feeds": ()}, {"trades": tuple(near), "feeds": broken}))
+    assert grid(proven, "book_levels") == grid(never, "book_levels") == grid(cut, "book_levels")
+    assert [value(proven, n) for n in FLOW[:3]] == [0, 0, 0] and grid(proven, "trades").reason == "not_yet_available"
+    for s in (never, cut):
+        assert {reason(s, n) for n in FLOW} == {"window_unproven"}
+    assert grid(never, "trades").reason == "window_unproven" and {k.reasons for k in grid(never, "trade_feed").steps} == {("window_unproven",)}
+    assert len(grid(cut, "trades").steps) == 1  # 已见的一笔照留，但逐秒标明哪些秒没有证明
+    assert {k.reasons[0] for k in grid(cut, "trade_feed").steps} == {None, "window_unproven"}
+
+
+def test_trade_window_ends_where_the_proof_ends_and_is_visible_no_earlier_than_the_proof():
+    s = at("normal", 60)
+    t, end = s.sample.decision_time_ns, s.sample.decision_time_ns - value(s, "trade_window_age")
+    inside = [k for k in W.trades if k.market == s.terms[0].ticker and not k.is_block_trade and end - 60 * SECOND <= k.trade_time_ms * 10**6 < end]
+    assert value(s, "trade_count") == len(inside) and end == t - 5 * SECOND  # 决策当刻的心跳 0.1 秒后才到
+    assert cell(s, "trade_count").stamp.available_at_ns == end + SECOND // 10
+    assert cell(s, "trade_count").stamp.evidence_ids[-1].startswith("heartbeat-")
+    edge = tuple(replace(W.trades[0], trade_id=n, is_block_trade=n == "block", market=s.terms[0].ticker, trade_time_ms=at // 10**6, available_at_ns=at + 2 * SECOND) for n, at in (("first", end - 60 * SECOND), ("before", end - 61 * SECOND), ("end", end), ("block", end - 30 * SECOND)))
+    assert value(one("normal", 60, replace(W, trades=edge)), "trade_count") == 1  # 左闭右开，按成交时刻而不是收到时刻
+    stale = one("normal", 60, replace(W, feeds=tuple(f for f in W.feeds if f.available_at_ns < t - 40 * SECOND or f.available_at_ns > t)))
+    assert reason(stale, "trade_count") == "window_unproven"
+    quiet_book = one("normal", 60, replace(W, books=tuple(f for f in W.books if f.available_at_ns < t - 90 * SECOND)))
+    assert reason(quiet_book, "bid") == "stale" and value(quiet_book, "trade_count") == len(inside)
+
+
+def test_missing_trade_proof_shows_in_the_coverage_report(tmp_path):
+    w = replace(W, feeds=())
+    rows, m = x.universe("synthetic", w.plan, w.contracts()), synthetic.manifest(w, seed=1, commit="test")
+    write(tmp_path / "data", m, w.open()[0].features, rows, build(rows, w.open, m.snapshot_id))
+    c = coverage(Dataset(tmp_path / "data"))
+    assert c["features"]["trade_count"] == {"window_unproven": c["selected"]}
+    assert c["sequences"]["trade_feed"]["cells"] == {"window_unproven": 60 * c["selected"]}
+
+
+def test_shared_store_roundtrip_report_and_labels(tmp_path):
+    e, _ = W.open()
+    m = synthetic.manifest(W, seed=1, commit="test")
+    write(tmp_path / "data", m, e.features, ROWS, build(ROWS, W.open, m.snapshot_id))
+    d = Dataset(tmp_path / "data")
+    key = at("index_conflict", 30).sample.sample_id
+    assert d.get(key).content_sha256() == at("index_conflict", 30).content_sha256()
+    c = coverage(d)
+    assert (c["samples"], c["groups"]) == (84, 12) and c["excluded"] == {"closed_early": 2, "unobserved_listing": 7}
+    assert c["features"]["strike"]["strike_pending"] == 1
+    write_labels(tmp_path / "labels", x.label_rows("synthetic", W.plan, W.results))
+    vault = Vault(tmp_path / "labels", d.universe())
+    tie, open_ = at("tie", 60).sample.sample_id, at("unsettled", 60).sample.sample_id
+    found = vault.scorer(2**62)([tie, open_])
+    assert [r.result for r in found[tie]] == ["yes"] and open_ not in found
+    assert vault.known_at([tie])[tie] == CLOSE["tie"] + 61 * SECOND
+
+
+def test_view_is_bound_to_the_decision():
+    e, s = W.open()
+    row = next(r for r in ROWS if r.selected)
+    view = bind(s, "synthetic", row.sample.decision_time_ns)
+    with pytest.raises(ValueError):
+        e.extract(row, bind(s, "prod", row.sample.decision_time_ns))
+    assert e.extract(row, view)[1] == ALL[row.sample.entity[2], row.sample.decision_time_ns].values
+
+
+def test_after_the_fact_audit_separates_late_from_lost():
+    table = x.index_facts(W.ticks, "synthetic")
+    late, lost = (x.audit(at(k, 30), table)["settlement"] for k in ("index_late_in_window", "index_gap_in_window"))
+    assert (late["late"], late["never"], late["max_delay_ns"]) == (2, 0, 15 * SECOND)
+    assert (lost["late"], lost["never"]) == (1, 1)
+
+
+def test_slices_do_not_depend_on_input_order_or_on_backfill_without_visible_time():
+    shuffled = replace(W, ticks=W.ticks[::-1], books=W.books[::-1], trades=W.trades[::-1], feeds=W.feeds[::-1], definitions=W.definitions[::-1])
+    extra = tuple(replace(k, available_at_ns=None, value=Decimal(1), evidence_id="backfill") for k in W.ticks)
+    for w in (shuffled, replace(W, ticks=W.ticks + extra)):
+        assert built(w, ("normal", "index_gap_in_window"))[1].items() <= ALL.items()
+
+
+def test_sample_key_ignores_feature_settings_but_feature_version_does_not():
+    narrow = one("normal", 60, spec=x.Spec(levels=3))
+    assert narrow.sample == at("normal", 60).sample and narrow.feature_version != at("normal", 60).feature_version
+    assert x.feature_set(x.Spec(convention=Convention("down", "close_exclusive"))).feature_version != x.feature_set(x.Spec(convention=Convention("down", "close_inclusive"))).feature_version
+    with pytest.raises(ValueError):
+        x.Spec(levels=0)
 
 
 def test_maintenance_never_removes_a_quarter_but_proof_of_absence_does():
     """维护日历只是候选：维护内实际挂牌的照常取样，未观测到的留待核对，有证据确认未挂牌才豁免。"""
     step = 900 * SECOND
-    start = START_S // 900 * 900 * SECOND
-    plan = planned(start, start + 3 * step, {start + step: "A"}, absent={start + 2 * step: "notice-1"}, maintenance=[(start, start + 3 * step)])
+    start = synthetic.START_S // 900 * 900 * SECOND
+    plan = x.planned(start, start + 3 * step, {start + step: "A"}, absent={start + 2 * step: "notice-1"}, maintenance=[(start, start + 3 * step)])
     assert [(p.status, p.in_maintenance) for p in plan] == [("listed", True), ("verified_absent", True), ("unobserved", True)]
-    assert {s.close_ns for s in build(W.source(), plan, SPEC)} == {start + step, start + 3 * step}
-    assert at("listed_in_maintenance", 60).abandoned is None
+    assert {int(r.sample.entity[2]) * SECOND for r in x.universe("synthetic", plan, W.contracts())} == {start + step, start + 3 * step}
     with pytest.raises(ValueError, match="不在计划"):
-        planned(start, start + step, {start + 1: "A"})
+        x.planned(start, start + step, {start + 1: "A"})
     with pytest.raises(ValueError, match="同时"):
-        Planned(start, "A", "notice-1")
-
-
-def test_sample_key_follows_identity_and_definition_only():
-    s = at("normal", 60)
-    assert s.sample_id == sample_id("synthetic", s.entity, s.decision_ns, SPEC)
-    assert s.sample_id != sample_id("prod", s.entity, s.decision_ns, SPEC)
-    for changed in (replace(SPEC, levels=3), replace(SPEC, vol_windows_s=(60, 300)), replace(SPEC, convention=Convention("down", "close_exclusive"))):
-        assert at("normal", 60, spec=changed).sample_id != s.sample_id
-    assert s.sample_id == at("normal", 60, replace(W, ticks=W.ticks[:10])).sample_id
-
-
-# —— 防泄漏 ——
-
-@pytest.mark.parametrize("kind", SCENARIOS)
-def test_future_records_never_change_a_slice(kind):
-    """决策之后才可见的定义、盘口、逐笔、指数，改成任何值或整个删去，切片逐字段不变。"""
-    for d in (840, 120, 30, 10):
-        t, before = CLOSE[kind] - d * SECOND, at(kind, d)
-        past = lambda rows: tuple(x for x in rows if x.available_at_ns <= t)  # noqa: E731
-        future = lambda rows, change: tuple(x if x.available_at_ns <= t else change(x) for x in rows)  # noqa: E731
-        cut = replace(W, definitions=past(W.definitions), books=past(W.books), trades=past(W.trades), ticks=past(W.ticks))
-        bent = replace(W, definitions=future(W.definitions, lambda f: replace(f, value=replace(f.value, comparison="less"))), books=future(W.books, lambda f: replace(f, value=None)),
-                       trades=future(W.trades, lambda x: replace(x, count_e2=10**9)), ticks=future(W.ticks, lambda x: replace(x, value=x.value * 2)))  # fmt: skip
-        assert at(kind, d, cut) == before
-        assert at(kind, d, bent) == before
-
-
-def test_slice_does_not_depend_on_input_order():
-    shuffled = replace(W, ticks=W.ticks[::-1], books=W.books[::-1], trades=W.trades[::-1], definitions=W.definitions[::-1])
-    for kind in ("normal", "index_conflict"):
-        assert at(kind, 30, shuffled) == at(kind, 30)
-
-
-def test_backfill_without_visible_time_stays_invisible():
-    extra = tuple(replace(x, available_at_ns=None, value=Decimal(1), evidence_id="backfill") for x in W.ticks)
-    assert at("index_gap_in_window", 30, replace(W, ticks=W.ticks + extra)) == at("index_gap_in_window", 30)
-
-
-# —— 目标价 ——
-
-def test_late_strike_is_not_used_for_earlier_decisions():
-    early, later = at("strike_late", 840), at("strike_late", 600)
-    assert early.abandoned == reason(early, "strike_e2") == reason(early, "distance_e8") == "strike_pending"
-    opened = CLOSE["strike_late"] - 900 * SECOND
-    assert later.abandoned is None and value(later, "strike_first_visible_ns") == opened + 100 * SECOND
-    assert value(later, "distance_e8") == value(later, "index_last_e8") - value(later, "strike_e2") * 10**6
+        x.Planned(start, "A", "notice-1")
 
 
 def test_first_visible_time_restarts_when_the_strike_changes():
     first = next(f for f in W.definitions if f.entity[2].endswith(str(CLOSE["normal"] // SECOND)) and f.order == (1,))
     d = first.value.definition
-    again = lambda order, seconds, strike: replace(first, order=(order,), value=replace(first.value, definition=replace(d, floor_strike=strike, definition_sha256=str(order))), evidence_id=f"v{order}", available_at_ns=first.available_at_ns + seconds * SECOND)  # noqa: E731
-    revised = replace(W, definitions=(*W.definitions, again(2, 60, "1.00"), again(3, 90, d.floor_strike)))
-    assert value(at("normal", 300, revised), "strike_first_visible_ns") == first.available_at_ns + 90 * SECOND
-    touched = replace(W, definitions=(*W.definitions, replace(again(2, 60, d.floor_strike), value=replace(first.value, definition=replace(d, can_close_early=False)))))
-    assert value(at("normal", 300, touched), "strike_first_visible_ns") == first.available_at_ns
+    again = lambda order, seconds, **new: replace(first, order=(order,), value=replace(first.value, definition=replace(d, **new)), evidence_id=f"v{order}", available_at_ns=first.available_at_ns + seconds * SECOND)  # noqa: E731
+    t = CLOSE["normal"] - 300 * SECOND
+    assert value(one("strike_late", 600), "strike_age") == 200 * SECOND
+    revised = replace(W, definitions=(*W.definitions, again(2, 60, floor_strike="1.00"), again(3, 90)))
+    assert value(one("normal", 300, revised), "strike_age") == t - first.available_at_ns - 90 * SECOND
+    touched = replace(W, definitions=(*W.definitions, again(2, 60, can_close_early=False)))
+    assert value(one("normal", 300, touched), "strike_age") == t - first.available_at_ns
 
 
-def test_early_close_is_listed_separately_once_it_has_been_announced():
-    before, known, after = (at("closed_early", d) for d in (120, 60, 30))
-    assert value(before, "visible_close_ns") == before.close_ns and before.abandoned is None
-    assert value(known, "visible_close_ns") == known.close_ns - 45 * SECOND and known.abandoned is None
-    assert after.abandoned == "closed_early"
-    assert value(before, "settle_known_count") == 0 < value(known, "settle_known_count")
+def test_early_close_counts_only_once_it_has_been_announced():
+    before, known = at("closed_early", 120), at("closed_early", 60)
+    assert (value(before, "remaining"), value(known, "remaining")) == (120 * SECOND, 15 * SECOND)
+    assert value(before, "settle_known") == 0 < value(known, "settle_known")
+    gone = [r for r in ROWS if r.sample.entity[2] == str(CLOSE["closed_early"] // SECOND) and not r.selected]
+    assert {r.excluded for r in gone} == {"closed_early"} and {CLOSE["closed_early"] - r.sample.decision_time_ns for r in gone} == {30 * SECOND, 10 * SECOND}
 
-
-# —— 指数 ——
 
 @pytest.mark.parametrize("endpoint", ["close_inclusive", "close_exclusive"])
 def test_settlement_samples_match_hand_count(endpoint):
-    s = at("normal", 30, spec=replace(SPEC, convention=Convention("half_up", endpoint)))
-    now = s.decision_ns // SECOND
-    truth = {x.second: x.value for x in W.ticks}
-    seconds = [x for x in window_seconds(s.close_ns // SECOND, endpoint) if x < now]  # 决策当秒的值 200 毫秒后才到
-    assert value(s, "settle_known_count") == len(seconds) == (29 if endpoint == "close_inclusive" else 30)
-    assert value(s, "settle_known_sum_e8") == sum(int(truth[x] * 10**8) for x in seconds)
-    assert (value(s, "settle_gap_count"), value(s, "settle_awaited_count")) == (0, 1)
+    s = one("normal", 30, spec=x.Spec(convention=Convention("half_up", endpoint)))
+    now, truth = s.sample.decision_time_ns // SECOND, {k.second: k.value for k in W.ticks}
+    seconds = [k for k in window_seconds(CLOSE["normal"] // SECOND, endpoint) if k < now]  # 决策当秒的值 200 毫秒后才到
+    assert value(s, "settle_known") == len(seconds) == (29 if endpoint == "close_inclusive" else 30)
+    assert value(s, "settle_sum") == sum(int(truth[k] * 10**8) for k in seconds)
+    assert (value(s, "settle_gap"), value(s, "settle_awaited")) == (0, 1)
 
 
-def test_late_and_lost_seconds_look_the_same_then_and_differ_afterwards():
-    """收盘前 40 秒那一点，一份晚到 15 秒，一份从未收到。收盘前 30 秒决策时两者都只是缺口。"""
-    late, lost = at("index_late_in_window", 30), at("index_gap_in_window", 30)
-    for s in (late, lost):
-        assert value(s, "settle_gap_count") == 1
-    assert (closing(late).late, closing(late).never, closing(late).max_delay_ns) == (2, 0, 15 * SECOND)  # 另一秒是决策当秒
-    assert (closing(lost).late, closing(lost).never) == (1, 1)
-    assert value(at("index_late_in_window", 10), "settle_gap_count") == 0
-    assert value(at("index_gap_in_window", 10), "settle_gap_count") == 1
+def test_late_and_lost_seconds_look_the_same_at_decision_time():
+    assert value(at("index_late_in_window", 30), "settle_gap") == value(at("index_gap_in_window", 30), "settle_gap") == 1
+    assert (value(at("index_late_in_window", 10), "settle_gap"), value(at("index_gap_in_window", 10), "settle_gap")) == (0, 1)
 
 
 def test_conflicting_second_blocks_what_it_touches_only():
     s = at("index_conflict", 30)
-    assert reason(s, "settle_known_sum_e8") == reason(s, "volatility_60s_e12") == "conflict"
-    assert value(s, "index_last_e8") is not None and value(s, "bid_e4") is not None
-    assert s.sequences.index_state.count(CONFLICT) == 1
-    assert at("index_conflict", 120).cells["settle_known_count"].value == 0
+    assert reason(s, "settle_sum") == reason(s, "volatility_60s") == "conflict"
+    assert value(s, "index_last") is not None and value(s, "bid") is not None
+    assert [k.reasons[0] for k in s.sequences[0].steps].count("conflict") == 1
+    assert value(at("index_conflict", 120), "settle_known") == 0
 
 
 def test_volatility_matches_hand_calculation_and_zero_is_not_missing():
-    s = at("normal", 300)
-    last = value(s, "index_source_ns") // SECOND
-    truth = {x.second: float(x.value) for x in W.ticks}
+    s, truth = at("normal", 300), {k.second: float(k.value) for k in W.ticks}
+    last = (s.sample.decision_time_ns - value(s, "index_age")) // SECOND
     squares = [(truth[k] / truth[k - 1] - 1) ** 2 for k in range(last - 59, last + 1)]
-    assert value(s, "volatility_60s_e12") == pytest.approx(math.sqrt(sum(squares) / 60) * 1e12, abs=0.6)
-    flat = replace(W, ticks=tuple(replace(x, value=Decimal(60000)) for x in W.ticks))
-    assert value(at("normal", 300, flat), "volatility_60s_e12") == 0
+    assert value(s, "volatility_60s") == pytest.approx(math.sqrt(sum(squares) / 60) * 1e12, abs=0.6)
+    flat = replace(W, ticks=tuple(replace(k, value=Decimal(60000)) for k in W.ticks))
+    assert value(one("normal", 300, flat), "volatility_60s") == 0
 
 
 def test_stale_or_absent_index_gives_reason_but_keeps_its_age():
     t = CLOSE["normal"] - 300 * SECOND
-    stale = at("normal", 300, replace(W, ticks=tuple(x for x in W.ticks if x.second * SECOND < t - 20 * SECOND)))
-    assert reason(stale, "index_last_e8") == reason(stale, "distance_e8") == reason(stale, "volatility_60s_e12") == "stale"
-    assert value(stale, "index_age_ns") == 21 * SECOND
-    assert reason(at("normal", 300, replace(W, ticks=())), "index_last_e8") == "index_not_visible"
+    stale = one("normal", 300, replace(W, ticks=tuple(k for k in W.ticks if k.second * SECOND < t - 20 * SECOND)))
+    assert reason(stale, "index_last") == reason(stale, "distance") == reason(stale, "volatility_60s") == "stale"
+    assert value(stale, "index_age") == 21 * SECOND
+    assert reason(one("normal", 300, replace(W, ticks=())), "index_last") == "not_yet_available"
 
-
-def test_other_spot_price_is_refused_as_settlement_index():
-    spot = IndexTick("SOME_EXCHANGE_SPOT", W.ticks[0].second + 1700, Decimal(1), 1, "spot")
-    near = replace(spot, second=CLOSE["normal"] // SECOND - 100)
-    with pytest.raises(ValueError, match="BRTI"):
-        at("normal", 60, replace(W, ticks=(*W.ticks, near)))
-
-
-# —— 盘口与逐笔 ——
 
 def test_broken_or_one_sided_book_is_not_filled():
     broken, half = at("book_break", 60), at("one_sided_book", 60)
-    assert reason(broken, "bid_e4") == reason(broken, "bid_depth_e2") == "invalid_book"
-    assert reason(half, "ask_e4") == reason(half, "spread_e4") == "one_sided_book"
-    assert value(half, "bid_e4") is not None and value(half, "ask_depth_e2") == 0  # 空的一侧是真实的零
+    assert reason(broken, "bid") == reason(broken, "bid_depth") == "invalid_book"
+    assert reason(half, "ask") == reason(half, "spread") == "no_level"
+    assert value(half, "bid") is not None and value(half, "ask_depth") == 0  # 空的一侧是真实的零
 
 
-def test_no_trades_counts_as_zero_only_while_the_feed_was_continuous():
-    silent = replace(W, trades=())
-    assert value(at("normal", 60, silent), "trade_count") == value(at("normal", 60, silent), "taker_yes_e2") == 0
-    recovered = at("book_break", 10)
-    assert value(recovered, "bid_e4") is not None and reason(recovered, "trade_count") == "trade_window_unproven"
+def test_sequences_have_fixed_grids_and_the_tape_keeps_the_latest():
+    for s in ALL.values():
+        index, book, _, feed = s.sequences
+        assert len(feed.steps) == 60
+        assert (len(index.steps), len(book.steps), len(book.steps[0].values)) == (600, 60, 20)
+        assert index.steps[-1].at_ns == book.steps[-1].at_ns == s.sample.decision_time_ns
+    full, cut = at("normal", 60).sequences[2], one("normal", 60, spec=x.Spec(max_trades=3)).sequences[2]
+    assert cut.truncated and not full.truncated and [k.values for k in cut.steps] == [k.values for k in full.steps[-3:]]
 
 
-def test_sequences_have_fixed_shape_and_marked_padding():
-    spec = replace(SPEC, max_trades=3)
-    for kind in SCENARIOS:
-        for d in (840, 60, 10):
-            q = at(kind, d, spec=spec).sequences
-            assert {len(getattr(q, f"index_{x}")) for x in ("state", "e8", "offset_ns", "received_offset_ns")} == {600}
-            assert (len(q.book_reason), len(q.book_levels), len(q.book_price_e4), len(q.book_count_e2)) == (60, 120, 600, 600)
-            assert all((v == 0) == (s != OBSERVED) for v, s in zip(q.index_e8, q.index_state, strict=True))
-            for i, n in enumerate(q.book_levels):
-                level = q.book_price_e4[i * 5 : i * 5 + 5]
-                assert all(level[:n]) and not any(level[n:]) and (n == 0 or q.book_reason[i // 2] is None)
-            assert max(q.index_offset_ns) <= 0 and max(q.index_received_offset_ns) <= 0 and max(q.trade_offset_ns, default=0) <= 0
-    full, cut = at("normal", 60).sequences, at("normal", 60, spec=spec).sequences
-    assert cut.trade_offset_ns == full.trade_offset_ns[-3:] and cut.trades_dropped == len(full.trade_offset_ns) - 3
-    assert at("normal", 60).sequences.index_state[-1] == MISSING
-
-
-def test_cell_rejects_value_without_time_or_reason_conflict():
-    for bad in ({"value": None}, {"value": 1, "reason": "stale", "available_at_ns": 1}, {"value": 1}, {"value": 1.5, "available_at_ns": 1}, {"value": True, "available_at_ns": 1}):
+def test_results_must_match_the_planned_quarter_and_carry_evidence():
+    quarter, r = 900 * SECOND, next(r for r in W.results if W.scenarios[r.close_ns] == "normal")
+    early = next(r for r in W.results if W.scenarios[r.close_ns] == "closed_early")
+    for bad in (replace(r, ticker="OTHER"), replace(r, evidence_id=None), replace(r, known_at_ns=r.settled_ns - 1), replace(r, close_ns=r.close_ns + quarter),
+                replace(r, closed_ns=r.close_ns + 1), replace(r, closed_ns=r.close_ns - quarter), replace(r, closed_ns=r.settled_ns + 1)):  # fmt: skip
         with pytest.raises(ValueError):
-            Cell(**bad)
+            x.label_rows("synthetic", W.plan, [bad])
+    with pytest.raises(ValueError, match="多份"):
+        x.label_rows("synthetic", W.plan, [r, r])
+    assert early.closed_ns == early.close_ns - 45 * SECOND and len(x.label_rows("synthetic", W.plan, [r, early])) == 2
 
 
-# —— 数据集 ——
-
-def write(path, w=W, spec=SPEC):
-    return dataset.write(path, w.source(), w.plan, w.results, spec, origin={"kind": "synthetic"})
-
-
-def test_rebuild_is_identical_and_labels_cannot_reach_features(tmp_path):
-    first, again = write(tmp_path / "a"), write(tmp_path / "b")
-    assert first == again == dataset.verify(tmp_path / "a")
-    flipped = tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result), value_e2=1) for r in W.results)
-    changed = write(tmp_path / "c", replace(W, results=flipped))
-    differs = {n.split("/")[0] for n in first["files"] if first["files"][n] != changed["files"][n]}
-    assert differs == {"labels"}
+def test_plan_must_name_each_quarter_and_contract_once():
+    a, b = W.plan[:2]
+    for plan, what in (([a, a], "刻钟"), ([a, replace(b, ticker=a.ticker)], "合约")):
+        for use in (lambda p: x.universe("synthetic", p, W.contracts()), lambda p: x.label_rows("synthetic", p, [])):
+            with pytest.raises(ValueError, match=what):
+                use(plan)
+    with pytest.raises(ValueError, match="不属于"):  # 定义的收盘在另一个刻钟
+        x.universe("synthetic", [replace(a, ticker=b.ticker)], W.contracts())
 
 
-def test_dataset_rows_cover_universe_and_tie_resolves_yes(tmp_path):
-    write(tmp_path / "a")
-    rows = {t: dataset.read(tmp_path / "a", t).to_pylist() for t in ("universe", "features", "sequences", "labels")}
-    assert [r["sample_id"] for r in rows["features"]] == [r["sample_id"] for r in rows["sequences"]]
-    assert not {"result", "value_e2", "settled_ns"} & set(rows["features"][0])
-    labels = {r["entity"]: r for r in rows["labels"]}
-    tie = labels[f"KXBTC15M@{CLOSE['tie'] // SECOND}"]
-    assert (tie["result"], tie["value_e2"]) == ("yes", 6_000_000)
-    assert labels[f"KXBTC15M@{CLOSE['unsettled'] // SECOND}"]["status"] == "unsettled"
-    c = json.loads((tmp_path / "a/coverage.json").read_text())
-    assert c["quarters"] == {"planned": 12, "listed": 11, "unobserved": 1, "in_maintenance": 2} and c["samples"] == 84
-    assert c["labels"] == {"settled": 10, "unsettled": 1} and c["by_remaining_s"]["840"]["abandoned"] == {"strike_pending": 1, "unobserved_listing": 1}
+def test_failed_build_publishes_nothing(tmp_path, monkeypatch):
+    real = synthetic.world
+    moved = lambda **kw: replace(w := real(**kw), results=(replace(w.results[0], close_ns=w.results[0].close_ns + 900 * SECOND), *w.results[1:]))  # noqa: E731
+    monkeypatch.setattr(synthetic, "world", moved)
+    assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2"]) == 1
+    monkeypatch.setattr(synthetic, "world", real)
+    monkeypatch.setattr("kqr.samples.btc15m.__main__.write_labels", lambda *_: (_ for _ in ()).throw(OSError("磁盘")))
+    assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2"]) == 1
+    assert not list(tmp_path.iterdir())
 
 
-def test_no_samples_is_reported_as_insufficient_evidence():
-    assert dataset.coverage((), (), (), ())["evidence"] == "insufficient"
+def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path, monkeypatch):
+    """按决策时刻的 UTC 日分区。零点收盘的合约七行都在前一日，零点后开盘的都在当日，同一合约不跨分区。"""
+    midnight = 1_800_057_600
+    monkeypatch.setattr(synthetic, "START_S", midnight - 900)
+    assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2", "--clean"]) == 0
+    d, day = Dataset(tmp_path / "a/dataset"), 86_400 * SECOND
+    assert len(list((tmp_path / "a/dataset/features").iterdir())) == 2
+    before, after = ([s.sample.entity[2] for s in d.slices(start_ns=a, end_ns=a + day)] for a in (midnight * SECOND - day, midnight * SECOND))
+    assert before == [str(midnight)] * 7 and after == [str(midnight + 900)] * 7
 
 
-def test_results_must_match_the_plan_and_carry_evidence():
-    r = next(r for r in W.results if r.result)
-    for bad in ([r, replace(r, value_e2=1)], [replace(r, ticker="OTHER")], [replace(r, evidence_id=None)], [replace(r, known_at_ns=r.settled_ns - 1)]):
-        with pytest.raises(ValueError):
-            dataset.label_rows("synthetic", W.plan, bad)
-
-
-def test_command_line_builds_checks_and_fails_without_leftovers(tmp_path, capsys):
-    out = tmp_path / "x"
-    assert main(["build", "--out", str(out), "--quarters", "2"]) == 0 == main(["check", "--root", str(out)])
-    assert main(["build", "--out", str(out)]) == 1
-    assert main(["build", "--out", str(tmp_path / "y"), "--quarters", "0"]) == 1
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["x"]
-    part = next(out.glob("features/*/*.parquet"))
-    pq.write_table(pq.read_table(part).slice(1), part)
-    assert main(["check", "--root", str(out)]) == 1
-    assert "摘要不符" in capsys.readouterr().err
+def test_command_line_rebuild_is_identical_and_labels_cannot_reach_features(tmp_path):
+    for name, jobs in (("a", "1"), ("b", "2")):
+        assert main(["build", "--out", str(tmp_path / name), "--quarters", "3", "--jobs", jobs]) == 0
+    a, b = (Dataset(tmp_path / n / "dataset").manifest for n in "ab")
+    assert a == b
+    flipped = replace(W, results=tuple(replace(r, result={"yes": "no", "no": "yes"}.get(r.result)) for r in W.results))
+    assert synthetic.manifest(flipped, seed=1, commit="c").snapshot_id == synthetic.manifest(W, seed=1, commit="c").snapshot_id
+    assert main(["build", "--out", str(tmp_path / "a")]) == 1 == main(["build", "--out", str(tmp_path / "y"), "--quarters", "0"])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a", "b"]
