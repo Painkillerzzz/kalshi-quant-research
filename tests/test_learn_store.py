@@ -282,3 +282,77 @@ def test_launcher_refuses_a_wrapper_that_only_claims_the_training_use(tmp_path):
     assert seen == ["fit"]
     with pytest.raises(KeyError):
         run.results(job)
+
+
+@pytest.mark.parametrize("batch_size,buffer,taken", [(2, 4, 1), (2, 2, 1), (2, 2, -1), (2, None, 1)], ids=["same_segment", "next_segment", "last_segment", "unshuffled"])
+def test_a_new_segment_is_not_read_or_processed_after_the_use_changes(real, monkeypatch, batch_size, buffer, taken):
+    """第一段早已读入，不计。用途改变后，不再向数据集要新的一段，也不编码、缩放。taken 为改变前取走几批，-1 为只剩最后一段。"""
+    root, licenses = real
+    now, log = dict(licenses), []
+    good, join, kw = opened(root, lambda: now, shuffled=buffer is not None)
+    batches, process = Dataset.batches, columns.collate
+
+    def read(self, *args, **kw):
+        for b in batches(self, *args, **kw):
+            log.append("read")
+            yield b
+
+    monkeypatch.setattr(Dataset, "batches", read)
+    monkeypatch.setattr(columns, "collate", lambda *args: log.append("process") or process(*args))
+    kw |= {"batch_size": batch_size} | ({"buffer": buffer} if buffer else {})
+    total = -(-len(kw["sample_ids"]) // batch_size)
+    made = columns.stream(good, join, **kw)
+    for _ in range(taken if taken > 0 else total + taken):
+        next(made)
+    before = list(log)
+    good.use = "local_use"
+    now |= {k: replace(v, training="denied") for k, v in now.items()}
+    with pytest.raises(PermissionError, match="用途在途中"):
+        next(made)
+    assert log == before and before.count("read") == before.count("process")
+
+
+def test_slices_are_not_read_on_after_the_use_changes(real, monkeypatch):
+    """逐个读取时也在取下一个样本之前核对用途，不等凑满一批。"""
+    root, licenses = real
+    good, _, kw = opened(root, lambda: licenses)
+    slices, log = Dataset.slices, []
+
+    def read(self, *args, **kw):
+        for s in slices(self, *args, **kw):
+            log.append(s)
+            yield s
+
+    monkeypatch.setattr(Dataset, "slices", read)
+    made = sequences.stream(good, **kw)
+    next(made)
+    good.use = "local_use"
+    with pytest.raises(PermissionError, match="用途在途中"):
+        next(made)
+    assert len(log) == kw["batch_size"]
+
+
+@pytest.mark.parametrize("models", [1, 2])
+@pytest.mark.parametrize("change", ["reader", "use"])
+def test_questions_are_not_read_after_the_last_model_changes_the_reader(tmp_path, monkeypatch, models, change):
+    """最后一个模型训练完才更换读取对象或用途：待答样本一次也不读，没有预测，这一折不留结果。"""
+    w, job, now = prepared(tmp_path / "d", "prod")
+    slices, log, answered = Dataset.slices, [], []
+    opened_again = partial(Dataset, tmp_path / "d", use="training", licenses=lambda: now)
+    monkeypatch.setattr(Dataset, "slices", lambda self, **kw: log.append(self) or slices(self, **kw))
+    first = opened_again()
+
+    def last(r):
+        a, _ = table(r)
+        if change == "reader":
+            run.access = opened_again()
+        else:
+            first.use = "local_use"
+        return a, lambda s: answered.append(s)
+
+    run = Launcher(first, w.universe, w.states, w.outcomes, ({"first": table} if models == 2 else {}) | {"last": last}, "labels-v1")
+    with pytest.raises(PermissionError, match="读取对象在途中" if change == "reader" else "用途在途中"):
+        run(job)
+    assert log == [first] and not answered
+    with pytest.raises(KeyError):
+        run.results(job)

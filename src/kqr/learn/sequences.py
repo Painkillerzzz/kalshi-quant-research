@@ -209,7 +209,7 @@ def stream(
     if shuffle:
         for_training(access)
     permit = Permit(access)
-    rows = access.slices(sample_ids=sample_ids, shard=shard)
+    rows = permit.reading(access.slices(sample_ids=sample_ids, shard=shard))
     if shuffle:
         rows = _shuffled(rows, np.random.default_rng([shuffle[0], *shard]), buffer)
     batch = []
