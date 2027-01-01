@@ -1,5 +1,6 @@
 """一轮训练可以用什么。切分由 kqr.research.splits.allocate 决定，这里只负责不越界。"""
 
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -138,14 +139,21 @@ class Tally:
 
 
 def still_allowed(access, rows: Iterable[Slice] | None = None) -> None:
-    """样本交出之前再核对一次现行许可。数据入口没有 allowed 时，只放行 rows 全为合成样本的；不给 rows 即看不到环境，一律拒绝。"""
-    ask = getattr(access, "allowed", None)
-    if ask is None:
-        if rows is None or any(s.sample.environment != "synthetic" for s in rows):
-            raise PermissionError("数据入口没有 allowed，不能现场核对许可，只可用于合成样本。包装器须一并转发 allowed")
-        return
-    if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
-        raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
+    """样本交给模型之前核对现行许可，rows 为此刻要交出的样本。
+
+    用途与许可须出自同一个可信对象，所以真实样本只收 Dataset 本身：包装器可以丢掉 allowed，也可以自称训练用途却转发按别的用途打开的数据。
+    其余对象只许交出合成样本；不给 rows 即看不到环境，一律拒绝。空的 rows 表示要交出的样本此前已核对过环境，且未再改动。
+    """
+    if not _dataset(access) and (rows is None or any(s.sample.environment != "synthetic" for s in rows)):
+        raise PermissionError("非合成样本只收 Dataset 本身，不收转发它的包装器：用途与现行许可须出自同一个对象")
+    if ask := getattr(access, "allowed", None):
+        if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
+            raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
+
+
+def _dataset(access) -> bool:
+    store = sys.modules.get("kqr.data.store")  # 没有装入过就不可能是它的实例；它依赖 pyarrow，不在这里装入
+    return store is not None and type(access) is store.Dataset
 
 
 @dataclass(frozen=True)

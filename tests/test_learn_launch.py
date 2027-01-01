@@ -764,9 +764,10 @@ def test_withdrawn_permission_stops_the_round(case, when):
     assert run.results(job).rows.keys() == {"one", "two"}
 
 
+@pytest.mark.parametrize("forwards", [False, True])
 @pytest.mark.parametrize("part", ["training", "questions"])
-def test_real_samples_without_a_live_permission_check_are_refused(case, part):
-    """只转发读取方法的包装器丢了 allowed，撤权就查不出来，所以只有合成样本可以没有它。"""
+def test_real_samples_from_anything_but_the_dataset_itself_are_refused(case, part, forwards):
+    """包装器可以丢掉 allowed，也可以声称训练用途却转发按别的用途打开的数据，所以真实样本只收数据集本身。"""
     w, job = first(case)
     calls, fitted = [], []
 
@@ -777,8 +778,10 @@ def test_real_samples_without_a_live_permission_check_are_refused(case, part):
     def real(rows):
         return [replace(s, sample=replace(s.sample, environment="prod")) if s.sample.sample_id in getattr(job, part) else s for s in rows]
 
-    run = Launcher(Reader(w, real), w.universe, w.states, w.outcomes, {"model": fit}, LABELS)
-    with pytest.raises(PermissionError, match="不能现场核对许可"):
+    access = Licensed(w) if forwards else Reader(w, real)
+    access._change = real
+    run = Launcher(access, w.universe, w.states, w.outcomes, {"model": fit}, LABELS)
+    with pytest.raises(PermissionError, match="只收 Dataset 本身"):
         run(job)
     assert not calls and len(fitted) == (part == "questions")
     with pytest.raises(KeyError):
