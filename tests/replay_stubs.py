@@ -93,4 +93,4 @@ class StubAccount:
 
 
 def buy(intent_id="i1", limit=6000, count=100, ticker=MARKET[1]):
-    return {"intent_id": intent_id, "ticker": ticker, "limit_e4": limit, "count_e2": count}
+    return {"environment": ENV, "intent_id": intent_id, "ticker": ticker, "limit_e4": limit, "count_e2": count}

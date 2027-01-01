@@ -482,6 +482,41 @@ def test_rollover_overlaps_and_leaves_other_lanes_alone(tmp_path, keys):
     assert not [h for p, _, h in ex.rest if not p.endswith("/api_keys") and any(k.upper().startswith("KALSHI") for k in h)]  # 公开请求不签名
 
 
+@pytest.mark.parametrize("change", ["新增", "提前收盘"])
+def test_a_directory_that_was_not_kept_is_not_acted_upon(tmp_path, keys, monkeypatch, change):
+    """G1-WRITE-05：待写内容过多时目录短暂变化、恢复前又变回原样。没有留存的目录不影响选取，跳过的起止写入段内。"""
+    ex = Exchange()
+    usual = ("SYNB-1", ["SYNB-1-T"], -60, 600)
+    ex.list(usual)
+
+    async def steps(live):
+        await until(lambda: "SYNB-1#a" in live.lanes)
+        monkeypatch.setattr(live.store, "full", True, raising=False)
+        monkeypatch.setattr(live.store, "draining", True, raising=False)
+        monkeypatch.setattr(live.store, "hold", lambda *_: None, raising=False)
+        monkeypatch.setattr(live.store, "release", lambda *_, **__: None, raising=False)
+        before, known = live._shape["SYNB"], dict(live._known["SYNB"])
+        ex.list(usual, ("SYNB-2", ["SYNB-2-T"], -60, 900)) if change == "新增" else ex.list(("SYNB-1", ["SYNB-1-T"], -60, -30))
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 6)
+        assert live._shape["SYNB"] == before and live._known["SYNB"] == known and set(live.lanes) == {"SYNB-1#a"}
+        ex.list(usual)
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 4)
+        live.store.full = live.store.draining = False
+        await until(lambda: "SYNB" not in live._skipping)
+        ex.list(usual, ("SYNB-3", ["SYNB-3-T"], -60, 900))  # 恢复后的变化照常留存并采用
+        await until(lambda: "SYNB-3#a" in live._recorders and live._recorders["SYNB-3#a"]._recovered)
+
+    rows = list(SegmentReader(live_run(tmp_path, keys, ex, steps, copies=1)).records())
+    skipped = [r for r in rows if r.get("event") == "discovery_skipped" and r["series"] == "SYNB"]
+    assert [r["state"] for r in skipped] == ["started", "ended"] and skipped[0]["since_ns"] <= skipped[0]["received_at_ns"]
+    pages = [r["raw"] for r in rows if r["kind"] == "rest_page" and r["path"] == "/markets"]
+    assert not any("SYNB-2" in p for p in pages) and "SYNB-3" in pages[-1]
+    opened = {m for r in rows if r["kind"] == "ws_open" for m in r["subscription"]["market_tickers"]}
+    assert opened == {"SYNB-1-T", "SYNB-3-T"}
+
+
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
     """行权价、规则文本与未知字段变化也留存目录页；频繁变化时限频，但最终版本不漏。价格变化不留存。"""
     import kqr.ingest.live as mod
@@ -520,6 +555,44 @@ def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
     assert [pages[0][0][k] for k in ("floor_strike", "rules_primary")] == [1.5, "甲"]
     assert [pages[-1][0][k] for k in ("floor_strike", "rules_primary", "unlisted_field")] == [2.5, "乙", "last"]
     assert 2 <= len(pages) <= 2 + steps.lasted / 0.4
+
+
+def test_losing_every_copy_is_reported_and_losing_one_is_not(tmp_path, keys, monkeypatch, capsys):
+    """一路断开有另一路顶着，不提示；两路同时断开是真实缺口，起止都告警并写入段内。"""
+    import kqr.ingest.live as mod
+
+    monkeypatch.setattr(mod, "UNCOVERED_S", 0.1)
+    monkeypatch.setattr(mod, "COVER_TICK_S", 0.01)
+    ex, blocked, sockets = Exchange(), [], []
+    quotes = ex.quotes
+
+    async def kept(ws):
+        sockets.append(ws)
+        await quotes(ws)
+
+    ex.quotes = kept
+    ex.refuse = lambda n: 503 if blocked else None
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    covering = lambda live: [r.covers("SYNB-1-T") for r in live._recorders.values()]  # noqa: E731
+
+    async def steps(live):
+        await until(lambda: covering(live) == [True, True])
+        blocked.append(1)
+        await sockets[0].close()
+        await until(lambda: sorted(covering(live)) == [False, True])
+        await asyncio.sleep(0.3)
+        assert "coverage_lost" not in (told := [x["alert"] for x in notices(capsys)]), told
+        await sockets[1].close()
+        await until(lambda: "coverage_lost" in events)
+        blocked.clear()
+        await until(lambda: "coverage_restored" in events)
+
+    events, append = [], SegmentStore.append
+    monkeypatch.setattr(SegmentStore, "append", lambda s, r: (events.append(r.get("event")), append(s, r))[1])
+    root = live_run(tmp_path, keys, ex, steps)
+    assert [x["alert"] for x in notices(capsys) if x["alert"].startswith("coverage")] == ["coverage_lost", "coverage_restored"]
+    lost, back = [r for r in SegmentReader(root).records() if r["kind"] == "storage_event"]
+    assert lost["markets"] == back["markets"] == ["SYNB-1-T"] and back["lasted_ms"] >= 100
 
 
 def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, keys, capsys):
@@ -635,6 +708,8 @@ def outage(tmp_path, keys, monkeypatch, *, error, free, pauses, log_fails=False,
         try:
             await asyncio.wait([task, waiting := asyncio.ensure_future(until(done))], return_when=asyncio.FIRST_COMPLETED)
             if state["runs"] <= times:
+                began = time.monotonic()
+                await until(lambda: live.store.pending()[0] < time.monotonic() - began)  # 先让此刻已收到的落盘，再开始报错
                 state["full"] = True
                 await asyncio.wait_for(task, 5)
         finally:
@@ -683,6 +758,7 @@ def test_full_disk_waits_then_resumes_in_the_same_directory(tmp_path, keys, monk
     before = max(r["received_at_ns"] for r in rows if r["kind"] == "ws_frame" and r["ingest_seq"] < event["ingest_seq"])
     after = min(r["received_at_ns"] for r in rows if "orderbook_snapshot" in r.get("raw", "") and r["ingest_seq"] > event["ingest_seq"])
     q = quality_report(rows, {"start_ns": before, "end_ns": after, "markets": {"SYNB-1-T": [[before, after]]}})
+    assert event["unconfirmed_since_ns"] <= event["interrupted_at_ns"]
     assert q["total"]["coverage_ppm"] == 0 and before < event["interrupted_at_ns"] < event["received_at_ns"] < after
 
 
@@ -715,7 +791,7 @@ def test_torn_line_is_trimmed_and_the_rest_kept(tmp_path):
         f.write(b'{"kind":"note","n":3')
     s._file.close(), s.db.close(), s._lock.close()
     with SegmentStore(tmp_path, environment="synthetic") as again:
-        _prove(again, 1, "x")
+        _prove(again, 1, "x", 1)
     first = SegmentReader(tmp_path).segments[0]
     assert (tmp_path / "sealed" / f"{first}.jsonl").read_bytes() == whole
     assert [r["kind"] for r in SegmentReader(tmp_path).records()] == ["note"] * 3 + ["storage_event"]
