@@ -284,6 +284,28 @@ def test_命令_快照里首次可用没有证明或标记不符_不得带预算
         assert code or json.loads(out.read_text())["exploratory"] is True
 
 
+def test_命令_报告分列原始行_无证排除_选用与冲突(tmp_path):
+    table, c = tmp_path / "p.csv", tmp_path / "c.json"
+    lines = rows().splitlines()
+    for n, line in enumerate(lines):
+        if "team-BBB" in line:
+            lines[n] = line.replace("receipt:BBB", "")  # A 场乙队没有证明
+        if "team-DDD" in line:
+            lines[n] = line.replace(line.split(",")[2], "0.5", 1).replace(line.split(",")[3], "0.5", 1).replace(line.split(",")[4], "0.5", 1)  # C 场两队相冲
+    table.write_text("\n".join(lines))
+    c.write_text(json.dumps(CONFIG))
+    got = {}
+    for name, flag in (("plain", []), ("explore", ["--exploratory-forecasts"])):
+        built, out = tmp_path / f"{name}.json", tmp_path / f"{name}-r.json"
+        assert main(["build", "--synthetic", "--forecasts", str(table), *flag, "--out", str(built)]) == 0
+        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--out", str(out)]) == 0
+        got[name] = json.loads(out.read_text())["external_rows"]
+        assert candidates(json.loads(built.read_text()), "external")[1] == {C: "forecast_conflict"}
+    base = {"games": 3, "rows": 6, "rows_without_proof": 1, "games_in_conflict": 1}
+    assert got["plain"] == base | {"rows_left_out": 1, "games_both_teams_used": 1, "games_one_team_used": 1}
+    assert got["explore"] == base | {"rows_left_out": 0, "games_both_teams_used": 2, "games_one_team_used": 0}
+
+
 def test_旧版快照分不清证明与引用_不再接受(tmp_path):
     built = tmp_path / "s.json"
     assert main(["build", "--synthetic", "--out", str(built)]) == 0

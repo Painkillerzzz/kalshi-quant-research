@@ -109,6 +109,7 @@ class ForecastTable:
             raise ValueError("一张表须恰为一个模型的一个版本")
         self.exploratory = exploratory
         self.model, self.sha256, self.unproven = (rows[0]["model_id"], rows[0]["model_version"]), digest(sorted(digest(r) for r in rows)), 0
+        self._rows: list[tuple[str, int, str, str, str]] = []  # 表内全部原始行：(场次, 首次可用, 球队, 原始引用, 证明)，含因没有证明而不用的
         groups: dict[tuple[str, int], list[tuple]] = {}
         for n, r in enumerate(rows, 1):
             if None in r or not all(isinstance(r[c], str) and (r[c].strip() or c == "available_ref") for c in COLUMNS):
@@ -124,6 +125,7 @@ class ForecastTable:
             if proof == ref:
                 raise ValueError(f"第 {n} 行以概率自身的引用作首次可用的证明")
             self.unproven += not proof
+            self._rows.append((r["fixture_id"], seen, r["team_id"], ref, proof))
             if proof or exploratory:
                 # 分数不是可冻结的事实类型，表内存原文
                 row = r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, ref, proof
@@ -148,6 +150,16 @@ class ForecastTable:
             return Answer(None, "conflict", found.evidence_id, found.available_at_ns, tier, "teams_disagree", refs)
         value = GameForecast(game.fixture_id, *views[0], made, max(r[2] for r in rows), *self.model, tuple(sorted(sources)), found.available_at_ns, () if "" in proofs else tuple(sorted(proofs)))
         return Answer(value, None, found.evidence_id, found.available_at_ns, tier, age_from_ns=found.age_from_ns)
+
+    def trace(self, game: Game, decision_time_ns: int, *, max_age_ns: int | None) -> dict:
+        """这一场到决策时刻为止的原始行、因没有证明而不用的行，以及实际选用的版本。只有一队的行被选用时，另一队由它推得，不算另有验证。"""
+        rows = [r for r in self._rows if r[0] == game.fixture_id and r[1] <= decision_time_ns]
+        found, answer = self._facts.as_of((game.fixture_id,), decision_time_ns, max_age_ns=max_age_ns), self.forecast(game, decision_time_ns, max_age_ns=max_age_ns)
+        made, used = found.value if found.ok else (None, ())
+        return {
+            "rows": len(rows), "rows_without_proof": sum(not r[4] for r in rows), "left_out": [] if self.exploratory else sorted([r[2], r[3]] for r in rows if not r[4]),
+            "used": sorted([r[0], r[3], r[4]] for r in used), "generated_at_ns": made, "available_at_ns": found.available_at_ns if found.ok else None, "reason": answer.reason, "detail": answer.detail if answer.reason else None,
+        }  # fmt: skip
 
 
 def _versions(groups: dict[tuple[str, int], list[tuple]]) -> Iterable[Fact]:

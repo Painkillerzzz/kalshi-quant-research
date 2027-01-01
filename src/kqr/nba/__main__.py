@@ -24,7 +24,7 @@ from kqr.nba.fixtures import NbaCatalog
 from kqr.nba.forecasts import ForecastTable
 from kqr.nba.report import chances, comparison, construction, replayed
 from kqr.nba.rules import APPROVALS
-from kqr.nba.slate import build, candidates, records
+from kqr.nba.slate import build, candidates, external_rows, records
 from kqr.nba.strategy import Execution
 from kqr.nba.synthetic import APPROVED
 
@@ -61,7 +61,7 @@ def _evaluate(slate: dict, config: dict, source: str) -> tuple[dict, bool]:
         p = plan(found, excluded, (), replace(base, allocator=name), at_ns=slate["at_ns"], cash_e6=cash, step_e2=config["step_e2"], precision_e6=config["precision_e6"])
         exploratory = p.exploratory
         made[name] = {"chances": chances([p], replace(base, allocator=name)), **construction(found, p, depth=slate["depth"])}
-    return {"slate_sha256": slate["sha256"], "source": source, "exploratory": exploratory, "at_ns": slate["at_ns"], "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
+    return {"slate_sha256": slate["sha256"], "source": source, "exploratory": exploratory, "at_ns": slate["at_ns"], "external_rows": external_rows(slate) if source == "external" else None, "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
 
 
 def _synthetic() -> dict:
