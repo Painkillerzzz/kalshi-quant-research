@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,40 @@ def test_同页同一比赛的多版按各自版本归类且与次序无关():
             assert reason(p) == expected
             if expected is None:
                 assert p.catalog().entry(E, T0, POLICY).game.revisions == 1
+
+
+def test_入样结论带着决策时已知的全部赛程版本():
+    p = standard().fixture(T0 + 1, "AAABBB", iso(START + HOUR), "2030-01-04T07:00:00Z")  # 新版
+    p.fixture(T0 + 2, "AAABBB", iso(START - HOUR), "2030-01-04T05:00:00Z")  # 迟到的旧版
+    p.fixture(T0 + 3, "AAABBB", status="inprogress")  # 与最早收到的一版矛盾
+    c = p.catalog()
+    e = c.entry(E, T0 + 3, POLICY)
+    assert e.reason is None and [(v.updated_ns - T0, v.selected, v.conflict, v.late, v.pages) for v in e.fixture_versions] == [
+        (-7 * HOUR, False, False, True, 1), (-6 * HOUR, False, True, False, 2), (-5 * HOUR, True, False, False, 1),
+    ]  # fmt: skip
+    assert (e.fixture_versions[1].first_seen_ns, e.fixture_versions[1].last_seen_ns, len(e.fixture_versions[1].contents)) == (T0, T0 + 3, 2)
+    assert c.entry(E, T0, POLICY) == standard().catalog().entry(E, T0, POLICY)  # 之后的版本不进入此前的结论
+    assert [x.ref for x in c.fixture_pages(E, T0 + 3)] == sorted(r["raw_ref"] for r in p.rows if r.get("params", {}).get("related_event_ticker") == E)
+    refused = p.fixture(T0 + 4, "AAABBB", iso(START), "2030-01-04T07:00:00Z").catalog().entry(E, T0 + 4, POLICY)
+    assert refused.reason == "fixture_conflict" and refused.fixture_versions[-1].conflict  # 被拒绝的同样带着
+
+
+def test_页面到达次序不改变证据集合_漏一页看得出():
+    pages = [([milestone("AAABBB", iso(START - HOUR), "2030-01-04T05:00:00Z")], ""), ([milestone("AAABBB")], ""), ([milestone("AAABBB", status="inprogress"), milestone("CCCDDD")], ""), ([milestone("AAABBB", updated="2030-01-04T07:00:00Z")], "next")]
+
+    def seen(order):
+        p = Pages()
+        for n, i in enumerate(order):
+            p.page(T0 + n, "/milestones", {"milestones": pages[i][0], "cursor": pages[i][1]}, related_event_ticker=E)
+            p.rows[-1]["raw_ref"] = f"page:{i}"
+        c = p.catalog()
+        return c.fixture_pages(E, T0 + 9), [(v.updated_ns, v.selected, v.conflict, v.paged, v.contents, v.pages, v.pages_sha256) for v in c.fixture_versions(E, T0 + 9)]
+
+    whole = seen(range(4))
+    assert all(seen(order) == whole for order in permutations(range(4)))
+    assert [(x.rows, x.more) for x in whole[0]] == [(1, False), (1, False), (2, False), (1, True)] and [v[3] for v in whole[1]] == [False, False, True]
+    for missing in range(4):
+        assert seen([i for i in range(4) if i != missing]) != whole
 
 
 def test_只列为相关赛事的里程碑不算本场():
