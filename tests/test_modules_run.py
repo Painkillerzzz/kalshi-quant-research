@@ -7,7 +7,7 @@ from modules_synthetic import MS, T, dist, given, graph, leaf, mean, registry, r
 
 from kqr.core.visibility import Answer
 from kqr.modules.graph import GraphInput, Link, NodeSpec, Permissions, compile_graph
-from kqr.modules.run import Session
+from kqr.modules.run import CACHED, Session
 from kqr.ledger.types import CancelRequested
 from kqr.modules.types import Amount, Choice, Frozen, Halt, Intents, ModuleSpec, Port, Result
 
@@ -576,7 +576,7 @@ def test_缓存命中不重复运行_且保留原可用时刻():
     first, _ = execute(spec, calls=calls, cache=cache)
     again, _ = execute(spec, run_spec(run_id="run2"), calls=calls, cache=cache)
     assert len(calls) == 1 and again.output == first.output and again.output.available_at_ns == T + 50
-    assert again.used == Amount() and again.trace[0]["shared_from"] == "cache"
+    assert again.used == Amount() and again.trace[0]["shared_from"] == CACHED
 
 
 @pytest.mark.parametrize("change", ["seed", "snapshot", "deadline", "input", "mode_params", "code"])
@@ -593,6 +593,61 @@ def test_任一条件不同即不命中(change):
     else:
         execute(spec, run, calls=calls, cache=cache)
     assert len(calls) == 2
+
+
+def tentative(inputs, ctx):
+    """普通输入，给出只能用于探索的请求。"""
+    return Result.ok(replace(inputs["request"][0].envelope.payload, exploratory=True))
+
+
+def relay(calls):
+    r = registry(probe=lambda p: Probe(p, tentative, calls, output="features"))
+    return graph(probe(), leaf("x", 0.4, source="p")), r
+
+
+@pytest.mark.parametrize("warm", (False, True))
+def test_探索运行的结果不能在正式运行中命中(warm):
+    cache, calls = {}, []
+    spec, r = relay(calls)
+    if warm:
+        assert execute(spec, run_spec(run_id="try", exploratory=True), r=r, cache=cache)[0].output.ok
+    out, _ = execute(spec, run_spec(), r=r, cache=cache)
+    assert (out.envelopes["p"].status, out.envelopes["p"].reason) == ("error", "bad_output") and out.output.status == "missing"
+    assert len(calls) == 1 + warm
+
+
+def test_缓存里标为探索的信封不用于正式运行_即使键相同():
+    """键由宿主算出，缓存却由调用方持有，所以命中时再核对一次。"""
+    cache, calls, spec = {}, [], graph(probe())
+    execute(spec, calls=calls, cache=cache)
+    (key,) = cache
+    cache[key] = replace(cache[key], exploratory=True)
+    out, _ = execute(spec, calls=calls, cache=cache)
+    assert len(calls) == 2 and out.output.ok and not out.output.exploratory
+
+
+@pytest.mark.parametrize("exploratory", (False, True))
+def test_同一资格的运行照常复用(exploratory):
+    cache, calls, spec = {}, [], graph(probe())
+    for i in range(2):
+        out, _ = execute(spec, run_spec(run_id=f"r{i}", exploratory=exploratory), calls=calls, cache=cache)
+    assert len(calls) == 1 and out.trace[0]["shared_from"] == CACHED and out.output.ok
+
+
+@pytest.mark.parametrize("restore", (False, True))
+def test_探索运行写下的状态不能用于正式运行(restore):
+    session = Session(stateful(), "run")
+    assert session.execute(at(0, exploratory=True)).output.ok
+    if restore:
+        session = Session(stateful(), "run", checkpoint=session.checkpoint())
+    e = session.execute(at(1000)).output
+    assert (e.status, e.reason) == ("error", "exploratory_state")
+    assert p_yes(session.execute(at(2000, exploratory=True)).output) == 0.2  # 探索运行之间照常接续
+
+
+def test_正式运行写下的状态可以继续用于两种运行():
+    session = Session(stateful(), "run")
+    assert [p_yes(session.execute(at(i * 1000, exploratory=x)).output) for i, x in enumerate((False, False, True))] == [0.1, 0.2, 0.3]
 
 
 def test_依赖可见状态或账户的结果不进缓存():

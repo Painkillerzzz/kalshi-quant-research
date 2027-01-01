@@ -18,6 +18,7 @@ from kqr.replay.api import Clock
 from kqr.replay.engine import source_sha256
 
 INSTANCE = "instance"  # 状态在模块对象内部
+CACHED = "cache:"  # 追踪记录里表示结果来自跨运行的缓存。节点名不含冒号，所以不会混淆
 CHECKPOINT = "module-checkpoint/1"
 code_version = cache(source_sha256)  # 一个进程内源码不变
 
@@ -30,6 +31,7 @@ class Outcome:
     trace: tuple[dict, ...]  # 每个节点一行，按执行次序
     used: Amount  # 本次实际计入的外部消耗，未知的按预留全额
     output: Envelope
+    order: int | None  # 这是会话从空状态开始的第几次执行；从检查点恢复的为空。不计入摘要，只用来判断能否单凭记录重放
 
     @cached_property
     def sha256(self) -> str:
@@ -103,6 +105,8 @@ class Session:
         self._states: dict[str, str] = {}
         self._origins: dict[str, tuple[tuple[str, ...], bool]] = {}  # 有状态节点历次依据过的来源与探索标记。状态里可能留着旧内容，所以只增不减
         self._ready: dict[str, int] = {}  # 有状态节点的状态最早可读的时刻。下一决策时刻可以更早，那时须等待
+        self._tentative: set[str] = set()  # 状态经探索运行改写过的节点，只能继续用于探索
+        self._order: int | None = 0
         self._lost: set[str] = set()  # 对象内部的状态被过期的运行改变过，无法退回，不再使用
         self._last_ns: int | None = None
         if checkpoint is not None:
@@ -113,14 +117,14 @@ class Session:
     def checkpoint(self) -> dict:
         held = [n.path for n in self.plan.nodes if n.spec.state_version == INSTANCE]
         _need(not held, f"状态在对象内部，不能导出检查点: {held}")
-        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states), "ready": dict(self._ready),
+        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states), "ready": dict(self._ready), "tentative": sorted(self._tentative),
                 "origins": {k: [list(s), x] for k, (s, x) in self._origins.items()}}  # fmt: skip
 
     def _restore(self, saved: Mapping) -> None:
         mine = self.checkpoint()
         _need(set(saved) == set(mine) and all(saved[k] == mine[k] for k in ("schema", "plan_sha256", "run_id", "code")), "检查点不属于这张图、这份代码或这次运行")
         self._states, self._last_ns = dict(saved["states"]), saved["decision_time_ns"]
-        self._ready = dict(saved["ready"])
+        self._ready, self._tentative, self._order = dict(saved["ready"]), set(saved["tentative"]), None
         self._origins = {k: (tuple(s), x) for k, (s, x) in saved["origins"].items()}
 
     # 执行
@@ -131,11 +135,12 @@ class Session:
         bind(self.plan, run)
         t = run.decision_time_ns
         _need(not self._stateful or self._last_ns is None or t > self._last_ns, "有状态的图，决策时刻只能向前")
-        self._last_ns = t
+        self._last_ns, order = t, self._order
+        self._order = None if order is None else order + 1
         step = _Step(self, run, visible, account)
         for leaf in self.plan.nodes:
             step.visit(leaf)
-        return Outcome(self.plan.sha256, run, step.done, tuple(step.trace), step.meter.used[""], step.done[self.plan.output])
+        return Outcome(self.plan.sha256, run, step.done, tuple(step.trace), step.meter.used[""], step.done[self.plan.output], order)
 
 
 class _Step:
@@ -196,6 +201,8 @@ class _Step:
         """不运行即可得出的失败。"""
         if leaf.path in self.s._lost:
             return ERROR, "state_lost"
+        if leaf.path in self.s._tentative and not self.run.exploratory:
+            return ERROR, "exploratory_state"
         for p in leaf.spec.inputs:
             bad = [r for r in inputs[p.name] if not r.envelope.ok]
             if bad and not p.tolerant:
@@ -240,11 +247,13 @@ class _Step:
             status, reason, finish = EXPIRED, "deadline", deadline
             if spec.state_version == INSTANCE:
                 self.s._lost.add(leaf.path)
-        if result.state is not None and status in (OK, ABSTAINED):
+        commits = result.state is not None and status in (OK, ABSTAINED)
+        if commits:
             self.s._states[leaf.path] = result.state
+        if commits or spec.state_version == INSTANCE:
             self.s._ready[leaf.path] = finish
-        elif spec.state_version == INSTANCE:
-            self.s._ready[leaf.path] = finish
+            if run.exploratory:
+                self.s._tentative.add(leaf.path)
         e = self.envelope(leaf, inputs, subject, status, reason, start, finish, result, watched, account)
         if spec.state_version:  # 失败或过期也记：对象内部的状态可能已经改变
             self.s._origins[leaf.path] = e.sources, e.exploratory
@@ -301,13 +310,15 @@ class _Step:
             return None
         seen = [[p, r.source, r.envelope.sha256] for p, got in inputs.items() for r in got]
         egress = self.run.permissions.egress.get(spec.provider, ()) if spec.provider else ()
-        return digest([spec.sha256, self.s._code, seen, subject.sha256, self.run.snapshot_id, egress, self.run.permissions.order_environment, seed, n.replica, self.run.mode, self.run.decision_index, above, n.timeout_ns, n.duration_ns, n.limits, n.min_valid])
+        return digest([spec.sha256, self.s._code, seen, subject.sha256, self.run.snapshot_id, egress, self.run.permissions.order_environment, seed, n.replica, self.run.mode, self.run.exploratory, self.run.decision_index, above, n.timeout_ns, n.duration_ns, n.limits, n.min_valid])
 
     def lookup(self, key: str | None) -> tuple[str, Envelope] | None:
         if key in self.shared:
             return self.shared[key]
         if key is not None and self.s._cache is not None and key in self.s._cache:
-            return "cache", self.s._cache[key]
+            e = self.s._cache[key]
+            if self.run.exploratory or not e.exploratory:  # 缓存由调用方持有，命中时再核对资格，不合即当作没有
+                return CACHED, e
         return None
 
     def remember(self, key: str | None, leaf: Leaf, e: Envelope) -> None:

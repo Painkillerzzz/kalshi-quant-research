@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 import test_btc15m_adapter as btc
-from modules_synthetic import given, run_spec
+from modules_synthetic import given, graph, registry, run_spec
+from test_modules_run import Probe, at, count, probe
 
 from kqr.models.btc15m.adapter import IndexProbability, MidProbability, index_features, quote_features
 from kqr.models.btc15m.baselines import MarketMid, Quote
@@ -132,6 +133,43 @@ def test_记录被改动即报错(saved, name):
     (path / name).write_text(text.replace("SYN-1", "SYN-9").replace('"version":"1"', '"version":"2"'), encoding="utf-8")
     with pytest.raises(ValueError, match="改动"):
         record.verify(path, demo.leaves())
+
+
+@pytest.mark.parametrize("total", (Amount(), Amount(1, 500)))
+@pytest.mark.parametrize("both", (False, True))
+def test_用到跨运行缓存的结果不写成记录(tmp_path, total, both):
+    """重放没有那份缓存，用量与来源都会不同，所以写出之前即拒绝，不留下文件。"""
+    cache, plan = {}, demo.load(GRAPHS / "blend.json", demo.leaves())
+    first = Session(plan, "demo", cache=cache).execute(demo.run_spec(0, True))
+    again = Session(plan, "demo2", cache=cache).execute(replace(demo.run_spec(0, True), run_id="demo2", limits=total))
+    assert again.output.ok and again.used == Amount()
+    with pytest.raises(ValueError, match="缓存"):
+        record.write(tmp_path / "r", plan, [first, again] if both else [again])
+    assert not (tmp_path / "r").exists()
+    record.write(tmp_path / "cold", plan, [first])  # 只是填入缓存、没有命中的，可以重放
+    assert len(record.verify(tmp_path / "cold", demo.leaves())) == 1
+
+
+def counting():
+    def factory(params):
+        return Probe(params, count, [], state_version="1")
+
+    return registry(probe=factory)
+
+
+def test_有状态的图须从头完整写出(tmp_path):
+    """重放总是从空状态开始。缺了前面的执行，或从检查点恢复的，无法只凭记录重现。"""
+    plan = compile_graph(graph(probe()), counting())
+    session = Session(plan, "run")
+    done = [session.execute(at(i * 1000)) for i in range(3)]
+    record.write(tmp_path / "all", plan, done)
+    assert len(record.verify(tmp_path / "all", counting())) == 3
+    record.write(tmp_path / "head", plan, done[:2])
+    again = Session(plan, "run", checkpoint=session.checkpoint()).execute(at(3000))
+    for bad in (done[1:], [done[0], done[2]], [done[1], done[0]], [*done, again], [again]):
+        with pytest.raises(ValueError, match="从头"):
+            record.write(tmp_path / "bad", plan, bad)
+    assert not (tmp_path / "bad").exists()
 
 
 def rewrite(path, name, change):

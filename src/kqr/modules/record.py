@@ -9,7 +9,7 @@ from pathlib import Path
 
 from kqr.core.canonical import sha256
 from kqr.modules.graph import Plan, Registry, RunSpec, compile_graph, graph_from, read
-from kqr.modules.run import Outcome, Session, code_version
+from kqr.modules.run import CACHED, Outcome, Session, code_version
 from kqr.modules.types import KINDS, Envelope, _need, _plain
 
 SCHEMA = "module-run/1"
@@ -18,6 +18,16 @@ FILES = ("graphs.json", "runs.jsonl", "nodes.jsonl")
 
 def _line(row) -> str:
     return json.dumps(_plain(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+
+
+def _replayable(plan: Plan, outcomes: Sequence[Outcome]) -> None:
+    """重放从空状态与空缓存开始，依赖两者之外内容的结果无法单凭记录重现，不写成记录。"""
+    _need(not any(row["shared_from"] == CACHED for o in outcomes for row in o.trace), "有结果来自跨运行的缓存，本记录格式不支持；须不带缓存重新执行")
+    if any(n.spec.state_version for n in plan.nodes):
+        seen: dict[str, int] = {}
+        for o in outcomes:
+            _need(o.order == seen.setdefault(o.run.run_id, 0), "有状态的图须从头依次写出每一次执行，不得缺少，也不得从检查点开始")
+            seen[o.run.run_id] += 1
 
 
 def _texts(plan: Plan, outcomes: Sequence[Outcome]) -> dict[str, str]:
@@ -36,6 +46,7 @@ def _manifest(plan: Plan, outcomes: Sequence[Outcome], texts: Mapping[str, str])
 def write(directory: Path, plan: Plan, outcomes: Sequence[Outcome]) -> None:
     """写入新目录；已存在则拒绝，不覆盖旧记录。"""
     _need(all(o.plan_sha256 == plan.sha256 for o in outcomes), "结果不是由这张图产生的")
+    _replayable(plan, outcomes)
     texts = _texts(plan, outcomes)
     directory.mkdir(parents=True)
     for name, text in texts.items():
