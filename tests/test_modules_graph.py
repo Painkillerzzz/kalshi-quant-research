@@ -375,3 +375,15 @@ def test_配置文件可往返且拒绝多余字段():
         with pytest.raises(ValueError):
             graph_from(bad)
     assert isinstance(graph_from(row), GraphSpec)
+
+
+def test_复合模块的名称与版本分开计入摘要():
+    """名称 a@b 配版本 c，与名称 a 配版本 b@c，拼起来相同，却是两个模块。"""
+    def plan(name, version):
+        r = registry()
+        r.add_graph(dataclasses.replace(graph(leaf("x"), graph_id=name), version=version))
+        return compile_graph(graph(NodeSpec("n", name, version, {}, (Link("request", "input:request"),))), r)
+
+    one, two = plan("a@b", "c"), plan("a", "b@c")
+    assert one.sha256 != two.sha256 and one.composites["n"] != two.composites["n"]
+    assert plan("a@b", "c").sha256 == one.sha256
