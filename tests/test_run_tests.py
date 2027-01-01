@@ -15,7 +15,7 @@ SKIPS = "import pytest\n@pytest.mark.skip\ndef test_marked():\n    pass\ndef tes
 CUT_SHORT = "import pytest\ndef test_first():\n    pass\ndef test_stop():\n    pytest.exit('stop', returncode=0)\ndef test_never_run():\n    assert False\n"
 
 
-@pytest.mark.parametrize(("files", "code", "why"), [
+CASES = [
     ({"test_a.py": GOOD, "test_b.py": GOOD}, 0, "2 个文件，收集 2 项，执行 2 项，跳过 0 项"),
     ({"test_a.py": GOOD, "test_b.py": SKIPS}, 0, "收集 3 项，执行 1 项，跳过 2 项"),
     ({"test_a.py": GOOD, "test_b.py": CUT_SHORT}, 1, "没有跑完 tests/test_b.py::test_stop"),
@@ -26,10 +26,11 @@ CUT_SHORT = "import pytest\ndef test_first():\n    pass\ndef test_stop():\n    p
     ({"test_a.py": GOOD, "sub/test_b.py": GOOD}, 1, "须直接放在 tests/ 下"),
     ({"test_a.py": GOOD, "b_test.py": GOOD}, 1, "须直接放在 tests/ 下"),
     ({}, 1, "须直接放在 tests/ 下"),
-], ids=["all_pass", "skips", "cut_short", "one_fails", "no_cases", "crash", "early_zero_exit", "nested", "wrong_name", "empty"])  # fmt: skip
-@pytest.mark.parametrize("history", [None, '{"test_a.py": 1, "test_b.py": 1000}'], ids=["whole", "split"])
-def test_only_a_complete_pass_counts(tmp_path, files, code, why, history):
-    """test_b.py 整个跑，或分两份跑，结论相同。"""
+]  # fmt: skip
+NAMES = ["all_pass", "skips", "cut_short", "one_fails", "no_cases", "crash", "early_zero_exit", "nested", "wrong_name", "empty"]
+
+
+def verdict(tmp_path, files, code, why, history=None):
     (tmp_path / "tools").mkdir()
     (tmp_path / "tests").mkdir()
     shutil.copy(TOOL, tmp_path / "tools")
@@ -42,6 +43,16 @@ def test_only_a_complete_pass_counts(tmp_path, files, code, why, history):
     assert r.returncode == code and why in r.stdout, r.stdout + r.stderr
     if code and "test_b.py" in files:
         assert "失败：['test_b.py']" in r.stdout
+
+
+@pytest.mark.parametrize(("files", "code", "why"), CASES, ids=NAMES)
+def test_only_a_complete_pass_counts(tmp_path, files, code, why):
+    verdict(tmp_path, files, code, why)
+
+
+@pytest.mark.parametrize(("files", "code", "why"), CASES, ids=NAMES)
+def test_a_file_run_in_parts_gets_the_same_verdict(tmp_path, files, code, why):
+    verdict(tmp_path, files, code, why, '{"test_a.py": 1, "test_b.py": 1000}')
 
 
 def load():
