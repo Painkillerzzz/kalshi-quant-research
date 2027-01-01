@@ -151,6 +151,18 @@ def still_allowed(access, rows: Iterable[Slice] | None = None) -> None:
             raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
 
 
+class Permit:
+    """一次读取或一轮训练的许可核对。用途在开始时固定：allowed 只按当下的用途回答，途中改成本地使用，撤回的训练许可就查不出来。"""
+
+    def __init__(self, access):
+        self.access, self._use = access, getattr(access, "use", None)
+
+    def __call__(self, rows: Iterable[Slice] | None = None) -> None:
+        if (now := getattr(self.access, "use", None)) != self._use:
+            raise PermissionError(f"数据的用途在途中由 {self._use} 改为 {now}")
+        still_allowed(self.access, rows)
+
+
 def _dataset(access) -> bool:
     store = sys.modules.get("kqr.data.store")  # 没有装入过就不可能是它的实例；它依赖 pyarrow，不在这里装入
     return store is not None and type(access) is store.Dataset

@@ -163,34 +163,122 @@ def test_real_samples_stop_when_their_registry_changes(real, how, shuffled, gone
         next(batches)
 
 
-def test_launcher_trains_on_a_dataset_and_stops_when_its_terms_are_withdrawn(tmp_path):
-    """落盘数据集直接交给 Launcher。第一个模型训练后只撤回合约条款，第二个模型拿不到样本，这一折不留结果。"""
+class Counting(Forwarding):
+    """另记下按列读取被调用了几次。"""
+
+    def __init__(self, access):
+        super().__init__(access)
+        self.reads = 0
+
+    def batches(self, *args, **kw):
+        self.reads += 1
+        return self._access.batches(*args, **kw)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("use", ["training", "local_use"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_columnar_reading_refuses_a_wrapper_before_it_reads(real, shuffled, use, empty):
+    """取得第一段并编码、缩放之后才拒绝就晚了。一个样本都没选时也拒绝。"""
+    root, licenses = real
+    _, join, kw = opened(root, lambda: licenses, shuffled=shuffled)
+    access = Counting(Dataset(root, use=use, licenses=lambda: licenses))
+    with pytest.raises(PermissionError, match="只收 Dataset 本身"):
+        list(columns.stream(access, join, **kw | ({"sample_ids": frozenset()} if empty else {})))
+    assert access.reads == 0
+
+
+@pytest.mark.parametrize("how", ["sequences", "columns"])
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_changing_the_use_between_batches_stops_reading(real, how, shuffled):
+    """途中改成本地使用，训练许可撤回后仍会按本地许可放行，所以用途一变就停。一直按本地使用打开的推理不受影响。"""
+    root, licenses = real
+    now = dict(licenses)
+    good, join, kw = opened(root, lambda: now, shuffled=shuffled)
+    batches = READS[how](good, join, **kw)
+    next(batches)
+    good.use = "local_use"
+    now |= {k: replace(v, training="denied") for k, v in now.items()}
+    with pytest.raises(PermissionError, match="用途在途中"):
+        next(batches)
+    if not shuffled:
+        assert list(READS[how](Dataset(root, licenses=lambda: now), join, **kw))
+
+
+def prepared(root, env):
+    """从生成样本起就用同一个环境名，写成数据集，并按它给出首折的任务。返回样本世界、任务与各来源的许可。"""
     w = demo.build("btc15m", seed=0)
-    slices = list(w.access.slices())
+    f, slices = demo.splits(w)[0], list(w.access.slices())
+    examples = {s.sample.sample_id: demo.example(w, s) for s in slices}
+    made = {s.sample.sample_id: replace(s, sample=replace(s.sample, environment=env)) for s in slices}
     m = manifest(world("btc15m"), "btc15m")
-    allowed = replace(m.sources[0], name="x")
-    m = replace(m, sources=tuple(replace(allowed, name=n) for n in ("contract", "roster", "synthetic")), universe_sources=("roster",), feature_version=w.access.features.feature_version,
+    m = replace(m, environment=env, sources=tuple(replace(m.sources[0], name=n) for n in ("contract", "roster", "synthetic")), universe_sources=("roster",), feature_version=w.access.features.feature_version,
                 start_ns=slices[0].sample.decision_time_ns, end_ns=slices[-1].sample.decision_time_ns + 1)  # fmt: skip
-    write(tmp_path / "d", m, w.access.features, [w.universe[s.sample.sample_id] for s in slices], (replace(s, snapshot_id=m.snapshot_id) for s in slices), partition_ns=10**18)
-    now, seen = {s.name: s.license for s in m.sources}, []
-    data = Dataset(tmp_path / "d", use="training", licenses=lambda: now)
-    f, by = demo.splits(w)[0], {s.sample.sample_id: s for s in data.slices()}
-    asked = lambda i: by[i].request(w.universe[i], data.features)  # noqa: E731
-    job = Job(SimpleNamespace(index=f.scope.fold, fit_time_ns=f.scope.cutoff_ns), {i: replace(demo.example(w, by[i]), request=asked(i)) for i in f.train}, {}, {i: asked(i) for i in f.test}, {}, 1, "test", {i: by[i].group_id for i in (*f.train, *f.test)})
-    stop = []
+    made = {i: replace(s, snapshot_id=m.snapshot_id) for i, s in made.items()}
+    universe = {s.sample.sample_id: replace(w.universe[i], sample=s.sample) for i, s in made.items()}
+    order = sorted(made.values(), key=lambda s: (s.sample.decision_time_ns, s.sample.sample_id))
+    licenses = {s.name: s.license for s in m.sources}
+    write(root, m, w.access.features, [universe[s.sample.sample_id] for s in order], order, partition_ns=10**18, licenses=lambda: licenses)
+    new = {i: s.sample.sample_id for i, s in made.items()}
+    asked = {i: s.request(universe[new[i]], w.access.features) for i, s in made.items()}
+    job = Job(SimpleNamespace(index=f.scope.fold, fit_time_ns=f.scope.cutoff_ns), {new[i]: replace(examples[i], request=asked[i]) for i in f.train}, {}, {new[i]: asked[i] for i in f.test}, {}, 1, "test",
+              {new[i]: made[i].group_id for i in (*f.train, *f.test)})  # fmt: skip
+    return replace(w, universe=universe), job, licenses
+
+
+@pytest.mark.parametrize("env", ["synthetic", "prod"])
+@pytest.mark.parametrize("change", ["terms", "use"])
+def test_launcher_trains_on_a_dataset_and_stops_when_permission_changes(tmp_path, env, change):
+    """第一个模型训练后，或撤回合约条款，或把同一对象改成本地使用并撤回训练许可：第二个模型都没有开始，这一折不留结果。"""
+    w, job, now = prepared(tmp_path / "d", env)
+    data, seen, stop = Dataset(tmp_path / "d", use="training", licenses=lambda: now), [], []
 
     def one(r):
         made = table(r)
         seen.append("one")
         if stop:
-            now["contract"] = replace(now["contract"], training="denied")
+            now.update({k: replace(v, training="denied") for k, v in now.items() if change == "use" or k == "contract"})
+            data.use = "local_use" if change == "use" else data.use
         return made
 
     run = Launcher(data, w.universe, w.states, w.outcomes, {"one": one, "two": lambda r: seen.append("two") or table(r)}, "labels-v1")
     assert run(job)["two"].keys() == job.questions.keys() and seen == ["one", "two"]
     stop.append(1)
-    with pytest.raises(PermissionError, match="不准许"):
+    with pytest.raises(PermissionError, match="用途在途中" if change == "use" else "不准许"):
         run(job)
     assert seen == ["one", "two", "one"]
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+def test_swapping_the_reader_during_a_round_stops_it(tmp_path):
+    w, job, now = prepared(tmp_path / "d", "prod")
+    opened_again, seen = partial(Dataset, tmp_path / "d", use="training", licenses=lambda: now), []
+
+    def one(r):
+        run.access = opened_again()
+        return table(r)
+
+    run = Launcher(opened_again(), w.universe, w.states, w.outcomes, {"one": one, "two": lambda r: seen.append("two") or table(r)}, "labels-v1")
+    with pytest.raises(PermissionError, match="读取对象在途中"):
+        run(job)
+    assert not seen
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+def test_launcher_refuses_a_wrapper_that_only_claims_the_training_use(tmp_path):
+    """样本、任务、分组与请求从一开始就是同一环境，除用途绑定外没有别的拒绝理由。数据只准本地使用，外层自称训练用途。"""
+    w, job, licenses = prepared(tmp_path / "d", "prod")
+    local, seen = {k: replace(v, training="denied") for k, v in licenses.items()}, []
+
+    def launcher(access):
+        return Launcher(access, w.universe, w.states, w.outcomes, {"model": lambda r: seen.append("fit") or table(r)}, "labels-v1")
+
+    assert launcher(Dataset(tmp_path / "d", use="training", licenses=lambda: licenses))(job)["model"].keys() == job.questions.keys() and seen == ["fit"]
+    run = launcher(Forwarding(Dataset(tmp_path / "d", licenses=lambda: local)))
+    with pytest.raises(PermissionError, match="只收 Dataset 本身"):
+        run(job)
+    assert seen == ["fit"]
     with pytest.raises(KeyError):
         run.results(job)
