@@ -14,7 +14,7 @@ comparable 指三个模型可以同样本比较，须同时满足（原因前缀
 - contract：决策时已能看到完整的合约定义与目标价，且规则映射已获批准。登记仍为 proposed，或规则、条款变了而登记里没有的，都是 needs_mapping。
 - book：回看 60 秒的每一秒，都在 30 秒内证明过连续、事后认证通过、买卖两侧都有报价。决策那一秒不合格就写它的原因，否则写最早不合格的一秒的；各原因的秒数在 causes。
 - index：最新可见的整秒不早于 5 秒前；从那一秒往前数 600 秒，没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
-- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的，结算时刻只在历史接口见到，没有当时的收到时刻；comparable_with_forward_label 是除去它们之后的可比数。盲测时段的市场在建结算表之前剔除，结果不被解析。收盘在各页与改期帧里说法不一、或有一处读不出的，不能断定属于哪个刻钟，记为 ambiguous_listing，也不解析。
+- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的，结算时刻只在历史接口见到，没有当时的收到时刻；comparable_with_forward_label 是除去它们之后的可比数。盲测时段的市场在建结算表之前剔除，结果不被解析。收盘在各页与各帧里说法不一、或有一处读不出的，不能断定属于哪个刻钟，记为 ambiguous_listing，也不解析。
 登记中有 proposed 时，另给 exploratory_if_mapped：假设它们都获批准，还缺什么。只供提前发现问题，不进 comparable，也不能用来挑选正式样本。
 逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
 settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
@@ -160,19 +160,33 @@ def version(reader: SegmentReader) -> dict:
     return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest(), "damaged_segments": len(reader.damaged_spans()), "unsealed": reader.unsealed}
 
 
+def nested(raw: str) -> list[dict]:
+    """事件页里嵌着的、写了收盘时刻的市场。"""
+    try:
+        events = loads(raw).get("events")
+    except (ValueError, AttributeError, RecursionError):
+        return []
+    lists = [e.get("markets") for e in events if isinstance(e, dict)] if isinstance(events, list) else []
+    return [m for ms in lists if isinstance(ms, list) for m in ms if isinstance(m, dict) and isinstance(m.get("ticker"), str) and "close_time" in m]
+
+
 def listings(records) -> tuple[dict[int, set[str]], dict[str, set[int | None]], Counter]:
     """({刻钟: 合约}, {合约: 各处所称的刻钟}, 读不出的行数)。归属按收盘所在的刻钟，提早收盘的仍属原刻钟。
 
-    所称的刻钟取自各页与改期帧，读不出的记为空。不止一种说法，或有一处读不出，都不能断定它属于哪个刻钟。
+    所称的刻钟取自记录里写明收盘时刻的每一处：目录页、事件页里嵌着的市场、任何带 close_ts 的生命周期帧。写了而读不出的记为空，
+    目录页与改期帧必须写，没写也记为空；其余没写的不算说法。不止一种说法，或有一处为空，都不能断定它属于哪个刻钟。
     """
     out, claims, skipped = defaultdict(set), defaultdict(set), Counter()
     for rec in records:
         if rec["kind"] == "ws_frame":
             body = loads(rec["raw"])["msg"]
-            if body.get("event_type") == "close_date_updated" and body.get("market_ticker"):
+            if body.get("market_ticker") and ("close_ts" in body or body.get("event_type") == "close_date_updated"):
                 at = body.get("close_ts")
                 claims[body["market_ticker"]].add(-(-at // QUARTER) * QUARTER if type(at) is int else None)
             continue
+        if rec["kind"] == "rest_page" and rec["path"] == "/events":
+            for row in nested(rec["raw"]):
+                claims[row["ticker"]].add(quarter_of(row["close_time"]))
         if rec["kind"] != "rest_page" or rec["path"] not in SIDES:
             continue
         try:

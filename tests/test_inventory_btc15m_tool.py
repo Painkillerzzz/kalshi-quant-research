@@ -50,6 +50,7 @@ class World:
         self.root, self.env = root, "synthetic"
         self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
         self.frames = []  # (收到时刻, 合约, 事件, 其他字段)，序号默认依次递增；seq、conn、kind 属于帧而不是正文
+        self.nested = None  # 嵌在事件页里的市场
         self.written = str  # 目录页原文的写法
         self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
         self.wrong = {}  # 源时刻 → 另一份不同的数值
@@ -64,6 +65,8 @@ class World:
             page(OPEN - 900, "/series/SYNBTC", series_body("SYNBTC", "Synthetic Index"))
             s.append({"kind": "contract_terms", "url": TERMS, "blob_sha256": "a" * 64, "size_bytes": 1, "received_at_ns": (OPEN - 899) * S})
             page(OPEN - 898, "/events", {"events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC"}], "cursor": ""})
+            if self.nested:
+                page(OPEN - 897, "/events", {"events": [{"event_ticker": btc()["event_ticker"], "series_ticker": "SYNBTC", "markets": self.nested}], "cursor": ""}, with_nested_markets="true")
             for at, path, *rows in self.pages:
                 page(at, path, {"markets": rows, "cursor": ""}, series_ticker="SYNBTC")
             for n, (at, ticker, event, kw) in enumerate(self.frames, 1):
@@ -579,11 +582,38 @@ def test_a_market_whose_quarter_cannot_be_told_is_not_parsed(world, take, parsed
     assert summary["samples"]["planned"] == 28 and summary["slots"]["planned"] == 4
 
 
-def test_a_close_moved_into_the_sealed_range_by_a_frame_is_not_parsed(world, take, parsed, monkeypatch):
+@pytest.mark.parametrize("frame_first", [True, False])
+@pytest.mark.parametrize("written", [str, escaped("_")])
+@pytest.mark.parametrize("event", ["created", "close_date_updated", "determined"])
+@pytest.mark.parametrize("closes, clear", [
+    ({"close_ts": CLOSE + 1}, False), ({"close_ts": CLOSE + 900}, False), ({"close_ts": "x"}, False), ({"close_ts": None}, False), ({"close_ts": True}, False),
+    ({"close_ts": CLOSE}, True), ({"close_ts": CLOSE - 899}, True), ({}, None),
+])  # fmt: skip
+def test_every_close_a_frame_states_counts_toward_the_quarter(world, take, parsed, monkeypatch, frame_first, written, event, closes, clear):
+    """唯一可读的页收盘恰在盲区起点。帧里写了的收盘时刻须与它同属一个刻钟；没写的不虚构，只有改期帧必须写。"""
     monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
-    world.frames = [(OPEN + 500, MARKET, "close_date_updated", {"close_ts": CLOSE + 1})]
+    clear = event != "close_date_updated" if clear is None else clear
+    after = other(CLOSE + 1800)
+    result = {} if clear else SECRET
+    world.pages = [(CLOSE + 2000, "/markets", settled_row(**result), settled_row(**after))]
+    said = {"result": "yes", "settlement_value": "1.0000"} if event == "determined" else {}
+    world.frames = [(OPEN - 10 if frame_first else CLOSE + 2100, MARKET, event, {**closes, **said, "written": written})]
+    summary, detail = take(last=CLOSE + 1800)
+    assert slot(detail)["state"] == ("listed" if clear else "ambiguous") and slot(detail, CLOSE + 1800)["label"]["state"] == "usable"
+    assert set(parsed["pages"]) == {after["ticker"], *([MARKET] if clear else [])} and summary["samples"]["planned"] == 28
+    if clear:
+        assert slot(detail)["label"]["state"] == "usable"
+    else:
+        assert set(map(tuple, missing(detail).values())) == {("contract:ambiguous_listing",)} and not [r for r in parsed["raws"] if MARKET in r or "1357" in r]
+
+
+@pytest.mark.parametrize("close, state", [(iso(CLOSE), "listed"), (iso(CLOSE + 1), "ambiguous"), ("x", "ambiguous")])
+def test_a_close_stated_inside_an_event_page_counts_too(world, take, parsed, monkeypatch, close, state):
+    """事件页可以嵌着市场。"""
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    world.nested = [row(close_time=close)]
     _, detail = take()
-    assert slot(detail)["state"] == "ambiguous" and parsed["tables"] == 0
+    assert slot(detail)["state"] == state and parsed["tables"] == (state == "listed")
 
 
 def test_a_close_a_nanosecond_into_the_next_quarter_belongs_there(world, take):
