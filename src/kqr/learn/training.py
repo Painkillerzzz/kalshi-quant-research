@@ -29,6 +29,25 @@ class Scope:
         return digest([self.fold, self.cutoff_ns, sorted(self.ids)])
 
 
+@dataclass(frozen=True)
+class Split:
+    """一轮冻结的切分：训练名单、留出的样本与各自的分组。二级模型据此核对折外预测。"""
+
+    scope: Scope
+    held: frozenset[str]
+    groups: Mapping[str, str]  # 样本 → 分组，须含训练与留出的全部样本
+
+    def __post_init__(self):
+        if missing := (self.scope.ids | self.held) - self.groups.keys():
+            raise ValueError(f"{len(missing)} 个样本没有分组")
+        if self.scope.ids & self.held or {self.groups[i] for i in self.scope.ids} & {self.groups[i] for i in self.held}:
+            raise ValueError("训练段与留出段有相同的样本或分组")
+
+    @classmethod
+    def of(cls, allocation, groups: Mapping[str, str], part: str = "test") -> "Split":
+        return cls(Scope.of(allocation), frozenset(allocation.ids(part)), groups)
+
+
 def plain(row):
     """浮点写成最短往返文本，才能按统一规则求摘要。"""
     if isinstance(row, Mapping):

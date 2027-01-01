@@ -13,7 +13,7 @@ import numpy as np
 
 from kqr.data.types import FeatureSet, PredictionRow, Slice, UniverseRow
 from kqr.learn.artifact import Artifact
-from kqr.learn.training import Scope
+from kqr.learn.training import Split
 from kqr.models.interface import Abstention, ModelCard, Prediction, PredictionRequest, State
 
 ABNORMAL = "abnormal"
@@ -59,6 +59,23 @@ def abstain(row: PredictionRow, reason: str) -> PredictionRow:
     return replace(row, states=(), value=None, quantiles=(), intervals=(), interval_level=None, abstained=reason)
 
 
+def _bound(r: PredictionRow, s: Slice, row: UniverseRow, request: PredictionRequest, features: FeatureSet, output: str, outcomes: Outcomes | None) -> str:
+    """核对预测确由这份切片与请求得出，输出列与登记一致。样本键不含快照与特征版本，只对上样本键不够。"""
+    who = f"{s.sample.entity} 在 {s.sample.decision_time_ns}"
+    if any(getattr(r, k) != v for k, v in _keys(s).items()) or r.exploratory != s.exploratory:
+        raise ValueError(f"{who} 的时刻、分组、快照、特征版本或探索标记与样本不符")
+    if r.event_ticker != request.event_ticker:
+        raise ValueError(f"{who} 的预测事件是 {r.event_ticker}，不是 {request.event_ticker}")
+    if r.request_digest != request.digest():
+        raise ValueError(f"{who} 的预测不是由这个请求产生的")
+    if r.output != output:
+        raise ValueError(f"{who} 的预测目标是 {r.output}，不是 {output}")
+    if r.states and (outcomes is None or [(x.name, x.yes_markets) for x in r.states if not x.abnormal] != list(outcomes(s))):
+        raise ValueError(f"{who} 的状态次序或方向与登记不符")
+    r.check(s, row, request, features)
+    return who
+
+
 def check(
     given: Sequence[PredictionRow], slices: Sequence[Slice], *, output: str, outcomes: Outcomes | None, now_ns: int,
     universe: Sequence[UniverseRow], requests: Sequence[PredictionRequest], features: FeatureSet,
@@ -86,45 +103,91 @@ def check(
             r.check(s, row, request, features)
             out.append(r)
             continue
-        who = f"{s.sample.entity} 在 {s.sample.decision_time_ns}"
-        if any(getattr(r, k) != v for k, v in keys.items()) or r.exploratory != s.exploratory:
-            raise ValueError(f"{who} 的时刻、分组、快照、特征版本或探索标记与样本不符")
-        if r.event_ticker != request.event_ticker:
-            raise ValueError(f"{who} 的预测事件是 {r.event_ticker}，不是 {request.event_ticker}")
-        if r.request_digest != asked:
-            raise ValueError(f"{who} 的预测不是由这个请求产生的")
-        if r.output != output:
-            raise ValueError(f"{who} 的预测目标是 {r.output}，不是 {output}")
-        if r.states and (outcomes is None or [(x.name, x.yes_markets) for x in r.states if not x.abnormal] != list(outcomes(s))):
-            raise ValueError(f"{who} 的状态次序或方向与登记不符")
+        who = _bound(r, s, row, request, features, output, outcomes)
         if r.train_cutoff_ns is None:
             raise ValueError(f"{who} 缺少训练截止")
         if not (r.model_ready_at_ns or r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
             raise ValueError(f"{who} 的生成时间自相矛盾")
-        r.check(s, row, request, features)
         out.append(r)
     return out
 
 
-def stack(models: Sequence[Sequence[PredictionRow]], slices: Sequence[Slice], *, scopes: Mapping[int, Scope] | None = None) -> np.ndarray:
-    """二级模型的输入，放弃写成 NaN。只收折外预测。
+@dataclass(frozen=True)
+class Base:
+    """二级模型的一组输入列：一个基模型在各折的预测。requests 逐项对应样本。"""
 
-    PredictionRow 已保证训练截止不晚于决策，而训练标签都晚于各自的决策，所以样本不可能参与过拟合；给出 scopes 时再按训练名单核对一遍。
+    rows: Sequence[PredictionRow]
+    requests: Sequence[PredictionRequest]
+    output: str
+    columns: tuple[str, ...]  # 冻结的列。分类为不含异常结算的状态名；数值为 "value" 与各分位水平，次序与预测相同
+    outcomes: Outcomes | None  # 数值输出为空
+    artifacts: Mapping[int, Artifact] | None  # 折号 → 模型，用来核对实际的训练名单与快照。外部模型没有，写 None，此时训练名单只凭声明
+    unit: str = ""
+
+    def cells(self, r: PredictionRow, s: Slice) -> list[float]:
+        if self.outcomes is not None and tuple(name for name, _ in self.outcomes(s)) != self.columns:
+            raise ValueError("状态表与冻结的列不符")
+        if r.abstained is not None:
+            return [np.nan] * len(self.columns)
+        if self.outcomes is not None:
+            if not r.states:
+                raise ValueError("预测没有状态分布，与冻结的列不符")
+            return [x.probability for x in r.states if not x.abnormal]
+        if r.unit != self.unit:
+            raise ValueError(f"预测的单位是 {r.unit}，不是 {self.unit}")
+        found = [*([] if r.value is None else [("value", r.value)]), *r.quantiles]
+        if r.states or tuple(name for name, _ in found) != self.columns:
+            raise ValueError("预测给出的数值与冻结的列不符")
+        return [v for _, v in found]
+
+
+def stack(bases: Sequence[Base], slices: Sequence[Slice], *, universe: Sequence[UniverseRow], features: FeatureSet, splits: Sequence[Split]) -> np.ndarray:
+    """二级模型的输入，形状为 [样本, 各组的列]，放弃写成 NaN。
+
+    只收折外预测。每行都对照同一份切片、请求与冻结的切分，样本键相同而快照、特征版本、折或列不同的一律拒绝。
+    没有作答的行不含信息，不要求折号，所以入库时补成的放弃可以直接使用。
     """
-    ids, blocks = [s.sample.sample_id for s in slices], []
-    for given in models:
-        by_id = {r.sample_id: r for r in given}
-        if set(by_id) != set(ids) or len(given) != len(ids):
+    by_fold = {x.scope.fold: x for x in splits}
+    if not bases or len(by_fold) != len(splits):
+        raise ValueError("没有基模型，或折号重复")
+    ids, used, blocks = [s.sample.sample_id for s in slices], {}, []
+    for base in bases:
+        by_id = {r.sample_id: r for r in base.rows}
+        if len(set(ids)) != len(ids) or by_id.keys() != set(ids) or len(base.rows) != len(ids):
             raise ValueError("各模型的样本键须与样本完全一致")
-        if any(r.mode != "out_of_fold" or r.train_cutoff_ns is None or scopes is not None and r.sample_id in scopes[r.fold].ids for r in given):
-            raise ValueError("含训练集拟合值或来历不明的预测，不是折外预测")
-        found = [[x.probability for x in r.states if not x.abnormal] or ([] if r.value is None else [r.value]) for r in (by_id[i] for i in ids)]
-        width = max(1, *map(len, found))
-        blocks.append(np.array([f or [np.nan] * width for f in found], np.float64))
-    events = [{r.sample_id: r.event_ticker for r in given} for given in models]
-    if any(e != events[0] for e in events):
-        raise ValueError("各模型预测的不是同一个事件")
+        if len({r.model_id for r in base.rows}) > 1:
+            raise ValueError("一组列只能来自一个模型")
+        versions, block = {k: a.version for k, a in (base.artifacts or {}).items()}, []
+        for s, row, request in zip(slices, universe, base.requests, strict=True):
+            r = by_id[s.sample.sample_id]
+            who = _bound(r, s, row, request, features, base.output, base.outcomes)
+            if r.abstained is None or r.mode == "out_of_fold":
+                _held_out(r, s, by_fold, base.artifacts, versions, who)
+                if used.setdefault(r.sample_id, r.fold) != r.fold:
+                    raise ValueError(f"{who} 在各模型中不是同一折")
+            block.append(base.cells(r, s))
+        blocks.append(np.array(block, np.float64).reshape(len(ids), len(base.columns)))
     return np.concatenate(blocks, axis=1)
+
+
+def _held_out(r: PredictionRow, s: Slice, splits: Mapping[int, Split], artifacts: Mapping[int, Artifact] | None, versions: dict[int, str], who: str) -> None:
+    if r.mode != "out_of_fold":
+        raise ValueError(f"{who} 不是折外预测")
+    if (split := splits.get(r.fold)) is None:
+        raise ValueError(f"{who} 的折号 {r.fold} 不在冻结的切分中")
+    if r.sample_id not in split.held or split.groups[r.sample_id] != s.group_id:
+        raise ValueError(f"{who} 不在第 {r.fold} 折的测试段，或分组与切分不符")
+    if r.train_cutoff_ns != split.scope.cutoff_ns:
+        raise ValueError(f"{who} 的训练截止与第 {r.fold} 折不符")
+    if artifacts is not None:
+        if (a := artifacts.get(r.fold)) is None or (a.model_id, a.fold) != (r.model_id, r.fold):
+            raise ValueError(f"{who} 没有对应的模型")
+        if a.scope_sha256 != split.scope.digest():
+            raise ValueError(f"第 {r.fold} 折模型的训练名单与冻结的切分不符")
+        if a.snapshot_id != s.snapshot_id:
+            raise ValueError(f"第 {r.fold} 折模型由另一份快照训练")
+    if versions.setdefault(r.fold, r.model_version) != r.model_version:
+        raise ValueError(f"{who} 的模型版本与第 {r.fold} 折的不同")
 
 
 def prediction(r: PredictionRow, request: PredictionRequest, card: ModelCard) -> Prediction | Abstention:

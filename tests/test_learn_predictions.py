@@ -11,8 +11,8 @@ if HAVE["numpy"]:
     import numpy as np
 
     from kqr.learn.artifact import Artifact
-    from kqr.learn.predictions import abstain, check, prediction, rows, stack
-    from kqr.learn.training import Scope
+    from kqr.learn.predictions import Base, abstain, check, prediction, rows, stack
+    from kqr.learn.training import Scope, Split
 
 NOW = T0 + 99 * H
 
@@ -201,8 +201,11 @@ def test_each_event_of_a_sample_is_predicted_and_imported_separately():
             with pytest.raises(ValueError, match="事件"):
                 checked(got["E0"], [s], outcomes=states, universe=[row], requests=[q])
     assert got["E0"][0].key != got["F0"][0].key
+    groups = {s.sample.sample_id: s.group_id, "old": "g"}
+    split = Split(Scope(0, T0, frozenset(["old"])), frozenset([s.sample.sample_id]), groups)
+    base = Base(got["F0"], [s.request(row, TABLE, event_ticker="E0")], "settlement", ("yes", "no"), lambda s: (("yes", ("M0",)), ("no", ())), None)
     with pytest.raises(ValueError, match="事件"):
-        stack([got["E0"], got["F0"]], [s])
+        stack([base], [s], universe=[row], features=TABLE, splits=[split])
 
 
 def test_exploratory_models_only_serve_exploratory_samples():
@@ -216,23 +219,130 @@ def test_exploratory_models_only_serve_exploratory_samples():
 
 # ---- 二级模型 ----
 
+CUT = T0 - S
+SAMPLES = 4
+HELD = ((0, 1), (2, 3))  # 两折各自的测试样本
 
-def test_stacking_takes_only_out_of_fold_rows():
-    samples, given = made(mode="out_of_fold")
-    assert stack([given, given], samples).shape == (2, 4) and stack([given], samples)[0].tolist() == [0.7, pytest.approx(0.3)]
-    with pytest.raises(ValueError, match="折外"):
-        stack([made()[1]], samples)
+
+def oof(features=TABLE, **kw):
+    """两折的模型各自只预测自己的测试段。返回样本、切分与一列基模型。"""
+    samples = [sample(i) for i in range(SAMPLES)]
+    past = [piece(-9 - i) for i in range(2)]
+    groups = {s.sample.sample_id: s.group_id for s in (*samples, *past)}
+    splits = [Split(Scope(k, CUT + k, frozenset(ids(past[: k + 1]))), frozenset(samples[i].sample.sample_id for i in held), groups) for k, held in enumerate(HELD)]
+    models = {k: artifact(fold=k, cutoff_ns=x.scope.cutoff_ns, scope_sha256=x.scope.digest(), **kw) for k, x in enumerate(splits)}
+    given = [r for k, held in enumerate(HELD) for r in rows([samples[i] for i in held], models[k], outcomes, [ask(samples[i]) for i in held], np.array([[0.1 * (i + 1), 1 - 0.1 * (i + 1)] for i in held]), now_ns=NOW, mode="out_of_fold")]
+    return samples, splits, Base(given, [ask(s) for s in samples], "settlement", ("yes", "no"), outcomes, models)
+
+
+def stacked(samples, splits, *bases, **kw):
+    return stack(bases, samples, **dict(universe=[listed(s) for s in samples], features=TABLE, splits=splits) | kw)
+
+
+def test_stacking_joins_folds_by_sample():
+    samples, splits, base = oof()
+    x = stacked(samples, splits, base, replace(base, rows=base.rows[::-1]))
+    assert x.shape == (4, 4) and np.allclose(x[:, 0], [0.1, 0.2, 0.3, 0.4]) and (x[:, :2] == x[:, 2:]).all()
+
+
+@pytest.mark.parametrize(
+    "other, message",
+    [
+        (lambda s: replace(s, snapshot_id="revised"), "不符"),
+        (lambda s: replace(s, feature_version="v2"), "不符"),
+        (lambda s: replace(s, group_id=s.group_id + "x"), "不符"),
+        (lambda s: replace(s, exploratory=True), "不符"),
+    ],
+)
+def test_stacking_refuses_rows_made_from_another_slice_of_the_same_sample(other, message):
+    """快照、特征版本、分组与探索标记都不在样本键里，样本键相同不等于输入相同。"""
+    samples, splits, base = oof()
+    s = other(samples[0])
+    r = replace(base.rows[0], snapshot_id=s.snapshot_id, feature_version=s.feature_version, group_id=s.group_id, exploratory=s.exploratory)
+    assert r.sample_id == samples[0].sample.sample_id
+    with pytest.raises(ValueError, match=message):
+        stacked(samples, splits, base, replace(base, rows=[r, *base.rows[1:]], artifacts=None))
+
+
+def test_stacking_refuses_a_legitimate_row_from_a_revised_snapshot():
+    samples, splits, base = oof()
+    revised = replace(sample(0, gap=999), snapshot_id="revised")
+    (r,) = rows([revised], artifact(fold=0, cutoff_ns=CUT, snapshot_id="revised"), outcomes, [ask(revised)], np.array([[0.9, 0.1]]), now_ns=NOW, mode="out_of_fold")
+    r.check(revised, listed(revised), ask(revised), TABLE)  # 单看它自己是合法的
+    with pytest.raises(ValueError, match="不符"):
+        stacked(samples, splits, replace(base, rows=[r, *base.rows[1:]], artifacts=None))
+    hidden = replace(r, snapshot_id="snap")  # 即使改写快照名，请求摘要仍不同
+    with pytest.raises(ValueError, match="请求"):
+        stacked(samples, splits, replace(base, rows=[hidden, *base.rows[1:]], artifacts=None))
+
+
+def test_stacking_keeps_the_frozen_column_order():
+    samples, splits, base = oof()
+    r = base.rows[1]
+    yes, no, odd = r.states
+    for bad in (replace(r, states=(no, yes, odd)), replace(r, states=(replace(yes, yes_markets=()), replace(no, yes_markets=yes.yes_markets), odd)), replace(r, output="daily_high")):
+        with pytest.raises(ValueError, match="次序|目标"):
+            stacked(samples, splits, replace(base, rows=[base.rows[0], bad, *base.rows[2:]]))
+    with pytest.raises(ValueError, match="列"):
+        stacked(samples, splits, replace(base, columns=("no", "yes")))
+
+
+def test_abstentions_keep_their_columns():
+    samples, splits, base = oof()
+    none = replace(base, rows=[abstain(r, "late") for r in base.rows])
+    x = stacked(samples, splits, none, base)
+    assert x.shape == (4, 4) and np.isnan(x[:, :2]).all() and not np.isnan(x[:, 2:]).any()
+    late = check(base.rows[:1], samples[:2], output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples[:2]], requests=[ask(s) for s in samples[:2]], features=TABLE)
+    assert np.isnan(stacked(samples, splits, replace(base, rows=[*late, *base.rows[2:]]))[1]).all()  # 外部漏答，由入库补成弃权
+
+
+def test_numeric_columns_are_frozen_too():
+    samples, splits, _ = oof()
+    models = {k: artifact(fold=k, cutoff_ns=x.scope.cutoff_ns, scope_sha256=x.scope.digest(), output="daily_high", states=(), unit="degF") for k, x in enumerate(splits)}
+    given = [r for k, held in enumerate(HELD) for r in rows([samples[i] for i in held], models[k], None, [ask(samples[i]) for i in held], np.array([70.0, 71.0]), now_ns=NOW, mode="out_of_fold", quantiles=(("0.1", "0.9"), np.array([[60.0, 80.0]] * 2)))]
+    base = Base(given, [ask(s) for s in samples], "daily_high", ("value", "0.1", "0.9"), None, models, unit="degF")
+    assert stacked(samples, splits, base)[3].tolist() == [71.0, 60.0, 80.0]
+    for change in ({"columns": ("value",)}, {"columns": ("0.1", "0.9")}, {"unit": "degC"}):
+        with pytest.raises(ValueError, match="列|单位"):
+            stacked(samples, splits, replace(base, **change))
+
+
+def test_stacking_checks_folds_against_the_frozen_split():
+    samples, splits, base = oof()
+    first, rest = base.rows[0], base.rows[1:]
+    for bad, message in (
+        (replace(first, fold=1, train_cutoff_ns=CUT + 1, model_version=base.rows[2].model_version), "测试段"),
+        (replace(first, fold=7), "折号"),
+        (replace(first, train_cutoff_ns=CUT - 5), "截止"),
+        (replace(first, model_version="other"), "模型"),
+        (replace(first, mode="offline", fold=None), "折外"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            stacked(samples, splits, replace(base, rows=[bad, *rest]))
     with pytest.raises(ValueError, match="样本键"):
-        stack([given[:1]], samples)
-    assert np.isnan(stack([[abstain(given[0], "late"), given[1]]], samples)[0]).all()
+        stacked(samples, splits, replace(base, rows=rest))
+    with pytest.raises(ValueError, match="样本键"):
+        stacked(samples, splits, replace(base, rows=[first, *base.rows]))
 
 
-def test_out_of_fold_rows_must_not_come_from_that_folds_training_set():
-    samples, given = made(mode="out_of_fold")
-    scopes = {0: Scope(0, T0, frozenset([samples[1].sample.sample_id]))}
-    with pytest.raises(ValueError, match="折外"):
-        stack([given], samples, scopes=scopes)
-    assert len(stack([given], samples, scopes={0: Scope(0, T0, frozenset())})) == 2
+def test_stacking_checks_what_the_model_was_trained_on():
+    samples, splits, base = oof()
+    for change, message in (({"scope_sha256": "0" * 64}, "训练名单"), ({"snapshot_id": "revised"}, "快照")):
+        models = {k: replace(a, **change) for k, a in base.artifacts.items()}
+        given = [replace(r, model_version=models[r.fold].version) for r in base.rows]
+        with pytest.raises(ValueError, match=message):
+            stacked(samples, splits, replace(base, rows=given, artifacts=models))
+    given = [replace(base.rows[0], model_version="other"), *base.rows[1:]]
+    with pytest.raises(ValueError, match="模型"):  # 没有模型目录时，同一折也只许一个版本
+        stacked(samples, splits, replace(base, rows=given, artifacts=None))
+
+
+def test_splits_keep_training_and_held_out_groups_apart():
+    groups = {"a": "g1", "b": "g2", "c": "g1"}
+    assert Split(Scope(0, T0, frozenset("a")), frozenset("b"), groups).held == {"b"}
+    for train, held in (("a", "a"), ("a", "c"), ("a", "z")):
+        with pytest.raises(ValueError):
+            Split(Scope(0, T0, frozenset(train)), frozenset(held), groups)
 
 
 # ---- 共用概率接口 ----

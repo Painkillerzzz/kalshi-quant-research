@@ -52,7 +52,8 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 - `predictions.rows` 写成 `PredictionRow`，`predictions.prediction` 接到 [`kqr.models.interface`](../src/kqr/models/interface.py)，评分沿用 `kqr.research`。
 - 探索性训练的模型只能用于探索性样本。`Predictor` 不持有样本全集，写入前由保存一方调用 `PredictionRow.check`。
 - 外部训练的预测用 `predictions.check` 入库：核对样本键、分组、快照、状态次序与方向、训练截止与生成时间，再用 `PredictionRow.check` 对照样本全集与请求。全集与请求由入库一方给出。没给出的样本记为放弃，留在覆盖分母里。一个样本含多个事件时，每个事件各有一行，按事件分次推理与入库。
-- 二级模型的输入用 `predictions.stack`，只收折外预测。
+- 二级模型的输入用 `predictions.stack`，只收折外预测。每行都对照目标切片核对快照、特征版本、分组、决策时刻、探索标记、事件与请求，并对照冻结的切分（`training.Split`）核对折号、分组、测试段与训练截止。列在 `Base.columns` 中事先冻结，整列弃权也保持原宽度。
+- 给出各折的 `Artifact` 时，另核对实际训练名单与训练所用快照。外部模型没有这份证据，须显式写 `artifacts=None`，此时训练名单只凭提交方声明，正式研究不应采用。
 
 ## 限制
 
@@ -61,3 +62,14 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 - 外网拦截只覆盖 Python 发起的连接，不是操作系统隔离。
 - 不同处理器或库版本下，浮点结果可能在末位不同，版本号随之不同；运行环境已写进产物。
 - 不含校准与特征筛选的现成实现，也没有只读工具（Harness）路径的对照，后者待该部分合入后补。
+
+## 源码对照
+
+检索范围是 PyPI 上发布的表格预处理、时序批次与数据装载库，按发布包内的源码阅读，没有复制代码，也没有新增依赖。
+
+| 上游（固定版本、许可证） | 读过的源码 | 借鉴 | 未采用与原因 | 我们的改进与反例 |
+|---|---|---|---|---|
+| scikit-learn 1.10.0，BSD-3-Clause | `sklearn/preprocessing/_data.py` 的 `StandardScaler.partial_fit`，`sklearn/utils/extmath.py` 的 `_incremental_mean_and_var`，`sklearn/impute/_base.py`，`sklearn/preprocessing/_encoders.py` | 缺失不参与统计、另列缺失指示、未知类别可放行 | 浮点增量更新的结果随分批与行序变化，模型版本号无法稳定 | 精确累计或先排序再求和。实测同一 2000×1 数据按每批 7、64、2000 个拟合，上游得到三组末位不同的均值与标准差，倒序也不同。我们换行序、换分批得到同一摘要（`test_learn_tabular.py`、`test_learn_sequences.py`）。上游 `handle_unknown="ignore"` 把未知类别编码成全零，我们另设“未知”列，与缺失分开 |
+| GluonTS 0.17.0，Apache-2.0 | `gluonts/transform/feature.py` 的 `AddObservedValuesIndicator` | 缺失填零并附观测掩码 | 掩码只有有、无两种，看不出是停牌、无档位还是未采集 | 每格另给原因编号，填充、真实零与各种缺失互不相同 |
+| pytorch-forecasting 1.8.0，MIT | `pytorch_forecasting/data/timeseries/_timeseries.py` 的索引构建与 `_collate_fn` | 变长窗口、尾部填充、附长度 | 由整张表在装载时切窗口，不核对每步何时可见；填充值与真实零相同，只能靠长度区分 | 窗口由数据入口按决策时刻取定，这里只截短；另给每步的可见龄期 |
+| PyTorch 2.16.0，BSD 类许可 | `torch/utils/data/dataset.py` 的 `IterableDataset`，`torch/utils/data/distributed.py` 的 `DistributedSampler` | 按进程分片 | 后者为凑齐各份会重复或丢弃样本。实测 10 个样本分 3 份，默认得 12 个（2 个重复），`drop_last=True` 只剩 9 个 | 按样本键分片，各份互不重叠，合起来恰为全部（`test_learn_torch.py`） |
