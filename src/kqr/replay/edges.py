@@ -9,7 +9,7 @@ from dataclasses import fields
 
 from kqr.ledger.types import Intent
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _intact
+from kqr.replay.provenance import Unverified, _intact, valid_runs
 
 SCHEMA = "edge-comparison/1"
 OUTCOME = ("filled_e2", "yes_notional_e6", "end", "ended_at_ns", "released_at_ns")
@@ -20,7 +20,7 @@ _INTENT = {f.name for f in fields(Intent)}
 def compare_edges(late: tuple[ReplayResult, Mapping], early: tuple[ReplayResult, Mapping]) -> dict:
     """参数为 `replay_from_books` 的返回值，依次为晚端与早端。两次运行除取哪一端外有任何不同即拒绝。
 
-    differing 列出结果不同的每张委托，两端并列；只有一端送出的，另一端为空。委托按请求号对应。
+    differing 列出结果不同的每张委托，两端并列；只有一端送出的，另一端为空。委托按请求号对应。valid_runs 为各端各市场有效的决策段，两端可以不同。
     """
     runs = {"late": late, "early": early}
     for name, (result, record) in runs.items():
@@ -43,7 +43,8 @@ def compare_edges(late: tuple[ReplayResult, Mapping], early: tuple[ReplayResult,
     decided = [[(t["reason"], t["intents"]) for t in result.trace if t["type"] == "decision"] for result, _ in runs.values()]
     return {
         "schema": SCHEMA, "changes_sha256": x["rules"]["changes_sha256"],
-        **{name: {"replay_manifest_sha256": r["replay_manifest_sha256"], "trace_sha256": r["trace_sha256"], "rules_events_sha256": r["rules"]["events_sha256"]} for name, (_, r) in runs.items()},
+        **{name: {"replay_manifest_sha256": r["replay_manifest_sha256"], "trace_sha256": r["trace_sha256"], "rules_events_sha256": r["rules"]["events_sha256"],
+                  "valid_runs": valid_runs(q, r, r["coverage"])} for name, (q, r) in runs.items()},
         "decisions": len(decided[0]), "decisions_differing": sum(p != q for p, q in zip(*decided, strict=True)),
         "orders": len(names), "differing": differing,
     }  # fmt: skip

@@ -42,6 +42,7 @@ def both(store):  # noqa: F811
 def test_两端都成交时不列差异(both):
     got = compare_edges(*both(4))
     assert (got["orders"], got["decisions"], got["decisions_differing"], got["differing"]) == (1, 3, 0, [])
+    assert got["late"]["valid_runs"] == got["early"]["valid_runs"] == {TICKER: [[1, 3]]}
     assert got["late"]["trace_sha256"] != "" and got["late"]["rules_events_sha256"] != got["early"]["rules_events_sha256"]
 
 
@@ -60,6 +61,7 @@ def test_成交分歧两端并列_不择优(both):
     (row,) = got["differing"]
     assert row["fields"] == ["filled_e2", "yes_notional_e6", "end", "ended_at_ns", "released_at_ns"]
     assert [(row[e]["filled_e2"], row[e]["yes_notional_e6"], row[e]["end"]) for e in ("late", "early")] == [(200, 200 * 5400, "cancelled"), (0, 0, "rejected")]
+    assert (got["late"]["valid_runs"], got["early"]["valid_runs"]) == ({TICKER: [[1, 3]]}, {TICKER: []})  # 早端自 1 秒后即收盘，有效决策不同也要看得见
     assert not {"best", "worst", "pnl"} & got.keys()
 
 
