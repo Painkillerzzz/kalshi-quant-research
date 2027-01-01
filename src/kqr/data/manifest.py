@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 
 from kqr.core.canonical import digest
@@ -39,6 +41,45 @@ class License:
         return getattr(self, use) == "allowed"
 
 
+Registry = Callable[[], Mapping[str, License]]  # 每次调用都取现行的许可登记
+
+
+def read_registry(path: Path) -> dict[str, License]:
+    """从 JSON 文件读取登记：来源到各用途状态与依据。同一来源或用途写了两次即报错，不取其一。"""
+
+    def once(pairs):
+        if len(out := dict(pairs)) != len(pairs):
+            raise ValueError(f"许可登记里有重复的键: {path}")
+        return out
+
+    return {k: License(**v) for k, v in json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once).items()}
+
+
+def registry(licenses: Registry | None) -> Registry | None:
+    if licenses is not None and not callable(licenses):
+        raise TypeError("licenses 须为返回现行登记的函数，直接给一份登记看不到其后的撤回")
+    return licenses
+
+
+def keeping(environments: Iterable[str], sources: Iterable[str], licenses: Registry | None) -> Callable[[], None]:
+    """写盘用的许可核对：每次调用都按现行登记，要求各来源既准许本地使用又准许留存，否则报 PermissionError。
+
+    登记里没有的来源按未知处理。只有合成数据可以不给登记，此时不核对。
+    """
+    sources = sorted(set(sources))
+    if registry(licenses) is None:
+        if set(environments) - {"synthetic"}:
+            raise ValueError("写出非合成数据须给出现行许可登记 licenses")
+        return lambda: None
+
+    def check() -> None:
+        now = licenses()
+        if bad := {s: no for s in sources if (no := [u for u in ("local_use", "store") if not now.get(s, License()).allows(u)])}:
+            raise PermissionError(f"来源不准许本地使用或留存，不写出: {bad}")
+
+    return check
+
+
 @dataclass(frozen=True)
 @strict
 class Coverage:
@@ -63,6 +104,11 @@ class Coverage:
             raise ValueError("数量不能为负")
         if self.earliest_ns is not None and self.latest_ns is not None and self.latest_ns < self.earliest_ns:
             raise ValueError("最晚时刻早于最早时刻")
+
+    @property
+    def absent(self) -> bool:
+        """写明一条也没有采到。没有说明的不算。"""
+        return self.collected is False and not self.records
 
     @property
     def missing(self) -> int | None:
@@ -103,6 +149,7 @@ class Manifest:
     config: Mapping[str, str] = field(default_factory=dict)
     split: str | None = None  # 切分登记的摘要
     terms_sources: tuple[str, ...] = ("contract",)  # 合约条款的来源，读取时与各列的来源一样核对许可
+    universe_sources: tuple[str, ...] = ()  # 样本全集实际由哪些来源得出：入选与放弃、分组、市场名单都算。写出非合成数据时必填
 
     def __post_init__(self):
         object.__setattr__(self, "versions", MappingProxyType(dict(self.versions)))
@@ -121,6 +168,19 @@ class Manifest:
             "environment": self.environment, "commit": self.commit, "range": [self.start_ns, self.end_ns], "inputs": [list(x) for x in sorted(self.inputs)],
             "cutoff": self.cutoff_ns, "versions": dict(self.versions), "features": self.feature_version, "seed": self.seed, "config": dict(self.config), "split": self.split,
         })  # fmt: skip
+
+    def storing(self, used: Iterable[str]) -> set[str]:
+        """写出时须准许的来源：各列、条款与全集用到的，加上清单列出而没有写明未采到的。used 为各列所用。"""
+        return {*used, *self.terms_sources, *self.universe_sources, *(s.name for s in self.sources if not s.coverage.absent)}
+
+    def accounted(self, used: Iterable[str], expected: Iterable[str]) -> None:
+        """非合成数据的来源须交代清楚：全集写明出自哪些来源，凡有一处提到的来源清单都列出。expected 为各样本的预期来源。"""
+        if self.environment == "synthetic":
+            return
+        if not self.universe_sources:
+            raise ValueError("非合成数据须在清单的 universe_sources 写明样本全集出自哪些来源")
+        if lost := {*used, *expected, *self.terms_sources, *self.universe_sources} - {s.name for s in self.sources}:
+            raise ValueError(f"清单没有列出这些来源，说不清是否用过: {sorted(lost)}")
 
     def source(self, name: str) -> Source:
         return next(s for s in self.sources if s.name == name)

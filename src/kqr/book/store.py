@@ -11,6 +11,7 @@ from dataclasses import fields, replace
 from itertools import islice
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from kqr.book.rules import BUILDER_SHA256
@@ -132,7 +133,7 @@ def _window(start_ns: int, end_ns: int) -> None:
 
 class BookStore:
     def __init__(self, root: Path):
-        """打开时核对清单与每个文件的摘要，以及构建规则与当前代码一致。"""
+        """打开时核对清单与每个文件的摘要，以及构建规则与当前代码一致。之后每次读盘再核对一次。"""
         self.root = Path(root)
         try:
             self.manifest = json.loads((self.root / "manifest.json").read_text())
@@ -280,7 +281,7 @@ class BookStore:
     def table(self, name: str) -> Iterator[dict]:
         """逐行读出一张表，供审计。"""
         for part in sorted(f for f in self.manifest["files"] if f.startswith(f"{name}/")):
-            yield from pq.read_table(self.root / part, schema=SCHEMAS[name]).to_pylist()
+            yield from self._part(part, name)
 
     # ---- 内部 ----
 
@@ -313,7 +314,17 @@ class BookStore:
 
     def _read(self, table: str, column: str, value: str) -> list[dict]:
         parts = [p for p in self.manifest[f"{column}s"].get(value, []) if p.startswith(f"{table}/")]
-        return [r for p in parts for r in pq.read_table(self.root / p / "part-0.parquet", schema=SCHEMAS[table], filters=[(column, "=", value)]).to_pylist()]
+        return [r for p in parts for r in self._part(f"{p}/part-0.parquet", table, [(column, "=", value)])]
+
+    def _part(self, name: str, table: str, filters=None) -> list[dict]:
+        """读入整个文件，核对摘要后就从这一份字节解析。打开时核对过，不能证明之后读到的还是那一份。"""
+        try:
+            data = (self.root / name).read_bytes()
+        except OSError as e:
+            raise StoreInvalid(f"{name} 在打开之后不可读：{type(e).__name__}") from None
+        if hashlib.sha256(data).hexdigest() != self.manifest["files"][name]:
+            raise StoreInvalid(f"{name} 在打开之后变了，与清单不符")
+        return pq.read_table(pa.BufferReader(data), schema=SCHEMAS[table], filters=filters).to_pylist()
 
     def _lanes(self, market: str) -> list[_LaneBook]:
         if market not in self._books:
