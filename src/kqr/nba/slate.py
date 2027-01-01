@@ -84,6 +84,11 @@ def external_rows(slate: Mapping) -> dict | None:
     }  # fmt: skip
 
 
+def uses_table(slate: Mapping) -> bool:
+    """快照里有没有出自外部概率表的内容，只留下引用或拒绝原因的也算。"""
+    return any("external_rows" in r or "external" in r.get("forecasts", {}) for r in slate["games"])
+
+
 def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, str]]:
     """还原某一概率来源的候选。内容与摘要不符即拒绝。没有该来源概率的场次列入不可用，不以别的来源代替。"""
     if slate.get("schema") != SCHEMA or digest({k: v for k, v in slate.items() if k != "sha256"}) != slate.get("sha256"):

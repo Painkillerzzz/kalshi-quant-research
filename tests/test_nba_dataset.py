@@ -6,6 +6,7 @@ from datetime import date, time
 
 import pytest
 
+from kqr.data import store, view
 from kqr.data.manifest import USES, License
 from kqr.data.store import Dataset, write
 from kqr.data.view import build, build_slice
@@ -262,21 +263,39 @@ def test_准许留存而禁止训练_可写可用而不能训练(tmp_path, monke
     assert main(["build", *AT, *args, "--out", str(tmp_path / "s.json")]) == 3 and (tmp_path / "s.json").exists()  # 生产登记里没有合成指纹，写出而无场可入样
 
 
-@pytest.mark.parametrize("after", [1, 2, 3, 99])
-def test_生成途中撤回留存许可_整份不落盘(tmp_path, monkeypatch, after):
-    """第 after 份切片取出时撤回；99 即最后一份写完之后、改名之前。"""
-    args, f, _ = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed")
-    real = build
+def _revoke_after(monkeypatch, target, f):
+    """target 每次做完即撤回留存许可。"""
+    owner, name = target
+    real = getattr(owner, name)
 
-    def revoking(*a):
-        for n, x in enumerate(real(*a), 1):
-            if n == after:
-                register(f, local_use="allowed", store="denied")
-            yield x
+    def done(*a, **kw):
+        out = real(*a, **kw)
         register(f, local_use="allowed", store="denied")
+        return out
 
-    monkeypatch.setattr("kqr.data.view.build", revoking)
-    assert main(["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]) == 1 and {p.name for p in tmp_path.iterdir()} == {f.name}
+    monkeypatch.setattr(owner, name, done)
+
+
+STAGES = {"切片途中": (view, "build_slice"), "尾批刷盘": (store._Parts, "close"), "文件散列": (store, "_sha"), "清单完成": (store, "_save"), "共享层改名后": (store, "publish")}
+
+
+@pytest.mark.parametrize("stage, empty", [(x, e) for x in STAGES for e in (False, True) if not (e and x == "切片途中")])
+def test_写出的任一步之后撤回留存许可_正式与暂存都不留(tmp_path, monkeypatch, stage, empty):
+    args, f, _ = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed")
+    if empty:
+        monkeypatch.setattr("kqr.nba.__main__.APPROVALS", ())
+    command = ["dataset", "--task", "game", *SPAN, *args]
+    assert main([*command, "--out", str(tmp_path / "before")]) == (3 if empty else 0)
+    _revoke_after(monkeypatch, STAGES[stage], f)
+    assert main([*command, "--out", str(tmp_path / "out")]) == 1 and {p.name for p in tmp_path.iterdir()} == {f.name, "before"}
+
+
+def test_登记重复键在打开留存之前拒绝(tmp_path, monkeypatch):
+    args, f, opened = retained(tmp_path, monkeypatch, local_use="allowed", store="allowed")
+    good = f.read_text(encoding="utf-8")
+    for bad in (good.replace('"store": "allowed"', '"store": "denied", "store": "allowed"', 1), good[:-1] + ', "past": {}}', '{"past": {}, ' + good[1:]):
+        f.write_text(bad, encoding="utf-8")
+        assert main(["dataset", "--task", "game", *SPAN, *args, "--out", str(tmp_path / "out")]) == 1 and not opened
 
 
 def known(pages):

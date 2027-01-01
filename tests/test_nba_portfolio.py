@@ -12,10 +12,11 @@ from kqr.ledger.types import Fill, Intent, MarketRef, OrderClosed
 from kqr.nba import scenario as s
 from kqr.nba.__main__ import main
 from kqr.nba.combine import ALLOCATORS, Candidate, Holding, Leg, plan
+from kqr.nba.dataset import KINDS
 from kqr.nba.fixtures import EntryPolicy, Game, NbaCatalog
 from kqr.nba.forecasts import COLUMNS, ForecastTable, GameForecast, WinProbability, both_sides
 from kqr.nba.report import comparison, replayed
-from kqr.nba.slate import build, candidates
+from kqr.nba.slate import build, candidates, uses_table
 from kqr.nba.strategy import NbaSource, PortfolioAccount, PortfolioStrategy, Snapshot, risk_config, scopes
 from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, RULE, T0, URL, Pages, event, iso, market, milestone, pair_markets
 from kqr.replay.api import Clock, Kind, LatencyModel, Report
@@ -124,6 +125,13 @@ def test_之后的行情与赛果不影响此前的计划(go):
     assert a.strategy.plans[:1] == b.strategy.plans[:1]
 
 
+def lic(tmp_path, kinds=(*KINDS, "forecast"), **states):
+    """快照与概率表不是内置场景时须给的许可登记。"""
+    f = tmp_path / "licenses.json"
+    f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", **states, "basis": "合成数据"} for k in kinds}), encoding="utf-8")
+    return ["--licenses", str(f)]
+
+
 def rows(seen=s.START - HOUR, ref="receipt", flip=1):
     """每场两队各一行，证据不同。"""
     out = []
@@ -160,9 +168,9 @@ def test_命令_探索概率只做归一化研究(tmp_path):
     f, c = tmp_path / "p.csv", tmp_path / "c.json"
     f.write_text(rows(ref=""))
     for n, flag in enumerate(([], ["--exploratory-forecasts"])):
-        assert main(["build", "--synthetic", "--forecasts", str(f), *flag, "--out", str(tmp_path / f"s{n}.json")]) == 0
+        assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(f), *flag, "--out", str(tmp_path / f"s{n}.json")]) == 0
     c.write_text(json.dumps(CONFIG))
-    run = lambda n, out: main(["evaluate", "--slate", str(tmp_path / f"s{n}.json"), "--config", str(c), "--out", str(tmp_path / out)])  # noqa: E731
+    run = lambda n, out: main(["evaluate", *lic(tmp_path), "--slate", str(tmp_path / f"s{n}.json"), "--config", str(c), "--out", str(tmp_path / out)])  # noqa: E731
     assert run(0, "r0.json") == 3 and run(1, "r1.json") == 0
     assert json.loads((tmp_path / "r1.json").read_text())["exploratory"] is True
     c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(s.CONFIG)}))
@@ -206,7 +214,7 @@ def test_命令_快照摘要一致但买法或概率对不上也拒绝_不写报
     for n, budget in enumerate((s.CONFIG.budget_e6, None)):
         c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
         out = tmp_path / f"r{n}.json"
-        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", "market_mid", "--out", str(out)]) == (1 if damage else 0)
+        assert main(["evaluate", *lic(tmp_path), "--slate", str(built), "--config", str(c), "--source", "market_mid", "--out", str(out)]) == (1 if damage else 0)
         assert out.exists() == (not damage)
 
 
@@ -237,7 +245,7 @@ def test_命令_快照摘要一致但概率晚于决策时刻也拒绝_不写报
     """只改一场，其余照旧。"""
     table, built, c = tmp_path / "p.csv", tmp_path / "s.json", tmp_path / "c.json"
     table.write_text(rows())
-    assert main(["build", "--synthetic", "--forecasts", str(table), "--out", str(built)]) == 0
+    assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(table), "--out", str(built)]) == 0
     slate = json.loads(built.read_text())
     damage([g for g in slate["games"] if source in g.get("forecasts", {})][which]["forecasts"][source], slate["at_ns"])
     slate["sha256"] = digest({k: v for k, v in slate.items() if k != "sha256"})
@@ -245,7 +253,7 @@ def test_命令_快照摘要一致但概率晚于决策时刻也拒绝_不写报
     for n, budget in enumerate((s.CONFIG.budget_e6, 0, None)):
         c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
         out = tmp_path / f"r{n}.json"
-        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", source, "--out", str(out)]) == code and out.exists() == (not code)
+        assert main(["evaluate", *lic(tmp_path), "--slate", str(built), "--config", str(c), "--source", source, "--out", str(out)]) == code and out.exists() == (not code)
 
 
 UNPROVEN = {  # 改法 → 不带预算时的返回码；带预算（含零）一律为 1
@@ -270,7 +278,7 @@ def test_命令_快照里首次可用没有证明或标记不符_不得带预算
     """只改一场，第一场或最后一场；命令行同时评估三种分配。"""
     table, built, c = tmp_path / "p.csv", tmp_path / "s.json", tmp_path / "c.json"
     table.write_text(rows())
-    assert main(["build", "--synthetic", "--forecasts", str(table), "--out", str(built)]) == 0
+    assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(table), "--out", str(built)]) == 0
     slate = json.loads(built.read_text())
     games = [g for g in slate["games"] if "external" in g.get("forecasts", {})]
     assert len(games) > 1 and all(g["forecasts"]["external"]["available_refs"] and g["forecasts"]["external"]["exploratory"] is False for g in games)
@@ -280,7 +288,7 @@ def test_命令_快照里首次可用没有证明或标记不符_不得带预算
     for n, (budget, code) in enumerate(((s.CONFIG.budget_e6, 1), (0, 1), (None, free))):
         c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
         out = tmp_path / f"r{n}.json"
-        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--out", str(out)]) == code and out.exists() == (not code)
+        assert main(["evaluate", *lic(tmp_path), "--slate", str(built), "--config", str(c), "--out", str(out)]) == code and out.exists() == (not code)
         assert code or json.loads(out.read_text())["exploratory"] is True
 
 
@@ -297,8 +305,8 @@ def test_命令_报告分列原始行_无证排除_选用与冲突(tmp_path):
     got = {}
     for name, flag in (("plain", []), ("explore", ["--exploratory-forecasts"])):
         built, out = tmp_path / f"{name}.json", tmp_path / f"{name}-r.json"
-        assert main(["build", "--synthetic", "--forecasts", str(table), *flag, "--out", str(built)]) == 0
-        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--out", str(out)]) == 0
+        assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(table), *flag, "--out", str(built)]) == 0
+        assert main(["evaluate", *lic(tmp_path), "--slate", str(built), "--config", str(c), "--out", str(out)]) == 0
         got[name] = json.loads(out.read_text())["external_rows"]
         assert candidates(json.loads(built.read_text()), "external")[1] == {C: "forecast_conflict"}
     base = {"games": 3, "rows": 6, "rows_without_proof": 1, "games_in_conflict": 1}
@@ -676,7 +684,7 @@ def test_条款失效贯通快照与评估(tmp_path, flip):
         found, excluded = candidates(json.loads(json.dumps(made)), "external")
         a, out = tmp_path / f"s{n}.json", tmp_path / f"r{n}.json"
         a.write_text(json.dumps(made))
-        assert main(["evaluate", "--slate", str(a), "--config", str(c), "--out", str(out)]) == (0 if ok else 3)
+        assert main(["evaluate", *lic(tmp_path), "--slate", str(a), "--config", str(c), "--out", str(out)]) == (0 if ok else 3)
         orders = [o for x in json.loads(out.read_text())["allocators"].values() for o in x["orders"]]
         if ok:
             assert found and orders
@@ -724,7 +732,7 @@ def test_命令_配置里的精度步长现金不合法_退出一且不写报告
     good = {"combine": vars(s.CONFIG) | {"budget_e6": budget}, "step_e2": 100, "precision_e6": 100, "cash_e6": {"3": 10**9}}
     a, c, out = tmp_path / "s.json", tmp_path / "c.json", tmp_path / "r.json"
     a.write_text(json.dumps(slate()))
-    evaluate = ["evaluate", "--slate", str(a), "--config", str(c), "--out", str(out)]
+    evaluate = ["evaluate", *lic(tmp_path), "--slate", str(a), "--config", str(c), "--out", str(out)]
     key = text.split('"')[1]
     c.write_text("{" + ", ".join([f'"{k}": {json.dumps(v)}' for k, v in good.items() if k != key] + [text]) + "}")
     assert main(evaluate) == 1 and not out.exists() and "输入不合法：ValueError" in capsys.readouterr().err
@@ -737,3 +745,74 @@ def test_命令_合成场景三种分配并列(tmp_path):
     r = json.loads((tmp_path / "r.json").read_text())
     assert r["comparison"]["flat"]["spent_e6"] == 0 < r["comparison"]["risk_limited"]["spent_e6"] < r["comparison"]["equal"]["spent_e6"]
     assert len({x["inputs_sha256"] for x in r["allocators"].values()}) == 1
+
+
+DENIED = {"只准使用": {"store": "unknown"}, "禁止留存": {"store": "denied"}, "只准留存": {"local_use": "denied"}, "未知": {"local_use": "unknown", "store": "unknown"}}
+
+
+@pytest.mark.parametrize("flag", [[], ["--exploratory-forecasts"]], ids=["平时", "探索"])
+def test_命令_外部概率表没有许可时不打开_内置页也一样(tmp_path, monkeypatch, flag):
+    opened, table, out = [], tmp_path / "p.csv", tmp_path / "s.json"
+    table.write_text(rows())
+    monkeypatch.setattr("kqr.nba.__main__.ForecastTable", lambda *a, **k: opened.append(a) or ForecastTable(*a, **k))
+    build_ = ["build", "--synthetic", "--forecasts", str(table), *flag, "--out", str(out)]
+    for args in ([], lic(tmp_path, KINDS)):
+        assert main([*build_, *args]) == 1 and not opened and not out.exists()
+    for states in DENIED.values():
+        assert main([*build_, *lic(tmp_path, **states)]) == 1 and not opened and not out.exists()
+    assert main([*build_, *lic(tmp_path, ("forecast",))]) == 0 and len(opened) == 1 and uses_table(json.loads(out.read_text()))
+
+
+def test_命令_评估按快照所含来源核对许可_撤回后不沿用(tmp_path):
+    table, c = tmp_path / "p.csv", tmp_path / "c.json"
+    table.write_text(rows())
+    c.write_text(json.dumps(CONFIG))
+    a, plain = tmp_path / "s.json", tmp_path / "plain.json"
+    assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(table), "--out", str(a)]) == 0
+    made = json.loads(a.read_text())
+    for g in made["games"]:
+        g.get("forecasts", {}).pop("external", None), g.pop("external_rows", None)
+    made["sha256"] = digest({k: v for k, v in made.items() if k != "sha256"})
+    plain.write_text(json.dumps(made))  # 自称合成、不含概率表，但不是内置场景的原样快照
+    run = lambda x, n, *args: main(["evaluate", "--slate", str(x), "--config", str(c), "--source", "market_mid", *args, "--out", str(tmp_path / n)])  # noqa: E731
+    assert run(a, "r0") == run(plain, "r0") == 1
+    for states in DENIED.values():
+        assert run(a, "r0", *lic(tmp_path, **states)) == 1
+    assert run(a, "r0", *lic(tmp_path, KINDS)) == 1 and not (tmp_path / "r0").exists()  # 只用市场中价，快照里仍含概率表
+    assert run(plain, "r1", *lic(tmp_path, KINDS)) == 0 and run(a, "r2", *lic(tmp_path)) == 0
+
+
+@pytest.mark.parametrize("command", ["build", "evaluate"])
+@pytest.mark.parametrize("fault", ["撤回", "写失败", "别处先写成"])
+def test_命令_发布前撤回或写失败不留文件_也不覆盖别处写成的(tmp_path, monkeypatch, command, fault):
+    table, c, a, out = (tmp_path / n for n in ("p.csv", "c.json", "s.json", "out.json"))
+    table.write_text(rows())
+    c.write_text(json.dumps(CONFIG))
+    assert main(["build", "--synthetic", *lic(tmp_path), "--forecasts", str(table), "--out", str(a)]) == 0
+    args = {"build": ["build", "--synthetic", "--forecasts", str(table)], "evaluate": ["evaluate", "--slate", str(a), "--config", str(c)]}[command]
+    before = {p.name for p in tmp_path.iterdir()}
+
+    def hit(fd):
+        if fault == "撤回":
+            lic(tmp_path, store="denied")
+        elif fault == "写失败":
+            raise OSError("磁盘")
+        else:
+            out.write_text("别处")
+
+    monkeypatch.setattr("kqr.nba.__main__.sync", hit)
+    assert main([*args, *lic(tmp_path), "--out", str(out)]) == 1
+    assert {p.name for p in tmp_path.iterdir()} == before | ({"out.json"} if fault == "别处先写成" else set()) and (fault != "别处先写成" or out.read_text() == "别处")
+
+
+def test_命令_登记里有重复键即拒绝_不打开概率表(tmp_path, monkeypatch):
+    opened, table, out = [], tmp_path / "p.csv", tmp_path / "s.json"
+    table.write_text(rows())
+    monkeypatch.setattr("kqr.nba.__main__.ForecastTable", lambda *a, **k: opened.append(a) or ForecastTable(*a, **k))
+    args = lic(tmp_path, ("forecast",))
+    yes, no = '{"local_use": "allowed", "store": "allowed", "basis": "合成数据"}', '{"local_use": "denied", "store": "denied"}'
+    for text in (f'{{"forecast": {no}, "forecast": {yes}}}', f'{{"forecast": {yes}, "forecast": {no}}}', f'{{"forecast": {yes[:-1]}, "store": "denied"}}}}', f'{{"forecast": {{"store": "denied", {yes[1:]}}}'):
+        (tmp_path / "licenses.json").write_text(text, encoding="utf-8")
+        assert main(["build", "--synthetic", *args, "--forecasts", str(table), "--out", str(out)]) == 1 and not opened and not out.exists()
+    (tmp_path / "licenses.json").write_text(f'{{"forecast": {yes}}}', encoding="utf-8")
+    assert main(["build", "--synthetic", *args, "--forecasts", str(table), "--out", str(out)]) == 0

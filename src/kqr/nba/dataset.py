@@ -192,18 +192,17 @@ def relevant(rows: Iterable[dict]) -> list[dict]:
     return [r for r in rows if r["kind"] in RECORD_KINDS]
 
 
-def permit(licenses: Mapping[str, License], *uses: str) -> None:
+def permit(licenses: Mapping[str, License], *uses: str, kinds: tuple[str, ...] = KINDS) -> None:
     """读取留存与写出派生内容之前各核一次。各用途分别登记，没有登记的按未知，即不准许。"""
-    if bad := {k: no for k in KINDS if (no := [u for u in uses if not licenses.get(k, License()).allows(u)])}:
+    if bad := {k: no for k in kinds if (no := [u for u in uses if not licenses.get(k, License()).allows(u)])}:
         raise PermissionError(f"来源未获准许: {bad}")
 
 
 def guarded[T](items: Iterable[T], check: Callable[[], None]) -> Iterator[T]:
-    """写盘途中逐份再核对，写完改名之前再核一次：其间撤回的，整份不落盘。"""
+    """写盘途中逐份再核对，早些发现撤回。最后一次核对在改名之前，由写出的一方做。"""
     for x in items:
         check()
         yield x
-    check()
 
 
 def _problem(fact: Fact) -> str | None:
