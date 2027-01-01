@@ -1,7 +1,7 @@
 """合约目录接到撮合与策略两侧：变更何时在交易所一侧生效、两端各跑一遍、无从证明的时段降级。全部为合成数据。"""
 
+import json
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 import test_replay_full_chain as chain
@@ -12,7 +12,6 @@ from test_replay_book_chain import quiet_until, recorded_for
 from test_replay_chain import CASH, LedgerAccount, cash
 from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog
 
-from kqr.catalog.types import ContractChange
 from kqr.replay.api import Kind, LatencyModel, TiePolicy
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events
@@ -20,7 +19,8 @@ from kqr.sim.contracts import Edge, ExchangeRules, VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
-OLD, NEW = at_utc("15:00:00"), at_utc("14:50:00")
+OLD, NEW, U13 = at_utc("15:00:00"), at_utc("14:50:00"), at_utc("13:00:00")
+SEEN = U13 + S  # 目录页只精确到秒，此后才确定来源给出过首个取值
 
 
 def built(tape, edge=Edge.LATE):
@@ -31,79 +31,89 @@ def closes(rules, *at):
     return [r.close_ns if (r := rules.rules(BTC, t)) else None for t in at]
 
 
-@pytest.mark.parametrize("edge, at", [(Edge.LATE, T0 + 100 * S + MS), (Edge.EARLY, at_utc("13:00:00") + 1)])
+def grades(rules, *at):
+    return [rules.graded(lambda *_: Grade.C)(BTC, t) for t in at]
+
+
+def move(t, at, close, **kw):
+    return t.frame(at, "close_date_updated", close_ts=at_utc(close) // S, **kw)
+
+
+@pytest.mark.parametrize("edge, at", [(Edge.LATE, T0 + 100 * S + MS), (Edge.EARLY, T0 + 1)])
 def test_提前收盘自区间的上界或下界起生效_不看收到时刻(edge, at):
     t = Tape()
     t.markets(0, closing("15:00:00", "13:00:00"))
-    ref = t.frame(200, "close_date_updated", sent=100, close_ts=NEW // S)
+    t.markets(1, closing("15:00:00", "14:00:00"))
+    ref = move(t, 200, "14:50:00", sent=100)
     r = built(t, edge)
-    assert closes(r, 0, at - 1, at, OLD) == [OLD, OLD, NEW, NEW]
-    first, change = r.events()
+    assert closes(r, SEEN - 1, SEEN, at - 1, at, OLD) == [None, OLD, OLD, NEW, NEW]
+    high = T0 + 100 * S + MS  # 不论取哪一端，区间内一律降级
+    assert grades(r, SEEN - 1, SEEN, T0, T0 + 1, high - 1, high) == [Grade.UNUSABLE, Grade.C, Grade.C, Grade.B, Grade.B, Grade.C]
+    change = r.events()[-1]
     assert (change.kind, change.entity, change.stream, change.exchange_at_ns, change.available_at_ns, change.evidence_id) == (Kind.MARKET_RULES, (ENV, BTC), f"rules:{BTC}", at, T0 + 200 * S, ref)
-    assert change.payload["rules"]["close_ns"] == NEW and change.payload["edge"] == str(edge) and first.payload["rules"]["close_ns"] == OLD
-    low, high = at_utc("13:00:00"), T0 + 100 * S + MS  # 两端一致：区间内一律降级，不因取哪一端而不同
-    assert [r.doubtful(BTC, x) for x in (low, low + 1, high - 1, high)] == [False, True, True, False]
-    assert r.rules("other", 0) is None and ExchangeRules(table(t.rows), ENV, ["other"], edge).events() == []
+    assert change.payload == {"field": "close_time_ns", "value": NEW, "reason": None, "after_ns": T0, "by_ns": T0 + 100 * S, "precision_ns": MS, "edge": str(edge)}
+    assert [e.payload["field"] for e in r.events()[:-1]] == ["close_time_ns", "open_time_ns", "price_ranges"]
 
 
-def test_没有来源时刻的变更自收到起用_其间降级直到下一版有据():
+def test_原等级更低时不抬高_没有记录的市场不可交易():
     t = Tape()
     t.markets(0, closing("15:00:00", "13:00:00"))
-    c = table(t.rows).history(ENV, BTC)[0]
-    moved = lambda ns: replace(c.contract, definition=replace(c.contract.definition, close_time_ns=ns))  # noqa: E731
-    line = [c, ContractChange(moved(NEW), None, None, "market", None, None, None, T0 + 10 * S, "x"),
-            ContractChange(moved(OLD), None, None, "market", T0 + 20 * S, S, None, T0 + 25 * S, "y")]  # fmt: skip
-    r = ExchangeRules(SimpleNamespace(history=lambda *_: line), ENV, [BTC], Edge.LATE)
-    began, known, proven = at_utc("13:00:00"), T0 + 10 * S, T0 + 21 * S
-    assert closes(r, known - 1, known, proven - 1, proven) == [OLD, NEW, NEW, OLD]
-    assert [r.doubtful(BTC, x) for x in (began - 1, began, known, proven - 1, proven)] == [False, True, True, True, False]
-    graded = r.graded(lambda *_: Grade.C)
-    assert (graded(BTC, known), graded(BTC, proven), r.graded(lambda *_: Grade.A)(BTC, known)) == (Grade.B, Grade.C, Grade.A)
-    never = ExchangeRules(SimpleNamespace(history=lambda *_: line[:2]), ENV, [BTC], Edge.LATE)
-    assert never.doubtful(BTC, 10 * OLD)
+    r = ExchangeRules(table(t.rows), ENV, [BTC, "other"], Edge.LATE)
+    assert r.graded(lambda *_: Grade.A)(BTC, T0) is Grade.A
+    assert r.rules("other", T0) is None and r.graded(lambda *_: Grade.C)("other", T0) is Grade.UNUSABLE
+    assert {e.entity for e in r.events()} == {(ENV, BTC)}
 
 
-def test_争议期间沿用旧规则但降级_新目录页之后恢复():
+def test_各字段按自己的时刻改变_与收到次序无关():
+    """价格网格 40 秒改、收盘 30 秒改，倒序收到。"""
     t = Tape()
     t.markets(0, closing("15:00:00", "13:00:00"))
-    t.frame(100, "close_date_updated", close_ts=NEW // S)
-    t.frame(110, "close_date_updated", close_ts=at_utc("14:40:00") // S)  # 同一帧键，内容不同
+    t.frame(50, "price_level_structure_updated", sent=40, price_ranges=[{"start": "0.0000", "end": "1.0000", "step": "0.0100"}])
+    move(t, 60, "14:50:00", sent=30, seq=2)
+    r = built(t)
+    early, late = T0 + 30 * S + MS, T0 + 40 * S + MS
+    assert closes(r, early - 1, early, late) == [OLD, NEW, NEW]
+    assert [len(r.rules(BTC, x).grid.ranges) for x in (early, late - 1, late)] == [2, 2, 1]
+    assert grades(r, early - 1, late - 1, late) == [Grade.B, Grade.B, Grade.C]
+    out = r.events()
+    assert [e.source_seq for e in out] == list(range(5)) and [e.exchange_at_ns for e in out] == sorted(e.exchange_at_ns for e in out)
+
+
+@pytest.mark.parametrize("edge", Edge)
+def test_来源矛盾时不沿用旧值_按不可交易处理直到下一段有据(edge):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    move(t, 100, "14:50:00")
+    move(t, 110, "14:40:00")  # 同一帧键，内容不同，双方作废
     t.markets(300, closing("15:00:00", "14:04:00"))
-    r = built(t)
-    changed = T0 + 100 * S + MS
-    assert closes(r, changed - 1, changed, at_utc("14:04:01")) == [OLD, NEW, OLD]
-    assert [r.doubtful(BTC, x) for x in (at_utc("13:00:00"), changed - 1, changed, at_utc("14:04:00"), at_utc("14:04:01"))] == [False, True, True, True, False]
+    t.markets(301, closing("15:00:00", "14:05:00"))
+    r = built(t, edge)
+    bad = [c for c in table(t.rows).history(ENV, BTC) if c.reason == "conflict" and c.field == "close_time_ns"]
+    assert len(bad) == 1
+    began, again = (bad[0].after_ns + 1 if bad[0].after_ns is not None else U13), at_utc("14:04:01")
+    assert closes(r, T0 + 100 * S + MS, again - 1, again) == [None, None, OLD]
+    assert grades(r, max(began, SEEN), T0 + 100 * S + MS, again - 1, again) == [Grade.UNUSABLE] * 3 + [Grade.C]
 
 
-def test_本方证据后到时按市场字段的来源时刻取用_只变条款或行权价不算规则改变():
-    t = Tape(reference=False)
+def test_出现过没有来源时刻的取值时整个市场不可用():
+    t = Tape()
     t.markets(0, closing("15:00:00", "13:00:00"))
-    t.reference(10)
-    t.frame(50, "metadata_updated", floor_strike=60007.0, strike_type="greater_or_equal")
-    t.terms(60, "b" * 64)
+    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": BTC, "event_type": "close_date_updated", "close_ts": NEW // S}})
+    t.add(10, "ws_frame", raw=raw, raw_sha256="x", connection_instance_id="c1")
+    t.markets(20, closing("15:00:00", "14:05:00"))
     r = built(t)
-    (only,) = r.events()
-    assert only.exchange_at_ns == at_utc("13:00:00") and closes(r, 0, 10 * OLD) == [OLD, OLD] and not r.doubtful(BTC, OLD)
+    assert closes(r, SEEN, T0 + 10 * S, OLD) == [None] * 3 and set(grades(r, SEEN, T0 + 10 * S, OLD)) == {Grade.UNUSABLE}
+    assert "undated" in {e.payload["reason"] for e in r.events()}
 
 
-def test_市场字段不合约定时按不可交易处理():
+def test_读不出的取值按不可交易处理():
     t = Tape()
     t.markets(0, closing("15:00:00", "14:00:00"))
     t.markets(30, {**closing("15:00:00", "14:00:29"), "price_ranges": None})
     t.markets(40, closing("15:00:00", "14:00:39"))
-    assert closes(built(t), T0 + 29 * S, T0 + 30 * S, T0 + 40 * S) == [OLD, None, OLD]
-
-
-def test_迟到的消息描述更早的变更时以合并后的内容为准_其间降级():
-    t = Tape()
-    t.markets(0, closing("15:00:00", "13:00:00"))
-    t.frame(50, "price_level_structure_updated", sent=40, price_ranges=[{"start": "0.0000", "end": "1.0000", "step": "0.0100"}])
-    t.frame(60, "close_date_updated", sent=30, seq=2, close_ts=NEW // S)
     r = built(t)
-    early, late = T0 + 30 * S + MS, T0 + 40 * S + MS
-    assert closes(r, early - 1, early, late) == [OLD, NEW, NEW] and r.rules(BTC, late).grid.ranges == ((0, 10_000, 100),)
-    assert [r.doubtful(BTC, x) for x in (at_utc("13:00:00") - 1, early - 1, early, late, late + 1)] == [False, True, True, True, False]  # 迟到的消息没有下界
-    assert [e.source_seq for e in r.events()] == [0, 1]
+    assert closes(r, T0 + 30 * S - 1, T0 + 30 * S, T0 + 40 * S) == [OLD, None, OLD]
+    assert grades(r, T0 + S, T0 + 30 * S, T0 + 40 * S) == [Grade.B, Grade.UNUSABLE, Grade.C]
 
 
 # 接进回放

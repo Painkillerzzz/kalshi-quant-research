@@ -1,6 +1,6 @@
 """合约目录接到回放的两侧。策略一侧按本方收到时刻查询；交易所一侧按来源时刻确定规则何时改变，含事后信息，不得交给策略。
 
-目录只能把一次变更夹在一个区间里：下界为来源最近一次仍给出旧内容的时刻，上界为来源时刻。所以两端各跑一遍，结论不同则报告区间。
+目录只能把一次变更夹在一个区间里：来源最近一次仍给出旧值，到来源最早给出新值。所以两端各跑一遍，结论不同则报告区间。
 """
 
 from bisect import bisect_right
@@ -8,11 +8,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from kqr.catalog.types import Contract, ContractChange, ContractQuery
+from kqr.catalog.contracts import COUNT_STEP_E2, ContractTable
+from kqr.catalog.types import ContractQuery, RuleChange
 from kqr.replay.api import Entity, Event, Kind, Tier
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules
+
+FIELDS = ("close_time_ns", "open_time_ns", "price_ranges")
 
 
 class VisibleContracts:
@@ -34,93 +37,88 @@ class Edge(StrEnum):
 
 
 @dataclass(frozen=True)
-class _Version:
-    at_ns: int  # 自此生效
-    rules: MarketRules | None  # 市场字段不合约定时为空，按不可交易处理
-    change: ContractChange
+class _Span:
+    start_ns: int  # 自此生效，到下一段为止
+    change: RuleChange
 
-
-def market_rules(contract: Contract) -> MarketRules:
-    d = contract.definition
-    return MarketRules(PriceGrid(tuple((r.start_e4, r.end_e4, r.step_e4) for r in d.price_ranges)), d.count_step_e2, d.open_time_ns, d.close_time_ns)
+    @property
+    def value(self) -> object | None:
+        return None if self.change.reason else self.change.value
 
 
 class ExchangeRules:
     """各市场的规则随时间的变化。`rules` 与 `graded(...)` 交给 SimVenue，`events()` 并入回放事件，三者须出自同一个对象。
 
-    首版自始有效：在此之前没有任何记录。变更区间内两端结论可能不同，单跑一端不能当作确定，所以区间内证据等级至多为 B，只支持成交与损益区间。
-    只有上界的，区间自上一版起算；没有来源时刻的，自收到时起用，存疑到下一版有据为止。
+    | 情形 | 规则 | 证据等级 |
+    |---|---|---|
+    | 变更区间之内 | 按所取的一端 | 至多 B：两端结论可能不同，只支持成交与损益区间 |
+    | 首个取值之前、来源矛盾、读不出 | 无，按不可交易处理，不沿用旧值 | UNUSABLE |
+    | 任一字段出现过没有来源时刻的取值 | 该市场自始至终无规则 | UNUSABLE |
     """
 
-    def __init__(self, contracts: ContractQuery, environment: str, tickers: Iterable[str], edge: Edge):
+    def __init__(self, contracts: ContractTable, environment: str, tickers: Iterable[str], edge: Edge):
         self.environment, self.edge = environment, Edge(edge)
-        self._versions: dict[str, list[_Version]] = {}
-        self._doubts: dict[str, list[tuple[int, int | None]]] = {}  # 半开区间，终点为空表示直到最后
+        self._spans: dict[str, dict[str, list[_Span]]] = {}
+        self._between: dict[str, list[tuple[int, int]]] = {}  # 各次变更的半开区间
         for ticker in sorted(set(tickers)):
-            self._read(ticker, contracts.history(environment, ticker))
+            history = contracts.history(environment, ticker)
+            self._between[ticker] = []
+            self._spans[ticker] = {f: self._read([c for c in history if c.field == f], self._between[ticker]) for f in FIELDS}
 
-    def _read(self, ticker: str, history: Iterable[ContractChange]) -> None:
-        versions: list[_Version] = []
-        doubts: list[tuple[int, int | None]] = []
-        since = None  # 存疑时段的起点
-        for c in history:
-            if c.contract is None and (c.cause, c.reason) != ("market", "unsupported"):
-                if c.reason == "conflict" and versions and since is None:
-                    since = versions[-1].at_ns
-                continue  # 市场字段没有变，或本方尚不能判定：沿用已知规则
-            rules = market_rules(c.contract) if c.contract else None
-            if not versions:
-                since = c.known_at_ns if c.source_time_ns is None else None
-                versions.append(_Version(c.known_at_ns if since is not None else c.source_time_ns, rules, c))
-                continue
-            changed = rules != versions[-1].rules
-            if c.source_time_ns is None:
-                if changed:
-                    since = versions[-1].at_ns if since is None else since
-                    versions.append(_Version(max(c.known_at_ns, versions[-1].at_ns + 1), rules, c))
-                continue
-            high = c.source_time_ns + c.source_precision_ns
-            if since is not None:
-                doubts.append((since, high))
-                since = None
-            if not changed:
-                continue
-            if after := [v for v in versions[1:] if v.at_ns >= high]:
-                # 迟到的消息描述更早的变更，内容已含后来的各项；其间究竟哪些已生效不可知
-                doubts.append((high, after[-1].at_ns + 1))
-                versions = versions[: -len(after)]
-            low = versions[-1].at_ns if c.after_ns is None else c.after_ns + 1
-            doubts.append((low, high))
-            at = low if self.edge is Edge.EARLY and c.after_ns is not None else high
-            versions.append(_Version(max(at, versions[-1].at_ns + 1), rules, c))
-        if since is not None:
-            doubts.append((since, None))
-        if versions:
-            self._versions[ticker], self._doubts[ticker] = versions, doubts
+    def _read(self, line: list[RuleChange], between: list[tuple[int, int]]) -> list[_Span]:
+        if undated := [c for c in line if c.reason == "undated"]:
+            return [_Span(0, undated[0])]
+        spans: list[_Span] = []
+        for c in line:
+            old = spans[-1] if spans else None
+            if c.by_ns is None:  # 来源矛盾：从仍能证明旧值的最后时刻起就未知
+                start = c.after_ns + 1 if c.after_ns is not None else 0 if old is None else old.change.by_ns or old.start_ns
+                while spans and spans[-1].start_ns >= start:
+                    spans.pop()
+            else:
+                start = c.by_ns + c.precision_ns
+                if old is not None and old.value is not None:
+                    low = old.start_ns if c.after_ns is None else c.after_ns + 1
+                    between.append((low, start))
+                    if self.edge is Edge.EARLY:
+                        start = max(low, old.start_ns)
+            spans.append(_Span(start, c))
+        return spans
 
     def rules(self, ticker: str, at_ns: int) -> MarketRules | None:
-        versions = self._versions.get(ticker)
-        return versions[max(bisect_right(versions, at_ns, key=lambda v: v.at_ns), 1) - 1].rules if versions else None
+        values = [self._value(spans, at_ns) for spans in self._spans.get(ticker, {}).values()]
+        if not values or None in values:
+            return None
+        close_ns, open_ns, ranges = values
+        return MarketRules(PriceGrid(tuple((r.start_e4, r.end_e4, r.step_e4) for r in ranges)), COUNT_STEP_E2, open_ns, close_ns)
 
-    def doubtful(self, ticker: str, at_ns: int) -> bool:
-        """这一刻适用哪一版规则不能确定。与取哪一端无关。"""
-        return any(start <= at_ns and (end is None or at_ns < end) for start, end in self._doubts.get(ticker, ()))
+    @staticmethod
+    def _value(spans: list[_Span], at_ns: int) -> object | None:
+        n = bisect_right(spans, at_ns, key=lambda s: s.start_ns)
+        return spans[n - 1].value if n else None
 
     def graded(self, grade: Callable[[str, int], Grade]) -> Callable[[str, int], Grade]:
-        """在原有等级上，把规则存疑的时段降为至多 B。"""
-        return lambda ticker, at_ns: min(grade(ticker, at_ns), Grade.B) if self.doubtful(ticker, at_ns) else grade(ticker, at_ns)
+        """在原有等级上，按规则的证据降级，不抬高。"""
+
+        def lowered(ticker: str, at_ns: int) -> Grade:
+            if self.rules(ticker, at_ns) is None:
+                return Grade.UNUSABLE
+            between = any(low <= at_ns < high for low, high in self._between[ticker])
+            return min(grade(ticker, at_ns), Grade.B) if between else grade(ticker, at_ns)
+
+        return lowered
 
     def events(self) -> list[Event]:
-        """每一版规则一条 MARKET_RULES，含首版，使清单的事件摘要也约束撮合所用的规则。
+        """每个字段的每一段一条 MARKET_RULES，含首段，使清单的事件摘要也约束撮合所用的规则。
 
         事件时刻是所取的生效时刻，来源原有的两端写在内容里。它不能早于规则实际改变：先叫醒撮合，撮合查到的仍是旧规则，之后就不再核对。
         """
         out = []
-        for ticker, versions in self._versions.items():
-            for n, v in enumerate(versions):
-                c, r = v.change, v.rules
-                body = {"edge": str(self.edge), "source_time_ns": c.source_time_ns, "after_ns": c.after_ns, "reason": c.reason, "rules": None if r is None else {
-                    "price_ranges": r.grid.ranges, "count_step_e2": r.count_step_e2, "open_ns": r.open_ns, "close_ns": r.close_ns}}  # fmt: skip
-                out.append(Event(f"rules:{ticker}", n, Kind.MARKET_RULES, (self.environment, ticker), v.at_ns, 1, c.known_at_ns, Tier.V1, c.evidence_id, body))
+        for ticker, fields in self._spans.items():
+            spans = sorted((s for line in fields.values() for s in line), key=lambda s: s.start_ns)
+            for n, s in enumerate(spans):
+                c = s.change
+                value = [[r.start_e4, r.end_e4, r.step_e4] for r in s.value] if c.field == "price_ranges" and s.value else s.value
+                body = {"field": c.field, "value": value, "reason": c.reason, "after_ns": c.after_ns, "by_ns": c.by_ns, "precision_ns": c.precision_ns, "edge": str(self.edge)}
+                out.append(Event(f"rules:{ticker}", n, Kind.MARKET_RULES, (self.environment, ticker), s.start_ns, 1, c.known_at_ns, Tier.V1, c.evidence_id, body))
         return out
-
