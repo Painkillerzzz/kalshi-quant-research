@@ -11,6 +11,7 @@ from test_book import store  # noqa: F401 夹具
 from test_modules_demo import GRAPHS, demo
 from test_oms_ledger import CASH, Fixed
 from test_replay_account_chain import desk, end  # noqa: F401 夹具
+from test_replay_book_chain import quiet_until, recorded_for
 from test_replay_full_chain import ENV, MS, TICKER, BuyWhenDiscovered, books, catalog, lifecycle, rules_from, settlement_events  # noqa: F401 夹具
 
 from kqr.models.interface import Feature, MarketTerms, PredictionRequest
@@ -191,6 +192,34 @@ def test_重用意图标识由既有账户拦截并终止回放(books, desk):  #
     with pytest.raises(Conflict):
         run(books, greedy(400, lambda t: "i1"), account)
     assert len(list(account.oms.orders())) == 1
+
+
+class Asking:
+    """只问逐笔是否收全，不交易。"""
+
+    def __init__(self, params, seen):
+        self.spec = ModuleSpec("asking", "1", params, (Port("request", "features"),), "intents", capabilities=("visible_state",))
+        self._seen = seen
+
+    def run(self, inputs, ctx):
+        a = self._seen[ctx.clock.now_ns] = ctx.visible.trade_coverage(TICKER)
+        return Result.abstain("no_trade", evidence_ids=tuple(sorted({a.evidence_id, *a.related_evidence} - {None})))
+
+
+def test_模块经正式盘口库查询逐笔是否收全_与同一时刻直接查询相同(store, desk):  # noqa: F811
+    """压力情景的附加行情延迟照样扣除，模块问不到还没送到的证明。"""
+    trades = [lambda t, at=at, q=q: t.trade(at, f"t{q}", q, m=TICKER) for q, at in enumerate((0.5, 3.2, 6.5), 1)]
+    books, seen = store(recorded_for(TICKER, *trades, lambda t: quiet_until(t, 8, 2, TICKER))), {}
+    spec = GraphSpec("g", "1", ("event",), (GraphInput("request", "features"),), (NodeSpec("x", "asking", "1", {}, (Link("request", "input:request"),)),), "x", "strategy")
+    s = GraphStrategy(compile_graph(spec, registry(asking=lambda p: Asking(p, seen))), prepare, run_id="r", prepare_version="1", compute_budget_ns=MS, permissions=LOCAL)
+    run(books, s, desk(Fixed("0.07")), latency=replace(LATENCY, feed_stress_ns=700 * MS))
+    assert seen == {t: books.trade_coverage_as_of(TICKER, t - 700 * MS) for t in seen}
+    early, late = seen[7000 * MS], seen[8000 * MS]  # 6.5 秒收到的一笔，7 秒决策时因附加延迟还看不到
+    assert early.ok and late.ok and early.value.proved_ns < late.value.proved_ns == books.trade_coverage_as_of(TICKER, 7000 * MS).value.proved_ns
+    for o in s.outcomes:
+        a = seen[o.run.decision_time_ns]
+        assert o.trace[0]["reads"] == [[["trade_coverage", TICKER], a.evidence_id, a.reason]]
+        assert o.output.reason == "no_trade" and "visible:trades" in o.output.sources and {a.evidence_id, *a.related_evidence} - {None} == set(o.output.evidence_ids)
 
 
 @pytest.mark.parametrize("make", [NeverTrade, BuyWhenDiscovered])
