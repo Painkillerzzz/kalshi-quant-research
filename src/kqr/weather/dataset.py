@@ -411,14 +411,15 @@ def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
 
 
 def _settlement(s: Study, src: Sources, ticker: str, at: int) -> dict | None:
-    """一个市场届时所知的结算及证据。disputed 列出互相矛盾的各方证据。"""
+    """一个市场届时所知的结算及证据。evidence 与 available_at_ns 成对；disputed 列出其余各方证据及各自收到的时刻。"""
     y, d, r = (find(s.environment, ticker, at) for find in (src.settlements.known_at, src.settlements.disputed_at, src.settlements.refused_at))
-    row = {"ticker": ticker, "disputed": list(d.evidence_ids) if d else []}
+    sides = list(zip(d.evidence_ids, d.received_at_ns, strict=True)) if d else list(r.against) if r and not y else []
+    row = {"ticker": ticker, "disputed": [{"evidence": ref, "received_at_ns": t} for ref, t in sides]}
     if y:
         return {**row, "result": y.result, "final_value": y.final_value, "reason": y.reason, "evidence": y.evidence_id, "available_at_ns": y.available_at_ns}
     if r:
         return {**row, "result": None, "final_value": None, "reason": r.reason, "evidence": r.evidence_id, "available_at_ns": r.available_at_ns}
-    return {**row, "result": None, "final_value": None, "reason": "conflict", "evidence": d.evidence_ids[-1], "available_at_ns": d.available_at_ns} if d else None
+    return {**row, "result": None, "final_value": None, "reason": "conflict", "evidence": next(ref for ref, t in reversed(sides) if t == d.available_at_ns), "available_at_ns": d.available_at_ns} if d else None
 
 
 def _seen(src: Sources, x: Sample) -> tuple[list[str], list[str]]:

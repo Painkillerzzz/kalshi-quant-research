@@ -81,17 +81,23 @@ def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: I
 
 @dataclass(frozen=True)
 class WeatherPart:
-    """气象目录读出的各张表。建成后只读，可配不同的合约目录。"""
+    """气象目录读出的各张表。建成后只读，可配不同的合约目录，但只限读取范围相同的配置。"""
 
+    scope: tuple
     weather: WeatherFacts
     batches: dict[str, list[Batch]]
     texts: list[dict]
     inputs: list[dict]
 
 
+def scope(s: Study) -> tuple:
+    """配置中决定读哪些气象记录、怎样解读的部分：环境、最早的批次、截止、预报范围与站点。"""
+    first = min(climate_day(STATIONS[p.station], s.first_day)[0] for p in s.places) + min(s.decision_hours) * H - LOOKBACK
+    return s.environment, first, s.data_until_ns, gfs.horizon(s.capture.hours, s.capture.fields), tuple(sorted(p.station for p in s.places))
+
+
 def load_weather(weather_dir: Path, s: Study) -> WeatherPart:
-    inputs, days = [], [climate_day(STATIONS[p.station], s.first_day)[0] for p in s.places]
-    first, horizon = min(days) + min(s.decision_hours) * H - LOOKBACK, gfs.horizon(s.capture.hours, s.capture.fields)
+    inputs, (_, first, _, horizon, _) = [], scope(s)
     plans, rows = {}, []
     for r in _read(weather_dir, "weather", s, inputs):
         if r["kind"] == "batch_plan":
@@ -116,10 +122,12 @@ def load_weather(weather_dir: Path, s: Study) -> WeatherPart:
     keys = sorted({p.batch for p in plans.values() if p.batch[1:4] == ("noaa_gfs", "gfs_0p25", horizon)})
     spots = {p.station: SPOTS[p.station] for p in s.places}
     texts = [r for r in rows if r["kind"] in ("external_text", "schedule_event")]
-    return WeatherPart(WeatherFacts(rows, blob, spots, horizon=horizon), {k[4]: assess(batches[k], k) for k in keys}, texts, inputs)
+    return WeatherPart(scope(s), WeatherFacts(rows, blob, spots, horizon=horizon), {k[4]: assess(batches[k], k) for k in keys}, texts, inputs)
 
 
 def with_catalog(part: WeatherPart, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
+    if part.scope != scope(s):
+        raise InputRejected("气象数据按另一份读取范围读入，不能用于本配置")
     inputs = list(part.inputs)
     catalog = [r for i, d in enumerate(catalog_dirs) for r in _read(d, f"catalog-{i}", s, inputs) if _catalog(r)]
     return Sources(part.weather, ContractTable(catalog, approvals), SettlementTable(catalog), part.batches, _listed(catalog, s), part.texts, inputs)

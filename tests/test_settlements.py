@@ -481,6 +481,10 @@ def test_redelivering_an_event_frame_is_not_a_conflict_and_a_third_side_adds_its
     b = tape.determined(30, seq=7)
     c = tape.determined(31, seq=7, result="no", value="0.0000")
     assert dispute(tape, 30) == ((a, b), 30) and dispute(tape, 31) == ((a, b, c), 30)
+    redeliver(tape, 2, 35)
+    for t, want in ((30, [(a, 21), (b, 30)]), (40, [(a, 21), (b, 30), (c, 31)])):
+        d = SettlementTable(tape.rows).disputed_at("synthetic", "SYN-E-1", T0 + t * S)
+        assert [(ref, (at - T0) // S) for ref, at in zip(d.evidence_ids, d.received_at_ns, strict=True)] == want
 
 
 def test_a_collision_that_says_nothing_about_settlement_is_not_reported_as_one():
@@ -732,3 +736,78 @@ def test_a_result_already_known_keeps_its_own_record_when_a_later_one_is_unusabl
     tape.page(20)
     tape.page(40, result="scalar", settlement_value_dollars="0.333333", expiration_value="")
     assert known(tape, 40)[1] == "invalid" and refused(tape, 40) is None
+
+
+FINE = {"result": "scalar", "settlement_value_dollars": "0.333333", "expiration_value": ""}
+
+
+def against(tape, t):
+    r = SettlementTable(tape.rows).refused_at("synthetic", "SYN-E-1", T0 + t * S)
+    return [(ref, (at - T0) // S) for ref, at in r.against]
+
+
+@pytest.mark.parametrize("other", [OPEN, {}, {"result": "scalar", "settlement_value_dollars": "0.3333", "expiration_value": ""}], ids=["blank", "yes", "scalar"])
+@pytest.mark.parametrize("fine_first", [True, False])
+def test_two_pages_of_one_source_moment_leave_the_result_unusable(other, fine_first):
+    """来源时刻相同就分不清先后，按哪种顺序到达都不可用，双方证据都在；重送不改变首次得知的时刻，更晚 1 纳秒的页才解除。"""
+    tape = Tape()
+    steps = [lambda t: tape.page(t, updated=18, **FINE), lambda t: tape.page(t, updated=18, **other)]
+    first, second = (step(t) for step, t in zip(steps if fine_first else steps[::-1], (20, 30), strict=True))
+    (bad, at), side = ((first, 20), (second, 30)) if fine_first else ((second, 30), (first, 20))
+    if fine_first or other is OPEN:
+        assert refused(tape, 30) == ("value_finer_than_stored", bad, at) and against(tape, 30) == [side] and known(tape, 30) is None
+        assert fine_first or refused(tape, 29) is None
+        for step, t in zip(steps, (40, 41), strict=True):
+            step(t)
+        assert refused(tape, 50) == ("value_finer_than_stored", bad, at) and against(tape, 50) == [side]
+    else:
+        assert known(tape, 30)[1] == "invalid" and refused(tape, 30) is None  # 有过可用结果的，由 known_at 停用
+    for nudge, clears in (("17.999999999", False), ("18", False), ("18.000000001", True)):
+        later = Tape()
+        later.rows = list(tape.rows)
+        later.page(60, **OPEN)
+        row = json.loads(later.rows[-1]["raw"])
+        row["markets"][0]["updated_time"] = iso(0)[:-3] + nudge + "Z"
+        later.rows[-1]["raw"] = raw = json.dumps(row)
+        later.rows[-1]["raw_sha256"] = sha256(raw)
+        assert (refused(later, 60) is None) == (clears or not (fine_first or other is OPEN))
+        assert refused(later, 59) == refused(tape, 59)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_one_page_listing_a_market_twice_with_different_results_is_unusable(swap):
+    tape, twice = Tape(), []
+    for kw in (FINE, OPEN):
+        tape.page(20, updated=18, **kw)
+        twice += json.loads(tape.rows.pop()["raw"])["markets"]
+    tape._add(20, json.dumps({"markets": twice[::-1] if swap else twice, "cursor": ""}), kind="rest_page", path="/markets", params={})
+    assert refused(tape, 20) == ("value_finer_than_stored", "r0", 20) and known(tape, 20) is None
+
+
+@pytest.mark.parametrize("blank_first", [True, False])
+def test_a_usable_result_of_the_same_moment_as_a_blank_page_is_not_taken_for_unpublished(blank_first):
+    tape = Tape()
+    for t, kw in zip((20, 30), (OPEN, {}) if blank_first else ({}, OPEN), strict=True):
+        tape.page(t, updated=18, **kw)
+    if blank_first:
+        assert refused(tape, 30) == ("conflict", "r1", 30) and against(tape, 30) == [("r0", 20)] and known(tape, 30) is None
+    else:
+        assert known(tape, 30)[1] == "withdrawn"
+    tape.page(40, updated=19)
+    assert known(tape, 40)[1] == "yes" and refused(tape, 40) is None
+
+
+def test_a_page_without_a_source_time_proves_nothing_newer():
+    """没写时刻的空白页不能解除；没写时刻的不可用结果，以收到时刻为界，只有此后更新的页能解除。"""
+    tape = Tape()
+    ref = tape.page(20, updated=18, **FINE)
+    tape.page(30, updated_time=None, **OPEN)
+    tape.page(31, updated_time=None)
+    assert refused(tape, 40) == ("value_finer_than_stored", ref, 20) and known(tape, 40) is None
+    bare = Tape()
+    ref = bare.page(20, updated_time=None, **FINE)
+    bare.page(30, updated=20, **OPEN)
+    bare.page(31, updated=19)
+    assert refused(bare, 40) == ("value_finer_than_stored", ref, 20) and known(bare, 40) is None
+    bare.page(50, updated=21)
+    assert refused(bare, 49) and refused(bare, 50) is None and known(bare, 50)[1] == "yes"

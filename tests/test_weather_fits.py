@@ -72,6 +72,33 @@ def test_a_payout_too_fine_to_store_is_neither_rounded_nor_taken_for_unpublished
     assert row["training_excluded"] == reason and row["missing"] and row["kind"] is None and row["final_value"] is None
 
 
+@pytest.mark.parametrize("fine_first,offset", [(True, -1), (True, 0), (True, 1), (False, -1), (False, 0)])
+def test_a_blank_page_of_the_same_moment_does_not_bring_the_day_back(root, built, tmp_path, fine_first, offset):
+    """第三个市场的同一来源时刻有两页：存不下的异常支付与空白。不论先后，两页都收到后早期样本不得教学；更晚 1 纳秒的空白页只影响收到之后的拟合。"""
+    start, day, after = climate_day(STATIONS["KNYC"], GROWN)[0], date(2030, 3, 5), date(2030, 3, 6)
+    (row,) = [m for m in synthetic.markets("KNYC", GROWN, start + 40 * H)][2:3]
+    blank = {**row, "status": "closed", "updated_time": synthetic._iso(start + 40 * H)}
+    fine = {**blank, **SCALAR, "settlement_value_dollars": "0.333333", "status": "finalized"}
+    page = lambda at, m: (at, synthetic._page("/markets", {"markets": [m], "cursor": ""}, series_ticker="SYNHIGHNY"))  # noqa: E731
+    first, second = (fine, blank) if fine_first else (blank, fine)
+    fit = start + 66 * H
+    pages = [page(start + 41 * H, first), page(fit - 2 if fine_first else fit + offset, second)]
+    if fine_first:
+        pages.append(page(fit + offset, {**blank, "updated_time": synthetic._iso(start + 40 * H)[:-1] + ".000000001Z"}))
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(2, 6, 6), settled=(2, 2), gap=2000 * H, extra=pages, **SHORT))
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_value_finer_than_stored"}]
+    now, later = (one_fit(made, d)[0] for d in (day, after))
+    refused = [left_out if fine_first == (offset >= 0) else [], [] if fine_first else left_out]
+    assert [now["contradictory"], later["contradictory"]] == refused
+    assert [x["partly_labelled_days"] for x in (now, later)] == [0 if x else 1 for x in refused]
+    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
+    gaps = made["coverage"]["gaps"]["training"]
+    assert bool(gaps) != fine_first
+    for gap in gaps:
+        (e,) = [e for e in gap["evidence"] if e["ticker"] == row["ticker"]]
+        assert e["available_at_ns"] == fit + offset and [x["received_at_ns"] for x in e["disputed"]] == [start + 41 * H]
+
+
 # ---- 推送帧的筛选 ----
 
 
@@ -170,7 +197,7 @@ def test_a_result_frame_colliding_with_an_event_frame_teaches_nothing(root, tmp_
     (gap,) = made["coverage"]["gaps"]["training"]
     (row,) = [e for e in gap["evidence"] if e["reason"]]
     assert (gap["reason"], gap["samples"], len(gap["evidence"])) == ("label_conflict", 5, 6)
-    assert (row["reason"], row["result"], row["available_at_ns"]) == ("conflict", None, at) and len(set(row["disputed"])) == 2
+    assert (row["reason"], row["result"], row["available_at_ns"]) == ("conflict", None, at) and len({x["evidence"] for x in row["disputed"]}) == 2
 
 
 @pytest.mark.parametrize("other", [{"sid": 2}, {"conn": "synthetic-2"}])

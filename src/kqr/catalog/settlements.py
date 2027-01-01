@@ -45,16 +45,18 @@ class Dispute:
     """来源自相矛盾，双方都不能作为结果的证据。"""
 
     evidence_ids: tuple[str, ...]  # 各方的证据，按收到先后
-    available_at_ns: int  # 看到矛盾的时刻
+    received_at_ns: tuple[int, ...]  # 与上一项逐个对应，各份证据收到的时刻
+    available_at_ns: int  # 首次看到矛盾的时刻，其后再来的证据不改变它
 
 
 @dataclass(frozen=True)
 class Refusal:
-    """来源已公布结果，但内容认不出，或支付存不下而不肯舍入。"""
+    """来源已公布结果，但不能采用：内容认不出，支付存不下而不肯舍入，或与别的说法分不清先后（conflict）。"""
 
     reason: str
-    evidence_id: str
+    evidence_id: str  # 首次使结果不可用的那一份，与 available_at_ns 对应
     available_at_ns: int
+    against: tuple[tuple[str, int], ...] = ()  # 出自同一来源时刻的其他说法：（证据, 收到时刻），可早于也可晚于 available_at_ns
 
 
 class _Bad(ValueError):
@@ -99,11 +101,13 @@ class SettlementTable:
         self._denied: dict[tuple, int] = {}  # 不迟于此刻的内容已被否定：之后有过撤回、更正、矛盾，或目录页显示尚无结果
         self._filled: dict[tuple, dict[str, tuple[_Source, bool]]] = {}  # 各补充字段的（来源, 是否精确）。帧的时刻只到秒，不精确
         self._since: dict[tuple, _Source] = {}  # 当前结果若由更正或恢复而来，其来源；不能证明更晚的结算帧说的是旧结果
-        self._frames: dict[tuple, tuple[str | None, int, set[str], str, bool]] = {}  # 帧键 → (合约, 发出时刻, 见过的摘要, 证据, 是否说到结算)。事件帧没有合约
+        self._frames: dict[tuple, tuple[str | None, int, set[str], tuple[str, int], bool]] = {}  # 帧键 → (合约, 发出时刻, 见过的摘要, (证据, 收到时刻), 是否说到结算)。事件帧没有合约
         self._heard: dict[tuple, set[tuple]] = {}  # 各合约已处理过的（发出时刻, 内容）
         self._disputes: dict[tuple, int] = {}  # 来源自相矛盾的合约 → 双方来源时刻的较晚者。只有更晚的目录页能解除
         self._contested: dict[tuple, list[tuple[int, Dispute | None]]] = {}  # 涉及结算的矛盾，按（得知时刻, 内容）记录，空为已解除
         self._refused: dict[tuple, list[tuple[int, Refusal | None]]] = {}  # 没有可用结果时收到的不可用结果，按（得知时刻, 内容）记录，空为已解除
+        self._bound: dict[tuple, int] = {}  # 不可用的结果不晚于此刻。来源没写时刻的，以收到时刻为界
+        self._moment: dict[tuple, tuple[int, dict]] = {}  # 各合约最晚的来源时刻，及其中各种说法的（证据, 收到时刻）
         self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
         self._audit: list[dict] = []
         kept = [r for r in records if r["kind"] == "ws_frame" or (r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets"))]
@@ -127,7 +131,7 @@ class SettlementTable:
         return next((d for at, d in reversed(self._contested.get((environment, ticker), ())) if at <= time_ns), None)
 
     def refused_at(self, environment: str, ticker: str, time_ns: int) -> Refusal | None:
-        """到该时刻为止，已公布而不可用、也没有更新说法的结果。此前没有结果时 known_at 为空，单凭它分不清尚未公布与不可用；此前已有结果的，known_at 自会给出 invalid。"""
+        """到该时刻为止，已公布而不可用、也没有更新说法的结果。从未有过可用结果时 known_at 为空，单凭它分不清尚未公布与不可用；有过的，known_at 自会给出原因。只有来源时刻可证明更晚的结果或空白页才能解除。"""
         _instant(time_ns, "time_ns")
         return next((r for at, r in reversed(self._refused.get((environment, ticker), ())) if at <= time_ns), None)
 
@@ -149,7 +153,8 @@ class SettlementTable:
         except PageError as e:
             return self._note(rec, None, str(e))
         for row in rows:
-            key, said = (rec["environment"], row["ticker"]), _time(row.get("updated_time")) or 0
+            key, updated = (rec["environment"], row["ticker"]), _time(row.get("updated_time"))
+            said = updated or 0
             live = rec["path"] == "/markets"
             if live:
                 self._paged[key] = max(self._paged.get(key, 0), said)
@@ -162,15 +167,14 @@ class SettlementTable:
             except _Bad as e:
                 self._note(rec, row["ticker"], str(e))
                 if live:
-                    self._refuse(key, said, rec, str(e))
+                    self._refuse(key, updated, rec, str(e))
                 continue
             if new is None:
                 if live:
-                    if said >= self._denied.get(key, 0):
-                        self._allow(key, rec["received_at_ns"])
+                    self._blank(key, updated, rec)
                     self._stop(key, "withdrawn", said, rec["raw_ref"], rec["received_at_ns"])
             elif live:
-                self._accept(key, new, _Source(said), exact=True)
+                self._offer(key, updated, rec, new, _Source(said), exact=True)
             elif not any(replace(new, evidence_id=s.evidence_id) == s for s in self._backfilled.get(key, ())):
                 self._backfilled.setdefault(key, []).append(new)
             if new is not None and (why := _disagrees(row, new)):
@@ -198,14 +202,14 @@ class SettlementTable:
         said = sent * 10**6 if type(sent) is int else now
         frame = (env, rec["connection_instance_id"], sid, seq)
         settles = ticker is not None and body.get("event_type") in ("determined", "settled")
-        first, first_said, shas, first_ref, first_settles = self._frames.setdefault(frame, (ticker, said, set(), rec["raw_ref"], settles))
+        first, first_said, shas, first_side, first_settles = self._frames.setdefault(frame, (ticker, said, set(), (rec["raw_ref"], now), settles))
         if (sha := rec["raw_sha256"]) in shas:
             return self._note(rec, ticker, "redelivered_frame") if ticker else None  # 同一帧只算一次
         shas.add(sha)
         if len(shas) > 1:
             self._note(rec, ticker or first, "conflicting_frame")
             for name in {first, ticker} - {None}:
-                self._dispute((env, name), max(said, first_said), (first_ref, rec["raw_ref"]), now, settles or first_settles)
+                self._dispute((env, name), max(said, first_said), (first_side, (rec["raw_ref"], now)), now, settles or first_settles)
             return
         if ticker is None:
             return
@@ -221,8 +225,8 @@ class SettlementTable:
                 result, value = _result(body.get("result"), body.get("settlement_value"))
             except _Bad as e:
                 self._note(rec, ticker, str(e))
-                return self._refuse(key, said, rec, str(e))
-            self._accept(key, Settlement(env, ticker, None, 0, result, value, None, _seconds(body.get("determination_ts")), None, rec["raw_ref"], now, "V1"), source)
+                return self._refuse(key, said if source.timed else None, rec, str(e))
+            self._offer(key, said if source.timed else None, rec, Settlement(env, ticker, None, 0, result, value, None, _seconds(body.get("determination_ts")), None, rec["raw_ref"], now, "V1"), source)
         elif body.get("event_type") == "settled":
             if last is None or last.reason:
                 return self._note(rec, ticker, "no_result_yet")
@@ -234,14 +238,52 @@ class SettlementTable:
     def _last(self, key: tuple) -> Settlement | None:
         return self._known[key][-1] if key in self._known else None
 
-    def _refuse(self, key: tuple, said: int, rec: dict, why: str) -> None:
-        old, now = self._last(key), rec["received_at_ns"]
-        if (old is None or old.reason) and said >= self._denied.get(key, 0):
-            self._refused.setdefault(key, []).append((now, Refusal(why, rec["raw_ref"], now)))
-        self._stop(key, "invalid", said, rec["raw_ref"], now)
+    def _offer(self, key: tuple, said: int | None, rec: dict, new: Settlement, source: _Source, *, exact: bool = False) -> None:
+        """一份可读的结果。从未有过可用结果，而它既不能证明更晚、也不能证明更早时，同样算已公布而不可用。said 为空即来源没写时刻。"""
+        denied = self._denied.get(key, 0)
+        self._hear(key, said, (new.result, new.yes_value_e4), rec)
+        self._accept(key, new, source, exact=exact)
+        if self._last(key) is None and (said is None or said == denied):
+            self._refuse(key, said, rec, "conflict")
+
+    def _refuse(self, key: tuple, said: int | None, rec: dict, why: str) -> None:
+        ref, now = rec["raw_ref"], rec["received_at_ns"]
+        if self._last(key) is not None:
+            return self._stop(key, "invalid", said or 0, ref, now)
+        bound = now if said is None else said  # 收到时它必已说出，更晚的内容须晚于此刻
+        if bound < self._denied.get(key, 0):
+            return
+        self._denied[key] = bound
+        if why != "conflict":
+            self._hear(key, said, why, rec)
+        log = self._refused.setdefault(key, [])
+        before = log[-1][1] if log else None
+        if before is None or bound > self._bound[key] and why not in ("conflict", before.reason):
+            others = [x for x in self._moment.get(key, (0, {}))[1].values() if x[0] != ref] if said is not None else []
+            log.append((now, Refusal(why, ref, now, tuple(others))))
+        self._bound[key] = bound
+
+    def _blank(self, key: tuple, said: int | None, rec: dict) -> None:
+        """现行目录页显示尚无结果。"""
+        self._hear(key, said, None, rec)
+        if said is not None and key in self._bound and said > self._bound[key]:
+            self._allow(key, rec["received_at_ns"])
+
+    def _hear(self, key: tuple, said: int | None, content, rec: dict) -> None:
+        """记下最晚来源时刻的各种说法。与不可用的结果同刻而内容不同的，列为它的对方证据。"""
+        latest, heard = self._moment.get(key, (-1, {}))
+        if said is None or said < latest or said == latest and content in heard:
+            return
+        if said > latest:
+            heard = {}
+            self._moment[key] = said, heard
+        heard[content] = mine = rec["raw_ref"], rec["received_at_ns"]
+        log = self._refused.get(key)
+        if log and (now := log[-1][1]) and said == self._bound[key]:
+            log.append((mine[1], replace(now, against=(*now.against, mine))))
 
     def _allow(self, key: tuple, now: int) -> None:
-        if key in self._refused:
+        if self._bound.pop(key, None) is not None:
             self._refused[key].append((now, None))
 
     def _accept(self, key: tuple, new: Settlement, source: _Source, *, exact: bool = False, restates: bool = True) -> None:
@@ -296,17 +338,21 @@ class SettlementTable:
         if source.repeat:
             return self._superseded(new)
         self._audit.append({"environment": new.environment, "ticker": new.ticker, "reason": "unordered_contradiction", "evidence_ref": new.evidence_id})
-        self._dispute(key, max(source.said, old.said), (self._last(key).evidence_id, new.evidence_id), new.available_at_ns, True)
+        was = self._last(key)
+        self._dispute(key, max(source.said, old.said), ((was.evidence_id, was.available_at_ns), (new.evidence_id, new.available_at_ns)), new.available_at_ns, True)
 
-    def _dispute(self, key: tuple, until: int, refs: tuple[str, ...], now: int, settles: bool) -> None:
+    def _dispute(self, key: tuple, until: int, sides: tuple[tuple[str, int], ...], now: int, settles: bool) -> None:
         """settles：双方至少有一份说到结算。与结算无关的矛盾，只在推翻了已知结果时才记为涉及结算。"""
         if self._paged.get(key, 0) <= until:
             self._disputes[key] = max(self._disputes.get(key, 0), until)
             if settles or (last := self._last(key)) is not None and not last.reason:
                 log = self._contested.setdefault(key, [])
                 before = log[-1][1] if log else None
-                log.append((now, Dispute(tuple(dict.fromkeys((*(before.evidence_ids if before else ()), *refs))), before.available_at_ns if before else now)))
-            self._stop(key, "conflict", until, refs[-1], now)
+                seen = dict(zip(before.evidence_ids, before.received_at_ns, strict=True)) if before else {}
+                for ref, at in sides:
+                    seen.setdefault(ref, at)
+                log.append((now, Dispute(tuple(seen), tuple(seen.values()), before.available_at_ns if before else now)))
+            self._stop(key, "conflict", until, sides[-1][0], now)
 
     def _stop(self, key: tuple, reason: str, said: int, ref: str, now: int) -> None:
         """已知的结果不再可信。尚无结果时也记下时刻，免得迟到的旧结果被当真。"""

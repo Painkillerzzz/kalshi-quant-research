@@ -37,7 +37,7 @@ _parts = {}
 
 def load(weather, catalog, s):
     """同一气象目录、同样的读取范围只读一次，各例另配自己的合约目录。表建成后只读，由 test_cases_sharing_one_weather_part_are_as_if_loaded_alone 核对。"""
-    key = weather, s.first_day, s.data_until_ns, s.decision_hours
+    key = weather, sources.scope(s)
     if key not in _parts:
         _parts.clear()  # 只留最近一份
         _parts[key] = sources.load_weather(weather, s)
@@ -363,6 +363,17 @@ def test_cases_sharing_one_weather_part_are_as_if_loaded_alone(root, tmp_path):
         alone = sources.load(root / "weather", [tmp_path / name], s, synthetic.approvals())
         assert src.inputs == alone.inputs and src.weather is not alone.weather
         assert dataset.build(s, src) == dataset.build(s, alone) == dataset.build(s, src)
+
+
+@pytest.mark.parametrize("changes", [{"data_until": "2030-03-10T18:00:00Z"}, {"first_day": "2030-03-01"}, {"decision_hours": [0, 6]}, {"stations": synthetic.config()["stations"][:1]}, {"environment": "demo"}])
+def test_a_weather_part_is_refused_under_another_reading_scope(root, changes):
+    s = config.parse(synthetic.config())
+    part = sources.load_weather(root / "weather", s)
+    other = replace(s, environment="demo") if "environment" in changes else config.parse({**synthetic.config(), **changes})
+    with pytest.raises(sources.InputRejected, match="读取范围"):
+        sources.with_catalog(part, [root / "catalog"], other, synthetic.approvals())
+    hours = replace(s, capture=replace(s.capture, hours=s.capture.hours[:-1]))
+    assert sources.scope(hours) != sources.scope(s)  # 预报范围
 
 
 # ---- 命令 ----
