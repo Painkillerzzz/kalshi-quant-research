@@ -1,6 +1,7 @@
 """NBA 结算标签：由留存到标签库，再按截止时刻读取。全部为合成数据。"""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -115,7 +116,7 @@ def test_事件归属与样本全集不符的整场不写(universe):
 
 def test_特征一侧不载入标签模块():
     code = "import sys, kqr.nba.dataset, kqr.nba.__main__; assert not {'kqr.data.hindsight', 'kqr.data.vault', 'kqr.nba.labels'} & sys.modules.keys()"
-    assert subprocess.run([sys.executable, "-c", code], capture_output=True).returncode == 0
+    assert subprocess.run([sys.executable, "-c", code], env={"PYTHONPATH": os.pathsep.join(sys.path)}).returncode == 0
 
 
 def test_命令写出标签并报告各市场现状(tmp_path, capsys):
