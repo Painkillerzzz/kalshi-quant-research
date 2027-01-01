@@ -16,6 +16,8 @@
 | `backtest/fees.py` | 整单向上取整到分，浮点 | 弃用，与现行百万分之一精度和累积器不符 |
 | `data/external/forecast_backfill.py` | 每个有效小时取固定提前量再按日取最大 | 禁用，混入决策后的批次 |
 | 策略接口、风控分层 | 结构清楚 | 参考 |
+| [`data/orderbook_recorder.py:48-83`](https://github.com/clayve-one/kalshi/blob/fd1b8d9027bdc5f56aa2f6b25c6b020ca08e25b6/kalshi_bot/data/orderbook_recorder.py#L48-L83) | 启动时按系列各取一页目录（上限 1000，不翻页），市场不去重；录制途中不再查询，新上市的合约录不到 | 弃用。本项目翻完全部页、定时重查，同一市场列出两次而时间不同时取并集（#127，`test_g1_disc_04_*`） |
+| [同上，`111-168`](https://github.com/clayve-one/kalshi/blob/fd1b8d9027bdc5f56aa2f6b25c6b020ca08e25b6/kalshi_bot/data/orderbook_recorder.py#L111-L168) | 满 200 条或 5 秒才提交，断线重连时丢掉尚未提交的一批；压缩与提交都在接收循环内 | 弃用。本项目先落盘再确认，接收与写盘分开（#96、#109） |
 
 ### NiccoloComati/mykalshi @ `cbad363`
 
