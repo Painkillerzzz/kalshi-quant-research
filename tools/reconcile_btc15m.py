@@ -8,7 +8,8 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
 
-异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
+异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个应有的刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
+交易所每周四美东 03:00 至 05:00 例行维护（kqr.plan.maintenance，官方公布，与采到什么无关）。开盘到收盘整段都在其中的刻钟不要求有合约，计入 quarters_in_maintenance；若仍有，照常取用并计入 contracts_in_maintenance。只有一部分在其中的仍是应有。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
 退出码：0 口径确定（或冻结的口径逐份相符）、样本完整，没有异常或损坏段；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
@@ -28,6 +29,7 @@ from kqr.core.canonical import FIXED, utc_ns  # noqa: E402
 from kqr.external.cfbench_history import HOUR, read  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
+from kqr.plan import maintenance  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
 
@@ -115,6 +117,12 @@ def fetched(pages, contracts: list[Settled]) -> tuple[list[tuple[int, str]], lis
     return points, kept, len(contracts) - len(kept)
 
 
+def paused(first: int, last: int) -> set[int]:
+    """收盘在 (first, last] 内、开盘到收盘整段处于例行维护的刻钟，以收盘时刻表示。"""
+    spans = maintenance((first - 86400) * NS, (last + 86400) * NS)  # 放宽一天，免得维护时段被范围裁短
+    return {q for q in range(first + QUARTER, last + 1, QUARTER) if any(a <= (q - QUARTER) * NS and q * NS <= b for a, b in spans)}
+
+
 def one_environment(*readers: SegmentReader) -> str:
     """两个目录的全部段须来自同一环境，否则不能互相核对。"""
     seen = {next(iter(r.segment(n)))["environment"] if n else None for r in readers for n in r.segments or [None]}
@@ -143,9 +151,9 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
     verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
     # 逐个刻钟核对，不比总数：缺一份与多一份不能相抵
-    due, got = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept)
+    grid, got, quiet = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept), paused(first, last)
     odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
-    missing, extra = (due - got).total(), (got - due).total()
+    missing, extra = sum(q not in quiet for q in grid - got), (got - grid).total()
     whole = not (missing or extra or odd_span)
     # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
     unused = sum(skipped.values()) + unfetched
@@ -156,7 +164,7 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
     out = {
-        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": compared,
+        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "quarters_in_maintenance": len(quiet), "contracts_in_maintenance": sum(got[q] for q in quiet), "contracts": len(contracts), "compared": compared,
         "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
         "agrees_with_every_contract": agrees, "sample_complete": full, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
         "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept) if row and full else None,  # 样本不完整时不给分母，免得没比过的合约冲淡比例

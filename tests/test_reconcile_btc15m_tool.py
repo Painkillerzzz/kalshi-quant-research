@@ -179,6 +179,41 @@ def test_contracts_off_the_quarter_or_of_another_length_break_the_coverage(check
     assert code == 3 and not out["covers_every_quarter"] and out[counted] == 1
 
 
+@pytest.mark.parametrize(("day", "opens", "closes"), [("2026-07-09", "07:00:00", "09:00:00"), ("2026-12-10", "08:00:00", "10:00:00")])
+def test_quarters_wholly_inside_the_weekly_maintenance_follow_eastern_time(day, opens, closes):
+    """夏令时与冬令时各一个周四，共八个刻钟：首个在维护开始后一刻收盘，末个恰在维护结束时收盘。两侧紧邻的照常应有，别的日子没有。"""
+    a, b, midnight = (tool.second(f"{day}T{x}Z") for x in (opens, closes, "00:00:00"))
+    want = set(range(a + QUARTER, b + 1, QUARTER))
+    assert len(want) == 8 and tool.paused(midnight, midnight + 86400) == want
+    assert tool.paused(a + QUARTER, b - QUARTER) == want - {a + QUARTER, b} and tool.paused(a - QUARTER, a) == tool.paused(b, b + QUARTER) == set()
+    assert tool.paused(midnight - 6 * 86400, midnight) == set()
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+@pytest.mark.parametrize(("absent", "inside", "missing"), [((1,), 0, 0), ((), 1, 0), ((1, 2), 0, 1), ((0,), 1, 1), ((3,), 1, 1)])
+def test_only_quarters_inside_maintenance_may_be_absent(check, monkeypatch, frozen, absent, inside, missing):
+    """第二个刻钟恰在维护内。它缺了不算缺，有则照常取用；紧邻的与别处的缺一份仍不通过。"""
+    monkeypatch.setattr(tool, "maintenance", lambda start, end: [[ENDS[0] * 10**9, ENDS[1] * 10**9]])
+    code, out, _ = check([contract(s) for n, s in enumerate(ENDS) if n not in absent], *frozen)
+    assert (code, out["quarters"], out["quarters_in_maintenance"], out["contracts_in_maintenance"], out["quarters_missing"]) == (3 if missing else 0, 4, 1, inside, missing)
+    assert (out["covers_every_quarter"], out["sample_complete"], out["anomaly_denominator"]) == ((False, False, None) if missing else (True, True, 4 - len(absent)))
+
+
+def test_maintenance_neither_hides_a_repeated_contract_nor_excuses_an_unusable_one(check, monkeypatch):
+    monkeypatch.setattr(tool, "maintenance", lambda start, end: [[ENDS[0] * 10**9, ENDS[1] * 10**9]])
+    rows = [contract(s) for s in ENDS]
+    code, out, _ = check([*rows, {**rows[1], "ticker": "KXBTC15M-AGAIN"}])
+    assert code == 3 and (out["contracts_repeated_or_off_quarter"], out["contracts_in_maintenance"]) == (1, 2)
+
+
+@pytest.mark.parametrize("partly", [(-1, 0), (0, 1)])
+def test_a_quarter_only_partly_inside_maintenance_is_still_due(check, monkeypatch, partly):
+    a, b = partly
+    monkeypatch.setattr(tool, "maintenance", lambda start, end: [[(ENDS[0] + (b and 1)) * 10**9, (ENDS[1] + a) * 10**9]])
+    code, out, _ = check([contract(s) for n, s in enumerate(ENDS) if n != 1])
+    assert (code, out["quarters_in_maintenance"], out["quarters_missing"]) == (3, 0, 1)
+
+
 def test_the_input_version_changes_with_the_content(check):
     rows = [contract(e) for e in ENDS]
     first = check(rows)[1]["inputs"]
