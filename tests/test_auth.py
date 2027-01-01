@@ -683,6 +683,7 @@ def test_full_disk_waits_then_resumes_in_the_same_directory(tmp_path, keys, monk
     before = max(r["received_at_ns"] for r in rows if r["kind"] == "ws_frame" and r["ingest_seq"] < event["ingest_seq"])
     after = min(r["received_at_ns"] for r in rows if "orderbook_snapshot" in r.get("raw", "") and r["ingest_seq"] > event["ingest_seq"])
     q = quality_report(rows, {"start_ns": before, "end_ns": after, "markets": {"SYNB-1-T": [[before, after]]}})
+    assert event["unconfirmed_since_ns"] <= event["interrupted_at_ns"]
     assert q["total"]["coverage_ppm"] == 0 and before < event["interrupted_at_ns"] < event["received_at_ns"] < after
 
 
@@ -715,7 +716,7 @@ def test_torn_line_is_trimmed_and_the_rest_kept(tmp_path):
         f.write(b'{"kind":"note","n":3')
     s._file.close(), s.db.close(), s._lock.close()
     with SegmentStore(tmp_path, environment="synthetic") as again:
-        _prove(again, 1, "x")
+        _prove(again, 1, "x", 1)
     first = SegmentReader(tmp_path).segments[0]
     assert (tmp_path / "sealed" / f"{first}.jsonl").read_bytes() == whole
     assert [r["kind"] for r in SegmentReader(tmp_path).records()] == ["note"] * 3 + ["storage_event"]

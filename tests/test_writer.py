@@ -142,14 +142,10 @@ def test_a_stuck_disk_no_longer_delays_receiving(tmp_path, disk, background):
                 asyncio.run(record(q, port))
         else:
             asyncio.run(record(store, port))
-    late, seqs = [], {}
-    for r in rows(tmp_path / "d"):
-        m = json.loads(r["raw"]) if r["kind"] == "ws_frame" else {}
-        if m.get("type") == "orderbook_delta":
-            late.append(r["received_at_ns"] / 1e9 - m["msg"]["ts_ms"] / 1e3)
-            seqs.setdefault(r["connection_instance_id"], []).append(m["seq"])
-    assert len(seqs) == 2 and all(s == list(range(2, len(s) + 2)) for s in seqs.values())
-    assert max(late) < held_s / 2 if background else max(late) > held_s / 2
+    found = deltas(tmp_path / "d")
+    late = max(t for x in found.values() for _, t in x)
+    assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in found.values())
+    assert late < held_s / 2 if background else late > held_s / 2
 
 
 def test_order_content_and_segments_are_those_of_direct_writing(tmp_path):
@@ -221,24 +217,128 @@ def test_backlog_and_stalls_are_recorded_and_reported_once(tmp_path, disk):
     assert sorted(told) == ["receive_stalled", "write_backlogged", "write_caught_up"]  # 每次都留痕，提示限频
 
 
-def test_a_full_queue_waits_for_the_disk_and_drops_nothing(tmp_path, disk):
-    done = threading.Event()
-    with queued(tmp_path / "d", limit_bytes=20_000) as q:
-        with disk.held():
-            q.append({"kind": "note", "received_at_ns": 0})
-            assert disk.waiting.wait(WAIT)
+def deltas(root):
+    """{连接: [(盘口序号, 收到时刻减发出时刻)]}。"""
+    out = {}
+    for r in rows(root):
+        m = json.loads(r["raw"]) if r["kind"] == "ws_frame" else {}
+        if m.get("type") == "orderbook_delta":
+            out.setdefault(r["connection_instance_id"], []).append((m["seq"], r["received_at_ns"] / 1e9 - m["msg"]["ts_ms"] / 1e3))
+    return out
 
-            def more():
-                for i in range(1, 1000):
-                    q.append({"kind": "note", "received_at_ns": i})
-                done.set()
 
-            t = threading.Thread(target=more, daemon=True)
-            t.start()
-            assert not done.wait(0.2) and q.pending()[1] < 21_000
-        assert done.wait(WAIT)
-        t.join()
-    assert [r["received_at_ns"] for r in rows(tmp_path / "d")] == list(range(1000))
+@contextlib.asynccontextmanager
+async def recording(store, port, lanes="ab"):
+    """在同一个事件循环里录制并监视，同真实入口。"""
+    recorders = [Recorder(store, [M], port=port, subscription_id=f"lane#{c}") for c in lanes]
+    tasks = [asyncio.create_task(r.run()) for r in recorders] + [asyncio.create_task(store.watch())]
+    await until(lambda: all(r._recovered for r in recorders))
+    try:
+        yield recorders
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_a_full_queue_pauses_reading_but_not_the_loop(tmp_path, disk):
+    """磁盘长期不返回：读取暂停，事件循环照常转，告警在恢复之前就发出；放行后序号连续，偏晚的时段有起止记录。"""
+    told = []
+
+    async def go(q, port):
+        async with recording(q, port):
+            with disk.held():
+                await until(lambda: "receive_paused" in told)
+                size, ticks = q.pending()[1], 0
+                for _ in range(40):
+                    began = time.monotonic()
+                    await asyncio.sleep(0.01)
+                    ticks = max(ticks, time.monotonic() - began)
+                assert ticks < 0.3 and q.pending()[1] - size < 2000  # 循环没有停，待写内容也不再增长
+            await until(lambda: "receive_continued" in told)
+            await asyncio.sleep(0.2)
+
+    with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
+        asyncio.run(go(q, port))
+    found = deltas(tmp_path / "d")
+    assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in found.values())
+    events = [r for r in rows(tmp_path / "d") if r.get("event") == "receive_paused"]
+    assert [e["state"] for e in events] == ["started", "ended"]
+    late = [r["received_at_ns"] for r in rows(tmp_path / "d") if r["kind"] == "ws_frame" and "ts_ms" in r["raw"] and r["received_at_ns"] / 1e6 - json.loads(r["raw"])["msg"]["ts_ms"] > 300]
+    assert late and all(t >= events[0]["received_at_ns"] for t in late)
+
+
+def test_stopping_with_a_stuck_disk_gives_up_and_says_so(tmp_path, disk):
+    """磁盘不返回时也能停：等不到进展即放弃，报错而不是当作已保存。之后重开目录，读回连续前缀。"""
+    root = tmp_path / "d"
+
+    async def go(q, port):
+        async with recording(q, port):
+            disk.waiting.clear()
+            disk.free.clear()
+            await until(disk.waiting.is_set)
+            await asyncio.sleep(0.2)
+
+    began = None
+    try:
+        with exchange() as port, pytest.raises(StoreFailed, match="没有进展"), SegmentStore(root, environment="synthetic") as store, BackgroundStore(store, ignore, stop_s=0.5) as q:
+            asyncio.run(go(q, port))
+            began = time.monotonic()
+        assert time.monotonic() - began < 10 and store.failed
+    finally:
+        disk.free.set()
+    q._thread.join(WAIT)
+    store._lock.close()  # 真实情况下由进程结束释放
+    with SegmentStore(root, environment="synthetic") as again:
+        assert not again.damages
+    assert all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in deltas(root).values())
+    assert [r["ingest_seq"] for r in rows(root)] == list(range(len(rows(root))))
+
+
+def test_stopping_waits_as_long_as_the_disk_makes_progress(tmp_path, monkeypatch):
+    real = segments.sync
+    with queued(tmp_path / "d", stop_s=1) as q:
+        monkeypatch.setattr(segments, "sync", lambda fd: (time.sleep(0.1), real(fd)))
+        for i in range(5):
+            q.append({"kind": "note", "received_at_ns": i})
+            q.seal()
+    # 每段四次刷盘，共两秒，超过 stop_s，但其间一直有进展
+    assert [r["received_at_ns"] for r in rows(tmp_path / "d")] == list(range(5))
+
+
+def test_a_stuck_log_and_a_stuck_disk_together_do_not_delay_receiving(tmp_path, disk, monkeypatch):
+    """日志与数据同盘：写日志也一直不返回。两路接收照常，提示溢出的条数可查，日志恢复后补写。"""
+    import kqr.ingest.ws as ws
+
+    log, written, stuck = threading.Event(), [], threading.Event()
+
+    def write(stream, text):
+        stuck.set()
+        assert log.wait(WAIT)
+        written.append(text)
+        return b""
+
+    monkeypatch.setattr(ws, "_write", write)
+    monkeypatch.setattr(ws, "_backlog", type(ws._backlog)())
+    monkeypatch.setattr(ws, "_dropped", 0)
+
+    async def go(q, port):
+        async with recording(q, port):
+            with disk.held():
+                await until(stuck.is_set)
+                for n in range(ws.BACKLOG + 50):  # 事件循环里直接发出的提示同样不得等待
+                    ws._notice("flood", str(n), "")
+                await asyncio.sleep(1)
+                assert len(ws._backlog) == ws.BACKLOG and ws._dropped >= 50
+            await asyncio.sleep(0.1)
+
+    with exchange() as port, ws.Courier(), queued(tmp_path / "d", lambda alert, reason: ws._notice(alert, "", reason), late_s=0.3) as q:
+        asyncio.run(go(q, port))
+        log.set()
+    found = deltas(tmp_path / "d")
+    assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) and max(t for _, t in x) < 0.5 for x in found.values())
+    alerts = [json.loads(t)["alert"] for t in written]
+    assert alerts[0] == "write_backlogged" and "notices_dropped" in alerts and len(alerts) >= ws.BACKLOG
 
 
 def test_disk_failure_is_raised_to_the_receiver_with_its_cause(tmp_path, disk):
@@ -258,19 +358,20 @@ def test_disk_failure_is_raised_to_the_receiver_with_its_cause(tmp_path, disk):
     assert out_of_space(e.value)
 
 
-def test_failure_while_waiting_for_room_wakes_the_receiver(tmp_path, disk):
-    with contextlib.suppress(StoreFailed), queued(tmp_path / "d", limit_bytes=1) as q:
-        q.append({"kind": "note", "received_at_ns": 0})
-        while q.pending()[0]:
-            time.sleep(0.005)
-        with disk.held():
-            q.append({"kind": "note", "received_at_ns": 0})
-            assert disk.waiting.wait(WAIT)
-            q.append({"kind": "note", "received_at_ns": 1})
-            disk.error = OSError(errno.EIO, "I/O error")
-            threading.Timer(0.1, disk.free.set).start()
+def test_failure_while_reading_is_paused_ends_the_recording(tmp_path, disk):
+    async def go(q, port):
+        async with recording(q, port, "a") as (recorder,):
+            running = asyncio.create_task(until(lambda: q.failed))
+            with disk.held():
+                await until(lambda: q.full)
+                disk.error = OSError(errno.EIO, "I/O error")
+            await running
             with pytest.raises(StoreFailed):
-                q.append({"kind": "note", "received_at_ns": 2})
+                recorder.store.flush()
+        assert q.lost_since_ns <= time.time_ns()
+
+    with exchange() as port, pytest.raises(StoreFailed), queued(tmp_path / "d", limit_bytes=5000) as q:
+        asyncio.run(go(q, port))
 
 
 def test_an_unexpected_writer_error_never_passes_silently(tmp_path, monkeypatch):

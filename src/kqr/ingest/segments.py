@@ -371,6 +371,8 @@ def _origin(path: Path) -> tuple[str, int]:
 
 
 class SegmentStore:
+    full = False  # 直接写盘没有待写队列，见 writer.py
+
     def __init__(self, root: Path, *, environment: str, config: dict | None = None, fault=lambda point: None, clock=time.time_ns):
         if environment not in ("prod", "demo", "synthetic"):
             raise ValueError("必须显式给出采集环境")
@@ -381,7 +383,7 @@ class SegmentStore:
         os.close(private(self.root / "manifest.sqlite3", os.O_CREAT | os.O_RDWR))  # SQLite 的附属文件沿用主文件的权限
         self.db = sqlite3.connect(self.root / "manifest.sqlite3", isolation_level=None, check_same_thread=False)  # 可整体交给写盘线程，见 writer.py。任一时刻只有一个线程使用
         self._file, self._count = None, 0
-        self.failed = False
+        self.failed = self._abandoned = False
         self._failure: Exception | None = None  # 首个写盘错误。其后各路的失败都归因于它
         self._synced = float("-inf")
         self.claims: set[str] = set()  # 正在录制的逻辑订阅。目录只有一个写进程，因此在此登记即全局唯一
@@ -499,7 +501,14 @@ class SegmentStore:
         row = self.db.execute("SELECT value FROM checkpoints WHERE stream=?", (stream,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def abandon(self, reason: str) -> None:
+        """另一线程仍卡在写盘中而必须退出时调用。不再碰文件与清单，目录锁留到进程结束；未落盘的记录没有保存。"""
+        self._failure = self._failure or TimeoutError(reason)
+        self.failed = self._abandoned = True
+
     def close(self) -> None:
+        if self._abandoned:
+            return
         try:
             if not self.failed:
                 self.seal()

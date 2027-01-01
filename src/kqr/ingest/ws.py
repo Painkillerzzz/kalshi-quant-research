@@ -188,6 +188,14 @@ class Recorder:
         requests, asked, abandoned = 0, None, False
         missing: _Down | None = None  # 放弃等待快照的市场，慢速重试
         while True:
+            if self.store.full:  # 待写内容过多：只暂停读取，事件循环照常运转，仍可停止、告警与发现写盘失败
+                since = now()
+                while self.store.full:
+                    await asyncio.sleep(0.05)
+                    self.store.flush()
+                paused = now() - since  # 其间到达的回复还没有读，期限顺延
+                pending = {c: (channel, deadline + paused) for c, (channel, deadline) in pending.items()}
+                asked = None if asked is None else asked + paused
             try:
                 raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
             except TimeoutError:
@@ -362,7 +370,9 @@ BACKLOG = 500
 DELIVER_S = 0.05
 _backlog: deque = deque()  # 没能写出的提示 [流, 剩余内容]。日志写满、对端不读都不能影响录制，之后补报
 _dropped = 0  # 积压超过上限而舍弃的条数
-_emitting = threading.Lock()
+_emitting = threading.Lock()  # 只护住队列本身，持有它时从不写日志
+_delivering = threading.Lock()  # 同一时刻只有一处在写日志；别处遇到它被占用即返回，不等待
+_courier: "Courier | None" = None
 
 
 def _emit(stream: str, text: str) -> None:
@@ -376,24 +386,77 @@ def _emit(stream: str, text: str) -> None:
 
 
 def deliver() -> None:
-    """按次序写出积压的提示，写不动就留待下次。从不抛出写入错误，也不等待对端：至多占用 DELIVER_S。"""
+    """按次序写出积压的提示，写不动就留待下次。从不抛出写入错误。
+
+    有专门线程时只唤醒它，调用者不碰日志：普通文件总是报告可写，磁盘忙时写入照样会卡住。没有专门线程时在此写出，不等待管道对端，至多占用 DELIVER_S。
+    """
+    courier = _courier
+    if courier is None:
+        _deliver()
+    else:
+        courier.wake.set()
+
+
+def _deliver() -> None:
     global _dropped
-    with _emitting:
+    if not _delivering.acquire(blocking=False):
+        return
+    try:
         end = time.monotonic() + DELIVER_S
-        while _backlog and time.monotonic() < end:
+        while time.monotonic() < end:
+            with _emitting:
+                if not _backlog:
+                    return
+                item = _backlog[0]
             try:
-                rest = _write(getattr(sys, _backlog[0][0]), _backlog[0][1])
+                rest = _write(getattr(sys, item[0]), item[1])
             except (OSError, ValueError):
                 return
             if rest:
-                if rest == _backlog[0][1]:
+                if rest == item[1]:
                     return
-                _backlog[0][1] = rest  # 已写出的部分不再重写
+                item[1] = rest  # 已写出的部分不再重写
                 continue
-            _backlog.popleft()
-            if _dropped:
-                _backlog.appendleft(["stderr", _row("notices_dropped", "", f"提示积压过多，舍弃了较早的 {_dropped} 条") + "\n"])
-                _dropped = 0
+            with _emitting:
+                _backlog.popleft()
+                if _dropped:
+                    _backlog.appendleft(["stderr", _row("notices_dropped", "", f"提示积压过多，舍弃了较早的 {_dropped} 条") + "\n"])
+                    _dropped = 0
+    finally:
+        _delivering.release()
+
+
+class Courier:
+    """录制期间由固定的一个线程写出全部提示，日志所在的磁盘再慢也不影响接收。结束时至多等 LAST_S，写不完的放弃。"""
+
+    LAST_S = 2.0
+
+    def __init__(self):
+        self.wake, self._stop = threading.Event(), False
+        self._thread = threading.Thread(target=self._work, name="kqr-notices", daemon=True)
+
+    def _work(self) -> None:
+        while not self._stop:
+            self.wake.wait(1.0)
+            self.wake.clear()
+            _deliver()
+        end = time.monotonic() + self.LAST_S
+        while _backlog and time.monotonic() < end:
+            _deliver()
+            time.sleep(0.01)
+
+    def __enter__(self) -> "Courier":
+        global _courier
+        _courier = self
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_) -> None:
+        global _courier
+        self._stop = True
+        self.wake.set()
+        self._thread.join(self.LAST_S)
+        _courier = None
 
 
 def _write(stream, text: str | bytes) -> bytes:

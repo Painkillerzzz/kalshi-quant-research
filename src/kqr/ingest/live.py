@@ -6,6 +6,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -28,7 +29,7 @@ from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed
 from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.spot import spot_check
 from kqr.ingest.writer import BackgroundStore
-from kqr.ingest.ws import CaptureStopped, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
+from kqr.ingest.ws import CaptureStopped, Courier, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
 
 NS = 10**9
 
@@ -43,6 +44,7 @@ class LiveConfig:
     snapshot_interval_s: float = 60
     spot_interval_s: float = 60
     retry_stopped_s: float = 300  # 一路停采后多久重新尝试
+    pending_mb: float = 512  # 内存中待写内容达到此值即暂停接收，直到降下来
     min_free_gb: float = 15  # 磁盘剩余低于此值时提醒，每小时一次；不停止录制
 
     @classmethod
@@ -101,7 +103,8 @@ class Live:
         self._shape: dict[str, tuple] = {}
         self._fatal: asyncio.Future | None = None
         self._reminded = float("-inf")
-        self._chores = chores  # 每轮查询目录前调用一次
+        self._chores = chores  # 每轮查询目录前调用一次，在另一线程中
+        self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
@@ -118,8 +121,7 @@ class Live:
             while rounds is None or n < rounds:
                 n += 1
                 deliver()
-                self._watch_space()
-                self._chores()
+                self._housekeep()
                 for series in self.config.series:
                     await self._refresh(series)
                 if self._resuming and any(r._recovered for r in self._recorders.values()):
@@ -129,12 +131,26 @@ class Live:
                 if self._fatal.done():
                     self._fatal.result()
         finally:
+            if self._housekeeping:
+                self._housekeeping.join(1)
             tasks = [spot, *watch, *(t for *_, t in self.lanes.values())]
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if self._fatal.done() and not self._fatal.cancelled():
                 self._fatal.exception()  # 已在上面抛出，或正在因别的原因退出
+
+    def _housekeep(self) -> None:
+        """查剩余空间、启动压缩进程都要碰磁盘，放在另一线程。上一轮还没结束就跳过本轮。"""
+        if self._housekeeping and self._housekeeping.is_alive():
+            return
+
+        def work():
+            self._watch_space()
+            self._chores()
+
+        self._housekeeping = threading.Thread(target=work, name="kqr-chores", daemon=True)
+        self._housekeeping.start()
 
     def _watch_space(self) -> None:
         free = shutil.disk_usage(self.store.root).free / 1e9
@@ -308,7 +324,8 @@ class Compactor:
                 self.process.wait(self.grace_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.process.wait()
+                with contextlib.suppress(subprocess.TimeoutExpired):  # 卡在磁盘上的进程要等读写返回才会消失，不为它拖住退出
+                    self.process.wait(self.grace_s)
 
 
 def _handle(stop: threading.Event) -> None:
@@ -322,18 +339,21 @@ def _pause(stop: threading.Event, seconds: float) -> None:
     stop.wait(seconds)
 
 
-def _prove(store: SegmentStore, since_ns: int, reason: str) -> None:
-    """写满之后，核对中断前最后封存的几段（含刚接管的未封段）仍可读，再写入一条记录并封段。做到了才算存储已恢复。"""
+def _prove(store: SegmentStore, since_ns: int, reason: str, unconfirmed_ns: int) -> None:
+    """since_ns 是发现写不进去的时刻，unconfirmed_ns 是当时最早一条未确认落盘的记录的收到时刻。
+
+    写满之后，核对中断前最后封存的几段（含刚接管的未封段）仍可读，再写入一条记录并封段。做到了才算存储已恢复。"""
     for (name,) in store.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq DESC LIMIT 3").fetchall():
         store.verify(name)
-    store.append({"kind": "storage_event", "source": "recorder", "event": "recovered", "interrupted_at_ns": since_ns, "reason": reason, "received_at_ns": time.time_ns()})
+    store.append({"kind": "storage_event", "source": "recorder", "event": "recovered", "interrupted_at_ns": since_ns, "unconfirmed_since_ns": unconfirmed_ns, "reason": reason, "received_at_ns": time.time_ns()})
     store.seal()
 
 
 def _record(root: Path, environment: str, raw: dict, public: ReadClient, client: ReadClient, config: LiveConfig, stop: threading.Event | None = None) -> None:
     compactor = Compactor(root)
     try:
-        _record_until(stop or threading.Event(), compactor, root, environment, raw, public, client, config)
+        with Courier():
+            _record_until(stop or threading.Event(), compactor, root, environment, raw, public, client, config)
     finally:
         compactor.stop()
 
@@ -343,6 +363,7 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
     outage, reminded = None, 0.0
     while not stop.is_set():
         _handle(stop)
+        queued = None
         try:
             with SegmentStore(root, environment=environment, config={"live": raw}) as store:
                 if store.damages:
@@ -355,14 +376,15 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
                 if stop.is_set():
                     return
                 _emit("stdout", "开始录制")
-                with BackgroundStore(store, lambda alert, reason: _notice(alert, "", reason)) as queued:
+                with BackgroundStore(store, lambda alert, reason: _notice(alert, "", reason), limit_bytes=int(config.pending_mb * 1e6)) as queued:
                     asyncio.run(_until_signal(Live(queued, public, client, config, resuming=resuming, chores=compactor.ensure)))
                 stop.set()
         except (StoreFailed, OSError, sqlite3.Error) as e:
             if not out_of_space(e):
                 raise
             if outage is None:
-                outage, reminded = (time.time_ns(), str(e)), float("-inf")
+                now = time.time_ns()
+                outage, reminded = (now, str(e), queued and queued.lost_since_ns or now), float("-inf")
         if outage and time.monotonic() - reminded >= REMIND_S:
             reminded = time.monotonic()
             _notice("disk_full", "", f"没有空间可写，录制中断；已落盘的数据不受影响，清理后自动恢复。原因：{outage[1]}")
