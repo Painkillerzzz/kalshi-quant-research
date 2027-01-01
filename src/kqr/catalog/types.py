@@ -95,13 +95,14 @@ class RuleChange:
     """
 
     field: str  # 与 ContractDefinition 同名、同类型。数量步长是协议常量，不在此列
-    value: object  # 时间为纳秒整数，价格网格为 PriceRange 序列，行权价为规范化十进制文本，其余为来源原值
+    value: object  # 时间为纳秒整数，价格网格为 PriceRange 序列，行权价为规范化十进制文本，其余为核验过类型的来源原值。reason 为空而 value 为空，是来源给出的合法空值
     reason: Literal["conflict", "unsupported", "undated"] | None
     after_ns: int | None  # 来源在此刻给出的仍是前一段的值。证明不了则为空
     by_ns: int | None  # 来源最早在此刻给出本段的值。为空即无从定位，不以收到时刻代替
     precision_ns: int | None  # by_ns 原文的精度
     known_at_ns: int  # 收到该证据的时刻，仅供审计
     evidence_id: str
+    related_evidence: tuple[str, ...] = ()  # conflict 与 undated 所涉的其余证据
 
 
 @dataclass(frozen=True)
