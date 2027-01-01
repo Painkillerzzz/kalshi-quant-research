@@ -984,6 +984,64 @@ def test_books_broken_by_the_second_tail_stay_broken(w, monkeypatch):
         assert w.oms is not old
 
 
+def test_one_off_breach_still_lets_the_running_instance_cancel(w, monkeypatch):
+    """作废后本进程沿用已作废的账本，不重放；挂单照撤，新单照拒。"""
+    from kqr.ledger.book import Book, BookFailed
+    check, hits = Book._check, []
+
+    def broken(self, shard):
+        if any(m.fills for m in self._markets.values()) and not hits:
+            hits.append(1)
+            raise BookFailed("synthetic breach")
+        check(self, shard)
+
+    w.venue.depth["SYN-A"] = 0
+    for name in ("i1", "i2"):
+        w.oms.submit(intent(name, tif="gtc"))
+    monkeypatch.setattr(Book, "_check", broken)
+    w.oms.on_fills([w.venue.trade("X1", 400)])
+    assert "ledger_failed" in w.alerts() and w.accounts[-1].state.failed and w.oms.submit(intent("i3")).state == "REFUSED"
+    with pytest.raises(AccountFailed):
+        w.oms.tick()
+    assert w.venue.open_orders() == [] and w.venue.submits == ["i1", "i2"]
+
+
+def test_one_off_breach_blocks_reopening_and_keeps_the_evidence(w, monkeypatch):
+    """G6-OMS-16：故障只发生一次，重放算不出同样的失败，库打不开。安全阻断仍在，但不能在线撤单；证据可只读取出，重试不改动它。"""
+    from kqr.ledger.book import Book, BookFailed
+    check, hits = Book._check, []
+
+    def broken(self, shard):
+        if any(len(m.fills) == 3 for m in self._markets.values()) and not hits:
+            hits.append(1)
+            raise BookFailed("synthetic breach")
+        check(self, shard)
+
+    w.oms.on_fills(two_tails(w))
+    with monkeypatch.context() as m:
+        m.setattr(Book, "_check", broken)
+        with pytest.raises(AccountFailed):
+            w.oms.correct_close("i1", "reviewer", "tail fills", "t2", filled_e2=400)
+        assert w.oms.submit(intent("i2")).state == "REFUSED"
+    w.oms.close()
+    sent = list(w.venue.submits)
+    path = w.path / "oms.db"
+
+    def evidence():
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return [db.execute(q).fetchall() for q in ("SELECT * FROM ledger_facts", "SELECT * FROM ledger_entries", "SELECT * FROM oms_orders", "SELECT * FROM oms_alerts")]
+        finally:
+            db.close()
+
+    before = evidence()
+    assert [f[3] for f in before[0]].count("failed") == 1 and any("ledger_failed" in a[2] for a in before[3])
+    for _ in range(2):
+        with pytest.raises(BookFailed):
+            w.start(sync=False)
+        assert evidence() == before and w.venue.submits == sent
+
+
 def test_superseded_instance_cannot_rule(w):
     """锁失效而另一实例已接管：旧实例的改判与补记一笔也写不进；新实例照常改判，只入账一次。"""
     w.oms.on_fills(two_tails(w))
