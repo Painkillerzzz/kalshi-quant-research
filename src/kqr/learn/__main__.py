@@ -19,7 +19,7 @@ def main() -> int:
     began = time.perf_counter()
     attempts = forbid_network()
     from kqr.learn.artifact import Artifact
-    from kqr.learn.demo import DOMAINS, build, example, predictor, splits, train
+    from kqr.learn.demo import DOMAINS, build, example, predictor, request, splits, train
     from kqr.learn.predictions import check
     from kqr.research.forecast import score
 
@@ -44,7 +44,10 @@ def main() -> int:
         start = time.perf_counter()
         found = predictor(world, model)(samples, mode="out_of_fold")
         seconds["predict"] += time.perf_counter() - start
-        made = check([r for r, _ in found], samples, output="settlement", outcomes=world.outcomes, now_ns=time.time_ns(), request_digests=[r.request_digest for r, _ in found])
+        made = check(
+            [r for r, _ in found], samples, output="settlement", outcomes=world.outcomes, now_ns=time.time_ns(),
+            universe=[world.universe[i] for i in sorted(fold.test)], requests=[request(world, s) for s in samples], features=world.access.features,
+        )  # fmt: skip
         lines += [json.dumps(asdict(r), ensure_ascii=False) for r in made]
         pairs += [(example(world, s), p) for s, (_, p) in zip(samples, found, strict=True)]
         models.append({"fold": fold.scope.fold, "version": model.version, "train": len(fold.train), "validation": len(fold.validation), "test": len(fold.test), "excluded": dict(fold.excluded)})

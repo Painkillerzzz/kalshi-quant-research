@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from kqr.data.types import Axis, FeatureSet, FeatureSpec, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, Value, shard_of
+from kqr.data.types import Axis, FeatureSet, FeatureSpec, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, UniverseRow, Value, shard_of
 from kqr.learn.artifact import Artifact, runtime
 from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Predictor
@@ -58,7 +58,7 @@ class World:
     labels: Mapping[str, int]  # 样本 → 状态序号
     known_at_ns: Mapping[str, int]
     plan: SplitPlan
-    series_ticker: str
+    universe: Mapping[str, UniverseRow]  # 样本 → 全集中的一行
 
     def group(self, sample_id: str) -> str:
         return self.access.get(sample_id).group_id
@@ -108,7 +108,8 @@ def _plan(days: int, train: int, rest: int, rule: str) -> SplitPlan:
 def _world(features, pieces, states, outcomes, known, plan, series) -> World:
     access = Memory(features, tuple(s for s, _ in pieces))
     labels = {s.sample.sample_id: y for s, y in pieces}
-    return World(access, states, outcomes, labels, {s.sample.sample_id: known(s) for s, _ in pieces}, plan, series)
+    universe = {s.sample.sample_id: UniverseRow(s.sample, series, (s.group_id,), tuple(m.ticker for m in s.terms), s.group_id, ("synthetic",)) for s, _ in pieces}
+    return World(access, states, outcomes, labels, {s.sample.sample_id: known(s) for s, _ in pieces}, plan, universe)
 
 
 def _btc(rng) -> World:
@@ -208,7 +209,7 @@ def build(name: str, *, seed: int) -> World:
 
 
 def request(w: World, s: Slice):
-    return s.request(w.series_ticker, s.group_id, w.access.features)
+    return s.request(w.universe[s.sample.sample_id], w.access.features)
 
 
 def example(w: World, s: Slice) -> TrainingExample:

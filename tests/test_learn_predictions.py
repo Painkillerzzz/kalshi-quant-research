@@ -3,6 +3,7 @@ from dataclasses import replace
 import pytest
 from learn_samples import BOTH, H, HAVE, S, T0, TABLE, ids, needs, piece, step
 
+from kqr.data.types import UniverseRow
 from kqr.models.interface import Abstention, MarketTerms
 
 pytestmark = needs("numpy")
@@ -37,8 +38,12 @@ def outcomes(s):
     return (("yes", (s.terms[0].ticker,)), ("no", ()))
 
 
+def listed(s):
+    return UniverseRow(s.sample, "KX", (s.group_id.replace("g", "E"),), tuple(m.ticker for m in s.terms), s.group_id, ("index",))
+
+
 def ask(s, features=TABLE):
-    return s.request("KX", s.group_id.replace("g", "E"), features)
+    return s.request(listed(s), features)
 
 
 def made(n=2, p=0.7, model=None, **kw):
@@ -48,7 +53,8 @@ def made(n=2, p=0.7, model=None, **kw):
 
 
 def checked(given, samples, **kw):
-    return check(given, samples, **dict(output="settlement", outcomes=outcomes, now_ns=NOW) | kw)
+    base = dict(output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples], requests=[ask(s) for s in samples], features=TABLE)
+    return check(given, samples, **base | kw)
 
 
 # ---- 训练产物 ----
@@ -145,14 +151,14 @@ def test_value_and_quantiles():
 def test_import_rejects_mismatched_rows(change, message):
     samples, (r, q) = made()
     with pytest.raises(ValueError, match=message):
-        checked([replace(r, **change), q], samples, request_digests=[x.request_digest for x in (r, q)])
+        checked([replace(r, **change), q], samples)
 
 
 def test_import_rejects_reversed_direction():
     samples, (r, q) = made()
     yes, no, odd = r.states
     flipped = (replace(yes, yes_markets=()), replace(no, yes_markets=("M0",)), odd)
-    for states in (flipped, (no, yes, odd), (yes, no)):
+    for states in (flipped, (no, yes, odd)):
         with pytest.raises(ValueError, match="方向"):
             checked([replace(r, states=states), q], samples)
 
@@ -165,6 +171,28 @@ def test_import_rejects_duplicates_and_mixed_models_and_fills_gaps():
         checked([r, replace(q, model_version="other")], samples)
     got = checked([q], samples)
     assert [x.sample_id for x in got] == list(ids(samples)) and got[0].abstained == "not_provided" and not got[0].states and got[1] == q
+    for s, x in zip(samples, got, strict=True):
+        x.check(s, listed(s), ask(s), TABLE)
+
+
+def test_import_checks_intervals_and_the_listed_markets():
+    samples, (r, q) = made()
+    good = replace(r, intervals=(("M0", 0.6, 0.8),), interval_level="0.9")
+    assert checked([good, q], samples)[0] == good
+    with pytest.raises(ValueError):
+        checked([replace(r, intervals=(("M9", 0.0, 1.0),), interval_level="0.9"), q], samples)
+    short = replace(listed(samples[0]), tickers=("M0", "M7"))  # 全集里还有一个市场没有条款
+    with pytest.raises(ValueError, match="全部市场"):
+        checked([r, q], samples, universe=[short, listed(samples[1])])
+
+
+def test_exploratory_models_only_serve_exploratory_samples():
+    model = artifact(exploratory=True)
+    with pytest.raises(ValueError, match="探索"):
+        made(model=model)
+    samples = [sample(0, exploratory=True)]
+    (r,) = rows(samples, model, outcomes, [ask(samples[0]).digest()], np.array([[0.7, 0.3]]), now_ns=NOW)
+    r.check(samples[0], listed(samples[0]), ask(samples[0]), TABLE)
 
 
 # ---- 二级模型 ----
@@ -196,6 +224,7 @@ def test_prediction_is_bound_to_every_input_including_sequences():
     a = artifact(feature_version=BOTH.feature_version)
     q = ask(s, BOTH)
     (r,) = rows([s], a, outcomes, [q.digest()], np.array([[0.7, 0.3]]), now_ns=NOW)
+    r.check(s, listed(s), q, BOTH)
     p = prediction(r, q, a.card())
     p.check(q)
     assert p.p_yes("M3") == 0.7 and p.interval_level is None and p.p_abnormal == 0

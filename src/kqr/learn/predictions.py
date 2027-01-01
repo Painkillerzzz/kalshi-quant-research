@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from kqr.data.types import PredictionRow, Slice
+from kqr.data.types import FeatureSet, PredictionRow, Slice, UniverseRow
 from kqr.learn.artifact import Artifact
 from kqr.learn.training import Scope
 from kqr.models.interface import Abstention, ModelCard, Prediction, PredictionRequest, State
@@ -40,6 +40,8 @@ def rows(
     for i, (s, asked) in enumerate(zip(slices, request_digests, strict=True)):
         if s.feature_version != model.feature_version:
             raise ValueError("样本的特征版本与模型不符")
+        if model.exploratory and not s.exploratory:
+            raise ValueError("探索性训练的模型只能用于探索性样本")
         if not model.states:
             answer = {"value": None if values is None else float(values[i])}
         else:
@@ -49,7 +51,7 @@ def rows(
             answer = {"states": (*(State(name, float(p) * (1 - abnormal), yes) for (name, yes), p in zip(named, values[i], strict=True)), State(ABNORMAL, abnormal, abnormal=True))}
         if quantiles:
             answer["quantiles"] = tuple(zip(quantiles[0], map(float, quantiles[1][i]), strict=True))
-        out.append(PredictionRow(**_keys(s), **shared, **answer, request_digest=asked, exploratory=s.exploratory or model.exploratory))
+        out.append(PredictionRow(**_keys(s), **shared, **answer, request_digest=asked, exploratory=s.exploratory))
     return out
 
 
@@ -58,9 +60,13 @@ def abstain(row: PredictionRow, reason: str) -> PredictionRow:
 
 
 def check(
-    given: Sequence[PredictionRow], slices: Sequence[Slice], *, output: str, outcomes: Outcomes | None, now_ns: int, request_digests: Sequence[str] | None = None,
+    given: Sequence[PredictionRow], slices: Sequence[Slice], *, output: str, outcomes: Outcomes | None, now_ns: int,
+    universe: Sequence[UniverseRow], requests: Sequence[PredictionRequest], features: FeatureSet,
 ) -> list[PredictionRow]:  # fmt: skip
-    """外部预测入库前的核对，按样本次序返回。没给出的样本记为放弃，留在覆盖分母里。"""
+    """外部预测入库前的核对，按样本次序返回。没给出的样本记为放弃，留在覆盖分母里。
+
+    universe 与 requests 逐项对应 slices，取自样本全集与自己发出的请求，不用提交方给的。
+    """
     if not given:
         raise ValueError("没有任何预测")
     by_id = {r.sample_id: r for r in given}
@@ -71,26 +77,29 @@ def check(
     if len({(r.model_id, r.model_version) for r in given}) != 1:
         raise ValueError("一次只核对一个模型的一个版本")
     out = []
-    for i, s in enumerate(slices):
-        keys, asked = _keys(s), request_digests[i] if request_digests else None
+    for s, row, request in zip(slices, universe, requests, strict=True):
+        keys, asked = _keys(s), request.digest()
         r = by_id.get(keys["sample_id"])
         if r is None:
             like = replace(given[0], mode="offline", available_at_ns=None, fold=None, train_cutoff_ns=None, model_ready_at_ns=None, generated_at_ns=now_ns)
-            out.append(replace(abstain(like, "not_provided"), **keys, request_digest=asked or s.content_sha256(), exploratory=s.exploratory))
+            r = replace(abstain(like, "not_provided"), **keys, request_digest=asked, exploratory=s.exploratory)
+            r.check(s, row, request, features)
+            out.append(r)
             continue
         who = f"{s.sample.entity} 在 {s.sample.decision_time_ns}"
-        if any(getattr(r, k) != v for k, v in keys.items()) or s.exploratory and not r.exploratory:
-            raise ValueError(f"{who} 的时刻、分组、快照或特征版本与样本不符")
-        if asked is not None and r.request_digest != asked:
+        if any(getattr(r, k) != v for k, v in keys.items()) or r.exploratory != s.exploratory:
+            raise ValueError(f"{who} 的时刻、分组、快照、特征版本或探索标记与样本不符")
+        if r.request_digest != asked:
             raise ValueError(f"{who} 的预测不是由这个请求产生的")
         if r.output != output:
             raise ValueError(f"{who} 的预测目标是 {r.output}，不是 {output}")
-        if r.states and (outcomes is None or sum(x.abnormal for x in r.states) != 1 or [(x.name, x.yes_markets) for x in r.states if not x.abnormal] != list(outcomes(s))):
-            raise ValueError(f"{who} 的状态次序、方向或异常状态与登记不符")
+        if r.states and (outcomes is None or [(x.name, x.yes_markets) for x in r.states if not x.abnormal] != list(outcomes(s))):
+            raise ValueError(f"{who} 的状态次序或方向与登记不符")
         if r.train_cutoff_ns is None:
             raise ValueError(f"{who} 缺少训练截止")
         if not (r.model_ready_at_ns or r.train_cutoff_ns) <= r.generated_at_ns <= now_ns:
             raise ValueError(f"{who} 的生成时间自相矛盾")
+        r.check(s, row, request, features)
         out.append(r)
     return out
 
