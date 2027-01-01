@@ -517,3 +517,20 @@ def test_g1_49_undo_returns_to_the_original_storage(root, capsys, monkeypatch):
     assert contents(root) == before
     assert main(["--data-dir", str(root), "--undo"]) == 0
     assert {p.name for p in (root / "sealed").iterdir()} == files and contents(root) == before and build(root, PLAN) == report and old_segments(root)
+
+
+def test_g1_109_06_an_unlistable_directory_is_reported_instead_of_nothing_to_do(root, monkeypatch, capsys):
+    """候选扫描失败一次：报错退出，原文不动；恢复后照常压缩。"""
+    from test_writer import unreadable
+
+    before = {p.name: p.read_bytes() for p in (root / "sealed").iterdir()}
+    for nth in range(1, 10):
+        with monkeypatch.context() as m:
+            seen = unreadable(m, root / "sealed", nth)
+            code = main(["--data-dir", str(root)])
+        if len(seen) < nth:
+            break
+        assert code == 1 and "无法列出" in capsys.readouterr().err
+        assert {p.name: p.read_bytes() for p in (root / "sealed").iterdir()} == before
+    assert nth > 2 and code == 0 and "失败 0 段" in capsys.readouterr().out
+    assert any(p.name.endswith(".jsonl.xz") for p in (root / "sealed").iterdir())
