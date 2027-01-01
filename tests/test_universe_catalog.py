@@ -2,7 +2,7 @@
 
 import pytest
 from test_contracts import ENV, T0, S, Tape, table
-from test_roster import listing, row
+from test_roster import listing, minute, owned, page, row
 
 from kqr.models.interface import MarketTerms
 from kqr.research.universe import Case, recover, roster
@@ -49,3 +49,25 @@ def test_a_market_is_required_only_from_when_it_was_known():
 def test_a_listing_past_its_age_limit_proves_nothing():
     with pytest.raises(ValueError, match="stale"):
         check(tape(row(1)), 1, age=15 * S)
+
+
+def test_a_listing_whose_first_page_points_further_is_never_complete():
+    """G2-CAT-名单-07：只收到第一页而游标非空，后面可能还有市场。即使第一页的市场都列入，也不能核对。"""
+    t = tape()
+    t.rows = [r for r in t.rows if r.get("path") != "/markets"]
+    page(t, 1, [row(1)], None, "next")
+    with pytest.raises(ValueError, match="不能证明完整"):
+        check(t, 1)
+
+
+def test_a_market_of_unknown_event_blocks_every_event_it_may_belong_to():
+    """市场 B 在两页同版本的目录里分属两个事件，分不清先后。它计入分母，当时的事件都不能说市场已列全。"""
+    t = Tape()
+    t.events(0, ("SYNBTC-E1", "SYNBTC"), ("SYNBTC-E2", "SYNBTC"))
+    for at, event in ((1, "SYNBTC-E1"), (2, "SYNBTC-E2")):
+        listing(t, minute(at), [row(3), owned(event, "13:00:00")])
+    times = range(T0 + minute(5) * S, T0 + minute(7) * S, 60 * S)
+    (m,) = [x for x in table(t.rows).roster_as_of(ENV, "SYNBTC", times[0], max_listing_age_ns=3600 * S).members if x.event_ticker is None]
+    roll = check(t, 3, age=3600 * S, times=times)
+    assert roll.unusable == tuple((m.ticker, None, at, "conflict") for at in times)
+    assert roll.blocked == tuple(("SYNBTC-E3", at) for at in times)

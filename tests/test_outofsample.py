@@ -759,7 +759,7 @@ def test_the_universe_is_recovered_from_the_catalog_of_the_moment(registry, tmp_
 @pytest.mark.parametrize("extra, total, unusable, shared", [
     (("Z", "EV-Z", 12, "needs_mapping"), 44, 22, 22),  # 别的事件：只进分母
     (("N", "EV-M", None, "conflict"), 44, 44, 0),  # 同一事件：整项不可作答
-    (("N", None, None, "unsupported"), 44, 22, 22),  # 连事件也读不出
+    (("N", None, None, "unsupported"), 44, 44, 0),  # 连事件也读不出：可能就是这个事件的，同样整项不可作答
     (("Z", "EV-Z", 1, "needs_mapping"), 22, 0, 22),  # 已收盘
     (("Z", "EV-Z", 1, None), 22, 0, 22),
 ])  # fmt: skip

@@ -118,7 +118,7 @@ def roster(catalog: ContractQuery, environment: str, series: Iterable[str], deci
 def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
     """逐个决策时刻把全集与目录当时已知的市场核对，不依赖盘口。
 
-    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。
+    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。所属事件不明的，该系列当时的各事件都不可作答。
     """
     listed: dict[tuple[str, int], dict[str, tuple[Case, MarketTerms]]] = {}
     for c in cases:
@@ -140,7 +140,9 @@ def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
             if m.reason is not None:
                 if c is None:
                     unusable.append((m.ticker, m.event_ticker, t, m.reason))
-                if key := c.key if c else events.get(m.event_ticker):
+                if c is None and m.event_ticker is None:  # 可能属于当时的任何一个事件，都不能说市场已列全
+                    blocked |= dict.fromkeys(events.values())
+                elif key := c.key if c else events.get(m.event_ticker):
                     blocked[key] = None
             elif c is None:
                 raise ValueError(f"目录当时已有的市场没有列入预测全集: {m.ticker}，时刻 {t}")
