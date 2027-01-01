@@ -364,7 +364,10 @@ def test_a_request_takes_its_event_and_markets_from_the_universe():
     assert [m.ticker for m in both.request(two_events(), SET, event_ticker="E2").markets] == ["M2", "M3"]
     for source, row, event in (
         (both, two_events(), None),  # 没有点名
+        (both, two_events(), ""),
+        (both, two_events(), " "),
         (both, two_events(), "E3"),
+        (piece(terms=(TERMS,)), universe(), ""),  # 只有一个事件时，显式给出的也须对得上
         (piece(terms=terms[:2]), two_events(), "E2"),  # 漏了一个分桶
         (both, universe(), "E1"),  # 条款含名单之外的市场
         (piece(terms=(TERMS,)), universe(sample=replace(SAMPLE, decision_time_ns=T + S)), None),
@@ -618,19 +621,44 @@ def test_one_revision_cannot_rewrite_what_is_already_settled():
             known_by([later(**bad), first], T)
         assert history([replace(later(**bad), revision=1, observation=0), first])[0] == first
     assert history([later(reason="tie"), first, first]) == (first, later(reason="tie"))
-    exact = later(settled_at_ns=T + 5)  # 先只到秒，后补足同一秒内的精度
-    assert history([exact, first]) == (first, exact)
-    with pytest.raises(ValueError, match="另立修订"):
-        history([exact, replace(first, observation=2, available_at_ns=T + 2 * S)])
     skipped = [result(), result(1, at=T + S, final_value_raw="71"), result(2, at=T + 2 * S, settled_at_ns=T)]  # 隔一次观测才清空
     with pytest.raises(ValueError, match="另立修订"):
         history(skipped)
 
 
+def test_only_a_time_marked_coarse_may_gain_precision_within_a_revision():
+    """整秒的数值不能说明来源只给到秒，须由写入方按来源标明。"""
+    row = lambda n, at, coarse=False, **kw: result(n, at=T + n * S, settled_at_ns=at, settled_at_coarse=coarse, **kw)  # noqa: E731
+    for later in (row(1, T + S // 2), row(1, T), row(1, T, True)):  # 同一秒内的精确值；恰为整秒的精确值；仍只到秒
+        assert history([later, row(0, T, True)])[-1] == later
+    for a, b in (
+        ((T, False), (T + S // 2, False)),  # 精确的整秒，同一秒内另一个精确值
+        ((T, True), (T + S, False)),  # 不在同一秒
+        ((T, True), (T + S, True)),
+        ((T + S // 2, False), (T, True)),  # 精度倒退
+        ((T, False), (T, True)),  # 数值相同也是倒退，否则下一次可再改写
+    ):
+        with pytest.raises(ValueError, match="另立修订"):
+            history([row(0, *a), row(1, *b)])
+        assert len(history([row(0, *a), row(0, *b, revision=1)])) == 2
+    for bad in (dict(at=T + 1), dict(at=None)):
+        with pytest.raises(ValueError, match="只到秒"):
+            row(0, coarse=True, **bad)
+    v3 = dict(tier="V3", available_at_ns=None, assumed_at_ns=T)
+    for ours, theirs, agree in (((T, True), (T + 5, False), True), ((T + 5, False), (T, True), True), ((T, False), (T + 5, False), False), ((T, False), (T, False), True), ((T, True), (T + S, True), False)):
+        rows = (row(0, *ours), replace(row(1, *theirs), **v3))
+        for pair in (rows, (replace(rows[1], observation=0), replace(rows[0], observation=1))):
+            if agree:
+                assert history(pair) == pair
+            else:
+                with pytest.raises(ValueError, match="另立修订"):
+                    history(pair)
+
+
 def test_backfilled_rows_are_not_mixed_into_what_was_provably_known():
     """没有时间证据的补齐不要求有证据的下一次观测照抄，否则等于替它作证；内容仍不得相左。"""
     guess = result(1, tier="V3", at=None, assumed_at_ns=T, final_value_raw="71", settled_at_ns=T + 5)
-    last = result(2, at=T + S, settled_at_ns=T)
+    last = result(2, at=T + S, settled_at_ns=T, settled_at_coarse=True)
     rows = (result(), guess, last)
     assert history(rows) == rows and known_by(rows, T + S) == last
     for bad in (dict(final_value_raw="72"), dict(settled_at_ns=T + S), dict(result="no", yes_value_e4=0)):
