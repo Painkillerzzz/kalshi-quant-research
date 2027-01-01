@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 
 from kqr.core.durable import sync
 
-SCHEMA_VERSION = "book-tables/3"
+SCHEMA_VERSION = "book-tables/4"
 HOUR_NS = 3600 * 10**9
 BATCH = 20_000
 I, T = pa.int64(), pa.string()
@@ -30,6 +30,7 @@ SCHEMAS = {
     "book_deltas": _schema(**FRAME, **LEVEL),
     "book_states": _schema(lane=T, market=T, available_at_ns=I, ingest_seq=I, state=T, cause_=T, evidence_ref=T),
     "book_proofs": _schema(lane=T, available_at_ns=I, ingest_seq=I),
+    "trade_proofs": _schema(lane=T, available_at_ns=I, ingest_seq=I, since_ms_=I, proved_ms_=I, cause_=T, evidence_ref=T),
     "depth_intervals": _schema(lane=T, market=T, start_ns=I, end_ns=I, state=T, cause_=T, evidence_ref=T),
     "certified_intervals": _schema(lane=T, market=T, start_ns=I, end_ns=I, state=T, cause_=T, evidence_ref=T),
     "trade_evidence": _schema(**TRADE),
