@@ -106,6 +106,58 @@ class RuleChange:
 
 
 @dataclass(frozen=True)
+class CatalogMember:
+    """某时刻已知的一个市场。reason 与 contract_as_of 当时的原因相同；为空才有可用的定义。"""
+
+    ticker: str
+    event_ticker: str | None  # 来源未给出则为空
+    close_time_ns: int | None  # 当时所知的收盘时刻，不论映射是否获批。没有来源写明、读不出、或各来源不一致又分不清先后时为空
+    first_seen_ns: int  # 首次收到提及该市场的证据。证据可以是目录页、帧或事件内嵌的市场
+    evidence_id: str  # 首次见到的证据
+    reason: str | None
+    detail: str | None
+    related_evidence: tuple[str, ...] = ()
+    close_evidence_ids: tuple[str, ...] = ()  # 收盘时刻所据的证据；收盘为空时是相争或读不出的各份
+
+
+@dataclass(frozen=True)
+class CatalogEvent:
+    event_ticker: str
+    first_seen_ns: int
+    evidence_id: str
+
+
+@dataclass(frozen=True)
+class ListingFailure:
+    """一次没能走完的目录查询，在 at_ns 收到的这一页上中断。"""
+
+    at_ns: int
+    reason: str
+    evidence_id: str
+
+
+@dataclass(frozen=True)
+class CatalogRoster:
+    """某系列在决策时刻已知的全部市场。complete 为假时名单可能有缺，不得当作全集。"""
+
+    environment: str
+    series_ticker: str
+    decision_time_ns: int
+    members: tuple[CatalogMember, ...]
+    events_without_markets: tuple[CatalogEvent, ...]  # 事件目录或事件帧提到，但还没有见到其市场
+    complete: bool  # 最近一次走完的目录在龄期内，且此前已知的市场要么在列，要么可证已收盘
+    reason: Literal["not_yet_available", "stale", "conflict", "unsupported"] | None
+    detail: str | None
+    listed_at_ns: int | None  # 最近一次走完的目录，其首页的请求时刻；没有记录则为收到时刻。此后新增的市场不在保证之内
+    close_from_ns: int | None  # 该次目录只列收盘不早于此刻的市场。为空即不限
+    pages: int  # 多于一页时，翻页途中改了收盘时间的市场可能被跳过
+    missing: tuple[str, ...]  # 已知未收盘，该次目录却没有列出
+    unresolved: tuple[str, ...]  # 该次目录没有列出，又不能证明已收盘：只有帧提到、收盘读不出、有争议或归属不可证
+    last_failure: ListingFailure | None  # 该次目录起点之后最近一次失败。不影响该次目录，也不刷新其龄期
+    evidence_ids: tuple[str, ...]  # 该次目录的各页
+
+
+@dataclass(frozen=True)
 class FeeVersion:
     """一段生效区间内的费率。系数与乘数为十进制文本。"""
 
@@ -128,6 +180,10 @@ class FeeVersion:
 
 class ContractQuery(Protocol):
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def roster_as_of(self, environment: str, series: str, decision_time_ns: int, *, max_listing_age_ns: int | None) -> CatalogRoster:
+        """该系列当时已知的全部市场，以及这份名单是否完整。"""
+        ...
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """现行来源给出的各字段变更，供模拟交易所一侧使用。含事后信息，不得用于决策。"""
