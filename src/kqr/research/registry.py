@@ -58,17 +58,20 @@ class Opening:
     sealed: tuple[tuple[int, int], ...]
 
 
+WAIT_S = 60  # 等另一个进程或另一份复制件写完的秒数，超过即报错，不会跳过核对
+
+
 class Registry:
     def __init__(self, path: Path, *, sealed: Path, anchor: Path | None = None, clock: Callable[[], int] = time.time_ns):
         self._sealed, self._clock = Path(sealed), clock
-        self._db = sqlite3.connect(path, isolation_level=None)
+        self._db = sqlite3.connect(path, isolation_level=None, timeout=WAIT_S)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
         self._anchor = None
         try:
             if anchor is not None:
-                self._anchor = sqlite3.connect(anchor, isolation_level=None)
+                self._anchor = sqlite3.connect(anchor, isolation_level=None, timeout=WAIT_S)
                 self._anchor.execute("PRAGMA synchronous=FULL")
                 self._anchor.executescript(ANCHOR)
                 with self._write():
@@ -347,7 +350,8 @@ class Registry:
 class _Transaction:
     """先取写锁再读状态，两个进程不会各自读到旧状态后都写入。
 
-    接有锚点时分三步：锚点记下旧末行与将写入的各行，登记库提交，锚点改记新末行。停在任一步都能由下一次打开补完，不丢也不重。
+    登记库的写锁管不到它的复制件，所以接有锚点时另取锚点的写锁，从核对末行一直持有到待写内容落盘，复制件之间因此也排成先后。
+    随后分三步：锚点记下旧末行与将写入的各行，登记库提交，锚点改记新末行。停在任一步都能由下一次打开补完，不丢也不重。
     """
 
     def __init__(self, registry: Registry):
@@ -355,27 +359,38 @@ class _Transaction:
 
     def __enter__(self):
         self._db.execute("BEGIN IMMEDIATE")
+        anchor = self._r._anchor
         try:
+            if anchor is not None:
+                anchor.execute("BEGIN IMMEDIATE")
             self._r._current()
-            self._start = self._anchored()
+            _step("checked")
+            if anchor is not None:
+                self._start = anchor.execute("SELECT head, pending FROM anchor").fetchone()
         except BaseException:
-            self._db.execute("ROLLBACK")
+            self._undo()
             raise
 
     def __exit__(self, kind, *_):
-        if kind or self._r._anchor is None:
-            self._db.execute("ROLLBACK" if kind else "COMMIT")
+        if kind:
+            self._undo()
+            return
+        if self._r._anchor is None:
+            self._db.execute("COMMIT")
             return
         anchor = self._r._anchor
         try:
-            rows = self._db.execute("SELECT * FROM log WHERE seq > coalesce((SELECT seq FROM log WHERE chain=?), 0) ORDER BY seq", (self._start[0],)).fetchall()
+            since = self._db.execute("SELECT seq FROM log WHERE chain=?", (self._start[0],)).fetchone()
+            if self._start[0] and since is None:
+                raise StaleRegistry("登记库里查不到锚点的末行，不能判断哪些是新增")
+            rows = self._db.execute("SELECT * FROM log WHERE seq > ? ORDER BY seq", since or (0,)).fetchall()
             if rows:
-                # 比较并更换：取得写锁之后别的复制件若已前进，这里改不动任何一行
                 done = anchor.execute("UPDATE anchor SET head=?, pending=? WHERE head=? AND pending IS ?", (self._start[0], json.dumps(rows, ensure_ascii=False), *self._start)).rowcount
                 if done != 1:
                     raise StaleRegistry("别的复制件已继续登记，这一份不能再用")
+            anchor.execute("COMMIT")
         except BaseException:
-            self._db.execute("ROLLBACK")
+            self._undo()
             raise
         if not rows:
             self._db.execute("COMMIT")
@@ -385,8 +400,10 @@ class _Transaction:
         _step("before_confirm")
         anchor.execute("UPDATE anchor SET head=?, pending=NULL WHERE head=? AND pending=?", (rows[-1][-1], self._start[0], json.dumps(rows, ensure_ascii=False)))
 
-    def _anchored(self) -> tuple[str, str | None]:
-        return ("", None) if self._r._anchor is None else self._r._anchor.execute("SELECT head, pending FROM anchor").fetchone()
+    def _undo(self) -> None:
+        for db in (self._db, self._r._anchor):
+            if db is not None and db.in_transaction:
+                db.execute("ROLLBACK")
 
 
 def _step(name: str) -> None:

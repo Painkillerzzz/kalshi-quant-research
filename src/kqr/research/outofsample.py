@@ -342,7 +342,7 @@ class OutOfSample:
                 "coverage:closed": str(count(c for c in cases if c.excluded is None and c.labels) - count(live)),
                 "coverage:unusable": str(len(roll.unusable) + count(live) - count(answerable))}  # fmt: skip
         if not answerable:
-            return out | {COVERAGE: "0"}, cited
+            return out | {COVERAGE: "0", f"{COVERAGE}:{COUNTED[COVERAGE]}": "0"}, cited
         scores = {side: score(done.forecasts[side]) for side in given}
         if MARKET_MID in names:
             scores[MARKET_MID] = mid_scores(answerable, setup.environment, mids)
