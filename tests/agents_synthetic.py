@@ -25,7 +25,7 @@ def task(sample="s1", *, states=BINARY, deadline=T0 + 120 * S, event="E", env="s
 
 
 def member(name, **kw):
-    return Member(**{"member_id": name, "provider": "fixture", "model_id": f"model-{name}", "model_version": "1", "prompt_version": "p1", "knowledge_cutoff_ns": T0 - 100 * S} | kw)
+    return Member(**{"member_id": name, "provider": "fixture", "model_id": f"model-{name}", "model_version": "1", "prompt_version": "p1", "knowledge_cutoff_ns": T0 - 100 * S, "sources": ()} | kw)
 
 
 def says(name, value, status="ok"):

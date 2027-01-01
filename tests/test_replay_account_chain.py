@@ -19,7 +19,7 @@ from kqr.book.types import Book as Depth
 from kqr.catalog.fees import FeeTable
 from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Answer
-from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, SettlementPaid, decode
+from kqr.ledger.types import CancelRequested, Determination, Intent, MarketRef, OrderClosed, SettlementPaid
 from kqr.oms.ports import Scopes
 from kqr.oms.replay_account import ReplayAccount
 from kqr.replay.api import Event, Kind, LatencyModel, Tier, TiePolicy
@@ -232,7 +232,7 @@ def test_正式账户的费率依据在研究导出时逐条与费率表核对(d
     begin = T0 - T0 % day
     account, events = desk(), [BOOK, *life()]
     r, venue = run(account, events=events)
-    facts = [(decode(json.loads(body)), max(at, begin)) for at, body in account.oms.account._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+    facts = [(fact, max(at, begin)) for fact, at in account.facts()]
     other = Polls().quiet(H).quiet(2 * H)
     other.rows = [x | {"raw_ref": "other-" + x["raw_ref"]} for x in other.rows]
 
@@ -244,6 +244,43 @@ def test_正式账户的费率依据在研究导出时逐条与费率表核对(d
     assert [p.net_e6 for p in out.positions] == [2_000_000 - 1_114_800] and "fee_table_unbound" not in out.issues
     with pytest.raises(ValueError, match="费率表"):
         export(other)
+
+
+def test_恰好全部成交的订单以该笔成交记终态_导出认可_改了依据则拒绝(desk):
+    """订单管理在成交满额时即记终态，依据是那笔成交，不等同刻随后的终态回报。"""
+    day = 24 * H
+    begin, account, events = T0 - T0 % day, desk(), [BOOK, *life()]
+    plan = {SEE: (replace(intent(), count_e2=200),)}
+    r, _ = run(account, plan, events=events)
+    facts = [(fact, max(at, begin)) for fact, at in account.facts()]
+    (closed,) = [f for f, _ in facts if isinstance(f, OrderClosed)]
+    assert closed.reason == "filled" and closed.evidence_id in {t["report"]["body"]["evidence_id"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "fill"}
+
+    def export(facts):
+        source = Source(r, settings(), tuple(events), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), lambda *_: Grade.C, FeeTable(BASE.rows, SCHEDULE))
+        return export_run(account.ledger, facts, source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)
+    assert [(o.requested_e2, o.filled_e2) for o in export(facts).orders] == [(200, 200)]
+    with pytest.raises(ValueError):
+        export([(replace(f, evidence_id="other") if f is closed else f, at) for f, at in facts])
+
+
+class Twice(SimVenue):
+    """每笔成交回报送两次，成交标识相同、回报标识不同。"""
+
+    def on_submission(self, submission, at_ns):
+        return [x for r in super().on_submission(submission, at_ns) for x in ((r, replace(r, report_id=r.report_id + "-again")) if r.kind == "fill" else (r,))]
+
+
+def test_成交回报重复送达时只计一次_全部成交的订单照常导出(desk):
+    """两档 2 张与 1 张合成 3 张。若把重复的第一笔再计一次，累计会越过委托数量，真正补满的那笔就对不上。"""
+    day = 24 * H
+    begin, account, events = T0 - T0 % day, desk(), [BOOK, *life()]
+    r, _ = run(account, {SEE: (replace(intent(), count_e2=300, limit_yes_e4=5700),)}, events=events, venue_type=Twice)
+    fills = [t["report"]["body"]["fill_id"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "fill"]
+    assert (len(fills), len(set(fills))) == (4, 2)
+    source = Source(r, settings(), tuple(events), Twice(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), lambda *_: Grade.C, FeeTable(BASE.rows, SCHEDULE))
+    out = export_run(account.ledger, [(f, max(at, begin)) for f, at in account.facts()], source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)
+    assert [(o.requested_e2, o.filled_e2) for o in out.orders] == [(300, 300)]
 
 
 class Gap(FeeTable):
@@ -276,7 +313,7 @@ def test_搁置的成交在之后的回报中入账_依据随实际入账的回�
 
     day = 24 * H
     begin = T0 - T0 % day
-    facts = [(decode(json.loads(body)), max(t, begin)) for t, body in account.oms.account._db.execute("SELECT at_ns, body FROM ledger_facts ORDER BY seq")]
+    facts = [(fact, max(t, begin)) for fact, t in account.facts()]
 
     def export(edit=lambda trace: None, keep=facts):
         trace = json.loads(json.dumps(r.trace))
@@ -298,3 +335,20 @@ def test_搁置的成交在之后的回报中入账_依据随实际入账的回�
     for target in (("fill", early), ("rested", early), ("accepted", early), ("closed", late)):
         with pytest.raises(ValueError, match="费率依据"):
             export(move(*target))
+
+
+def test_已知限制_补满订单的成交曾被搁置时_导出拒绝而不是放行(desk):
+    """成交送达时查不到费率而搁置，稍后由别的订单的回报带动入账，终态时刻因此晚于成交送达时刻。导出对不上，整次运行不能用：偏严，不会放过错的。"""
+    other = "i52"  # 抖动由标识决定：i52 的首个回报落在 i1 的成交与它自己的终态回报之间，由它带动入账
+    slow, day = replace(LATENCY, jitter_ns=10_000 * MS), 24 * H
+    events, begin = [BOOK, *life()], T0 - T0 % day
+    plan = {SEE: (replace(intent(name="i1", tif="gtc", until=T0 + 9 * H), count_e2=200), replace(intent(name=other, tif="gtc", until=T0 + 9 * H), limit_yes_e4=5000))}
+    probe, _ = run(desk(), plan, events=events, latency=slow)
+    table = Gap(SEE + 1, min(t["at_ns"] for t in probe.trace if t["type"] == "report" and t["report"]["body"]["intent_id"] == other))
+    account = desk(table)
+    r, _ = run(account, plan, events=events, latency=slow)
+    (at,) = [at for f, at in account.facts() if isinstance(f, OrderClosed) and f.intent_id == "i1" and f.reason == "filled"]
+    assert at > max(t["at_ns"] for t in r.trace if t["type"] == "report" and t["report"]["kind"] == "fill" and t["report"]["body"]["intent_id"] == "i1")
+    source = Source(r, settings(latency=slow), tuple(events), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), lambda *_: Grade.C, table)
+    with pytest.raises(ValueError, match="i1 的成交或终态不在"):
+        export_run(account.ledger, [(f, max(t, begin)) for f, t in account.facts()], source, start_ns=begin, end_ns=begin + day, group_of=lambda m: m.event_ticker, max_quote_age_ns=day)

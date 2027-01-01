@@ -11,9 +11,9 @@
       "view": "base",
       "answer_timeout_ns": 30000000000,
       "members": [
-        {"member_id": "a", "provider": "fixture", "model_id": "synthetic-a", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0},
-        {"member_id": "b", "provider": "fixture", "model_id": "synthetic-b", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0},
-        {"member_id": "c", "provider": "fixture", "model_id": "synthetic-c", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0}
+        {"member_id": "a", "provider": "fixture", "model_id": "synthetic-a", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0, "sources": []},
+        {"member_id": "b", "provider": "fixture", "model_id": "synthetic-b", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0, "sources": []},
+        {"member_id": "c", "provider": "fixture", "model_id": "synthetic-c", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0, "sources": []}
       ],
       "rules": [{"name": "max_voting"}, {"name": "max_voting", "strict_majority": true}, {"name": "mean_probability"}],
       "debate": {"rounds": 1, "challenge_timeout_ns": 20000000000, "revise_timeout_ns": 20000000000, "stop_spread": 0.02},

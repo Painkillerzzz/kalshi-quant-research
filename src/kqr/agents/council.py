@@ -146,6 +146,8 @@ class Mailbox:
         if not m.sources:
             return "no_source"
         sender, recipient = self._members[m.sender], self._members[m.recipient]
+        if sender.sources is None:  # 不知道它的话受什么内容影响，就无从核对外发
+            return "sources_undeclared"
         # 按授予的工具判断，不看实际用没用：接收方的工具须包含发送方的，因此经多人转述也传不出去
         if not set(sender.tools) <= set(recipient.tools):
             return "tool_not_permitted"
@@ -170,8 +172,9 @@ class Council:
         """一轮独立作答，互不可见。同一次执行不能重复，另一组成员要各自作答时用 scope 区分。"""
         roster = self._equipped(roster)
         start = task.request.decision_time_ns
-        turns = [Turn(task, m, ANSWER, 0, replica, start, min(start + timeout_ns, task.deadline_ns), scope=scope) for m in roster]
-        return self._phase(turns, {m.member_id: _given(task) for m in roster})
+        seen = {m.member_id: _given(task, m) for m in roster}
+        turns = [Turn(task, m, ANSWER, 0, replica, start, min(start + timeout_ns, task.deadline_ns), scope=scope, sources=tuple(sorted(seen[m.member_id].sources))) for m in roster]
+        return self._phase(turns, seen)
 
     def debate(self, task: Task, roster: Sequence[Member], initial: Phase, plan: DebatePlan) -> Debate:
         """从已封存的首轮开始。首轮结果原样保留，不受后续影响。
@@ -218,8 +221,8 @@ class Council:
         """公布上一阶段的结果，再让各成员作答。质疑阶段公布观点，修订阶段公布质疑。"""
         opens, sent, refused = last.closes_at_ns, len(box.messages), len(box.rejected)
         deadline = min(opens + timeout_ns, task.deadline_ns)
-        given = _given(task)  # 当前任务自身的来源每轮都计入，不只依赖上一阶段的记录
-        had = {k: replace(v, sources=v.sources | given.sources, evidence=v.evidence | given.evidence) for k, v in last.seen.items()}
+        given = {m.member_id: _given(task, m) for m in roster}  # 任务与成员自身的来源每轮都计入，不只依赖上一阶段的记录
+        had = {k: replace(v, sources=v.sources | given[k].sources, evidence=v.evidence | given[k].evidence) for k, v in last.seen.items()}
         for a in last.answers:
             bodies = [(m.member_id, a.statement) for m in roster if m.member_id != a.member_id] if kind == CHALLENGE else [(c.target, c) for c in a.challenges]
             for to, body in bodies:
@@ -235,9 +238,9 @@ class Council:
             names = _aliases(task, me, roster)
             aliases[me] = {alias: p for p, alias in names.items()}
             peers = tuple(Peer(alias, said.get(p), (replace(against[p], target="you"),) if p in against else ()) for p, alias in names.items() if p in said or p in against)
-            turns.append(Turn(task, m, kind, n, last.replica, opens, deadline, own[me], peers, last.scope))
             before = had[me]
             seen[me] = replace(before, sources=before.sources | {s for x in inbox for s in x.sources}, evidence=before.evidence | {e for x in inbox for e in x.body.evidence_ids})
+            turns.append(Turn(task, m, kind, n, last.replica, opens, deadline, own[me], peers, last.scope, tuple(sorted(seen[me].sources))))
         return replace(self._phase(turns, seen, aliases, dispatched), messages=new, rejected=tuple(box.rejected[refused:]))
 
     def _phase(self, turns: list[Turn], seen: dict[str, Seen], names: Mapping[str, Mapping[str, str]] | None = None, dispatched: list[str] | None = None) -> Phase:
@@ -378,9 +381,9 @@ def _delivered(phase: Phase) -> dict[str, dict[str, Statement]]:
     return out
 
 
-def _given(task: Task) -> Seen:
-    """任务本身交给每位成员的来源与证据。"""
-    return Seen(frozenset(task.sources.values()), task.request.evidence_ids)
+def _given(task: Task, member: Member) -> Seen:
+    """任务交给成员的来源与证据，加上成员自带内容的来源。"""
+    return Seen(frozenset({*task.sources.values(), *(member.sources or ())}), task.request.evidence_ids)
 
 
 def _ordered(roster: Sequence[Member]) -> list[Member]:
