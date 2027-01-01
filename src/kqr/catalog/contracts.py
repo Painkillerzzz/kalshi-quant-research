@@ -16,6 +16,7 @@ from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
 from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, ExploratoryContract, FeeQuery, PriceRange, RuleChange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
 from kqr.core.visibility import Answer, Fact, FactTable, _instant
+from kqr.standard.relay import frame_key
 
 SERIES_PAGE = re.compile(r"/series/(?!fee_changes$)([A-Za-z0-9_.-]+)")
 STRIKES = {"greater": (True, False), "greater_or_equal": (True, False), "less": (False, True), "less_or_equal": (False, True), "between": (True, True)}
@@ -377,15 +378,21 @@ class ContractTable:
             return
         name = body.get("market_ticker" if kind == "market_lifecycle_v2" else "event_ticker") if isinstance(body, dict) else None
         name = name if isinstance(name, str) and name else None
-        if kind == "event_lifecycle" and not all(type(msg.get(k)) is int for k in ("sid", "seq")):
-            raise _Unreadable("unsequenced_frame")  # 没有帧键就查不出矛盾，不能作证
-        env, key = rec["environment"], (rec["environment"], rec["connection_instance_id"], str(msg.get("sid")), str(msg.get("seq")))
+        sid, seq = frame_key(msg)
+        env, key = rec["environment"], (rec["environment"], rec["connection_instance_id"], sid, seq)
         sent = msg.get("sending_ts_ms")
         span = (sent * 10**6, (sent + 1) * 10**6) if type(sent) is int else None
         sent = span[0] if span else rec["received_at_ns"]
         patch = _patch(body) if kind == "market_lifecycle_v2" and name else None
         if kind == "market_lifecycle_v2" and name:
             self._sightings.market(rec, name.partition("-")[0], name)  # 帧不给出系列，按代码前缀归入
+        if sid is None:  # 没有合格的帧键就查不出矛盾，不能作证。所称的变更不采用，但合约可能确实变了，停到更晚的目录页为止
+            if patch is not None:
+                if "close_time" in patch:
+                    self._closes.void(rec, name, [(span, rec["raw_ref"])])
+                    self._touched.add(name)
+                self._distrust(rec, env, name, rec["raw_ref"], sent)
+            raise _Unreadable("unsequenced_frame")
         claim = _Claim(span, patch or {}, rec["received_at_ns"], rec["raw_ref"])
         if first := self._frames.get(key):
             sha, first_ref, first_kind, first_name, first_sent, source = first

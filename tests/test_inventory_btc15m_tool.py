@@ -548,11 +548,11 @@ def test_frames_without_a_whole_identity_never_give_a_label(world, take, bad):
 @pytest.mark.parametrize("ours_first", [True, False])
 @pytest.mark.parametrize("theirs", [{"seq": "7"}, {"sid": "1"}])
 def test_a_key_written_as_text_elsewhere_is_judged_as_by_the_whole_record(world, take, ours_first, theirs):
-    """结算表不采信也不理会这样的帧；合约规则表仍按文本相同算撞号。裁剪后两处都与全量一致。"""
+    """帧号不是整数的帧，结算表与合约规则表都不采信，也不算撞号。裁剪后两处都与全量一致。"""
     pair = [(MARKET, "close_date_updated", {"seq": 7, "close_ts": CLOSE}), ("OTHER-1-A", "determined", {"seq": 7, **theirs})]
     world.frames = [(OPEN + 400 + n, *x) for n, x in enumerate(pair if ours_first else reversed(pair))]
     got, (said, contract) = take()[1], whole(world)
-    assert slot(got)["label"]["state"] == said[0] == "usable" and missing(got)[10] == [f"contract:{contract}"] == ["contract:conflict"]
+    assert slot(got)["label"]["state"] == said[0] == "usable" and missing(got)[10] == [] and contract is None
 
 
 @pytest.mark.parametrize("ours_first", [True, False])
