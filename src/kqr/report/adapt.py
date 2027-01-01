@@ -190,7 +190,9 @@ def _records(records, trace) -> dict:
             raise ValueError(f"{r.intent.intent_id} 有两份不同的撮合记录")
     requests, arrived, closed = {}, {}, {}
     for t in trace:
-        if t["type"] == "gate":
+        if t["type"] in ("gate", "guard"):  # guard 是账户自行撤单，只含撤单请求；有它不等于停机
+            if t["type"] == "guard" and any("outcome_side" in s["body"] for s in t["submissions"]):
+                raise ValueError("账户自行核对只能撤单，记录里却有新单")
             requests |= {s["request_id"]: s["body"] for s in t["submissions"]}
         elif t["type"] == "arrival":
             if (body := requests.get(t["request_id"])) is None:

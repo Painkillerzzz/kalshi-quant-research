@@ -82,6 +82,22 @@ class Deaf(Desk):
             super().on_report(report, now_ns)
 
 
+class Stops(Desk):
+    """账户自行撤单：first 起每次核对都撤一次，编号各不相同，至多 times 次。"""
+
+    def __init__(self, first, times):
+        super().__init__()
+        self.first, self.times, self.sent = first * MS, times, 0
+
+    def on_clock(self, now_ns):
+        if now_ns < self.first or self.sent == self.times or self.ledger.order("i1") is None:
+            return GateResult()
+        self.sent += 1
+        body = CancelRequested(ENV, "i1", "stop")
+        self.ledger.apply(body, now_ns)
+        return GateResult((Submission(f"stop:{self.sent}", (ENV, T), body),))
+
+
 class DropsFills(Desk):
     def on_report(self, report, now_ns):
         if not isinstance(report.body, Fill):
@@ -739,6 +755,25 @@ def test_funnel_never_merges_one_reason_from_two_sources():
     assert (a.closed_reason, b.closed_reason, b.cause) == ("ioc_remainder", "ioc_remainder", None)
     rows = replay_section(r, [a, replace(b, cause="ioc_remainder")], (), run_id="r")["funnel"]
     assert sorted((f["reason_source"], f["count"]) for f in rows if f["reason"] == "ioc_remainder" and f["stage"] in ("filled", "partially_filled", "unfilled")) == [("venue_record", 1), ("venue_report", 1)]
+
+
+@pytest.mark.parametrize("order_first", [True, False])
+def test_cancels_sent_by_the_account_itself_are_matched_by_request(order_first):
+    """账户自行撤单记在 guard 里：同一委托撤两次、撤单先于委托到达都能对上；不算意图，也不因此告警。"""
+    r, ledger, venue = run([BOOK], intent(tif="gtc", valid_until_ns=4900 * MS), gtc="rest", account=Stops(2000, 2), **({} if order_first else {"jitter": 1500, "seed": 56}))
+    sent = [s["request_id"] for t in r.trace if t["type"] == "guard" for s in t["submissions"]]
+    assert sent == ["stop:1", "stop:2"] and set(sent) <= set(arrived := [t["request_id"] for t in r.trace if t["type"] == "arrival"])
+    assert (arrived[0] == "request:i1") == order_first
+    page = replay_section(r, venue.records(), (), run_id="r")
+    got = {(f["stage"], f["reason"]): f["count"] for f in page["funnel"]}
+    assert got["intent", None] == got["approved", None] == 1 and page["alerts"] == []
+    s = account_section(ledger, venue.records(), r.trace, run_id="x", end_ns=9000 * MS)
+    assert [(o["order_id"], o["state"], o["unfilled_reason"]) for o in s["orders"]] == [("i1", "canceled", "user")] and s["alerts"] == []
+    with pytest.raises(ValueError, match="没有送出记录"):
+        funnel(cut(r, tuple(t for t in r.trace if t["type"] != "guard")), venue.records())
+    posing = tuple(t | {"type": "guard"} if t["type"] == "gate" else t for t in r.trace)  # 新单冒充账户自行撤单，会绕过意图与风控的计数
+    with pytest.raises(ValueError, match="只能撤单"):
+        funnel(cut(r, posing), venue.records())
 
 
 def test_reason_seen_only_in_the_venue_record_is_marked_unverified():
