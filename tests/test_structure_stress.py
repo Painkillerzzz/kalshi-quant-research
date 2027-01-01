@@ -53,7 +53,7 @@ class Announced(Account):
     def on_report(self, report, now):
         if isinstance(report.body, Fill):
             (self.w.terms,) = self._terms(report.body.exec_at_ns, report.body.exec_at_ns, now)
-        super().on_report(report, now)
+        return super().on_report(report, now)  # 父类若给出费用依据，须原样转交
 
 
 class Desk:
@@ -86,13 +86,28 @@ class Desk:
         return Completed(account.book, account.facts, Source(result, config, tuple(w.events), venue(), lambda *_: Grade.C, setup.fees))
 
 
-def judged(registry, desk, fees=None, versions=(FEE.fee_version_id,), **kw):  # noqa: F811
-    """登记后滚动检验，返回第一轮各情景的报告。"""
+def rolled(registry, desk, fees=None, versions=(FEE.fee_version_id,), **kw):  # noqa: F811
+    """登记后滚动检验，返回 (轮次, 情景) → 报告。"""
     e = experiment(scope={"series": [SERIES]}, costs={"fee_version_ids": list(versions)})
     registry.register(e)
     protocol = Protocol(opening_cash_e6=CASH, max_quote_age_ns=D, group_of=lambda m: m.event_ticker, group_rule="event/1", **kw)
     out = OutOfSample(registry, e.experiment_id, desk, fees=fees or Fees(NOW_FEE), inputs={}, protocol=protocol).rolling("test", {"size": "100"}, seed=1, code_commit=CODE)
-    return {o.scenario: o.report for o in out if o.fold == 0}
+    return {(o.fold, o.scenario): o.report for o in out}
+
+
+def judged(*args, **kw):
+    """只看第一轮。"""
+    return {scenario: r for (fold, scenario), r in rolled(*args, **kw).items() if fold == 0}
+
+
+def filled(desk, scenario, day):
+    """某天各腿的成交量。开仓日即回放起始日所在的那一轮。"""
+    start = max(d for role, name, d in desk.accounts if (role, name) == ("candidate", scenario) and d <= day)
+    out = Counter()
+    for p in desk.accounts["candidate", scenario, start].book.postings().values():
+        ticker, on = p.ticker.rsplit("-", 1)
+        out[ticker] += p.opened_e2 * (int(on) == day)
+    return dict(out)
 
 
 # 情景 → (到达时实际可成的各档, 费率)。恶化一档后 0.14 超出限价，只剩第一档
@@ -120,7 +135,8 @@ def test_a_positive_grid_net_does_not_cover_abnormal_settlement(registry, values
     r = judged(registry, Desk(values))["base"]
     assert r.daily_net_e6[0] == sum(values) * COUNT - b["gross_e6"] - b["fee_e6"]
     assert r.daily_net_e6[0] >= b["net_by_state_e6"][kind]
-    assert b["net_by_state_e6"]["grid"] > 0 and b["net_by_state_e6"][kind] < 0
+    assert b["net_by_state_e6"]["grid"] > 0 > r.daily_net_e6[0]  # 实际净额确实为负，不只是下界为负
+    assert b["net_by_state_e6"][kind] < 0
 
 
 @pytest.mark.parametrize("policy", TiePolicy)
@@ -130,15 +146,28 @@ def test_legs_that_arrive_to_different_books_stay_above_the_path_floor(registry,
     later = [(ARRIVAL - S, thin, ((1200, 80),)), (ARRIVAL - S, deep, ((1400, 4000),)), (ARRIVAL, tied, ())]
     desk = Desk(tuple(10_000 * x for x in GRID[0].yes), later)
     got = judged(registry, desk, tie_policy=policy)
-    filled = Counter()
-    for p in desk.accounts["candidate", "base", 7].book.postings().values():
-        ticker, day = p.ticker.rsplit("-", 1)
-        filled[ticker] += p.opened_e2 * (day == "7")
-    assert (filled[thin], filled[deep]) == (20, COUNT) and (filled[tied] > 0) == (policy is TiePolicy.ADVERSE_LAST)
+    got_e2 = filled(desk, "base", 7)
+    assert (got_e2[thin], got_e2[deep]) == (20, COUNT) and (got_e2.get(tied, 0) > 0) == (policy is TiePolicy.ADVERSE_LAST)
     assert got["base"].fill_rate < 1
     for name, r in got.items():
         b = scanned(*REACHABLE["base"])
         assert b["floor_net_e6"] <= min(r.daily_net_e6), name
+
+
+def test_doubled_latency_loses_exactly_the_leg_that_is_pulled_in_between(registry):  # noqa: F811
+    """一腿在决策后 3 秒撤光：基准 2 秒到达，六腿全成；延迟加倍 4 秒到达，只缺这一腿。两轮的每一天都如此。"""
+    gone = next(t for t, yes in zip(TICKERS, GRID[0].yes) if not yes)
+    desk = Desk(later=[(2 * H + 3 * S, gone, ())])
+    got = rolled(registry, desk)
+    b = scanned(*REACHABLE["base"])
+    grid, whole = b["net_by_state_e6"]["grid"], dict.fromkeys(TICKERS, COUNT)
+    leg = (b["gross_e6"] + b["fee_e6"]) // len(TICKERS)  # 六腿盘口与费率相同
+    for fold, days in enumerate(((7, 8), (11, 12))):
+        for day in days:
+            assert filled(desk, "base", day) == whole
+            assert filled(desk, "latency_x2", day) == {t: n for t, n in whole.items() if t != gone}
+        assert got[fold, "base"].daily_net_e6 == (grid, grid)
+        assert got[fold, "latency_x2"].daily_net_e6 == (grid + leg,) * 2  # 缺的恰是输的一腿，省下它的成本
 
 
 def test_a_rise_known_only_after_the_decision_is_paid_at_the_fill(registry):  # noqa: F811
