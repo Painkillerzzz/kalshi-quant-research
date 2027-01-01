@@ -9,14 +9,15 @@ from dataclasses import dataclass, replace
 import pytest
 
 from kqr.core.visibility import Fact, FactTable
-from kqr.llm.budget import Budget, Caps, Price
-from kqr.llm.client import finish
+from kqr.llm.adapters import ADAPTERS
+from kqr.llm.budget import Budget, Caps, Counts, Price
+from kqr.llm.client import AdapterGenerator, finish
 from kqr.llm.gate import Gate
 from kqr.llm.policy import Egress, Policy, Scope
 from kqr.llm.replay import Recorder, Replay, Scripted
 from kqr.llm.tools import calculator, history, latest
 from kqr.llm.types import GenerationRequest, GenerationResult, Limits, Message, ModelRef, Question, Text, ToolCall, Usage
-from kqr.llm.wire import Reply, retryable
+from kqr.llm.wire import HttpResponse, Lost, NotSent, Reply, TimedOut, retryable
 
 Q = Question("SYN-1", "收盘不低于门槛", "rule-1", 10_000, ("yes", "no"))
 SUBJECTS = {"SYN": ("test", "forecast", "SYN")}
@@ -529,3 +530,167 @@ def test_requests_and_tokens_can_be_capped_per_prediction():
 def test_nothing_sent_means_nothing_used():
     r = Bench().ask(permission_digest="other")
     assert (r.attempts, r.usage.total, r.cost_microusd) == (0, 0, 0)
+
+
+# ---- 次数分列
+
+LOST = Reply("outcome_unknown", "connection_lost")
+DOWN = Reply("not_sent", "connect_failed", attempts=0)
+SPOOFED = json.dumps({"type": "error", "error": {"type": "connect_failed", "code": "connect_failed", "message": "x", "details": {"error_code": "connect_failed"}}})
+GPT = ModelRef("openai", "gpt")
+
+
+def live(*outcomes, model=GPT):
+    """在线方式配本地替身传输：价格、外发都已批准，逐次给出响应或异常。不联网。"""
+    left = list(outcomes)
+
+    class Wire:
+        def send(self, request, timeout_ns):
+            out = left.pop(0)
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+    key, roomy = (model.provider, model.model_id), Caps(50, 10**7, 10**9, 4)
+    rules = policy(mode="online", online_models=frozenset({key}), egress=Egress(frozenset({"syn:a"}), frozenset({("syn:a", model.provider)})))
+    models = {model.provider: {model.model_id: ADAPTERS[model.provider].CAPABILITIES}}
+    b = Bench(rules=rules, generators={"online": lambda: AdapterGenerator(Wire(), b.clock, models)}, prices={key: Price(1_000_000, 1_000_000)}, caps=roomy, sample=roomy)
+    b.left = left
+    return b
+
+
+@pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])
+@pytest.mark.parametrize("http", [408, 504, 400, 500])
+def test_a_vendor_cannot_declare_its_own_call_unsent(vendor, http):
+    """远端错误码恰为本地“没有连上”的原因时，仍是已发出：费用未知，预留全额留账，不按未发重试。"""
+    b = live(*[HttpResponse(http, {}, SPOOFED)] * 3, model=ModelRef(vendor, "m"))
+    r = b.ask(model=ModelRef(vendor, "m"), limits=Limits(max_attempts=3, max_cost_microusd=10**9))
+    tries = 3 if http == 500 else 1  # 500 是供应商明示的服务端错误，照常有界重试
+    assert (r.attempts, r.usage, r.cost_microusd, len(b.left)) == (tries, None, None, 3 - tries)
+    assert b.gate.counts == Counts(asked=tries, admitted=tries, sent=tries, unknown=tries if http in (408, 504) else 0)
+    held = sum(x["reserved_microusd"] for x in b.audit("send"))
+    assert held > 0 and [b.budget.spent(x).cost_microusd for x in (None, "s")] == [held, held] and b.budget.total.tokens == held
+    assert {x["reached"] for x in b.audit("call")} == {"sent"} and b.audit("result")[0]["cost_microusd"] is None
+
+
+def test_only_the_local_transport_can_say_nothing_was_sent():
+    b = live(NotSent("x"), NotSent("x"), NotSent("x"))
+    r = b.ask(model=GPT, limits=Limits(max_attempts=2, max_cost_microusd=10**9))
+    assert (r.status, r.reason, r.attempts, r.cost_microusd, r.usage.total, len(b.left)) == ("not_sent", "connect_failed", 0, 0, 0, 1)
+    assert b.gate.counts == Counts(asked=2, admitted=2, unsent=2)
+    assert (b.budget.total.requests, b.budget.total.tokens, b.budget.total.cost_microusd) == (2, 0, 0)  # 名额照占，费用退回
+
+
+@pytest.mark.parametrize("error, status", [(TimedOut("x"), "timeout"), (Lost("x"), "outcome_unknown")])
+def test_timeouts_and_lost_connections_are_sent_with_unknown_outcome(error, status):
+    b = live(error, error)
+    r = b.ask(model=GPT, limits=Limits(max_attempts=2, max_cost_microusd=10**9))
+    assert (r.status, r.attempts, r.cost_microusd, len(b.left)) == (status, 1, None, 1)
+    assert b.gate.counts == Counts(asked=1, admitted=1, sent=1, unknown=1)
+    assert b.budget.total.cost_microusd == b.audit("send")[0]["reserved_microusd"] > 0
+
+
+def test_each_retry_and_tool_round_is_asked_once():
+    b = Bench(DOWN, answer(), call(), answer("F1"), LOST)
+    first = b.request(limits=Limits(max_attempts=3))
+    b.gate.predict(first)
+    b.gate.predict(replace(first))  # 原样重投
+    assert b.gate.counts == Counts(asked=2, admitted=2, sent=1, unsent=1)
+    b.ask(request_id="r2", tools=(FORECAST.spec,))
+    assert b.gate.counts == Counts(asked=4, admitted=4, sent=3, unsent=1)
+    b.ask(request_id="r3")
+    assert b.gate.counts == Counts(asked=5, admitted=5, sent=4, unsent=1, unknown=1)
+    assert b.budget.total.requests == 5 == len(b.seen)
+
+
+REFUSED = [
+    ({"rules": Policy()}, {}, "llm_disabled"),
+    ({}, {"model": GPT}, "online_not_enabled"),
+    ({}, {"permission_digest": "other"}, "permission_mismatch"),
+    ({"rules": policy(harness_enabled=False)}, {"tools": (FORECAST.spec,)}, "harness_disabled"),
+    ({"rules": policy(tasks={})}, {"tools": (FORECAST.spec,)}, "tool_not_permitted:forecast"),
+    ({"caps": Caps(requests=0, tokens=10**7, concurrency=1)}, {}, "experiment_requests"),
+]
+
+
+@pytest.mark.parametrize("bench, request_, reason", REFUSED, ids=[r[2] for r in REFUSED])
+def test_every_refusal_is_asked_but_not_admitted(bench, request_, reason):
+    b = Bench(**bench)
+    asked = b.request(**request_)
+    assert b.gate.predict(asked).reason == b.gate.predict(replace(asked)).reason == reason
+    assert b.gate.counts == Counts(asked=1) and len(b.audit("denied")) == 1
+    assert (b.budget.total.requests, b.budget.total.tokens, b.budget.total.concurrency) == (0, 0, 0)
+
+
+def test_an_unlicensed_source_is_asked_but_not_admitted():
+    b = live()
+    b.gate.policy = replace(b.policy, egress=Egress())
+    assert b.ask(model=GPT, permission_digest=b.gate.policy.digest(), limits=Limits(max_cost_microusd=10**9)).reason == "egress:syn:a"
+    assert b.gate.counts == Counts(asked=1) and b.budget.total.requests == 0
+
+
+def test_an_unregistered_model_is_admitted_but_never_sent():
+    clock = Clock()
+    b = Bench(generators={"synthetic": lambda: AdapterGenerator(explode, clock, {})})
+    assert b.ask().reason == "model_not_registered"
+    assert b.gate.counts == Counts(asked=1, admitted=1, unsent=1) and b.budget.total.requests == 1
+
+
+UNREGISTERED = Reply("unsupported", "model_not_registered", attempts=0)
+
+
+@pytest.mark.parametrize("reply", [answer(), UNREGISTERED, DOWN, LOST, Reply("timeout", "timeout")], ids=["ok", "unregistered", "not_sent", "lost", "timeout"])
+def test_a_sealed_record_counts_as_replayed_whatever_it_holds(reply):
+    """命中即回放，当时有没有送达另看结果自己的状态与次数。"""
+    lines, clock, rules = [], Clock(), policy(mode="replay")
+    first = Bench(rules=rules).request()
+    was = Recorder(Scripted(lambda r: reply, clock), lines.append, lambda sources: True).generate(first)
+    text = "".join(lines)
+    b = Bench(rules=rules, generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
+    r = b.gate.predict(first)
+    assert (r.status, r.reason, r.attempts) == (was.status, was.reason, was.attempts)
+    assert b.gate.counts == Counts(asked=1, admitted=1, replayed=1)
+    assert (b.budget.total.requests, b.budget.total.cost_microusd) == (1, 0) and b.audit("call")[0]["reached"] == "replayed"
+
+
+@pytest.mark.parametrize("stored", [None, False])
+def test_a_missing_or_withheld_record_is_neither_sent_nor_replayed(stored):
+    lines, clock, rules = [], Clock(), policy(mode="replay")
+    first = Bench(rules=rules).request()
+    if stored is False:
+        Recorder(Scripted(lambda r: answer(), clock), lines.append, lambda sources: False).generate(first)
+    text = "".join(lines)
+    b = Bench(rules=rules, generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
+    assert b.gate.predict(first).status == "replay_missing"
+    assert b.gate.counts == Counts(asked=1, admitted=1, unsent=1)
+    assert (b.budget.total.requests, b.budget.total.tokens, b.budget.total.cost_microusd) == (1, 0, 0)
+
+
+def test_a_call_in_flight_or_broken_off_is_pending():
+    b = Bench()
+    during = []
+
+    def broken(request):
+        during.append(b.gate.counts)
+        raise RuntimeError("中断")
+
+    b.gate.generators["synthetic"] = lambda: Scripted(broken, b.clock)
+    with pytest.raises(RuntimeError):
+        b.ask()
+    assert during == [Counts(asked=1, admitted=1, pending=1)] == [b.gate.counts]
+    assert b.budget.total.tokens > 0
+
+
+def test_counts_read_while_running_are_consistent():
+    """运行中读到的是同一时刻的快照，放行数始终等于各去处之和。"""
+    b, read = Bench(), []
+
+    def respond(request):
+        read.append(b.gate.counts)
+        return answer()
+
+    b.gate.generators["synthetic"] = lambda: Scripted(respond, b.clock)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: b.ask(request_id=f"r{i}"), range(40)))
+    assert b.gate.counts == Counts(asked=40, admitted=40, sent=40)
+    assert all(c.admitted == c.sent + c.unsent + c.replayed + c.pending and c.pending for c in read)

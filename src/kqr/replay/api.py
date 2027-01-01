@@ -216,6 +216,10 @@ class VisibleState(Protocol):
         """截至当前时刻可见的公开逐笔。"""
         ...
 
+    def trade_coverage(self, market: str) -> Answer:
+        """截至当前时刻能证明逐笔已收全的时段（`kqr.book.types.TradeCoverage`）。没有逐笔不等于没有成交，要先看它。"""
+        ...
+
 
 class Strategy(Protocol):
     """只接收这四个参数。抛出异常按放弃处理并留痕。"""
@@ -316,6 +320,16 @@ class Account(Protocol):
 
     def on_account_event(self, event: Event, now_ns: int) -> Sequence[Mapping] | None:
         """RESULT、FUNDS_AVAILABLE 与更正。"""
+        ...
+
+
+class RecordedAccount(Account, Protocol):
+    """能交出账本所收全部事实的账户。同源入口据此记下摘要；没有的，运行不能用来逐单核对预留。"""
+
+    ledger: object  # kqr.ledger.book.Book
+
+    def facts(self) -> Sequence[tuple[object, int]]:
+        """按入账次序的 (事实, 时刻)。"""
         ...
 
 
