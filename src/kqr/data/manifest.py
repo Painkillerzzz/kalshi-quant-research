@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 
 from kqr.core.canonical import digest
@@ -40,6 +42,17 @@ class License:
 
 
 Registry = Callable[[], Mapping[str, License]]  # 每次调用都取现行的许可登记
+
+
+def read_registry(path: Path) -> dict[str, License]:
+    """从 JSON 文件读取登记：来源到各用途状态与依据。同一来源或用途写了两次即报错，不取其一。"""
+
+    def once(pairs):
+        if len(out := dict(pairs)) != len(pairs):
+            raise ValueError(f"许可登记里有重复的键: {path}")
+        return out
+
+    return {k: License(**v) for k, v in json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once).items()}
 
 
 def registry(licenses: Registry | None) -> Registry | None:

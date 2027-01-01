@@ -4,7 +4,9 @@ from dataclasses import replace
 
 import pytest
 
-from kqr.data.manifest import Coverage, License, Source
+from kqr.data import store
+from kqr.data.__main__ import main
+from kqr.data.manifest import Coverage, License, Source, read_registry
 from kqr.data.store import Dataset, write, write_predictions
 from kqr.data.synthetic import manifest, world
 from kqr.data.vault import write_labels
@@ -112,6 +114,48 @@ def test_permission_withdrawn_while_writing_leaves_nothing(tmp_path, monkeypatch
     assert nothing(tmp_path) and len(taken) == (4 if after else len(made)) and len(made) > 4
 
 
+@pytest.mark.parametrize("selected", [True, False], ids=["有入选", "零入选"])
+@pytest.mark.parametrize("step", ["close", "_sha", "_save"], ids=["尾批刷盘", "文件散列", "清单写完"])
+def test_permission_withdrawn_after_the_last_slice_still_stops_the_rename(tmp_path, monkeypatch, step, selected):
+    """最后一次核对紧邻改名：切片取完之后，每一步做完时撤回，都不留下正式或临时目录。"""
+    m, features, rows, made = real()
+    if not selected:
+        rows, made = [replace(r, excluded="closed", excluded_known_at_ns=r.sample.decision_time_ns) for r in rows], []
+    now, drained = registry(), []
+    owner = store._Parts if step == "close" else store
+    plain = getattr(owner, step)
+
+    def then(*a):
+        out = plain(*a)
+        if drained:
+            now.pop("forecast", None)
+        return out
+
+    def slices():
+        yield from made
+        drained.append(1)
+
+    monkeypatch.setattr(owner, step, then)
+    with pytest.raises(PermissionError, match="forecast"):
+        write(tmp_path / "d", m, features, rows, slices(), licenses=lambda: now)
+    assert "forecast" not in now and nothing(tmp_path)
+
+
+def test_a_refused_write_leaves_a_finished_one_alone(tmp_path):
+    """另一进程已写成同一目录，这一份随后被拒：不动已有的目录，也不留临时文件。"""
+    m, features, rows, made = real()
+    now = registry()
+
+    def slices():
+        yield from made
+        write(tmp_path / "d", m, features, rows, iter(made), licenses=registry)
+        now.pop("forecast")
+
+    with pytest.raises(PermissionError, match="forecast"):
+        write(tmp_path / "d", m, features, rows, slices(), licenses=lambda: now)
+    assert [p.name for p in tmp_path.iterdir()] == ["d"] and len(list(Dataset(tmp_path / "d", licenses=registry).slices())) == len(made)
+
+
 # ---- 标签 ----
 
 
@@ -169,3 +213,31 @@ def test_permission_withdrawn_while_writing_predictions_leaves_nothing(tmp_path)
     with pytest.raises(PermissionError, match="contract"):
         write_predictions(tmp_path / "out/p.parquet", Dataset(tmp_path / "d", licenses=now), [])
     assert nothing(tmp_path / "out") and len(asked) > 1
+
+
+# ---- 登记文件 ----
+
+
+@pytest.mark.parametrize("text", [
+    '{"a": {"store": "denied"}, "a": {"store": "allowed", "basis": "x"}}', '{"a": {"store": "allowed", "basis": "x"}, "a": {"store": "denied"}}',
+    '{"a": {"store": "denied", "store": "allowed", "basis": "x"}}', '{"a": {"store": "allowed", "store": "denied", "basis": "x"}}',
+])  # fmt: skip
+def test_a_registry_that_says_two_things_is_refused(tmp_path, text):
+    f = tmp_path / "licenses.json"
+    f.write_text(text)
+    with pytest.raises(ValueError, match="重复"):
+        read_registry(f)
+
+
+def test_a_registry_file_is_read_as_written(tmp_path):
+    f = tmp_path / "licenses.json"
+    f.write_text('{"a": {"store": "allowed", "basis": "x"}, "b": {}}')
+    assert read_registry(f) == {"a": License(store="allowed", basis="x"), "b": License()}
+
+
+def test_the_report_command_refuses_a_registry_that_says_two_things(tmp_path):
+    write(tmp_path / "d", manifest(W, DOMAIN), W.extractor.features, W.universe, build(W.universe, W.open, manifest(W, DOMAIN).snapshot_id))
+    f = tmp_path / "licenses.json"
+    f.write_text('{"contract": {"local_use": "denied"}, "contract": {"local_use": "allowed", "basis": "x"}}')
+    with pytest.raises(ValueError, match="重复"):
+        main(["report", str(tmp_path / "d"), "--licenses", str(f)])
