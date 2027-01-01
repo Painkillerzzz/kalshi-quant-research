@@ -19,6 +19,7 @@ import pyarrow
 
 import kqr
 from kqr.book.rebuild import rebuild_rows
+from kqr.book.rules import BUILDER_SHA256
 from kqr.book.tables import SCHEMA_VERSION, TableWriter
 from kqr.build import _safe_output
 from kqr.core.canonical import digest, sha256
@@ -82,7 +83,7 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
         settle()
         manifest = {
             "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "records_through_ns": through[0], "segments": [], **given, "damaged": damages,
-            "code_sha256": code_sha256(), "pyarrow": pyarrow.__version__, "rows": dict(sorted(rows.items())), "files": writer.close(),
+            "code_sha256": code_sha256(), "builder_sha256": BUILDER_SHA256, "pyarrow": pyarrow.__version__, "rows": dict(sorted(rows.items())), "files": writer.close(),
             **{f"{kind}s": {k: sorted(v) for k, v in sorted(places.get(kind, {}).items())} for kind in ("market", "lane")},
         }  # fmt: skip
         manifest["books_sha256"] = digest(manifest)
