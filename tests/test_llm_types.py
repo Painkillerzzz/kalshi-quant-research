@@ -9,6 +9,7 @@ import pytest
 
 from kqr.llm import types
 from kqr.llm.types import FAILURES, Forecast, GenerationRequest, GenerationResult, Limits, Message, ModelRef, Native, Question, Sampling, Text, ToolCall, ToolResult, ToolSpec, Usage
+from kqr.models.interface import TOLERANCE as MODEL_TOLERANCE
 
 T = 1_000_000_000
 BINARY = Question("SYN-15M", "收盘指数不低于 100", "rule-1", T + 900, ("yes", "no"))
@@ -205,6 +206,134 @@ def test_default_limits_allow_no_spending():
 def test_record_round_trips():
     r = result(usage=Usage(3, 5), cost_microusd=0, served_version="v")
     assert GenerationResult.from_record(r.record()) == r
+
+
+def restored(r, **changes):
+    """改动封存记录后再恢复，相当于记录被篡改或写错。"""
+    return GenerationResult.from_record(r.record() | changes)
+
+
+@pytest.mark.parametrize("change", [
+    {"completed_at_ns": T + 101}, {"available_at_ns": T + 5}, {"available_at_ns": T + 11}, {"started_at_ns": T + 11}, {"started_at_ns": T - 1}, {"issued_at_ns": T + 5},
+])  # fmt: skip
+def test_restored_clocks_must_agree_with_each_other(change):
+    with pytest.raises(ValueError, match="时刻"):
+        restored(result(), **change)
+
+
+@pytest.mark.parametrize("change", [{"request_id": "x"}, {"task_id": "x"}, {"sample_id": "x"}, {"agent_id": "x"}, {"round": 1}, {"request_digest": "x"}, {"sources": ["x"]},
+                                    {"model": {"kind": "ModelRef", "provider": "fixture", "model_id": "syn-2", "deployment": None, "pinned": False}}])  # fmt: skip
+def test_restored_results_belong_to_exactly_one_request(change):
+    with pytest.raises(ValueError, match="不属于"):
+        restored(result(), **change).check(request())
+
+
+def test_restored_late_answer_is_refused_even_with_consistent_clocks():
+    late = restored(result(), completed_at_ns=T + 101, available_at_ns=T + 101)
+    with pytest.raises(ValueError, match="截止"):
+        late.check(request())
+    restored(result(), completed_at_ns=T + 100, available_at_ns=T + 100).check(request())  # 恰好截止
+
+
+def test_backfill_latency_cannot_be_forged():
+    req = request(exploratory=True)
+    r = result(req, started_at_ns=T * 50, completed_at_ns=T * 50 + 30)
+    restored(r).check(req)
+    for change in ({"available_at_ns": T + 10}, {"completed_at_ns": T * 50 + 101}, {"started_at_ns": T * 50 + 31}, {"exploratory": False}):
+        with pytest.raises(ValueError, match="时刻"):
+            restored(r, **change)
+    with pytest.raises(ValueError, match="不属于"):  # 各时刻自洽，但发出时刻不是这个请求的
+        restored(r, issued_at_ns=T - 20, available_at_ns=T + 10).check(req)
+
+
+@pytest.mark.parametrize("exploratory", [False, True])
+def test_reuse_keeps_the_origin_and_never_makes_an_answer_earlier(exploratory):
+    first = request(exploratory=exploratory)
+    r = result(first)
+    for issued, available in ((T, T + 10), (T + 5, T + 15), (T + 20, T + 30), (T + 90, T + 100)):
+        again = request(request_id="r2", issued_at_ns=issued, exploratory=exploratory)
+        with pytest.raises(ValueError, match="不属于"):
+            r.check(again)
+        used = r.reuse(again)
+        assert (used.status, used.request_id, used.issued_at_ns, used.available_at_ns) == ("ok", "r2", issued, available)
+        assert (used.origin.request_id, used.origin.issued_at_ns, used.completed_at_ns) == ("r1", T, T + 10)
+        restored(used).check(again)
+        assert used.reuse(first).origin == used.origin
+        with pytest.raises(ValueError, match="时刻"):
+            restored(used, available_at_ns=available - 1)
+
+
+def test_reuse_past_the_deadline_is_late_and_other_requests_cannot_reuse():
+    used = result().reuse(request(issued_at_ns=T + 91))
+    assert (used.status, used.forecast) == ("late", None)
+    with pytest.raises(ValueError, match="不属于"):
+        result().reuse(request(sample_id="s2"))
+
+
+@pytest.mark.parametrize("cited", [(), ("E2",), ("E1", "E2")])
+def test_predictions_must_rest_on_visible_evidence(cited):
+    r = Forecast(BINARY.digest(), probabilities=(0.6, 0.4), evidence_ids=cited)
+    with pytest.raises(ValueError, match="证据"):
+        result(forecast=r)
+    with pytest.raises(ValueError, match="证据"):
+        restored(result(), forecast=result().record()["forecast"] | {"evidence_ids": list(cited)}).check(request())
+    with pytest.raises(ValueError, match="预测"):
+        result(status="no_evidence", reason="x", forecast=r)
+
+
+def test_optional_evidence_still_has_to_exist():
+    free = request(require_evidence=False)
+    result(free, forecast=Forecast(BINARY.digest(), probabilities=(0.6, 0.4)))
+    with pytest.raises(ValueError, match="证据"):
+        result(free, forecast=Forecast(BINARY.digest(), probabilities=(0.6, 0.4), evidence_ids=("E2",)))
+    with pytest.raises(ValueError, match="证据"):
+        result(status="abstained", forecast=Forecast(BINARY.digest(), abstain_reason="不足", evidence_ids=("E2",)))
+
+
+@pytest.mark.parametrize("change", [{"cost_microusd": -1}, {"attempts": -1}, {"retry_after_ns": -1}])
+def test_amounts_cannot_be_negative(change):
+    for make in (lambda: result(**change), lambda: restored(result(), **change)):
+        with pytest.raises(ValueError, match="负"):
+            make()
+
+
+@pytest.mark.parametrize("counts", [(-1, 5), (5, -1), (5, 5, -1), (5, 5, 0, -1), (5, 5, 6), (5, 5, 0, 6)])
+def test_usage_parts_cannot_be_negative_or_exceed_the_whole(counts):
+    with pytest.raises(ValueError):
+        Usage(*counts)
+    names = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_tokens")
+    with pytest.raises(ValueError):
+        restored(result(usage=Usage(5, 5)), usage=result(usage=Usage(5, 5)).record()["usage"] | dict(zip(names, counts, strict=False)))
+
+
+def test_usage_boundaries_and_unknown_values_round_trip():
+    for usage in (Usage(5, 5, 5, 5), Usage(0, 0, 0, 0), Usage(None, None, 3, 3), Usage(5, None, None, 9)):
+        r = result(usage=usage)
+        assert restored(r) == r
+
+
+def test_zero_attempts_means_nothing_was_sent():
+    r = result(status="denied", reason="llm_disabled", attempts=0)
+    assert restored(r) == r
+    for kw in ({}, {"status": "denied", "reason": "x", "cost_microusd": 1}, {"status": "denied", "reason": "x", "usage": Usage(1, 0)}):
+        with pytest.raises(ValueError, match="没有发送"):
+            result(**kw, attempts=0)
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\n\t", "\u3000"])
+def test_blank_reasons_and_votes_are_not_answers(blank):
+    for kw in ({"abstain_reason": blank}, {"choice": blank}, {"abstain_reason": blank, "probabilities": (0.6, 0.4)}, {"choice": blank, "probabilities": (0.6, 0.4)}):
+        with pytest.raises(ValueError):
+            Forecast(BINARY.digest(), **kw)
+    with pytest.raises(ValueError, match="原因"):
+        result(status="refused", reason=blank)
+
+
+def test_sum_tolerance_matches_the_model_interface():
+    assert types.TOLERANCE == MODEL_TOLERANCE
+    with pytest.raises(ValueError, match="之和"):
+        Forecast("q", probabilities=(0.5, 0.5000005))
+    Forecast("q", probabilities=(0.1, 0.2, 0.7))
 
 
 def test_types_do_not_import_vendor_or_network_code():

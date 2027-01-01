@@ -3,7 +3,8 @@
 由类型保证的不变量：
 - 每段内容都写明来源，结果继承请求的全部来源；转发给另一家模型前据此重新判定许可；
 - 工具调用是中间状态，失败必有原因，两者都不带预测；弃权单列，不用 0.5 填补；
-- 迟于截止时刻的答案不能记为成功；
+- 可用时刻由原始时钟重算，恢复与复用封存结果都不会使它变早；迟于截止时刻的答案不能记为成功；
+- 预测引用的证据须是请求中可见的；
 - 供应商要求原样带回的内容（含加密推理）只在一次工具循环内留在内存，不进摘要、记录与打印。
 """
 
@@ -12,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from functools import cache
 from typing import Protocol, get_args, get_type_hints
 
@@ -20,7 +21,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 
 PROVIDERS = ("anthropic", "openai", "google", "fixture")
-TOLERANCE = 1e-6  # 概率之和的容差。超出即格式错误，不代为归一
+TOLERANCE = 1e-9  # 概率之和的容差，与概率模型接口相同。超出即格式错误，不代为归一
 FAILURES = (
     "refused",  # 模型或供应商的安全策略拒答
     "truncated",  # 到达长度上限，内容不完整
@@ -42,6 +43,14 @@ STATUSES = ("ok", "abstained", "tool_calls", *FAILURES)
 def _need(ok: bool, message: str) -> None:
     if not ok:
         raise ValueError(message)
+
+
+def _given(text: str | None) -> bool:
+    return text is not None and bool(text.strip())
+
+
+def _natural(*counts: int | None) -> None:
+    _need(all(n is None or n >= 0 for n in counts), "用量、费用、次数与等待不能为负")
 
 
 @dataclass(frozen=True)
@@ -88,7 +97,8 @@ class Forecast:
     rationale: str = ""  # 简短、可核查的公开依据，不是推理过程
 
     def __post_init__(self):
-        _need([self.probabilities is not None, bool(self.choice), bool(self.abstain_reason)].count(True) == 1, "概率、类别、弃权须恰有其一")
+        _need([x is not None for x in (self.probabilities, self.choice, self.abstain_reason)].count(True) == 1, "概率、类别、弃权须恰有其一")
+        _need(self.probabilities is not None or _given(self.choice) or _given(self.abstain_reason), "类别与弃权原因不能空白，缺失写 None，三者恰居其一")
         if self.probabilities is not None:
             _need(all(0 <= p <= 1 for p in self.probabilities), "概率不在 0 到 1 之间")
             _need(abs(math.fsum(self.probabilities) - 1) <= TOLERANCE, "概率之和不为一")
@@ -225,7 +235,7 @@ class GenerationRequest:
     system: Text | None = None
     question: Question | None = None
     response_schema: str | None = None
-    require_evidence: bool = True  # 预测须引用请求中可见的证据
+    require_evidence: bool = True  # 未弃权的预测须引用证据。无论是否要求，引用的都须在请求中可见
     tools: tuple[ToolSpec, ...] = ()
     sampling: Sampling = Sampling()
     limits: Limits = Limits()
@@ -269,6 +279,11 @@ class Usage:
     cached_input_tokens: int | None = None
     reasoning_tokens: int | None = None
 
+    def __post_init__(self):
+        _natural(self.input_tokens, self.output_tokens, self.cached_input_tokens, self.reasoning_tokens)
+        for part, whole in ((self.cached_input_tokens, self.input_tokens), (self.reasoning_tokens, self.output_tokens)):
+            _need(part is None or whole is None or part <= whole, "分项用量超过总量")
+
     @property
     def total(self) -> int | None:
         return None if None in (self.input_tokens, self.output_tokens) else self.input_tokens + self.output_tokens
@@ -276,8 +291,17 @@ class Usage:
 
 @dataclass(frozen=True)
 @strict
+class Origin:
+    """复用的结果原本属于哪次请求。"""
+
+    request_id: str
+    issued_at_ns: int
+
+
+@dataclass(frozen=True)
+@strict
 class GenerationResult:
-    """用 of 构造，标识、来源、可用时刻一律由请求得出。"""
+    """用 of 构造，标识、来源、可用时刻一律由请求得出。封存的结果经 from_record 恢复后，同一请求用 check，其他时刻的相同请求用 reuse。"""
 
     request_digest: str
     request_id: str
@@ -289,9 +313,10 @@ class GenerationResult:
     sources: tuple[str, ...]
     exploratory: bool
     status: str
+    issued_at_ns: int  # 本次请求在时间线上发出的时刻
     started_at_ns: int  # 真实时钟
     completed_at_ns: int
-    available_at_ns: int  # 在请求时间线上可用的时刻
+    available_at_ns: int  # 在请求时间线上可用的时刻，须与上面各时刻相符
     reason: str | None = None  # 失败的细分原因
     text: str | None = None
     payload: str | None = None  # 按 response_schema 核对过的 JSON 原文
@@ -301,37 +326,63 @@ class GenerationResult:
     provider_request_id: str | None = None
     usage: Usage | None = None
     cost_microusd: int | None = None  # 空即未知，不能按免费处理
-    attempts: int = 1
+    attempts: int = 1  # 实际发送的次数；发送之前就被拒绝的为零
     retry_after_ns: int | None = None  # 供应商要求的等待时长，仅限流与过载时有
+    origin: Origin | None = None  # 仅复用封存结果时有
     native: Native | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def of(cls, request: GenerationRequest, status: str, *, started_at_ns: int, completed_at_ns: int, **fields) -> GenerationResult:
-        _need(started_at_ns <= completed_at_ns and (request.exploratory or started_at_ns >= request.issued_at_ns), "开始与完成的时刻不对")
-        available = request.issued_at_ns + completed_at_ns - started_at_ns if request.exploratory else completed_at_ns
+        available = _available(request.exploratory, request.issued_at_ns, started_at_ns, completed_at_ns, None)
         out = cls(request.digest(), request.request_id, request.task_id, request.sample_id, request.agent_id, request.round, request.model, request.sources,
-                  request.exploratory, status, started_at_ns, completed_at_ns, available, **fields)
+                  request.exploratory, status, request.issued_at_ns, started_at_ns, completed_at_ns, available, **fields)
         out.check(request)
         return out
 
     def __post_init__(self):
         _need(self.status in STATUSES, f"未知状态 {self.status}")
+        _need(self.started_at_ns <= self.completed_at_ns, "完成的时刻早于开始")
+        first = self.origin or self
+        _need(self.exploratory or self.started_at_ns >= first.issued_at_ns, "开始的时刻早于发出")
+        _need(self.available_at_ns == _available(self.exploratory, self.issued_at_ns, self.started_at_ns, self.completed_at_ns, self.origin), "可用时刻与发出、开始、完成的时刻不符")
+        _natural(self.cost_microusd, self.attempts, self.retry_after_ns)
+        nothing = not self.cost_microusd and (self.usage is None or not self.usage.total)
+        _need(self.attempts > 0 or (self.status in FAILURES and nothing), "没有发送就没有结果、用量与费用")
         _need((self.status == "tool_calls") == bool(self.tool_calls), "工具调用是中间状态，须单独给出")
-        _need((self.status in FAILURES) == bool(self.reason), "失败须有原因，且只有失败才有")
+        _need((self.status in FAILURES) == _given(self.reason) == (self.reason is not None), "失败须有原因，且只有失败才有")
         _need(self.status in ("ok", "abstained") or (self.forecast is None and self.payload is None), "失败与中间状态不带预测")
         _need((self.status == "abstained") == (self.forecast is not None and self.forecast.abstain_reason is not None), "弃权须与状态一致")
 
     def check(self, request: GenerationRequest) -> None:
-        """核对结果确属这个请求。读取封存记录后也要调用。"""
-        _need((self.request_digest, self.sources, self.exploratory) == (request.digest(), request.sources, request.exploratory), "结果不属于这个请求")
+        """核对结果确属这次请求，且满足它的截止与证据要求。恢复封存记录后也要调用。"""
+        mine = (self.request_id, self.issued_at_ns, *self._content())
+        theirs = (request.request_id, request.issued_at_ns, *_content_of(request))
+        _need(mine == theirs, "结果不属于这个请求")
         if self.status not in ("ok", "abstained"):
             return
         _need(self.available_at_ns <= request.deadline_ns, "截止之后的答案不能记为成功")
         if request.question is not None:
             _need(self.forecast is not None, "没有得到预测")
             self.forecast.check(request.question)
+            _need(set(self.forecast.evidence_ids) <= set(request.evidence_ids), "引用了请求中没有的证据")
+            _need(bool(self.forecast.evidence_ids) or not request.require_evidence or self.status == "abstained", "预测没有引用证据")
         else:
             _need(self.forecast is None and (self.payload if request.response_schema is not None else self.text) is not None, "没有得到所要求的输出")
+
+    def _content(self) -> tuple:
+        return (self.request_digest, self.task_id, self.sample_id, self.agent_id, self.round, self.model, self.sources, self.exploratory)
+
+    def reuse(self, request: GenerationRequest) -> GenerationResult:
+        """把封存的结果用于内容相同的另一次请求。记下原始归属；可用时刻不早于原来的，也不早于本次发出加原耗时。"""
+        _need(self._content() == _content_of(request), "结果不属于这个请求")
+        origin = self.origin or Origin(self.request_id, self.issued_at_ns)
+        available = _available(self.exploratory, request.issued_at_ns, self.started_at_ns, self.completed_at_ns, origin)
+        late = {}
+        if available > request.deadline_ns and self.status not in FAILURES:
+            late = {"status": "late", "reason": "answered_after_deadline", "text": None, "payload": None, "forecast": None, "tool_calls": (), "native": None}
+        out = replace(self, request_id=request.request_id, issued_at_ns=request.issued_at_ns, available_at_ns=available, origin=origin, **late)
+        out.check(request)
+        return out
 
     @property
     def final(self) -> bool:
@@ -344,6 +395,18 @@ class GenerationResult:
     @classmethod
     def from_record(cls, row: Mapping) -> GenerationResult:
         return _build(cls, row)
+
+
+def _content_of(request: GenerationRequest) -> tuple:
+    return (request.digest(), request.task_id, request.sample_id, request.agent_id, request.round, request.model, request.sources, request.exploratory)
+
+
+def _available(exploratory: bool, issued_at_ns: int, started_at_ns: int, completed_at_ns: int, origin: Origin | None) -> int:
+    """前向结果在完成时可用；历史补算为发出时刻加真实耗时。复用时取原可用时刻与本次发出加原耗时中较晚者。"""
+    elapsed = completed_at_ns - started_at_ns
+    first = origin.issued_at_ns if origin else issued_at_ns
+    original = first + elapsed if exploratory else completed_at_ns
+    return max(original, issued_at_ns + elapsed) if origin else original
 
 
 @dataclass(frozen=True)
