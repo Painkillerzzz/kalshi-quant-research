@@ -15,6 +15,35 @@ RECEIPTS = ("discovery_checked", "discovery_failed", "discovery_skipped")  # 录
 SHAPE = ("ticker", "event_ticker", "status", "open_time", "close_time")
 
 
+class Closes:
+    """各市场收盘时刻的说法，只用于判断漏列的成员是否已收盘，与可交易的定义分开。
+
+    每条说法有来源时刻的范围；来源没写时刻的，只知道不晚于收到。能证明更早的说法作废，其余须一致，否则为未知。
+    """
+
+    def __init__(self):
+        self._said: dict[tuple, dict[tuple, tuple[int, tuple[str, ...]]]] = {}  # (环境, 合约) → (下界, 收盘, 是否作废) → (上界, 证据)
+
+    def say(self, rec: dict, ticker: str, span: tuple[int, int] | None, close: int | None, *, refs: tuple[str, ...] = (), voided: bool = False) -> None:
+        said = self._said.setdefault((rec["environment"], ticker), {})
+        lo, hi = span or (-1, rec["received_at_ns"])
+        known, first = said.get((lo, close, voided), (hi, ()))
+        said[lo, close, voided] = max(hi, known), first or (*refs, rec["raw_ref"])
+        latest = max(k[0] for k in said)
+        self._said[rec["environment"], ticker] = {k: v for k, v in said.items() if v[0] > latest}
+
+    def void(self, rec: dict, ticker: str, spans: list[tuple[int, int] | None], first_ref: str) -> None:
+        """同一出处内容矛盾，各方都不作证：在各方时刻的范围内收盘未知。"""
+        known = [s or (-1, rec["received_at_ns"]) for s in spans]
+        self.say(rec, ticker, (min(s[0] for s in known), max(s[1] for s in known)), None, refs=(first_ref,), voided=True)
+
+    def now(self, environment: str, ticker: str) -> tuple[int | None, tuple[str, ...]]:
+        """(收盘, 所据或相争的证据)。"""
+        said = self._said.get((environment, ticker), {})
+        closes = {k[1] for k in said}
+        return closes.pop() if len(closes) == 1 else None, tuple(dict.fromkeys(ref for _, refs in said.values() for ref in refs))
+
+
 class Sightings:
     """按收到次序喂入。各处时刻都是收到时刻。"""
 
@@ -71,7 +100,9 @@ class Sightings:
         chain = [] if cursor is None else self._open.get(key, [])
         self._open.pop(key, None)
         if run is not None and (again := next((i for i, p in enumerate(chain) if p["cursor"] == cursor), None)):
-            chain = chain[:again]  # 同一次采集续传时重取某页，丢弃其后的旧分支
+            anchor, chain = chain[again]["tickers"][:1], chain[:again]  # 同一次采集续传时重取某页，丢弃其后的旧分支
+            if anchor and anchor[0] not in tickers:
+                return self._fail(rec, entity, "resume_mismatch")  # 与采集器 paginate 同一条件：重取的页须仍含当时的首条
         seen = {k for p in chain for k in p["tickers"]}
         if cursor is not None:
             if not chain or chain[-1]["next"] != cursor:
