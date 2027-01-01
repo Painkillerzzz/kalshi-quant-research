@@ -2,8 +2,10 @@
 
 import importlib.util
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -150,29 +152,60 @@ def test_parts_pass_only_if_they_add_up_to_the_whole_file(second, problem):
     assert ok is (problem is None) and (problem or "执行 2") in note
 
 
-HANGS = """import subprocess, sys
+BEAT = "import pathlib, sys, time\nwhile True: pathlib.Path(sys.argv[1]).open('a').write('.'); time.sleep(0.05)"
+WAITS = f"""import subprocess, sys
 def test_ok(): pass
 def test_stuck():
-    subprocess.run([sys.executable, "-c", "import time; print('child', flush=True); time.sleep(600)"])  # 卡在这里
+    subprocess.run([sys.executable, "-c", {BEAT!r}, "LOG"])
+"""
+STUBBORN = f"""import signal, subprocess, sys, time
+def test_stuck():
+    signal.signal(signal.SIGABRT, signal.SIG_IGN)
+    while True:
+        subprocess.Popen([sys.executable, "-c", {BEAT!r}, "LOG"])  # 清理期间也在不断派生
+        time.sleep(0.3)
 """
 
 
-def test_a_stuck_file_is_named_with_the_line_it_waits_on_and_its_children_are_stopped(tmp_path):
-    """一台 macOS 上曾有文件卡到工作流限时，日志里没有它的名字。"""
+def stuck_run(tmp_path, body):
+    """一份卡住、一份正常；PATH 为空，所以不能靠 ps 之类的外部命令。返回（进程，心跳文件）。"""
     (tmp_path / "tools").mkdir()
     (tmp_path / "tests").mkdir()
-    text = TOOL.read_text()
-    assert "\nLIMIT_SECONDS = 690" in text
-    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", "\nLIMIT_SECONDS = 6"))
-    for name, body in {"test_a.py": GOOD, "test_b.py": HANGS}.items():
-        (tmp_path / "tests" / name).write_text(body)
+    text, log = TOOL.read_text(), tmp_path / "beats"
+    assert "\nLIMIT_SECONDS = 690" in text and "\nDUMP_SECONDS = 5" in text
+    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", "\nLIMIT_SECONDS = 6").replace("\nDUMP_SECONDS = 5", "\nDUMP_SECONDS = 2"))
+    for name, source in {"test_a.py": GOOD, "test_b.py": body.replace("LOG", str(log))}.items():
+        (tmp_path / "tests" / name).write_text(source)
     (tmp_path / "tools/test_seconds.json").write_text('{"test_b.py": 9, "test_a.py": 1}')
-    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True, timeout=60)
-    assert r.returncode == 1 and "失败：['test_b.py']" in r.stdout and "== test_a.py" in r.stdout, r.stdout + r.stderr
-    assert "到总时限仍没有跑完" in r.stdout and "time.sleep(600)" in r.stdout and 'test_b.py", line 4 in test_stuck' in r.stdout
-    child = next(int(line.split()[0]) for line in r.stdout.splitlines() if "-c import time" in line)
-    left = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
-    assert not left or left.startswith("Z")
+    return subprocess.Popen([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], env={"PATH": "", "COLUMNS": "20"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True), log
+
+
+def assert_silent(log):
+    """子孙进程每 0.05 秒写一次；都停了就不再变长。"""
+    size = log.stat().st_size
+    time.sleep(1)
+    assert 0 < size == log.stat().st_size
+
+
+@pytest.mark.parametrize(("body", "where"), [(WAITS, 'test_b.py", line 4 in test_stuck'), (STUBBORN, "")], ids=["waits_for_a_child", "ignores_abort_and_keeps_spawning"])
+def test_a_stuck_file_is_named_and_all_its_processes_are_stopped(tmp_path, body, where):
+    """一台 macOS 上曾有文件卡到工作流限时，日志里没有它的名字。"""
+    p, log = stuck_run(tmp_path, body)
+    out = p.communicate(timeout=60)[0]
+    assert p.returncode == 1 and "失败：['test_b.py']" in out and "== test_a.py" in out and "到总时限仍没有跑完" in out, out
+    assert where in out
+    assert_silent(log)
+
+
+def test_an_interrupted_run_leaves_no_process(tmp_path):
+    p, log = stuck_run(tmp_path, WAITS)
+    until = time.monotonic() + 30
+    while not (log.exists() and log.stat().st_size) and time.monotonic() < until:
+        time.sleep(0.05)
+    p.send_signal(signal.SIGINT)
+    out = p.communicate(timeout=30)[0]
+    assert p.returncode and "KeyboardInterrupt" in out and "到总时限" not in out, out
+    assert_silent(log)
 
 
 def test_what_has_not_started_by_the_limit_is_a_failure(tmp_path):

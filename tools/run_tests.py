@@ -11,7 +11,7 @@ pytest 会话被提前结束时，没跑的用例会缺结果。
 预计超过 PART_SECONDS 的文件分几份跑，每份一个进程：各自收集整个文件，再按次序轮流取用例，用例编号不变。各份收集到的
 必须相同，合起来仍按整个文件逐项核对，漏跑或重跑都算失败。
 
-整体超过 LIMIT_SECONDS 仍没跑完的文件判为失败，停掉并列出它的进程与各线程停在哪一行。工作流的步骤限时 12 分钟，由它停掉时
+整体超过 LIMIT_SECONDS 仍没跑完的文件判为失败，列出各线程停在哪一行，并停掉它的整个进程组。工作流的步骤限时 12 分钟，由它停掉时
 什么都不会留下，看不出是哪个文件卡住。
 """
 
@@ -33,6 +33,8 @@ from statistics import median
 ROOT = Path(__file__).resolve().parents[1]
 PART_SECONDS = 40
 LIMIT_SECONDS = 690  # 须小于工作流中测试步骤的 12 分钟
+DUMP_SECONDS = 5  # 等它打出停在哪一行，以及强杀后等它退出
+RUNNING: list[subprocess.Popen] = []  # 每份自成进程组，终端的 Ctrl-C 传不到，须由本进程停掉
 WHOLE = {"test_btc15m_desk.py", "test_btc15m_develop.py"}  # 耗时大半在模块级夹具，分份会各建一次，总耗时反而更长
 
 
@@ -83,29 +85,20 @@ def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
     return counts, problems
 
 
-def descendants(pid: int) -> list[tuple[int, str]]:
-    """该进程及其子孙的（编号，ps 输出的一行）。"""
-    rows = [(int(x.split(None, 2)[0]), int(x.split(None, 2)[1]), x.strip()) for x in subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,etime=,command="], capture_output=True, text=True, errors="replace").stdout.splitlines()]
-    found = [(p, line) for p, _, line in rows if p == pid]
-    for p, _ in found:  # 边走边加，直到没有新的子进程
-        found += [(child, line) for child, parent, line in rows if parent == p]
-    return found
+def stop(p: subprocess.Popen) -> None:
+    """停掉卡住的一份。先发 SIGABRT，pytest 会打出各线程停在哪一行；不管打没打出来，到时都强杀整个进程组。
 
-
-def stop(p: subprocess.Popen) -> str:
-    """停掉卡住的一份。先发 SIGABRT：pytest 会打出各线程停在哪一行。再强杀它与留下的子孙。"""
-    family = descendants(p.pid)
-    p.send_signal(signal.SIGABRT)
+    强杀之前不查它是否已退出：查了就会回收，编号可能已归别的进程。
+    """
     try:
-        p.wait(5)
-    except subprocess.TimeoutExpired:
+        os.kill(p.pid, signal.SIGABRT)
+        time.sleep(DUMP_SECONDS)
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
+    try:
+        p.wait(DUMP_SECONDS)
+    except subprocess.TimeoutExpired:  # 停在内核里杀不掉，不再等它
         pass
-    for pid, _ in family:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    return "".join(f"  {line[:200]}\n" for _, line in family)
 
 
 def run(path: Path, results: Path, part: int, parts: int, deadline: float) -> tuple[float, int, dict | None, str]:
@@ -114,11 +107,13 @@ def run(path: Path, results: Path, part: int, parts: int, deadline: float) -> tu
     if start >= deadline:
         return 0.0, 124, None, "到总时限时还没有开始\n"
     with (results / f"{path.stem}.{part}.log").open("w+", encoding="utf-8", errors="replace") as log:  # 写文件而非管道：子孙进程占着管道时，读的一方会一直等
-        p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, process_group=0)
+        RUNNING.append(p)
         try:
             code, note = p.wait(deadline - start), ""
         except subprocess.TimeoutExpired:
-            note, code = f"到总时限仍没有跑完，当时的进程：\n{stop(p)}", 124
+            stop(p)
+            note, code = f"到总时限仍没有跑完（第 {part + 1} 份，共 {parts} 份）\n", 124
         log.seek(0)
         output = note + log.read()
     return time.monotonic() - start, code, json.loads(record.read_text()) if record.exists() and not note else None, output
@@ -172,17 +167,24 @@ def main() -> int:
     failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
         jobs = {pool.submit(run, p, Path(results), n, parts[p], deadline): (p, n) for p, n in todo}
-        for job in as_completed(jobs):
-            path, n = jobs[job]
-            done[path][n] = job.result()
-            if len(done[path]) < parts[path]:
-                continue
-            seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
-            took.append((seconds, path.name))
-            print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
-            total += counts
-            if not ok:
-                failed.append(path.name)
+        try:
+            for job in as_completed(jobs):
+                path, n = jobs[job]
+                done[path][n] = job.result()
+                if len(done[path]) < parts[path]:
+                    continue
+                seconds, output, counts, ok = merge([done[path][k] for k in range(parts[path])])
+                took.append((seconds, path.name))
+                print(f"== {path.name} {seconds:.1f} 秒，{output}", flush=True)
+                total += counts
+                if not ok:
+                    failed.append(path.name)
+        except BaseException:  # 中断时不再等没跑完的
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in RUNNING:
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+            raise
     print(f"{len(found)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
     print(f"失败：{sorted(failed)}" if failed else "全部通过")
     return 1 if failed else 0
