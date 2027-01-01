@@ -305,8 +305,8 @@ def evidence_names(experiment: Experiment, scenario: str) -> tuple[str, ...]:
         return ()
     run = "ledger_digest", "input_digest", "manifest_sha256", "trace_sha256"
     names = rivals(experiment, scenario)
-    book = ("book_record", "book_roster") if any((c.metric, c.scenario) == (BOOK_COVERAGE, scenario) for c in experiment.criteria) else ()
-    return (*run, *book, *(f"no_trade:{k}" for k in run), *(("forecast_universe", *(f"forecast:{n}" for n in ("model", *names))) if names else ()))
+    book = ("book_record", "book_roster") if any(c.metric == BOOK_COVERAGE for c in experiment.criteria) else ()  # 登记了收样即核对每个情景与对照
+    return (*run, *book, *(f"no_trade:{k}" for k in (*run, *book)), *(("forecast_universe", *(f"forecast:{n}" for n in ("model", *names))) if names else ()))
 
 
 def rivals(experiment: Experiment, scenario: str) -> tuple[str, ...]:

@@ -981,7 +981,7 @@ BAD_ACKS = [{"sid": [2]}, {"sid": True}, {"sid": "2"}, {"sid": None}, {}, {"id":
 
 @pytest.mark.parametrize("later", [False, True], ids=["不补正确确认", "期限内补上"])
 @pytest.mark.parametrize("bad", BAD_ACKS)
-def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, bad, later):
+def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, monkeypatch, bad, later):
     """成交与生命周期频道收到坏确认：留证，不算确认；到期各记一次降级，期限内补上正确确认则不误报。盘口始终是同一条连接。"""
     sent = []
 
@@ -1003,8 +1003,22 @@ def test_g1_54_auxiliary_channel_needs_a_wellformed_acknowledgement(tmp_path, ba
 
     async def go(store):
         async with serve(server, "127.0.0.1", 0) as srv:
-            r = Recorder(store, [M1], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=0.1, **FAST)
-            await run_for(r.run(), 0.35)
+            loop = asyncio.get_running_loop()
+            real, ahead = loop.time, [0]
+            monkeypatch.setattr(loop, "time", lambda: real() + ahead[0])
+            r = Recorder(store, [M1], port=srv.sockets[0].getsockname()[1], subscription_id="a", ack_timeout_s=10, **FAST)
+            record, seen = r._record, []
+            r._record = lambda kind, connection, **x: (record(kind, connection, **x), seen.append(x.get("event", kind)))
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(60):  # 全部回应都已读到，才把时钟拨过期限：结论与机器快慢无关
+                while seen.count("ws_frame") < (6 if later else 4):
+                    await asyncio.sleep(0.01)
+                ahead[0] = 11
+                while not later and seen.count("channel_degraded") < 2:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)  # 再转几轮，不应另有动作
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     with SegmentStore(tmp_path / "d", environment="synthetic") as s:
         asyncio.run(go(s))

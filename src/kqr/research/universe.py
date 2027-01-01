@@ -95,6 +95,10 @@ class Roster:
     unseen: tuple[tuple[str, int], ...]  # 目录走完之后才提到、还没有见到市场的事件，各至少计一项
     listings: tuple[tuple[str, int, int, tuple[str, ...]], ...]  # (系列, 时刻, 目录的起点, 证据)
 
+    def unowned(self, series: str, t: int) -> bool:
+        """当时未收盘的市场里有归属不明的。它可能属于该系列的任何一个事件，所以哪个事件都证明不了市场已列全。"""
+        return any(m.event_ticker is None for m in self.due(series, t))
+
     def due(self, series: str, t: int) -> tuple[CatalogMember, ...]:
         """当时未收盘的，含收盘时刻不明的。"""
         return tuple(m for m in self.members[series, t] if m.close_time_ns is None or m.close_time_ns > t)
@@ -118,7 +122,8 @@ def roster(catalog: ContractQuery, environment: str, series: Iterable[str], deci
 def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
     """逐个决策时刻把全集与目录当时已知的市场核对，不依赖盘口。
 
-    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。所属事件不明的，该系列当时的各事件都不可作答。
+    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。归属只以目录为准：有所属事件不明的，
+    该系列当时的各事件都不可作答，接入方把它列在哪个事件下、单列或不列都一样，它只计一次。
     """
     listed: dict[tuple[str, int], dict[str, tuple[Case, MarketTerms]]] = {}
     for c in cases:
@@ -129,6 +134,8 @@ def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
         if unknown := set(given) - {m.ticker for m in members}:
             raise ValueError(f"预测全集含目录当时没有的市场: {min(unknown)}，时刻 {t}")
         events = {c.event_ticker: c.key for c, _ in given.values()}
+        if known.unowned(s, t):
+            blocked |= dict.fromkeys(events.values())
         for m in members:
             c, terms = given.get(m.ticker, (None, None))
             if c and m.event_ticker not in (None, c.event_ticker):
@@ -140,9 +147,7 @@ def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
             if m.reason is not None:
                 if c is None:
                     unusable.append((m.ticker, m.event_ticker, t, m.reason))
-                if c is None and m.event_ticker is None:  # 可能属于当时的任何一个事件，都不能说市场已列全
-                    blocked |= dict.fromkeys(events.values())
-                elif key := c.key if c else events.get(m.event_ticker):
+                if key := c.key if c else events.get(m.event_ticker):
                     blocked[key] = None
             elif c is None:
                 raise ValueError(f"目录当时已有的市场没有列入预测全集: {m.ticker}，时刻 {t}")

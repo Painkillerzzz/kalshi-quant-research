@@ -1,0 +1,61 @@
+"""PyTorch 适配。网络结构、损失与训练循环都由研究者控制，这里只负责把批次变成张量。
+
+用法：DataLoader(SliceDataset(...), batch_size=None, num_workers=n)。每个进程按样本键取自己的一份，合起来恰为全部。
+"""
+
+from collections.abc import Collection, Iterator, Mapping
+
+import numpy as np
+import torch
+from torch.utils.data import IterableDataset, get_worker_info
+
+from kqr.data.types import DataAccess
+from kqr.learn.sequences import Collator, ModelBatch, stream
+from kqr.learn.training import Scope, Targets
+
+SERIES = ("x", "observed", "code", "length", "offset_ns", "age_ns")
+
+
+def tensors(batch: ModelBatch, targets: Mapping[str, tuple[int | float, float]] | None = None) -> dict:
+    out = {
+        "sample_id": list(batch.ids), "group_id": list(batch.groups), "static": torch.from_numpy(batch.static.x.astype(np.float32)),
+        "series": {name: {k: torch.from_numpy(getattr(s, k)) for k in SERIES} for name, s in batch.series.items()},
+    }  # fmt: skip
+    if targets is not None:
+        y = [targets[i][0] for i in batch.ids]
+        out["y"] = torch.tensor(y, dtype=torch.int64 if type(y[0]) is int else torch.float32)
+        out["weight"] = torch.tensor([targets[i][1] for i in batch.ids], dtype=torch.float32)
+    return out
+
+
+class SliceDataset(IterableDataset):
+    """不给 targets 即为推理，批次里没有目标。给出时只读有目标的训练样本。"""
+
+    def __init__(
+        self, access: DataAccess, collate: Collator, *, batch_size: int, sample_ids: Collection[str] | None = None, targets: Targets | None = None,
+        shuffle: tuple[int, Scope] | None = None, shard: tuple[int, int] = (0, 1), buffer: int = 4096,
+    ):  # fmt: skip
+        self.access, self.collate, self.batch_size, self.shuffle, self.shard, self.buffer = access, collate, batch_size, shuffle, shard, buffer
+        self.sample_ids = sample_ids if targets is None else frozenset(targets.ids if sample_ids is None else set(targets.ids) & set(sample_ids))
+        self.targets, self.epoch = targets and targets.lookup(), 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """每轮换一种打乱次序，同一轮可重复。须在建立迭代器之前调用。"""
+        self.epoch = epoch
+
+    def __iter__(self) -> Iterator[dict]:
+        info = get_worker_info()
+        k, n = (info.id, info.num_workers) if info else (0, 1)
+        shuffle = self.shuffle and (self.shuffle[0] * 1_000_003 + self.epoch, self.shuffle[1])
+        shard = (self.shard[0] + self.shard[1] * k, self.shard[1] * n)
+        for rows in stream(self.access, sample_ids=self.sample_ids, batch_size=self.batch_size, shard=shard, shuffle=shuffle, buffer=self.buffer):
+            yield tensors(self.collate(rows), self.targets)
+
+
+def arrays_of(module: torch.nn.Module) -> dict[str, np.ndarray]:
+    return {k: v.detach().cpu().numpy().copy() for k, v in module.state_dict().items()}
+
+
+def load_arrays(module: torch.nn.Module, arrays: Mapping[str, np.ndarray]) -> torch.nn.Module:
+    module.load_state_dict({k: torch.from_numpy(np.array(v)) for k, v in arrays.items()})
+    return module

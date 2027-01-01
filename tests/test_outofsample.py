@@ -771,6 +771,34 @@ def test_markets_without_a_usable_definition_stay_in_the_denominator(registry, e
     assert ("coverage@base" in judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed) == (shared < total)
 
 
+@pytest.mark.parametrize("put", [None, "EV-M", "EV-B", "EV-X"], ids=["省略", "归A", "归B", "单列"])
+def test_a_market_of_unknown_event_cannot_be_assigned_to_free_the_others(registry, put):
+    """G5-EVAL-150-01：同刻有事件 A、B 和归属不明的 X。怎样列 X 都不改变分母与可答的集合：全部不可作答。"""
+    def universe(times, end):
+        out = []
+        for c in cases(times, end):
+            day = c.decision_time_ns // D
+            _, other, _ = pair(c)
+            other = replace(other, event_ticker=f"EV-B{day}", group_id=f"EV-B{day}")
+            (m,), (x,) = other.markets, other.labels
+            legs = {"EV-M": c, "EV-B": other}
+            if put:
+                extra, label = replace(m, ticker=f"X{day}"), replace(x, ticker=f"X{day}")
+                to = legs.get(put) or replace(other, event_ticker=f"EV-X{day}", group_id=f"EV-X{day}", markets=(), labels=())
+                legs[put] = replace(to, markets=(*to.markets, extra), labels=(*to.labels, label))
+            out += legs.values()
+        return out
+
+    def quotes(setup, parts):
+        second(setup, parts)
+        for day in range(setup.start_ns // D, setup.end_ns // D):
+            parts["world"].show(day * D + H, asks=((6000, 400),), bids=((4000, 400),), ticker=f"X{day}")
+            parts["world"].settle(day * D + 12 * H, 0, f"X{day}")
+    unknown = lambda t, r: replace(r, members=(*(m for m in r.members if m.ticker[0] != "X"), *adding(("X", None, None, "conflict"))(t, replace(r, members=())).members))  # noqa: E731
+    m = judged(registry, quotes, universe, catalog=Listing(unknown))[0][0].metrics
+    assert (m["coverage:total"], m["coverage:unusable"], m["coverage"]) == ("66", "66", "0")
+
+
 def test_an_unusable_market_may_also_be_quoted_or_listed(registry):
     """不可用的市场有盘口，或接入方已把它列入全集，都只计一次。"""
     edit = lambda t, r: replace(r, members=tuple(replace(m, reason="conflict", close_time_ns=None) if m.ticker[0] == "N" else m for m in r.members))  # noqa: E731

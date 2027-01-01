@@ -30,7 +30,7 @@ from kqr.research.splits import Window, folds
 from kqr.research.stats import TooFewBlocks
 from kqr.research.stress import Stress
 from kqr.research.trading import DAY, TradingReport, evaluate, metrics, text, with_extra_cost
-from kqr.research.universe import Case, Roll, check_answers, check_replay, fixed, mid_scores, recover, roster
+from kqr.research.universe import Case, Roll, Roster, check_answers, check_replay, fixed, mid_scores, recover, roster
 from kqr.research.verdict import Verdict
 from kqr.sim.taker import FillModel
 
@@ -150,6 +150,7 @@ class OutOfSample:
         self._registry, self._e, self._launch = registry, e, launch
         self._fees, self._inputs, self._protocol, self._catalog = fees, dict(inputs), protocol, catalog
         names = dict.fromkeys((*required_scenarios(e), *protocol.extra_scenarios))
+        self._rosters: dict[tuple[int, int], Roster] = {}
         self._scenarios = {name: Stress.parse(name) for name in names}
         self._folds = folds(e.split)
         for f in self._folds:
@@ -240,7 +241,7 @@ class OutOfSample:
         fees = given.fees
         asked = role == CANDIDATE and any(rivals(self._e, s) for s in required_scenarios(self._e))  # 每个情景都取一次，以便核对彼此相同
         cases = self._cases(setup) if asked else ()
-        known = roster(self._catalog, setup.environment, self._e.scope.series, _decisions(setup), p.max_listing_age_ns) if asked or p.sample else None
+        known = self._roster(setup) if asked or p.sample else None
         roll = recover(cases, known) if asked else Roll(())
         universe = digest(_flat(roll))
         done = self._launch(given)
@@ -302,6 +303,13 @@ class OutOfSample:
         used = {t.fee_version_id for f in reserves for t in f.fees} | {f.fee.fee_version_id for f, _ in done.facts if isinstance(f, FillBooking) and f.fee} | {v.fee_version_id for v in run.valuations if v.fee_version_id}
         if other := used - {self._scenarios[setup.scenario].fee_version(x) for x in self._e.costs.fee_version_ids}:
             raise ValueError(f"使用了登记之外的费率版本: {sorted(other)}")
+
+    def _roster(self, setup: Setup) -> Roster:
+        """每个时段的名单只向目录取一次，候选、各压力情景与永不交易的对照共用。目录前后回答不同也不会让各方的分母不同。"""
+        key = setup.start_ns, setup.decision_end_ns
+        if key not in self._rosters:
+            self._rosters[key] = roster(self._catalog, setup.environment, self._e.scope.series, _decisions(setup), self._protocol.max_listing_age_ns)
+        return self._rosters[key]
 
     def _cases(self, setup: Setup) -> tuple[Case, ...]:
         """设了相对预测标准时，在回放之前取定须作答的全集，随后与时点目录核对。"""

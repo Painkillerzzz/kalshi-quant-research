@@ -24,7 +24,7 @@ class SampleRule:
     """在运行前写定，计入评估口径的摘要。"""
 
     max_age_ns: int  # 策略查询盘口时允许的最大龄期，须与策略实际所用相同
-    joint: bool  # 策略须同时持有同一事件的多个市场：一次决策里任一腿无效，该事件的各腿都不算有效
+    joint: bool  # 策略须同时持有同一事件的多个市场：一次决策里任一腿无效，该事件的各腿都不算有效；该系列当时有归属不明的市场，则各事件都不算
     evidence_sha256: str  # 盘口所出的原始输入，取自同一批原始段质量报告的同名字段
     quality_sha256: str  # 该质量报告自己的摘要（build_sha256）
 
@@ -78,10 +78,11 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
         i, events = decisions.index(t), defaultdict(list)
         for m in known.due(s, t):
             events[m.event_ticker].append((valid(m, i), m))
+        joint, unproven = rule.joint, known.unowned(s, t)
         for legs in events.values():
             good = sum(v for v, _ in legs)
             found["total"] += len(legs)
-            found["valid"] += 0 if rule.joint and good < len(legs) else good
+            found["valid"] += 0 if joint and (unproven or good < len(legs)) else good
             found["unusable"] += sum(m.reason is not None for _, m in legs)
     members = [[s, t, [asdict(m) for m in known.members[s, t]]] for s, t in sorted(known.members)]
     return found, {"book_record": record["record_sha256"], "book_roster": digest([members, known.unseen, known.listings])}

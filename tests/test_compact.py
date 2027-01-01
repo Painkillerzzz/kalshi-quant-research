@@ -244,6 +244,86 @@ def spawner(monkeypatch):
         p.wait()
 
 
+def test_g1_109_07_quick_exits_restart_once_at_once_then_back_off(tmp_path, spawner, capsys):
+    """每次都启动成功而随即退出：首次立即重启，此后 60 秒起逐次加倍，至多 600 秒，告警至多每 600 秒一次。稳定运行满 600 秒后重新计。"""
+
+    class Process:
+        returncode, alive = 1, False
+
+        def poll(self):
+            return None if self.alive else 1
+
+        def terminate(self): ...
+
+        def wait(self, timeout=None): ...
+
+    c, tries, made = Compactor(tmp_path), [], []
+    live_module.subprocess.Popen = staticmethod(lambda *a, **k: (tries.append(spawner.now), made.append(Process()))[1] or made[-1])
+
+    def run(seconds):
+        for _ in range(seconds):
+            c.ensure()
+            spawner.now += 1
+
+    run(3000)
+    gaps = [b - a for a, b in zip(tries, tries[1:])]
+    assert gaps == [1, 61, 121, 241, 481, 601, 601, 601]  # 退出在下一秒才看到，各多一秒
+    told = capsys.readouterr().err.splitlines()
+    assert 1 < len(told) <= 3000 // 600 and all("compactor_restarted" in x for x in told)
+    Process.alive = True
+    run(1300)
+    before = len(tries)
+    Process.alive = False
+    run(1)
+    assert len(tries) == before + 1 and tries[-1] - tries[-2] > 600  # 稳定之后再退出，又立即重启
+    c.stop()
+
+
+@pytest.mark.parametrize("lasted,waits", [(600, 120), (601, 0)])
+def test_g1_109_07_only_more_than_600_seconds_counts_as_stable(tmp_path, scripted_process, lasted, waits):
+    """已接连退出两次：恰好运行 600 秒仍算接连失败，接着加倍；超过 600 秒才重新计。"""
+    assert scripted_process(tmp_path, [0, 0, lasted, 9999]) == [0, 60, waits]
+
+
+@pytest.mark.parametrize("script,waits", [([0, None, 9999], [0, 60]), ([None, 0, 9999], [30, 60]), ([None, 0, None, 0, 9999], [30, 60, 120, 240]), ([0, 0, None, 9999], [0, 60, 120])])
+def test_g1_109_07_both_failures_share_one_count(tmp_path, scripted_process, script, waits):
+    """启动不了（None）与启动后随即退出（0）交替出现，等待接着加倍，不因原因改变而从头开始。"""
+    assert scripted_process(tmp_path, script) == waits
+
+
+@pytest.fixture
+def scripted_process(spawner):
+    """按 script 逐次给出每次启动后运行多少秒，None 为启动不了。返回每次失败被看到之后，隔多少秒再次启动。"""
+
+    def play(root, script):
+        c, left, tries, seen = Compactor(root), list(script), [], []
+
+        def popen(*a, **k):
+            tries.append(spawner.now)
+            lasts = left.pop(0)
+            if lasts is None:
+                seen.append(spawner.now)
+                raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+            ends = spawner.now + lasts
+
+            def poll():
+                if spawner.now < ends:
+                    return None
+                seen.append(spawner.now)
+                return 1
+
+            return type("P", (), {"returncode": 1, "poll": staticmethod(poll)})()
+
+        live_module.subprocess.Popen = staticmethod(popen)
+        c.ensure()
+        while left:
+            spawner.now += 1
+            c.ensure()
+        return [b - a for a, b in zip(seen, tries[1:])]
+
+    return play
+
+
 def test_g1_46_failed_start_backs_off_and_recovers_with_one_process(tmp_path, spawner, capsys):
     c, tries = Compactor(tmp_path), []
     popen = live_module.subprocess.Popen
