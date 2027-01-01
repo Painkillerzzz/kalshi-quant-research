@@ -260,7 +260,7 @@ def test_garbage_bodies_are_contained(vendor, code, text, status):
 
 
 @pytest.mark.parametrize("vendor", VENDORS)
-@pytest.mark.parametrize("error, status, reason", [(NotSent("x"), "provider_error", "connect_failed"), (TimedOut("x"), "timeout", "timeout"), (Lost("x"), "outcome_unknown", "connection_lost")])
+@pytest.mark.parametrize("error, status, reason", [(NotSent("x"), "not_sent", "connect_failed"), (TimedOut("x"), "timeout", "timeout"), (Lost("x"), "outcome_unknown", "connection_lost")])
 def test_transport_failures_tell_sent_from_not_sent(vendor, error, status, reason):
     r, _ = run(vendor, error)
     assert (r.status, r.reason, r.cost_microusd, retryable(r)) == (status, reason, None, isinstance(error, NotSent))
