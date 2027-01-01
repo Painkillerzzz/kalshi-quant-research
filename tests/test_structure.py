@@ -22,7 +22,7 @@ from kqr.ledger.types import FeeTerms
 from kqr.structure.costs import buy_cost, fee_bound, order_fee, take
 from kqr.structure.load import load
 from kqr.structure.scan import Query, _scan, fee_content_id, next_price, scan
-from kqr.structure.states import Evidence, state_matrix
+from kqr.structure.states import Evidence, state_matrix, worst_payout
 from test_ledger_fees import ODD_DECIMALS
 
 ROOT = Path(__file__).parents[1]
@@ -144,6 +144,36 @@ def test_overlapping_buckets_are_not_exclusive():
 
 
 # 费用与深度
+
+
+HUGE = 10**30
+
+
+@pytest.mark.parametrize(("kind", "rows", "counts", "principals", "want"), [
+    ("grid", [(10_000, 0)], [3, 5], [0, 0], 30_000),
+    ("grid", [(10_000, 0), (0, 10_000)], [3, 5], [0, 0], 30_000),
+    ("grid", [], [3, 5], [0, 0], None),
+    ("split", [(10_000, 0)], [3, 5], [0, 0], 30_000),
+    ("split", [(10_000, 0), (0, 10_000), (10_000, 10_000)], [3, 5], [0, 0], 0),
+    ("split", [(10_000, 0), (10_000, 10_000)], [3, 5], [0, 0], 30_000),
+    ("refund", [(10_000, 0)], [3, 5], [7_000, 9_000], 7_000),  # 兑付高于本金的腿以退回本金为最差
+    ("refund", [(10_000, 0), (0, 10_000)], [3, 5], [40_000, 9_000], 9_000),  # 本金高于兑付时不取本金
+    ("no_data", [(10_000, 10_000)], [3, 5], [7_000, 9_000], 0),
+    ("grid", [(10_000, 10_000)], [HUGE, 1], [0, 0], 10_000 * HUGE + 10_000),
+    ("split", [(10_000, 10_000), (0, 10_000)], [HUGE, HUGE + 1], [0, 0], 10_000 * HUGE + 10_000),
+    ("refund", [(10_000, 10_000)], [HUGE, 1], [10_000 * HUGE - 1, 10_000], 10_000 * HUGE + 9_999),
+])  # fmt: skip
+def test_worst_payout_by_hand(kind, rows, counts, principals, want):
+    """单行、多行、超出 64 位的整数与退款本金上限。"""
+    got = worst_payout(kind, {"grid": rows, "off_grid": []}, counts, principals, ("grid", "off_grid"))
+    assert got == want and type(got) is type(want)
+
+
+@pytest.mark.parametrize("kind", ["grid", "split", "refund"])
+def test_worst_payout_refuses_legs_that_do_not_line_up(kind):
+    for counts in ([1], [1, 1, 1]):
+        with pytest.raises(ValueError):
+            worst_payout(kind, {"grid": [(10_000, 0)], "off_grid": []}, counts, [0, 0], ("grid", "off_grid"))
 
 
 def test_order_fee_matches_published_cases():

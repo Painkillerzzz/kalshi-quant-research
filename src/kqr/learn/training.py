@@ -87,8 +87,9 @@ class Tally:
     每一遍都须恰好给出名单内的全部样本各一次；要调权重用样本权重，不用重复样本。有意不用的样本先以 skip 写明原因。
     """
 
-    def __init__(self, given: Mapping[str, tuple[int | float, float]]):
-        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。"""
+    def __init__(self, given: Mapping[str, tuple[int | float, float]], permit: Callable[[], None] = lambda: None):
+        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。permit 在每批交出之前调用，不再准许时报错。"""
+        self._permit = permit
         self._given, self._ids, self._skipped = dict(given), frozenset(given), {}
         self._started = self._passes = 0
 
@@ -119,6 +120,7 @@ class Tally:
                 if not np.array_equal(want, np.asarray(found)):
                     raise ValueError(f"训练批次里的{what}与本轮给出的不符")
             seen |= set(now)
+            self._permit()
             yield b
         if seen != self._ids:
             raise ValueError(f"这一遍训练缺少 {len(self._ids - seen)} 个样本")
