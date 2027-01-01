@@ -37,6 +37,22 @@ def test_replay_rebuilds_the_same_debate_from_text():
     assert {a.member_id: a.status for a in again[0].answers} == {"a": "ok", "b": "agent_error:RuntimeError", "c": "late"}
 
 
+@pytest.mark.parametrize("mark", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r", "\n", "\r\n"])
+def test_text_with_any_line_separator_is_replayed_as_it_was(mark, tmp_path):
+    """行只以换行符分隔。答案里的其他分行字符不转义，按它们拆行会让整份记录读不回来。"""
+    tape, live = recorded(b=Scripted({"abstain": f"前{mark}后"}))
+    (tmp_path / "tape.jsonl").write_text(tape.dumps(), encoding="utf-8")
+    back = Tape.loads((tmp_path / "tape.jsonl").read_text(encoding="utf-8"))
+    assert back.dumps() == tape.dumps()
+    assert flat(play(dict.fromkeys("abc", Sealed(back, Receipts(OPEN))))) == flat(live)
+
+
+def test_empty_tape_can_be_read_back_and_a_cut_line_is_refused():
+    assert Tape.loads(Tape().dumps()).dumps() == ""
+    with pytest.raises(ValueError):
+        Tape.loads(recorded()[0].dumps()[:-10])
+
+
 def test_dump_does_not_depend_on_recording_order():
     tape, _ = recorded()
     rows = tape.dumps().splitlines(keepends=True)

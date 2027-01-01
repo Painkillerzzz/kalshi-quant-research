@@ -34,6 +34,11 @@ def _line(row) -> str:
     return json.dumps(_plain(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
 
 
+def _rows(text: str) -> list[str]:
+    """只按写出时的换行分行。splitlines 还会在 U+0085、U+2028 等处拆断，而这些字符可以原样出现在文字里。"""
+    return text.split("\n")[:-1]
+
+
 def _replayable(plan: Plan, outcomes: Sequence[Outcome]) -> None:
     """重放从空状态与空缓存开始，依赖两者之外内容的结果无法单凭记录重现，不写成记录。"""
     _need(not any(row["shared_from"] == CACHED for o in outcomes for row in o.trace), "有结果来自跨运行的缓存，本记录格式不支持；须不带缓存重新执行")
@@ -92,13 +97,13 @@ def verify(directory: Path, leaves: Registry) -> list[Outcome]:
     plan = compile_graph(top, leaves)
     _need(plan.sha256 == manifest["plan_sha256"], "按记录的配置编译出的图不同")
     _need(not any({"visible_state", "account_view"} & set(n.spec.capabilities) for n in plan.nodes), "读可见状态或账户的图须经回放重跑")
-    rows = [json.loads(x) for x in texts["runs.jsonl"].splitlines()]
+    rows = [json.loads(x) for x in _rows(texts["runs.jsonl"])]
     done = list(_again(plan, [_run(plan, r["run"]) for r in rows]))
     for i, (row, o) in enumerate(zip(rows, done, strict=True)):
         _need(o.sha256 == row["outcome_sha256"], f"第 {i} 次执行的结果与记录不同{note}")
     again = _texts(plan, done)
     for name in FILES:
-        pairs = enumerate(zip_longest(texts[name].splitlines(), again[name].splitlines()), 1)
+        pairs = enumerate(zip_longest(_rows(texts[name]), _rows(again[name])), 1)
         _need(again[name] == texts[name], f"{name} 第 {next((i for i, (a, b) in pairs if a != b), '末')} 行与重新执行的结果不同{note}")
     _need(_manifest(plan, done, again, where) == listed, "清单与重新执行的结果不同")
     return done
