@@ -25,6 +25,7 @@ from kqr.models.interface import MarketTerms
 
 SERIES, TASK, DEFINITION = "KXBTC15M", "btc15m", "btc15m-7/1"
 REMAINING_S = (840, 600, 300, 120, 60, 30, 10)
+PAYS_E4 = {"yes": 10_000, "no": 0}  # YES 每张所得，标签与回放共用
 LENGTH_S = 900
 CLOCK_SLACK_S = 5  # 容许本地时钟慢于交易所的秒数。逐笔的收到时刻早于成交时刻超过它，覆盖证明作废
 SOURCES = ("book", "contract", "index", "trade")
@@ -174,11 +175,24 @@ class TradeProofs:
     def as_of(self, entity, decision_time_ns, *, max_age_ns, min_tier="V2") -> Answer:
         if max_age_ns is not None:
             raise ValueError("覆盖证明不在这里限龄期")
+        if entity[0] != self.store.environment:
+            raise ValueError(f"本库为 {self.store.environment}，不回答 {entity[0]}")
         return self.store.trade_coverage_as_of(entity[2], decision_time_ns)
 
 
-def sources(contracts: ContractQuery, books: BookView, feeds: Facts, ticks: Iterable[IndexTick], environment: str) -> Mapping[str, Facts]:
-    """feeds 为逐笔订阅的覆盖证明，盘口库的经 TradeProofs 接入。没有就传空的 FactTable，逐笔统计随之一律写 window_unproven。"""
+def sources(contracts: ContractQuery, books: BookView, feeds: Facts | None, ticks: Iterable[IndexTick], environment: str) -> Mapping[str, Facts]:
+    """feeds 为逐笔订阅的覆盖证明，须与 books 出自同一个盘口库：经 TradeProofs(books) 接入。没有就传空，逐笔统计随之一律写 window_unproven。
+
+    拿甲库的证明配乙库的逐笔，会把乙库漏收的成交写成确定的零。写成事实表的证明无从核对出处，只供合成环境。
+    """
+    if isinstance(feeds, TradeProofs):
+        if feeds.store is not books:
+            raise ValueError("覆盖证明与逐笔须出自同一个盘口库")
+        if feeds.store.environment != environment:
+            raise ValueError("盘口库属于另一个环境")
+    elif feeds is not None and environment != "synthetic":
+        raise ValueError("事实表形式的覆盖证明只供合成环境，真实数据须经 TradeProofs 接入")
+    feeds = FactTable(()) if feeds is None else feeds
     return {"trade_feed": feeds, "contract": Definitions(contracts), "strike": Strikes(contracts), "book": books, "index": FactTable(index_facts(ticks, environment))}
 
 
@@ -378,8 +392,11 @@ class _Tape:
         self.feed: TradeFeed | None = a.value if fresh else None
         self.stamp = stamp_of(a) or contract  # 从未有过证明时，依据是合约已知而没有订阅记录
         self.trades = view.trades(ticker)  # 不按收到时刻设下限，否则窗口内的成交可能查不到而被算成零
-        if self.feed and any(x.trade_time_ms * 10**6 >= max(self.feed.proved_ns - width, x.available_at_ns + CLOCK_SLACK_S * SECOND + 1) for x in self.trades):
-            self.feed = None
+        if self.feed:
+            since = self.feed.proved_ns - width
+            early = [x for x in self.trades if x.trade_time_ms * 10**6 >= max(since, x.available_at_ns + CLOCK_SLACK_S * SECOND + 1)]
+            if early:  # 作废的依据是最先收到的那一笔，连同原证明一起留下
+                self.feed, self.stamp = None, merged([self.stamp, _trade_stamp(min(early, key=lambda x: (x.available_at_ns, x.trade_id)))])
 
     def values(self) -> tuple[Value, ...]:
         names, width = ("taker_yes", "taker_no", "trade_count", "trade_window_age"), self.spec.trade_window_s * SECOND
@@ -472,5 +489,5 @@ def label_rows(environment: str, plan: Iterable[Planned], contracts: ContractQue
             raise ValueError(f"{r.ticker} 没有可核对的合约定义: {known.reason}")
         if r.event_ticker != known.value.definition.event_ticker:
             raise ValueError(f"{r.ticker} 的结果所属事件与合约定义不符")
-        out.append(LabelRow(environment, r.event_ticker, r.ticker, 0, regime, r.result, {"yes": 10_000, "no": 0}[r.result], f"{r.value_e2 // 100}.{r.value_e2 % 100:02d}", r.settled_ns, (r.evidence_id,), r.tier, r.known_at_ns))
+        out.append(LabelRow(environment, r.event_ticker, r.ticker, 0, regime, r.result, PAYS_E4[r.result], f"{r.value_e2 // 100}.{r.value_e2 % 100:02d}", r.settled_ns, (r.evidence_id,), r.tier, r.known_at_ns))
     return tuple(out)

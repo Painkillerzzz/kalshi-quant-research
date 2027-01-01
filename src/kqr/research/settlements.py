@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Protocol
 
 from kqr.core.canonical import digest
-from kqr.ledger.types import Determination
+from kqr.ledger.types import FACTS, CashMove, Determination, SettlementPaid
 from kqr.replay.api import Event, Kind
 
 
@@ -32,18 +32,40 @@ class Settlements(Protocol):
         ...
 
 
+# 账户事件与内容的对应。费用更正还没有对应的账本事实，评估不收
+CONTENT = {Kind.RESULT: (Determination,), Kind.RESULT_CORRECTION: (Determination,), Kind.FUNDS_AVAILABLE: (SettlementPaid, CashMove), Kind.FEE_CORRECTION: ()}
+
+
+def check_content(events: Iterable[Event]) -> None:
+    """账户按内容入账，别处按种类挑选事件，两者须说的是同一件事：种类与内容互相对应，环境与市场也相同，不得夹带。"""
+    for e in events:
+        b, where = e.payload, f"{e.entity[1]} 的事件 {e.evidence_id}"
+        if e.kind in CONTENT and type(b) not in CONTENT[e.kind] or e.kind not in CONTENT and isinstance(b, tuple(FACTS.values())):
+            raise SettlementMismatch(f"{where} 种类为 {e.kind}，内容却是 {type(b).__name__}")
+        if e.kind in CONTENT and (b.environment, getattr(b, "ticker", e.entity[1])) != e.entity:
+            raise SettlementMismatch(f"{where} 的环境或市场与内容不符")
+
+
 def reconcile(events: Iterable[Event], labels: Settlements, environment: str, expected: Iterable[str], start_ns: int, end_ns: int) -> str:
     """逐个市场核对每一版结算的支付、可知时刻与证据，返回所依据内容的摘要。
 
-    `expected` 为本段内目录列为未收盘的市场，另核对事件中出现的全部市场；后者在本段开始前已有结算、回放又没有重述的，与本段无关。
+    各版按修订号对应，到账引用的也是修订号，须是标签库已有的一版。
+    `expected` 为本段内目录列为未收盘的市场，含定义不可用的，它们也在分母里；另核对事件中出现的全部市场；后者在本段开始前已有结算、回放又没有重述的，与本段无关。
     标签库已知而回放没有的同样拒绝，否则漏送不利的结算只会显示为未结持仓。
     """
-    expected, replayed = set(expected), {}
+    events, expected, replayed, paid = list(events), set(expected), {}, {}
+    check_content(events)
     tickers = set(expected)
     for e in events:
         tickers.add(e.entity[1])
-        if e.kind in (Kind.RESULT, Kind.RESULT_CORRECTION):
-            b: Determination = e.payload
+        b = e.payload
+        if isinstance(b, (Determination, SettlementPaid)) and e.available_at_ns is None:
+            raise SettlementMismatch(f"{e.entity[1]} 的结算事件没有可知时刻，不能与标签库核对")
+        if isinstance(b, SettlementPaid):
+            paid.setdefault(e.entity[1], set()).add(b.revision)
+            if e.evidence_id != b.evidence_id:
+                raise SettlementMismatch(f"{e.entity[1]} 的到账事件与内容引用的证据不同")
+        elif isinstance(b, Determination):
             replayed.setdefault(e.entity[1], {}).setdefault(b.revision, []).append((e.available_at_ns, b.yes_value_e4, {e.evidence_id, b.evidence_id}))
     known = labels.settlements(environment, sorted(tickers), end_ns - 1)
     basis = []
@@ -53,14 +75,16 @@ def reconcile(events: Iterable[Event], labels: Settlements, environment: str, ex
             if r.ticker != ticker or r.available_at_ns is None or r.available_at_ns >= end_ns:
                 raise SettlementMismatch(f"标签库对 {ticker} 的应答不是该市场的，或晚于索取的截止时刻")
             first.setdefault(r.revision, r)  # 同一修订的后续观测只补齐字段，以最早得知的为准
+        if paid.get(ticker, set()) - first.keys():
+            raise SettlementMismatch(f"{ticker} 的到账引用了标签库没有的一版结算")
         if ticker not in expected and ticker not in replayed and all(r.available_at_ns < start_ns for r in first.values()):
             continue
-        ours, theirs = [v for _, v in sorted(replayed.get(ticker, {}).items())], [r for _, r in sorted(first.items())]
-        if any(len({value for _, value, _ in told}) > 1 for told in ours):
+        ours = replayed.get(ticker, {})
+        if any(len({value for _, value, _ in told}) > 1 for told in ours.values()):
             raise SettlementMismatch(f"{ticker} 的同一版结算在回放中有两种支付")
-        if len(ours) != len(theirs) or not all(_same(told, r) for told, r in zip(ours, theirs, strict=True)):
-            raise SettlementMismatch(f"{ticker} 在回放中的结算与标签库不符：回放 {len(ours)} 版，标签库 {len(theirs)} 版，支付、可知时刻与证据须逐版相同")
-        basis += [[ticker, r.revision, r.yes_value_e4, r.available_at_ns, list(r.evidence_ids)] for r in theirs]
+        if ours.keys() != first.keys() or not all(_same(ours[n], r) for n, r in first.items()):
+            raise SettlementMismatch(f"{ticker} 在回放中的结算与标签库不符：回放 {len(ours)} 版，标签库 {len(first)} 版，支付、可知时刻与证据须逐版相同")
+        basis += [[ticker, r.revision, r.yes_value_e4, r.available_at_ns, list(r.evidence_ids)] for _, r in sorted(first.items())]
     return digest([sorted(tickers), basis])
 
 

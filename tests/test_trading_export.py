@@ -134,7 +134,7 @@ class World:
     def settle(self, at, value, ticker="A", revision=0, pay=True, seen=None):
         self.event(at, Kind.RESULT, Determination(ENV, ticker, revision, value, at, "ev-r"), ticker, seen, stream="life", evidence="ev-r")
         if pay:
-            self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, seen, stream="life")
+            self.event(at, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, ticker, revision, at, "ev-p"), ticker, seen, stream="life", evidence="ev-p")
 
     def go(self):
         if self.done is None:

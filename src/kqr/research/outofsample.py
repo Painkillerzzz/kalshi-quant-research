@@ -269,7 +269,7 @@ class OutOfSample:
             found |= {k: str(v) for k, v in trade_reads(result, done.record, self._books).items()}
             evidence |= proof
         if self._labels is not None:
-            targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None} if known else ()
+            targets = {m.ticker for s, t in known.members for m in known.due(s, t)} if known else ()
             evidence["settlements"] = reconcile(done.source.events, self._labels, setup.environment, targets, setup.start_ns, setup.end_ns)
         if role == CANDIDATE:
             scored, cited = self._forecasts(setup, done, roll, attempts)

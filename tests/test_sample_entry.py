@@ -24,7 +24,7 @@ from kqr.data.hindsight import LabelRow
 from kqr.data.vault import Vault, write_labels
 from kqr.ingest.segments import SegmentStore
 from kqr.ledger.fees import terms_from_version
-from kqr.ledger.types import CancelRequested, Determination
+from kqr.ledger.types import CancelRequested, CashMove, Determination, SettlementPaid
 from kqr.replay.api import Decision, Event, Kind, Tier
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig
@@ -35,7 +35,7 @@ from kqr.research.export import Source
 from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.sample import SampleRule
-from kqr.research.settlements import SettlementMismatch, reconcile
+from kqr.research.settlements import SettlementMismatch, check_content, reconcile
 from kqr.research.verdict import judge
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
@@ -171,10 +171,10 @@ class Settled:
         return {t: found for t in tickers if (found := tuple(r for r in rows if r.ticker == t and r.available_at_ns <= known_by_ns))}
 
 
-def label(day, value=10_000, revision=0, at=None, evidence="ev-r", **kw):
+def label(day, value=10_000, revision=0, at=None, evidence="ev-r", ticker=None, **kw):
     at = day * D + 12 * H if at is None else at
     result = {10_000: "yes", 0: "no", None: None}.get(value, "scalar")
-    return LabelRow(ENV, f"EV-M{day}", f"M{day}", revision, "synthetic", result, value, None, None, (evidence,), "V1", at, **kw)
+    return LabelRow(ENV, f"EV-{ticker or f'M{day}'}", ticker or f"M{day}", revision, "synthetic", result, value, None, None, (evidence,), "V1", at, **kw)
 
 
 def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, labels=None, **kw):
@@ -623,6 +623,79 @@ def test_the_replayed_settlement_must_cite_what_gave_the_result(told):
     assert is_sha256(reconcile([result(), result(7 * D + 13 * H, "later", "later")], labels, ENV, ["M7"], 7 * D, 8 * D))  # 其后的重复观测不改变首次
     with pytest.raises(SettlementMismatch, match="M7"):
         reconcile(told, labels, ENV, ["M7"], 7 * D, 8 * D)
+
+
+def misfiled(kind, at=7 * D + 13 * H, ticker="M7", body=None, inner="M7", env=ENV, evidence="ev-r"):
+    """第 1 版改判为 NO，种类、市场、环境或证据与内容不符，其后照常到账。标签库只有第 0 版。"""
+    def change(w):
+        w.event(at, kind, body or Determination(env, inner, 1, 0, at, "ev-r"), ticker, stream="life", evidence=evidence)
+        w.event(at + 1, Kind.FUNDS_AVAILABLE, SettlementPaid(ENV, "M7", 1, at + 1, "ev-p"), "M7", stream="life", evidence="ev-p")
+    return change
+
+
+PAID = SettlementPaid(ENV, "M7", 0, 7 * D + 13 * H, "ev-r")
+
+
+@pytest.mark.parametrize("edit", [
+    misfiled(Kind.FUNDS_AVAILABLE), misfiled(Kind.FEE_CORRECTION), misfiled(Kind.MARKET_HALT),  # 结果记在别的种类下
+    misfiled(Kind.RESULT, body=PAID), misfiled(Kind.RESULT, body=CashMove(ENV, "x", "adjustment", 0, 100, "ev-r")), misfiled(Kind.RESULT, body={"yes_value_e4": 0}),  # 结果事件里是别的内容
+    misfiled(Kind.FUNDS_AVAILABLE, body=(Determination(ENV, "M7", 1, 0, 7 * D, "ev-r"),)),  # 夹带
+    misfiled(Kind.RESULT, ticker="M8"), misfiled(Kind.RESULT, env="prod"),
+    misfiled(Kind.RESULT_CORRECTION, evidence="other"), misfiled(Kind.RESULT_CORRECTION),  # 种类相符，标签库没有这一版
+    misfiled(Kind.RESULT, body=Determination(ENV, "M7", 0, 0, 7 * D + 12 * H, "ev-r"), at=7 * D + 12 * H),  # 同刻相反
+])  # fmt: skip
+@pytest.mark.parametrize("role, scenario", [(None, None), ("candidate", "base"), ("candidate", "latency_x2"), (NO_TRADE, "base")])
+def test_a_result_cannot_reach_the_books_without_being_checked(registry, store, edit, role, scenario):
+    """G5-EVAL-177-01：账本按内容入账，标签核对按种类挑选，两者看到的结果就可能不同。"""
+    def change(setup, parts):
+        if setup.start_ns <= 7 * D < setup.end_ns and (role is None or (setup.role, setup.scenario) == (role, scenario)):  # 全部共用同一错误时，组间比较发现不了
+            edit(parts["world"])
+    with pytest.raises(ValueError, match="M7|M8|账本事实|环境不符"):  # 夹带与环境不符的，账本自己先拒绝；换一种账户不一定，另见下一用例
+        go(desk(registry, Lab(store(tape()), change=change)))
+    assert registry._bodies("finish")[-1]["status"] == "failed"
+
+
+@pytest.mark.parametrize("kind, entity, body", [
+    (Kind.FUNDS_AVAILABLE, "M7", {}), (Kind.FUNDS_AVAILABLE, "M7", (PAID,)), (Kind.RESULT, "M7", {"yes_value_e4": 0}), (Kind.RESULT, "M7", None), (Kind.FEE_CORRECTION, "M7", None),
+    (Kind.TRADE, "M7", PAID), (Kind.FUNDS_AVAILABLE, "M8", PAID), (Kind.FUNDS_AVAILABLE, "M7", replace(PAID, environment="prod")), (Kind.FUNDS_AVAILABLE, "M7", CashMove("prod", "x", "adjustment", 0, 100, "e")),
+])  # fmt: skip
+def test_kind_and_content_must_say_the_same(kind, entity, body):
+    with pytest.raises(SettlementMismatch):
+        check_content([Event("life", 1, kind, (ENV, entity), D, 1, D, Tier.V1, "ev-r", body)])
+
+
+@pytest.mark.parametrize("paid", [
+    SettlementPaid(ENV, "M7", 1, 7 * D + 13 * H, "ev-p"),  # 到账引用标签库没有的一版
+    SettlementPaid(ENV, "M7", 0, 7 * D + 13 * H, "other"),  # 两处标识不同
+])
+def test_a_payment_must_refer_to_a_known_revision(paid):
+    told = [result(), Event("life", 2, Kind.FUNDS_AVAILABLE, (ENV, "M7"), paid.paid_at_ns, 1, paid.paid_at_ns, Tier.V1, "ev-p", paid)]
+    with pytest.raises(SettlementMismatch, match="M7"):
+        reconcile(told, Settled(), ENV, ["M7"], 7 * D, 8 * D)
+
+
+def test_revisions_are_matched_by_number_since_payments_refer_to_them():
+    with pytest.raises(SettlementMismatch, match="M7"):
+        reconcile([result()], Settled(only(7, label(7, revision=1))), ENV, ["M7"], 7 * D, 8 * D)
+
+
+@pytest.mark.parametrize("row", [label(7, 0, ticker="N7"), label(7, None, ticker="N7", reason="withdrawn")])
+@pytest.mark.parametrize("names", [("M",), ("M", "N")])
+def test_a_market_only_the_vault_knows_is_asked_about_even_without_a_definition(registry, store, row, names):
+    """G5-EVAL-177-02：定义不可用的市场计入分母，没有盘口、也没有事件时，它的结算同样要核对。"""
+    books, asked = store(tape(names)), Settled(lambda rows: [*rows, row])
+    listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
+    with pytest.raises(SettlementMismatch, match="N7"):
+        go(desk(registry, Lab(books, names), listing=listing, labels=asked))
+
+
+def test_late_payment_and_repeated_observation_are_still_accepted(registry, store):
+    def change(setup, parts):
+        w = parts["world"]
+        w.events = [x for x in w.events if (x.entity[1], x.kind) != ("M7", Kind.FUNDS_AVAILABLE)]
+        if setup.start_ns <= 7 * D < setup.end_ns:
+            w.settle(7 * D + 14 * H, 10_000, "M7")  # 同一版再次送达，随后才到账
+    go(desk(registry, Lab(store(tape()), change=change)))
 
 
 def test_a_correction_known_to_both_is_accepted_and_later_ones_are_not_opened(registry, store):
