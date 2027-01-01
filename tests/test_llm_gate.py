@@ -6,6 +6,8 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -14,6 +16,7 @@ from kqr.llm.adapters import ADAPTERS
 from kqr.llm.budget import Budget, Caps, Counts, Price, cost_of
 from kqr.llm.client import AdapterGenerator, finish
 from kqr.llm.gate import Gate
+from kqr.llm.ledger import Ledger
 from kqr.llm.policy import Egress, Policy, Scope
 from kqr.llm.replay import Recorder, Replay, Scripted
 from kqr.llm.tools import calculator, history, latest
@@ -68,16 +71,24 @@ def policy(**kw):
     return Policy(**(base | kw))
 
 
+def fresh(may_store=lambda sources: True):
+    """新建一个临时账本，随对象一起清理。"""
+    folder = TemporaryDirectory()
+    ledger = Ledger(Path(folder.name) / "llm.db", may_store, create=True)
+    ledger.folder = folder
+    return ledger
+
+
 class Bench:
     """装好的权限边界与它的替身。script 依次给出每次调用的答案。"""
 
-    def __init__(self, *script, rules=None, caps=None, sample=None, prices=None, generators=None, views=None):
+    def __init__(self, *script, rules=None, caps=None, sample=None, prices=None, generators=None, views=None, ledger=None):
         self.script, self.seen, self.clock, self.lines = list(script), [], Clock(), []
         self.policy = policy() if rules is None else rules
         roomy = Caps(requests=50, tokens=10**7, cost_microusd=0, concurrency=4)
         self.budget = Budget(caps or roomy, sample or roomy)
         self.gate = Gate(self.policy, generators or {"synthetic": lambda: Scripted(self.respond, self.clock)}, self.budget, self.lines.append, self.clock, self.clock.sleep,
-                         tools=(FORECAST, RUNS, CALC), views=views or (lambda request: View()), prices=prices or {}, backoff_ns=10)  # fmt: skip
+                         tools=(FORECAST, RUNS, CALC), views=views or (lambda request: View()), prices=prices or {}, backoff_ns=10, ledger=ledger or (fresh() if self.policy.mode == "online" else None))  # fmt: skip
 
     def respond(self, request):
         self.seen.append(request)
@@ -103,7 +114,7 @@ class Bench:
 
 def seal(result, lines, price=None, keep=True):
     result = replace(result, cost_microusd=cost_of(result, price))
-    Recorder(lines.append, lambda sources: keep).seal(result, price, attempt=0, last=True, counted=(1, 0, 0))
+    Recorder(lines.append, lambda sources: keep).seal(result, price, attempt=0, last=True, counted=(1, result.usage and result.usage.total or 0, result.cost_microusd or 0))
     return result
 
 
@@ -566,7 +577,7 @@ SPOOFED = json.dumps({"type": "error", "error": {"type": "connect_failed", "code
 GPT = ModelRef("openai", "gpt")
 
 
-def live(*outcomes, model=GPT):
+def live(*outcomes, model=GPT, ledger=None):
     """在线方式配本地替身传输：价格、外发都已批准，逐次给出响应或异常。不联网。"""
     left = list(outcomes)
 
@@ -580,7 +591,7 @@ def live(*outcomes, model=GPT):
     key, roomy = (model.provider, model.model_id), Caps(50, 10**7, 10**9, 4)
     rules = policy(mode="online", online_models=frozenset({key}), egress=Egress(frozenset({"syn:a"}), frozenset({("syn:a", model.provider)})))
     models = {model.provider: {model.model_id: ADAPTERS[model.provider].CAPABILITIES}}
-    b = Bench(rules=rules, generators={"online": lambda: AdapterGenerator(Wire(), b.clock, models)}, prices={key: Price(1_000_000, 1_000_000)}, caps=roomy, sample=roomy)
+    b = Bench(rules=rules, generators={"online": lambda: AdapterGenerator(Wire(), b.clock, models)}, prices={key: Price(1_000_000, 1_000_000)}, caps=roomy, sample=roomy, ledger=ledger)
     b.left = left
     return b
 

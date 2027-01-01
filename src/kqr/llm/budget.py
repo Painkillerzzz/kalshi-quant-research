@@ -1,6 +1,6 @@
 """预算：发送前原子预留，完成后按实际结算。实际未知时，预留的部分视为已花掉，不退回。
 
-只在本进程内有效。在线调用放行之前，须先有跨进程、可恢复的账本。
+本身只在进程内有效。在线方式另须有账本（ledger），重启后由它把已用的数目补回来。
 """
 
 import threading
@@ -98,6 +98,12 @@ class Budget:
 
     def spent(self, sample_id: str | None = None) -> Spent:
         return self.total if sample_id is None else self.samples.setdefault(sample_id, Spent())
+
+    def restore(self, sample_id: str, requests: int, tokens: int, cost_microusd: int) -> None:
+        """补回此前进程已用的。未对账的也在内，不退回。"""
+        with self.lock:
+            for s in (self.total, self.spent(sample_id)):
+                s.add(requests, tokens, cost_microusd, 0)
 
     def _over(self, sample_id: str, tokens: int, cost: int) -> str | None:
         want = {"requests": 1, "tokens": tokens, "cost_microusd": cost, "concurrency": 1}

@@ -475,6 +475,6 @@ def test_no_vendor_sdk_network_account_or_label_imports():
     for path in Path(types.__file__).parent.rglob("*.py"):
         for n in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names |= {n.module} if isinstance(n, ast.ImportFrom) else {a.name for a in n.names} if isinstance(n, ast.Import) else set()
-    allowed = {"__future__", "collections", "concurrent", "dataclasses", "functools", "hashlib", "json", "math", "sys", "threading", "types", "typing", "kqr"}
+    allowed = {"__future__", "collections", "concurrent", "dataclasses", "functools", "hashlib", "json", "math", "os", "pathlib", "sqlite3", "sys", "tempfile", "threading", "types", "typing", "kqr"}
     assert {n.split(".")[0] for n in names} <= allowed
     assert {".".join(n.split(".")[:2]) for n in names if n.startswith("kqr")} <= {"kqr.core", "kqr.llm"}

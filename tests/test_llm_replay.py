@@ -218,7 +218,7 @@ def test_one_attempt_recorded_at_two_prices_is_a_conflict(usage, prices):
     row = json.loads(lines(Reply(text=ANSWER, usage=usage))[0])
     result = finish(asked, Reply(text=ANSWER, usage=usage), 125, 150)
     cost = 1 if usage else None
-    row |= {"request": asked.digest(), "result": replace(result, cost_microusd=cost).record()}
+    row |= {"request": asked.digest(), "result": replace(result, cost_microusd=cost).record(), "counted": [1, usage.total if usage else 9, cost or 9]}
     a, b = (json.dumps(row | {"price": p and {"input": p[0], "output": p[1]}}) + "\n" for p in prices)
     for same in (a, b):
         assert load(same, same).generate(asked).cost_microusd == cost
@@ -238,3 +238,18 @@ def test_text_with_any_line_separator_is_replayed_as_it_was(mark):
     for bad in ((rows[0], rows[1][:-9]), (rows[0][:-9] + "\n", rows[1]), (rows[0].rstrip("\n"), rows[1]), (rows[0], "\n", rows[1])):
         with pytest.raises(ValueError):
             load(*bad)
+
+
+@pytest.mark.parametrize("usage, counted, fits", [
+    (Usage(5, 5), [1, 10, 0], True), (Usage(5, 5), [1, 9, 0], False), (Usage(5, 5), [0, 10, 0], False), (Usage(5, 5), [2, 10, 0], False), (Usage(5, 5), [1, 10, 1], False),
+    (None, [1, 4000, 0], True), (Usage(5, None), [1, 4000, 0], True),
+])  # fmt: skip
+def test_what_was_counted_must_match_known_usage_and_cost(usage, counted, fits):
+    """用量未知的按当时的预留计，只有它可以与用量不同。"""
+    row = json.loads(lines(Reply(text=ANSWER))[0]) | {"counted": counted}
+    row["result"]["usage"] = usage and {"kind": "Usage", "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cached_input_tokens": None, "reasoning_tokens": None}
+    if fits:
+        assert load(json.dumps(row)).read(R)[1] == tuple(counted)
+    else:
+        with pytest.raises(ValueError, match="不符"):
+            load(json.dumps(row))
