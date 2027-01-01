@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -1695,3 +1696,15 @@ def test_answers_already_in_memory_outlive_a_changed_file_but_reopening_refuses(
     assert s.as_of(entity, 15 * S, max_age_ns=None) == before
     with pytest.raises(StoreInvalid):
         BookStore(s.root)
+
+
+def test_a_process_that_read_the_books_can_exit(store):
+    """读表时若有 Arrow 线程持有 Python 的字节，退出时约四成会卡住。逐个跑十几个进程，漏检的机会约千分之二。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    root = store(t).root
+    code = "import sys; from pathlib import Path; from kqr.book.store import BookStore; assert BookStore(Path(sys.argv[1])).as_of(('synthetic', 'book', sys.argv[2]), 15 * 10**9, max_age_ns=None).ok"
+    env = os.environ | {"PYTHONPATH": str(Path(kqr.__file__).parents[1])}
+    for _ in range(12):
+        subprocess.run([sys.executable, "-B", "-c", code, str(root), M1], env=env, check=True, timeout=60)

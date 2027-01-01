@@ -2,7 +2,9 @@
 
 import importlib.util
 import json
+import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -50,20 +52,61 @@ def test_an_unusable_library_is_refused(tmp_path):
 def test_a_library_that_changes_during_the_run_gives_no_report(store, capsys, monkeypatch, when):  # noqa: F811
     """两次查询须出自同一份库，末尾的统计也是。报错不得带出路径。"""
     root, other, run, calls = library(store), library(store, "11.00"), tool.separately, []
+    done = []
 
-    def separately(*task):
-        out = run(*task)
+    def separately(*task, **kw):
+        out = run(*task, **kw)
         calls.append(len(task[1]))
         if when.startswith("两次") and len(calls) == 1:
             root.rename(root.with_name("old"))
             shutil.copytree(other, root)
+            done.append("换库")
         elif when.startswith("全部") and calls == [1, 2]:
             path = next(root.rglob("part-0.parquet"))
             path.parent.chmod(0o700)
             path.unlink()
+            done.append("移走")
         return out
 
     monkeypatch.setattr(tool, "separately", separately)
     assert tool.main(["--books", str(root), "--instants", "2", "--repeat", "1"]) == 1
     said = capsys.readouterr()
-    assert said.out == "" and str(root) not in said.err and calls
+    assert said.out == "" and str(root) not in said.err 
+    assert calls == [1, 2] and len(done) == 1  # 两次情景都返回过，破坏也确实做了，不是提前失败
+
+
+def started(monkeypatch):
+    made = []
+
+    class Popen(subprocess.Popen):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            made.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    return made
+
+
+def swap(root, put):
+    path = next(root.rglob("part-0.parquet"))
+    path.parent.chmod(0o700)
+    path.unlink()
+    put(path)
+
+
+def test_a_run_that_hangs_is_stopped_and_reaped(store, capsys, monkeypatch):  # noqa: F811
+    """其中一个文件换成没有写入方的管道，子进程打开时一直等。"""
+    root, made = library(store), started(monkeypatch)
+    swap(root, os.mkfifo)
+    assert tool.main(["--books", str(root), "--instants", "2", "--timeout", "3"]) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == "输入不可用: 第 1 遍 single，超过 3 秒\n"
+    assert len(made) == 1 and made[0].returncode is not None
+
+
+def test_a_failed_run_says_where_and_what_without_paths(store, capsys):  # noqa: F811
+    root = library(store)
+    swap(root, lambda path: path.write_bytes(b"?"))
+    assert tool.main(["--books", str(root), "--instants", "2"]) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == "输入不可用: 第 1 遍 single，StoreInvalid\n"
