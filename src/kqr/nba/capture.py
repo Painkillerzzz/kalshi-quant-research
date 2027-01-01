@@ -21,7 +21,7 @@ from kqr.ingest.live import Compactor
 from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
 from kqr.ingest.segments import SegmentStore, StoreFailed
-from kqr.nba.fixtures import SERIES
+from kqr.nba.fixtures import SERIES, check_fixture_page
 
 NS = 10**9
 
@@ -40,7 +40,8 @@ class Capture:
         self.store, self.client, self.terms, self.fixtures_s = store, client, terms, fixtures_s
         self.batch, self.sleep = batch, sleep
         self._series_at = float("-inf")
-        self._seen: dict[str, float] = {}  # 比赛 → 上次取得赛程的时刻。没有的最先取
+        self._seen: dict[str, float] = {}  # 比赛 → 上次取得完整赛程页的时刻
+        self._tried: dict[str, float] = {}  # 比赛 → 上次尝试的时刻，越早越先取，反复失败的不挤占其他场次
         self.limited = False  # 最近一轮是否被限流
 
     def _save(self, r) -> None:
@@ -71,6 +72,13 @@ class Capture:
         data, problem = got.pop("data"), got.pop("problem")
         row = {"source": "kalshi_terms", "url": url, "blob_sha256": self.store.put_blob(data), "size_bytes": len(data), **got}
         self.store.append({"kind": "contract_terms_rejected", "reason": problem, **row} if problem else {"kind": "contract_terms", "checked": "structure", **row})
+        if problem:
+            raise ValueError(f"条款文件不可用：{problem}")  # 已留痕；不算刷新成功，下一轮重取
+
+    def _fixture(self, event: str) -> None:
+        r = self.client.get("/milestones", {"related_event_ticker": event, "limit": 100})
+        self._save(r)  # 先留原文再判断
+        check_fixture_page(r.text, event)
 
     def round(self) -> list[str]:
         """返回本轮失败的项目。"""
@@ -81,12 +89,14 @@ class Capture:
             self.sleep(GAP_S)
         if self._attempt("markets", lambda: self._markets(events), failed):
             self._seen = {e: at for e, at in self._seen.items() if e in events}
-        due = sorted((self._seen.get(e, float("-inf")), e) for e in events if now - self._seen.get(e, float("-inf")) >= self.fixtures_s)
+            self._tried = {e: at for e, at in self._tried.items() if e in events}
+        due = sorted((self._tried.get(e, float("-inf")), e) for e in events if now - self._seen.get(e, float("-inf")) >= self.fixtures_s)
         for _, event in due[: self.batch]:
             if self.limited:
                 break
             self.sleep(GAP_S)
-            if self._attempt(f"fixture:{event}", lambda event=event: self._save(self.client.get("/milestones", {"related_event_ticker": event, "limit": 100})), failed):
+            self._tried[event] = time.monotonic()
+            if self._attempt(f"fixture:{event}", lambda event=event: self._fixture(event), failed):
                 self._seen[event] = now
         self.store.flush()
         return failed
