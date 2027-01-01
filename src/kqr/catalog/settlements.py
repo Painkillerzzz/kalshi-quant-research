@@ -147,6 +147,12 @@ class SettlementTable:
         _instant(time_ns, "time_ns")
         return next((r for at, r in reversed(self._refused.get((environment, ticker), ())) if at <= time_ns), None)
 
+    def moments(self, environment: str, ticker: str) -> tuple[int, ...]:
+        """三种查询的答案可能改变的全部时刻，由早到晚。"""
+        key = environment, ticker
+        times = {s.available_at_ns for s in self.history(*key)} | {at for log in (self._contested, self._refused) for at, _ in log.get(key, ())}
+        return tuple(sorted(times))
+
     def history(self, environment: str, ticker: str) -> tuple[Settlement, ...]:
         return tuple(self._known.get((environment, ticker), ()))
 

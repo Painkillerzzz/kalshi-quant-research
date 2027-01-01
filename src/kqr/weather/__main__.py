@@ -11,9 +11,9 @@
 import argparse
 import json
 import re
-import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from kqr.catalog.mappings import APPROVALS
@@ -67,8 +67,8 @@ def _licenses(path: Path | None) -> dict:
 
 
 def _slices(a) -> int:
-    from kqr.data.manifest import USES, License  # 读写需要 pyarrow，其余命令不需要
-    from kqr.data.store import write
+    from kqr.data.manifest import USES, License, keeping  # 读写需要 pyarrow，其余命令不需要
+    from kqr.data.store import discard, publish, write
     from kqr.data.vault import write_labels
     from kqr.data.view import build
     from kqr.weather import labels, slices
@@ -82,6 +82,8 @@ def _slices(a) -> int:
         licenses, current = {n: License(**dict.fromkeys(USES, "allowed"), basis="合成数据") for n in slices.SOURCES}, None
     else:
         licenses, current = _licenses(a.licenses), lambda: _licenses(a.licenses)  # 写的途中登记可能改变，每次核对都重新读取
+    permit = keeping([s.environment], {*slices.SOURCES, *labels.SOURCES}, current)
+    permit()
     src = sources.load(a.weather_dir, a.catalog_dir, s, _approvals(s))
     samples = dataset.collect(s, src)
     universe = slices.universe(s, src, samples)
@@ -89,12 +91,15 @@ def _slices(a) -> int:
         print("截止之前没有任何决策，证据不足", file=sys.stderr)
         return 3
     m, extractor = slices.manifest(s, src, universe, a.commit, licenses), slices.WeatherExtractor(s)
-    out.mkdir()
+    tmp = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
     try:
-        made = write(out / "dataset", m, extractor.features, universe, build(universe, lambda: (extractor, slices.tables(src)), m.snapshot_id), partition_ns=30 * 24 * sources.H, licenses=current)
-        found = write_labels(out / "labels", *labels.rows(s, src, samples), sources=labels.SOURCES, licenses=current)
-    except BaseException:
-        shutil.rmtree(out, ignore_errors=True)  # 不留下只有一半的产出
+        tmp.mkdir()
+        made = write(tmp / "dataset", m, extractor.features, universe, build(universe, lambda: (extractor, slices.tables(src)), m.snapshot_id), partition_ns=30 * 24 * sources.H, licenses=current)
+        found = write_labels(tmp / "labels", *labels.rows(s, src, samples), sources=labels.SOURCES, licenses=current)
+        permit()  # 两侧写完期间任一来源都可能被撤回，到位之前全部重新核对
+        publish(tmp, out)
+    except BaseException as e:
+        discard(tmp, e)
         raise
     print(json.dumps({"out": str(out), "samples": made["samples"], "slices": made["slices"], "snapshot_id": m.snapshot_id, **found}, ensure_ascii=False))
     return 0 if made["slices"] else 3
@@ -128,7 +133,7 @@ def main(argv=None) -> int:
     try:
         return a.run(a)
     except (sources.InputRejected, StoreFailed, ValueError, OSError) as e:
-        print(f"输入不合格: {e}", file=sys.stderr)
+        print("\n".join([f"输入不合格: {e}", *getattr(e, "__notes__", ())]), file=sys.stderr)
         return 2
 
 

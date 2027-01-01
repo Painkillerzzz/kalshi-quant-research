@@ -11,12 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_weather_fits import pushed
+from test_weather_study import GROWN, grow
 
-from kqr.catalog.settlements import Settlement
+from kqr.catalog.settlements import Settlement, SettlementTable
 from kqr.data.hindsight import history, known_by
 from kqr.data.manifest import License
 from kqr.data.store import Dataset
-from kqr.data.vault import Vault
+from kqr.data.vault import Vault, write_labels
 from kqr.data.view import build, build_slice
 from kqr.ingest.segments import SegmentStore
 from kqr.models.weather_high.day import STATIONS, climate_day
@@ -180,15 +182,98 @@ def test_settlement_times_keep_their_precision():
     """帧只到秒，目录页补足同一秒之内的精度：同一修订的下一次观测，可知时刻各自保留。"""
     base = Settlement("synthetic", "T", "E", 0, "yes", 10_000, "50", None, 7 * 10**9, "a", 10 * 10**9, "V1", settled_at_coarse=True)
     exact = replace(base, settled_at_ns=7 * 10**9 + 5, settled_at_coarse=False, evidence_id="b", available_at_ns=20 * 10**9)
-    event = SimpleNamespace(environment="synthetic", event_ticker="E", regime="W3")
-    made = history(labels._versions(event, [base, exact]))
+    seen = [SimpleNamespace(event=SimpleNamespace(environment="synthetic", event_ticker="E", regime="W3"), decision_ns=0)]
+    made = history(labels._versions(seen, "T", [base, exact]))
     assert [(r.revision, r.observation, r.settled_at_ns, r.settled_at_coarse) for r in made] == [(0, 0, 7 * 10**9, True), (0, 1, 7 * 10**9 + 5, False)]
-    assert history(labels._versions(event, [base, replace(exact, settled_at_ns=7 * 10**9)]))[1].settled_at_coarse is False
+    assert history(labels._versions(seen, "T", [base, replace(exact, settled_at_ns=7 * 10**9)]))[1].settled_at_coarse is False
 
 
 def test_written_labels_carry_the_settlement_time(world):
     made, _ = labels.rows(world.s, world.src, world.samples)
     assert made and all(r.settled_at_ns is not None and r.settled_at_ns < r.available_at_ns for r in made if r.result)
+
+
+class Settled:
+    """纽约一个站日，市场分三次列出（2、4、6 个），其后逐条给出目录页或推送帧。可按任一时刻截断重建标签。"""
+
+    def __init__(self, root, out, steps, hours=(-6, 6, 12, 15, 18), listed=(2, 4, 6)):
+        self.start = climate_day(STATIONS["KNYC"], GROWN)[0]
+        first, src = grow(root, out, listed=listed, settled=(0, 0), extra=[self._page(at, rows) if isinstance(rows, dict) else rows for at, rows in steps], last_day="2030-03-03", decision_hours=list(hours))
+        self.s, self.src, self.samples = first, src, dataset.collect(first, src)
+        self.records = list(sources._read(out, "catalog", first, []))
+
+    def _page(self, at, rows):
+        """rows 为分桶次序到改动，更新时刻即收到时刻。"""
+        good = {m["ticker"]: m for _, r in synthetic._catalog("KNYC") if r.get("path") == "/markets" for m in json.loads(r["raw"])["markets"] if m["status"] == "finalized"}
+        names = [m["ticker"] for m in synthetic.markets("KNYC", GROWN, 0)]
+        when = self.start + at * H
+        return when, synthetic._page("/markets", {"markets": [{**good[names[n]], "updated_time": synthetic._iso(when), **edit} for n, edit in rows.items()], "cursor": ""}, series_ticker="SYNHIGHNY")
+
+    def rows(self, until=None):
+        """until 为截断时刻，不含。"""
+        until = until or self.s.data_until_ns
+        table = SettlementTable([r for r in self.records if sources._received(r) < until])
+        made, targets = labels.rows(replace(self.s, data_until_ns=until), replace(self.src, settlements=table), [x for x in self.samples if x.decision_ns < until])
+        mine = ("station_day", "KNYC", GROWN.isoformat())
+        return [r for r in made if r.event_ticker == sources.event_ticker("SYNHIGHNY", GROWN)], [r for r in targets if r.entity == mine]
+
+    def moments(self):
+        return sorted({t for r in self.records if r["kind"] in ("rest_page", "ws_frame") and (t := sources._received(r)) >= self.start - 7 * H} | {x.decision_ns for x in self.samples if x.day == GROWN})
+
+
+ALL = dict.fromkeys(range(6), {})
+BLANK = {"status": "active", "result": "", "settlement_value_dollars": None, "expiration_value": "", "settlement_ts": None}
+SCALAR = {"result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}
+
+
+def read(rows, t):
+    r = known_by(history(rows), t)
+    return r and (r.value_raw, r.reason, r.available_at_ns, r.evidence_ids, r.revision)
+
+
+@pytest.mark.parametrize("steps,want", [
+    ([(40, ALL), (50, {2: BLANK}), (60, {2: {}})], [(40, None), (50, "label_withdrawn"), (60, None)]),  # 撤回后恢复同值
+    ([(40, ALL), (50, {2: SCALAR}), (60, {n: SCALAR for n in range(6)}), (70, ALL)], [(40, None), (50, "abnormal_differs"), (60, "abnormal_settlement"), (70, None)]),
+    ([(40, ALL), (50, {1: {**SCALAR, "settlement_value_dollars": "0.333333"}}), (60, {1: {}})], [(40, None), (50, "label_invalid"), (60, None)]),
+    ([(40, ALL), (50, {0: {"expiration_value": "99"}}), (55, {0: {}})], [(40, None), (50, "final_value_differs"), (55, None)]),  # 一桶先更正
+    ([(14, {0: {}, 1: {}}), (16, {n: SCALAR for n in (4, 5)}), (40, ALL)], [(14, None), (16, "abnormal_differs"), (40, None)]),  # 先列的两桶先结算，后列的与之矛盾
+], ids=["撤回恢复", "异常支付", "存不下", "跨桶更正", "后列市场"])  # fmt: skip
+def test_a_target_read_at_any_moment_equals_a_rebuild_cut_at_that_moment(root, tmp_path, steps, want):
+    """停用、恢复都留在历史里。三次不同截止导出，按任一时刻回读都与当时截断重建相同，证据与修订号也相同。"""
+    w = Settled(root, tmp_path / "catalog", steps)
+    _, whole = w.rows()
+    assert [((r.available_at_ns - w.start) // H, r.reason) for r in whole] == want and all((r.value_raw is None) == (r.reason is not None) for r in whole)
+    times = w.moments()
+    for cut in (None, w.start + want[1][0] * H + 1, w.start + want[-1][0] * H):
+        made, targets = w.rows(cut)
+        for t in (t + d for t in times for d in (-1, 0) if t + d < (cut or w.s.data_until_ns)):
+            then, now = w.rows(t + 1)
+            assert read(targets, t) == read(now, t), (cut, (t - w.start) / H)
+            for x in (x for x in w.samples if x.day == GROWN and x.decision_ns <= t):
+                for ticker in {m.ticker for m in x.event.markets}:
+                    assert known_by([r for r in made if r.ticker == ticker], t) == known_by([r for r in then if r.ticker == ticker], t)
+
+
+def test_colliding_frames_stop_the_target_and_the_vault_says_why(root, tmp_path):
+    """两帧撞号：停用自收到第二帧起，更晚的目录页恢复同值。写盘后由标签库回读，停用期间返回停用的那一行。"""
+    ticker = synthetic.markets("KNYC", GROWN, 0)[2]["ticker"]
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    frame = lambda h, result, value: (h, pushed(start + h * H, 7, {"market_ticker": ticker, "event_type": "determined", "result": result, "settlement_value": value, "determination_ts": start // 10**9}))  # noqa: E731
+    w = Settled(root, tmp_path / "catalog", [(40, ALL), frame(50, "no", "0.0000"), frame(51, "yes", "1.0000"), (60, {2: {}})])
+    universe = [r for r in slices.universe(w.s, w.src, w.samples) if r.sample.entity[1:] == ("KNYC", GROWN.isoformat())]
+    write_labels(tmp_path / "labels", *w.rows())
+    vault, i = Vault(tmp_path / "labels", universe), universe[-1].sample.sample_id
+    got = {h: vault.targets([i], labels.TARGET, start + h * H).get(i) for h in (39, 40, 51, 59, 60)}
+    assert got[39] is None and got[40].value_raw == got[60].value_raw == str(synthetic.final_f("KNYC", GROWN)) and got[60].revision > got[40].revision
+    assert got[51] == got[59] and got[51].value_raw is None and got[51].reason == "label_conflict"
+
+
+def test_labels_do_not_depend_on_the_order_of_decision_hours(root, tmp_path):
+    """市场逐次多列。最早的决策排在最后时，晚挂牌的四个市场也须有标签，它们带来的矛盾也须计入。"""
+    steps = [(14, {0: {}, 1: {}}), (40, ALL), (50, {5: SCALAR}), (60, {5: {}})]
+    made = [Settled(root, tmp_path / str(n), steps, hours=h).rows() for n, h in enumerate([(-6, 6, 12, 15, 18), (18, 15, 12, 6, -6), (12, -6, 18, 6, 15)])]
+    assert made[0] == made[1] == made[2]
+    assert len({r.ticker for r in made[0][0]}) == 6 and [r.reason for r in made[0][1]] == [None, "abnormal_differs", None]
 
 
 # ---- 命令 ----
@@ -258,6 +343,15 @@ def test_real_data_is_not_written_without_a_registered_permission(tmp_path, monk
 
     monkeypatch.setattr(labels, "rows", withdrawn)
     assert main([*args, "--licenses", str(given)]) == 2 and not (tmp_path / "x").exists()
+    for name in slices.SOURCES:  # 决策侧写完之后只撤回一个来源，标签本身只出自 contract
+        def one(*a, name=name):
+            given.write_text(json.dumps({**full, name: {"local_use": "allowed", "store": "denied", "basis": "撤回"}}))
+            return rows(*a)
+
+        given.write_text(json.dumps(full))
+        monkeypatch.setattr(labels, "rows", one)
+        assert main([*args, "--licenses", str(given)]) == 2 and name in capsys.readouterr().err
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["licenses.json", "raw", "study.json"]
     monkeypatch.setattr(labels, "rows", rows)
     given.write_text(json.dumps(full))
     assert main([*args, "--licenses", str(given)]) == 3  # 正式规则映射未获批准，只有全集，没有特征
@@ -271,6 +365,31 @@ def test_exit_codes(written, root, tmp_path):
     (tmp_path / "study.json").write_text(json.dumps(empty))
     args = [str(tmp_path / "study.json") if x.endswith("study.json") else x for x in args]
     assert main([*args, "--out", str(tmp_path / "x")]) == 3 and not (tmp_path / "x").exists()
+
+
+def test_a_failed_or_beaten_run_leaves_nothing_behind(written, tmp_path, monkeypatch, capsys):
+    """标签写失败不留半份；写的途中别处已发布同一目录时拒绝，并保留对方的结果；暂存删不掉时写明位置。"""
+    out, rows = tmp_path / "x", labels.rows
+    args = [*written[1], "--out", str(out)]
+
+    def broken(*a):
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(labels, "rows", broken)
+    assert main(args) == 2 and not list(tmp_path.iterdir())
+
+    def beaten(*a):
+        (out / "dataset").mkdir(parents=True)
+        (out / "dataset/theirs").write_text("1")
+        return rows(*a)
+
+    monkeypatch.setattr(labels, "rows", beaten)
+    assert main(args) == 2 and "已存在" in capsys.readouterr().err
+    assert [str(p.relative_to(tmp_path)) for p in sorted(tmp_path.rglob("*"))] == ["x", "x/dataset", "x/dataset/theirs"]
+    shutil.rmtree(out)
+    monkeypatch.setattr(labels, "rows", broken)
+    monkeypatch.setattr("kqr.data.store.shutil.rmtree", lambda path, onexc: onexc(None, path, OSError("占用")))
+    assert main(args) == 2 and "须人工删除" in capsys.readouterr().err and not out.exists()
 
 
 def test_features_never_load_labels_and_the_other_commands_need_no_parquet():
