@@ -27,7 +27,9 @@ HISTORY = (past("AAA", "2029-12-30", 101, 99), past("AAA", "2030-01-03", 90, 97)
 
 def world():
     """12:00 三场都可入样；17:00 第一场一侧没有挂单、第二场交叉；18:30 第三场已知改到次日，第一场赛程过期。"""
-    p = Pages().series(T0)
+    p = Pages()
+    for at in (T0, NOON - MIN, FIVE - MIN, LATE - MIN, NOON + 24 * HOUR - MIN):
+        p.series(at)
     p.markets(NOON - MIN, pair_markets("AAABBB", bid=("0.4700", "10.00"), ask=("0.4900", "10.00"))[:1] + pair_markets("AAABBB", bid=("0.5000", "10.00"), ask=("0.5400", "10.00"))[1:] + pair_markets("CCCDDD") + pair_markets("EEEFFF"))
     for pair in ("AAABBB", "CCCDDD", "EEEFFF"):
         p.fixture(NOON - MIN, pair, past=HISTORY if pair == "AAABBB" else ())
@@ -114,7 +116,7 @@ def test_赛日各步与单场样本逐项相同(at):
 
 
 def test_同刻开赛的两场各占一步():
-    p = Pages().series(T0).markets(NOON, pair_markets("AAABBB") + pair_markets("CCCDDD"))
+    p = Pages().series(NOON).markets(NOON, pair_markets("AAABBB") + pair_markets("CCCDDD"))
     for pair in ("AAABBB", "CCCDDD"):
         p.fixture(NOON, pair, "2030-01-05T00:00:00Z")
     c = p.catalog()
@@ -169,7 +171,7 @@ def test_条款失效写进清单与全集(tmp_path, task):
     made, base = save(tmp_path / "d", task, p), save(tmp_path / "base", task)
     assert made.snapshot_id != base.snapshot_id
     got = {(r.sample.decision_time_ns, r.selected) for r in Dataset(tmp_path / "d").universe()}
-    assert (NOON, True) in got and not any(selected and at > NOON for at, selected in got)
+    assert {(NOON, True), (LATE, True)} <= got and (FIVE, True) not in got  # 18:30 前重新取到有效条款
     assert any(r.selected and r.sample.decision_time_ns == FIVE for r in ROWS[task])
 
 
@@ -200,6 +202,6 @@ def test_命令写出两种数据集且不覆盖(tmp_path, capsys):
 
 def test_同页矛盾的近况不列入而赛程仍按新版():
     rows = [milestone("AAABBB", past=(past("AAA", "2030-01-02", 1, 2), past("AAA", "2029-12-30", 5, 4))), milestone("AAABBB", updated="2030-01-04T05:00:00Z", past=(past("AAA", "2030-01-02", 9, 2),))]
-    c = Pages().series(T0).markets(NOON, pair_markets("AAABBB")).fixture(NOON, "AAABBB", rows=rows).catalog()
+    c = Pages().series(NOON).markets(NOON, pair_markets("AAABBB")).fixture(NOON, "AAABBB", rows=rows).catalog()
     s = point(universe(c, "game", D1, D1)[0], "game", c)
     assert [x.values for x in s.sequences[1].steps] == [(1, 5)]
