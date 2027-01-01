@@ -45,8 +45,10 @@ class _Watched:
     """记下策略查询盘口时实际用的龄期上限，其余原样转交。引擎自己为成交归因所做的查询不经过这里。"""
 
     def __init__(self, strategy: Strategy):
-        self.strategy_id, self.version, self.config = strategy.strategy_id, strategy.version, strategy.config
-        self._decide, self.ages = strategy.decide, set()
+        self._strategy, self.ages = strategy, set()
+
+    def __getattr__(self, name):
+        return getattr(self._strategy, name)
 
     def decide(self, clock, state, account, params):
         ages = self.ages
@@ -54,13 +56,16 @@ class _Watched:
         class State:
             __slots__ = ()
 
+            def __getattr__(self, name):  # 其余查询（如逐笔）原样交给引擎绑定好时刻的视图
+                return getattr(state, name)
+
             def as_of(self, entity, *, max_age_ns, min_tier="V2"):
                 answer = state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
                 if entity[1] == "book":
                     ages.add(max_age_ns)
                 return answer
 
-        return self._decide(clock, State(), account, params)
+        return self._strategy.decide(clock, State(), account, params)
 
 
 def _reason(a) -> str | None:
@@ -198,12 +203,15 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
 
     同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：
     - 记录完好、与运行相符，覆盖恰为全部决策；策略查询盘口用的龄期上限与登记的一致。
+    - 没有一次决策因策略出错而放弃，否则出错会被当作没有交易。
     - 目标市场非空，逐一有窗口，且至少一次决策时撮合有可用盘口、策略也看得到且未过期，否则没有数据会被当作没有交易。
       须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
     - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
       撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
-    _intact(result, record)
+    total = _intact(result, record)
+    if failed := next((t for t in result.trace if t["type"] == "decision" and str(t["reason"]).startswith("strategy_error:")), None):
+        raise Unverified(f"第 {failed['index']} 次决策策略出错（{failed['reason']}），不能当作没有交易")
     if other := [x for x in record["policy_ages_ns"] if x != record["max_age_ns"]]:
         raise Unverified(f"策略查询盘口用的龄期上限 {other} 与登记的 {record['max_age_ns']} 不一致")
     targets, windows = set(targets), {w["market"]: w for w in record["windows"]}
@@ -230,14 +238,17 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
     if empty := sorted(m for m in targets if not any(usable and unfit is None for _, _, usable, _, unfit in record["coverage"][m])):
         raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期的可用盘口：{', '.join(empty)}")
-    if joint and not joint_coverage(result, record, targets)["joint"]:
+    if joint and not _joint(record, targets, total)["joint"]:
         raise Unverified("没有一次决策时各目标市场同时有效")
 
 
 def joint_coverage(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict:
     """各目标在同一次决策时都有效（撮合可用、策略看得到且未过期）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
-    total = _intact(result, record)
-    if not (targets := set(targets)) or not targets <= record["coverage"].keys():
+    return _joint(record, set(targets), _intact(result, record))
+
+
+def _joint(record: Mapping, targets: set[str], total: int) -> dict:
+    if not targets or not targets <= record["coverage"].keys():
         raise Unverified("目标市场为空或没有覆盖记录")
     lost = Counter()  # 差分：每个序号上无效的目标数
     for m in targets:

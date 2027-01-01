@@ -627,3 +627,53 @@ def test_账户自行撤单经真实引擎运行后归到原委托且只释放�
     (r, record), *_ = go(1, 0, 4500, halt=9000)  # 没有及时停机，挂到 4.6 秒才到期
     with pytest.raises(Unverified, match="窗口之外"):
         require_sample(r, record, [CHAIN_TICKER])
+
+
+@pytest.mark.parametrize("stress", [0, 3 * S // 2])
+def test_可信入口不改变策略所见的逐笔盘口与意图(store, stress):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.trade(12, "早", 1)
+    t.trade(14, "晚", 2)
+    t.delta(30, 2, M1)
+    books = store(t)
+
+    class Reader(BuyAtSeenAsk):
+        def decide(self, clock, state, account, params):
+            looks.append((clock.now_ns // S, [[x.trade_id for x in state.trades(M1, **kw)] for kw in ({}, {"since_ns": None}, {"since_ns": 13 * S})]))
+            return super().decide(clock, state, account, params)
+
+    config = settings(12 * S, end_ns=17 * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress))
+    out = []
+    for entry in (True, False):
+        looks, strategy, args = [], Reader(), (StubVenue(), StubAccount())
+        if entry:
+            r, record = replay_from_books(config, books.root, sha(books), [M1], 25 * S, [], {}, strategy, *args)
+        else:
+            r = replay(replace(config, inputs={"book": sha(books)}), events_of(books.window(M1, 12 * S, 25 * S)[1]), {"book": books}, strategy, *args)
+        out.append((r.trace, r.manifest, r.stats, strategy.seen, looks))
+    assert out[0] == out[1] and "strategy_errors" not in out[0][2] and any(t["type"] == "arrival" for t in out[0][0])
+    first, second = (12, 14) if stress == 0 else (14, 16)  # 压力 1.5 秒时，14 秒的一笔到 16 秒才可见
+    for now, (plain_, none, since) in looks:
+        want = ["早"] * (now >= first) + ["晚"] * (now >= second)
+        assert plain_ == none == want and since == [x for x in want if x == "晚"]
+    require_sample(r, record, [M1])
+
+
+def test_策略出错的运行不得当作没有交易收入样本(store):  # noqa: F811
+    books = store(tape())
+
+    class Broken(NeverTrade):
+        def decide(self, clock, state, account, params):
+            if clock.decision_index in bad:
+                raise AttributeError("x")
+            return super().decide(clock, state, account, params)
+
+    for bad in ({0, 1, 2}, {1}, set()):
+        r, record = replay_from_books(settings(15 * S, end_ns=15 * S + 3), books.root, sha(books), [M1], 25 * S, [], {}, Broken(), StubVenue(), StubAccount())
+        assert record["coverage"][M1] == [[0, 3, True, None, None]] and record["policy_ages_ns"] == []
+        if bad:
+            with pytest.raises(Unverified, match="策略出错"):
+                require_sample(r, record, [M1])
+        else:
+            require_sample(r, record, [M1])
