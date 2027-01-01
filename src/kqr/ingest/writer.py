@@ -21,26 +21,29 @@ REMIND_S = 600.0
 class BackgroundStore:
     """供录制使用的 SegmentStore 外壳。写盘期间内层存储只归写盘线程使用，须先退出本对象再关闭内层。"""
 
-    def __init__(self, store: SegmentStore, notice: Callable[[str, str], None], *, flush_interval_s: float = 0.2, late_s: float = 5.0, stall_s: float = 1.0, limit_bytes: int = 512 * 2**20, stop_s: float = 30.0, clock=time.time_ns):
+    def __init__(self, store: SegmentStore, notice: Callable[[str, str], None], *, flush_interval_s: float = 0.2, late_s: float = 5.0, stall_s: float = 1.0, limit_bytes: int = 512 * 2**20, spare_bytes: int = 256 * 2**20, stop_s: float = 30.0, clock=time.time_ns):
         """notice(名称, 说明) 在事件循环中调用，须立即返回，不得写盘（见 ws.Courier）。
 
         最早一条未落盘的记录超过 late_s 即告警并写入段内；事件循环停顿超过 stall_s 即写入段内，超过 late_s 另告警。
-        待写内容达到 limit_bytes 后 full 为真，录制端暂停读取直到降下来，不丢弃也不停止。这是触发暂停的门槛，不是进程内存的硬上限。
+        待写内容达到 limit_bytes 后 full 为真，录制端暂停读取直到 draining 为假，不丢弃也不停止。这是触发暂停的门槛，不是进程内存的硬上限。
+        暂停后仍有零星记录入队（各路的起止、正在途中的回复）。再多出 spare_bytes 即说明有来源没有停下，报错结束，不无限占用内存。
         退出时等全部落盘；连续 stop_s 没有任何进展即放弃并报错，不假装已保存。
         """
         self._store, self._notice, self._clock = store, notice, clock
-        self.flush_interval_s, self.late_s, self.stall_s, self.limit_bytes, self.stop_s = flush_interval_s, late_s, stall_s, limit_bytes, stop_s
-        self._queue: deque = deque()  # (入队时刻, 序号, 一行) 或封段标记
+        self.flush_interval_s, self.late_s, self.stall_s, self.limit_bytes, self.spare_bytes, self.stop_s = flush_interval_s, late_s, stall_s, limit_bytes, spare_bytes, stop_s
+        self._queue: deque = deque()  # (入队时刻, 收到时刻, 序号, 一行) 或封段标记
         self._bytes = 0  # 尚未写入文件的字节数
         self._oldest: float | None = None  # 已取走而未落盘的最早一条的入队时刻
+        self._oldest_ns: int | None = None  # 已取走而未落盘的各条中最早的收到时刻；与入队先后无关
         self._more = threading.Condition()
         self._closing = False
         self._error: BaseException | None = None  # 写盘线程因存储以外的原因退出
         self._backlog: dict | None = None
-        self._paused: float | None = None
+        self._held: set[str] = set()  # 正在暂停读取的连接
+        self._held_at = 0.0
         self._told = {}
         self._progress = 0  # 写入与刷盘每完成一次即加一
-        self.lost_since_ns: int | None = None  # 写盘失败时，最早一条未落盘记录的收到时刻
+        self.lost_since_ns: int | None = None  # 写盘失败时，未落盘各条中最早的收到时刻，取自记录本身，不由时长推算；没有未落盘的则为空
         self._thread = threading.Thread(target=self._work, name="kqr-writer", daemon=True)
 
     # ---- 录制端使用的接口，与 SegmentStore 同名同义 ----
@@ -64,14 +67,20 @@ class BackgroundStore:
     def check(self) -> None:
         self._store.check()
         if self._error is not None:
-            raise StoreFailed(f"写盘线程意外退出: {type(self._error).__name__}") from self._error
+            raise StoreFailed(str(self._error) if isinstance(self._error, OverflowError) else f"写盘线程意外退出: {type(self._error).__name__}") from self._error
 
     def append(self, record: dict) -> dict:
         """返回后记录已编号入队，尚未落盘。从不等待写盘。写盘失败由其后的任一次调用报出。"""
+        at = record["received_at_ns"]
         with self._more:
+            if not self.failed and self._bytes >= self.limit_bytes + self.spare_bytes:
+                self._error = OverflowError(f"待写内容达到 {self._bytes / 1e6:.0f} MB，暂停接收后仍在增长，停止录制")
+                self._lose()
+            if self.failed:  # 这一条也没有保存
+                self.lost_since_ns = at if self.lost_since_ns is None else min(at, self.lost_since_ns)
             self.check()
             rec, line = self._store.prepare(record)
-            self._queue.append((time.monotonic(), rec["ingest_seq"], line))
+            self._queue.append((time.monotonic(), at, rec["ingest_seq"], line))
             self._bytes += len(line)
             self._more.notify_all()
         return rec
@@ -90,6 +99,32 @@ class BackgroundStore:
     @property
     def full(self) -> bool:
         return self._bytes >= self.limit_bytes and not self.failed
+
+    @property
+    def draining(self) -> bool:
+        """暂停之后，待写内容降到门槛的一半才恢复读取，免得在门槛上下反复停。"""
+        return self._bytes > self.limit_bytes // 2 and not self.failed
+
+    def hold(self, connection: str) -> None:
+        """一路开始暂停读取。首路进入即提示。各路的起止由录制端写进段内。"""
+        if not self._held:
+            self._held_at = time.monotonic()
+        self._held.add(connection)
+        self._tell_paused()
+
+    def release(self, connection: str, *, resumed: bool) -> None:
+        """一路不再暂停。末路恢复才提示恢复；因断开或取消而离开的不算恢复。"""
+        self._held.discard(connection)
+        if resumed and not self._held:
+            self._tell("receive_continued", f"已恢复接收，暂停了 {time.monotonic() - self._held_at:.1f} 秒")
+
+    def _tell_paused(self) -> None:
+        self._tell("receive_paused", f"待写内容达到 {self.limit_bytes / 1e6:.0f} MB，暂停接收，其间到达的行情收到时刻偏晚；请尽快处理磁盘")
+
+    def _lose(self) -> None:
+        """写盘失败或放弃时，记下未落盘各条中最早的收到时刻。须持有 _more。"""
+        times = [x[1] for x in self._queue if x is not SEAL] + [x for x in (self._oldest_ns, self.lost_since_ns) if x is not None]
+        self.lost_since_ns = min(times, default=None)
 
     def pending(self) -> tuple[float, int]:
         """最早一条未落盘的记录已等了多久（秒），以及待写入文件的字节数。"""
@@ -113,6 +148,8 @@ class BackgroundStore:
                 seen, since = self._progress, time.monotonic()
             elif self._thread.is_alive() and time.monotonic() - since >= self.stop_s:
                 late, size = self.pending()
+                with self._more:
+                    self._lose()
                 self._store.abandon(f"写盘 {self.stop_s:g} 秒没有进展，放弃等待；最近 {late:.0f} 秒收到的记录未确认落盘（待写 {size} 字节）")
                 break
         if error is None:
@@ -137,10 +174,11 @@ class BackgroundStore:
                             sealing = True
                         else:
                             batch.append(x)
-                    if batch and self._oldest is None:
-                        self._oldest = batch[0][0]
+                    if batch:
+                        self._oldest = batch[0][0] if self._oldest is None else self._oldest
+                        self._oldest_ns = min([x[1] for x in batch] + ([] if self._oldest_ns is None else [self._oldest_ns]))
                     last = self._closing and not self._queue
-                for _, seq, line in batch:
+                for *_, seq, line in batch:
                     self._store.write(seq, line)
                     self._progress += 1
                 with self._more:
@@ -155,13 +193,14 @@ class BackgroundStore:
                 synced = time.monotonic()
                 self._progress += 1
                 with self._more:
-                    self._oldest = None
+                    self._oldest = self._oldest_ns = None
                 if last:
                     return
         except BaseException as e:
-            self.lost_since_ns = self._clock() - int(self.pending()[0] * 1e9)
-            if not self._store.failed:
-                self._error = e
+            with self._more:
+                self._lose()
+                if not self._store.failed:
+                    self._error = e
         finally:
             with self._more:
                 self._more.notify_all()
@@ -180,7 +219,8 @@ class BackgroundStore:
                 if stalled >= self.late_s:
                     self._tell("receive_stalled", f"接收停顿 {stalled:.1f} 秒，其间到达的行情收到时刻偏晚")
             self._weigh(*self.pending())
-            self._pausing()
+            if self._held:
+                self._tell_paused()
             due = time.monotonic() + TICK_S
 
     def _weigh(self, late: float, size: int) -> None:
@@ -197,18 +237,6 @@ class BackgroundStore:
             worst, self._backlog = self._backlog, None
             self._event("write_backlog", state="ended", late_ms=round(worst["late"] * 1000), pending_bytes=worst["bytes"])
             self._tell("write_caught_up", f"写盘已追上，最长一条等了 {worst['late']:.1f} 秒")
-
-    def _pausing(self) -> None:
-        """待写内容过多而暂停读取的起止。起始在暂停时即入队，不等恢复。"""
-        if self.full:
-            if self._paused is None:
-                self._paused = time.monotonic()
-                self._event("receive_paused", state="started")
-            self._tell("receive_paused", f"待写内容达到 {self.limit_bytes / 1e6:.0f} MB，暂停接收，其间到达的行情收到时刻偏晚；请尽快处理磁盘")
-        elif self._paused is not None:
-            lasted, self._paused = time.monotonic() - self._paused, None
-            self._event("receive_paused", state="ended", lasted_ms=round(lasted * 1000))
-            self._tell("receive_continued", f"已恢复接收，暂停了 {lasted:.1f} 秒")
 
     def _event(self, event: str, **detail) -> None:
         self.append({"kind": "storage_event", "source": "recorder", "event": event, **detail, "received_at_ns": self._clock()})

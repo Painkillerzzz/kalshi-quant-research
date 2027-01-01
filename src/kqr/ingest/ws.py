@@ -101,6 +101,7 @@ class Recorder:
         self._command = 0
         self._recovered = False
         self._connected = False
+        self._paused: float | None = None  # 本连接停读的起点，读完积下的内容才清除
 
     def covers(self, market: str) -> bool:
         """此刻连接在，且该市场有可信的盘口或已经收盘。"""
@@ -174,6 +175,9 @@ class Recorder:
             return e  # 不向外抛，连接按正常方式关闭
         finally:
             self._connected = False
+            if self._paused is not None:
+                self._paused = None
+                self.store.release(connection, resumed=False)
             if not self.store.failed:
                 self._record("ws_close", connection, reason=reason)
                 self.store.flush()
@@ -192,25 +196,36 @@ class Recorder:
         for channel, p in channels.items():
             pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
         flushed = checked = now()
-        requests, asked, abandoned = 0, None, False
+        requests, asked, abandoned, caught_up = 0, None, False, None
         missing: _Down | None = None  # 放弃等待快照的市场，慢速重试
         while True:
             if self.store.full:  # 待写内容过多：只暂停读取，事件循环照常运转，仍可停止、告警与发现写盘失败
                 since = now()
-                while self.store.full:
+                if self._paused is None:  # 起止记在本连接名下，由实际停读与恢复处写入，再短也不漏；中途断开或取消则没有终点
+                    self._paused = since
+                    self._record("ws_event", connection, event="receive_paused", state="started")
+                    self.store.hold(connection)
+                while self.store.draining:
                     await asyncio.sleep(0.05)
                     self.store.flush()
                 paused = now() - since  # 其间到达的回复还没有读，期限顺延
                 pending = {c: (channel, deadline + paused) for c, (channel, deadline) in pending.items()}
                 asked = None if asked is None else asked + paused
+                caught_up = await ws.ping()  # 回应排在停读期间积下的内容之后
+            reading, waited, arrived = now(), False, caught_up is not None and caught_up.done()  # 回应已到，则停读期间积下的都在本机队列里
             try:
                 raw = await asyncio.wait_for(ws.recv(), self.flush_interval_s)
             except TimeoutError:
-                pass
+                waited = True
             else:
+                waited = now() - reading >= 0.001  # 须等待才有下一帧，说明积下的已读完
                 text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
                 self._record("ws_frame", connection, raw=text)
                 self._answer(text, pending, connection)
+            if self._paused is not None and arrived and waited:
+                lasted, self._paused = now() - self._paused, None
+                self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
+                self.store.release(connection, resumed=True)
             # 以下检查不依赖是否有帧到达：其他频道持续推送时同样生效
             if now() - flushed >= self.flush_interval_s:
                 self.store.flush(unless_within_s=self.flush_interval_s)

@@ -223,7 +223,8 @@ class Live:
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
             last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
-            if shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S:
+            # 待写内容过多时先不留存，形状不更新，下一轮自然补上
+            if not self.store.full and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
                 for p in pages:
                     r = p.response
                     self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
@@ -370,7 +371,7 @@ def _pause(stop: threading.Event, seconds: float) -> None:
 
 
 def _prove(store: SegmentStore, since_ns: int, reason: str, unconfirmed_ns: int) -> None:
-    """since_ns 是发现写不进去的时刻，unconfirmed_ns 是当时最早一条未确认落盘的记录的收到时刻。
+    """since_ns 是发现写不进去的时刻，unconfirmed_ns 是未确认落盘的各条记录中最早的收到时刻。
 
     写满之后，核对中断前最后封存的几段（含刚接管的未封段）仍可读，再写入一条记录并封段。做到了才算存储已恢复。"""
     for (name,) in store.db.execute("SELECT sha256 FROM raw_segments ORDER BY first_ingest_seq DESC LIMIT 3").fetchall():
@@ -414,7 +415,8 @@ def _record_until(stop: threading.Event, compactor: Compactor, root: Path, envir
                 raise
             if outage is None:
                 now = time.time_ns()
-                outage, reminded = (now, str(e), queued and queued.lost_since_ns or now), float("-inf")
+                lost = queued.lost_since_ns if queued else None
+                outage, reminded = (now, str(e), now if lost is None else min(lost, now)), float("-inf")
         if outage and time.monotonic() - reminded >= REMIND_S:
             reminded = time.monotonic()
             _notice("disk_full", "", f"没有空间可写，录制中断；已落盘的数据不受影响，清理后自动恢复。原因：{outage[1]}")
