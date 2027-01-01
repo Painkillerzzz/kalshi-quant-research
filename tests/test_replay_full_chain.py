@@ -31,10 +31,10 @@ TICKER = ROW["ticker"]
 APPROVED = [approve(template(ROW, SERIES).fingerprint, HIGH, series="SYNHIGH")]
 
 
-def catalog(seen_ms, close="1970-01-01T00:00:05Z", approvals=APPROVED):
+def catalog(seen_ms, close="1970-01-01T00:00:05Z", approvals=APPROVED, **row):
     """系列页与条款先到，目录页于 seen_ms 收到，此前没有人知道这个市场。"""
     t = Tape()
-    t.markets(0, common({**ROW, "close_time": close}, exchange_index=0), series="SYNHIGH")
+    t.markets(0, common({**ROW, "close_time": close}, exchange_index=0, **row), series="SYNHIGH")
     return table([{**r, "received_at_ns": seen_ms * MS if r.get("path") == "/markets" else 0} for r in t.rows], approvals=approvals)
 
 

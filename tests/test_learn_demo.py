@@ -71,6 +71,17 @@ def test_later_labels_and_samples_do_not_reach_the_model(worlds, name, path):
     assert train(other, fold, path, seed=3).version == train(w, fold, path, seed=3).version
 
 
+@pytest.mark.parametrize("path", PATHS)
+def test_a_revision_elsewhere_does_not_change_a_retrained_model(worlds, path):
+    """另一份快照修订了同一批训练样本，用原快照重训的结果不变，用修订后的则是另一个模型。"""
+    w, fold = worlds["btc15m"], splits(worlds["btc15m"])[0]
+    before = train(w, fold, path, seed=3).version
+    b = replace(w, access=Memory(w.access.features, tuple(replace(s, snapshot_id="revised", values=tuple(replace(v, value=v.value + 1) if type(v.value) is int else v for v in s.values)) for s in w.access.rows), "revised"))
+    other = train(b, fold, path, seed=3)
+    assert other.snapshot_id == "revised" and {p["snapshot_id"] for p in other.preps.values()} == {"revised"}
+    assert train(w, fold, path, seed=3).version == before != other.version
+
+
 @needs("torch")
 def test_deep_training_moves_the_weights(worlds):
     w = worlds["btc15m"]

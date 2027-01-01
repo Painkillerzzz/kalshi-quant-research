@@ -883,6 +883,35 @@ def test_a_planned_lane_that_never_appeared_is_all_missing(tmp_path, capsys):
         report_main(["--data-dir", str(root), "--lane", "BRTI#a"])
 
 
+def minute_of(root, *, lane="BRTI#a", again=None):
+    """一路在 [收盘−60 秒, 收盘＋60 秒) 内逐秒齐全，均值都对；again 为同一路另一连接在第 5 秒给出的值。"""
+    mean = lambda a, b: f"{sum(range(a, b)) / 60:.8f}"  # noqa: E731
+    push = lambda s: tick(CLOSE + s * 1000, str(100 + s), quarter=(RISING, 60) if s == 0 else None, trailing=(mean(40, 100), 60) if s == 0 else None)  # noqa: E731
+    with SegmentStore(root, environment="synthetic") as store:
+        for n, frames in enumerate([[(s, push(s)) for s in range(-60, 60)], *([[(5, tick(CLOSE + 5000, again))]] if again else [])]):
+            base = {"source": "kalshi_ws", "connection_instance_id": f"c{n}"}
+            store.append({**base, "kind": "ws_open", "subscription_id": lane, "received_at_ns": (CLOSE - 61_000) * 10**6})
+            for s, m in frames:
+                store.append({**base, "kind": "ws_frame", "received_at_ns": (CLOSE + s * 1000 + 50) * 10**6, "raw": json.dumps(m)})
+    return root
+
+
+def test_a_planned_window_says_what_falls_short(tmp_path):
+    """各路合并后的零缺不等于齐全：只录到计划外的一路时，计划内的那路全缺。有冲突的点在，却不能用来复算。"""
+    at = (CLOSE, CLOSE + MINUTE)
+    whole_lane = minute_of(tmp_path / "a")
+    fine = report(whole_lane, window=at, expected=["BRTI#a"])["planned"]
+    assert fine["short"] == [] and fine["lanes_unexpected"] == []
+    assert report(whole_lane, window=at)["planned"]["short"] == ["lanes_not_given"]
+    other = report(minute_of(tmp_path / "b", lane="BRTI#b"), window=at, expected=["BRTI#a"])["planned"]
+    assert other["missing_points"] == 0 and other["lanes"]["BRTI#a"]["missing_points"] == 60 and other["lanes_unexpected"] == ["BRTI#b"]
+    assert other["short"] == ["lanes", "lanes_unexpected"]
+    clash = report(minute_of(tmp_path / "c", again="7"), window=at, expected=["BRTI#a"])["planned"]
+    assert (clash["missing_points"], clash["conflicts"], clash["short"]) == (0, 1, ["conflicts"])
+    early = report(whole_lane, window=(CLOSE - 2 * MINUTE, CLOSE + MINUTE), expected=["BRTI#a"])["planned"]
+    assert early["short"] == ["missing_points", "lanes", "trailing_average"]
+
+
 def test_a_planned_window_must_make_sense(tmp_path, capsys):
     slow, fast = store_of(tmp_path / "s", [(CLOSE + 50, tick(CLOSE))]), store_of(tmp_path / "f", [(CLOSE + 50, tick(CLOSE, channel=CHANNEL_5HZ))])
     for root, args in ((slow, window(60, 0)), (slow, window(0, 60)[:2]), (slow, ["--from", "x", "--to", "y"]), (fast, window(0, 60))):

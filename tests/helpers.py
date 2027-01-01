@@ -28,7 +28,10 @@ class LocalServer(ThreadingHTTPServer):
 
 @contextlib.contextmanager
 def http_server(respond):
-    """respond(path, params, n) -> (status, headers, body)。产出 (端口, 收到的请求列表)。"""
+    """respond(path, params, n) -> (status, headers, body)。产出 (端口, 收到的请求列表)。
+
+    头里自带 Content-Length 即以它为准，可声明得比正文长，造成中断；body 可调用时，声明有正文，发完头后调用它，不发正文。
+    """
     seen = []
 
     class H(BaseHTTPRequestHandler):
@@ -36,12 +39,15 @@ def http_server(respond):
             u = urlsplit(self.path)
             seen.append((self.command, u.path, dict(parse_qsl(u.query)), dict(self.headers)))
             status, headers, body = respond(u.path.removeprefix("/trade-api/v2"), dict(parse_qsl(u.query)), len(seen))
-            data = encode_body(body)
+            data = b"" if callable(body) else encode_body(body)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
+            if "Content-Length" not in headers:
+                self.send_header("Content-Length", "100" if callable(body) else str(len(data)))
             self.end_headers()
+            if callable(body):
+                body()
             self.wfile.write(data)
 
         def log_message(self, *a):

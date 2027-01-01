@@ -14,9 +14,13 @@ from kqr.book.types import BookWindow
 from kqr.core.canonical import digest, is_sha256
 from kqr.core.strict import strict
 from kqr.ledger.types import CancelRequested
+from kqr.replay.api import Kind
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _coverage, _intact, require_sample, valid_runs, verify_book_events
+from kqr.replay.provenance import Unverified, _coverage, _intact, _rules, require_sample, valid_runs, verify_book_events
+from kqr.replay.record import Tally
+from kqr.replay.timeline import by_stream
 from kqr.research.universe import Roster
+from kqr.sim.venue import SimVenue
 
 CANCEL = {f.name for f in fields(CancelRequested)}
 
@@ -51,8 +55,21 @@ def recheck(result: ReplayResult, record: Mapping, books: BookStore) -> None:
             raise Unverified(f"{w.market} 的覆盖记录与盘口库重算的结果不符，须重跑")
 
 
-def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books: BookStore) -> tuple[dict[str, int], dict[str, str]]:
-    """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。books 为已核实来源的盘口库，同源记录逐项据它重算。"""
+def recheck_venue(result: ReplayResult, record: Mapping, venue: SimVenue, rebuilt: Mapping[str, tuple]) -> None:
+    """撮合能否成交取决于停牌、规则与它自己的簿，只凭盘口库算不出，没有委托时运行记录也看不出。
+
+    rebuilt 取自导出时用另一个撮合对同一清单的重跑，venue 即该撮合。规则来源须与同源记录所写的相同。
+    """
+    events, rules = _rules(venue, result.manifest["environment"], {})
+    replayed = {name: row for name, row in result.manifest["streams"].items() if Kind.MARKET_RULES in row["kinds"]}
+    if rules is None or rules != record["rules"] or {name: Tally(rows).row() for name, rows in by_stream(events).items()} != replayed:
+        raise Unverified("重跑所用撮合的规则来源与同源记录不符")
+    if wrong := sorted(m for m, rows in record["venue_coverage"].items() if tuple(map(tuple, rows)) != rebuilt.get(m)):
+        raise Unverified(f"撮合的覆盖记录与重建的结果不符，须重跑：{', '.join(wrong[:5])}，共 {len(wrong)} 个")
+
+
+def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books: BookStore, venue: SimVenue, rebuilt: Mapping[str, tuple]) -> tuple[dict[str, int], dict[str, str]]:
+    """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。books 为已核实来源的盘口库，venue 与 rebuilt 见 recheck_venue，同源记录逐项据此重算。"""
     if record is None:
         raise Unverified("没有同源记录，不得收入正式样本")
     total = _intact(result, record)
@@ -63,6 +80,7 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
     if type(record["max_age_ns"]) is not int or record["max_age_ns"] != rule.max_age_ns:
         raise Unverified(f"同源记录的龄期上限 {record['max_age_ns']} 与登记的 {rule.max_age_ns} 不符")
     recheck(result, record, books)
+    recheck_venue(result, record, venue, rebuilt)
     if not any(known.due(s, t) for s, t in known.members):
         raise Unverified("目录在整个时段里没有未收盘的市场，构不成样本")
     targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None}
