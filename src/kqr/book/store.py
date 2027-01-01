@@ -328,6 +328,8 @@ class BookStore:
         # 只在本线程解析。read_table 会让 Arrow 的线程持有这份字节，进程退出时才释放便等不到解释器，卡住不退出
         out = []
         with pq.ParquetFile(pa.BufferReader(data), pre_buffer=False) as f:
+            if not f.schema_arrow.equals(SCHEMAS[table]):  # 摘要自洽也可能出自别的写入程序
+                raise StoreInvalid(f"{name} 的列或类型与格式版本不符")
             for i in range(f.num_row_groups):
                 rows = f.read_row_group(i, use_threads=False)
                 out += (rows if only is None else rows.filter(pc.equal(rows[only[0]], only[1]))).to_pylist()

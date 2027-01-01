@@ -1,6 +1,7 @@
 """G2 盘口重建：断档失效与恢复、标准层输出、按决策时刻查询。全部为合成数据。"""
 
 import copy
+import hashlib
 import json
 import os
 import random
@@ -1696,6 +1697,27 @@ def test_answers_already_in_memory_outlive_a_changed_file_but_reopening_refuses(
     assert s.as_of(entity, 15 * S, max_age_ns=None) == before
     with pytest.raises(StoreInvalid):
         BookStore(s.root)
+
+
+def test_a_self_consistent_library_with_other_column_types_is_refused(store):
+    """清单与摘要都对得上，但列类型不是本版本写的：不换算，直接拒绝。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    t.delta(5, 2)
+    root = store(t).root
+    manifest = json.loads((root / "manifest.json").read_text())
+    name = next(f for f in manifest["files"] if f.startswith("book_deltas/"))
+    path = root / name
+    rows = pq.ParquetFile(path).read()
+    i = rows.schema.get_field_index("available_at_ns")
+    path.chmod(0o600)
+    pq.write_table(rows.set_column(i, "available_at_ns", rows["available_at_ns"].cast("double")), path)
+    manifest["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    del manifest["books_sha256"]
+    (root / "manifest.json").chmod(0o600)
+    (root / "manifest.json").write_text(json.dumps(manifest | {"books_sha256": digest(manifest)}))
+    with pytest.raises(StoreInvalid, match="列或类型"):
+        ask(BookStore(root), 6)
 
 
 def test_a_process_that_read_the_books_can_exit(store):

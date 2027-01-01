@@ -48,31 +48,34 @@ def test_an_unusable_library_is_refused(tmp_path):
     assert tool.main(["--books", str(tmp_path)]) == 1
 
 
-@pytest.mark.parametrize("when", ["两次之间换成另一份有效的库", "全部跑完后移走一个文件"])
-def test_a_library_that_changes_during_the_run_gives_no_report(store, capsys, monkeypatch, when):  # noqa: F811
-    """两次查询须出自同一份库，末尾的统计也是。报错不得带出路径。"""
-    root, other, run, calls = library(store), library(store, "11.00"), tool.separately, []
-    done = []
+def swap(root, put):
+    path = next(root.rglob("part-0.parquet"))
+    path.parent.chmod(0o700)
+    path.unlink()
+    put(path)
 
-    def separately(*task, **kw):
-        out = run(*task, **kw)
-        calls.append(len(task[1]))
-        if when.startswith("两次") and len(calls) == 1:
-            root.rename(root.with_name("old"))
-            shutil.copytree(other, root)
-            done.append("换库")
-        elif when.startswith("全部") and calls == [1, 2]:
-            path = next(root.rglob("part-0.parquet"))
-            path.parent.chmod(0o700)
-            path.unlink()
-            done.append("移走")
+
+def after_step(monkeypatch, nth, act):
+    """第 nth 步返回之后做一次 act。步骤依次为 opening、single、multi、closing。返回已完成的步骤与所做的事。"""
+    run, steps, done = tool.separately, [], []
+
+    def separately(step, *task, **kw):
+        out = run(step, *task, **kw)
+        steps.append(step)
+        if len(steps) == nth:
+            act()
+            done.append(nth)
         return out
 
     monkeypatch.setattr(tool, "separately", separately)
-    assert tool.main(["--books", str(root), "--instants", "2", "--repeat", "1"]) == 1
+    return steps, done
+
+
+def refused(capsys, root, *more):
+    assert tool.main(["--books", str(root), "--instants", "2", "--repeat", "1", *more]) == 1
     said = capsys.readouterr()
-    assert said.out == "" and str(root) not in said.err 
-    assert calls == [1, 2] and len(done) == 1  # 两次情景都返回过，破坏也确实做了，不是提前失败
+    assert said.out == "" and str(root) not in said.err
+    return said.err.removeprefix("输入不可用: ").strip()
 
 
 def started(monkeypatch):
@@ -87,26 +90,42 @@ def started(monkeypatch):
     return made
 
 
-def swap(root, put):
-    path = next(root.rglob("part-0.parquet"))
-    path.parent.chmod(0o700)
-    path.unlink()
-    put(path)
+def test_another_valid_library_between_the_two_scenarios_gives_no_report(store, capsys, monkeypatch):  # noqa: F811
+    root, other = library(store), library(store, "11.00")
+
+    def act():
+        root.rename(root.with_name("old"))
+        shutil.copytree(other, root)
+
+    steps, done = after_step(monkeypatch, 2, act)
+    assert refused(capsys, root) == "运行期间库变了"
+    assert steps == ["opening", "scenario", "scenario", "closing"] and done  # 都返回过，破坏也确实做了，不是提前失败
 
 
-def test_a_run_that_hangs_is_stopped_and_reaped(store, capsys, monkeypatch):  # noqa: F811
-    """其中一个文件换成没有写入方的管道，子进程打开时一直等。"""
+@pytest.mark.parametrize("put,why", [(lambda path: None, "FileNotFoundError"), (os.mkfifo, "StoreInvalid")], ids=["移走", "换成管道"])
+def test_a_file_replaced_after_the_last_scenario_gives_no_report(store, capsys, monkeypatch, put, why):  # noqa: F811
+    root = library(store)
+    steps, done = after_step(monkeypatch, 3, lambda: swap(root, put))
+    assert refused(capsys, root, "--timeout", "30") == f"末尾核对，{why}"
+    assert steps == ["opening", "scenario", "scenario"] and done
+
+
+def test_a_step_that_hangs_is_stopped_and_reaped(store, capsys, monkeypatch):  # noqa: F811
+    """选定市场之后，其中一个文件换成没有写入方的管道，子进程打开时一直等。"""
     root, made = library(store), started(monkeypatch)
-    swap(root, os.mkfifo)
-    assert tool.main(["--books", str(root), "--instants", "2", "--timeout", "3"]) == 1
-    said = capsys.readouterr()
-    assert said.out == "" and said.err == "输入不可用: 第 1 遍 single，超过 3 秒\n"
-    assert len(made) == 1 and made[0].returncode is not None
+    after_step(monkeypatch, 1, lambda: swap(root, os.mkfifo))
+    assert refused(capsys, root, "--timeout", "3") == "第 1 遍 single，超过 3 秒"
+    assert len(made) == 2 and made[1].returncode is not None
 
 
-def test_a_failed_run_says_where_and_what_without_paths(store, capsys):  # noqa: F811
+def test_a_manifest_that_is_a_pipe_is_refused_at_once(store, capsys):  # noqa: F811
+    root = library(store)
+    (root / "manifest.json").unlink()
+    os.mkfifo(root / "manifest.json")
+    assert refused(capsys, root, "--timeout", "30") == "开始，StoreInvalid"
+
+
+def test_a_failed_step_says_where_and_what_without_paths(store, capsys):  # noqa: F811
     root = library(store)
     swap(root, lambda path: path.write_bytes(b"?"))
-    assert tool.main(["--books", str(root), "--instants", "2"]) == 1
-    said = capsys.readouterr()
-    assert said.out == "" and said.err == "输入不可用: 第 1 遍 single，StoreInvalid\n"
+    assert refused(capsys, root) == "第 1 遍 single，StoreInvalid"
