@@ -293,4 +293,5 @@ def test_共同不利冲击与全部输光():
     assert r["expected_after_shock_e6"] == {"50000": 1_000_000, "100000": 0, "200000": -2_000_000}
     assert r["all_void_at_half_e6"] == 1_000_000 and stress(s[::-1]) == r
     with pytest.raises(ValueError):
-        stress([s[0], s[0]])
+        stress([s[0], replace(s[0], team_id="v")])  # 两个方向
+    assert stress([s[0], s[0]])["all_lose_e6"] == -10_000_000  # 同一方向分次买入

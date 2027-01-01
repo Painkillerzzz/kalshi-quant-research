@@ -3,7 +3,7 @@
 球队、价格、概率与赛果全部虚构。结果只检验链路与约束，不代表收益。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from kqr.book.types import Book
@@ -18,6 +18,7 @@ from kqr.nba.strategy import Execution, FeeSource, ForecastSource, NbaSource, Po
 from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, STARTS, T0, event, iso, pair_markets, standard
 from kqr.replay.api import Event, Kind, LatencyModel, Tier, TiePolicy
 from kqr.replay.engine import ReplayConfig, ReplayResult, replay
+from kqr.replay.record import plain
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import PriceGrid
 from kqr.sim.venue import MarketRules, SimVenue
@@ -45,7 +46,12 @@ class Inputs:
     table: ForecastTable
     fees: FeeTable
     events: list[Event]
-    digests: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def digests(self) -> dict[str, str]:
+        """由实际输入的内容算出，不由调用方声明。行情含每档价格与数量、各时刻与次序。"""
+        rows = sorted((e for e in self.events if e.kind is Kind.BOOK), key=lambda e: (e.stream, e.source_seq))
+        return {"nba": self.catalog.sha256, "forecast": digest([self.table.sha256, self.table.exploratory]), "fee": self.fees.sha256, "book": digest([plain(e) for e in rows])}
 
 
 @dataclass
@@ -55,7 +61,6 @@ class Run:
     venue: SimVenue
     account: PortfolioAccount
     strategy: PortfolioStrategy
-    results: dict[str, int]  # 市场 → YES 结算值 e4，只供事后报告
 
 
 def ticker(team: str) -> str:
@@ -113,9 +118,7 @@ def inputs(*, postpone_at: int | None = POSTPONED_AT, order: int = 1, probs=PROB
     """order=-1 调换各输入的次序。"""
     rows, table, events = pages(postpone_at, order).rows, forecasts(probs, order), [*market_events(stale, depth), *life()][::order]
     fees = FeeTable(rows, SCHEDULE, max_poll_age_ns=24 * HOUR)
-    content = digest(sorted(digest([r["received_at_ns"], r.get("path"), r.get("params"), r.get("raw"), r.get("blob_sha256")]) for r in rows))
-    marks = {"nba": content, "forecast": table.sha256, "fee": content, "book": digest(sorted(e.evidence_id for e in events))}
-    return Inputs(NbaCatalog(rows, ENV, APPROVED), table, fees, events, marks)
+    return Inputs(NbaCatalog(rows, ENV, APPROVED), table, fees, events)
 
 
 def books(events) -> FactTable:
@@ -127,11 +130,11 @@ def run(data: Inputs, config: Config, path: Path, *, cash_e6: int = CASH, hours:
     """path 为本次运行的账本库，须尚不存在。"""
     policy = EntryPolicy()
     sources = {"nba": NbaSource(data.catalog, policy), "forecast": ForecastSource(data.table, data.catalog, policy), "fee": FeeSource(data.fees, ENV, execution), "book": books(data.events)}
-    cfg = ReplayConfig(ENV, START, START + hours * HOUR, HOUR, latency, TiePolicy.ADVERSE_FIRST, 1, {}, data.digests, "synthetic")
+    cfg = ReplayConfig(ENV, START, START + hours * HOUR, HOUR, latency, TiePolicy.ADVERSE_FIRST, 1, {"market_rules": digest(asdict(RULES))}, data.digests, "synthetic")
     venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C)
     account = PortfolioAccount(path, environment=ENV, account="SYN", cash_e6={3: cash_e6}, fees=data.fees, fee_environment=ENV, precision_e6=execution.precision_e6, precision_verified=False,
                                sources={"fees": "synthetic", "scopes": "nba-day/2"}, catalog=data.catalog, risk=risk_config(config, "SYN", ENV), start_ns=T0)  # fmt: skip
     strategy = PortfolioStrategy(ENV, config, execution, policy)
     result = replay(cfg, data.events, sources, strategy, venue, account)
     account.ledger.audit()
-    return Run(config, result, venue, account, strategy, {ticker(t): v for t, v in FINAL.items()})
+    return Run(config, result, venue, account, strategy)

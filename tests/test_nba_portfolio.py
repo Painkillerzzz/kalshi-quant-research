@@ -16,7 +16,7 @@ from kqr.nba.forecasts import COLUMNS, ForecastTable, GameForecast, WinProbabili
 from kqr.nba.report import comparison, replayed
 from kqr.nba.slate import build, candidates
 from kqr.nba.strategy import NbaSource, PortfolioAccount, PortfolioStrategy, Snapshot, risk_config, scopes
-from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, RULE, T0, Pages, event, iso, market, milestone, pair_markets
+from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, RULE, T0, URL, Pages, event, iso, market, milestone, pair_markets
 from kqr.replay.api import Clock, Kind, LatencyModel, Report
 
 A, C, E = map(event, ("AAABBB", "CCCDDD", "EEEFFF"))
@@ -56,7 +56,7 @@ def test_验收场景_一侧过期_一侧部分成交_延期资金按规则结�
     held = [next(x.held_e6 for x in p.rows if x.event_ticker == E) for _, p in run.strategy.plans]
     assert held[0] == 0 and len(set(held[1:])) == 1 and held[1] > 0  # 公允价到账之前一直压着
     paid = {g["event_ticker"]: g for g in r["settlement"]["games"]}
-    assert paid[E]["payout_e6"] == r_count(r, E) * 4_600 and paid[C]["payout_e6"] == 0 and paid[A]["net_e6"] > 0
+    assert paid[E]["received_e6"] == r_count(r, E) * 4_600 and paid[C]["received_e6"] == 0 and paid[A]["net_e6"] > 0
     assert r["summary"]["cash_end_e6"] == s.CASH + sum(g["net_e6"] for g in paid.values()) and r["summary"]["open_positions"] == {}
     assert gates(run) == [] and run.account.ledger.incidents() == []
 
@@ -71,7 +71,7 @@ def test_调换各输入次序后结果一致_重跑逐字节相同(go, name):
     a, again, b = go(cfg), go(cfg), go(cfg, s.inputs(order=-1))
     assert a.replay.trace_sha256 == again.replay.trace_sha256
     x, y = replayed(a), replayed(b)
-    for k in ("trace_sha256", "inputs_sha256"):  # 原始页的行序与记录编号本就不同，结论须相同
+    for k in ("trace_sha256", "inputs_sha256", "conditions", "conditions_sha256"):  # 原始页的行序与记录编号本就不同，结论须相同
         x.pop(k), y.pop(k)
     assert x == y
 
@@ -133,15 +133,13 @@ def rows(seen=s.START - HOUR, ref="receipt", flip=1):
 
 
 def with_table(text, **kw):
-    table = ForecastTable(text, **kw)
-    data = s.inputs()
-    return replace(data, table=table, digests=data.digests | {"forecast": table.sha256})
+    return replace(s.inputs(), table=ForecastTable(text, **kw))
 
 
 def test_概率表换行序后回放记录与摘要逐项相同(go):
     a, b = go(data=with_table(rows())), go(data=with_table(rows(flip=-1)))
     assert a.replay.trace_sha256 == b.replay.trace_sha256 and replayed(a) == replayed(b) and replayed(a)["orders"]
-    assert a.strategy.plans == b.strategy.plans and a.strategy.candidates == b.strategy.candidates
+    assert a.strategy.plans == b.strategy.plans and a.strategy.decided == b.strategy.decided
 
 
 def test_概率在首次可用之前不参与决策_之后加入也不改变此前计划(go):
@@ -312,7 +310,10 @@ def test_未来目录改写市场归属_此前的计划分组风控成交与冻�
     clash, plain, t = with_clash(team, T2, flip), s.inputs(), s.ticker(team)
     a, b = go(data=plain, hours=2), go(data=clash, hours=2)
     assert a.replay.trace_sha256 == b.replay.trace_sha256 and a.strategy.plans == b.strategy.plans and len(a.strategy.plans) == 2  # 回放记录含风控原因、成交与预留
-    assert gates(a) == gates(b) == [] and replayed(a) == replayed(b) and replayed(a)["orders"]
+    x, y = replayed(a), replayed(b)
+    for made in (x, y):  # 输入内容确实不同，摘要须看得出
+        made.pop("conditions"), made.pop("conditions_sha256")
+    assert x.pop("inputs_sha256") != y.pop("inputs_sha256") and gates(a) == gates(b) == [] and x == y and x["orders"]
     assert a.account.view(T2 - 1) == b.account.view(T2 - 1) and a.account.frozen_peak_e6 == b.account.frozen_peak_e6
     for now in (s.START, T2 - 1):
         assert scopes(clash.catalog, t, now) == scopes(plain.catalog, t, now) and scopes(clash.catalog, t, now).event == A
@@ -365,10 +366,138 @@ def test_来历不明的持仓_整体不加仓():
     assert d.reason == "holding_unmapped" and strategy.plans == []
 
 
-def test_输入不同不得并列比较(go):
-    a, b = go(), go(replace(s.CONFIG, allocator="equal"), s.inputs(postpone_at=None))
-    with pytest.raises(ValueError, match="不能并列"):
-        comparison([replayed(a), replayed(b)])
+# ---- 并列比较的条件 ----
+
+
+@pytest.mark.parametrize("kw, where", [
+    ({"data": s.inputs(postpone_at=None)}, "inputs.nba"),
+    ({"data": s.inputs(depth=(s.DEPTH[0], ((5000, 19_900), (5100, 20_000))))}, "inputs.book"),  # 只改一档数量，证据标识与预算都不变
+    ({"hours": 2}, "end_ns"),
+    ({"cash_e6": 900_000_000}, "account.config.cash_e6.3"),
+    ({"latency": LatencyModel(10 * s.MS, 41 * s.MS, 30 * s.MS)}, "latency.send_ns"),
+    ({"execution": replace(s.EXECUTION, max_book_age_ns=30 * 10**9)}, "strategy.config.execution.max_book_age_ns"),
+    ({"config": replace(s.CONFIG, kelly_ppm=200_000)}, "strategy.config.combine.kelly_ppm"),
+])  # fmt: skip
+def test_条件有任何不同即拒绝并列_并指出哪里不同(go, kw, where):
+    other = kw.pop("config", s.CONFIG)
+    a, b = replayed(go()), replayed(go(replace(other, allocator="equal"), **kw))
+    assert a["summary"]["budget_e6"] == b["summary"]["budget_e6"]
+    with pytest.raises(ValueError, match="不能并列") as e:
+        comparison([a, b])
+    assert where in str(e.value)
+
+
+def test_深度不同而证据标识相同_事件流摘要看得出(go):
+    data = s.inputs(depth=(s.DEPTH[0], ((5000, 19_900), (5100, 20_000))))
+    assert [e.evidence_id for e in data.events] == [e.evidence_id for e in s.inputs().events]
+    assert go(data=data).replay.manifest["events_sha256"] != go().replay.manifest["events_sha256"]
+
+
+def test_同一条件重跑可比_分配方式重复或账户限额另行改过则拒绝(go, monkeypatch):
+    a, again, b = (replayed(go(replace(s.CONFIG, allocator=n))) for n in ("risk_limited", "risk_limited", "equal"))
+    assert a["conditions_sha256"] == again["conditions_sha256"] == b["conditions_sha256"] and comparison([a, b]) == comparison([again, b])
+    with pytest.raises(ValueError, match="重复"):
+        comparison([a, again])
+    monkeypatch.setattr(s, "risk_config", lambda c, *x: risk_config(replace(c, game_cap_ppm=10_000), *x))
+    with pytest.raises(ValueError, match="account.config.risk.limits"):
+        comparison([replayed(go()), b])
+
+
+# ---- 成交归因 ----
+
+
+def versions(first, later, at=s.START + 30 * MIN):
+    """CCCDDD 一场的预测先后两版，(看好的球队, 胜率, 下限, 上限)；其余两场不给概率。"""
+    row = lambda v, made, n: ("game-CCCDDD", f"team-{v[0]}", *v[1:], "0", iso(made), iso(made - HOUR), iso(made), f"receipt:{n}", "two_sided", "1", f"sheet:{n}")  # noqa: E731
+    return "\n".join(",".join(r) for r in (COLUMNS, row(first, s.START - 2 * HOUR, 1), *([row(later, at, 2)] if later else [])))
+
+
+CCC, MORE, LESS, DDD = ("CCC", "0.60", "0.58", "0.62"), ("CCC", "0.75", "0.73", "0.77"), ("CCC", "0.59", "0.57", "0.61"), ("DDD", "0.60", "0.58", "0.62")
+
+
+def only_ccc(first, later):
+    """DDD 的盘口过期，看好 CCC 只剩一种买法，首次之后没有补充。"""
+    return replace(with_table(versions(first, later)), events=s.market_events(stale=("DDD",)) + s.life())
+
+
+def test_成交之后预测变化_未成交的委托不改写原持仓的归因与压力(go):
+    a, b = (replayed(go(data=only_ccc(CCC, later))) for later in (None, LESS))
+    assert [o["filled_e2"] for o in b["orders"]] == [3000, 0, 0] and b["orders"][1]["count_e2"] != a["orders"][1]["count_e2"]  # 后两次确实依据新预测，只是没有成交
+    assert a["attribution"] == b["attribution"] and a["stress"] == b["stress"] and b["stress"]["valued"] == "at_decision"
+    assert [(x["intent_id"], x["p_win"], x["count_e2"]) for x in b["attribution"]] == [(b["orders"][0]["intent_id"], "3/5", 3000)]
+
+
+def test_首次全撤后反向成交_不算双向买入(go):
+    data = replace(with_table(versions(CCC, DDD)), events=s.market_events(stale=("DDD",)) + s.life())
+    data.events = [replace(e, payload=replace(e.payload, asks=())) if e.entity[1] == s.ticker("CCC") and e.kind is Kind.BOOK and e.exchange_at_ns > s.START else e for e in data.events]
+    run = go(data=data)
+    r = replayed(run)
+    assert [(o["outcome_side"], o["filled_e2"] > 0) for o in r["orders"][:2]] == [("yes", False), ("no", True)]
+    assert {x["team_id"] for x in r["attribution"]} == {"team-DDD"} and r["attribution"][0]["forecast_evidence_ids"] != []
+    assert r["stress"]["all_lose_e6"] == -r["summary"]["spent_e6"] < 0
+
+
+def test_部分成交后风控拒绝_只归因已入账的成交(go, monkeypatch):
+    monkeypatch.setattr(s, "risk_config", lambda c, *x: replace_limits(risk_config(c, *x), event_e6=35_000_000))
+    run = go(data=only_ccc(CCC, MORE))  # 新预测要加仓，账户的单场上限不允许
+    r = replayed(run)
+    assert len(run.strategy.decided) > len(r["orders"]) == 1 and any("limit:event_e6" in why for _, why in gates(run))
+    assert [(x["count_e2"], x["p_win"]) for x in r["attribution"]] == [(3000, "3/5")] and r["orders"][0]["count_e2"] > 3000
+
+
+def replace_limits(cfg, **kw):
+    return type(cfg)(cfg.accounts, cfg.environments, cfg.allow_resting, cfg.timezone, dict(cfg.limits) | kw)
+
+
+# ---- 结算只取账本事实 ----
+
+
+def life_without(*drop, value=None):
+    """drop 为要删去的 (事件种类, 球队)；value 改写赛果，键为球队。"""
+    data, out = s.inputs(), []
+    for e in data.events:
+        if any(e.kind is k and e.entity[1] == s.ticker(team) for k, team in drop):
+            continue
+        out.append(replace(e, payload=replace(e.payload, yes_value_e4=value[e.entity[1][-3:]])) if value and e.kind is Kind.RESULT and e.entity[1][-3:] in value else e)
+    data.events = out
+    return data
+
+
+def test_结算分列待定_待付款与已到账_未到账不算实收(go):
+    full = replayed(go())
+    gone = [(k, t) for k in (Kind.RESULT, Kind.FUNDS_AVAILABLE) for t in s.FINAL]
+    cases = {
+        "全部未了结": (gone, {A: "pending", C: "pending", E: "pending"}),
+        "只删结果": ([(Kind.RESULT, "BBB")], {A: "pending", C: "paid", E: "paid"}),
+        "只删付款": ([(Kind.FUNDS_AVAILABLE, "BBB")], {A: "determined", C: "paid", E: "paid"}),
+    }
+    for name, (drop, expected) in cases.items():
+        run = go(data=life_without(*drop))
+        r = replayed(run)
+        made, was = ({g["event_ticker"]: g for g in x["settlement"]["games"]} for x in (r, full))
+        assert {e: g["status"] for e, g in made.items()} == expected, name
+        for e, g in made.items():
+            if g["status"] == "paid":
+                assert g == was[e]
+            else:
+                assert g["received_e6"] == 0 and g["net_e6"] is None and g["due_e6"] == (was[e]["received_e6"] if g["status"] == "determined" else 0)
+        x = r["summary"]
+        assert x["cash_end_e6"] == x["cash_start_e6"] - x["spent_e6"] + x["received_e6"] and x["received_e6"] == sum(g["received_e6"] for g in made.values())
+        assert set(x["open_positions"]) == {m["ticker"] for g in made.values() for m in g["markets"] if m["status"] != "paid"}
+        assert r["settlement"]["by_game_day_e6"] == ({"2030-01-04": sum(g["net_e6"] for g in made.values() if g["net_e6"] is not None)} if name != "全部未了结" else {})
+
+
+def test_改变赛果_只改变该场实收(go):
+    a, b = replayed(go()), replayed(go(data=life_without(value={"BBB": 10_000})))  # 买的是 BBB 的 NO
+    x, y = ({g["event_ticker"]: g for g in r["settlement"]["games"]} for r in (a, b))
+    assert x[A]["received_e6"] > 0 == y[A]["received_e6"] and y[A]["status"] == "paid" and y[A]["net_e6"] == -y[A]["cost_e6"] and x[C] == y[C] and x[E] == y[E]
+    assert a["summary"]["cash_end_e6"] - b["summary"]["cash_end_e6"] == x[A]["received_e6"]
+
+
+def test_到账按账户精度取整_不留下虚假的应收(go):
+    r = replayed(go(data=life_without(value={"EEE": 4_601, "FFF": 5_399}), execution=replace(s.EXECUTION, precision_e6=10_000)))
+    game = next(g for g in r["settlement"]["games"] if g["event_ticker"] == E)
+    assert game["status"] == "paid" and game["due_e6"] == 0 and game["received_e6"] % 10_000 == 0
 
 
 # ---- 快照与命令 ----
@@ -386,6 +515,26 @@ def test_快照写出再读回_候选不变且改动即拒绝():
     x["games"][0]["taker_rate"] = "0"
     with pytest.raises(ValueError, match="已改动"):
         candidates(x, "external")
+
+
+@pytest.mark.parametrize("flip", [1, -1], ids=["正序", "倒序"])
+def test_条款失效贯通快照与评估(tmp_path, flip):
+    """t1 取到不可用的条款，t2 其余页面仍新鲜，t3 重新取到有效条款。"""
+    t1, t2, t3 = s.START + HOUR - MIN // 2, s.START + HOUR, s.START + HOUR + MIN
+    rows = s.pages().add(t1, "contract_terms_rejected", url=URL, blob_sha256="1" * 64, reason="不是 PDF").series(t3).rows
+    c = tmp_path / "c.json"
+    c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(s.CONFIG)}))
+    for n, (at, ok) in enumerate(((t1 - 1, True), (t1, False), (t2, False), (t3 - 1, False), (t3, True))):
+        made = build(rows[::flip], ENV, at, execution=s.EXECUTION, table=s.forecasts(), approvals=APPROVED, schedule=s.SCHEDULE, policy=EntryPolicy(max_fixture_age_ns=2 * HOUR, max_listing_age_ns=2 * HOUR))
+        found, excluded = candidates(json.loads(json.dumps(made)), "external")
+        a, out = tmp_path / f"s{n}.json", tmp_path / f"r{n}.json"
+        a.write_text(json.dumps(made))
+        assert main(["evaluate", "--slate", str(a), "--config", str(c), "--out", str(out)]) == (0 if ok else 3)
+        orders = [o for x in json.loads(out.read_text())["allocators"].values() for o in x["orders"]]
+        if ok:
+            assert found and orders
+        else:
+            assert found == [] and set(excluded.values()) == {"needs_mapping"} and orders == []
 
 
 def test_未批准的规则全部不可用():
