@@ -14,7 +14,7 @@ async def spot_check(store: SegmentStore, client: ReadClient, markets: list[str]
     n = 0
     while rounds is None or n < rounds:
         n += 1
-        if not markets:  # 列表由调用方随换约增减，可以暂时为空
+        if not markets or store.full:  # 列表由调用方随换约增减，可以暂时为空；待写内容过多时不再添加
             await asyncio.sleep(interval_s)
             continue
         market = markets[(n - 1) % len(markets)]
