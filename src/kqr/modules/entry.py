@@ -9,7 +9,7 @@ from kqr.models.interface import Abstention, Prediction, PredictionRequest
 from kqr.modules.adapters import composite_card, decision_of, prediction_of
 from kqr.modules.graph import Permissions, Plan, RunSpec
 from kqr.modules.run import Outcome, Session
-from kqr.modules.types import Amount, Envelope, StateDef, Subject, _need, _plain, digest
+from kqr.modules.types import Amount, Envelope, SliceInput, StateDef, Subject, _need, _plain, digest, request_of
 from kqr.replay.api import Clock, Decision, VisibleState
 from kqr.replay.engine import ReplayConfig, ReplayResult, replay
 
@@ -76,21 +76,26 @@ def replay_graph(config: ReplayConfig, events, sources, strategy: GraphStrategy,
 class GraphModel:
     """输出概率的图 → ProbabilityModel，可直接交给既有的登记与评估入口。
 
-    模型卡为整图的组合卡，见 composite_card。图须无状态，且恰有一个 features 输入。
+    模型卡为整图的组合卡，见 composite_card。图须无状态，且恰有一个 features 或 slice 输入。
+    slices 恰在输入为 slice 时给出：按请求取回它所由来的切片，取回的须得出同一个请求。
     """
 
     def __init__(self, plan: Plan, *, feature_version: str, table: Callable[[PredictionRequest], tuple[StateDef, ...]], sources: tuple[str, ...], snapshot_id: str,
-                 budget_ns: int, seed: int = 0, permissions: Permissions = Permissions(), limits: Amount = Amount()):  # fmt: skip
+                 budget_ns: int, seed: int = 0, permissions: Permissions = Permissions(), limits: Amount = Amount(), slices: Callable[[PredictionRequest], SliceInput] | None = None):  # fmt: skip
         self.card = composite_card(plan, feature_version=feature_version)
-        _need(len(plan.spec.scopes) == 1 and [i.kind for i in plan.spec.inputs] == ["features"], "图须恰有一个对象与一个 features 输入")
+        _need(len(plan.spec.scopes) == 1 and [i.kind for i in plan.spec.inputs] in (["features"], ["slice"]), "图须恰有一个对象与一个 features 或 slice 输入")
+        _need((slices is not None) == (plan.spec.inputs[0].kind == "slice"), "恰在输入为 slice 时须给出 slices")
         _need(not any(n.spec.state_version or {"visible_state", "account_view"} & set(n.spec.capabilities) for n in plan.nodes), "评估入口不接受有状态、读可见状态或账户的图")
         self._plan, self._table, self._sources, self._snapshot, self._budget, self._seed = plan, table, sources, snapshot_id, budget_ns, seed
         self._permissions, self._limits, self._session = permissions, limits, Session(plan, f"model:{plan.sha256[:16]}")
-        self.outcomes: list[Outcome] = []
+        self._slices, self.outcomes = slices, []
 
     def predict(self, request: PredictionRequest) -> Prediction | Abstention:
-        subject, t = Subject.of(request, request.digest(), self._table(request)), request.decision_time_ns
-        given = Envelope.given(request, subject, evidence_ids=tuple(sorted(request.evidence_ids)), sources=self._sources, available_at_ns=t)
+        payload = request if self._slices is None else self._slices(request)
+        _need(request_of(payload) == request, "取回的切片得不出这个请求")
+        sample_id = payload.piece.sample.sample_id if isinstance(payload, SliceInput) else request.digest()
+        subject, t = Subject.of(request, sample_id, self._table(request)), request.decision_time_ns
+        given = Envelope.given(payload, subject, evidence_ids=tuple(sorted(request.evidence_ids)), sources=self._sources, available_at_ns=t)
         run = RunSpec(
             self._session.run_id, {self._plan.spec.scopes[0]: subject}, {self._plan.spec.inputs[0].name: given}, t + self._budget, self._snapshot, self._seed,
             permissions=self._permissions, limits=self._limits, exploratory=request.exploratory,
