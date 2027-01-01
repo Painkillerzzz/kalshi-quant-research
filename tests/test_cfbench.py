@@ -5,6 +5,7 @@ import base64
 import contextlib
 import json
 import logging
+import threading
 import time
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from kqr.external import cfbench
 from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, IndexClient, IndexFeed, main, reading
 from kqr.external.cfbench_report import report
 from kqr.external.cfbench_report import main as report_main
+from kqr.ingest import segments
 from kqr.ingest.auth import load_signer
 from kqr.ingest.rest import WS_PATH, Endpoint, RequestRefused
 from kqr.ingest.segments import SegmentReader, SegmentStore, StoreFailed
@@ -42,11 +44,13 @@ def keys(tmp_path):
     return d
 
 
-def tick(ms, value="100.25", *, seq=1, late=40, channel=CHANNEL, quarter=None, index="BRTI", **extra):
+def tick(ms, value="100.25", *, seq=1, late=40, channel=CHANNEL, quarter=None, trailing=None, index="BRTI", **extra):
     data = {"type": "value", "id": index, "time": ms, "value": value, **extra}
     msg = {"index_id": index, "received_at": ms + late, "data": json.dumps(data)}
     if quarter:
         msg["last_60s_windowed_average_15min"] = {"value": quarter[0], "window_size": quarter[1], "window_start_ts_ms": ms - MINUTE, "window_end_ts_exclusive": ms}
+    if trailing:
+        msg["avg_60s_data"] = {"value": trailing[0], "window_size": trailing[1], "window_start_ts_ms": ms - MINUTE, "window_end_ts_exclusive": ms}
     return {"type": channel, "sid": 1, "seq": seq, "msg": msg}
 
 
@@ -525,6 +529,78 @@ def test_excess_scope_and_foreign_directories_are_refused(tmp_path, keys, capsys
     assert cli(ex, "--key-dir", keys) == 1  # 录制必须给出目录
 
 
+def recording(ex, keys, root, monkeypatch, act):
+    """从命令行录制，act(feed, 任务) 结束后正常停止。返回退出码。"""
+
+    async def until_signal(feed):  # 主线程之外不能装信号处理
+        task = asyncio.ensure_future(feed.run())
+        acting = asyncio.ensure_future(act(feed))
+        try:
+            await asyncio.wait([task, acting], return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                task.result()
+            acting.result()
+        finally:
+            for t in (task, acting):
+                t.cancel()
+            await asyncio.gather(task, acting, return_exceptions=True)
+
+    monkeypatch.setattr(cfbench, "_until_signal", until_signal)
+    return cli(ex, "--key-dir", keys, "--data-dir", root, "--copies", 1)
+
+
+def test_a_blocked_disk_does_not_delay_receiving(tmp_path, keys, monkeypatch):
+    """落盘一直卡着，推送照收，收到时刻如实；放行后全部落盘。"""
+    ex, gate, released, sync = Exchange(), threading.Event(), [], segments.sync
+    ex.ticks, ex.pace_s = 20, 0.01
+
+    def blocked(fd):
+        released.append(gate.wait(3))
+        sync(fd)
+
+    async def act(feed):
+        monkeypatch.setattr(segments, "sync", blocked)
+        await until(lambda: feed._latest["BRTI#a"] and len(ex.sent) == 20 and feed._latest["BRTI#a"] == json.loads(json.loads(ex.sent[-1])["msg"]["data"])["time"])
+        act.at = time.time_ns()
+        gate.set()
+
+    assert recording(ex, keys, tmp_path / "d", monkeypatch, act) == 0
+    assert released and all(released), "落盘放行之前就应收完"
+    frames = [r for r in SegmentReader(tmp_path / "d").records() if r["kind"] == "ws_frame"]
+    assert [r["raw"] for r in frames[1:]] == ex.sent and all(r["received_at_ns"] <= act.at for r in frames)
+    (lane,) = report(tmp_path / "d")["lanes"].values()
+    assert lane["closed"] == {"cancelled": 1} and lane["frames_received"] == lane["frames_kept"] == 21
+
+
+def test_a_failed_disk_ends_the_recorder_even_when_nothing_arrives(tmp_path, keys, monkeypatch, capsys):
+    ex = Exchange()
+    ex.ticks = 0
+
+    def broken(fd):
+        raise OSError(5, "synthetic")
+
+    async def act(feed):
+        await until(lambda: ex.commands)
+        monkeypatch.setattr(segments, "sync", broken)
+        feed.store.append({"kind": "ws_event", "received_at_ns": 1})
+        await asyncio.sleep(5)
+
+    started = time.monotonic()
+    assert recording(ex, keys, tmp_path / "d", monkeypatch, act) == 1 and time.monotonic() - started < 4
+    assert "录制中止：StoreFailed" in capsys.readouterr().err
+
+
+def test_a_stalled_receiver_is_recorded(tmp_path, keys, monkeypatch):
+    async def act(feed):
+        await asyncio.sleep(0.3)
+        time.sleep(1.3)
+        await asyncio.sleep(0.1)
+
+    assert recording(Exchange(), keys, tmp_path / "d", monkeypatch, act) == 0
+    found = report(tmp_path / "d")["storage"]
+    assert found["receive_stalls"] == 1 and 1000 <= found["receive_stall_ms"]["max"] < 5000 and found["write_backlogs"] == 0
+
+
 # ---- 实测报告 ----
 
 
@@ -571,6 +647,25 @@ def test_report_finds_which_window_reproduces_the_quarter_average(tmp_path, endp
     assert q == {"quarters": 1, "incomplete": 0, "close_inclusive": int(endpoint == "close_inclusive"), "close_exclusive": int(endpoint == "close_exclusive")}
     q = report(store_of(tmp_path / "e", frames[:30] + frames[31:]))["quarter_average"]
     assert q["incomplete"] == 1 and q["close_inclusive"] == q["close_exclusive"] == 0
+
+
+def test_report_checks_the_trailing_average_apart_from_the_quarter_average(tmp_path):
+    """同一条推送带两种均值，窗口各不相同，分开核对。每分钟核对一次；本例含整刻钟与其后一分钟，后者的均值故意给错。"""
+    values = {s: 100 + s * s % 37 for s in range(-60, 61)}
+    mean = lambda window: f"{sum(values[s] for s in window) / 60:.8f}"  # noqa: E731
+    given = {0: {"quarter": (mean(range(-59, 1)), 60), "trailing": (mean(range(-60, 0)), 60)}, 60: {"trailing": ("1.00000000", 60)}, 30: {"trailing": ("n/a", 60)}}
+    frames = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, **given.get(s, {}))) for s, v in values.items()]
+    r = report(store_of(tmp_path / "d", frames))
+    assert r["quarter_average"] == {"quarters": 1, "incomplete": 0, "close_inclusive": 1, "close_exclusive": 0}
+    assert r["trailing_average"] == {"minutes": 2, "incomplete": 0, "close_inclusive": 0, "close_exclusive": 1}
+    assert r["unreadable_averages"] == 1 and r["ticks"] == 121
+
+
+def test_report_shows_when_the_delay_grew(tmp_path):
+    hour = CLOSE // 3_600_000 * 3_600_000
+    frames = [(hour + h * 3_600_000 + s * 1000 + delay, tick(hour + h * 3_600_000 + s * 1000, seq=1)) for h, delay in ((0, 100), (1, 1400)) for s in range(3)]
+    by_hour = report(store_of(tmp_path / "d", frames))["source_to_local_ms_by_hour"]
+    assert [x["p50"] for x in by_hour.values()] == [100, 1400] and all(k.endswith(":00Z") for k in by_hour)
 
 
 def test_equal_values_written_differently_are_not_a_conflict(tmp_path):
@@ -669,6 +764,15 @@ def test_a_clock_set_back_is_counted_but_never_measured(tmp_path):
     lanes = report(tmp_path / "d")["lanes"]
     picked = [(x["breaks"], x["break_ms"].get("max"), x["backlogs"], x["backlogs_unfinished"], x["backlog_ms"].get("max"), x["clock_set_back"]) for x in lanes.values()]
     assert picked == [(1, None, 1, 0, None, 2), (1, 15_000, 1, 0, 4000, 0)]
+
+
+def test_report_counts_slow_writes(tmp_path):
+    """写盘积压的时长取自结束记录；没有结束的只计次数。"""
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        for at, event in enumerate([{"event": "write_backlog", "state": "started", "late_ms": 5000}, {"event": "write_backlog", "state": "ended", "late_ms": 9000}, {"event": "receive_stalled", "lasted_ms": 1200}, {"event": "write_backlog", "state": "started", "late_ms": 6000}]):  # fmt: skip
+            store.append({"kind": "storage_event", "source": "recorder", "received_at_ns": CLOSE * 10**6 + at, **event})
+    found = report(tmp_path / "d")["storage"]
+    assert found == {"receive_stalls": 1, "receive_stall_ms": {"p50": 1200, "p95": 1200, "p99": 1200, "max": 1200}, "write_backlogs": 2, "write_backlogs_unfinished": 1, "write_late_ms": {"p50": 9000, "p95": 9000, "p99": 9000, "max": 9000}}
 
 
 def test_report_on_an_empty_directory(tmp_path, capsys):

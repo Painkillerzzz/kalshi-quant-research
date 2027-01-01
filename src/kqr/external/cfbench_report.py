@@ -10,6 +10,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from kqr.external.cfbench import CHANNEL, CHANNEL_5HZ, INDEX, reading
 from kqr.ingest.segments import SegmentReader, StoreFailed
 from kqr.standard.continuity import whole
 
-QUARTER_MS, MINUTE_MS, SECOND_MS = 900_000, 60_000, 1000
+HOUR_MS, QUARTER_MS, MINUTE_MS, SECOND_MS = 3_600_000, 900_000, 60_000, 1000
 MAX_GAPS = 200  # 只列前若干段，缺失总秒数不受影响
 
 
@@ -30,23 +31,31 @@ class Tick:
     exchange_ms: int
     received_at_ns: int
     quarter: tuple[str, int] | None  # 整刻钟前最后一分钟的 (均值, 已计入的秒数)
-    bad_quarter: bool  # 附带了均值但读不出
+    trailing: tuple[str, int] | None  # 每条都附带的前 60 秒 (均值, 已计入的秒数)
+    bad_averages: int  # 附带了但读不出的均值个数
     extra: tuple[str, ...]  # 上游附加的字段名，例如更正标记
+
+
+def _average(x) -> tuple[str, int] | None:
+    sound = isinstance(x, dict) and isinstance(x.get("value"), str) and FIXED.fullmatch(x["value"]) and whole(x.get("window_size"))
+    return (x["value"], x["window_size"]) if sound else None
 
 
 def _tick(record: dict, msg: dict) -> Tick:
     at, value, data = reading(msg)
-    q = msg["msg"].get("last_60s_windowed_average_15min")
-    sound = isinstance(q, dict) and isinstance(q.get("value"), str) and FIXED.fullmatch(q["value"]) and whole(q.get("window_size"))
-    return Tick(record["connection_instance_id"], at, value, msg["msg"]["received_at"], record["received_at_ns"], (q["value"], q["window_size"]) if sound else None,
-                q is not None and not sound, tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
+    given = [msg["msg"].get(k) for k in ("last_60s_windowed_average_15min", "avg_60s_data")]
+    averages = [_average(x) for x in given]
+    return Tick(record["connection_instance_id"], at, value, msg["msg"]["received_at"], record["received_at_ns"], *averages,
+                sum(x is not None and a is None for x, a in zip(given, averages, strict=True)), tuple(sorted(set(data) - {"type", "id", "time", "value"})))  # fmt: skip
 
 
 def read(root: Path) -> Iterator[tuple[str, object]]:
-    """依次产出 ("open" / "close" / "backlog", 记录)、("frame", 连接)、("tick", Tick)、("seq", (连接, 序号)) 与 ("unreadable", 记录)。"""
+    """依次产出 ("open" / "close" / "backlog" / "storage", 记录)、("frame", 连接)、("tick", Tick)、("seq", (连接, 序号)) 与 ("unreadable", 记录)。"""
     for r in SegmentReader(root).records():
         if r["kind"] in ("ws_open", "ws_close", "ws_backlog"):
             yield r["kind"].removeprefix("ws_"), r
+        if r["kind"] == "storage_event":
+            yield "storage", r
         if r["kind"] != "ws_frame":
             continue
         yield "frame", r["connection_instance_id"]
@@ -110,9 +119,9 @@ def _gaps(seconds: set[int]) -> list[dict]:
     return [{"from_s": a + 1, "seconds": b - a - 1} for a, b in zip(ordered, ordered[1:]) if b - a > 1]
 
 
-def _quarters(values: dict[int, set[Fraction]], averages: dict[int, set[Fraction]]) -> dict:
-    """用录到的逐秒值复算整刻钟均值。收盘秒含或不含各算一次；样本不是恰好 60 个或有冲突时算不完整。"""
-    out = {"quarters": len(averages), "incomplete": 0, "close_inclusive": 0, "close_exclusive": 0}
+def _windows(values: dict[int, set[Fraction]], averages: dict[int, set[Fraction]], unit: str) -> dict:
+    """用录到的逐秒值复算交易所给出的 60 秒均值，键为窗口终点。收盘秒含或不含各算一次；样本不是恰好 60 个或有冲突时算不完整。"""
+    out = {unit: len(averages), "incomplete": 0, "close_inclusive": 0, "close_exclusive": 0}
     for close, given in averages.items():
         whole_window = [values.get(close - s * SECOND_MS, set()) for s in range(61)]  # 收盘秒在前
         if len(given) != 1 or any(len(v) != 1 for v in whole_window):
@@ -125,10 +134,22 @@ def _quarters(values: dict[int, set[Fraction]], averages: dict[int, set[Fraction
     return out
 
 
+def _storage(events: list[dict]) -> dict:
+    """接收停顿与写盘积压。积压时长取自结束记录里最久的一条；没有结束的计入未完成。"""
+    stalls = [e["lasted_ms"] for e in events if e["event"] == "receive_stalled"]
+    backlogs = [e for e in events if e["event"] == "write_backlog"]
+    started, ended = (sum(e["state"] == s for e in backlogs) for s in ("started", "ended"))
+    return {
+        "receive_stalls": len(stalls), "receive_stall_ms": _spread(stalls),
+        "write_backlogs": started, "write_backlogs_unfinished": started - ended, "write_late_ms": _spread([e["late_ms"] for e in backlogs if e["state"] == "ended"]),
+    }  # fmt: skip
+
+
 def report(root: Path, against: Path | None = None) -> dict:
-    opened, last_seq, values, averages = {}, {}, {}, {}
+    opened, last_seq, values, averages, trailing = {}, {}, {}, {}, {}
+    storage = []
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
-    decimals, extra, local, exchange = Counter(), Counter(), [], []
+    decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
     n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, seq_gaps=0)
     for kind, x in read(root):
         if kind == "open":
@@ -142,6 +163,8 @@ def report(root: Path, against: Path | None = None) -> dict:
                 lane_of[x["connection_instance_id"]].close(x, frames[x["connection_instance_id"]])
         elif kind == "backlog":
             lanes.setdefault(x["subscription_id"], _Lane()).backlog(x)
+        elif kind == "storage":
+            storage.append(x)
         elif kind == "unreadable":
             n["unreadable"] += 1
         elif kind == "seq":
@@ -157,10 +180,12 @@ def report(root: Path, against: Path | None = None) -> dict:
             values.setdefault(x.source_ms, set()).add(Fraction(x.value))  # 按数值比较：100.2 与 100.20 不是冲突
             decimals[str(len(x.value.partition(".")[2]))] += 1
             extra.update(x.extra)
-            local.append(x.received_at_ns // 10**6 - x.source_ms)
+            local.setdefault(x.source_ms // HOUR_MS, []).append(x.received_at_ns // 10**6 - x.source_ms)
             exchange.append(x.exchange_ms - x.source_ms)
             n["replayed_after_open"] += x.source_ms * 10**6 < opened.get(x.connection, 0) - 10**9
-            n["unreadable_averages"] += x.bad_quarter
+            n["unreadable_averages"] += x.bad_averages
+            if x.trailing and x.trailing[1] == 60 and x.source_ms % MINUTE_MS == 0:
+                trailing.setdefault(x.source_ms, set()).add(Fraction(x.trailing[0]))
             if x.quarter and x.quarter[1] == 60 and x.source_ms % QUARTER_MS == 0:
                 averages.setdefault(x.source_ms, set()).add(Fraction(x.quarter[0]))
     gaps = _gaps({t // SECOND_MS for t in values})
@@ -168,7 +193,10 @@ def report(root: Path, against: Path | None = None) -> dict:
         "connections": len(opened), **n, "distinct_times": len(values), "conflicts": sum(len(v) > 1 for v in values.values()),
         "first_ms": min(values, default=None), "last_ms": max(values, default=None), "missing_seconds": sum(g["seconds"] for g in gaps), "gaps": gaps[:MAX_GAPS],
         "decimals": dict(sorted(decimals.items())), "extra_fields": dict(sorted(extra.items())),
-        "source_to_exchange_ms": _spread(exchange), "source_to_local_ms": _spread(local), "quarter_average": _quarters(values, averages), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
+        "source_to_exchange_ms": _spread(exchange), "source_to_local_ms": _spread([x for hour in local.values() for x in hour]),
+        "source_to_local_ms_by_hour": {f"{datetime.fromtimestamp(h * 3600, UTC):%Y-%m-%dT%H:%M:%SZ}": _spread(x) for h, x in sorted(local.items())},
+        "quarter_average": _windows(values, averages, "quarters"), "trailing_average": _windows(values, trailing, "minutes"), "lanes": {name: lane.summary() for name, lane in sorted(lanes.items())},
+        "storage": _storage(storage),
     }  # fmt: skip
     if against:
         fast = {}
