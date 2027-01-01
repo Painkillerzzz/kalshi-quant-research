@@ -26,6 +26,7 @@ from helpers import HERE, snapshot
 from websockets.asyncio.server import serve
 
 import kqr.core.durable as durable
+from kqr.catalog.contracts import ContractTable
 from kqr.catalog.markets import PageError
 from kqr.core.canonical import utc_ns
 from kqr.ingest.auth import KeyRefused, load_signer
@@ -556,6 +557,13 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
     assert same[0] and not same[-1] and same == sorted(same, reverse=True)  # 定义已变而未另存的，也看得出来
     failed = [r for r in rows if r.get("event") == "discovery_failed" and r["series"] == "SYNB"]
     assert failed and failed[0]["reason"] == "查询失败" and failed[0]["raw_kept"] is False
+
+    table = ContractTable(rows)  # 合约目录读得懂这些留痕：每次成功的查询都推进名单的起点，失败不推进
+    env, end = rows[0]["environment"], max(r["received_at_ns"] for r in rows)
+    at = [table.roster_as_of(env, "SYNB", r["received_at_ns"], max_listing_age_ns=None) for r in checks]
+    assert all(r.complete for r in at) and [r.listed_at_ns for r in at] == [r["requested_at_ns"] for r in checks]
+    broken = table.roster_as_of(env, "SYNB", failed[0]["received_at_ns"], max_listing_age_ns=None)
+    assert broken.last_failure.reason == "discovery_failed" and broken.listed_at_ns < failed[0]["received_at_ns"] and table.roster_as_of(env, "SYNB", end, max_listing_age_ns=None).last_failure is None
 
 
 def directory(*pages, first_cursor=None):
