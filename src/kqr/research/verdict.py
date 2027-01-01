@@ -52,9 +52,9 @@ def judge(experiment: Experiment, metrics: Mapping[str, Mapping[str, str]], *, a
             value = None
         if value is None:
             missing.append(name)
-        elif c.effect == "reject" and c.holds(number(value)):
+        elif c.effect == "reject" and c.holds(found):
             rejected.append(name)
-        elif c.effect == "promote" and not c.holds(number(value)):
+        elif c.effect == "promote" and not c.holds(found):
             failed.append(name)
     if fixed.required_blocks is not None:
         blocks = metrics.get(BASE, {}).get(EFFECTIVE_BLOCKS)
