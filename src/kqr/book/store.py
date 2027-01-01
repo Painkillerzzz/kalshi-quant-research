@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from kqr.book.rules import BUILDER_SHA256
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
 from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade
 from kqr.core.bounds import Seen, bounds
@@ -126,13 +127,15 @@ def _window(start_ns: int, end_ns: int) -> None:
 
 class BookStore:
     def __init__(self, root: Path):
-        """打开时核对清单与每个文件的摘要。"""
+        """打开时核对清单与每个文件的摘要，以及构建规则与当前代码一致。"""
         self.root = Path(root)
         try:
             self.manifest = json.loads((self.root / "manifest.json").read_text())
             stated = {k: v for k, v in self.manifest.items() if k != "books_sha256"}
             if self.manifest["schema_version"] != SCHEMA_VERSION or digest(stated) != self.manifest["books_sha256"]:
                 raise StoreInvalid(f"清单的版本或摘要不符。版本须为 {SCHEMA_VERSION}，旧版须由原始段重建")
+            if self.manifest.get("builder_sha256") != BUILDER_SHA256:  # 旧逻辑生成的库，版本与摘要都可以自洽
+                raise StoreInvalid("构建这份库的规则与当前代码不同，须由原始段重建")
             for name, sha in self.manifest["files"].items():
                 with open(self.root / name, "rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:

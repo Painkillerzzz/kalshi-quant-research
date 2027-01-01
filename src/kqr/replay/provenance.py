@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path
 
+from kqr.book.rules import BUILDER_SHA256
 from kqr.book.store import BookStore
 from kqr.book.types import WINDOW_SCHEMA, BookWindow
 from kqr.core.canonical import digest, sha256
@@ -23,7 +24,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/5"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，不再接受
+RECORD_SCHEMA = "book-provenance/6"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，/5 没有事后认证与构建规则，不再接受
 
 
 class Unverified(RuntimeError):
@@ -37,7 +38,7 @@ def _covered(w: BookWindow, start_ns: int, end_ns: int, latency) -> None:
 
 
 def _record(**values) -> dict:
-    record = {"schema": RECORD_SCHEMA, **values}
+    record = {"schema": RECORD_SCHEMA, "builder_sha256": BUILDER_SHA256, **values}  # 标准层打开时已核对与此一致
     return record | {"record_sha256": digest(record)}
 
 
@@ -73,28 +74,31 @@ def _reason(a) -> str | None:
 
 
 def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int, max_age_ns: int | None) -> list[list]:
-    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因, 计入龄期上限后策略不可用的原因]。
+    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因, 计入龄期上限后策略不可用的原因, 所见的簿事后不获认证的原因]。
 
     撮合按交易所线判断，策略按收到时刻减去行情延迟压力查询，两者可以不同。各段合起来恰为全部决策，坏段不剔除。
     过期可以发生在没有任何更新的时候，所以有龄期上限时逐次查询。
     """
     out, entity = [], (books.environment, "book", w.market)
     turns = books.update_times(w.market, 0, max(times[-1] - stress_ns, 0) + 1)  # 可见状态只在这些时刻改变
-    last = hidden = None
+    last = hidden = doubt = None
     for i, t in enumerate(times):
         usable = bool((k := bisect_right(w.usable, t, key=lambda x: x[0])) and t < w.usable[k - 1][1])
         known = t - stress_ns
         if (turn := bisect_right(turns, known)) != last:
             a = books.as_of(entity, known, max_age_ns=None)
             last, hidden = turn, _reason(a)
+            if (doubt := hidden) is None:  # 策略看到的那一路不获认证时，另一路获认证也不能替它担保
+                c = books.certified_as_of(w.market, known)
+                doubt = _reason(c) or (None if c.evidence_id == a.evidence_id else "other_lane")
         if hidden or max_age_ns is None:
             unfit = hidden
         else:  # 与回放引擎的换算相同：龄期从决策时刻算，已含延迟压力
             unfit = "stale" if max_age_ns < stress_ns else _reason(books.as_of(entity, known, max_age_ns=max_age_ns - stress_ns))
-        if out and out[-1][2:] == [usable, hidden, unfit]:
+        if out and out[-1][2:] == [usable, hidden, unfit, doubt]:
             out[-1][1] = i + 1
         else:
-            out.append([i, i + 1, usable, hidden, unfit])
+            out.append([i, i + 1, usable, hidden, unfit, doubt])
     return out
 
 
@@ -132,7 +136,7 @@ def replay_from_books(
     watched = _Watched(strategy)
     result = replay(replace(config, inputs={**config.inputs, "book": actual}), others, {**sources, "book": books}, watched, venue, account, feeds=feeds)
     return result, _record(
-        policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
+        policy_book="same_store", books_sha256=actual, evidence_sha256=books.manifest.get("evidence_sha256"), windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)),
@@ -173,6 +177,10 @@ def verify_book_events(manifest: Mapping, books: BookStore, windows: Sequence[Bo
     )  # fmt: skip
 
 
+def _effective(usable: bool, hidden: str | None, unfit: str | None, doubt: str | None) -> bool:
+    return usable and hidden is None and unfit is None and doubt is None
+
+
 def _intact(result: ReplayResult, record: Mapping) -> int:
     """记录完好、属于这次运行，且各市场的覆盖恰为全部决策。返回决策次数，由运行清单推出，不取自覆盖记录。"""
     stated = {k: v for k, v in record.items() if k != "record_sha256"}
@@ -180,6 +188,8 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
         raise Unverified("没有完好的同源记录")
     if stated["schema"] != RECORD_SCHEMA or any(w["schema"] != WINDOW_SCHEMA for w in stated["windows"]):
         raise Unverified(f"同源记录格式不是 {RECORD_SCHEMA}")
+    if record["builder_sha256"] != BUILDER_SHA256:
+        raise Unverified("同源记录所用盘口的构建规则与当前代码不同，须由原始段重建后重跑")
     if (record["replay_manifest_sha256"], record["trace_sha256"]) != (sha256(lines([result.manifest])), sha256(lines(result.trace))):
         raise Unverified("同源记录不属于这次运行")
     total = len(range(*(result.manifest[k] for k in ("start_ns", "end_ns", "step_ns"))))
@@ -188,9 +198,9 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
     for m, rows in record["coverage"].items():
         at = 0
         for row in rows:
-            if len(row) != 5 or any(type(x) is not int for x in row[:2]) or type(row[2]) is not bool or any(x is not None and (type(x) is not str or not x) for x in row[3:]):
+            if len(row) != 6 or any(type(x) is not int for x in row[:2]) or type(row[2]) is not bool or any(x is not None and (type(x) is not str or not x) for x in row[3:]):
                 raise Unverified(f"{m} 的覆盖记录字段不合法")
-            if row[0] != at or row[1] <= at or row[3] is not None and row[4] is None:
+            if row[0] != at or row[1] <= at or row[3] is not None and None in row[4:]:
                 raise Unverified(f"{m} 的覆盖记录有缺段、重叠、空段或自相矛盾")
             at = row[1]
         if at != total:
@@ -198,18 +208,21 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
     return total
 
 
-def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str], *, joint: bool = False) -> None:
+def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str], *, evidence_sha256: str, joint: bool = False) -> None:
     """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
 
     同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：
     - 记录完好、与运行相符，覆盖恰为全部决策；策略查询盘口用的龄期上限与登记的一致。
+    - 盘口由当前的构建规则生成，且出自 evidence_sha256 所指的原始输入。它取自登记，与同一批原始段的质量报告（kqr.build）中的同名字段相同；没有给出输入证据的库不收。
     - 没有一次决策因策略出错而放弃，否则出错会被当作没有交易。
-    - 目标市场非空，逐一有窗口，且至少一次决策时撮合有可用盘口、策略也看得到且未过期，否则没有数据会被当作没有交易。
+    - 目标市场非空，逐一有窗口，且至少一次决策时撮合有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
       须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
     - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
       撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
     total = _intact(result, record)
+    if not evidence_sha256 or record["evidence_sha256"] != evidence_sha256:
+        raise Unverified("盘口的输入证据与登记的不符")
     if failed := next((t for t in result.trace if t["type"] == "decision" and str(t["reason"]).startswith("strategy_error:")), None):
         raise Unverified(f"第 {failed['index']} 次决策策略出错（{failed['reason']}），不能当作没有交易")
     if other := [x for x in record["policy_ages_ns"] if x != record["max_age_ns"]]:
@@ -236,15 +249,23 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 没有终结")
         if max([t["at_ns"], *(r["occurred_at_ns"] for r in got)]) >= windows[market]["end_ns"]:
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
-    if empty := sorted(m for m in targets if not any(usable and unfit is None for _, _, usable, _, unfit in record["coverage"][m])):
-        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期的可用盘口：{', '.join(empty)}")
+    if empty := sorted(m for m in targets if not any(_effective(*row[2:]) for row in record["coverage"][m])):
+        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期且获认证的可用盘口：{', '.join(empty)}")
     if joint and not _joint(record, targets, total)["joint"]:
         raise Unverified("没有一次决策时各目标市场同时有效")
 
 
 def joint_coverage(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict:
-    """各目标在同一次决策时都有效（撮合可用、策略看得到且未过期）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
+    """各目标在同一次决策时都有效（撮合可用、策略看得到、未过期且事后获认证）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
     return _joint(record, set(targets), _intact(result, record))
+
+
+def valid_runs(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict[str, list[list[int]]]:
+    """各目标市场各自有效的决策序号段 [首次, 末次之后)，只核验一次。没有有效决策的市场给出空列表，由调用方计入分母。"""
+    targets, total = set(targets), _intact(result, record)
+    if not targets:
+        raise Unverified("目标市场为空或没有覆盖记录")
+    return {m: _joint(record, {m}, total)["runs"] for m in sorted(targets)}
 
 
 def _joint(record: Mapping, targets: set[str], total: int) -> dict:
@@ -252,8 +273,8 @@ def _joint(record: Mapping, targets: set[str], total: int) -> dict:
         raise Unverified("目标市场为空或没有覆盖记录")
     lost = Counter()  # 差分：每个序号上无效的目标数
     for m in targets:
-        for a, b, usable, _, unfit in record["coverage"][m]:
-            if not usable or unfit is not None:
+        for a, b, *row in record["coverage"][m]:
+            if not _effective(*row):
                 lost[a] += 1
                 lost[b] -= 1
     runs, bad, start = [], 0, 0
