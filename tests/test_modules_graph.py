@@ -8,7 +8,7 @@ from modules_synthetic import MS, Fixed, T, dist, given, graph, leaf, mean, regi
 
 from kqr.modules.graph import MAX_NODES, GraphInput, GraphSpec, Link, NodeSpec, Registry, bind, Permissions, compile_graph, graph_from
 from kqr.ledger.types import CancelRequested
-from kqr.modules.types import Amount, Envelope, Intents, ModuleSpec, Port, Result, Subject
+from kqr.modules.types import Amount, Envelope, Frozen, Intents, ModuleSpec, Port, Result, Subject
 
 TWO = (GraphInput("a", "features", "a"), GraphInput("b", "features", "b"))
 
@@ -226,8 +226,8 @@ def test_跨规则版本的输入拒绝():
 
 
 class Needy:
-    def __init__(self, params, kind="features", output="distribution", **kw):
-        self.spec = ModuleSpec("needy", "1", params, (Port("request", kind),), output, **kw)
+    def __init__(self, params, kind="features", output="distribution", name="needy", **kw):
+        self.spec = ModuleSpec(name, "1", params, (Port("request", kind),), output, **kw)
 
     def run(self, inputs, ctx):
         return Result.abstain("unused")
@@ -240,10 +240,12 @@ def needy(**kw):
 def test_未授予的能力_未就绪与探索模块在运行前拒绝():
     with pytest.raises(ValueError, match="能力"):
         bind(needy(capabilities=("account_view",)), run_spec())
-    bind(needy(capabilities=("external",), provider="acme"), run_spec())  # 关闭外部调用时图仍可运行，该节点由调度器记为 denied
+    bind(needy(capabilities=("external",), provider="acme", frozen=Frozen(T, "commit:1")), run_spec())  # 关闭外部调用时图仍可运行，该节点由调度器记为 denied
     bind(needy(capabilities=("account_view",)), run_spec(permissions=Permissions(("account_view",))))
     with pytest.raises(ValueError, match="决策之后"):
-        bind(needy(ready_at_ns=T + 1), run_spec())
+        bind(needy(fit_time_ns=T + 1), run_spec(exploratory=True))
+    with pytest.raises(ValueError, match="冻结"):
+        bind(needy(artifact_sha256="a", frozen=Frozen(T + 1, "commit:1")), run_spec())
     with pytest.raises(ValueError, match="探索"):
         bind(needy(exploratory=True), run_spec())
     bind(needy(exploratory=True), run_spec(exploratory=True))
@@ -264,6 +266,45 @@ def test_同一份外部结果换个输入名不能当作两名成员():
             bind(plan, run_spec(inputs={"a": a, "b": b}))
     for b in (outside(producer="other"), outside(source="other"), outside(0.6)):  # 独立来源恰好给出相同概率是允许的
         bind(plan, run_spec(inputs={"a": outside(), "b": b}))
+
+
+def test_重排或重复来源与证据不能多占一个位置():
+    plan = compile_graph(graph(mean("m", "input:a", "input:b", min_valid=2), inputs=PAIR), registry())
+    s = subject()
+
+    def made(sources, evidence, p=0.5, producer="input"):
+        return Envelope.given(dist(s, p), s, evidence_ids=evidence, sources=sources, available_at_ns=T - 1, producer=producer)
+
+    first = made(("x", "y"), ("e1", "e2"))
+    for again in (made(("y", "x"), ("e1", "e2")), made(("x", "y", "x"), ("e1", "e2")), made(("x", "y"), ("e2", "e1", "e2"))):
+        with pytest.raises(ValueError, match="同一来源"):
+            bind(plan, run_spec(inputs={"a": first, "b": again}))
+    bind(plan, run_spec(inputs={"a": first, "b": made(("y", "x"), ("e1", "e2"), producer="other")}))
+    # 概率写成整数或负零也还是同一份
+    whole = lambda yes, no: Envelope.given(dataclasses.replace(dist(s, 0.5), probabilities={"yes": yes, "no": no, "abnormal": 0}), s, evidence_ids=(), sources=("x",), available_at_ns=T - 1)  # noqa: E731
+    with pytest.raises(ValueError, match="同一来源"):
+        bind(plan, run_spec(inputs={"a": whole(1, 0), "b": whole(1.0, -0.0)}))
+
+
+def test_重排后的同一来源经相同叶节点转接也只算一次():
+    s = subject()
+    r = registry(pass_on=lambda p: Needy(p, kind="distribution", name="pass_on"))
+    nodes = [NodeSpec(n, "pass_on", "1", {}, (Link("request", f"input:{n}"),)) for n in ("a", "b")]
+    plan = compile_graph(graph(*nodes, mean("m", "a", "b", min_valid=2), inputs=PAIR), r)
+    a, b = (Envelope.given(dist(s, 0.5), s, evidence_ids=(), sources=x, available_at_ns=T - 1) for x in (("x", "y"), ("y", "x")))
+    with pytest.raises(ValueError, match="同一来源"):
+        bind(plan, run_spec(inputs={"a": a, "b": b}))
+
+
+def test_请求内的特征或证据换个次序仍是同一请求():
+    r, s = request(), subject()
+    extra = dataclasses.replace(r.features[0], name="z", evidence_ids=("e1", "e2"))
+    one = dataclasses.replace(r, features=(r.features[0], extra))
+    two = dataclasses.replace(r, features=(dataclasses.replace(extra, evidence_ids=("e2", "e1")), r.features[0]))
+    inputs = (GraphInput("a", "features"), GraphInput("b", "features"))
+    plan = compile_graph(graph(leaf("x", 0.4, "input:a"), leaf("y", 0.4, "input:b"), mean("m", "x", "y", min_valid=2), inputs=inputs), registry())
+    with pytest.raises(ValueError, match="同一来源"):
+        bind(plan, run_spec(inputs={"a": given(one, s), "b": given(two, s)}))
 
 
 def test_同一请求换个输入名再经相同模块也不能当作两名成员():

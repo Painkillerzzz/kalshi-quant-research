@@ -15,7 +15,7 @@ import json
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from types import MappingProxyType
 from typing import Protocol
@@ -71,6 +71,20 @@ def freeze(obj, *names: str) -> None:
     """把映射字段换成只读副本，与调用方手里的原字典脱钩。"""
     for n in names:
         object.__setattr__(obj, n, MappingProxyType(dict(getattr(obj, n))))
+
+
+def _level(text: str) -> Decimal | None:
+    """0 与 1 之间的十进制文本。不合法时为空。"""
+    try:
+        x = Decimal(text)
+    except InvalidOperation:
+        return None
+    return x if x.is_finite() and 0 < x < 1 else None
+
+
+def _real(value: float) -> float:
+    """1、1.0 与负零、零各写成同一个值，摘要才不会把同一结果当成两份。"""
+    return float(value) + 0.0
 
 
 def _unique(items) -> bool:
@@ -173,10 +187,13 @@ class Distribution:
     interval_level: str | None = None  # 名义覆盖率；上下界不是置信区间时为空
 
     def __post_init__(self):
+        object.__setattr__(self, "probabilities", {k: _real(x) for k, x in self.probabilities.items()})
+        object.__setattr__(self, "intervals", {k: (_real(low), _real(high)) for k, (low, high) in self.intervals.items()})
         freeze(self, "probabilities", "intervals")
         p = self.probabilities
         _need(bool(self.table_sha256 and p) and all(0 <= x <= 1 for x in p.values()) and abs(math.fsum(p.values()) - 1) <= TOLERANCE, "概率须在 0 与 1 之间且总和为一")
         _need(all(0 <= low <= high <= 1 for low, high in self.intervals.values()), "概率区间不合法")
+        _need(self.interval_level is None or bool(self.intervals) and _level(self.interval_level) is not None, "名义覆盖率须严格在 0 与 1 之间，且须有区间")
 
 
 @dataclass(frozen=True)
@@ -207,9 +224,9 @@ class Quantity:
     quantiles: tuple[tuple[str, float], ...] = ()  # (分位水平的十进制文本, 取值)，升序
 
     def __post_init__(self):
-        levels, points = [Decimal(q) for q, _ in self.quantiles], [x for _, x in self.quantiles]
+        levels, points = [_level(q) for q, _ in self.quantiles], [x for _, x in self.quantiles]
         _need(bool(self.name and self.unit), "数值须有名称与单位")
-        _need(all(0 < q < 1 for q in levels) and sorted(set(levels)) == levels and sorted(points) == points, "分位水平须严格递增，取值不减")
+        _need(None not in levels and sorted(set(levels)) == levels and sorted(points) == points, "分位水平须严格递增，取值不减")
 
 
 @dataclass(frozen=True)
@@ -286,6 +303,9 @@ def check_payload(kind: str, payload: Payload, subject: Subject, *, orders: str 
         if isinstance(payload, Distribution):
             _need(set(payload.probabilities) == names, "概率须恰好覆盖全部状态")
             _need(set(payload.intervals) <= set(subject.tickers), "区间含其他市场")
+            for t, (low, high) in payload.intervals.items():
+                p = math.fsum(payload.probabilities[s.name] for s in subject.states if t in s.yes_markets)
+                _need(low - TOLERANCE <= p <= high + TOLERANCE, f"{t} 的概率不在自己的区间内")
         else:
             _need(set(payload.votes) <= names, "类别不在状态表内")
     elif isinstance(payload, Target):
@@ -330,6 +350,18 @@ class Port:
 
 @dataclass(frozen=True)
 @strict
+class Frozen:
+    """参数、权重、提示与配置全部定下来的时刻，由宿主给出。它不是训练所用信息的截止时刻，后者可以早得多。"""
+
+    at_ns: int
+    evidence_id: str  # 依据，例如提交、登记或产物清单的编号
+
+    def __post_init__(self):
+        _need(self.at_ns >= 0 and bool(self.evidence_id), "冻结时刻须有依据")
+
+
+@dataclass(frozen=True)
+@strict
 class ModuleSpec:
     """一个模块实例的声明。影响输出的全部设定都须在 params 里。"""
 
@@ -342,9 +374,11 @@ class ModuleSpec:
     capabilities: tuple[str, ...] = ()
     provider: str | None = None  # 仅 external：接收输入的供应商
     state_version: str | None = None  # 有跨时刻状态时必填，状态格式或更新方法改变即换版本
-    ready_at_ns: int = 0  # 参数、拟合与提示全部冻结的时刻，不得晚于决策
+    fit_time_ns: int | None = None  # 拟合所用信息的截止时刻，没有拟合则为空。晚于决策即拒绝，探索也不例外
+    frozen: Frozen | None = None  # 为空即未知。未知或晚于决策的只能用于探索
     exploratory: bool = False  # 拟合用过没有可见时间证据的数据，只能用于探索
     artifact_sha256: str | None = None  # 权重等大件的摘要
+    card_sha256: str | None = None  # 既有模型的模型卡摘要
 
     def __post_init__(self):
         freeze(self, "params")
@@ -355,6 +389,13 @@ class ModuleSpec:
         _need(("external" in self.capabilities) == bool(self.provider), "外发须同时声明 external 与 provider")
         _need("external" not in self.capabilities or self.capabilities == ("external",), "外发模块只能使用接入的输入，宿主才能在发送前核对来源")
         _need(self.state_version != "", "状态版本不能为空文本")
+        _need(self.fit_time_ns is None or self.frozen is None or self.fit_time_ns <= self.frozen.at_ns, "冻结早于拟合所用信息的截止")
+
+    def frozen_by(self, at_ns: int) -> bool:
+        """能否证明这一刻已经有这个模块。没有拟合、大件或供应商的模块，设定全在声明里，不需要另外证明。"""
+        if self.frozen is not None:
+            return self.frozen.at_ns <= at_ns
+        return self.fit_time_ns is None and not (self.artifact_sha256 or self.card_sha256 or self.provider)
 
     @cached_property
     def sha256(self) -> str:
@@ -443,9 +484,12 @@ class Envelope:
     requests: tuple[str, ...] = ()  # 直接与间接依据过的全部请求的摘要。还原为既有评估的答案时，须恰为被评估的那一个请求
     strata: Mapping[str, str] = field(default_factory=dict)
     quality_flags: tuple[str, ...] = ()
+    card_sha256: str | None = None  # 对这份输出负责的模型卡。单个模型取自它的声明，组合由宿主按整图的组合卡写入
 
     def __post_init__(self):
         freeze(self, "strata")
+        for name in ("evidence_ids", "sources", "requests"):  # 都是集合，不计次序与重复
+            object.__setattr__(self, name, tuple(sorted(set(getattr(self, name)))))
         if isinstance(self.payload, PredictionRequest):
             _need(self.payload.digest() in self.requests, "信封没有绑定它所含的请求")
             _need(self.exploratory or not self.payload.exploratory, "请求只能用于探索，信封却没有标明")
@@ -492,11 +536,11 @@ class Received:
 MIXED = "mixed"
 
 
-def inherited(subject: Subject, upstream: Iterable[Received], result: Result | None = None) -> dict:
-    """宿主写信封时由上游继承的字段，模块不能自报也不能去掉。
+def inherited(subject: Subject, upstream: Iterable[Received], spec: ModuleSpec, result: Result | None = None) -> dict:
+    """宿主写信封时由上游与声明得出的字段，模块不能自报也不能去掉。
 
-    - 来源、请求与探索标记取并集。无效上游也算：失败的原因里可能带着它看过的内容。
-    - 质量标记取全部有效上游与本模块的并集。
+    - 来源、请求与探索标记取并集。无效上游也算：失败的原因里可能带着它看过的内容。模块本身只能探索，或不能证明决策时已经冻结，也标为探索。
+    - 质量标记取全部有效上游与本模块的并集，按先后次序。
     - 分层只取同一对象的有效上游。取值不一致时记为 mixed，不挑其中一个；本模块自己给出的优先。
     """
     upstream = tuple(upstream)
@@ -510,9 +554,10 @@ def inherited(subject: Subject, upstream: Iterable[Received], result: Result | N
     return {
         "sources": union(e.sources for e in every),
         "requests": union(e.requests for e in every),
-        "exploratory": any(e.exploratory for e in every),
+        "exploratory": any(e.exploratory for e in every) or spec.exploratory or not spec.frozen_by(subject.decision_time_ns),
         "strata": strata | dict(result.strata if result else {}),
-        "quality_flags": union([*(r.envelope.quality_flags for r in good), result.quality_flags if result else ()]),
+        "quality_flags": tuple(dict.fromkeys([*(x for r in good for x in r.envelope.quality_flags), *(result.quality_flags if result else ())])),
+        "card_sha256": spec.card_sha256,
     }
 
 

@@ -58,6 +58,27 @@ def test_概率不合法即拒绝(p):
         m.Distribution("t", p)
 
 
+@pytest.mark.parametrize("level", ["1.5", "0", "1", "-0.1", "nan", "inf", "high", ""])
+def test_名义覆盖率须为零与一之间的有限数(level):
+    with pytest.raises(ValueError, match="覆盖率"):
+        m.Distribution("t", {"yes": 1.0}, {"A-1": (1.0, 1.0)}, level)
+
+
+def test_概率区间须包含该市场自己的概率():
+    s = subject()
+    of = lambda *bounds, **kw: dataclasses.replace(dist(s, 0.6), intervals={"A-1": bounds}, **kw)  # noqa: E731
+    m.check_payload("distribution", dist(s, 0.6), s)  # 没有区间也没有声明覆盖率
+    m.check_payload("distribution", of(0.5, 0.7, interval_level="0.9"), s)
+    m.check_payload("distribution", of(0.6, 0.6), s)
+    for bad in (of(0.1, 0.2), of(0.7, 0.8)):
+        with pytest.raises(ValueError, match="区间"):
+            m.check_payload("distribution", bad, s)
+    with pytest.raises(ValueError, match="覆盖率"):  # 声明了覆盖率却没有区间
+        dataclasses.replace(dist(s, 0.6), interval_level="0.9")
+    with pytest.raises(ValueError, match="分位"):
+        m.Quantity("high", 80.0, "degF", (("x", 70.0),))
+
+
 @pytest.mark.parametrize(
     "states",
     [
@@ -193,6 +214,23 @@ def test_信封绑定它所依据的请求_内层探索标记不得丢失():
         dataclasses.replace(given(r, s), payload=request(value=2.0))
 
 
+PLAIN = m.ModuleSpec("x", "1", {}, (), "distribution")
+
+
+def test_继承规则_写明模型卡_未证实冻结的模型标为探索():
+    s, late = subject(), m.Frozen(T + 1, "commit:1")
+    assert m.inherited(s, (), dataclasses.replace(PLAIN, card_sha256="c", frozen=m.Frozen(T, "commit:1"))) | {} == {
+        "sources": (), "requests": (), "exploratory": False, "strata": {}, "quality_flags": (), "card_sha256": "c"}  # fmt: skip
+    for spec in (dataclasses.replace(PLAIN, card_sha256="c"), dataclasses.replace(PLAIN, card_sha256="c", frozen=late), dataclasses.replace(PLAIN, exploratory=True)):
+        assert m.inherited(s, (), spec)["exploratory"]
+
+
+def test_信封的来源_证据与请求不计次序与重复():
+    a = envelope(sources=("x", "y"), evidence_ids=("e1", "e2"), requests=("q1", "q2"))
+    b = envelope(sources=("y", "x", "y"), evidence_ids=("e2", "e1", "e1"), requests=("q2", "q1", "q2"))
+    assert a == b and a.sha256 == b.sha256
+
+
 def received(name, e, s=None):
     return m.Received(name, s or subject(), e)
 
@@ -201,19 +239,19 @@ def test_继承规则_来源与请求取并集_标记取并集_分层不一致�
     s, r, other = subject(), request(), request(value=2.0)
     a = envelope(sources=("x",), requests=(r.digest(),), strata={"phase": "before", "slot": "1"}, quality_flags=("late",))
     b = envelope(sources=("y",), requests=(other.digest(),), strata={"phase": "during", "slot": "1"}, quality_flags=("edge", "late"), exploratory=True)
-    got = m.inherited(s, (received("a", a), received("b", b)))
+    got = m.inherited(s, (received("a", a), received("b", b)), PLAIN)
     assert got == {"sources": ("x", "y"), "requests": tuple(sorted((r.digest(), other.digest()))), "exploratory": True,
-                   "strata": {"phase": "mixed", "slot": "1"}, "quality_flags": ("edge", "late")}  # fmt: skip
+                   "strata": {"phase": "mixed", "slot": "1"}, "quality_flags": ("late", "edge"), "card_sha256": None}  # fmt: skip
     own = m.Result.ok(dist(s, 0.5), strata={"phase": "after"}, quality_flags=("own",))
-    got = m.inherited(s, (received("a", a), received("b", b)), own)
-    assert got["strata"] == {"phase": "after", "slot": "1"} and got["quality_flags"] == ("edge", "late", "own")
+    got = m.inherited(s, (received("a", a), received("b", b)), PLAIN, own)
+    assert got["strata"] == {"phase": "after", "slot": "1"} and got["quality_flags"] == ("late", "edge", "own")
 
 
 def test_继承规则_无效上游仍带来源与请求_其他事件的分层不并入():
     s, o = subject("A"), subject("B")
     bad = envelope("error", sources=("x",), requests=("q",), strata={"phase": "before"}, quality_flags=("late",))
     far = envelope(s=o, strata={"phase": "during"}, quality_flags=("edge",))
-    got = m.inherited(s, (received("a", bad), received("b", far, o)))
+    got = m.inherited(s, (received("a", bad), received("b", far, o)), PLAIN)
     assert (got["sources"], got["requests"], got["strata"], got["quality_flags"]) == (("x",), ("q",), {}, ("edge",))
 
 
@@ -266,7 +304,7 @@ def test_摘要区分类型与内容且与字典次序无关():
 
 def test_模块声明的参数版本端口改变摘要即变():
     base = m.ModuleSpec("x", "1", {"k": "1"}, (m.Port("p", "distribution"),), "choice")
-    changed = [dataclasses.replace(base, **kw) for kw in ({"version": "2"}, {"params": {"k": "2"}}, {"output": "distribution"}, {"ready_at_ns": 5}, {"inputs": (m.Port("p", "distribution", many=True),)})]
+    changed = [dataclasses.replace(base, **kw) for kw in ({"version": "2"}, {"params": {"k": "2"}}, {"output": "distribution"}, {"frozen": m.Frozen(5, "commit:1")}, {"inputs": (m.Port("p", "distribution", many=True),)})]
     assert len({x.sha256 for x in (base, *changed)}) == 6
 
 
@@ -280,11 +318,23 @@ def test_模块声明的参数版本端口改变摘要即变():
         {"capabilities": ("external", "visible_state"), "provider": "acme"},  # 读到的内容绕过了宿主的外发核对
         {"inputs": (m.Port("p", "distribution"), m.Port("p", "choice"))},
         {"output": "quantity"},  # 数值须写明单位
+        {"fit_time_ns": 6, "frozen": m.Frozen(5, "commit:1")},  # 冻结早于所用信息的截止
     ],
 )
 def test_模块声明不合法即拒绝(kw):
     with pytest.raises(ValueError):
         m.ModuleSpec(**({"module_id": "x", "version": "1", "params": {}, "inputs": (), "output": "choice"} | kw))
+
+
+def test_冻结时刻须写明依据_只有拟合过的模块才需要():
+    with pytest.raises(ValueError):
+        m.Frozen(5, "")
+    assert PLAIN.frozen_by(T)  # 没有拟合也没有大件，声明里就是全部设定
+    for kw in ({"fit_time_ns": 1}, {"card_sha256": "c"}, {"artifact_sha256": "a"}, {"capabilities": ("external",), "provider": "acme"}):
+        spec = dataclasses.replace(PLAIN, **kw)
+        assert not spec.frozen_by(T)
+        assert dataclasses.replace(spec, frozen=m.Frozen(T, "commit:1")).frozen_by(T)
+        assert not dataclasses.replace(spec, frozen=m.Frozen(T + 1, "commit:1")).frozen_by(T)
 
 
 def test_没有写账户或下单的能力可以申请():

@@ -10,14 +10,14 @@ bind 再核对一次运行的实际输入：对象、环境、决策时刻、可
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, replace
 from functools import cached_property
 from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.strict import strict
 from kqr.models.interface import PredictionRequest
-from kqr.modules.types import CAPABILITIES, KINDS, MODES, Amount, Envelope, Module, ModuleSpec, Port, Subject, _need, _plain, _unique, check_payload, digest, freeze
+from kqr.modules.types import CAPABILITIES, KINDS, MODES, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze
 
 MAX_NODES = 256  # 展开后的节点上限，防止嵌套成指数增长
 INPUT = "input:"
@@ -360,7 +360,8 @@ def bind(plan: Plan, run: RunSpec) -> None:
     for n in plan.nodes:
         local = set(n.spec.capabilities) - {"external"}  # 关闭外部调用不影响本地节点：该节点在执行时记为 denied，由上层按最低有效数处理
         _need(local <= set(run.permissions.capabilities), f"{n.path} 需要的能力没有授予: {n.spec.capabilities}")
-        _need(n.spec.ready_at_ns <= run.decision_time_ns, f"{n.path} 在决策之后才就绪")
+        _need(n.spec.fit_time_ns is None or n.spec.fit_time_ns <= run.decision_time_ns, f"{n.path} 的拟合用到决策之后的信息")
+        _need(run.exploratory or n.spec.frozen_by(run.decision_time_ns), f"{n.path} 不能证明在决策时已经冻结，只能用于探索")
         _need(run.exploratory or not n.spec.exploratory, f"{n.path} 只能用于探索")
 
 
@@ -379,9 +380,23 @@ def _check_sources(plan: Plan, run: RunSpec) -> None:
 
 
 def _identity(name: str, e: Envelope) -> str:
-    """外部输入的来源身份。取得时刻与用量不算；没有有效结果的不会被计入，各自独立。"""
+    """外部输入的来源身份。取得时刻、用量与各处的排列次序都不算；没有有效结果的不会被计入，各自独立。"""
     if not e.ok:
         return name
     if isinstance(e.payload, PredictionRequest):
-        return digest(e.payload)
-    return digest([e.module_id, e.module_version, e.config_sha256, e.input_sha256, e.subject_sha256, e.payload, e.evidence_ids, e.sources])
+        return digest(_ordered(e.payload))
+    return digest([e.module_id, e.module_version, e.config_sha256, e.subject_sha256, _ordered(e.payload), e.evidence_ids, e.sources, e.requests])
+
+
+def _ordered(payload: Payload) -> Payload:
+    """把没有先后含义的列表排成固定次序。意图的先后有含义，不动。"""
+    if isinstance(payload, PredictionRequest):
+        features = (replace(f, evidence_ids=tuple(sorted(set(f.evidence_ids))), value=None if f.value is None else _real(f.value)) for f in payload.features)
+        return replace(payload, markets=tuple(sorted(payload.markets, key=lambda m: m.ticker)), features=tuple(sorted(features, key=lambda f: f.name)))
+    if isinstance(payload, Scenarios):
+        return replace(payload, items=tuple(sorted((Scenario(_real(x.probability), tuple(sorted(x.outcomes))) for x in payload.items), key=lambda x: (x.outcomes, x.probability))))
+    if isinstance(payload, Target):
+        return replace(payload, positions=tuple(sorted(payload.positions)))
+    if isinstance(payload, Quantity):
+        return replace(payload, value=_real(payload.value), quantiles=tuple((q, _real(x)) for q, x in payload.quantiles))
+    return payload
