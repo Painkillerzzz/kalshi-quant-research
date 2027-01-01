@@ -64,6 +64,8 @@ def _row(row: dict) -> tuple[str, GenerationResult | tuple[str, ...]]:
         result = GenerationResult.from_record(row["result"])
         if result.request_digest == row["request"]:
             return row["request"], result
-    elif set(row) == {"request", "withheld"} and row["withheld"]:
-        return row["request"], tuple(row["withheld"])
+    elif set(row) == {"request", "withheld"}:
+        sources = row["withheld"]
+        if isinstance(sources, list) and sources and all(isinstance(x, str) and x.strip() for x in sources):
+            return row["request"], tuple(sources)
     raise ValueError("封存记录的字段或归属不对")
