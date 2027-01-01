@@ -70,7 +70,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 | `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断），以及读完的那些的时长 |
 | `quarter_average` | 用逐秒值复算交易所给出的整刻钟均值，收盘秒含或不含各有几个相符 |
 
-`quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。复算用 `tools/reconcile_btc15m.py`，口径与完整性的规则写在它的开头。
+`quarter_average` 只核对频道文档的窗口定义，**不等于**合约结算的口径；后者须另取已结算合约的 `floor_strike`、`expiration_value`、`result` 逐份复算。这些字段在公开目录里事后可取，用 `python -m kqr.ingest` 采到另一个目录，不必与指数同时录。复算用 `tools/reconcile_btc15m.py`，口径与完整性的规则写在它的开头。样本外复验只有一次机会，之前先用 `--check-inputs` 查数据是否齐全，它不报告相符与否；回补范围须比首份开盘早一分钟、比末份收盘晚一小时。
 
 交易所每周四例行维护，日历只说明其间暂停交易，是否挂牌由证据决定：其间若有合约，照常取用并核对；没有合约的，不能只凭日历认定，也不能只凭市场目录没有见到：另用 `python -m kqr.ingest.absence` 取证（公开接口，不需要密钥），按事件代码逐一点查维护时段与两侧对照，并枚举该系列全部事件与市场目录互相核对。取证目录以 `--absence-dir` 交给复算；没有它，或有任何一项对不上，没有合约的维护刻钟一律算缺，样本不完整。取证默认每 2 秒请求一次，因为公开接口与同机的录制共用限额，不要调小。
 

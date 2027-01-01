@@ -103,6 +103,7 @@ def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
         text = capsys.readouterr().out
         return code, json.loads(text) if text else None, text
 
+    go.at = tmp_path
     return go
 
 
@@ -132,6 +133,35 @@ def test_a_wrong_frozen_convention_fails(check):
 def test_hours_never_fetched_are_excluded_and_counted_apart_from_missing_points(check):
     code, out, _ = check([contract(e) for e in ENDS], hours=(0, 2))  # 最后一份的收盘点在第三个小时
     assert (code, out["contracts"], out["compared"], out["index_not_fetched"], out["covers_every_quarter"]) == (3, 4, 3, 1, False) and not out["sample_complete"]
+
+
+HIDDEN = {"verdict", "agrees_with_every_contract", "result_mismatched", "anomaly_items", "anomalous_contracts", "anomaly_denominator", "candidates", "compared"}
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH)])
+def test_the_readiness_check_says_nothing_about_agreement(check, frozen):
+    """数据齐全、复算值与结果或对或错，只查是否齐全的输出与退出码都一样。"""
+    a, *rest = (contract(e) for e in ENDS)
+    good = check([a, *rest], *frozen, "--check-inputs")
+    assert (good[0], good[1]["mode"], good[1]["comparable"], good[1]["target_comparable"], good[1]["sample_complete"]) == (0, "inputs_only", 4, 4, True) and not HIDDEN & set(good[1])
+    shutil.rmtree(tool.Path(check.at) / "c")
+    wrong = check([{**a, "expiration_value": "1.00", "floor_strike": 2}, *rest], *frozen, "--check-inputs")
+    plain = lambda o: {k: v for k, v in o.items() if k != "inputs"}  # noqa: E731  目录内容不同，版本自然不同
+    assert (wrong[0], plain(wrong[1])) == (0, plain(good[1]))
+
+
+@pytest.mark.parametrize("frozen", [(), ("--frozen", TRUTH), ("--frozen", "first,close_exclusive,half_up")])
+@pytest.mark.parametrize("how", ["closing_hour", "closing_points", "opening_points", "contract", "not_final", "unusable"])
+def test_the_readiness_check_finds_what_would_make_the_sample_incomplete(check, frozen, how):
+    """末份收盘恰在回补终点时，收盘秒所在的小时没有抓取，即使冻结的口径不用那一秒。"""
+    a, *rest = (contract(e) for e in ENDS)
+    a = {**a, **{"not_final": {"status": "determined"}, "unusable": {"expiration_value": "x"}}.get(how, {})}
+    at = {"closing_points": FIRST + QUARTER - 10, "opening_points": FIRST - 10}.get(how)
+    kw = {"hours": (0, 2)} if how == "closing_hour" else {"index": {ms: v for ms, v in INDEX.items() if ms != at * 1000}} if at else {}
+    code, out, _ = check(rest if how == "contract" else [a, *rest], *frozen, "--check-inputs", **kw)
+    assert (code, out["sample_complete"]) == (3, False)
+    assert (out["comparable"], out["target_comparable"]) == {"opening_points": (4, 3), "closing_points": (3, 3)}.get(how, (3, 3)) and not HIDDEN & set(out)
+    assert out["index_not_fetched"] == (how == "closing_hour")
 
 
 def test_missing_points_are_unresolved_not_a_mismatch(check):

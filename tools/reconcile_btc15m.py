@@ -7,6 +7,8 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
 用法（范围按收盘时刻，含终点、不含起点）：
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
+复验之前先加 --check-inputs 跑一遍：完整性的判断与正式复算相同，但不报告任何相符、不符或异常的份数，退出码 0 只表示样本完整，3 表示不完整。齐全后再登记并正式复算，中间不再写入目录，以 inputs 相同为证。
+首份的开盘窗口与末份的收盘秒所在的小时都须已回补，即使冻结的口径不用收盘那一秒：终点恰为整点时，要多回补一小时。
 
 异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个应有的刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
 交易所每周四美东 03:00 至 05:00 例行维护（kqr.plan.maintenance，官方公布，与采到什么无关）。开盘到收盘整段都在其中的刻钟是候选，计入 quarters_in_maintenance，其中已有的合约照常取用并计入 contracts_in_maintenance。没有合约的分三级，只有最后一级不要求有合约，其余仍算缺：
@@ -38,6 +40,9 @@ from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
+# --check-inputs 可以输出的项，逐项列明：新增的项默认不输出，免得带出相符与否
+READINESS = ("series", "environment", "damaged_segments", "inputs", "mode", "quarters", "quarters_in_maintenance", "quarters_unobserved", "quarters_confirmed_unlisted", "absence_problems", "contracts_in_maintenance", "contracts",
+             "index_not_fetched", "skipped", "unusable", "sample_complete", "covers_every_quarter", "quarters_missing", "contracts_repeated_or_off_quarter", "contracts_of_other_length")  # fmt: skip
 
 
 def instant(text) -> int | None:
@@ -164,7 +169,7 @@ def version(reader: SegmentReader) -> dict:
     return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest()}
 
 
-def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: Candidate | None = None, absence_dir: Path | None = None) -> tuple[dict, bool]:
+def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: Candidate | None = None, absence_dir: Path | None = None, inputs_only: bool = False) -> tuple[dict, bool]:
     catalog, history = SegmentReader(catalog_dir), SegmentReader(index_dir)
     sources = [(catalog_dir, catalog), (index_dir, history)]
     if absence_dir:
@@ -209,6 +214,9 @@ def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: C
             for c, v in r.rows.items() if frozen in (None, c)
         },
     }  # fmt: skip
+    if inputs_only:  # 与正式复算同一套判断，只是不说相符与否。公布值是否可用、点是否齐全都与相符无关
+        out = {k: out[k] for k in READINESS} | {"mode": "inputs_only", "comparable": compared, "target_comparable": min(len(kept) - sum(r.unusable.values()) - v.target_unresolved for v in judged)}
+        return out, full
     return out, agrees and full and odd == 0
 
 
@@ -227,12 +235,13 @@ def main(argv=None) -> int:
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
     p.add_argument("--frozen", type=convention, help="已冻结的口径，用于样本外复验")
+    p.add_argument("--check-inputs", action="store_true", help="只查数据是否齐全，不报告相符与否；样本外复验之前先跑")
     a = p.parse_args(argv)
     first, last = second(a.first), second(a.last)
     if first is None or last is None or first % QUARTER or last % QUARTER or first >= last:
         p.error("--from 与 --to 须为整刻钟且先后有序")
     try:
-        out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen, a.absence_dir)
+        out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen, a.absence_dir, a.check_inputs)
     except (OSError, ValueError, KeyError, TypeError, StoreFailed) as e:
         print(f"输入不可用：{type(e).__name__}", file=sys.stderr)  # 不转述内容，免得带出数值
         return 1
