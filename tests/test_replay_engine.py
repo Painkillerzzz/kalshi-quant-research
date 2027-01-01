@@ -19,7 +19,7 @@ from kqr.core.visibility import Fact, FactTable
 from kqr.replay.api import Decision, Kind, LatencyModel, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, manifest_problem, replay, tie_sensitivity
-from kqr.replay.record import Tally, lines, plain
+from kqr.replay.record import Tally, lines, lines_sha256, plain
 from kqr.replay.timeline import Feed, TooManyUndecided, book_events
 
 SHA = "0" * 64
@@ -319,6 +319,19 @@ def test_永不交易不产生请求与现金变动():
 def test_策略异常按放弃处理并留痕(bad):
     r, *_ = run([], Script(bad), config(end_ns=3000 * MS))
     assert [d["reason"].split(":")[0] for d in rows(r, "decision")] == ["strategy_error"] * 2
+
+
+def test_策略不得自称出错_保留前缀与计数一一对应():
+    r, *_ = run([], Script(lambda *a: Decision.abstain("strategy_error:made_up")), config(end_ns=3000 * MS))
+    assert [d["reason"] for d in rows(r, "decision")] == ["strategy_error:ValueError"] * 2 and r.stats["strategy_errors"] == 2
+    near, *_ = run([], Script(lambda *a: Decision.abstain("no_strategy_error:x")), config(end_ns=3000 * MS))
+    assert [d["reason"] for d in rows(near, "decision")] == ["no_strategy_error:x"] * 2 and "strategy_errors" not in near.stats
+
+
+def test_逐行摘要与整段摘要相同():
+    data = [{"b": 1, "a": "中文"}, {"c": [None, "x\n"]}]
+    for part in ([], data[:1], data):
+        assert lines_sha256(iter(part)) == sha256(lines(part))
 
 
 def test_账户出错时终止而不是当作放弃():

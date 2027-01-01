@@ -23,7 +23,7 @@ ALERT_KINDS = V1_ALERT_KINDS | {
     # 以下由订单管理产生，名称与 docs/oms.md 第 6 节相同
     "unknown_order_overdue": "未知订单超时", "fills_missing": "成交未到齐", "duplicate_external_order": "重复外部订单", "order_resurfaced": "订单重现",
     "order_mismatch": "订单内容不符", "foreign_order": "外来订单", "fill_unmatched": "成交无对应订单", "fill_invalid": "成交不合法", "fill_conflict": "成交内容冲突",
-    "fill_not_booked": "成交未入账", "fill_after_close": "终态后成交", "reconcile_mismatch": "对账不符", "daily_loss": "单日亏损超限", "drawdown": "回撤超限",
+    "fill_not_booked": "成交未入账", "fill_after_close": "终态后成交", "reconcile_mismatch": "对账不符", "daily_loss": "单日亏损超限", "drawdown": "回撤超限", "loss_unknown": "亏损无法估值",
     "manual_halt": "人工停机", "ledger_failed": "账本作废", "ledger_rejected": "账本拒收", "cancel_unconfirmed": "撤单未确认", "fee_invalid": "费率无效",
     "oms_other": "订单管理其他告警",
 }  # fmt: skip

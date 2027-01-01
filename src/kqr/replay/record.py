@@ -28,8 +28,20 @@ def plain(value):
     raise TypeError(f"{type(value).__name__} 不能写入回放记录")
 
 
+def _line(row) -> str:
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
+
 def lines(rows: Iterable) -> str:
-    return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in rows)
+    return "".join(map(_line, rows))
+
+
+def lines_sha256(rows: Iterable) -> str:
+    """与 sha256(lines(rows)) 相同，但不把全部内容拼成一段，长轨迹时省内存。"""
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(_line(r).encode())
+    return h.hexdigest()
 
 
 def _shallow(value):
