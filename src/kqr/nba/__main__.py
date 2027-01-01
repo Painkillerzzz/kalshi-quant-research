@@ -49,14 +49,12 @@ def _evaluate(slate: dict, config: dict, source: str) -> tuple[dict, bool]:
     check_units(config["step_e2"], config["precision_e6"])
     cash = _cash(config["cash_e6"])
     base, (found, excluded) = Config.load(config["combine"]), candidates(slate, source)
-    exploratory = any(c.forecast.exploratory for c in found)
-    if exploratory and base.budget_e6 is not None:
-        raise ValueError("概率的首次可用时刻没有证据，只能做不带预算的归一化研究")
     if base.budget_e6 is not None and not cash:
         raise ValueError("给出预算时须给出各分片现金")
-    made = {}
+    made, exploratory = {}, False
     for name in ALLOCATORS:
         p = plan(found, excluded, (), replace(base, allocator=name), cash_e6=cash, step_e2=config["step_e2"], precision_e6=config["precision_e6"])
+        exploratory = p.exploratory
         made[name] = {"chances": chances([p], replace(base, allocator=name)), **construction(found, p, depth=slate["depth"])}
     return {"slate_sha256": slate["sha256"], "source": source, "exploratory": exploratory, "at_ns": slate["at_ns"], "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
 

@@ -146,6 +146,7 @@ class Plan:
     orders: tuple[Order, ...]
     budget_e6: int | None
     exposure: Mapping[str, Mapping[str, int]]  # 含已有持仓与委托的最大占用，按 KINDS
+    exploratory: bool  # 有候选的概率没有首次可用证据。此时必无预算，也没有委托
 
 
 def hold_e6(rate: Fraction, outcome_side: str, limit_yes_e4: int, count_e2: int, step_e2: int, precision_e6: int) -> int:
@@ -197,6 +198,9 @@ def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings:
     check_units(step_e2, precision_e6)
     check_cash(cash_e6)
     found = sorted(candidates, key=lambda c: c.game.event_ticker)
+    # 先于排名与分配，也不看分配方式：入样资格不因对照组而异。零预算同样算带预算
+    if (exploratory := any(c.forecast.exploratory for c in found)) and config.budget_e6 is not None:
+        raise ValueError("概率的首次可用时刻没有证据，只能做不带预算的归一化研究")
     holdings = sorted(holdings, key=lambda h: (h.event_ticker, h.team_id, h.cost_e6))
     names = [c.game.event_ticker for c in found]
     if len(set(names)) != len(names) or set(names) & set(excluded):
@@ -253,7 +257,7 @@ def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings:
     extra = {(g, e): rows[e].planned_e6 for e, (c, *_) in chosen.items() for g in _groups(e, c.game.teams, c.game.game_day)}
     for (kind, name), v in [*held.items(), *((g, v) for (g, _), v in extra.items())]:
         exposure[kind][name] = exposure[kind].get(name, 0) + v
-    return Plan(tuple(rows[e] for e in sorted(rows)), tuple(orders), config.budget_e6, {k: dict(sorted(v.items())) for k, v in exposure.items()})
+    return Plan(tuple(rows[e] for e in sorted(rows)), tuple(orders), config.budget_e6, {k: dict(sorted(v.items())) for k, v in exposure.items()}, exploratory)
 
 
 def _desired(chosen, config: Config, base: int) -> dict[str, Fraction]:

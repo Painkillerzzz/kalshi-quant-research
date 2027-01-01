@@ -56,6 +56,8 @@ class GameForecast:
             raise ValueError("须恰有两队，且两队胜率与异常结算之和为一")
         if self.data_cutoff_ns > self.generated_at_ns:
             raise ValueError("数据截止晚于生成时刻")
+        if type(self.exploratory) is not bool:
+            raise ValueError("exploratory 须为布尔值")
 
 
 def both_sides(team: str, other: str, p: WinProbability, void: Fraction) -> dict[str, WinProbability]:

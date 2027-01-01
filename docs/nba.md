@@ -117,7 +117,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.nba.capture --environment prod --data-dir
 
 `kqr.nba.combine.plan` 是纯函数：同一时刻全部场次的候选、不可入样的场次与原因、已有持仓、配置与可用现金进，机会集合、目标与委托出。不读时钟，不联网，不下单，结果与输入次序无关。
 
-**概率。** 外部概率表为 CSV，列为 `fixture_id, team_id, p_win, p_low, p_high, p_void, generated_at, data_cutoff, available_at, available_ref, model_id, model_version, evidence_id`。一场一份概率，另一队由同一行推得；两队各有一行时须一致，否则为冲突。`available_at` 是本系统首次能读到该行的时刻，`available_ref` 是其证据；每行从首次可用时起可用，龄期仍从生成时刻算。同一生成时刻的迟到修订只影响此后的决策。没有证据的行平时不用，`build --exploratory-forecasts` 可按所写时刻假定可用，此时只能做不带预算的归一化研究，也不进入回放。证据是否属实由提供方负责。证据标识与行次序无关，一份答案含多项证据时取其合并摘要，原始引用另列。一行不合法整表拒绝。对照来源有两种，都只用当时已知内容：两个市场最优价的中点（`market_mid`），按两队近况净胜分的评级（`rating`，参数是未经拟合的占位值）。缺概率就不入选，不补一半。
+**概率。** 外部概率表为 CSV，列为 `fixture_id, team_id, p_win, p_low, p_high, p_void, generated_at, data_cutoff, available_at, available_ref, model_id, model_version, evidence_id`。一场一份概率，另一队由同一行推得；两队各有一行时须一致，否则为冲突。`available_at` 是本系统首次能读到该行的时刻，`available_ref` 是其证据；每行从首次可用时起可用，龄期仍从生成时刻算。同一生成时刻的迟到修订只影响此后的决策。没有证据的行平时不用，`build --exploratory-forecasts` 可按所写时刻假定可用，此时只能做不带预算的归一化研究，也不进入回放。这条由规划入口 `plan` 自己把关，在排名与分配之前检查：候选里只要有一场如此，带预算（含零预算）即整体拒绝，与分配方式、次序无关；不带预算时结果标 `exploratory`，没有委托。证据是否属实由提供方负责。证据标识与行次序无关，一份答案含多项证据时取其合并摘要，原始引用另列。一行不合法整表拒绝。对照来源有两种，都只用当时已知内容：两个市场最优价的中点（`market_mid`），按两队近况净胜分的评级（`rating`，参数是未经拟合的占位值）。缺概率就不入选，不补一半。
 
 **一场一个支付状态。** 看好甲队可以买甲队市场的 YES 或乙队市场的 NO，输赢相同，合并为一个方向，先买便宜的一种，共用同一场限额。已持有一边时不反向加仓。两个市场的占用照实相加，不假设交易所抵扣抵押。
 

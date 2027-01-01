@@ -165,7 +165,11 @@ def test_命令_探索概率只做归一化研究(tmp_path):
     assert run(0, "r0.json") == 3 and run(1, "r1.json") == 0
     assert json.loads((tmp_path / "r1.json").read_text())["exploratory"] is True
     c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(s.CONFIG)}))
-    assert run(1, "r2.json") == 1
+    assert run(1, "r2.json") == 1 and not (tmp_path / "r2.json").exists()
+    found, excluded = candidates(json.loads((tmp_path / "s1.json").read_text()), "external")  # 绕过命令行，直接规划同一快照
+    for name in ALLOCATORS:
+        with pytest.raises(ValueError, match="首次可用"):
+            plan(found, excluded, (), replace(s.CONFIG, allocator=name), cash_e6={3: 10**9}, step_e2=100, precision_e6=100)
 
 
 def test_并列比较列出各自的约束与机会(go):
