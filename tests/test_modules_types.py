@@ -250,9 +250,9 @@ def test_继承规则_来源与请求取并集_标记取并集_分层不一致�
 def test_继承规则_无效上游仍带来源与请求_其他事件的分层不并入():
     s, o = subject("A"), subject("B")
     bad = envelope("error", sources=("x",), requests=("q",), strata={"phase": "before"}, quality_flags=("late",))
-    far = envelope(s=o, strata={"phase": "during"}, quality_flags=("edge",))
+    far = envelope(s=o, sources=("y",), strata={"phase": "during"}, quality_flags=("edge",))
     got = m.inherited(s, (received("a", bad), received("b", far, o)), PLAIN)
-    assert (got["sources"], got["requests"], got["strata"], got["quality_flags"]) == (("x",), ("q",), {}, ("edge",))
+    assert (got["sources"], got["requests"], got["strata"], got["quality_flags"]) == (("x", "y"), ("q",), {}, ("edge",))
 
 
 @pytest.mark.parametrize(
