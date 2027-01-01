@@ -159,7 +159,7 @@ launchctl bootout gui/$(id -u)/local.kqr.live   # 正常停止，会封段
 
 暂停读取逐路留痕：`ws_event` 记录，`event` 为 `receive_paused`，带连接标识。停读的那一刻即写 `started`；恢复读取后发一条 `list_subscriptions`，读到它的回复时写 `ended`，附时长：回复与行情同在一条有序的数据流里，读到它即证明停读期间积下的内容都已读完。没有回复则一直不写，到期再问。再短的暂停也有起止。中途断开、取消或进程中断的没有 `ended`，该路自起点到连接结束都不能当作及时接收。提示则按各路合并：首路停读时提示，末路恢复后才提示恢复。
 
-连接关闭记为 `ws_close`：`reason` 为 `closed_` 加关闭代码，没有收到关闭帧的为 `closed_abnormal`；对方附有说明的另存 `close_text`，只照录，不据此判断。官方说明 1008 用于消息 15 秒仍未能送进连接的情形（[推送协议](https://docs.kalshi.com/asyncapi.yaml)）。早于此规则的录制没有 `close_text`。
+连接关闭记为 `ws_close`：`reason` 为 `closed_` 加关闭代码，没有收到关闭帧的为 `closed_abnormal`；对方附有说明的另存 `close_text`，只照录，不据此判断。1008 的含义与判别见 [协议冻结](kalshi-protocol.md) 第 4.3 节。早于此规则的录制没有 `close_text`。
 
 全市场的生命周期消息不能按市场过滤，每份副本只用一条专门的连接收一份，标识为 `lifecycle#a`、`lifecycle#b`，不再由每条盘口连接各收一整份。原帧照录，仍是 `ws_frame`；该连接的打开、关闭与事件记为 `feed_open`、`feed_close`、`feed_event`，不算一路盘口。其中某个市场已有结论的消息转记到录它的每一路，见 [数据契约](data-contracts.md) 第 10 节。它断开、被拒或停采时只提示并重试，盘口不受影响；其间的消息会缺，`copies` 大于 1 时由另一份补上。
 

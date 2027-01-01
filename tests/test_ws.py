@@ -582,7 +582,10 @@ def test_g1_06_one_market_without_snapshot_does_not_break_the_other(tmp_path):
     assert len(events) == 1 and events[0]["markets"] == [M2] and reasons(rows) == ["closed_1000"]
 
 
-@pytest.mark.parametrize(("close", "kept"), [(None, ("closed_abnormal", None)), ((1000, ""), ("closed_1000", None)), ((1008, "delivery exceeded 15 seconds"), ("closed_1008", "delivery exceeded 15 seconds"))], ids=["没有关闭帧", "没有说明", "有说明"])
+SLOW = "WebSocket server delivery exceeded 15 seconds"
+
+
+@pytest.mark.parametrize(("close", "kept"), [(None, ("closed_abnormal", None)), ((1000, ""), ("closed_1000", None)), ((1008, SLOW), ("closed_1008", SLOW)), ((1008, "policy"), ("closed_1008", "policy")), ((1008, ""), ("closed_1008", None))], ids=["没有关闭帧", "没有说明", "写入受阻", "同码其他原因", "同码没有说明"])
 def test_the_reason_given_by_the_server_is_kept(tmp_path, close, kept):
     def leave(ws, cid):
         ws.closer = asyncio.ensure_future(ws.close(*close)) if close else ws.transport.abort()
