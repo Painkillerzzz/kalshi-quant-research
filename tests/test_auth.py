@@ -1428,6 +1428,47 @@ def test_command_line_checks_then_records_until_terminated(tmp_path, keys, capsy
     assert not list((tmp_path / "out" / "open").iterdir()) and sorted(opened(tmp_path / "out")) == ["SYNB-1#a", "SYNB-1#b"]
 
 
+def test_g1_disc_127_02_one_data_directory_has_one_recorder(tmp_path, keys):
+    """同一数据目录再起一个录制进程：拿不到目录锁即非零退出，不订阅、不写入，先起的照常。强杀之后锁随进程释放，无须清理即可接管。"""
+    ex, config, out = Exchange(), tmp_path / "live.json", tmp_path / "out"
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    config.write_text(json.dumps(CONFIG))
+    started = []
+
+    async def go():
+        async with ex.serving() as port:
+
+            def launch():
+                args = ["--environment", "synthetic", "--loopback-port", str(port), "--config", str(config), "--key-dir", str(d), "--data-dir", str(out)]
+                started.append(subprocess.Popen([sys.executable, "-B", "-m", "kqr.ingest.live", *args], env={**os.environ, "PYTHONPATH": str(HERE.parent / "src")}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                return started[-1]
+
+            first = launch()
+            await until(lambda: ex.subscribed() == 2, 15)
+            for _ in range(2):
+                second = launch()
+                shown, err = await asyncio.to_thread(second.communicate, None, 15)
+                assert second.returncode == 1 and "录制中止：StoreFailed" in err and "开始录制" not in shown
+            assert first.poll() is None and ex.subscribed() == 2 and len(ex.shakes) == 2
+            first.kill()
+            await asyncio.to_thread(first.communicate, None, 15)
+            third = launch()
+            await until(lambda: ex.subscribed() == 4, 15)
+            third.send_signal(signal.SIGTERM)
+            await asyncio.to_thread(third.communicate, None, 15)
+            assert third.returncode == 0
+
+    d = keys()
+    try:
+        asyncio.run(go())
+    finally:
+        for x in started:
+            x.kill()
+            x.wait()
+    rows = list(SegmentReader(out).records())
+    assert len([r for r in rows if r["kind"] == "ws_open"]) == 4 and len({r["connection_instance_id"] for r in rows if r["kind"] == "ws_open"}) == 4
+
+
 # ---- 落盘 ----
 
 
