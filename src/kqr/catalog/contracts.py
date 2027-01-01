@@ -147,7 +147,7 @@ class ContractTable:
     def roster_as_of(self, environment: str, series: str, decision_time_ns: int, *, max_listing_age_ns: int | None) -> CatalogRoster:
         """只用当时已收到的现行目录页、帧与事件记录。历史目录只列已结算的市场，不在此列。"""
         t, out = decision_time_ns, []
-        listed, whole, tried = self._sightings.listing(environment, series, t, max_listing_age_ns)
+        listed, whole, tried, failure, blurred = self._sightings.listing(environment, series, t, max_listing_age_ns)
         for ticker, at, ref, doubt in self._sightings.members(environment, series, t):
             if doubt:
                 out.append(CatalogMember(ticker, None, None, at, ref, "unsupported", doubt))
@@ -156,11 +156,16 @@ class ContractTable:
             event, close = self._table.as_of((environment, "member", ticker), t, max_age_ns=None).value or (None, None)
             out.append(CatalogMember(ticker, event, close, at, ref, a.reason, a.detail, a.related_evidence))
         floor, refs, tickers = whole or (None, (), frozenset())
-        missing = tuple(m.ticker for m in out if whole and m.first_seen_ns < listed.age_from_ns and (m.close_time_ns or 0) >= max(t, floor or 0) and m.ticker not in tickers)
+        absent = [m for m in out if whole and m.first_seen_ns < listed.age_from_ns and m.ticker not in tickers and not self._sightings.over(environment, m.ticker, t)]
+        missing = tuple(m.ticker for m in absent if m.close_time_ns is not None and m.close_time_ns >= t)
+        unresolved = tuple(m.ticker for m in absent if m.close_time_ns is None)
         named = {m.event_ticker for m in out}
-        reason = listed.reason or ("conflict" if missing else None)
-        detail = {"not_yet_available": "listing_incomplete" if tried else "never_listed", "conflict": "missing_known_markets"}.get(reason)
-        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, len(refs), missing, refs)
+        reason, detail = listed.reason, ("listing_incomplete" if tried else "never_listed") if listed.reason == "not_yet_available" else None
+        if reason is None and absent and (missing or unresolved):
+            reason, detail = "conflict", "missing_known_markets" if missing else "unresolved_known_markets"
+        elif reason is None and blurred:
+            reason, detail = "unsupported", "unreadable_nested_markets"
+        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in named), reason is None, reason, detail, listed.age_from_ns, floor, len(refs), missing, unresolved, failure, refs)
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""
@@ -191,8 +196,13 @@ class ContractTable:
         elif rec["path"] == "/events":
             self._belong(rec, _loads(rec["raw"]).get("events"))
         elif rec["path"] in ("/markets", "/historical/markets"):
-            rows, body = market_rows(rec["raw"])
             asked, live = rec["params"].get("series_ticker"), rec["path"] == "/markets"
+            try:
+                rows, body = market_rows(rec["raw"])
+            except PageError:
+                if live:
+                    self._sightings.unreadable(rec)
+                raise
             if live:
                 self._sightings.page(rec, [r["ticker"] for r in rows], body.get("cursor"))
             for row in rows:
@@ -229,6 +239,7 @@ class ContractTable:
         changed = set()
         for row in rows:
             self._sightings.event(rec, row["series_ticker"], row["event_ticker"])
+            self._nested(rec, row)
             said = self._belongs.setdefault((rec["environment"], row["event_ticker"]), {}).setdefault(row["series_ticker"], {})
             if frame not in said:
                 if not said or frame is None:
@@ -236,6 +247,26 @@ class ContractTable:
                 said[frame] = rec["raw_ref"]
         if changed:
             self._refresh(rec, lambda row, s: row.get("event_ticker") in changed)
+
+    def _nested(self, rec: dict, event: dict) -> None:
+        """事件内嵌的市场只作为成员线索，不产生定义，也不证明目录走完。"""
+        rows, env = event.get("markets"), rec["environment"]
+        if rows is None:
+            return
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("ticker"), str) and r["ticker"] for r in rows):
+            return self._sightings.blurred(rec, event["series_ticker"])
+        for row in rows:
+            doubt = None if row.get("event_ticker") in (None, event["event_ticker"]) else "event_mismatch"
+            self._sightings.market(rec, event["series_ticker"], row["ticker"], doubt)
+            if doubt is None and (env, row["ticker"]) not in self._markets:
+                self._tell(rec, row["ticker"], event["event_ticker"], _value("close_time", row.get("close_time"))[0], rec["received_at_ns"])
+
+    def _tell(self, rec: dict, ticker: str, event, close: int | None, seen_ns: int) -> None:
+        """记下当时所知的事件与收盘时刻，不论合约是否可用。"""
+        env, said = rec["environment"], (event if isinstance(event, str) and event else None, close)
+        if self._told.get((env, ticker)) != said:
+            self._told[env, ticker] = said
+            self._facts.append(Fact((env, "member", ticker), _order(rec), said, rec["raw_ref"], rec["received_at_ns"], "V1", seen_ns))
 
     def _forge(self, rec: dict, frame: tuple, event: str, first_ref: str) -> None:
         """同一帧键内容不同，双方都不能证明事件所属。该帧作废，此后须有目录页；其他出处所称的矛盾照旧。"""
@@ -306,6 +337,7 @@ class ContractTable:
             sha, first_ref, first_kind, first_name, first_sent, source = first
             source.add(rec["raw_sha256"], claim)
             if sha != rec["raw_sha256"]:
+                self._sightings.voided(rec, key)
                 for k, n in sorted({(first_kind, first_name), (kind, name)} - {(first_kind, None), (kind, None)}):
                     if k == "event_lifecycle":
                         self._forge(rec, key, n, first_ref)
@@ -319,6 +351,8 @@ class ContractTable:
             raise _Unreadable("unreadable_frame")
         if kind == "event_lifecycle":
             return self._belong(rec, [body], key)
+        if body.get("event_type") in ("determined", "settled"):
+            self._sightings.ended(rec, name, key)
         m = self._markets.get((env, name))
         if patch is not None:
             self._sources.setdefault((env, name), {})[key] = source
@@ -347,11 +381,7 @@ class ContractTable:
     def _emit(self, rec: dict, env: str, ticker: str, m: _Market) -> None:
         now, d = rec["received_at_ns"], self._disputes.get((env, ticker))
         row = m.current
-        event = row.get("event_ticker")
-        said = (event if isinstance(event, str) and event else None, None if d else _value("close_time", row.get("close_time"))[0])
-        if self._told.get((env, ticker)) != said:
-            self._told[env, ticker] = said
-            self._facts.append(Fact((env, "member", ticker), _order(rec), said, rec["raw_ref"], now, "V1", m.seen_ns))
+        self._tell(rec, ticker, row.get("event_ticker"), None if d else _value("close_time", row.get("close_time"))[0], m.seen_ns)
         if d:
             self._facts.append(Fact((env, "contract", ticker), _order(rec), d.seen, d.evidence_id, now, "V1", m.seen_ns))
             return
