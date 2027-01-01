@@ -8,7 +8,8 @@
 
 ```text
 core ← models.interface ← modules ← 具体模块与组合
-ledger.types、replay.api ─┘
+ledger.types、replay.api ─┤
+data.types ───────────────┘
 ```
 
 `kqr.modules` 只用上面几处的类型。它不导入采集、撮合、订单管理、账本写入、标签、评估、供应商包或张量库，由测试核对。各模型与数据模块也不依赖它，由适配器连接，所以删掉本包不影响任何既有功能。
@@ -18,6 +19,7 @@ ledger.types、replay.api ─┘
 | 端口类型 | 内容 | 不能当作 |
 |---|---|---|
 | `features` | 概率模型接口的请求：决策时可见的特征与条款 | |
+| `slice` | 一份决策切片：全部取值与序列，连同样本全集的一行与特征清单。请求由它得出 | `features`。须经 `slice_request` 转换 |
 | `distribution` | 各结算状态的概率，可选区间 | 类别票 |
 | `choice` | 一个类别与得票 | 概率。没有概率字段，不能评分 |
 | `quantity` | 有名称、单位的数值与分位数，例如最高温、风险估计 | |
@@ -25,7 +27,13 @@ ledger.types、replay.api ─┘
 | `target` | 希望持有的净仓位 | 订单。没有限价与期限 |
 | `intents` | 下单与撤单意图 | 成交。仍须经账户、风控与撮合 |
 
-没有隐式转换。要把概率变成票，须接一个声明了 `distribution → choice` 的模块，由它写明并列时怎么办。过滤模块输出与输入同类型的结果，或弃权。新的种类（例如序列切片）在 `KINDS` 里增加，并写出它与样本的核对。
+没有隐式转换。要把概率变成票，须接一个声明了 `distribution → choice` 的模块，由它写明并列时怎么办。过滤模块输出与输入同类型的结果，或弃权。新的种类在 `KINDS` 里增加，并写出它与样本的核对。
+
+`slice` 的约束：
+
+- 切片须含清单的全部列并与登记相符，请求由切片、全集的一行与清单当场得出，所以请求摘要绑定全部取值与序列内容，调用方不能另给。
+- 样本键须与 `Subject.sample_id` 相同。
+- 清单登记的来源一律计入信封，宿主少写也不会漏过外发许可。合约条款的来源不在特征清单内，由宿主写明。
 
 ## 3. 样本与状态表
 
@@ -111,10 +119,13 @@ ledger.types、replay.api ─┘
 | 旧接口 | 方式 | 保证 |
 |---|---|---|
 | `ProbabilityModel` | `ModelModule` | 模型不改。答案先通过原有的 `check`，再归并到状态表 |
+| `kqr.learn` 的推理入口 `Predictor` | `PredictorModule` | 模型直接读切片里的序列。预测记录按切片、请求与清单核对，并与应答一致；模型卡含权重摘要，构造之后换了权重即报错。本包只按形状使用它，不导入训练包与张量库 |
 | 评估入口的 `Prediction`、`Abstention` | `prediction_of` | 只接受 `distribution`；票与数值报错。信封须恰好依据被评估的那一个请求，绑定所给的模型卡，探索标记须一致，弃权与失败也一样。分层与质量标记原样带回 |
 | `Strategy` | `StrategyModule` | 收到同样的时钟、可见状态、账户视图与参数，决定相同。参数深度冻结，配置改变即拒绝运行 |
 | `Decision` | `decision_of` | 只接受 `intents`，且须是这个样本、这一时刻与宿主指定的委托环境，该委托环境还须是这种行情环境允许的。失败成为放弃，原因为 `module_状态:原因` |
 | `ModelTrainer` | 不适配 | 训练仍走原入口 |
+
+训练与预测的隔离依靠两个前提：训练一侧保证拟合只用训练段，且训练样本的决策都早于信息截止；模块一侧把截止写进声明，晚于决策即拒绝。两者合起来，被预测的样本不可能参与过拟合。模型实际训练完的时刻晚于所给的冻结时刻，构造时即拒绝；事后才训练完的模型重放历史只能用于探索。
 
 ## 10. 现成的模块与入口
 
@@ -123,8 +134,9 @@ ledger.types、replay.api ─┘
 | `voting.py` | `max_voting`、`mean_probability`、`top_choice`。最低有效数建议用 `quorum(n)`：严格多数且至少两人 |
 | `trading.py` | `margin_filter`、`edge_target`、`target_intents`，从概率到意图的最小接线示例。成本取自参数，没有按费率表计算 |
 | `sealed.py` | 大模型的离线替身，只回放写定的作答；缺记录即停下，不改为在线 |
-| `entry.py` | `GraphStrategy` 接回放入口，`replay_graph` 另核对计算时限；`GraphModel` 把输出概率的图交给既有评估入口 |
-| `record.py` | 写出配置、封存输入与逐节点记录；`verify` 只凭记录重新执行，由结果重新生成各文件与清单，逐行核对。重放从空状态与空缓存开始，所以用到跨运行缓存的结果、没有从头写全的有状态执行，写出时即拒绝。它证明记录内部一致，不证明记录没有被整体重写 |
+| `entry.py` | `GraphStrategy` 接回放入口，`replay_graph` 另核对计算时限；`GraphModel` 把输出概率的图交给既有评估入口，输入为切片的图另给 `slices`，按请求取回切片 |
+| `adapters.py` 的 `SliceRequest` | `slice → features`。读序列的模型与只读请求的模型共用一份切片，整图只依据一个请求，因此仍可评估 |
+| `record.py` | 写出配置、封存输入与逐节点记录；`verify` 只凭记录重新执行，由结果重新生成各文件与清单，逐行核对。重放从空状态与空缓存开始，所以用到跨运行缓存的结果、没有从头写全的有状态执行，或把不同会话的执行拼在一起的，写出时即拒绝。它证明记录内部一致，不证明记录没有被整体重写 |
 
 示例配置在 [`research/examples/modules`](../research/examples/modules)，每个文件是一组图，末项为顶层：
 
@@ -140,7 +152,8 @@ python tools/modules_demo.py --graphs research/examples/modules/blend.json --out
 |---|---|
 | 既有统计模型（BTC 随机游走、市场中价）、标准库实现的小型表格模型与循环网络 | 实际运行并有测试 |
 | 大模型 | 只运行过离线替身。真实供应商未接入、未测试 |
-| 直接读取序列切片的模型、PyTorch、LightGBM、XGBoost、scikit-learn、GPU | 本包尚无适配器，未测试。循环网络目前读的是逐项列出的滞后特征 |
+| 直接读取序列切片的模型 | 有端口与适配器，用标准库的小模型测试。PyTorch 经 `kqr.learn` 接入，该包合入前没有纳入本仓库的测试 |
+| LightGBM、XGBoost、scikit-learn、GPU | 未测试 |
 
 ## 11. 写一个模块
 

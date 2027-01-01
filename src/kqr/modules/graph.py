@@ -17,7 +17,7 @@ from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.strict import strict
 from kqr.models.interface import PredictionRequest
-from kqr.modules.types import ACCOUNT, CAPABILITIES, KINDS, MODES, ORDERS, UNTRACED, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze
+from kqr.modules.types import ACCOUNT, CAPABILITIES, KINDS, MODES, ORDERS, UNTRACED, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze, request_of
 
 MAX_NODES = 256  # 展开后的节点上限，防止嵌套成指数增长
 INPUT = "input:"
@@ -404,8 +404,8 @@ def _identity(name: str, e: Envelope) -> str:
     """外部输入的来源身份。取得时刻、用量与各处的排列次序都不算；没有有效结果的不会被计入，各自独立。"""
     if not e.ok:
         return name
-    if isinstance(e.payload, PredictionRequest):
-        return digest(_ordered(e.payload))
+    if (request := request_of(e.payload)) is not None:
+        return digest(_ordered(request))
     return digest([e.module_id, e.module_version, e.config_sha256, e.subject_sha256, _ordered(e.payload), e.evidence_ids, e.sources, e.requests])
 
 

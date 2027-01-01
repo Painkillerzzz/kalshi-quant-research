@@ -24,10 +24,12 @@ def _replayable(plan: Plan, outcomes: Sequence[Outcome]) -> None:
     """重放从空状态与空缓存开始，依赖两者之外内容的结果无法单凭记录重现，不写成记录。"""
     _need(not any(row["shared_from"] == CACHED for o in outcomes for row in o.trace), "有结果来自跨运行的缓存，本记录格式不支持；须不带缓存重新执行")
     if any(n.spec.state_version for n in plan.nodes):
-        seen: dict[str, int] = {}
+        seen: dict[str, tuple[int, str | None]] = {}
         for o in outcomes:
-            _need(o.order == seen.setdefault(o.run.run_id, 0), "有状态的图须从头依次写出每一次执行，不得缺少，也不得从检查点开始")
-            seen[o.run.run_id] += 1
+            count, previous = seen.get(o.run.run_id, (0, None))
+            _need(o.order == count, "有状态的图须从头依次写出每一次执行，不得缺少，也不得从检查点开始")
+            _need(o.previous == previous, "状态不是由记录里的前一次执行留下的，不同会话的执行不能拼在一起")
+            seen[o.run.run_id] = count + 1, o.sha256
 
 
 def _texts(plan: Plan, outcomes: Sequence[Outcome]) -> dict[str, str]:

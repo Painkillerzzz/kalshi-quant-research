@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Protocol
 
+from kqr.data.types import PredictionRow, Slice
 from kqr.models.interface import Abstention, ModelCard, Prediction, PredictionRequest, ProbabilityModel, State
 from kqr.modules.graph import Plan
 from kqr.modules.types import ABSTAINED, Context, Distribution, Envelope, Frozen, Intents, ModuleSpec, Port, Received, Result, Subject, _need, check_payload, digest
@@ -31,12 +33,73 @@ class ModelModule:
     def run(self, inputs: Mapping[str, tuple[Received, ...]], ctx: Context) -> Result:
         request = inputs["request"][0].envelope.payload
         answer = self._model.predict(request)
-        answer.check(request)
-        _need(self._model.card == self._card and (isinstance(answer, Abstention) or answer.card == self._card), "模型卡与声明时不同")
-        if isinstance(answer, Abstention):
-            return Result.abstain(answer.reason, evidence_ids=answer.evidence_ids)
-        p = Distribution(ctx.subject.table_sha256, _by_payout(answer.states, ctx.subject), answer.intervals, answer.interval_level)
-        return Result.ok(p, evidence_ids=answer.evidence_ids, strata=answer.strata, quality_flags=answer.quality_flags)
+        _need(self._model.card == self._card, "模型卡与声明时不同")
+        return _result(answer, request, self._card, ctx)
+
+
+def _result(answer: Prediction | Abstention, request: PredictionRequest, card: ModelCard, ctx: Context) -> Result:
+    """既有接口的应答 → 模块结果。应答须由这个请求、这张模型卡得出。"""
+    answer.check(request)
+    if isinstance(answer, Abstention):
+        return Result.abstain(answer.reason, evidence_ids=answer.evidence_ids)
+    _need(answer.card == card, "模型卡与声明时不同")
+    p = Distribution(ctx.subject.table_sha256, _by_payout(answer.states, ctx.subject), answer.intervals, answer.interval_level)
+    return Result.ok(p, evidence_ids=answer.evidence_ids, strata=answer.strata, quality_flags=answer.quality_flags)
+
+
+class Trained(Protocol):
+    """训练产物中本模块用到的部分。"""
+
+    ready_at_ns: int  # 实际训练完的时刻
+
+    def card(self) -> ModelCard: ...
+
+
+class SlicePredictor(Protocol):
+    """kqr.learn 的推理入口：一组切片进，逐样本给出（预测记录, 共用接口的应答）。这里只按形状使用，不导入训练包与张量库。"""
+
+    model: Trained
+
+    def __call__(self, slices: Sequence[Slice], *, mode: str = "offline") -> Sequence[tuple[PredictionRow, Prediction | Abstention]]: ...
+
+
+class PredictorModule:
+    """推理入口 → 模块，直接读切片里的序列。表格与深度模型相同。
+
+    训练样本的决策都早于信息截止，这由训练一侧的拟合隔离保证；截止写进声明，晚于决策即拒绝，所以被预测的样本不可能参与过拟合。
+    预测记录只用来核对是否由这份切片得出，不在这里写入；其中的生成时刻是系统时间，不进入结果，重放因此逐字节相同。
+    """
+
+    def __init__(self, predictor: SlicePredictor, params: Mapping[str, str] | None = None, *, frozen: Frozen | None = None):
+        card = predictor.model.card()
+        _need(frozen is None or predictor.model.ready_at_ns <= frozen.at_ns, "冻结早于模型实际训练完成的时刻")
+        self._predictor, self._card = predictor, card
+        self.spec = ModuleSpec(
+            card.model_id, card.model_version, params or {}, (Port("slice", "slice"),), "distribution",
+            fit_time_ns=card.fit_time_ns, frozen=frozen, exploratory=card.exploratory, card_sha256=digest(card),
+        )  # fmt: skip
+
+    def run(self, inputs: Mapping[str, tuple[Received, ...]], ctx: Context) -> Result:
+        given = inputs["slice"][0].envelope.payload
+        [(row, answer)] = self._predictor((given.piece,), mode=ctx.mode)
+        _need(self._predictor.model.card() == self._card, "模型卡与声明时不同")
+        row.check(given.piece, given.row, given.request, given.features)
+        mine = (row.mode, row.model_id, row.model_version, row.train_cutoff_ns)
+        _need(mine == (ctx.mode, self._card.model_id, self._card.model_version, self._card.fit_time_ns), "预测记录的方式或模型与声明不同")
+        said = (answer.reason, ()) if isinstance(answer, Abstention) else (None, answer.states)
+        _need((row.abstained, row.states) == said, "预测记录与应答不一致")
+        return _result(answer, given.request, self._card, ctx)
+
+
+class SliceRequest:
+    """切片 → 请求，让只读请求的模型与读序列的模型共用一份切片。两者依据同一个请求，组合因此仍可评估。"""
+
+    def __init__(self, params: Mapping[str, str]):
+        _need(not params, "没有参数")
+        self.spec = ModuleSpec("slice_request", "1", params, (Port("slice", "slice"),), "features")
+
+    def run(self, inputs: Mapping[str, tuple[Received, ...]], ctx: Context) -> Result:
+        return Result.ok(inputs["slice"][0].envelope.payload.request)
 
 
 def _by_payout(states: tuple[State, ...], subject: Subject) -> dict[str, float]:

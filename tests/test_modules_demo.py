@@ -172,6 +172,19 @@ def test_有状态的图须从头完整写出(tmp_path):
     assert not (tmp_path / "bad").exists()
 
 
+def test_不同会话的执行不能拼成一条状态链(tmp_path):
+    """次序连续还不够：两个会话可以用同一个运行标识，第二步的状态却来自另一个第一步。"""
+    plan = compile_graph(graph(probe()), counting())
+    a, b = Session(plan, "run"), Session(plan, "run")
+    first, second = [a.execute(at(0)), a.execute(at(1000))], [b.execute(replace(at(0), seed=2)), b.execute(at(1000))]
+    for bad in ([first[0], second[1]], [second[0], first[1]]):
+        with pytest.raises(ValueError, match="前一次"):
+            record.write(tmp_path / "bad", plan, bad)
+    assert not (tmp_path / "bad").exists()
+    record.write(tmp_path / "ok", plan, first)
+    assert len(record.verify(tmp_path / "ok", counting())) == 2
+
+
 def rewrite(path, name, change):
     """改动一个文件，并同步它在清单中的摘要。"""
     manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))

@@ -22,6 +22,7 @@ from typing import Protocol
 
 from kqr.core.canonical import sha256
 from kqr.core.strict import strict
+from kqr.data.types import FeatureSet, Slice, UniverseRow
 from kqr.ledger.types import CancelRequested, Intent
 from kqr.models.interface import TOLERANCE, PredictionRequest
 from kqr.replay.api import ENVIRONMENTS, Clock, VisibleState
@@ -275,8 +276,35 @@ class Intents:
         _need(_unique((type(i).__name__, i.intent_id) for i in self.items), "意图重复")
 
 
+@dataclass(frozen=True)
+@strict
+class SliceInput:
+    """一份决策切片，供直接读序列的模型使用。请求由它得出，不由调用方另给，所以请求摘要绑定全部取值与序列内容。
+
+    row 取自样本全集，与切片、清单一起随载荷保存，任何一处都可以重新得出请求。切片须含清单的全部列。
+    """
+
+    piece: Slice
+    row: UniverseRow
+    features: FeatureSet
+    event_ticker: str | None = None  # 样本含多个事件时点名其一
+
+    def __post_init__(self):
+        self.features.check(self.piece)
+        _ = self.request
+
+    @cached_property
+    def request(self) -> PredictionRequest:
+        return self.piece.request(self.row, self.features, event_ticker=self.event_ticker)
+
+    @property
+    def exploratory(self) -> bool:
+        return self.piece.exploratory
+
+
 KINDS = {
     "features": PredictionRequest,  # 决策时可见的特征与合约条款
+    "slice": SliceInput,  # 同上，另含序列本身
     "distribution": Distribution,
     "choice": Choice,
     "quantity": Quantity,
@@ -284,7 +312,12 @@ KINDS = {
     "target": Target,
     "intents": Intents,
 }
-Payload = PredictionRequest | Distribution | Choice | Quantity | Scenarios | Target | Intents
+Payload = PredictionRequest | SliceInput | Distribution | Choice | Quantity | Scenarios | Target | Intents
+
+
+def request_of(payload: Payload | None) -> PredictionRequest | None:
+    """载荷所含的请求。切片的请求由它自己得出。"""
+    return payload.request if isinstance(payload, SliceInput) else payload if isinstance(payload, PredictionRequest) else None
 
 
 LOCAL = ("replay", "paper")  # 意图可以进入的委托环境，没有任何真实环境
@@ -298,8 +331,9 @@ def check_payload(kind: str, payload: Payload, subject: Subject, *, orders: str 
     撤单只写委托标识，它是哪个市场的委托由账户核对。
     """
     _need(type(payload) is KINDS[kind], f"应为 {kind}，实为 {type(payload).__name__}")
-    if isinstance(payload, PredictionRequest):
-        mine = (payload.environment, payload.event_ticker, payload.decision_time_ns, rules_of(payload))
+    if (request := request_of(payload)) is not None:
+        _need(not isinstance(payload, SliceInput) or payload.piece.sample.sample_id == subject.sample_id, "切片不属于这个样本")
+        mine = (request.environment, request.event_ticker, request.decision_time_ns, rules_of(request))
         _need(mine == (subject.environment, subject.event_ticker, subject.decision_time_ns, subject.rules_sha256), "请求与样本的环境、事件、时刻或规则版本不符")
     elif isinstance(payload, (Distribution, Choice)):
         _need(bool(subject.states) and payload.table_sha256 == subject.table_sha256, "状态表与样本不符")
@@ -493,11 +527,13 @@ class Envelope:
 
     def __post_init__(self):
         freeze(self, "strata")
+        if isinstance(self.payload, SliceInput):  # 登记的来源一律计入，不会因宿主少写而漏过外发许可
+            object.__setattr__(self, "sources", (*self.sources, *self.payload.features.sources))
         for name in ("evidence_ids", "sources", "requests"):  # 都是集合，不计次序与重复
             object.__setattr__(self, name, tuple(sorted(set(getattr(self, name)))))
-        if isinstance(self.payload, PredictionRequest):
-            _need(self.payload.digest() in self.requests, "信封没有绑定它所含的请求")
-            _need(self.exploratory or not self.payload.exploratory, "请求只能用于探索，信封却没有标明")
+        if (request := request_of(self.payload)) is not None:
+            _need(request.digest() in self.requests, "信封没有绑定它所含的请求")
+            _need(self.exploratory or not request.exploratory, "请求只能用于探索，信封却没有标明")
         _need(self.status in STATUSES, f"未知的状态 {self.status}")
         _need((self.payload is not None) == (self.status == OK) == (self.reason is None) and self.reason != "", "须恰有载荷与原因之一")
         _need(self.started_at_ns <= self.finished_at_ns <= self.available_at_ns, "开始、完成、可用时刻须依次不减")
@@ -519,10 +555,9 @@ class Envelope:
         requests 只在载荷是由某个请求算出的结果时填写；载荷本身是请求时自动绑定。
         """
         _need(available_at_ns <= subject.decision_time_ns, "外部输入在决策之后才可用")
-        exploratory = exploratory or isinstance(payload, PredictionRequest) and payload.exploratory
-        if isinstance(payload, PredictionRequest):
+        if (request := request_of(payload)) is not None:
             _need(not requests, "请求自动绑定，不得另写")
-            requests = (payload.digest(),)
+            exploratory, requests = exploratory or request.exploratory, (request.digest(),)
         t = available_at_ns
         return cls(producer, "1", "input", digest(payload), subject.sha256, MISSING if payload is None else OK, t, t, t, payload, reason, evidence_ids, sources,
                    exploratory=exploratory, requests=requests)  # fmt: skip
