@@ -22,11 +22,11 @@ class VisibleContracts:
     """策略可见的合约定义，查询实体为（环境, "contract", ticker）。"""
 
     def __init__(self, contracts: ContractQuery):
-        self._contracts = contracts
+        self.contracts = contracts
 
     def as_of(self, entity: Entity, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2"):
         environment, _, ticker = entity
-        return self._contracts.contract_as_of(environment, ticker, decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
+        return self.contracts.contract_as_of(environment, ticker, decision_time_ns, max_age_ns=max_age_ns, min_tier=min_tier)
 
 
 class Edge(StrEnum):
@@ -47,7 +47,7 @@ class _Span:
 
 
 class ExchangeRules:
-    """各市场的规则随时间的变化。`rules` 与 `graded(...)` 交给 SimVenue，`events()` 并入回放事件，三者须出自同一个对象。
+    """各市场的规则随时间的变化。用 `SimVenue.from_contracts` 交给撮合，再由 `replay_from_books` 取出 `events()` 并入回放，三者因此出自同一个对象。
 
     | 情形 | 规则 | 证据等级 |
     |---|---|---|
@@ -58,10 +58,10 @@ class ExchangeRules:
     """
 
     def __init__(self, contracts: ContractTable, environment: str, tickers: Iterable[str], edge: Edge):
-        self.environment, self.edge = environment, Edge(edge)
+        self.contracts, self.environment, self.edge, self.tickers = contracts, environment, Edge(edge), tuple(sorted(set(tickers)))
         self._spans: dict[str, dict[str, list[_Span]]] = {}
         self._between: dict[str, list[tuple[int, int]]] = {}  # 各次变更的半开区间
-        for ticker in sorted(set(tickers)):
+        for ticker in self.tickers:
             history = contracts.history(environment, ticker)
             self._between[ticker] = []
             self._spans[ticker] = {f: self._read([c for c in history if c.field == f], self._between[ticker]) for f in FIELDS}

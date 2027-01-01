@@ -4,12 +4,12 @@ import random
 from dataclasses import asdict, replace
 
 import pytest
-from replay_stubs import StubAccount, StubVenue, buy
+from replay_stubs import StubAccount, StubRules, StubVenue, buy
 from test_book import EVIDENCE, M1, M2, S, Books, faulty, in_order, noisy, restated, store  # noqa: F401
 from test_replay_book_chain import SETTLED, quiet_until, recorded, recorded_for
 from test_replay_chain import ENV, MS, RULES, LedgerAccount, intent
 from test_replay_chain import TICKER as CHAIN_TICKER
-from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog, lifecycle, rules_from, settlement_events
+from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog, lifecycle, settlement_events
 
 from kqr.book.rules import BUILDER_SHA256
 from kqr.book.store import StoreInvalid
@@ -22,7 +22,7 @@ from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, valid_runs, verify_book_events
 from kqr.replay.provenance import require_sample as strict_sample
 from kqr.replay.timeline import book_events
-from kqr.sim.contracts import VisibleContracts
+from kqr.sim.contracts import Edge, ExchangeRules, VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -300,14 +300,63 @@ def test_挂单须在窗口之内终结(store):  # noqa: F811
         require_sample(*r, [M1])
 
 
+STATED = "1970-01-01T00:00:01Z"  # 目录页自称的更新时刻，此后才能证明规则
+
+
 def test_正式撮合与账本经可信入口运行后可收入样本(store):  # noqa: F811
-    books, contracts = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER))), catalog(1500)
+    books, contracts = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER))), catalog(1500, updated_time=STATED)
     config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {"contract": "1" * 64}, "test")
-    account, venue = LedgerAccount(), SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
+    account, venue = LedgerAccount(), SimVenue.from_contracts(ExchangeRules(contracts, ENV, [TICKER], Edge.LATE), lambda *_: Grade.C)
     r, record = replay_from_books(config, books.root, sha(books), [TICKER], 8000 * MS, settlement_events(lifecycle()), {"contract": VisibleContracts(contracts)}, BuyWhenDiscovered(), venue, account)
     account.ledger.audit()
     assert [x["report"]["kind"] for x in r.trace if x["type"] == "report"][-1] == "closed" and venue.record("i1").filled_e2 > 0
     require_sample(r, record, [TICKER])
+
+
+def resting():
+    """规则固定的正式撮合。"""
+    venue = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+    venue.rule_source = StubRules(CHAIN_TICKER)
+    return venue
+
+
+def test_规则与变更事件同出一源才可收入样本(store):  # noqa: F811
+    books, contracts = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER))), catalog(1500, updated_time=STATED)
+    config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {"contract": "1" * 64}, "test")
+
+    def source(edge=Edge.LATE, tickers=(TICKER,), table_=contracts, env=ENV):
+        return ExchangeRules(table_, env, tickers, edge)
+
+    def go(venue, events=(), seen=contracts):
+        return replay_from_books(config, books.root, sha(books), [TICKER], 8000 * MS, [*settlement_events(lifecycle()), *events], {"contract": VisibleContracts(seen)}, BuyWhenDiscovered(), venue, LedgerAccount())
+
+    def bound(s):
+        return SimVenue.from_contracts(s, lambda *_: Grade.C)
+
+    told = {}
+    for edge in Edge:
+        r, record = go(bound(source(edge)))
+        require_sample(r, record, [TICKER])
+        told[edge] = record["rules"]
+        assert (told[edge]["edge"], told[edge]["markets"]) == (edge, [TICKER]) and r.manifest["streams"][f"rules:{TICKER}"]["kinds"] == {"market_rules": 3}
+        assert record["unverified_streams"] == ["life"]
+    assert told[Edge.LATE]["events_sha256"] != told[Edge.EARLY]["events_sha256"]
+
+    for events in (source(Edge.EARLY).events(), [Event("other", 1, Kind.MARKET_RULES, (ENV, TICKER), 1000 * MS, 1, 1000 * MS, Tier.V1, "x")]):  # 晚端撮合配早端事件，或改名混入
+        for venue in (bound(source()), SimVenue(data_environment=ENV, rules=source().rules, grade=lambda *_: Grade.C)):
+            with pytest.raises(Unverified, match="规则变更事件只能由本入口给出"):
+                go(venue, events)
+    with pytest.raises(Unverified, match="不是同一份合约目录"):
+        go(bound(source()), seen=catalog(1500, updated_time=STATED))
+    with pytest.raises(Unverified, match="环境"):
+        go(bound(source(env="replay")))
+
+    loose = go(SimVenue(data_environment=ENV, rules=source().rules, grade=lambda *_: Grade.C))  # 可作诊断，不可收样；事件漏传也在此列
+    assert loose[1]["rules"] is None
+    with pytest.raises(Unverified, match="规则没有可核对的来源"):
+        require_sample(*loose, [TICKER])
+    with pytest.raises(Unverified, match=f"规则来源没有覆盖目标市场：{TICKER}"):
+        require_sample(*go(bound(source(tickers=("other",)))), [TICKER])
 
 
 def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # noqa: F811
@@ -316,7 +365,7 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     order = replace(intent(tif="gtc"), valid_until_ns=4600 * MS)
 
     def go(plan, end):
-        strategy, venue = FixedIntents(plan, config.decision_times()), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+        strategy, venue = FixedIntents(plan, config.decision_times()), resting()
         return replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, LedgerAccount())
 
     cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
@@ -418,7 +467,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/5"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/6"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -622,7 +671,7 @@ def test_账户自行撤单经真实引擎运行后归到原委托且只释放�
 
     def go(seed, jitter, end, halt=2000):
         config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), TiePolicy.ADVERSE_FIRST, seed, {}, {}, "test")
-        venue, account = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), Halting(halt * MS)
+        venue, account = resting(), Halting(halt * MS)
         strategy = FixedIntents({1000 * MS: (order,)}, config.decision_times())
         out = replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, account)
         account.ledger.audit()

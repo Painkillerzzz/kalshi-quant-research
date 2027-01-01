@@ -163,6 +163,8 @@ class SimVenue:
         if not (isinstance(data_environment, str) and data_environment and isinstance(model, FillModel)):
             raise ValueError("缺少数据环境或成交假设")
         self._env, self._rules, self._grade, self._model = data_environment, rules, grade, model
+        self.rule_source = None
+        """规则的来源，只由 from_contracts 写入。回放入口从中取变更事件；为空的运行不得收入正式样本。"""
         self._gtc, self._max_age = gtc, max_snapshot_age_ns
         self.config: Mapping = asdict(model) | {
             "gtc": gtc, "max_snapshot_age_ns": max_snapshot_age_ns, "data_environment": data_environment}
@@ -173,6 +175,13 @@ class SimVenue:
         self._exec_seq: dict[str, int] = {}
         self._now = None
         self._deadlines: list[tuple[int, str]] = []  # 堆；与该市场 due_ns 不符的已失效，遇到再丢弃
+
+    @classmethod
+    def from_contracts(cls, source, grade: Callable[[str, int], Grade], **options) -> "SimVenue":
+        """规则与降级后的等级都取自 source（`kqr.sim.contracts.ExchangeRules`），并记住它，使撮合与变更事件不会各用一份。"""
+        venue = cls(data_environment=source.environment, rules=source.rules, grade=source.graded(grade), **options)
+        venue.rule_source = source
+        return venue
 
     # 查询
 

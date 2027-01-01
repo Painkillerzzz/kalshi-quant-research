@@ -31,6 +31,18 @@ def visible_books(events):
     )
 
 
+class StubRules:
+    """替身撮合不查规则，只声明覆盖哪些市场，没有变更事件。"""
+
+    environment, edge, contracts = ENV, "late", None
+
+    def __init__(self, *tickers):
+        self.tickers = tickers
+
+    def events(self):
+        return []
+
+
 @dataclass
 class StubVenue:
     """买 YES，IOC，不计自身消耗。"""
@@ -38,6 +50,7 @@ class StubVenue:
     books: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)
     config: dict = field(default_factory=dict)
+    rule_source: object = field(default_factory=lambda: StubRules("SYN-M1", "SYN-M2", "SYN-NEVER", "KXSYN-A"))
 
     def _match(self, b, body):
         left, cost = body["count_e2"], 0
