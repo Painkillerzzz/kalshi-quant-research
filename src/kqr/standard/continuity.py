@@ -39,6 +39,8 @@ def whole(x) -> bool:
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
     late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
+    unproven: list = field(default_factory=list)  # 同上：收到了变化，但说不清它何时发生
+    timed_ns: int = 0  # 已收到的变化中最晚的交易所时刻。变化按次序送达，其后的变化不会更早
     delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}；另以 rejected、unverified 计数
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
@@ -387,9 +389,16 @@ class Continuity:
         晚到多少只看本机时钟的原读数，不受为排序而推迟的可见时刻影响；时段的终点则用可见时刻。
         起点不早于本连接打开：更早的变化已含在快照里。时钟回拨期间的读数不可靠，由 quality.Setbacks 整段处理。
         """
-        if self.end_ns is None or not whole(ts_ms):
+        if self.end_ns is None:
             return None
-        ms = -(-arrival(rec) // 10**6) - ts_ms
+        ms = -(-arrival(rec) // 10**6) - ts_ms if whole(ts_ms) else None
+        if ms is None or self.conflated or ms < -LATE_MS:
+            # 说不清何时发生：没有时刻，聚合模式只给最后一次变化的时刻，或时刻远在收到之后。最早可能紧接在上一次变化之后，这样算仍不超过门槛的才算及时
+            since = max(m.timed_ns, self.opened_ns)
+            if arrival(rec) - since > LATE_MS * 10**6:
+                join_span(m.unproven, since, rec["received_at_ns"], rec["raw_ref"])
+            return ms
+        m.timed_ns = max(m.timed_ns, ts_ms * 10**6)
         if ms > LATE_MS and (start := max(ts_ms * 10**6, self.opened_ns)) < rec["received_at_ns"]:
             join_span(m.late, start, rec["received_at_ns"], rec["raw_ref"])
         return ms

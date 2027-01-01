@@ -1182,6 +1182,39 @@ def test_g1_write_03_a_clock_set_back_is_refused_by_both(store):
     assert times == sorted(set(times))
 
 
+def test_g1_write_14_certificates_need_a_known_time(store):
+    """20 秒收到没有时刻的变化：上一次变化之后都不能证明及时，认证与报告一致；另一路能证明的用另一路。策略当时照常看到。"""
+    def lane(t, conn, sub, **x):
+        t.open(0, conn, markets=(M1,), sub=sub)
+        t.snap(0, 1, conn=conn)
+        t.delta(12, 2, conn=conn)
+        t.delta(20, 3, conn=conn, **x)
+        t.delta(30, 4, conn=conn)
+        return t
+
+    rows = in_order(lane(Books(), "c1", "a", ts_ms=None))
+    s = store(None, rows=rows)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "received_untimed")
+    assert s.certified_as_of(M1, 11 * S).ok and s.certified_as_of(M1, 20 * S + TIES).ok and ask(s, 15).ok
+    assert states(reported(rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S) == [(0, "valid", None), (12_000, "gap", "received_untimed"), (20_000, "valid", None)]
+    both = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b")
+    assert store(None, rows=in_order(both)).certified_as_of(M1, 15 * S).value.lane[0] == "b"
+    neither = lane(lane(Books(), "c1", "a", ts_ms=None), "c2", "b", ts_ms=None)
+    assert not store(None, rows=in_order(neither)).certified_as_of(M1, 15 * S).ok
+
+
+def test_g1_write_13_an_alarm_reveals_a_setback_to_both(store):
+    t = Books().open(0, markets=(M1,))
+    t.snap(0, 1)
+    t.delta(10, 2)
+    note(t, 20, "receive_stalled", lasted_ms=2000)
+    t.delta(17, 3, ts_ms=13_000)
+    t.delta(30, 4)
+    s = store(t)
+    assert why(s.certified_as_of(M1, 15 * S)) == ("invalid_book", "clock_went_back")
+    assert states(reported(t.rows, 30)[M1]["intervals"]) == states(r for r in s.table("certified_intervals") if r["start_ns"] < 30 * S)
+
+
 def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
     """随机的两路记录：任一时刻报告认为有效，当且仅当有一路的认证有效。"""
     rng = random.Random(7)
@@ -1205,7 +1238,7 @@ def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
                     note(t, at, "receive_stalled", lasted_ms=rng.choice((3000, 7000)))
                 else:
                     seq += 2 if kind < 0.27 else 1
-                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 5, 7))) * 1000))
+                    t.delta(at, seq, conn=conn, ts_ms=int((at - rng.choice((0.1, 0.1, 4, 5, 7))) * 1000) if rng.random() < 0.9 else None)
                     if kind < 0.27:
                         seq += 1
                         t.snap(at + 0.2, seq, conn=conn)
@@ -1218,4 +1251,4 @@ def test_g1_write_03_certificates_match_the_report_on_random_faults(store):
                     own = {r["state"] for r in certified if r["start_ns"] <= at < r["end_ns"]}
                     assert (x["state"] == "valid") == ("valid" in own), (at, x, own)
                     seen[x["cause"]] += 1
-    assert {"received_late", "receive_paused", "receive_stalled", None} <= set(seen)
+    assert {"received_late", "receive_paused", "receive_stalled", "received_untimed", None} <= set(seen)

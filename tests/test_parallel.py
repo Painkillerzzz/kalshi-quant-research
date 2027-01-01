@@ -37,7 +37,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         put("ws_open", conn, book_command_id=1, subscription={"market_tickers": markets, "use_yes_price": rng.random() < 0.5}, **identity)
         if lane in live:
             old.append(live[lane])
-        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": []}
+        live[lane] = {"conn": conn, "markets": markets, "seq": 0, "sent": [], "timed": rng.random() < 0.8}
         put("ws_frame", conn, raw=json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
         for m in markets:
             book(live[lane], m)
@@ -61,7 +61,7 @@ def tape(rng: random.Random, n: int) -> list[dict]:
         m = rng.choice(c["markets"])
         if x < 0.55:
             c["seq"] += 1
-            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes", "ts_ms": at // 10**6 - rng.choice([0, 0, 40, 900, 6000, 20_000])}})
+            frame(c, {"type": "orderbook_delta", "sid": 1, "seq": c["seq"], "msg": {"market_ticker": m, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes", "ts_ms": at // 10**6 - rng.choice([0, 0, 40, 900, 6000, 20_000]) if c["timed"] and rng.random() < 0.9 else None}})
         elif x < 0.62:
             frame(c, {"type": "trade", "sid": 2, "seq": i + 1, "msg": {"trade_id": f"t{rng.randrange(40)}", "market_ticker": m, "yes_price_dollars": "0.5000", "count_fp": f"{rng.randrange(1, 3)}.00", "taker_outcome_side": "yes", "ts_ms": 1}})
         elif x < 0.70:
@@ -157,7 +157,7 @@ def test_two_passes_equal_the_single_process_functions(tmp_path, pools, seed):
 
 def test_the_generated_tapes_reach_every_difficult_case():
     """对照只有在两边都真的遇到难处时才有意义。"""
-    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0, "回拨": 0}
+    reached = {"跨段重复": 0, "冲突": 0, "迟到": 0, "取代": 0, "收到偏晚": 0, "停读": 0, "回拨": 0, "时刻不明": 0}
     for seed in range(40):
         rows = [{**r, "ingest_seq": i, "raw_ref": str(i), "raw_sha256": r.get("raw"), "environment": "synthetic"} for i, r in enumerate(tape(random.Random(seed), 160))]
         v = judge_frames(ordered(rows))
@@ -169,9 +169,10 @@ def test_the_generated_tapes_reach_every_difficult_case():
         lost = quality_report(rows, {"start_ns": 0, "end_ns": end, "markets": {m: [[0, end]] for m in MARKETS}})["total"]["lost_ns"]
         reached["收到偏晚"] += "received_late" in lost
         reached["回拨"] += bool(clock.spans)
+        reached["时刻不明"] += "received_untimed" in lost
         reached["停读"] += "receive_paused" in lost
         reached["取代"] += any(c["superseded_by"] for c in connections)
-    assert reached.pop("停读") >= 10 and min(reached.values()) >= 30, reached
+    assert reached.pop("停读") >= 10 and reached.pop("时刻不明") >= 10 and min(reached.values()) >= 30, reached
 
 
 def test_supersession_is_seen_from_a_segment_without_own_records(tmp_path, pools):

@@ -1249,12 +1249,53 @@ def test_another_timely_copy_covers_a_late_one():
     assert [c for *_, c in spans] == [None] * len(spans) and [(x["subscription_id"], x["deltas"], x["over_5s"]) for x in m["receive_delay"]] == [("x", 1, 1), ("y", 2, 0)]
 
 
-def test_deltas_without_an_exchange_time_are_counted_not_judged():
+def untimed(tape, t, seq, conn="c1"):
+    return tape.frame(t, delta(seq, "SYN-M1"), conn)
+
+
+def test_g1_write_14_a_delta_of_unknown_time_leaves_its_past_unproven():
+    """20 秒收到没有时刻的增量：它可能 12 秒就已发生，也可能更早。收到之后重新可证。"""
     tape = begun()
-    tape.delta(20, 2, "SYN-M1")
-    tape.delta(21, 3, "SYN-M1")
-    spans, m = timely(tape, 21)
-    assert spans == [(0, 21, None)] and m["receive_delay"][0]["untimed"] == 1
+    untimed(tape, 20, 2)
+    tape.late(30, 3, 29.9)
+    spans, m = timely(tape, 30)
+    assert spans == [(0, 20, "received_untimed"), (20, 30, None)] and m["receive_delay"][0]["untimed"] == 1
+
+
+@pytest.mark.parametrize("before,after,expected", [
+    (11, 20, [(0, 11, None), (11, 20, "received_untimed"), (20, 30, None)]),  # 变化按次序送达，不会早于上一次变化
+    (17, 20, [(0, 30, None)]),  # 就算紧接在上一次之后，也没有超过门槛
+    (15, 20, [(0, 30, None)]),  # 恰好 5 秒
+])
+def test_g1_write_14_the_previous_change_bounds_an_unknown_time(before, after, expected):
+    tape = begun()
+    tape.late(before, 2, before)
+    untimed(tape, after, 3)
+    tape.late(30, 4, 29.9)
+    assert timely(tape, 30)[0] == expected
+
+
+def test_g1_write_14_a_time_far_in_the_future_proves_nothing():
+    tape = begun()
+    tape.late(20, 2, 26)
+    untimed(tape, 22, 3)
+    tape.late(30, 4, 29.9)
+    assert timely(tape, 30)[0] == [(0, 22, "received_untimed"), (22, 30, None)]
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_g1_write_14_only_a_lane_that_proves_its_timeliness_is_adopted(both):
+    tape = begun()
+    untimed(tape, 20, 2)
+    other = begun("c2", lane="y")
+    untimed(other, 20, 2, "c2") if both else other.late(20, 2, 19.9, "c2")
+    for lane, conn in ((tape, "c1"), (other, "c2")):
+        lane.late(30, 3, 29.9, conn)
+    rest_check(tape, 15.1, 15, [["0.4000", "10.00"]])
+    tape.rows = resequenced(tape.rows + other.rows)
+    spans, m = timely(tape, 30)
+    assert {c for a, b, c in spans if b <= 20} == ({"received_untimed"} if both else {None})
+    assert m["snapshot_checks"]["rest"] == {"agreed": int(not both), "differed": 0, "incomparable": int(both)}
 
 
 @pytest.mark.parametrize("lasted,expected", [(7000, [(0, 22.75, None), (22.75, 30, "receive_stalled"), (30, 40, None)]), (2000, [(0, 40, None)])])
@@ -1338,7 +1379,7 @@ def test_delay_percentiles_are_observed_values_per_subscription_and_hour():
     for i in range(100):
         tape.late(10 + i, 2 + i, 10 + i - (i + 1) / 100)  # 晚 10 至 1000 毫秒，各一条
     tape.late(3600, 102, 3593)
-    tape.delta(3601, 103, "SYN-M1")
+    untimed(tape, 3601, 103)
     _, m = timely(tape, 3602)
     assert m["receive_delay"] == [
         {"subscription_id": "x", "hour_ns": 0, "deltas": 100, "untimed": 0, "unverified": 0, "rejected": 0, "p50_ms": 500, "p95_ms": 950, "p99_ms": 990, "max_ms": 1000, "over_5s": 0},
@@ -1485,7 +1526,7 @@ def test_g1_write_12_every_delta_is_counted_once_and_quarantined_ones_apart():
     waiting = [tape.late(21, 4, 20.8)]
     tape.rows.append({**waiting[0], "received_at_ns": 22 * 10**9, "ingest_seq": len(tape.rows), "raw_ref": f"t:{len(tape.rows)}"})
     tape.snap(25, 5, "SYN-M1")
-    good += [tape.late(26, 6, 25.7), tape.delta(27, 7, "SYN-M1")]
+    good += [tape.late(26, 6, 25.7), untimed(tape, 27, 7)]
     tape.late(30, 8, 29.9)
     spans, m = timely(tape, 30)
     assert spans[:2] == [(0, 5, None), (5, 20, "inconsistent_book")] or spans[:2] == [(0, 12, None), (12, 20, "received_late")]
@@ -1505,7 +1546,7 @@ def test_a_clock_set_back_makes_the_ambiguous_period_a_gap(back, expected):
     spans, _ = timely(tape, 40)
     assert spans == expected
     r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]]}})
-    assert r["clock_setbacks"] == ([{"from_ns": 17 * 10**9, "to_ns": 20 * 10**9, "evidence_ref": "t:4"}] if back else [])
+    assert r["clock_setbacks"] == ([{"from_ns": 17 * 10**9, "to_ns": 20 * 10**9, "unusable_from_ns": 12 * 10**9, "evidence_ref": "t:4"}] if back else [])
     rest_check(tape, 10.2, 10.1, [["0.4000", "10.00"]])
     tape.rows.insert(3, tape.rows.pop())
     tape.rows = [{**x, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, x in enumerate(tape.rows)]
@@ -1518,7 +1559,7 @@ def test_setbacks_do_not_depend_on_where_the_records_are_split():
         at, rows = 50, []
         for i in range(30):
             at = max(0, at + rng.choice((0, 1, 2, 3, 3, 5, -4, -9)))
-            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}"})
+            rows.append({"kind": rng.choice(("ws_frame", "ws_event", "storage_event", "rest_page", "rest_page")), "received_at_ns": at, "ingest_seq": i, "raw_ref": f"t:{i}"})
         whole = Setbacks()
         for x in rows:
             whole.saw(x)
@@ -1529,3 +1570,49 @@ def test_setbacks_do_not_depend_on_where_the_records_are_split():
                 part.saw(x)
             joined.then(part)
         assert joined == whole
+
+
+def earlier_evidence(tape, source):
+    """20 秒的读数不在推送连接里，只在录制进程的告警或随后写入的 REST 页里；其后推送的读数回到 17 秒。"""
+    tape.late(10, 2, 9.9)
+    if source == "告警":
+        tape.note(20, "receive_stalled", lasted_ms=2000)
+    else:
+        rest_check(tape, 20, 19.9, [["0.4000", "11.00"]])
+    tape.late(17, 3, 13)
+    tape.late(30, 4, 29.9)
+
+
+@pytest.mark.parametrize("source", ["告警", "REST"])
+def test_g1_write_13_any_earlier_reading_reveals_a_setback(source):
+    tape = begun()
+    earlier_evidence(tape, source)
+    rest_check(tape, 30.2, 30.1, [["0.4000", "13.00"]])
+    spans, _ = timely(tape, 30)
+    assert spans == [(0, 12, None), (12, 20, "clock_went_back"), (20, 30, None)]
+    other = begun("c2", lane="y")
+    for t, seq in ((10.5, 2), (17.5, 3), (30, 4)):
+        other.late(t, seq, t - 0.1, "c2")
+    at = {"c1": tape.rows, "c2": other.rows}
+    rows = at["c1"][:4] + at["c2"][:4] + at["c1"][4:6] + at["c2"][4:5] + at["c1"][6:7] + at["c2"][5:] + at["c1"][7:]
+    tape.rows = [{**r, "ingest_seq": i, "raw_ref": f"t:{i}"} for i, r in enumerate(rows)]
+    assert any(a < 15 < b and c == "clock_went_back" for a, b, c in timely(tape, 30)[0])  # 对各路都成立
+
+
+def test_g1_write_13_a_page_written_late_is_not_a_setback():
+    """目录页先取时刻、收齐后才写入，读数低于其前的推送是正常的。"""
+    tape = begun()
+    tape.late(20, 2, 19.9)
+    rest_check(tape, 14, 13.9, [["0.4000", "10.00"]])
+    tape.late(30, 3, 29.9)
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 30 * 10**9, "markets": {"SYN-M1": [[0, 30 * 10**9]]}})
+    assert r["clock_setbacks"] == [] and r["total"]["coverage_ppm"] == 1_000_000
+
+
+def test_g1_write_13_a_setback_after_the_report_ends_is_still_listed_when_it_matters():
+    """报告止于 16 秒，回拨的最低读数为 17 秒，但不可用时段从 12 秒起：影响了报告，就要列出。"""
+    tape = begun()
+    earlier_evidence(tape, "告警")
+    for end, listed in ((16, 1), (12, 0)):
+        r = quality_report(tape.rows, {"start_ns": 0, "end_ns": end * 10**9, "markets": {"SYN-M1": [[0, end * 10**9]]}})
+        assert len(r["clock_setbacks"]) == listed and r["markets"]["SYN-M1"]["lost_ns"] == ({"clock_went_back": 4 * 10**9} if listed else {})
