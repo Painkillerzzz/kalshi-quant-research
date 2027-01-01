@@ -295,8 +295,6 @@ class _Run:
             raise ValueError("账户核对只能撤单，不得发出新单或拒绝意图")
         for s in gate.submissions:  # 委托有限、每张的次数有限，所以自动撤单引出的回报链必然终止
             name = s.body.intent_id
-            if name not in self.ordered:
-                raise ValueError(f"账户自行撤单 {s.request_id} 的委托 {name} 从未送出")
             self.guarded[name] += 1
             if self.guarded[name] > self.c.max_guard_cancels:
                 raise TooManyGuardCancels(f"委托 {name} 在 {at_ns} 第 {self.guarded[name]} 次自行撤单，超过限额 {self.c.max_guard_cancels}")
@@ -346,7 +344,9 @@ class _Run:
         for name, where, is_cancel in rows:
             if name is not None and not is_cancel:
                 self.ordered.setdefault(name, where)
-        for name, where, _ in rows:
+        for name, where, is_cancel in rows:
+            if is_cancel and name not in self.ordered:
+                raise ValueError(f"撤单的委托 {name} 从未送出")  # 放行则先到的撤单与后来的同号委托说不清是否同一张
             if self.ordered.get(name, where) != where:
                 raise ValueError(f"委托 {name} 的请求与原委托的市场或账户环境不符: {where} / {self.ordered[name]}")
 
