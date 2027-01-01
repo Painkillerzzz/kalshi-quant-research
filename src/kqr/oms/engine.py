@@ -667,14 +667,30 @@ class Oms:
                 errors.append(e)
         return errors
 
+    def _check_losses(self) -> None:
+        loss, drawdown = self._mark()
+        for kind, name, value in (("daily_loss", "daily_loss_e6", loss), ("drawdown", "drawdown_e6", drawdown)):
+            if value is not None and name in self.risk.limits and value >= self.risk.limits[name] and value > 0:
+                self._alert(kind, "oms:pnl")
+
+    def _halted(self) -> bool:
+        return any(a["needs_review"] for a in self.alerts().values())
+
+    def watch(self) -> list[str]:
+        """供回放使用，相当于不访问交易所的 `tick`：检查亏损限额，停机时登记撤掉全部挂单。返回待撤订单，由调用方发送，可重复调用。"""
+        with self._tx():
+            self._check_losses()
+        if self._halted():
+            for order in self._live():
+                if order.state in RESTING:
+                    self.mark_cancel(order.intent.intent_id, "oms:halt")
+        return [o.intent.intent_id for o in self._live() if o.state == "CANCEL_PENDING"]
+
     def tick(self) -> list[str]:
         """周期调用：查证未知订单、补发撤单、检查亏损限额。有须复核的告警时撤掉全部挂单。返回仍可能在场的订单。"""
         now = self.clock()
         with self._tx():
-            loss, drawdown = self._mark()
-            for kind, name, value in (("daily_loss", "daily_loss_e6", loss), ("drawdown", "drawdown_e6", drawdown)):
-                if value is not None and name in self.risk.limits and value >= self.risk.limits[name] and value > 0:
-                    self._alert(kind, "oms:pnl")
+            self._check_losses()
             for order in self._live():
                 if order.state == "RESERVED":  # 发送前的事务失败，从未发出
                     self._never_placed(order, "NOT_SENT", "not_sent", "oms:not_sent")
@@ -692,7 +708,7 @@ class Oms:
                     self._alert("unknown_order_overdue", evidence, **where)
                 if order.state == "CLOSING" and order.booked_e2 < order.declared_e2 and now - order.since_ns >= self.timing.settle_ns:
                     self._alert("fills_missing", evidence, **where)
-        halted = any(a["needs_review"] for a in self.alerts().values())
+        halted = self._halted()
         cancels = [
             o.intent.intent_id for o in self._live()
             if o.state == "CANCEL_PENDING" or o.state in RESTING and o.intent.valid_until_ns <= now or halted and o.state in ("UNKNOWN", *RESTING)
