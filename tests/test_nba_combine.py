@@ -35,7 +35,7 @@ def cand(pair, p="0.60", *, band="0.02", ask=5000, size=10**7, away_legs=None, h
         g.away_team_id: away_legs if away_legs is not None else (Leg(g.away_ticker, "yes", ((ask, size),)),),
         g.home_team_id: home_legs if home_legs is not None else (Leg(g.home_ticker, "yes", ((ask, size),)),),
     }
-    return Candidate(g, GameForecast(g.fixture_id, teams, F(0), T0, T0, "syn", "1", ("e",), T0), legs, RATE)
+    return Candidate(g, GameForecast(g.fixture_id, teams, F(0), T0, T0, "syn", "1", ("e",), T0, ("r",)), legs, RATE)
 
 
 SLATE = [cand("AAABBB", "0.62"), cand("CCCDDD", "0.60"), cand("EEEFFF", "0.58"), cand("GGGHHH", "0.50")]
@@ -275,7 +275,7 @@ def timed(c, cutoff=T0, made=T0, seen=T0):
 
 @pytest.mark.parametrize("allocator", ALLOCATORS)
 def test_决策时刻还不可用的概率与已开赛的场次即拒绝_恰好相等可用(allocator):
-    mid = replace(GOOD.forecast, model_id="market_mid", available_at_ns=None)
+    mid = replace(GOOD.forecast, model_id="market_mid", available_at_ns=None, available_refs=())
     rated = replace(mid, model_id="last_games_rating")
     late = [timed(GOOD, seen=T0 + 1), timed(GOOD, made=T0 + 1, seen=T0 + 1), timed(GOOD, T0 + 1, T0 + 1, T0 + 1), replace(GOOD, forecast=replace(mid, generated_at_ns=T0 + 1)), replace(GOOD, forecast=replace(rated, generated_at_ns=T0 + 1)), replace(GOOD, game=replace(GOOD.game, start_ns=T0))]
     for budget in (CFG.budget_e6, 0, None):
@@ -297,6 +297,27 @@ def test_概率自身的时刻须依次不减_外部概率须写明首次可用(
     for times in ((T0 + 1, T0, T0 + 1), (T0, T0 + 1, T0), (T0, T0, float(T0)), (T0, T0, True), (T0, T0, None)):
         with pytest.raises(ValueError, match="时刻"):
             timed(GOOD, *times)
+
+
+def test_首次可用的证明与原始引用分开_不合法即拒绝():
+    f = GOOD.forecast
+    for kw in ({"evidence_ids": ()}, {"evidence_ids": ("",)}, {"evidence_ids": (" ",)}, {"evidence_ids": ["e"]}, {"evidence_ids": ("e", "e")}, {"available_refs": ("",)}, {"available_refs": (" r",)}, {"available_refs": (None,)}, {"available_refs": "r"},
+               {"available_refs": ("e",)}, {"available_refs": ("r", "e")}, {"available_at_ns": None, "model_id": "market_mid"}):  # fmt: skip
+        with pytest.raises(ValueError, match="引用|证明"):
+            replace(f, **kw)
+    with pytest.raises(TypeError):
+        replace(f, exploratory=False)  # 探索与否由证据推出，不能自称
+    only_quoted = replace(f, evidence_ids=("e", "e2", "e3"), available_refs=())
+    assert only_quoted.exploratory and not f.exploratory  # 原始引用再多也不算证明
+    with pytest.raises(ValueError, match="自身的引用"):
+        ForecastTable(csv({"available_ref": " sheet:1 "}))
+
+
+def test_两队各有一行_有一行没有证明即整份只供探索():
+    other = {"team_id": "team-BBB", "p_win": "0.4", "p_low": "0.35", "p_high": "0.45", "evidence_id": "sheet:2"}
+    for ref, exploratory in (("receipt:2", False), ("", True)):
+        a = ForecastTable(csv({}, other | {"available_ref": ref}), exploratory=True).forecast(GOOD.game, T0, max_age_ns=None)
+        assert a.value.exploratory == exploratory and a.value.evidence_ids == ("sheet:1", "sheet:2") and a.value.available_refs == (() if exploratory else ("receipt:1", "receipt:2"))
 
 
 @pytest.mark.parametrize("pairs, ok", [
@@ -341,7 +362,7 @@ def test_异常概率为负或上限超过可分配概率即拒绝():
 
 
 def explored(c):
-    return replace(c, forecast=replace(c.forecast, exploratory=True))
+    return replace(c, forecast=replace(c.forecast, available_refs=()))
 
 
 @pytest.mark.parametrize("allocator", ALLOCATORS)
@@ -352,10 +373,10 @@ def test_探索概率带预算即拒绝_不带预算只有归一化分析(alloca
     for budget in (CFG.budget_e6, 1, 0):
         with pytest.raises(ValueError, match="首次可用"):
             plan(iter(slate), {}, [], replace(cfg, budget_e6=budget), **KW)
-    free, plain = (plan(x, {}, [], replace(cfg, budget_e6=None), **KW) for x in (slate, [replace(c, forecast=replace(c.forecast, exploratory=False)) for c in slate]))
+    free, plain = (plan(x, {}, [], replace(cfg, budget_e6=None), **KW) for x in (slate, [replace(c, forecast=replace(c.forecast, available_refs=("r",))) for c in slate]))
     assert free.exploratory and not plain.exploratory and free == replace(plain, exploratory=True) and free.orders == ()
     assert any(r.target_e6 for r in free.rows) == (allocator != "flat")
-    paid = plan([replace(c, forecast=replace(c.forecast, exploratory=False)) for c in slate], {}, [], cfg, **KW)  # 有证据的同一批照常
+    paid = plan([replace(c, forecast=replace(c.forecast, available_refs=("r",))) for c in slate], {}, [], cfg, **KW)  # 有证据的同一批照常
     assert bool(paid.orders) == (allocator != "flat") and not paid.exploratory
 
 
@@ -433,7 +454,7 @@ def test_同一生成时刻的迟到修订只影响此后_单改一队即为矛�
     revised = ForecastTable(csv({}, late | {"p_win": "0.58"}))
     assert revised.forecast(g, seen - 1, max_age_ns=None) == old.forecast(g, seen - 1, max_age_ns=None)
     a = revised.forecast(g, seen, max_age_ns=None)
-    assert a.value.teams["team-AAA"].mid == F("0.58") and a.value.evidence_ids == ("receipt:2", "sheet:2")
+    assert a.value.teams["team-AAA"].mid == F("0.58") and (a.value.evidence_ids, a.value.available_refs) == (("sheet:2",), ("receipt:2",))
     other = {"team_id": "team-BBB", "p_win": "0.4", "p_low": "0.35", "p_high": "0.45"}
     half = ForecastTable(csv({}, other, late | {"p_win": "0.58"}))
     assert half.forecast(g, seen - 1, max_age_ns=None).ok and half.forecast(g, seen, max_age_ns=None).detail == "teams_disagree"
@@ -446,7 +467,7 @@ def test_没有首次可用证据的行平时不用_探索时标明():
     t = ForecastTable(text)
     assert t.unproven == 1 and t.forecast(g, T0, max_age_ns=None) == Answer(reason="not_yet_available")
     a = ForecastTable(text, exploratory=True).forecast(g, T0, max_age_ns=None)
-    assert a.tier == "V3" and a.value.exploratory and a.value.evidence_ids == ("sheet:1",)
+    assert a.tier == "V3" and a.value.exploratory and (a.value.evidence_ids, a.value.available_refs) == (("sheet:1",), ())
     both = csv({}, {"available_ref": "", "generated_at": "2030-01-04T11:30:00Z", "p_win": "0.58"})
     assert ForecastTable(both).forecast(g, T0, max_age_ns=None) == ForecastTable(csv({})).forecast(g, T0, max_age_ns=None)  # 混入无证据的行不改变有证据的答案
 
@@ -458,7 +479,7 @@ def test_行序不改变完整答案_原始引用都保留(second):
     b = {"evidence_id": "sheet:a", "team_id": "team-BBB", "p_win": second, "p_low": "0.35", "p_high": "0.55" if second == "0.5" else "0.45"}
     x, y = (ForecastTable(csv(*rows)).forecast(entry(), T0, max_age_ns=None) for rows in ((a, b), (b, a)))
     assert (x, x.age_from_ns) == (y, y.age_from_ns) and x.evidence_id.startswith("forecast:")
-    assert (x.value.evidence_ids if x.ok else x.related_evidence) == ("receipt:1", "sheet:a", "sheet:b")
+    assert (tuple(sorted(x.value.evidence_ids + x.value.available_refs)) if x.ok else x.related_evidence) == ("receipt:1", "sheet:a", "sheet:b")
 
 
 @pytest.mark.parametrize("bad", [{"p_win": "60%"}, {"p_win": "nan"}, {"p_low": "0.7"}, {"p_high": "1.0", "p_void": "0.1"}, {"data_cutoff": "2030-01-04T11:00:01Z"}, {"evidence_id": ""}, {"available_at": ""}, {"available_at": "2030-01-04T10:59:59Z"}])

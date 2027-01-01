@@ -158,7 +158,7 @@ def replayed(run) -> dict:
         },
         "exposure": group_cost(dict(cost), {e: g.teams for e, g in games.items()}, days),
         "attribution": [{"intent_id": x, "event_ticker": c.game.event_ticker, "team_id": team, "count_e2": n, "cost_e6": paid, "p_win": str(c.forecast.teams[team].mid), "p_void": str(c.forecast.p_void),
-                         "forecast_generated_at_ns": c.forecast.generated_at_ns, "forecast_evidence_ids": list(c.forecast.evidence_ids)} for x, c, team, n, paid in bought],
+                         "forecast_generated_at_ns": c.forecast.generated_at_ns, "forecast_evidence_ids": list(c.forecast.evidence_ids), "forecast_available_refs": list(c.forecast.available_refs)} for x, c, team, n, paid in bought],
         "stress": {"valued": "at_decision", **stress(stakes)},  # 各笔成交按其委托决策时的预测，不随后来的预测重估
         "settlement": {"games": settled, "by_game_day_e6": dict(sorted(by_day.items()))},
         "certification_issues": ledger.certification_issues(), "limits": list(LIMITS),
