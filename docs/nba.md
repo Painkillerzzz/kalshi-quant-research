@@ -80,6 +80,7 @@
 | `listing_*`、`fixture_*` | 尚未收到、过旧，或赛程状态不是 `scheduled` |
 | `fixture_conflict`、`fixture_ambiguous` | 来源同一版两种内容，此后重送其中任何一种都不能了结，只有更新的版本才恢复；一个事件对应多场 |
 | `not_two_markets`、`teams_unknown`、`teams_mismatch`、`rule_text_mismatch` | 身份或方向对不上 |
+| `market_event_conflict` | 同一市场先后或同时列在两场比赛之下，从第二种归属可见起拒绝，此前的判断不变。已持有该市场时整体不加仓，账户一侧同样拒绝 |
 | `cannot_prove_pregame` | 余量不足，不能证明尚未开赛 |
 | `original_start_unknown` | 第一次看到时已不在原定比赛日，48 小时无从起算 |
 | `void_expected`、`void_uncertain` | 已改到第一版的 48 小时之外，将按公允价结算；不能保证在原定开赛的 48 小时之内 |

@@ -198,7 +198,7 @@ class NbaCatalog:
     def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events, self._pages = [], {}, {}, {}
-        self.event_of: dict[str, str] = {}  # 市场 → 比赛，取自目录页的字段，不拆解市场代码
+        self._owners: dict[str, list[tuple[int, str]]] = {}  # 市场 → (首次收到时刻, 比赛)，每场一项，取自目录页的字段，不拆解市场代码
         said: dict[tuple, set[str]] = {}
         doubted: set[tuple] = set()
         sources, self._terms, terms_url, documents = None, [], None, {}
@@ -242,7 +242,9 @@ class NbaCatalog:
                         facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
                         self._events.setdefault(event, at)
                         facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
-                        self.event_of |= {t: event for t, _ in quotes}
+                        for t, _ in quotes:
+                            if all(e != event for _, e in self._owners.setdefault(t, [])):
+                                self._owners[t].append((at, event))
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))
         self.facts = FactTable(facts)  # 供共享数据入口直接按时点查询
@@ -250,6 +252,11 @@ class NbaCatalog:
     def events(self, decision_time_ns: int) -> tuple[str, ...]:
         """当时已经见过的全部比赛，含此后不可入样的。覆盖率以此为分母。"""
         return tuple(sorted(e for e, at in self._events.items() if at <= decision_time_ns))
+
+    def event_at(self, ticker: str, decision_time_ns: int) -> Answer:
+        """当时所知该市场属于哪场。出现过两种归属即矛盾，从第二种可见起不可用，不影响此前的查询。"""
+        known = [e for at, e in self._owners.get(ticker, ()) if at <= decision_time_ns]
+        return Answer(known[0]) if len(known) == 1 else Answer(reason="conflict" if known else "not_yet_available")
 
     def quote(self, ticker: str, decision_time_ns: int, *, max_age_ns: int | None) -> Answer:
         return self.facts.as_of((self.environment, "quote", ticker), decision_time_ns, max_age_ns=max_age_ns)
@@ -313,6 +320,8 @@ class NbaCatalog:
         if problem := listing.problem or fixture.problem:
             return no(problem)
         sides = {s.team_id: s for s in listing.sides}
+        if any(self.event_at(s.ticker, t).value != event for s in listing.sides):
+            return no("market_event_conflict")
         if fixture.league != LEAGUE:
             return no("other_league")
         if set(sides) != {fixture.away_team_id, fixture.home_team_id}:
