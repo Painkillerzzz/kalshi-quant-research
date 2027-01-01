@@ -1,0 +1,34 @@
+name: issue-145-bench
+# 临时工作流（issue #145），测完即删。单机各配置在同一台机器上依次跑；双机分片逐轮进行，含汇总。
+on:
+  push:
+    branches: [claude/project-thread-kzhgdj]
+permissions:
+  contents: read
+env:
+  BASE: 75d4d10d7ca9730696e535d0dd7de8662a471ff6
+  OPT: a6204ed71686178fb9e78fdc696035d92328ee6c
+jobs:
+  single:
+    name: "${{ matrix.name }}"
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {name: macos-1, os: macos-latest, run: "base3:base:3 opt4:opt:4 opt5:opt:5"}
+          - {name: macos-2, os: macos-latest, run: "opt4:opt:4 opt5:opt:5 base3:base:3"}
+          - {name: ubuntu-1, os: ubuntu-latest, run: "base4:base:4 opt4:opt:4"}
+          - {name: macos-3, os: macos-latest, run: "opt5:opt:5 base3:base:3 opt4:opt:4"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: {fetch-depth: 0, persist-credentials: false}
+      - run: |
+          for k in base:$BASE opt:$OPT; do git worktree add -q --detach ../w/${k%%:*} ${k#*:}; done
+          git diff --exit-code $BASE $OPT -- requirements*.txt pyproject.toml src
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: |
+          echo "[env] $ImageOS $ImageVersion $(uname -m) $(.venv/bin/python -V) 处理器 $(.venv/bin/python -c 'import os; print(os.cpu_count())')"
+          .venv/bin/python -B .github/probe/bench.py $(for s in ${{ matrix.run }}; do IFS=: read -r a b c <<< "$s"; echo "$a:$PWD/../w/$b:$c"; done)
