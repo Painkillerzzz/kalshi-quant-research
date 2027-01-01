@@ -1354,3 +1354,24 @@ def test_lost_tail_without_any_alarm_stays_a_gap():
     tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
     tape.snap(70, 1, "SYN-M1", "c2")
     assert timely(tape, 70)[0][:3] == [(0, 25, None), (25, 60, "recorder_killed"), (60, 70, "awaiting_snapshot")]
+
+
+def test_a_first_session_that_never_reached_the_disk_is_still_a_gap():
+    """第一次录制的打开记录还没落盘写盘就失败：段内只剩恢复记录。恢复后的首个快照之前全程是缺口，留在分母。"""
+    tape = Timed()
+    tape.note(50, "recovered", "r2", interrupted_at_ns=20 * 10**9, unconfirmed_since_ns=5 * 10**9, reason="x")
+    tape.open(60, "c2")
+    tape.rows[-2] |= {"subscription": {"market_tickers": ["SYN-M1"]}, "subscription_id": "x"}
+    tape.snap(70, 1, "SYN-M1", "c2")
+    tape.late(80, 2, 79.9, "c2")
+    spans, m = timely(tape, 80)
+    assert spans == [(0, 60, "not_connected"), (60, 70, "awaiting_snapshot"), (70, 80, None)] and m["expected_ns"] == 80 * 10**9
+
+
+def test_a_market_missed_while_the_directory_was_skipped_stays_in_the_denominator():
+    """应录名单来自独立的目录采集，不从录制结果推断：跳过目录期间漏掉的新市场全程是缺口。"""
+    tape = begun()
+    tape.note(10, "discovery_skipped", state="started", series="SYN", since_ns=9 * 10**9)
+    tape.late(40, 2, 39.9)
+    r = quality_report(tape.rows, {"start_ns": 0, "end_ns": 40 * 10**9, "markets": {"SYN-M1": [[0, 40 * 10**9]], "SYN-NEW": [[10 * 10**9, 40 * 10**9]]}})
+    assert r["markets"]["SYN-NEW"]["lost_ns"] == {"never_subscribed": 30 * 10**9} and r["total"]["expected_ns"] == 70 * 10**9
