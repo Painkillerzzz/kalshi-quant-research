@@ -82,7 +82,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 
 **旧版本的收到时刻可能偏晚。** 提交 69e36eb 及更早的版本在接收循环里等待写盘，磁盘慢时收到时刻会晚 1 至 2 秒，源时间与数值不受影响。用作“何时可见”的依据之前，先看 `source_to_local_ms_by_hour`：明显高于平时的时段，收到时刻只能当作上界，不能当作精确的可见时刻。
 
-需要核对每秒 5 次的频道时，加 `--channel cfbenchmarks_value_5hz` 与另一个目录录一小段，再用 `--against <该目录>` 比较同一时刻的值。
+需要核对每秒 5 次的频道时，加 `--channel cfbenchmarks_value_5hz` 与另一个目录录一小段，再用 `--against <该目录>` 比较同一时刻的值。两种频道不能录进同一个目录，报告遇到会拒绝：5Hz 的值会补上标准频道缺的秒，改变覆盖与均值的结论。
 
 ## 历史回补
 
