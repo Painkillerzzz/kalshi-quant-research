@@ -201,7 +201,7 @@ def test_abstentions_timeouts_and_unsettled_stay_in_the_denominator():
     _, rep = go(who=who, labels=labels)
     mean = rep.arms["trio/mean_probability"]
     assert (mean.samples, mean.unsettled, mean.abstained) == (4, 1, {"quorum": 4})
-    assert mean.failures == {"abstained": 4, "late": 4} and (mean.answered, mean.settled_rate, mean.evaluable_rate, mean.scored_markets) == (0, 0.75, 0, 0)
+    assert mean.failures == {"abstained": 4, "late": 4} and (mean.answered, mean.settled_rate, mean.answered_settled_rate, mean.scored_markets) == (0, 0.75, 0, 0)
     assert rep.arms["trio/single/c"].abstained == {"late": 4}
 
 
@@ -215,7 +215,7 @@ def test_coverage_has_one_meaning_for_votes_and_probabilities():
         rep = evaluate(r, samples, {s.sample_id: label(s, "L") for s in samples[:n]}, RS, alpha=0.05)
         vote, mean = (rep.arms[f"trio/{x}"] for x in ("max_voting", "mean_probability"))
         for arm in (vote, mean):
-            assert (arm.samples, arm.answer_rate, arm.settled_rate, arm.evaluable_rate, arm.evaluable) == (4, 1.0, settled, settled, n)
+            assert (arm.samples, arm.answer_rate, arm.settled_rate, arm.answered_settled_rate, arm.answered_settled) == (4, 1.0, settled, settled, n)
         assert (vote.scored_markets, mean.scored_markets, mean.markets) == (None, 3 * n, 12)
         assert (rep.common.decided, rep.common.decided_rate, rep.common.scored, rep.common.scored_rate) == (n, settled, 3 * n, settled)
         assert "trio/single/c" not in {*rep.common.decided_arms, *rep.common.scored_arms} and "trio/max_voting" not in rep.common.scored_arms
@@ -235,6 +235,46 @@ def test_methods_are_compared_only_where_all_of_them_answered():
     assert c.decided_arms == ("duo/single/a", "duo/single/b")  # 基准恒为平票，没有分类结论
     assert (c.decided, dict(c.correct)) == (2, {"duo/single/a": 2, "duo/single/b": 1})
     assert c.scored == 2 and dict(c.brier) == pytest.approx({"baseline/flat": 0.25, "duo/single/a": 0.01, "duo/single/b": 0.41})
+
+
+def alone(p, result=None, n=2):
+    """只有一位成员，P(YES) 或纯分类由 p 给出。result 为 scalar 表示异常结算。"""
+    plan = PanelPlan("solo", "base", ABC[:1], (), 30 * S)
+    labels = {s.sample_id: label(s, "A", result=result) for s in SAMPLES[:n]}
+    rep = go(replace(DESIGN, panels=(plan,), baselines={}, reference=None), who={"a": Scripted(p)}, labels=labels)[1]
+    a = rep.arms["solo/single/a"]
+    return (a.answer_rate, a.settled_rate, a.answered_settled_rate, a.decided_rate, a.scored_rate, a.scored_markets), rep.common
+
+
+@pytest.mark.parametrize("p, result, expected", [
+    (0.5, "scalar", (1.0, 0.5, 0.5, 0.0, 0.0, 0)),  # 平票加异常结算：有作答也有结果，两种分都打不了
+    (0.5, None, (1.0, 0.5, 0.5, 0.0, 0.5, 2)),  # 普通平票：没有分类，仍算概率分
+    (0.9, "scalar", (1.0, 0.5, 0.5, 0.5, 0.0, 0)),  # 异常结算有对应状态，能判分类，不算概率分
+    ({"choice": "yes", "evidence_ids": ["idx"]}, None, (1.0, 0.5, 0.5, 0.5, 0.0, 0)),  # 只给分类
+    (0.9, None, (1.0, 0.5, 0.5, 0.5, 0.5, 2)),
+])
+def test_answered_and_settled_is_not_the_same_as_scorable(p, result, expected):
+    """G5-AGENTS-165-01"""
+    assert alone(p, result)[0] == expected
+
+
+def test_one_participant_or_nothing_in_common_is_not_a_comparison():
+    c = alone(0.9)[1]
+    assert (c.decided_arms, c.scored_arms, c.decided) == (("solo/single/a",),) * 2 + (2,) and [x for x in c.notes if "不构成比较" in x] == list(c.notes) and len(c.notes) == 2
+
+    class Only(Scripted):
+        def __init__(self, *ids):
+            super().__init__()
+            self.ids = ids
+
+        def act(self, turn):
+            self.payloads = [0.9 if turn.task.sample_id in self.ids else {"abstain": "x"}]
+            return super().act(turn)
+
+    plan = PanelPlan("duo", "base", ABC[:2], (), 30 * S)
+    c = go(replace(DESIGN, panels=(plan,), baselines={}, reference=None), who={"a": Only("s0", "s1"), "b": Only("s2", "s3")})[1].common
+    assert (len(c.decided_arms), c.decided, len(c.scored_arms), c.scored, dict(c.brier)) == (2, 0, 2, 0, {}) and c.notes == ("分类：没有共同部分", "概率：没有共同部分")
+    assert go()[1].common.notes == ()
 
 
 def test_latency_is_measured_to_the_moment_the_result_is_usable():
