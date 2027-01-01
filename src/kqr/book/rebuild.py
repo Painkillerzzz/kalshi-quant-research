@@ -50,6 +50,12 @@ def _check_own(rec: dict) -> None:
         ok = ok and (sid is None or _text(sid)) and type(sub.get("use_yes_price")) is bool
     elif kind == "ws_event" and rec.get("event") == "snapshot_check":
         ok = ok and isinstance(rec.get("markets"), list) and all(map(_text, rec["markets"]))
+    elif kind == "ws_event" and rec.get("event") == "lifecycle_relayed":
+        origin = rec.get("origin")
+        ok = ok and _text(rec.get("market_ticker")) and rec.get("state") in ("said", "withdrawn") and isinstance(origin, dict) and _text(origin.get("connection_instance_id"))
+        ok = ok and all(k in origin and (origin[k] is None or whole(origin[k])) for k in ("sid", "seq"))
+    elif kind == "feed_open":
+        ok = ok and _text(rec.get("connection_instance_id"))
     if not ok:
         raise ValueError(f"录制记录 {rec.get('raw_ref')}（{kind}）的字段不合法")
 
@@ -156,7 +162,10 @@ class _Lane(Continuity):
 def book_rows(source) -> Iterator[Row]:
     """当时的盘口。任一行只取决于它自己与更早的记录。"""
     lanes, owner, live = {}, {}, {}
+    feeds = set()  # 只收全市场消息的连接，不属于任何一路盘口
     for rec in source():
+        if rec["kind"] == "feed_open":
+            feeds.add(rec["connection_instance_id"])
         if not rec["kind"].startswith("ws_"):
             continue
         at, seq, c, fed = rec["received_at_ns"], rec["ingest_seq"], rec.get("connection_instance_id"), []
@@ -176,7 +185,7 @@ def book_rows(source) -> Iterator[Row]:
             live[c] = new
         lane = owner.get(c)
         if lane is None:
-            if rec["kind"] == "ws_frame":
+            if rec["kind"] == "ws_frame" and c not in feeds:
                 yield "quarantine", {"raw_ref": rec["raw_ref"], "reason": "unknown_connection", "origin": "book"}
             continue
         lane.feed(rec)

@@ -29,7 +29,7 @@ from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed
 from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.spot import spot_check
 from kqr.ingest.writer import BackgroundStore
-from kqr.ingest.ws import CaptureStopped, Courier, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
+from kqr.ingest.ws import CaptureStopped, Courier, LifecycleFeed, Recorder, _announce, _emit, _NoRedirect, _notice, _quiet, deliver
 
 NS = 10**9
 
@@ -115,6 +115,7 @@ class Live:
         self._skipping: dict[str, dict] = {}  # 正在跳过的系列 → 其间失败的次数与最后原因
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
+        self._notes: dict[str, list[dict]] = {}  # 已知市场 → 收到过的判定，供之后才开的一路使用
         self._resuming = resuming  # 刚从写满中恢复：存储已恢复，等首路收到快照后再报告行情恢复
 
     async def run(self, *, rounds: int | None = None) -> None:
@@ -124,6 +125,7 @@ class Live:
         watch = [asyncio.create_task(self._vital(self._cover()))]
         if isinstance(self.store, BackgroundStore):
             watch.append(asyncio.create_task(self._vital(self.store.watch())))
+        watch += [asyncio.create_task(self._vital(self._listen(f"lifecycle#{c}"))) for c in "abcd"[: self.config.copies]]
         try:
             n = 0
             while rounds is None or n < rounds:
@@ -259,6 +261,7 @@ class Live:
         known = self._known.get(series, {})
         for m in [m for m, r in known.items() if now >= utc_ns(r["close_time"]) + self.config.linger_s * NS]:
             del known[m]
+            self._notes.pop(m, None)
         await self._reconcile(series, due(list(known.values()), now, self.config))
 
     def _skip(self, series: str, asked: int, failed: str | None) -> None:
@@ -324,9 +327,26 @@ class Live:
                 await asyncio.sleep(0.1)  # 错开建连，过密会被限流
         self._spot[:] = sorted({m for _, ms, _ in self.lanes.values() for m in ms})
 
+    async def _listen(self, name: str) -> None:
+        """全市场的生命周期消息每份副本只收一次，判定转给各路盘口。停采只提示，过一段时间重试，不影响盘口。"""
+        while True:
+            try:
+                await LifecycleFeed(self.store, tell=self._tell, client=self.client, subscription_id=name, **self.options).run()
+            except CaptureStopped as e:
+                _announce(name, e)
+            await asyncio.sleep(self.config.retry_stopped_s)
+
+    def _tell(self, note: dict) -> None:
+        market = note["market_ticker"]
+        if any(market in known for known in self._known.values()):
+            self._notes.setdefault(market, []).append(note)
+        for r in self._recorders.values():
+            r.relay(note)
+
     async def _lane(self, name: str, markets: list[str]) -> None:
         async def record():
-            self._recorders[name] = recorder = Recorder(self.store, markets, client=self.client, subscription_id=name, **self.options)
+            self._recorders[name] = recorder = Recorder(self.store, markets, client=self.client, subscription_id=name, shared_lifecycle=True, **self.options)
+            recorder.relay(*(n for m in markets for n in self._notes.get(m, ())))
             try:
                 await recorder.run()
             except CaptureStopped as e:

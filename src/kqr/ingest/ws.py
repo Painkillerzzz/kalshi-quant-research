@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -25,7 +25,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 
 from kqr.ingest.rest import Endpoint, ReadClient, RequestRefused
 from kqr.ingest.segments import SegmentStore
-from kqr.standard.continuity import Continuity, whole
+from kqr.standard.continuity import DETERMINATIONS, SEEN_LIMIT, Continuity, loads, whole
 
 
 class _NoRedirect(connect):
@@ -46,6 +46,7 @@ NOTICE_AFTER = 5  # 连续这么多次连不上才提示，避免每次短暂断
 # 重试可能成功的错误：处理失败、频道错误、超时、缓冲溢出、请求过多。其余视为配置错误，重试无意义。
 TRANSIENT = {1, 10, 18, 25, 27}
 ALREADY_SUBSCRIBED = 6  # 现行文档已不再使用：重复订阅改为回 ok。仍可能遇到，按无法判明处理
+LIFECYCLE = "market_lifecycle_v2"
 MAX_DEGRADED_RETRY_S = 600.0  # 部分市场或辅助频道降级后，重试间隔逐次加倍的上限
 
 
@@ -85,8 +86,11 @@ class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
     def __init__(self, store: SegmentStore, markets: list[str], *, port: int | None = None, client: ReadClient | None = None, flush_interval_s=0.2, ack_timeout_s=10.0, snapshot_timeout_s=10.0,
-                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, degraded_retry_s=30.0, subscription_id: str):
-        """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。"""
+                 max_snapshot_requests=3, max_protocol_failures=10, records_per_segment=50_000, snapshot_interval_s=60.0, base_delay_s=0.5, max_delay_s=30.0, close_timeout_s=2.0, clock=time.time_ns, degraded_retry_s=30.0, subscription_id: str, shared_lifecycle: bool = False):
+        """subscription_id 标识逻辑订阅，重启后须保持不变。同一标识的新连接取代旧连接；有意并行的冗余录制须用不同标识。
+
+        shared_lifecycle 表示生命周期消息由别处的 LifecycleFeed 统一接收并经 relay 转来，本连接不再各收一整份。
+        """
         if not isinstance(subscription_id, str) or not subscription_id.strip() or subscription_id != subscription_id.strip():
             raise ValueError("逻辑订阅标识须为非空白字符串，首尾不含空白")
         if (port is None) == (client is None):
@@ -111,6 +115,10 @@ class Recorder:
         self._connected = False
         self._paused: float | None = None  # 本连接停读的起点，读完积下的内容才清除
         self._marker: int | None = None  # 恢复读取后发出的命令，读到它的回复即已读完
+        self._marked = 0.0  # 上述命令发出的时刻
+        self._shared_lifecycle = shared_lifecycle
+        self._connection: str | None = None  # 已写下打开记录、尚未关闭的连接
+        self._relays: deque[dict] = deque()  # 等有连接时再记下的判定
 
     def covers(self, market: str) -> bool:
         """此刻连接在，且该市场有可信的盘口或已经收盘。"""
@@ -120,6 +128,12 @@ class Recorder:
     def _record(self, kind: str, connection: str, **extra) -> None:
         rec = self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
         self.state.feed({**rec, "raw_ref": f"live:{rec['ingest_seq']}"})
+
+    def relay(self, *notes: dict) -> None:
+        """记下别的连接收到的判定，只取本路的市场。没有连接时留到下次连上再记：断开期间的记录不属于任何连接。"""
+        self._relays.extend(n for n in notes if n["market_ticker"] in self.state.markets)
+        while self._relays and self._connection:
+            self._record("ws_event", self._connection, event="lifecycle_relayed", **self._relays.popleft())
 
     def _backoff(self, failures: int) -> float:
         return min(self.max_delay_s, self.base_delay_s * 2 ** min(failures, 16)) * random.uniform(0.5, 1)
@@ -169,10 +183,10 @@ class Recorder:
 
     async def _session(self, ws) -> _EndSession | None:
         connection = str(uuid.uuid4())
-        params = {"channels": ["orderbook_delta"], "market_tickers": self.markets, "use_yes_price": True}
-        self._record("ws_open", connection, subscription=params, subscription_id=self.subscription_id, book_command_id=self._command + 1)
-        reason, self._connected = "cancelled", True
+        params = self._opened(connection)
+        reason, self._connected, self._connection = "cancelled", True, connection
         try:
+            self.relay()
             await self._pump(ws, connection, params)
         except ConnectionClosed as e:
             reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
@@ -181,7 +195,7 @@ class Recorder:
             reason = str(e)
             return e  # 不向外抛，连接按正常方式关闭
         finally:
-            self._connected = False
+            self._connected, self._connection = False, None
             if self._paused is not None:
                 self._paused = None
                 self.store.release(connection, resumed=False)
@@ -189,50 +203,70 @@ class Recorder:
                 self._record("ws_close", connection, reason=reason)
                 self.store.flush()
 
+    def _opened(self, connection: str) -> dict:
+        """写下连接的打开，给出订阅参数。"""
+        params = {"channels": ["orderbook_delta"], "market_tickers": self.markets, "use_yes_price": True}
+        self._record("ws_open", connection, subscription=params, subscription_id=self.subscription_id, book_command_id=self._command + 1)
+        return params
+
+    async def _halt(self, connection: str) -> float:
+        """待写内容过多：只暂停读取，事件循环照常运转，仍可停止、告警与发现写盘失败。给出停了多久。"""
+        now = asyncio.get_running_loop().time
+        since = now()
+        if self._paused is None:  # 起止记在本连接名下，由实际停读与恢复处写入，再短也不漏；中途断开或取消则没有终点
+            self._paused = since
+            self._record("ws_event", connection, event="receive_paused", state="started")
+            self.store.hold(connection)
+        while self.store.draining:
+            await asyncio.sleep(0.05)
+            self.store.flush()
+        self._marker, self._marked = None, float("-inf")
+        return now() - since
+
+    async def _probe(self, ws) -> None:
+        """服务端的回复与行情同在一条有序的数据流里：读到这条命令的回复，即证明停读期间积下的都已读完。没有回复则停读一直未结束，到期再问。"""
+        now = asyncio.get_running_loop().time
+        if self._paused is not None and now() - self._marked > self.ack_timeout_s:
+            self._marker, self._marked = await self._send(ws, "list_subscriptions", {}), now()
+
+    def _caught_up(self, connection: str, msg: object) -> None:
+        if self._paused is not None and _listed(msg, self._marker):
+            lasted, self._paused = asyncio.get_running_loop().time() - self._paused, None
+            self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
+            self.store.release(connection, resumed=True)
+
     async def _pump(self, ws, connection: str, params: dict) -> None:
         now = asyncio.get_running_loop().time
         pending = {}  # 命令 ID → (频道, 确认期限)
         channels = {
             "orderbook_delta": params,
             "trade": {"channels": ["trade"], "market_tickers": self.markets},
-            "market_lifecycle_v2": {"channels": ["market_lifecycle_v2"]},  # 该频道不支持市场过滤
         }
+        if not self._shared_lifecycle:
+            channels[LIFECYCLE] = {"channels": [LIFECYCLE]}  # 该频道不支持市场过滤
         self._down: dict[str, _Down] = {}  # 本连接中降级的辅助频道
         self._sids: dict[str, int] = {}  # 本连接中已确认的辅助频道 → 订阅标识
         self._unsure, self._listing = False, None  # 重复订阅的回应判明不了归属，须列出现有订阅核对；及其命令 ID
         for channel, p in channels.items():
             pending[await self._send(ws, "subscribe", p)] = (channel, now() + self.ack_timeout_s)
         flushed = checked = now()
-        requests, asked, abandoned, marked = 0, None, False, 0.0
+        requests, asked, abandoned = 0, None, False
         missing: _Down | None = None  # 放弃等待快照的市场，慢速重试
         while True:
-            if self.store.full:  # 待写内容过多：只暂停读取，事件循环照常运转，仍可停止、告警与发现写盘失败
-                since = now()
-                if self._paused is None:  # 起止记在本连接名下，由实际停读与恢复处写入，再短也不漏；中途断开或取消则没有终点
-                    self._paused = since
-                    self._record("ws_event", connection, event="receive_paused", state="started")
-                    self.store.hold(connection)
-                while self.store.draining:
-                    await asyncio.sleep(0.05)
-                    self.store.flush()
-                paused = now() - since  # 其间到达的回复还没有读，期限顺延
+            if self.store.full:
+                paused = await self._halt(connection)  # 其间到达的回复还没有读，期限顺延
                 pending = {c: (channel, deadline + paused) for c, (channel, deadline) in pending.items()}
                 asked = None if asked is None else asked + paused
-                self._marker, marked = None, float("-inf")
-            if self._paused is not None and now() - marked > self.ack_timeout_s:
-                # 服务端的回复与行情同在一条有序的数据流里：读到这条命令的回复，即证明停读期间积下的都已读完。没有回复则停读一直未结束，到期再问
-                self._marker, marked = await self._send(ws, "list_subscriptions", {}), now()
+            await self._probe(ws)
             try:
                 until = None
                 async with asyncio.timeout(self.flush_interval_s) as tick:  # 一次限时读多帧。到期只在等待下一帧时中断，已读出的帧不会丢
                     while True:
                         raw = await ws.recv()
                         self._record("ws_frame", connection, raw=raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace"))
-                        self._answer(self.state.message, pending, connection)
-                        if self._paused is not None and _listed(self.state.message, self._marker):
-                            lasted, self._paused = now() - self._paused, None
-                            self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
-                            self.store.release(connection, resumed=True)
+                        msg = self.state.message
+                        self._answer(msg, pending, connection)
+                        self._caught_up(connection, msg)
                         if until is None:  # 首帧之后至多 TEND_S，其后不再有帧也一样；一直没有帧则等满刷盘间隔
                             until = now() + TEND_S
                             tick.reschedule(until)
@@ -382,6 +416,94 @@ class Recorder:
         down.names = [m for m in down.names if m not in names]
         self._record("ws_event", connection, event=event, markets=[] if event == "channel_recovered" else names, channel=names[0] if event == "channel_recovered" else None, lasted_s=lasted)
         _notice(event, self.subscription_id, f"已恢复，持续 {lasted} 秒：{', '.join(names)}")
+
+
+class LifecycleFeed(Recorder):
+    """只收全市场生命周期消息的一条连接，原帧照录。
+
+    该频道不能按市场过滤，每条盘口连接各订一份时，同一批消息要收、解析、写盘几十遍。这里只收一份，其中的判定经 tell 转给各路盘口。
+    打开、关闭与事件记为 feed_open、feed_close、feed_event，不算一路盘口；帧仍是 ws_frame。
+    """
+
+    def __init__(self, store: SegmentStore, *, tell: Callable[[dict], None], **options):
+        super().__init__(store, [], **options)
+        self._tell = tell
+
+    def _record(self, kind: str, connection: str, **extra) -> dict:
+        kind = kind if kind == "ws_frame" else kind.replace("ws_", "feed_")
+        return self.store.append({"kind": kind, "source": "kalshi_ws", "connection_instance_id": connection, "received_at_ns": self.clock(), **extra})
+
+    def _opened(self, connection: str) -> dict:
+        params = {"channels": [LIFECYCLE]}
+        self._record("ws_open", connection, subscription=params, subscription_id=self.subscription_id, command_id=self._command + 1)
+        return params
+
+    async def _pump(self, ws, connection: str, params: dict) -> None:
+        now = asyncio.get_running_loop().time
+        command, deadline = await self._send(ws, "subscribe", params), now() + self.ack_timeout_s
+        self._seen: OrderedDict = OrderedDict()  # 本连接的 (sid, seq) → (摘要, 被其判定的市场)
+        flushed = now()
+        while True:
+            if self.store.full:
+                deadline += await self._halt(connection)
+            await self._probe(ws)
+            try:
+                async with asyncio.timeout(self.flush_interval_s):
+                    until = now() + TEND_S
+                    while True:
+                        raw = await ws.recv()
+                        rec = self._record("ws_frame", connection, raw=raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace"))
+                        try:
+                            msg = loads(rec["raw"])
+                        except ValueError:
+                            msg = None
+                        if isinstance(msg, dict):
+                            self._read(msg, rec, command, connection)
+                            self._caught_up(connection, msg)
+                        if self.store.full or self.store.unsealed >= self.records_per_segment or now() >= until:
+                            break
+            except TimeoutError:
+                pass
+            if now() - flushed >= self.flush_interval_s:
+                self.store.flush(unless_within_s=self.flush_interval_s)
+                flushed = now()
+            if not self._recovered and now() > deadline:
+                raise _EndSession("subscribe_ack_timeout")
+            if self.store.unsealed >= self.records_per_segment:
+                self.store.seal()
+
+    def _read(self, msg: dict, rec: dict, command: int, connection: str) -> None:
+        kind, body = msg.get("type"), msg.get("msg")
+        body = body if isinstance(body, dict) else {}
+        if kind == "subscribed" and msg.get("id", command) == command and body.get("channel") == LIFECYCLE and whole(body.get("sid")):
+            self._recovered = True
+        elif kind == "unsubscribed":
+            raise _EndSession("subscription_ended")
+        elif kind == "error" and not _listed(msg, self._marker):  # 本连接只有这一个订阅，其余错误都与它有关
+            code = body.get("code")
+            raise _EndSession(f"subscribe_rejected_{code if whole(code) else 'unreadable'}", stop=not self._recovered and whole(code) and code not in TRANSIENT)
+        elif kind == LIFECYCLE:
+            self._heard(msg, body, rec, connection)
+
+    def _heard(self, msg: dict, body: dict, rec: dict, connection: str) -> None:
+        """与盘口连接自己收到时同一规则：原样重复的不算，同键不同内容的双方都不能作证。"""
+        sid, seq, name = msg.get("sid"), msg.get("seq"), body.get("market_ticker")
+        if not all(x is None or whole(x) for x in (sid, seq)):
+            return
+        name = name if isinstance(name, str) and name.strip() and body.get("event_type") in DETERMINATIONS else None
+        origin = {"connection_instance_id": connection, "sid": sid, "seq": seq, "ingest_seq": rec["ingest_seq"]}
+        names, state = {name}, "said"
+        if sid is not None and seq is not None:
+            if first := self._seen.get((sid, seq)):
+                if first[0] == rec["raw_sha256"]:
+                    return
+                names, state = {name, first[1]}, "withdrawn"
+            else:
+                self._seen[sid, seq] = rec["raw_sha256"], name
+                if len(self._seen) > SEEN_LIMIT:
+                    self._seen.popitem(last=False)
+        for market in sorted(names - {None}):
+            self._tell({"market_ticker": market, "state": state, "origin": origin})
 
 
 @dataclass

@@ -129,6 +129,9 @@ def book_difference(local: dict, other: dict) -> list:
     return [[*k, local.get(k, 0), other.get(k, 0)] for k in sorted(local.keys() | other.keys()) if local.get(k, 0) != other.get(k, 0)]
 
 
+DETERMINATIONS = ("determined", "settled")  # 说明市场已有结论的生命周期消息
+
+
 class Continuity:
     """一个逻辑订阅。current 是当前连接，其他连接的帧一律隔离。"""
 
@@ -188,6 +191,8 @@ class Continuity:
                 for name in rec["markets"]:
                     if name in self.checks:
                         self.checks[name]["requested"] += 1
+            elif rec.get("event") == "lifecycle_relayed":
+                self._relayed(rec)
         elif kind == "ws_frame":
             self._frame(rec)
 
@@ -481,7 +486,7 @@ class Continuity:
         sid, seq = msg.get("sid"), msg.get("seq")
         if not whole(sid) or not whole(seq):
             return True
-        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == "market_lifecycle_v2" and body.get("event_type") in ("determined", "settled") else None
+        named = body.get("market_ticker") if isinstance(body.get("market_ticker"), str) and kind == "market_lifecycle_v2" and body.get("event_type") in DETERMINATIONS else None
         first = self.seen.get((sid, seq))
         if self.conflicted is not None:
             if rec["raw_ref"] not in self.conflicted:
@@ -523,11 +528,23 @@ class Continuity:
         m = self.markets.get(name) if isinstance(name, str) else None
         if not all(x is None or whole(x) for x in (msg.get("sid"), msg.get("seq"))):
             return self._isolate(rec, "unreadable_frame")
-        if m and body.get("event_type") in ("determined", "settled"):
-            m.determined_by.add((self.current, msg.get("sid"), msg.get("seq")))
-            m.uncertain = False
-            if m.empty_since is not None and m.book == {} and not m.closed:  # 空快照先到
-                self._close(m, rec)
+        if m and body.get("event_type") in DETERMINATIONS:
+            self._determined(m, (self.current, msg.get("sid"), msg.get("seq")), rec)
+
+    def _determined(self, m: _Market, key: tuple, rec: dict) -> None:
+        m.determined_by.add(key)
+        m.uncertain = False
+        if m.empty_since is not None and m.book == {} and not m.closed:  # 空快照先到
+            self._close(m, rec)
+
+    def _relayed(self, rec: dict) -> None:
+        """另一条连接上收到的判定，由录制端转记到本连接。来源帧事后被证实矛盾的，录制端另记一条撤回。获知时刻是转记的时刻，不早于来源帧。"""
+        m, origin = self.markets.get(rec["market_ticker"]), rec["origin"]
+        key = origin["connection_instance_id"], origin["sid"], origin["seq"]
+        if rec["state"] == "withdrawn":
+            self._doubt(rec["market_ticker"], key, rec)
+        elif m:
+            self._determined(m, key, rec)
 
     def _close(self, m: _Market, rec: dict) -> None:
         if m.emptied:  # 清空之前有效；清空至获知之间仍留作缺口，不把事后判定提前

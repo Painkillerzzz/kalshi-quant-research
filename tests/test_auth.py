@@ -165,6 +165,7 @@ class Exchange:
     def __init__(self, key=ED_KEY, scopes=("read",)):
         self.key, self.scopes, self.rows = key, list(scopes), []
         self.rest, self.shakes, self.commands = [], [], []
+        self.books, self.feeds = [], []  # 订阅了盘口的连接；订阅了全市场消息的连接
         self.spoil = lambda series, body: body  # 目录响应正文 → 实际发出的正文
         self.refuse = lambda n: None  # 第 n 次握手 → 状态码、(状态码, 头) 或 None
 
@@ -210,8 +211,11 @@ class Exchange:
             p = c["params"]
             if c["cmd"] == "subscribe" and p["channels"] == ["orderbook_delta"]:
                 names = p["market_tickers"]
+                self.books.append(ws)
                 await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}}))
             elif c["cmd"] == "subscribe":
+                if p["channels"] == ["market_lifecycle_v2"]:
+                    self.feeds.append(ws)
                 await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": p["channels"][0], "sid": 2}}))
                 continue
             for m in p.get("market_tickers", names):
@@ -459,9 +463,9 @@ def test_rollover_overlaps_and_leaves_other_lanes_alone(tmp_path, keys):
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2"], -60, 600))
 
     async def steps(live):
-        await until(lambda: len(ex.shakes) == 4)
+        await until(lambda: ex.subscribed() == 4)
         ex.list(("SYNB-1", ["SYNB-1-T"], -60, 0), ("SYNB-2", ["SYNB-2-T"], 1, 60), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2", "SYNW-D-3"], -60, 600))
-        await until(lambda: len(ex.shakes) == 8)
+        await until(lambda: ex.subscribed() == 8)
         assert "SYNB-1#a" in live.lanes and "SYNB-2#a" in live.lanes  # 新旧两期重叠
         ex.list(("SYNB-1", ["SYNB-1-T"], -60, -9), ("SYNB-2", ["SYNB-2-T"], 0, 60), ("SYNW-D", ["SYNW-D-1", "SYNW-D-2", "SYNW-D-3"], -60, 600))
         await until(lambda: "SYNB-1#a" not in live.lanes and "SYNB-1#b" not in live.lanes)
@@ -762,6 +766,9 @@ def test_g1_disc_127_01_a_regrouped_market_never_loses_its_recorder(tmp_path, ca
             self.name, self.markets, self.stop, self.ended = subscription_id, markets, asyncio.Event(), False
             made.append(self)
 
+        def relay(self, *notes):
+            pass
+
         async def run(self):
             try:
                 await self.stop.wait()
@@ -853,14 +860,7 @@ def test_losing_every_copy_is_reported_and_losing_one_is_not(tmp_path, keys, mon
 
     monkeypatch.setattr(mod, "UNCOVERED_S", 0.1)
     monkeypatch.setattr(mod, "COVER_TICK_S", 0.01)
-    ex, blocked, sockets = Exchange(), [], []
-    quotes = ex.quotes
-
-    async def kept(ws):
-        sockets.append(ws)
-        await quotes(ws)
-
-    ex.quotes = kept
+    ex, blocked = Exchange(), []
     ex.refuse = lambda n: 503 if blocked else None
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
     covering = lambda live: [r.covers("SYNB-1-T") for r in live._recorders.values()]  # noqa: E731
@@ -868,11 +868,11 @@ def test_losing_every_copy_is_reported_and_losing_one_is_not(tmp_path, keys, mon
     async def steps(live):
         await until(lambda: covering(live) == [True, True])
         blocked.append(1)
-        await sockets[0].close()
+        await ex.books[0].close()
         await until(lambda: sorted(covering(live)) == [False, True])
         await asyncio.sleep(0.3)
         assert "coverage_lost" not in (told := [x["alert"] for x in notices(capsys)]), told
-        await sockets[1].close()
+        await ex.books[1].close()
         await until(lambda: "coverage_lost" in events)
         blocked.clear()
         await until(lambda: "coverage_restored" in events)
@@ -890,11 +890,11 @@ def test_failed_discovery_keeps_recording_and_stopped_lane_retries(tmp_path, key
     ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60))
 
     async def steps(live):
-        await until(lambda: len(ex.shakes) == 1)
+        await until(lambda: len(ex.shakes) == 2 and ex.subscribed() == 1)  # 一路盘口与一路全市场消息
         ex.rows[0].pop("close_time")
         await until(lambda: "SYNB" in capsys.readouterr().err)
         assert not live.lanes["SYNB-1#a"][2].done()
-        ex.refuse = lambda n: 307 if n == 2 else None
+        ex.refuse = lambda n: 307 if n == 3 else None
         ex.list(("SYNB-1", ["SYNB-1-T"], -60, 60), ("SYNB-2", ["SYNB-2-T"], -60, 60))
         await until(lambda: len(live.lanes) == 2 and ex.subscribed() == 2)
 
@@ -1449,7 +1449,7 @@ def test_g1_disc_127_02_one_data_directory_has_one_recorder(tmp_path, keys):
                 second = launch()
                 shown, err = await asyncio.to_thread(second.communicate, None, 15)
                 assert second.returncode == 1 and "录制中止：StoreFailed" in err and "开始录制" not in shown
-            assert first.poll() is None and ex.subscribed() == 2 and len(ex.shakes) == 2
+            assert first.poll() is None and ex.subscribed() == 2 and len(ex.shakes) == 4  # 两路盘口与两路全市场消息
             first.kill()
             await asyncio.to_thread(first.communicate, None, 15)
             third = launch()
