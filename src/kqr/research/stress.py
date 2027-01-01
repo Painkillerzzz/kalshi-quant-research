@@ -11,6 +11,7 @@ from fractions import Fraction
 from itertools import product
 
 from kqr.catalog.types import FeeQuery
+from kqr.core.canonical import digest, is_sha256
 from kqr.replay.api import LatencyModel
 from kqr.research.experiment import BASE, JOINT_STRESS, SINGLE_STRESS, Costs, number
 from kqr.sim.taker import PPM, FillModel
@@ -80,11 +81,20 @@ def grid(*, fee: Iterable[str] = ("1",), latency: Iterable[int] = (1,), depth: I
     return tuple(dict.fromkeys(Stress(*row).name for row in product(fee, latency, depth, ticks)))
 
 
+def fee_table_sha256(query: FeeQuery) -> str | None:
+    """费率表自带的内容摘要。没有则为空；有而不是 SHA-256 即报错，不能拿来证明用的是同一张表。"""
+    if (value := getattr(query, "sha256", None)) is not None and not is_sha256(value):
+        raise ValueError(f"费率表的摘要不是 SHA-256: {value!r}")
+    return value
+
+
 class _ScaledFees:
     """把当时已公布的费率放大。公告证据与可见时刻不变，但内容已不是公告所写，所以改用另一个版本号并标为情景费率。"""
 
     def __init__(self, query: FeeQuery, factor: str):
         self._query, self._factor = query, factor
+        inner = fee_table_sha256(query)  # 先核对再派生，否则无效摘要放大后看似有效
+        self.sha256 = None if inner is None else digest([inner, "scaled", factor])
 
     def fee_as_of(self, environment, series_ticker, event_ticker, trade_time_ns, decision_time_ns):
         answer = self._query.fee_as_of(environment, series_ticker, event_ticker, trade_time_ns, decision_time_ns)

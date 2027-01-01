@@ -340,11 +340,11 @@ def _never() -> dict:
 
 
 def _same_inputs(first: _Cell, cell: _Cell, idle: _Cell) -> None:
-    """情景之间只许延迟与撮合不同（两者已各自与设定核对），与永不交易的对照只许策略不同。"""
+    """情景之间只许延迟、撮合与费率不同（已各自与设定核对），与永不交易的对照只许策略不同。"""
     if first.universe != cell.universe:
         raise ValueError("情景之间的预测全集不同")
-    model = set(FillModel.__dataclass_fields__)
-    rest = lambda m, *skip: {k: v for k, v in m.items() if k not in skip} | {"venue": {**m["venue"], "config": {k: v for k, v in m["venue"]["config"].items() if k not in model}}}  # noqa: E731
+    own = {"venue": set(FillModel.__dataclass_fields__), "account": {"fees_sha256"}}  # 费率表已由导出与设定逐次核对
+    rest = lambda m, *skip: {k: v for k, v in m.items() if k not in skip} | {n: {**m[n], "config": {k: v for k, v in (m[n].get("config") or {}).items() if k not in drop}} for n, drop in own.items()}  # noqa: E731
     for a, b, skip in ((first, cell, ("latency",)), (first, idle, ("latency", "strategy"))):
         x, y = rest(a.manifest, *skip), rest(b.manifest, *skip)
         if wrong := sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k)):
