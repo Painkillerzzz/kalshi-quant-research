@@ -171,6 +171,19 @@ def test_a_notice_arriving_after_its_change_took_effect_leaves_no_rate_from_then
     assert terms(p, start=now, end=END, decided=END) == () and len(terms(p, start=T0 + H + 900 * S, end=END, decided=END)) == 1
 
 
+def test_a_late_series_notice_prices_the_window_as_if_it_had_come_in_time():
+    got = []
+    for notice in (H + 599 * S, H + 603 * S):
+        p, row = Polls().quiet(H), ("c", "quadratic", 3, H + 600 * S)
+        for at, call in sorted([(notice, lambda: p.series_changes(notice, row)), (H + 602 * S, lambda: p.page(H + 602 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 1}}, H + 601 * S))], key=lambda x: x[0]):
+            call()
+        now = T0 + H + 603 * S
+        (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", now, END, now, 100)
+        got.append(s.terms)
+        assert s.available_at_ns == T0 + notice
+    assert got[0] == got[1] and got[0].effective_from_ns == T0 + H + 600 * S
+
+
 def test_a_segment_after_a_clearing_carries_the_clearing():
     p = Polls().quiet(H)
     fee_frame(p, H + S)

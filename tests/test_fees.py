@@ -863,9 +863,62 @@ def test_a_series_notice_gives_the_same_answer_whichever_arrived_first(asked, wa
         del p.rows[-1]["requested_at_ns"]
     late and p.series_changes(603 * S, row)
     assert mults(p, 603 * S) == [want] and mults(p, 602 * S) == ["2" if late else want]
-    p.page(900 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 2}})
-    p.series_changes(901 * S, row, ("d", "quadratic", 5, 800 * S))  # 更晚的页已见过到期后的值
-    assert mults(p, 901 * S) == ["2"]
+    p.page(930 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 2}})
+    p.series_changes(931 * S, row, ("d", "quadratic", 5, 800 * S))  # 到期 120 秒之后请求的页已见过到期后的值
+    assert mults(p, 931 * S) == ["2"]
+
+
+def series_page(polls, t, mult, asked):
+    return polls.page(t, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": mult}}, asked)
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("shown, asked, want", [(1, 601 * S, "3"), (1, 720 * S, "3"), (1, 720 * S + 1, "1"), (2, 600 * S, "3"), (2, 601 * S, "2"), (2, 720 * S + 1, "2")])
+def test_a_late_series_notice_does_not_revive_a_page_that_had_to_wait(shown, asked, want, late):
+    """到期后 120 秒内请求的系列页仍是旧值，不论排期先到后到都等下一轮；无关的远期排期不改变什么。"""
+    p, row, far = Polls().quiet(50 * S), ("c", "quadratic", 3, 600 * S), ("f", "quadratic", 9, 9000 * S)
+    notice = None if late else p.series_changes(599 * S, row)
+    at = asked + S
+    page = series_page(p, at, shown, asked)
+    then = ask(p, at)
+    notice = p.series_changes(at + S, row) if late else notice
+    got = ask(p, at + S)
+    assert got.value.multiplier == want and then.value.multiplier == (str(shown) if late else want)
+    assert got.evidence_id == (notice if want == "3" else page) and got.available_at_ns - T0 == (at if want != "3" else at + S if late else 599 * S)
+    p.series_changes(at + 2 * S, row, far)
+    after = ask(p, at + 2 * S)
+    assert (after.value.multiplier, after.evidence_id, after.value.effective_from_ns) == (want, got.evidence_id, got.value.effective_from_ns)
+    assert ask(p, at) == then
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_overlapping_series_pages_wait_whichever_arrived_first(late):
+    p, row = Polls().quiet(50 * S), ("c", "quadratic", 3, 600 * S)
+    late or p.series_changes(599 * S, row)
+    series_page(p, 800 * S, 3, 790 * S)
+    series_page(p, 801 * S, 2, 795 * S)
+    late and p.series_changes(802 * S, row)
+    assert mults(p, 802 * S) == ["3"]
+    series_page(p, 1000 * S, 2, 999 * S)
+    assert mults(p, 1000 * S) == ["2"]
+
+
+def test_series_answers_do_not_depend_on_when_the_notices_arrived():
+    """同样的系列页与排期，只有排期的收到时刻不同：都收到之后，答案的费率与起点相同。"""
+    for seed in range(400):
+        r, plain, seen = random.Random(seed), [], set()
+        rows = [(f"c{n}", "quadratic", r.choice([1, 2, 3]), t * S) for n, t in enumerate(sorted(r.sample(range(200, 700), r.randint(1, 3))))]
+        for _ in range(r.randint(1, 6)):
+            asked = r.choice([r.randint(100, 900), r.choice(rows)[-1] // S + r.randint(-5, 125)])
+            plain.append((asked + r.randint(0, 8) + 0.5, r.choice([1, 2, 3]), asked))
+        for when in range(4):
+            p = Polls().quiet(50 * S)
+            notices = [(51.25 + n if when == 0 else r.randint(60, 1100) + 0.25, None, rows[: n + 1]) for n in range(len(rows))]
+            for at, mult, what in sorted([*plain, *notices], key=lambda a: a[0]):
+                series_page(p, round(at * 4) * S // 4, mult, what * S) if mult else p.page(round(at * 4) * S // 4, SER, {"series_fee_change_arr": [{"id": i, "series_ticker": "SYN", "fee_type": k, "fee_multiplier": m, "scheduled_ts": iso(t)} for i, k, m, t in what]}, show_historical="true", limit=9)
+            table = FeeTable(p.rows, SCHEDULE)
+            seen.add(tuple((a.value.multiplier, a.value.effective_from_ns) for a in (table.fee_as_of("synthetic", "SYN", "SYN-E", T0 + t * S, T0 + 2000 * S) for t in range(100, 1201, 50))))
+        assert len(seen) == 1, seed
 
 
 def test_a_page_asked_for_after_a_scheduled_change_but_showing_the_old_value_cannot_be_ordered():
