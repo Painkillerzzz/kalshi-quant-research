@@ -3,7 +3,8 @@
 赛程何时改期、报价何时可见，事后都取不回，所以须长期运行。只有最优一档，完整深度由盘口录制负责。
 须使用独立的数据目录：一个目录只允许一个写进程。
 
-公开接口按来源地址限流，同一台机器上的其他录制共用额度。所以请求逐个发出并留间隔，赛程分摊到各轮；遇 429 即停下本轮，并逐次加长间隔。
+公开接口按来源地址限流，同一台机器上的其他录制共用额度。所以每次实际请求都经同一个节流器：目录翻页、系列页、条款文件、赛程与失败重试合并计数。
+赛程分摊到各轮；遇 429 即停下本轮，并逐次加长间隔。
 
     PYTHONPATH=src python -m kqr.nba.capture --environment prod --data-dir <目录>
 """
@@ -13,9 +14,10 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
-from kqr.catalog.markets import PageError, market_rows
+from kqr.catalog.markets import PageError
 from kqr.core.canonical import loads
 from kqr.ingest.live import Compactor
 from kqr.ingest.reference import TermsClient
@@ -26,19 +28,52 @@ from kqr.nba.fixtures import SERIES, check_fixture_page, series_page
 NS = 10**9
 
 
-GAP_S = 3.0  # 相邻两次请求至少相隔
+GAP_S = 3.0  # 相邻两次请求的发出时刻至少相隔
+WINDOW_S, WINDOW_MAX = 60.0, 11  # 任意 60 秒内至多发出几次
 BATCH = 8  # 每轮至多取几场赛程。默认每轮一分钟，40 场在五轮内取完
 MAX_PAUSE_S = 600
+
+
+class Stopped(Exception):
+    """等待中途被叫停，不再发出请求。"""
+
+
+class Throttle:
+    """每次实际发出请求之前调用。相邻至少隔 GAP_S，任意 WINDOW_S 内至多 WINDOW_MAX 次，跨轮次累计。"""
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self.clock, self.sleep, self._sent = clock, sleep, deque(maxlen=WINDOW_MAX)
+
+    def __call__(self) -> None:
+        due = max(self._sent[-1] + GAP_S if self._sent else float("-inf"), self._sent[0] + WINDOW_S if len(self._sent) == WINDOW_MAX else float("-inf"))
+        if (wait := due - self.clock()) > 0:
+            self.sleep(wait + 0.001)  # 略多等一点，免得时钟取整后不足
+            if self.clock() < due:
+                raise Stopped
+        self._sent.append(self.clock())
+
+
+class _Kept:
+    """收到即留存，早于任何结构或分页检查，恰好一次。"""
+
+    def __init__(self, client: ReadClient, save):
+        self.client, self.save = client, save
+
+    def get(self, path: str, params: dict | None = None):
+        r = self.client.get(path, params)
+        self.save(r)
+        return r
 
 
 class Capture:
     """每轮取一次市场目录页；每场赛程、系列页与条款各隔 fixtures_s 取一次。单项失败留痕后继续，被限流则本轮到此为止，写盘失败向外抛出。"""
 
-    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, fixtures_s: int = 600, batch: int | None = BATCH, sleep=time.sleep):
+    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, fixtures_s: int = 600, batch: int | None = BATCH, throttle: Throttle | None = None):
         if client.endpoint.environment != store.environment or (terms.loopback_port is None) != (store.environment != "synthetic"):
             raise ValueError("客户端与存储的环境不一致")
-        self.store, self.client, self.terms, self.fixtures_s = store, client, terms, fixtures_s
-        self.batch, self.sleep = batch, sleep
+        self.throttle = client.pace = throttle or Throttle()  # 重试也经过它
+        self.store, self.client, self.terms, self.fixtures_s, self.batch = store, _Kept(client, self._save), terms, fixtures_s, batch
+        self.clock, self.now_ns = self.throttle.clock, client.clock
         self._series_at = float("-inf")
         self._seen: dict[str, float] = {}  # 比赛 → 上次取得完整赛程页的时刻
         self._tried: dict[str, float] = {}  # 比赛 → 上次尝试的时刻，越早越先取，反复失败的不挤占其他场次
@@ -56,18 +91,16 @@ class Capture:
         except (RequestFailed, RequestRefused, PaginationError, PageError, ValueError) as e:
             failed.append(job)
             self.limited = isinstance(e, RequestFailed) and e.status == 429
-            self.store.append({"kind": "schedule_event", "source": "nba", "job": f"nba:{job}", "event": "failed", "reason": str(e), "received_at_ns": self.client.clock()})
+            self.store.append({"kind": "schedule_event", "source": "nba", "job": f"nba:{job}", "event": "failed", "reason": str(e), "received_at_ns": self.now_ns()})
             return False
 
     def _markets(self, events: set[str]) -> None:
-        for page in paginate(self.client, "/markets", {"series_ticker": SERIES, "min_close_ts": self.client.clock() // NS, "limit": 1000}, items="markets", key="ticker"):
-            self._save(page.response)
-            events |= {e for m in market_rows(page.response.text)[0] if isinstance(e := m.get("event_ticker"), str)}
+        for page in paginate(self.client, "/markets", {"series_ticker": SERIES, "min_close_ts": self.now_ns() // NS, "limit": 1000}, items="markets", key="ticker"):
+            events |= {e for m in page.items if isinstance(e := m.get("event_ticker"), str)}
 
     def _series(self) -> None:
-        r = self.client.get(f"/series/{SERIES}")
-        self._save(r)
-        _, url = series_page(loads(r.text))  # 先留原文再判断
+        _, url = series_page(loads(self.client.get(f"/series/{SERIES}").text))
+        self.throttle()
         got = self.terms.fetch(url)
         data, problem = got.pop("data"), got.pop("problem")
         row = {"source": "kalshi_terms", "url": url, "blob_sha256": self.store.put_blob(data), "size_bytes": len(data), **got}
@@ -76,17 +109,23 @@ class Capture:
             raise ValueError(f"条款文件不可用：{problem}")  # 已留痕；不算刷新成功，下一轮重取
 
     def _fixture(self, event: str) -> None:
-        r = self.client.get("/milestones", {"related_event_ticker": event, "limit": 100})
-        self._save(r)  # 先留原文再判断
-        check_fixture_page(r.text, event)
+        check_fixture_page(self.client.get("/milestones", {"related_event_ticker": event, "limit": 100}).text, event)
 
     def round(self) -> list[str]:
-        """返回本轮失败的项目。"""
-        failed, events, now, self.limited = [], set(), time.monotonic(), False
+        """返回本轮失败的项目。中途被叫停时已取得的照样落盘。"""
+        failed: list[str] = []
+        try:
+            self._round(failed)
+        except Stopped:
+            pass
+        self.store.flush()
+        return failed
+
+    def _round(self, failed: list[str]) -> None:
+        events, now, self.limited = set(), self.clock(), False
         if now - self._series_at >= self.fixtures_s:
             if self._attempt("series", self._series, failed):  # 先于目录页，规则文本才有结算源可对
                 self._series_at = now
-            self.sleep(GAP_S)
         if self._attempt("markets", lambda: self._markets(events), failed):
             self._seen = {e: at for e, at in self._seen.items() if e in events}
             self._tried = {e: at for e, at in self._tried.items() if e in events}
@@ -94,12 +133,9 @@ class Capture:
         for _, event in due[: self.batch]:
             if self.limited:
                 break
-            self.sleep(GAP_S)
-            self._tried[event] = time.monotonic()
+            self._tried[event] = self.clock()
             if self._attempt(f"fixture:{event}", lambda event=event: self._fixture(event), failed):
                 self._seen[event] = now
-        self.store.flush()
-        return failed
 
 
 def main(argv=None) -> int:
@@ -121,9 +157,14 @@ def main(argv=None) -> int:
     try:
         config = {"nba": {"interval_s": a.interval_s, "fixtures_s": a.fixtures_s}}
         with SegmentStore(a.data_dir, environment=a.environment, config=config) as store:
-            wait = (lambda s: None) if a.environment == "synthetic" else stop.wait
+            if a.environment == "synthetic":  # 本机模拟不真等，用虚拟时钟
+                passed = [0.0]
+                wait = lambda s: passed.__setitem__(0, passed[0] + s)  # noqa: E731
+                throttle = Throttle(lambda: passed[0], wait)
+            else:
+                wait, throttle = stop.wait, Throttle(sleep=stop.wait)
             client = ReadClient(Endpoint(a.environment, a.loopback_port), max_attempts=3, base_delay_s=5.0, sleep=wait)
-            capture = Capture(store, client, TermsClient(a.loopback_port), fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, sleep=wait)
+            capture = Capture(store, client, TermsClient(a.loopback_port), fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, throttle=throttle)
             sealed = time.monotonic()
             while not stop.is_set():
                 began = time.monotonic()

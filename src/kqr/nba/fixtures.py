@@ -220,6 +220,8 @@ class NbaCatalog:
         self._unread: dict[str, list[tuple[int, bool, str]]] = {}  # 比赛 → 各赛程页 (收到时刻, 是否不能证明完整, 证据)
         said: dict[tuple, set[str]] = {}
         doubted: set[tuple] = set()
+        latest: dict[str, tuple[str, ...]] = {}  # 比赛 → 最近一份可读目录里的市场，供坏页判断是否已有归属冲突
+        chains: dict[str, tuple[str | None, set[str]]] = {}  # 同一次翻页的查询 → (首条市场, 上一页的全部市场)
         sources, self._terms, terms_url, documents = None, [], None, {}
         for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
             if rec.get("environment") != environment:
@@ -282,15 +284,23 @@ class NbaCatalog:
                     for t, e, _ in owners:
                         if e:
                             named.setdefault(e, set()).add(t)
+                    chain, problem = digest({k: v for k, v in params.items() if k != "cursor"}), "listing_page_unreadable"
+                    first, previous = chains.get(chain, (None, set())) if params.get("cursor") else (None, set())
+                    tickers = {t for t, _, _ in owners}
+                    chains[chain] = first or (owners[0][0] if owners else None), tickers
                     try:
+                        if first in tickers or tickers and tickers <= previous:  # 游标失效，翻页又回到已给过的内容：不是新的快照
+                            problem = "listing_page_repeated"
+                            raise ValueError("翻页重复")
                         listings = _listings(body, sources)
                     except (ValueError, KeyError, TypeError, AttributeError) as e:
                         self.rejected.append((ref, f"{type(e).__name__}: {e}"))
                         # 整页不用，也不沿用更早的目录：这页可能带着新状态。认不全是哪些比赛时，已见过的全部在内
-                        listings = [(x, Listing(problem="listing_page_unreadable", tickers=tuple(sorted(named.get(x, ())))), []) for x in sorted(named.keys() | (set() if whole else self._events.keys()))]
+                        listings = [(x, Listing(problem=problem, tickers=tuple(sorted({*named.get(x, ()), *latest.get(x, ())}))), []) for x in sorted(named.keys() | (set() if whole else self._events.keys()))]
                     for event, listing, quotes in listings:
                         facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
                         self._events.setdefault(event, at)
+                        latest[event] = listing.tickers
                         facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.rejected.append((ref, f"{type(e).__name__}: {e}"))

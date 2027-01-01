@@ -1,7 +1,10 @@
 """NBA 轻量留存：服务端为本机模拟。"""
 
+from dataclasses import replace
+
+import pytest
 from helpers import http_server
-from nba_synthetic import APPROVED, SOURCES, event, milestone, pair_markets
+from nba_synthetic import APPROVED, SOURCES, T0, event, milestone, pair_markets
 from test_reference import PDF
 
 from kqr.core.canonical import sha256
@@ -9,7 +12,7 @@ from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, ReadClient
 from kqr.ingest.segments import SegmentStore
-from kqr.nba.capture import GAP_S, Capture, main
+from kqr.nba.capture import GAP_S, WINDOW_MAX, WINDOW_S, Capture, Stopped, Throttle, main
 from kqr.nba.fixtures import SERIES, EntryPolicy, NbaCatalog
 
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
@@ -34,9 +37,26 @@ def site(pairs, broken=(), pdf=PDF, cursor=None, series=None):
     return respond
 
 
-def rounds(tmp_path, pairs, n=1, broken=(), grow=None, naps=None, pdf=PDF, cursor=None, series=None, **kw):
+class World:
+    """虚拟时钟：等待只拨钟，不真等。at_ns 自 T0 起。"""
+
+    def __init__(self):
+        self.s = 0.0
+
+    def sleep(self, s):
+        self.s += s
+
+    def ns(self):
+        return T0 + round(self.s * 10**9)
+
+    def capture(self, store, port, **kw):
+        client = ReadClient(Endpoint("synthetic", port), max_attempts=3, base_delay_s=5.0, sleep=self.sleep, clock=self.ns)
+        return Capture(store, client, TermsClient(port, clock=self.ns), throttle=Throttle(lambda: self.s, self.sleep), **kw)
+
+
+def rounds(tmp_path, pairs, n=1, broken=(), grow=None, pdf=PDF, cursor=None, series=None, **kw):
     with http_server(site(pairs, broken, pdf, cursor, series)) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
-        c = Capture(store, ReadClient(Endpoint("synthetic", port), sleep=lambda s: None), TermsClient(port), sleep=(naps if naps is not None else []).append, **kw)
+        c = World().capture(store, port, **kw)
         failed = []
         for i in range(n):
             failed.append(c.round())
@@ -66,11 +86,10 @@ def test_目录失败时没有赛程可取_已取得的系列页不重复请求(
     assert failed == [["markets"]] * 2 and seen.count((SERIES, "")) == 1 and not any(p for _, p in seen)
 
 
-def test_赛程分摊到各轮_相邻请求留间隔(tmp_path):
-    naps = []
-    failed, seen, _ = rounds(tmp_path, ["AAABBB", "CCCDDD", "EEEFFF"], n=3, batch=2, naps=naps)
+def test_赛程分摊到各轮(tmp_path):
+    failed, seen, _ = rounds(tmp_path, ["AAABBB", "CCCDDD", "EEEFFF"], n=3, batch=2)
     assert failed == [[], [], []] and [p for _, p in seen if p] == ["AAABBB", "CCCDDD", "EEEFFF"]
-    assert [p for p, _ in seen].count("markets") == 3 and naps == [GAP_S] * 4
+    assert [p for p, _ in seen].count("markets") == 3
 
 
 def test_被限流即停下本轮_不再请求其余各场(tmp_path):
@@ -98,6 +117,124 @@ def test_不能证明完整的赛程页留下原文_下一轮重取且不挤占�
         failed, seen, rows = rounds(tmp_path / str(n), ["AAABBB", "CCCDDD"], n=3, batch=1, cursor=cursor)
         assert [len(f) for f in failed] == [1, 1, 1] and [p for _, p in seen if p] == ["AAABBB", "CCCDDD", "AAABBB"]
         assert len([r for r in rows if r.get("path") == "/milestones"]) == 3
+
+
+E, POLICY = event("AAABBB"), EntryPolicy()
+MAPPED = tuple(replace(a, terms_sha256=sha256(PDF)) for a in APPROVED)
+ALL = [m for p in ("AAABBB", "CCCDDD") for m in pair_markets(p)]
+MOVED = [{**m, "ticker": f"{E}-AAA"} if m["ticker"].endswith("CCC") else m for m in pair_markets("CCCDDD")]  # A 场的一个市场改属 C 场
+
+
+def replayed(tmp_path, *pages):
+    """每轮一分钟，第 i 轮的目录按 pages[i] 逐页返回；每页是 (状态, 正文)。走采集、落盘、段回读、时点目录。返回 (目录, 各轮时刻, 各轮失败, 记录)。"""
+    world, queue, ends, failed = World(), [], [], []
+
+    def respond(path, q, n):
+        return (lambda x: (x[0], {}, x[1]))(queue.pop(0)) if path == "/markets" else site(["AAABBB", "CCCDDD"])(path, q, n)
+
+    with http_server(respond) as (port, _), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        c = world.capture(store, port, fixtures_s=60)
+        for i, chain in enumerate(pages):
+            world.s = max(world.s, 60.0 * i)
+            queue[:] = chain
+            failed.append(c.round())
+            ends.append(world.ns())
+    rows = list(verify_evidence(tmp_path / "d").reader.records())
+    return NbaCatalog(rows, "synthetic", MAPPED), ends, failed, rows
+
+
+def good(rows=ALL, cursor=""):
+    return 200, {"markets": rows, "cursor": cursor}
+
+
+@pytest.mark.parametrize("flip", [1, -1], ids=["正序", "倒序"])
+@pytest.mark.parametrize("junk", [{}, {"event_ticker": E}, 7, None, [], {"ticker": ""}], ids=str)
+def test_分页器拒绝的页照样留存_其中的归属冲突从采集贯通到目录(tmp_path, flip, junk):
+    c, ends, failed, rows = replayed(tmp_path, [good()], [(200, {"markets": [*MOVED, junk][::flip], "cursor": ""})], [good()])
+    alone, *_ = replayed(tmp_path / "alone", [good()])
+    assert failed == [[], ["markets"], []] and c.entry(E, ends[0], POLICY).game
+    assert replace(c.entry(E, ends[0], POLICY).game, evidence_ids=()) == replace(alone.entry(E, ends[0], POLICY).game, evidence_ids=()) and c.owner_at(f"{E}-AAA", ends[0]).value == (E, "team-AAA")
+    kept = [x for x in rows if x.get("path") == "/markets"]
+    assert len(kept) == 3 and [x["event"] for x in rows if x.get("job") == "nba:markets"] == ["failed"]
+    for at in ends[1:]:
+        e = c.entry(E, at, POLICY)
+        assert (e.game, e.reason, c.owner_at(f"{E}-AAA", at).reason) == (None, "market_identity_conflict", "conflict")
+        assert {x["raw_ref"] for x in kept[:2]} <= set(e.evidence_ids)
+
+
+@pytest.mark.parametrize("body", ['{"markets": [{"ticker": "x', "[]", {"markets": [1], "cursor": ""}, {"markets": None, "cursor": ""}, {}], ids=str)
+def test_涉及哪些比赛不明的页_暂停各场并逐场恢复_不算归属冲突(tmp_path, body):
+    c, ends, failed, rows = replayed(tmp_path, [good()], [(200, body)], [good(pair_markets("AAABBB"))], [good()])
+    assert failed == [[], ["markets"], [], []] and len([x for x in rows if x.get("path") == "/markets"]) == 4
+    reasons = [[c.entry(event(p), at, POLICY).reason for p in ("AAABBB", "CCCDDD")] for at in ends]
+    assert reasons == [[None, None], ["listing_page_unreadable"] * 2, [None, "listing_page_unreadable"], [None, None]]
+    assert all(c.owner_at(m["ticker"], ends[-1]).ok for m in ALL)
+
+
+def test_坏游标返回首页不算新的快照_真正的新快照照常(tmp_path):
+    a, b = pair_markets("AAABBB"), pair_markets("CCCDDD")
+    chains = [[good(a, "x"), good(b)], [good(a, "x"), good(a)], [good(a, "x"), good(b)], [good(a, "x"), good([*b, a[0]])]]
+    c, ends, failed, rows = replayed(tmp_path, *chains)
+    assert failed == [[], ["markets"], [], ["markets"]] and len([x for x in rows if x.get("path") == "/markets"]) == 8
+    got = [[c.entry(event(p), at, POLICY).reason for p in ("AAABBB", "CCCDDD")] for at in ends]
+    assert got == [[None, None], ["listing_page_repeated", None], [None, None], ["listing_page_repeated"] * 2]
+    assert all(c.owner_at(m["ticker"], ends[-1]).ok for m in ALL)
+
+
+def windows(sent):
+    assert all(b - a >= GAP_S - 1e-9 for a, b in zip(sent, sent[1:]))
+    return max(sum(t <= x < t + WINDOW_S for x in sent) for t in sent)
+
+
+@pytest.mark.parametrize("fault", [None, "/markets", "/milestones", "/series/" + SERIES, "pdf"])
+def test_按实际请求限速_含翻页条款重试与跨轮(tmp_path, fault):
+    """四页目录、十二场赛程，连续多轮不留空隙；fault 一路每三次有两次被限流。"""
+    world, sent, hits, pairs = World(), [], [], [f"{a}{a}{a}{b}{b}{b}" for a, b in zip("ABCDEFGHIJKL", "MNOPQRSTUVWX")]
+    rows = [m for p in pairs for m in pair_markets(p)]
+
+    def respond(path, q, n):
+        sent.append(world.s)
+        name = "pdf" if path.startswith("/contract_terms/") else path
+        if name == fault:
+            hits.append(1)
+            if len(hits) % 3:
+                return 429, {"Retry-After": "0"} if len(hits) % 2 else {}, {}
+        if path == "/markets":
+            i = int(q.get("cursor", 0))
+            return 200, {}, {"markets": rows[i * 6 : i * 6 + 6], "cursor": str(i + 1) if i < 3 else ""}
+        if path == "/milestones":
+            return 200, {}, {"milestones": [], "cursor": ""}
+        return site(())(path, q, n)
+
+    with http_server(respond) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        c = world.capture(store, port, fixtures_s=60)
+        for _ in range(5):
+            c.round()
+    assert len(sent) == len(seen) >= 2 * WINDOW_MAX and windows(sent) <= WINDOW_MAX
+    assert windows(sent) == WINDOW_MAX or fault  # 界限确实顶到，不是碰巧没超
+
+
+def test_节流器按发出时刻计_叫停后不再发出():
+    world = World()
+    gate, sent = Throttle(lambda: world.s, world.sleep), []
+    for pause in [0, 0, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 0]:
+        world.s += pause
+        gate()
+        sent.append(world.s)
+    assert windows(sent) == WINDOW_MAX and sent[1] - sent[0] < GAP_S + 0.01 and sent[11] - sent[0] >= WINDOW_S
+    halted = Throttle(lambda: 0.0, lambda s: None)  # 等待立即返回而时间没走，即被叫停
+    halted()
+    with pytest.raises(Stopped):
+        halted()
+
+
+def test_中途叫停时已取得的照样落盘(tmp_path):
+    with http_server(site(["AAABBB"])) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        world = World()
+        c = world.capture(store, port)
+        c.throttle.sleep = lambda s: None
+        assert c.round() == [] and len(seen) == 1
+    assert [x["path"] for x in verify_evidence(tmp_path / "d").reader.records() if x["kind"] == "rest_page"] == [f"/series/{SERIES}"]
 
 
 def test_入口只取一轮并以退出码表示失败(tmp_path):
