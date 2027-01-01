@@ -7,6 +7,7 @@
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from kqr.core.strict import strict
 from kqr.models.interface import TrainingExample
@@ -140,7 +141,7 @@ def allocate(plan: SplitPlan, units: Iterable[Unit]) -> tuple[Allocation, ...]:
                 place = "unproven_label" if place in ("train", "validation", "label_unknown_at_cutoff") else place
             into = sets if place in ("train", "validation", "test") else excluded
             into.update((u.sample_id, place) for u in members[g])
-        out.append(Allocation(fold, sets, excluded))
+        out.append(Allocation(fold, MappingProxyType(sets), MappingProxyType(excluded)))
     return tuple(out)
 
 

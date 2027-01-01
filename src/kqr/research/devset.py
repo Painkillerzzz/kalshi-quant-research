@@ -3,7 +3,8 @@
 用途是在正式评估的同源核验完成之前，先让研究者比较概率预测。这里的结果一律是描述性的：
 - 只含概率评分，没有成交、资金与收益，不给晋级结论，也不能充当开封盲测所需的测试批次；
 - 盲测段由登记库给出，样本、请求与标签都不读取，只报数量；
-- 标签按切分之后的样本键另行读取。拟合方只拿到截止前已知的训练标签，测试标签只在评分器手里；
+- 先凭不含答案的可知时刻判定整组资格，再按截止时刻逐次读取标签，截止之后的修订也不返回；
+- 拟合方每轮只拿到本轮的 Job 或 handout 目录，其中标签都在该轮截止前已知。全量归档 archive 只供评分端；
 - 放弃、未结算、无法作答的样本都留在覆盖率分母里，并按原因列数；
 - 每次运行逐轮登记，失败也算一次尝试，区间按研究族的全部尝试校正。
 
@@ -18,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 from kqr.core.canonical import digest, sha256
 from kqr.core.strict import strict
@@ -32,6 +34,7 @@ from kqr.research.trading import text
 
 SCHEMA = "devset/1"
 MODEL = "model"
+MANIFEST = "devset-manifest.json"
 SCENARIO = "descriptive"  # 不是登记的必跑情景，所以这些运行凑不成开封盲测的测试批次
 NOT_PREDICTORS = ("no_trade",)
 
@@ -94,34 +97,61 @@ class Job:
     seed: int
 
 
+class Labels(Protocol):
+    """标签的来源，即 kqr.data.vault.Vault 的两个方法。"""
+
+    def known_at(self, sample_ids: Iterable[str], *, exploratory: bool = False) -> Mapping[str, int | None]:
+        """各样本的结果首次齐备的时刻，不含答案。尚未结算或没有时间证据的为空。"""
+        ...
+
+    def scorer(self, known_by_ns: int, *, exploratory: bool = False) -> Callable[[Iterable[str]], Mapping[str, Sequence[Label]]]:
+        """返回取标签的函数，只给出截至 known_by_ns（含）已知的最新一版；届时没有结果的样本不返回。"""
+        ...
+
+
 class DevSet:
-    """用 freeze 构造。标签只经 training 与评分流出。"""
+    """用 freeze 构造。标签只经 job 与评分流出，轮次一律按序号指定，不接受外来的切分。"""
 
-    def __init__(self, experiment: Experiment, samples: tuple[Sample, ...], labels: Mapping[str, tuple[Label, ...]], withheld: Mapping[str, int], sealed: tuple[tuple[int, int], ...]):
+    def __init__(self, experiment: Experiment, samples: tuple[Sample, ...], known: Mapping[str, int | None], limits: Mapping[str, int], read: "_Reader", withheld: Mapping[str, int], sealed: tuple[tuple[int, int], ...]):
         self.experiment, self.samples, self.withheld, self.sealed = experiment, {s.sample_id: s for s in samples}, dict(withheld), sealed
-        self._labels = dict(labels)
         self.days = group_days(samples, experiment.resampling, named_days(samples))  # 由全集定好，谁放弃了哪次决策都不改变
-        exploratory = experiment.scope.exploratory
-        self.allocations: tuple[Allocation, ...] = allocate(experiment.split, (Unit(s.sample_id, s.group_id, s.decision_time_ns, _known(labels.get(s.sample_id), exploratory)) for s in samples))
-        self.digest = digest({"schema": SCHEMA, "experiment_id": experiment.experiment_id, "samples": [_row(s) for s in samples], "labels": [[i, [asdict(x) for x in labels[i]]] for i in sorted(labels)]})
+        self.allocations: tuple[Allocation, ...] = allocate(experiment.split, (Unit(s.sample_id, s.group_id, s.decision_time_ns, known[s.sample_id]) for s in samples))
+        self._labels = read({i: t - 1 for i, t in limits.items()})  # 评分所用，截至各组之后最近一个盲测段之前
+        self._views = [{name: read({i: min(_cutoff(a.fold, name), limits[i] - 1) for i in a.ids(name)}) for name in ("train", "validation")} for a in self.allocations]
+        rows = lambda found: [[i, [asdict(x) for x in found[i]]] for i in sorted(found)]  # noqa: E731
+        self.digest = digest({
+            "schema": SCHEMA, "experiment_id": experiment.experiment_id, "samples": [_row(s) for s in samples], "known_at_ns": dict(sorted(known.items())),
+            "labels": rows(self._labels), "views": [{name: rows(v) for name, v in view.items()} for view in self._views],
+        })  # fmt: skip
 
-    def training(self, allocation: Allocation, name: str = "train") -> dict[str, TrainingExample]:
-        """训练或验证样本。切分已保证其标签在该段结束前可知；测试样本的标签不从这里给出。"""
+    def training(self, fold: int, name: str = "train") -> dict[str, TrainingExample]:
+        """一轮的训练或验证样本，标签取该段结束时已知的那一版。届时结果已被撤回的不在其中。"""
         if name not in ("train", "validation"):
             raise ValueError("测试标签只供评分")
-        return {i: self._example(i) for i in allocation.ids(name) if self.samples[i].request is not None}
+        a, found = self._at(fold), self._views[fold][name]
+        out = {i: TrainingExample(self.samples[i].request, found[i], self.samples[i].group_id) for i in a.ids(name) if i in found and self.samples[i].request is not None}
+        exploratory = self.experiment.scope.exploratory
+        if late := [i for i, e in out.items() if (at := e.known_at_ns(exploratory=exploratory)) is None or at > _cutoff(a.fold, name)]:
+            raise ValueError(f"{late[0]} 的标签在第 {fold} 轮的截止之后才可知")
+        return out
 
-    def questions(self, allocation: Allocation, name: str) -> dict[str, PredictionRequest]:
+    def questions(self, fold: int, name: str) -> dict[str, PredictionRequest]:
         """须作答的请求。是否已有结果不在其中说明。"""
-        return {i: s.request for i in allocation.ids(name) if (s := self.samples[i]).request is not None}
+        return {i: s.request for i in self._at(fold).ids(name) if (s := self.samples[i]).request is not None}
 
-    def _example(self, i: str) -> TrainingExample:
-        s = self.samples[i]
-        return TrainingExample(s.request, self._labels[i], s.group_id)
+    def job(self, fold: int, evaluate_on: str, *, params: Mapping[str, str], seed: int) -> Job:
+        if evaluate_on not in ("validation", "test"):
+            raise ValueError("只能评估验证段或测试段")
+        return Job(self._at(fold).fold, self.training(fold), self.training(fold, "validation") if evaluate_on == "test" else {}, self.questions(fold, evaluate_on), dict(params), seed)
 
-    def score(self, allocation: Allocation, name: str, answers: Mapping[str, Prediction | Abstention]) -> tuple[list, Counter]:
+    def _at(self, fold: int) -> Allocation:
+        if type(fold) is not int or not 0 <= fold < len(self.allocations):
+            raise ValueError("轮次须为登记切分内的序号")
+        return self.allocations[fold]
+
+    def score(self, fold: int, name: str, answers: Mapping[str, Prediction | Abstention]) -> tuple[list, Counter]:
         """核对一方的应答，返回可打分的各对，与不可打分的市场数。"""
-        questions = self.questions(allocation, name)
+        allocation, questions = self._at(fold), self.questions(fold, name)
         if missing := questions.keys() - answers.keys():
             raise ValueError(f"漏答 {len(missing)} 项，例如 {min(missing)}。不能给出概率的须写明放弃的原因")
         if extra := answers.keys() - questions.keys():
@@ -132,7 +162,7 @@ class DevSet:
             if isinstance(answers[i], Prediction) and answers[i].card.fit_time_ns > allocation.fold.fit_time_ns:
                 raise ValueError(f"{i} 的预测所用模型在训练截止之后才拟合")
             if i in self._labels:
-                pairs.append((self._example(i), answers[i]))
+                pairs.append((TrainingExample(request, self._labels[i], self.samples[i].group_id), answers[i]))
             else:
                 lost["unsettled"] += len(request.markets)
         for i in allocation.ids(name):
@@ -141,38 +171,75 @@ class DevSet:
         return pairs, lost
 
 
-def freeze(registry: Registry, experiment_id: str, samples: Iterable[Sample], labels: Callable[[tuple[str, ...]], Mapping[str, Sequence[Label]]]) -> DevSet:
-    """取定开发集。`labels` 只会被问到不在盲测段内的样本键，未结算的不返回即可。"""
+def freeze(registry: Registry, experiment_id: str, samples: Iterable[Sample], labels: Labels) -> DevSet:
+    """取定开发集。凡从最早决策到结果齐备与盲测段有交集的组，只问过可知时刻，从不读取其标签。
+
+    其余各组的标签只读到其后最近一个盲测段开始之前；那之后的修订不返回，也不据以改变任何结论。
+    """
     e = registry.experiment(experiment_id)
     if e.kind != "forecast":
         raise ValueError("开发集只作概率比较，须登记为 forecast 实验；交易结果只能走样本外正式入口")
     samples = tuple(sorted(samples, key=lambda s: (s.decision_time_ns, s.sample_id)))
     _check(e, samples)
-    sealed = registry.open_dev(experiment_id)
+    sealed, exploratory = registry.open_dev(experiment_id), e.scope.exploratory
     spans: dict[str, tuple[int, int]] = {}
     for s in samples:
         low, high = spans.get(s.group_id, (s.decision_time_ns, s.decision_time_ns))
         spans[s.group_id] = min(low, s.decision_time_ns), max(high, s.decision_time_ns)
     place = {g: _outside(e, sealed, *span) for g, span in spans.items()}
     wanted = tuple(s.sample_id for s in samples if place[s.group_id] is None)
-    found = {i: tuple(rows) for i, rows in labels(wanted).items()}
-    if extra := found.keys() - set(wanted):
-        raise ValueError(f"标签来源返回了没有询问的样本: {min(extra)}")
+    known = dict(labels.known_at(wanted, exploratory=exploratory))
+    if known.keys() != set(wanted):
+        raise ValueError("标签来源没有逐个回答所问样本的可知时刻")
     for s in samples:
-        if rows := found.get(s.sample_id):
-            if sorted(x.ticker for x in rows) != sorted(s.tickers):
-                raise ValueError(f"{s.sample_id} 的标签与市场不是一一对应")
-            if not e.scope.exploratory and any(x.tier == "V3" for x in rows):
-                raise ValueError(f"{s.sample_id} 的标签没有时间证据，只能用于探索实验")
-            latest = max(x.known_at_ns(exploratory=True) for x in rows)
-            if min(x.known_at_ns(exploratory=True) for x in rows) <= s.decision_time_ns:
-                raise ValueError(f"{s.sample_id} 的结果在决策时已知")
+        if (at := known.get(s.sample_id)) is not None:
             low, high = spans[s.group_id]
-            spans[s.group_id] = low, max(high, latest)
-            place[s.group_id] = place[s.group_id] or _outside(e, sealed, *spans[s.group_id])
+            spans[s.group_id] = low, max(high, at)
+    place = {g: place[g] or _outside(e, sealed, *span) for g, span in spans.items()}
     kept = tuple(s for s in samples if place[s.group_id] is None)
+    for s in kept:
+        if (at := known[s.sample_id]) is not None and at <= s.decision_time_ns:
+            raise ValueError(f"{s.sample_id} 的结果在决策时已知")
+    limits = {s.sample_id: min(low for low, _ in sealed if low > spans[s.group_id][1]) for s in kept}  # 本实验的盲测段总在其后
     withheld = Counter(place[s.group_id] for s in samples if place[s.group_id] is not None)
-    return DevSet(e, kept, {s.sample_id: found[s.sample_id] for s in kept if found.get(s.sample_id)}, withheld, sealed)
+    return DevSet(e, kept, {s.sample_id: known[s.sample_id] for s in kept}, limits, _Reader(labels, {s.sample_id: s for s in kept}, exploratory), withheld, sealed)
+
+
+class _Reader:
+    """按各样本自己的截止时刻读取标签，并核对来源没有多给。"""
+
+    def __init__(self, source: Labels, samples: Mapping[str, Sample], exploratory: bool):
+        self._source, self._samples, self._exploratory = source, samples, exploratory
+
+    def __call__(self, known_by: Mapping[str, int]) -> dict[str, tuple[Label, ...]]:
+        batches: dict[int, list[str]] = {}
+        for i, t in known_by.items():
+            batches.setdefault(t, []).append(i)
+        out = {}
+        for t, ids in sorted(batches.items()):
+            found = self._source.scorer(t, exploratory=self._exploratory)(tuple(ids))
+            if extra := found.keys() - set(ids):
+                raise ValueError(f"标签来源返回了没有询问的样本: {min(extra)}")
+            out |= {i: tuple(rows) for i, rows in found.items() if rows}
+            for i in ids:
+                if i in out:
+                    self._check(self._samples[i], out[i], t)
+        return out
+
+    def _check(self, s: Sample, rows: tuple[Label, ...], known_by_ns: int) -> None:
+        times = [x.known_at_ns(exploratory=self._exploratory) for x in rows]
+        if None in times:
+            raise ValueError(f"{s.sample_id} 的标签没有时间证据，只能用于探索实验")
+        if max(times) > known_by_ns:
+            raise ValueError(f"标签来源返回了 {s.sample_id} 在截止之后才可知的标签")
+        if sorted(x.ticker for x in rows) != sorted(s.tickers):
+            raise ValueError(f"{s.sample_id} 的标签与市场不是一一对应")
+        if min(times) <= s.decision_time_ns:
+            raise ValueError(f"{s.sample_id} 的结果在决策时已知")
+
+
+def _cutoff(fold: Fold, name: str) -> int:
+    return getattr(fold, name).end_ns
 
 
 def _check(e: Experiment, samples: tuple[Sample, ...]) -> None:
@@ -199,48 +266,68 @@ def _outside(e: Experiment, sealed: tuple[tuple[int, int], ...], first_ns: int, 
     return None if e.split.start_ns <= first_ns < e.split.end_ns else "outside_period"
 
 
-def _known(rows: Sequence[Label] | None, exploratory: bool) -> int | None:
-    times = [x.known_at_ns(exploratory=exploratory) for x in rows or ()]
-    return None if not times or None in times else max(times)
-
-
 # ---- 导出 ----
 
 
-def export(dev: DevSet, out: Path, *, code_commit: str) -> dict:
-    """写出只读目录，返回清单。相同输入逐字节相同。
+def archive(dev: DevSet, out: Path, *, code_commit: str) -> dict:
+    """写出评分端的全量归档，返回清单。相同输入逐字节相同。
 
-    测试与验证标签不写出；labels-train.jsonl 逐轮列出该轮训练段可用的标签。滚动切分里较早一轮的测试样本会成为较晚一轮的训练样本，
-    所以只可取用本轮的行。非合成数据不得写进 Git 工作区。
+    含各轮切分与各轮训练标签。滚动切分里较早一轮的测试样本会成为较晚一轮的训练样本，所以整包不得交给任何一轮的拟合方；
+    交给拟合方的用 handout。最后一次用作测试的答案不写出。
     """
-    parent, synthetic = Path(out).absolute().parent.resolve(strict=True), dev.experiment.scope.environment == "synthetic"
-    if os.path.lexists(out):
-        raise ValueError("输出目录已存在，不覆盖")
-    if not synthetic and any((p / ".git").exists() for p in (parent, *parent.parents)):
-        raise ValueError("非合成数据不能写进 Git 工作区")
-    folds = [[a.fold.index, i, a.sets.get(i) or a.excluded[i]] for a in dev.allocations for i in dev.samples]
-    train = [{"fold": a.fold.index, "sample_id": i, "labels": [asdict(x) for x in dev._labels[i]]} for a in dev.allocations for i in a.ids("train") if i in dev._labels]
+    train = [{"fold": a.fold.index, "sample_id": i, "labels": [asdict(x) for x in e.labels]} for a in dev.allocations for i, e in dev.training(a.fold.index).items()]
     files = {
         "samples.jsonl": [_row(s) for s in dev.samples.values()],
-        "folds.jsonl": [{"fold": f, "sample_id": i, "set": s} for f, i, s in folds],
+        "folds.jsonl": [{"fold": a.fold.index, "sample_id": i, "set": a.sets.get(i) or a.excluded[i]} for a in dev.allocations for i in dev.samples],
         "labels-train.jsonl": train,
     }
-    body = {name: "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n" for r in rows) for name, rows in files.items()}
     manifest = {
-        "schema": SCHEMA, "status": "descriptive_only", "experiment_id": dev.experiment.experiment_id, "environment": dev.experiment.scope.environment, "exploratory": dev.experiment.scope.exploratory,
-        "code_commit": code_commit, "devset_digest": dev.digest, "split": asdict(dev.experiment.split), "sealed_windows": [list(x) for x in dev.sealed],
+        "audience": "scorer_only", "devset_digest": dev.digest, "split": asdict(dev.experiment.split), "sealed_windows": [list(x) for x in dev.sealed],
         "counts": {"samples": len(dev.samples), "groups": len({s.group_id for s in dev.samples.values()}), "unsettled": len(dev.samples.keys() - dev._labels.keys()),
                    "excluded": dict(sorted(Counter(s.excluded for s in dev.samples.values() if s.excluded).items())), "withheld": dict(sorted(dev.withheld.items()))},
-        "folds": [{"fold": a.fold.index, "fit_time_ns": a.fold.fit_time_ns, **{k: asdict(getattr(a.fold, k)) for k in ("train", "validation", "test")}, "counts": dict(sorted(Counter((*a.sets.values(), *a.excluded.values())).items()))} for a in dev.allocations],
-        "files": {name: sha256(x) for name, x in sorted(body.items())},
+        "folds": [_windows(a.fold) | {"counts": dict(sorted(Counter((*a.sets.values(), *a.excluded.values())).items()))} for a in dev.allocations],
     }  # fmt: skip
-    work = parent / f".{Path(out).name}.partial-{os.getpid()}"
+    return _write(dev, Path(out), files, manifest, code_commit)
+
+
+def handout(dev: DevSet, fold: int, out: Path, *, code_commit: str, evaluate_on: str = "test") -> dict:
+    """写出一轮交给拟合方的目录：本轮训练样本与标签、待答请求；评估测试段时另有验证样本与标签。内容与 job 相同。
+
+    不含待答样本的任何标签，也不给开发集摘要：它含全部标签，样本很少时可据以试出答案。较晚一轮的目录含较早一轮的答案，
+    所以每轮只交付自己的目录，由接入方保证拟合进程读不到别的。
+    """
+    job = dev.job(fold, evaluate_on, params={}, seed=0)
+    labelled = lambda found: [_row(dev.samples[i]) | {"labels": [asdict(x) for x in e.labels]} for i, e in found.items()]  # noqa: E731
+    files = {"train.jsonl": labelled(job.training), "validation.jsonl": labelled(job.validation), "questions.jsonl": [_row(dev.samples[i]) for i in job.questions]}
+    return _write(dev, Path(out), files, {"audience": "fitter", "evaluate_on": evaluate_on, "fold": _windows(job.fold), "counts": {n: len(rows) for n, rows in files.items()}}, code_commit)
+
+
+def _windows(f: Fold) -> dict:
+    return {"fold": f.index, "fit_time_ns": f.fit_time_ns, **{k: asdict(getattr(f, k)) for k in ("train", "validation", "test")}}
+
+
+def _write(dev: DevSet, out: Path, files: Mapping[str, list], manifest: dict, code_commit: str) -> dict:
+    """写成只读目录。非合成数据不得写进 Git 工作区；目录不得套在另一份导出里。"""
+    e = dev.experiment
+    parent = out.absolute().parent.resolve(strict=True)
+    if os.path.lexists(out):
+        raise ValueError("输出目录已存在，不覆盖")
+    if e.scope.environment != "synthetic" and any((p / ".git").exists() for p in (parent, *parent.parents)):
+        raise ValueError("非合成数据不能写进 Git 工作区")
+    if any((p / MANIFEST).exists() for p in (parent, *parent.parents)):
+        raise ValueError("不能写进另一份导出的目录里")
+    body = {name: "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n" for r in rows) for name, rows in files.items()}
+    manifest = {
+        "schema": SCHEMA, "status": "descriptive_only", "experiment_id": e.experiment_id, "environment": e.scope.environment, "exploratory": e.scope.exploratory, "code_commit": code_commit,
+        **manifest, "files": {name: sha256(x) for name, x in sorted(body.items())},
+    }  # fmt: skip
+    work = parent / f".{out.name}.partial-{os.getpid()}"
     work.mkdir(mode=0o700)
     try:
-        for name, content in (body | {"manifest.json": json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"}).items():
+        for name, content in (body | {MANIFEST: json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"}).items():
             (work / name).write_text(content, encoding="utf-8")
             (work / name).chmod(0o400)
-        work.rename(parent / Path(out).name)
+        work.rename(parent / out.name)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -261,49 +348,61 @@ def describe(
     registry: Registry, dev: DevSet, launch: Callable[[Job], Answers], *, params: Mapping[str, str], seed: int, code_commit: str,
     alpha: float = 0.05, evaluate_on: str = "test", remaining_edges_ns: Sequence[int] = (),
 ) -> dict:  # fmt: skip
-    """逐轮交出任务、核对应答、打分，返回可直接写成 JSON 的描述性报告。
+    """逐轮交出任务、核对应答、打分，返回可直接写成 JSON 的描述性报告。整批在登记库中有一条起止记录，汇总失败也写明。
 
+    步长小于验证时长时各轮的验证段重叠，同一决策会计分几次，所以不能用来评估验证段；测试段按登记规则从不重叠。
     应答须含 `model` 与登记的各基准（不交易除外），另可多给。各方只在全部都打了分的决策上比较。
     """
     if evaluate_on not in ("validation", "test"):
         raise ValueError("只能评估验证段或测试段")
     e = dev.experiment
+    if evaluate_on == "validation" and len(dev.allocations) > 1 and e.split.step_ns < e.split.validation_ns:
+        raise ValueError("步长小于验证时长，各轮的验证段重叠，同一决策会重复计分；请改评估测试段，或另行登记步长不小于验证时长的切分")
     required = {MODEL, *(b for b in e.baselines if b not in NOT_PREDICTORS)}
     protocol = digest({"schema": SCHEMA, "devset": dev.digest, "evaluate_on": evaluate_on, "alpha": repr(alpha), "remaining_edges_ns": list(remaining_edges_ns)})
     pairs: dict[str, list] = {}
     lost, per_fold = Counter(), []
-    for a in dev.allocations:
-        job = Job(a.fold, dev.training(a), dev.training(a, "validation") if evaluate_on == "test" else {}, dev.questions(a, evaluate_on), dict(params), seed)
-        manifest = digest({"devset": dev.digest, "fold": a.fold.index, "evaluate_on": evaluate_on, "training": sorted(job.training), "questions": sorted(job.questions)})
-        trial = Trial(e.experiment_id, dict(params), evaluate_on, a.fold.index, SCENARIO, seed, code_commit, manifest, "started", exploratory=e.scope.exploratory, protocol_digest=protocol)
-        attempt = registry.begin(trial)
-        try:
-            answers = launch(job)
-            if missing := required - answers.keys():
-                raise ValueError(f"缺少登记的预测者: {sorted(missing)}")
-            if pairs and pairs.keys() != answers.keys():
-                raise ValueError("各轮的预测者不同")
-            scored = {}
-            for name in sorted(answers):
-                rows, gone = dev.score(a, evaluate_on, answers[name])
-                scored[name] = rows
-            found = _fold_metrics(scored, sum(gone.values()))
-            evidence = {f"forecast:{n}": digest([[i, _answer(answers[n][i])] for i in sorted(answers[n])]) for n in sorted(answers)}
-        except BaseException as err:
-            registry.finish(attempt, replace(trial, status="failed", failure=f"{type(err).__name__}: {err}"))
-            raise
-        registry.finish(attempt, replace(trial, status="completed", metrics=found, evidence=evidence))
-        for name, rows in scored.items():
-            pairs.setdefault(name, []).extend(rows)
-        lost += gone  # 各方相同：只取决于样本与标签
-        per_fold.append({"fold": a.fold.index, "attempt": attempt, "training": len(job.training), "questions": len(job.questions), "metrics": found})
-    attempts = registry.multiplicity(e.family_id)
-    return {
-        "schema": "devset-report/1", "status": "descriptive_only", "limits": ["只比较概率，没有成交、费用与收益", "未作盘口、合约全集与策略输入的同源核验，不能用于晋级或开封盲测"],
-        "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.head(),
-        "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dict(sorted(dev.withheld.items())), "folds": per_fold,
-        **_compare(dev, pairs, lost, alpha, attempts, remaining_edges_ns),
-    }  # fmt: skip
+    batch, done = registry.begin_dev(e.experiment_id, protocol), []
+    try:
+        for a in dev.allocations:
+            job = dev.job(a.fold.index, evaluate_on, params=params, seed=seed)
+            manifest = digest({"devset": dev.digest, "fold": a.fold.index, "evaluate_on": evaluate_on, "training": sorted(job.training), "questions": sorted(job.questions)})
+            trial = Trial(e.experiment_id, dict(params), evaluate_on, a.fold.index, SCENARIO, seed, code_commit, manifest, "started", exploratory=e.scope.exploratory, protocol_digest=protocol)
+            attempt = registry.begin(trial)
+            done.append(attempt)
+            try:
+                answers = launch(job)
+                if missing := required - answers.keys():
+                    raise ValueError(f"缺少登记的预测者: {sorted(missing)}")
+                if pairs and pairs.keys() != answers.keys():
+                    raise ValueError("各轮的预测者不同")
+                scored = {}
+                for name in sorted(answers):
+                    rows, gone = dev.score(a.fold.index, evaluate_on, answers[name])
+                    scored[name] = rows
+                found = _fold_metrics(scored, sum(gone.values()))
+                evidence = {f"forecast:{n}": digest([[i, _answer(answers[n][i])] for i in sorted(answers[n])]) for n in sorted(answers)}
+            except BaseException as err:
+                registry.finish(attempt, replace(trial, status="failed", failure=f"{type(err).__name__}: {err}"))
+                raise
+            registry.finish(attempt, replace(trial, status="completed", metrics=found, evidence=evidence))
+            for name, rows in scored.items():
+                pairs.setdefault(name, []).extend(rows)
+            lost += gone  # 各方相同：只取决于样本与标签
+            per_fold.append({"fold": a.fold.index, "attempt": attempt, "training": len(job.training), "questions": len(job.questions), "metrics": found})
+        attempts = registry.multiplicity(e.family_id)
+        report = {
+            "schema": "devset-report/1", "status": "descriptive_only", "limits": ["只比较概率，没有成交、费用与收益", "未作盘口、合约全集与策略输入的同源核验，不能用于晋级或开封盲测"],
+            "environment": e.scope.environment, "exploratory": e.scope.exploratory, "experiment_id": e.experiment_id, "devset_digest": dev.digest, "protocol_digest": protocol, "registry_head": registry.head(),
+            "params": dict(params), "seed": seed, "code_commit": code_commit, "evaluate_on": evaluate_on, "attempts": attempts, "withheld": dict(sorted(dev.withheld.items())), "folds": per_fold,
+            **_compare(dev, pairs, lost, alpha, attempts, remaining_edges_ns),
+        }  # fmt: skip
+        body = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except BaseException as err:
+        registry.finish_dev(batch, done, failure=f"{type(err).__name__}: {err}")
+        raise
+    registry.finish_dev(batch, done, report_sha256=sha256(body))
+    return report
 
 
 def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, alpha: float, attempts: int, edges: Sequence[int]) -> dict:
@@ -314,7 +413,8 @@ def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, alpha: float
     if not answered:
         return out | {"insufficient": "没有可打分的样本"}
     sets = {n: score(rows) for n, rows in pairs.items()}
-    shared = set.intersection(*({(r.ticker, r.decision_time_ns) for r in s.rows} for s in sets.values()))
+    keys = {n: {(r.ticker, r.decision_time_ns) for r in s.rows} for n, s in sets.items()}
+    shared = set.intersection(*keys.values())
     same = {n: replace(s, rows=tuple(r for r in s.rows if (r.ticker, r.decision_time_ns) in shared)) for n, s in sets.items()}
     rows = next(iter(same.values())).rows
     out["universe"] |= {"common_scored": len(shared), "common_coverage": len(shared) / total, "groups": len({r.group_id for r in rows}), "days": len({dev.days[r.group_id] for r in rows})}
@@ -322,7 +422,8 @@ def _compare(dev: DevSet, pairs: Mapping[str, list], lost: Counter, alpha: float
         out["models"][n] = {"scored": len(s.rows), "coverage": len(s.rows) / total, "skipped": dict(sorted(s.skipped.items()))} | _guard(lambda: _metrics(dev, same[n], alpha, attempts, edges))  # noqa: B023
     for n in sets:
         if n != MODEL:  # 同时与几方比较，也是多次检验
-            out["differences"][f"{MODEL}_minus_{n}"] = _guard(lambda: _finite(asdict(compare(same[MODEL], same[n], e.resampling, alpha=alpha, attempts=attempts * (len(sets) - 1), exploratory=e.scope.exploratory, days=dev.days))))  # noqa: B023
+            own = {"only_model": len(keys[MODEL] - keys[n]), "only_baseline": len(keys[n] - keys[MODEL]), "both_scored": len(keys[MODEL] & keys[n])}  # 裁成共同样本之前
+            out["differences"][f"{MODEL}_minus_{n}"] = own | _guard(lambda: {k: v for k, v in _finite(asdict(compare(same[MODEL], same[n], e.resampling, alpha=alpha, attempts=attempts * (len(sets) - 1), exploratory=e.scope.exploratory, days=dev.days))).items() if k not in ("only_model", "only_baseline")})  # noqa: B023
     return out | {"events": _events(dev, pairs, alpha, attempts)}
 
 
@@ -379,4 +480,4 @@ def _fold_metrics(scored: Mapping[str, list], lost: int) -> dict[str, str]:
 def _answer(a: Prediction | Abstention) -> list:
     if isinstance(a, Abstention):
         return ["abstained", a.request_digest, a.reason]
-    return ["predicted", a.request_digest, digest(asdict(a.card)), [[s.name, repr(s.probability), sorted(s.yes_markets), s.abnormal] for s in a.states]]
+    return ["predicted", a.request_digest, digest(asdict(a.card)), [[s.name, repr(s.probability), sorted(s.yes_markets), s.abnormal] for s in a.states], sorted(a.strata.items()), list(a.quality_flags)]

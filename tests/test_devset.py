@@ -17,7 +17,7 @@ import pytest
 from kqr.data.types import Sample as Key
 from kqr.data.types import UniverseRow
 from kqr.models.interface import Abstention, Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State
-from kqr.research.devset import SCENARIO, Sample, describe, export, freeze
+from kqr.research.devset import SCENARIO, Sample, archive, describe, freeze, handout
 from kqr.research.experiment import Experiment, Trial
 from kqr.research.registry import BlindRefused, Registry
 from kqr.research.splits import Unit, allocate, assign
@@ -53,15 +53,40 @@ def world(n=50, skip=()):
 
 
 class Labels:
-    """次日 06 时可知。记下被问过哪些样本。"""
+    """次日 06 时可知。记下问过哪些样本的时刻，又真正读了哪些样本、以什么为截止。versions 另给 日 → [(可知时刻, 结果)]，结果为空即撤回。"""
 
-    def __init__(self, unsettled=(), result=lambda d: "yes" if d % 2 else "no", known=lambda d: (d + 1) * D + 6 * H):
-        self.unsettled, self.result, self.known, self.asked = unsettled, result, known, []
+    def __init__(self, unsettled=(), result=lambda d: "yes" if d % 2 else "no", known=lambda d: (d + 1) * D + 6 * H, versions=None):
+        self.unsettled, self.result, self.known, self.versions, self.asked, self.reads = unsettled, result, known, versions or {}, [], []
 
-    def __call__(self, ids):
+    def rows(self, i):
+        d = int(i[1:].split("@")[0])
+        return d, [] if d in self.unsettled else self.versions.get(d, [(self.known(d), self.result(d))])
+
+    def known_at(self, ids, *, exploratory=False):
         self.asked += ids
-        days = {i: int(i[1:].split("@")[0]) for i in ids}
-        return {i: (Label(f"E{d}-A", self.result(d), "e", "V1", self.known(d)),) for i, d in days.items() if d not in self.unsettled}
+        return {i: min((t for t, x in self.rows(i)[1] if x), default=None) for i in ids}
+
+    def scorer(self, known_by_ns, *, exploratory=False):
+        def ask(ids):
+            self.reads += [(i, known_by_ns) for i in ids]
+            seen = {i: (d, max((v for v in rows if v[0] <= known_by_ns), default=None)) for i in ids for d, rows in [self.rows(i)]}
+            return {i: (Label(f"E{d}-A", v[1], "e", "V1", v[0]),) for i, (d, v) in seen.items() if v and v[1]}
+        return ask
+
+    @property
+    def read(self):
+        return {int(i[1:].split("@")[0]) for i, _ in self.reads}
+
+
+class Given(Labels):
+    """换掉取标签的回答，可知时刻照旧。"""
+
+    def __init__(self, answer, **kw):
+        super().__init__(**kw)
+        self.answer = answer
+
+    def scorer(self, known_by_ns, *, exploratory=False):
+        return lambda ids: self.answer(ids)
 
 
 def predict(request, p, fit=0):
@@ -153,24 +178,62 @@ def test_whether_a_test_sample_has_settled_does_not_decide_its_place():
 def test_labels_are_never_requested_for_the_blind_period(reg):
     labels = Labels()
     dev = frozen(reg, labels=labels)
-    assert max(int(i[1:].split("@")[0]) for i in labels.asked) == 39 and len(dev.samples) == 80
+    assert max(int(i[1:].split("@")[0]) for i in labels.asked) == max(labels.read) == 39 and len(dev.samples) == 80
     assert dev.withheld == {"blind": 16, "outside_period": 4}
 
 
 def test_a_group_whose_result_comes_in_the_blind_period_is_withheld(reg):
-    dev = frozen(reg, labels=Labels(known=lambda d: 42 * D if d == 38 else (d + 1) * D + 6 * H))
-    assert "E38@1" not in dev.samples and dev.withheld["blind"] == 18
+    """G5-EVAL-27：恰在盲测起点可知也算跨入，且只问过时刻，没有读过答案。"""
+    labels = Labels(known=lambda d: 42 * D if d == 38 else (d + 1) * D + 6 * H)
+    dev = frozen(reg, labels=labels)
+    assert "E38@1" not in dev.samples and dev.withheld["blind"] == 18 and 38 not in labels.read
+    just = Labels(known=lambda d: 42 * D - 1 if d == 38 else (d + 1) * D + 6 * H)
+    assert "E38@1" in frozen(reg, labels=just).samples and 38 in just.read
+
+
+OTHER = {"end_ns": 27 * D, "blind_start_ns": 30 * D, "blind_end_ns": 35 * D}
 
 
 def test_another_experiments_blind_period_is_respected(reg):
-    """另一研究族在同一系列上的盲测段落在本实验的滚动段内。"""
-    other = experiment(family_id="OTHER", split={"end_ns": 27 * D, "blind_start_ns": 30 * D, "blind_end_ns": 35 * D})
-    reg.register(other)
+    """另一研究族在同一系列上的盲测段落在本实验的滚动段内。第 29 天的结果在第 30 天才公布，只问时刻，不读答案。"""
+    reg.register(experiment(family_id="OTHER", split=OTHER))
     labels = Labels()
     dev = frozen(reg, labels=labels)
     days = {int(i[1:].split("@")[0]) for i in labels.asked}
-    assert not days & set(range(30, 35)) and 29 in days
-    assert not {"E29@1", "E30@1"} & dev.samples.keys()  # 第 29 天的结果在第 30 天才公布
+    assert not days & set(range(30, 35)) and 29 in days and not labels.read & set(range(29, 35))
+    assert not {"E29@1", "E30@1"} & dev.samples.keys()
+    assert all(t < 30 * D for i, t in labels.reads if int(i[1:].split("@")[0]) < 30)
+
+
+def test_one_late_member_withholds_the_whole_group_unread(reg):
+    """组内一项的结果跨入盲测段，其余各项的答案也不读。"""
+    reg.register(experiment(family_id="OTHER", split=OTHER))
+    samples = [replace(s, group_id=f"G{s.decision_time_ns // D // 2}") for s in world()]
+    labels = Labels(known=lambda d: (d + 1) * D + 6 * H if d != 29 else 31 * D)
+    dev = frozen(reg, samples, labels, experiment(split={"group_rule": "station_day"}))
+    assert not {"E28@1", "E29@1"} & dev.samples.keys() and not labels.read & {28, 29} and "E27@1" in dev.samples
+
+
+@pytest.mark.parametrize("late", ["yes", "no", None])
+def test_a_revision_inside_the_blind_period_is_never_returned(reg, tmp_path, late):
+    """先公布、后在盲测段内修订或撤回：用段前已知的那一版，修订成什么都不改变任何产物。"""
+    reg.register(experiment(family_id="OTHER", split=OTHER))
+    first = frozen(reg, labels=Labels(versions={20: [(21 * D, "yes")]}))
+    revised = frozen(reg, labels=Labels(versions={20: [(21 * D, "yes"), (31 * D, late)]}))
+    assert revised.digest == first.digest and revised._labels["E20@1"][0].available_at_ns == 21 * D
+
+
+@pytest.mark.parametrize("bad", [(Label("X", "yes", "e", "V1", 31 * D),), (Label("E29-A", "no", "e", "V1", 31 * D),)])
+def test_protected_answers_cannot_change_an_error(reg, bad):
+    """来源里受保护的标签即使不合约定，也读不到，不报错。"""
+    reg.register(experiment(family_id="OTHER", split=OTHER))
+    plain = Labels()
+    seen = lambda ids: {i: bad for i in ids if i.startswith("E29@")} | {i: (Label(f"{i.split('@')[0]}-A", "yes", "e", "V1", plain.known_at([i])[i]),) for i in ids if int(i[1:].split("@")[0]) < 5}  # noqa: E731
+
+    class Mixed(Given):
+        def scorer(self, known_by_ns, *, exploratory=False):
+            return lambda ids: {i: x for i, x in seen(ids).items() if x == bad or x[0].available_at_ns <= known_by_ns}
+    assert "E29@1" not in frozen(reg, labels=Mixed(None)).samples
 
 
 def test_data_already_exported_cannot_become_a_blind_period(reg):
@@ -227,6 +290,29 @@ def test_later_labels_and_samples_do_not_change_an_earlier_job(reg, tmp_path):
     assert jobs[0] == jobs[n] and jobs[-1] != jobs[n - 1]
 
 
+def test_training_uses_the_version_known_at_the_cutoff(reg):
+    """第 3 天的结果第 4 天公布、第 15 天更正：第 0 轮（第 10 天截止）用原版，第 1 轮（第 15 天截止）起用更正版，评分用更正版。"""
+    dev = frozen(reg, labels=Labels(versions={3: [(4 * D + H, "yes"), (15 * D, "no")], 4: [(5 * D + H, "yes"), (9 * D, None)]}))
+    assert [dev.training(k)["E3@1"].labels[0].result for k in range(3)] == ["yes", "no", "no"]
+    assert dev._labels["E3@1"][0].result == "no"
+    assert "E4@1" not in dev.training(0) and "E4@1" in dev.samples  # 截止前已撤回
+
+
+def test_a_caller_cannot_choose_or_alter_the_allocation(reg):
+    """G5-EVAL-26：切分已冻结，轮次只按序号指定，测试标签取不到。"""
+    dev = frozen(reg)
+    with pytest.raises(TypeError):
+        dev.allocations[0].sets["E18@1"] = "train"
+    forged = replace(dev.allocations[0], sets={"E18@1": "train"})
+    for bad in (forged, True, -1, 99):
+        with pytest.raises(ValueError, match="轮次"):
+            dev.training(bad)
+    with pytest.raises(ValueError, match="只供评分"):
+        dev.training(0, "test")
+    dev.allocations = (forged, *dev.allocations[1:])  # 连对象的属性也换掉，仍取不到
+    assert "E18@1" not in dev.training(0)
+
+
 # ---- 评分 ----
 
 
@@ -271,6 +357,48 @@ def test_too_few_days_give_no_interval(reg):
     assert "insufficient" in r["models"]["model"] and "brier" not in r["models"]["model"]
     nothing = run(reg, frozen(reg, labels=Labels(unsettled=range(50))))
     assert nothing["insufficient"] and nothing["universe"]["not_scorable"] == {"unsettled": 40} and nothing["models"] == {}
+
+
+def test_overlapping_validation_windows_are_refused_before_anything_runs(reg):
+    """G5-EVAL-28：验证 10 天、步长与测试各 5 天，逐轮可以完成，汇总却会重复计分。测试段不重叠，照常可用。"""
+    dev = frozen(reg, e=experiment(split={"validation_ns": 10 * D}))
+    with pytest.raises(ValueError, match="重复计分"):
+        run(reg, dev, lambda job: pytest.fail("不应启动"), evaluate_on="validation")
+    assert reg._bodies("begin") == [] and reg.dev_runs(dev.experiment.experiment_id) == []
+    assert run(reg, dev)["universe"]["market_decisions"] == 2 * 5 * len(dev.allocations)
+    assert run(reg, frozen(reg), evaluate_on="validation")["universe"]["market_decisions"] == 32  # 步长等于验证时长。四轮各五天，末日的结果在该段结束后才公布，不入验证段
+
+
+def test_every_batch_ends_with_a_report_or_a_recorded_failure(reg, monkeypatch):
+    dev = frozen(reg)
+    good = run(reg, dev)
+    monkeypatch.setattr("kqr.research.devset._compare", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        run(reg, dev, seed=2)
+    a, b = reg.dev_runs(dev.experiment.experiment_id)
+    assert (a["status"], a["attempts"]) == ("completed", [f["attempt"] for f in good["folds"]]) and a["report_sha256"]
+    assert (b["status"], len(b["attempts"]), b["report_sha256"]) == ("failed", 4, None) and "ZeroDivisionError" in b["failure"]
+    reg.begin_dev(dev.experiment.experiment_id, "p")  # 中途被终止：没有结束记录
+    assert reg.dev_runs(dev.experiment.experiment_id)[2]["status"] == "started"
+    for batch, kw in ((a["batch"], {"failure": "x"}), (1, {"failure": "x"}), (b["batch"], {})):
+        with pytest.raises(ValueError):
+            reg.finish_dev(batch, [], **kw)
+
+
+def test_what_each_side_scored_alone_is_reported(reg):
+    """G5-EVAL-29：模型只答一半，基准全答。"""
+    r = run(reg, frozen(reg), lambda job: shy_early(job) | {"other": knowing(job)["half"]})["differences"]
+    want = {"only_model": 0, "only_baseline": 20, "both_scored": 20, "n": 20}
+    assert all({k: r[f"model_minus_{n}"][k] for k in want} == want for n in ("half", "other"))
+
+
+@pytest.mark.parametrize("change", [{"strata": {"vol": "high"}}, {"quality_flags": ("thin",)}])
+def test_strata_and_flags_are_part_of_the_evidence(reg, change):
+    dev = frozen(reg)
+    run(reg, dev)
+    run(reg, dev, lambda job: {n: {i: replace(a, **change) for i, a in rows.items()} for n, rows in knowing(job).items()})
+    rows = [b["evidence"]["forecast:model"] for b in reg._bodies("finish")]
+    assert rows[0] != rows[4]
 
 
 def late(job):
@@ -321,25 +449,27 @@ def paired(named):
     return rows
 
 
-def twins(ids):
-    days = {i: int(i[1:].split("@")[0]) for i in ids}
-    return {i: (Label(f"E{d}-A", "yes" if d % 2 else "no", "e", "V1", (d % 100 + 1) * D + 6 * H),) for i, d in days.items()}
+class Twins(Labels):
+    """编号加 100 的为同一天的另一城。"""
+
+    def __init__(self):
+        super().__init__(known=lambda d: (d % 100 + 1) * D + 6 * H)
 
 
 def test_who_abstains_does_not_move_a_group_to_another_day(reg):
     samples = paired(False)
-    full, shy = (run(reg, frozen(reg, samples, twins), f) for f in (knowing, shy_early))
+    full, shy = (run(reg, frozen(reg, samples, Twins()), f) for f in (knowing, shy_early))
     assert shy["universe"]["days"] == full["universe"]["days"] == full["models"]["model"]["brier"]["n"] == shy["models"]["model"]["brier"]["n"]
 
 
 def test_a_named_day_keeps_both_cities_together(reg):
-    one = run(reg, frozen(reg, paired(True), twins))
+    one = run(reg, frozen(reg, paired(True), Twins()))
     # 测试段为第 17 至 36 日。X 城取到第 17 至 36 日，Y 城早两小时，取到第 18 至 37 日，合计 21 个不同的日，其中 19 日两城都有
     assert (one["universe"]["groups"], one["universe"]["days"], one["models"]["model"]["brier"]["n"]) == (40, 21, 21)
     samples = paired(True)
     for bad, match in ((replace(samples[0], resample_day=None), "全部"), (replace(samples[0], resample_day="2031-01-01"), "前后不一")):
         with pytest.raises(ValueError, match=match):
-            frozen(reg, [bad, *samples[1:]], twins)
+            frozen(reg, [bad, *samples[1:]], Twins())
 
 
 def test_reported_days_follow_the_registered_day_boundary(reg):
@@ -351,10 +481,15 @@ def test_reported_days_follow_the_registered_day_boundary(reg):
 # ---- 样本核对 ----
 
 
+class Listed(Labels):
+    def rows(self, i):
+        return super().rows(i) if not i.endswith("@0") else (int(i[1:-2]), [])
+
+
 def test_a_decision_before_listing_joins_its_group_without_an_event(reg):
     """同一份合约较早的决策尚未挂牌，较晚的已挂牌：同组，按事件分组也不冲突，未挂牌的留在分母。"""
     unlisted = [replace(sample(d, 0, "not_listed"), sample_id=f"E{d}@0", event_ticker=None, tickers=()) for d in range(50)]
-    r = run(reg, frozen(reg, [*world(), *unlisted], lambda ids: Labels()([i for i in ids if not i.endswith("@0")])))
+    r = run(reg, frozen(reg, [*world(), *unlisted], Listed()))
     assert r["universe"]["not_scorable"] == {"excluded:not_listed": 20} and r["universe"]["groups"] == 20
     with pytest.raises(ValueError, match="与自己的请求不符"):
         replace(world()[0], event_ticker=None)
@@ -378,13 +513,19 @@ def test_bad_samples_are_refused_before_any_label_is_read(reg, change, match):
 
 def test_labels_must_match_and_come_after_the_decision(reg):
     with pytest.raises(ValueError, match="没有询问"):
-        frozen(reg, labels=lambda ids: {"E45@1": ()})
+        frozen(reg, labels=Given(lambda ids: {"E45@1": ()}))
     with pytest.raises(ValueError, match="一一对应"):
-        frozen(reg, labels=lambda ids: {ids[0]: (Label("X", "yes", "e", "V1", D * 2),)})
+        frozen(reg, labels=Given(lambda ids: {ids[0]: (Label("X", "yes", "e", "V1", D * 2),)}))
     with pytest.raises(ValueError, match="决策时已知"):
         frozen(reg, labels=Labels(known=lambda d: d * D + 2 * H))
     with pytest.raises(ValueError, match="时间证据"):
-        frozen(reg, labels=lambda ids: {ids[0]: (Label("E0-A", "yes", "e", "V3", None, 2 * D),)})
+        frozen(reg, labels=Given(lambda ids: {ids[0]: (Label("E0-A", "yes", "e", "V3", None, 2 * D),)}))
+    with pytest.raises(ValueError, match="截止之后"):
+        frozen(reg, labels=Given(lambda ids: {ids[0]: (Label(ids[0].split("@")[0] + "-A", "yes", "e", "V1", 99 * D),)}))
+    silent = Labels()
+    silent.known_at = lambda ids, exploratory: {}
+    with pytest.raises(ValueError, match="逐个回答"):
+        frozen(reg, labels=silent)
 
 
 def test_a_trading_experiment_cannot_use_this_path(reg):
@@ -397,20 +538,74 @@ def test_a_trading_experiment_cannot_use_this_path(reg):
 # ---- 导出 ----
 
 
-def test_the_export_is_reproducible_and_holds_no_test_labels(reg, tmp_path):
+def content(path):
+    return {p.name: p.read_text(encoding="utf-8") for p in path.iterdir()}
+
+
+def jsonl(text):
+    return [json.loads(x) for x in text.splitlines()]
+
+
+def test_the_archive_is_reproducible_and_marked_for_the_scorer(reg, tmp_path):
     dev = frozen(reg, world(skip={(18, 1)}))
-    a, b = (export(dev, tmp_path / n, code_commit="c" * 40) for n in ("a", "b"))
-    assert a == b and a["counts"]["withheld"] == {"blind": 16, "outside_period": 4} and a["counts"]["excluded"] == {"no_book": 1}
-    files = {p.name: p.read_text(encoding="utf-8") for p in (tmp_path / "a").iterdir()}
-    assert files == {p.name: p.read_text(encoding="utf-8") for p in (tmp_path / "b").iterdir()}
-    rows = {n: [json.loads(x) for x in t.splitlines()] for n, t in files.items() if n.endswith("jsonl")}
+    a, b = (archive(dev, tmp_path / n, code_commit="c" * 40) for n in ("a", "b"))
+    assert a == b and a["audience"] == "scorer_only" and a["counts"]["withheld"] == {"blind": 16, "outside_period": 4} and a["counts"]["excluded"] == {"no_book": 1}
+    files = content(tmp_path / "a")
+    assert files == content(tmp_path / "b")
+    rows = {n: jsonl(t) for n, t in files.items() if n.endswith("jsonl")}
     assert all("result" not in json.dumps(r) for n in ("samples.jsonl", "folds.jsonl") for r in rows[n])
     fit = {f["fold"]: f["fit_time_ns"] for f in a["folds"]}
     assert all(x["available_at_ns"] <= fit[r["fold"]] for r in rows["labels-train.jsonl"] for x in r["labels"])
     assert not any(int(r["sample_id"][1:].split("@")[0]) >= 40 for r in rows["samples.jsonl"])
     assert len(rows["folds.jsonl"]) == len(dev.allocations) * len(dev.samples)
     with pytest.raises(ValueError, match="已存在"):
-        export(dev, tmp_path / "a", code_commit="c" * 40)
+        archive(dev, tmp_path / "a", code_commit="c" * 40)
+
+
+@pytest.mark.parametrize("evaluate_on", ["test", "validation"])
+def test_a_handout_holds_no_answer_to_its_own_questions(reg, tmp_path, evaluate_on):
+    """G5-EVAL-26：第 0 轮的测试样本到后几轮成为训练样本。第 0 轮的目录里没有它的答案，改掉答案也逐字节不变；后轮照常拿到。"""
+    flipped = Labels(result=lambda d: "no" if d % 2 else "yes")
+    devs = frozen(reg), None
+    with Registry(tmp_path / "b.sqlite", sealed=tmp_path / "sb") as other:
+        later = Labels(result=lambda d: flipped.result(d) if d >= (17 if evaluate_on == "test" else 11) else Labels().result(d))
+        devs = devs[0], frozen(other, labels=later)
+    made = [handout(d, 0, tmp_path / f"h{n}", code_commit="c", evaluate_on=evaluate_on) for n, d in enumerate(devs)]
+    first = content(tmp_path / "h0")
+    assert first == content(tmp_path / "h1") and made[0] == made[1] and made[0]["audience"] == "fitter"
+    asked = {r["sample_id"] for r in jsonl(first["questions.jsonl"])}
+    labelled = {r["sample_id"] for n in ("train.jsonl", "validation.jsonl") for r in jsonl(first[n])}
+    assert asked == devs[0].questions(0, evaluate_on).keys() and not asked & labelled and "labels" not in first["questions.jsonl"]
+    assert bool(first["validation.jsonl"]) == (evaluate_on == "test")
+    handout(devs[0], 2, tmp_path / "late", code_commit="c", evaluate_on=evaluate_on)
+    assert asked & {r["sample_id"] for r in jsonl(content(tmp_path / "late")["train.jsonl"])}
+    job = devs[0].job(0, evaluate_on, params={}, seed=1)
+    assert labelled == job.training.keys() | job.validation.keys() and asked == job.questions.keys()
+
+
+def test_exports_are_not_nested(reg, tmp_path):
+    dev = frozen(reg)
+    archive(dev, tmp_path / "a", code_commit="c")
+    with pytest.raises(ValueError, match="另一份导出"):
+        handout(dev, 0, tmp_path / "a/fold-0", code_commit="c")
+
+
+def test_the_shared_label_vault_plugs_in_directly(reg, tmp_path):
+    """用共享数据入口的标签库，不经转换。第 3 天的结果在第 15 天更正。"""
+    from kqr.data.hindsight import LabelRow
+    from kqr.data.vault import Vault, write_labels
+
+    universe, samples, rows = [], [], []
+    for s in (sample(d, 1) for d in range(50)):
+        d = s.decision_time_ns // D
+        universe.append(UniverseRow(Key("synthetic", "toy", ("day", str(d)), s.decision_time_ns, "toy/1"), "SYN", (s.event_ticker,), s.tickers, s.group_id, ("book",)))
+        samples.append(Sample.from_universe(universe[-1], s.request))
+        for revision, result, at in [(0, "yes" if d % 2 else "no", (d + 1) * D + 6 * H), *([(1, "no", 15 * D)] if d == 3 else [])]:
+            rows.append(LabelRow("synthetic", s.event_ticker, s.tickers[0], revision, "toy", result, 10_000 * (result == "yes"), None, None, ("e",), "V1", at))
+    write_labels(tmp_path / "labels", rows, [])
+    dev = frozen(reg, samples, Vault(tmp_path / "labels", universe))
+    assert [dev.training(k)[samples[3].sample_id].labels[0].result for k in (0, 1)] == ["yes", "no"]
+    assert run(reg, dev)["models"]["model"]["brier"]["mean"] == pytest.approx(0.04)
 
 
 def test_input_order_does_not_matter(reg):
@@ -422,7 +617,9 @@ def test_real_data_is_not_written_into_a_repository(reg, tmp_path):
     dev = frozen(reg, [sample(d, 1, env="production") for d in range(40)], e=e)
     (tmp_path / ".git").mkdir()
     with pytest.raises(ValueError, match="Git"):
-        export(dev, tmp_path / "x", code_commit="c" * 40)
+        archive(dev, tmp_path / "x", code_commit="c" * 40)
+    with pytest.raises(ValueError, match="Git"):
+        handout(dev, 0, tmp_path / "x", code_commit="c" * 40)
     assert not (tmp_path / "x").exists()
 
 
@@ -430,5 +627,8 @@ def test_the_demo_runs_end_to_end(tmp_path):
     script = Path(__file__).resolve().parents[1] / "tools/devset_demo.py"
     done = subprocess.run([sys.executable, str(script), "--out", str(tmp_path / "demo")], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    report = json.loads((tmp_path / "demo/report.json").read_text(encoding="utf-8"))
+    report = json.loads((tmp_path / "demo/scorer/report.json").read_text(encoding="utf-8"))
+    asked = jsonl((tmp_path / "demo/fit/fold-0/questions.jsonl").read_text(encoding="utf-8"))
+    fold0 = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "demo/fit/fold-0").iterdir())
+    assert "SYN-E42@1" in {r["sample_id"] for r in asked} and '"result-42"' not in fold0
     assert report["status"] == "descriptive_only" and report["differences"]["model_minus_train_rate"]["brier_diff"]["upper"] < 0

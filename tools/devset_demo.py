@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kqr.models.interface import Feature, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State  # noqa: E402
-from kqr.research.devset import Sample, describe, export, freeze  # noqa: E402
+from kqr.research.devset import Sample, archive, describe, freeze, handout  # noqa: E402
 from kqr.research.experiment import Experiment  # noqa: E402
 from kqr.research.registry import Registry  # noqa: E402
 
@@ -37,6 +37,19 @@ def world(days: int = 130) -> tuple[list[Sample], dict[str, tuple[Label, ...]]]:
     return samples, labels
 
 
+class Labels:
+    """标签来源的最小写法。实际接入直接用 kqr.data.vault.Vault。"""
+
+    def __init__(self, labels):
+        self._labels = labels
+
+    def known_at(self, ids, *, exploratory=False):
+        return {i: max(x.available_at_ns for x in self._labels[i]) for i in ids}
+
+    def scorer(self, known_by_ns, *, exploratory=False):
+        return lambda ids: {i: self._labels[i] for i in ids if max(x.available_at_ns for x in self._labels[i]) <= known_by_ns}
+
+
 def launch(job):
     """拟合只用 job.training。外部训练好的预测也在这里按样本键返回。"""
     base = sum(x.labels[0].result == "yes" for x in job.training.values()) / len(job.training)
@@ -56,19 +69,23 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", required=True, type=Path)
     out = p.parse_args().out
-    out.mkdir(parents=True)
+    scorer, fit = out / "scorer", out / "fit"  # 评分端自留；拟合方每轮只拿到 fit 下自己的那个目录
+    scorer.mkdir(parents=True)
+    fit.mkdir()
     row = json.loads((ROOT / "research/examples/experiments.synthetic.json").read_text(encoding="utf-8"))["experiments"][1]
     row["scope"]["series"], row["baselines"] = ["SYN"], ["no_trade", "train_rate"]
     row["split"] = {"start_ns": 0, "end_ns": 100 * D, "train_ns": 30 * D, "validation_ns": 10 * D, "test_ns": 10 * D, "step_ns": 10 * D, "embargo_ns": D,
                     "expanding": True, "group_rule": "event", "blind_start_ns": 102 * D, "blind_end_ns": 130 * D}  # fmt: skip
     e = Experiment.from_dict(row)
     samples, labels = world()
-    with Registry(out / "registry.sqlite", sealed=out / "sealed") as registry:
+    with Registry(scorer / "registry.sqlite", sealed=scorer / "sealed") as registry:
         registry.register(e)
-        dev = freeze(registry, e.experiment_id, samples, lambda ids: {i: labels[i] for i in ids})
-        export(dev, out / "devset", code_commit="demo")
+        dev = freeze(registry, e.experiment_id, samples, Labels(labels))
+        archive(dev, scorer / "devset", code_commit="demo")
+        for a in dev.allocations:
+            handout(dev, a.fold.index, fit / f"fold-{a.fold.index}", code_commit="demo")
         report = describe(registry, dev, launch, params={}, seed=1, code_commit="demo")
-    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    (scorer / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     u, gap = report["universe"], report["differences"]["model_minus_train_rate"]["brier_diff"]
     print(f"{u['market_decisions']} 个市场决策，共同打分 {u['common_scored']}，{u['groups']} 组，{u['days']} 天；盲测等未读取 {report['withheld']}")
     print(f"Brier 差（模型减基准）{gap['mean']:.4f}，校正后区间 [{gap['lower']:.4f}, {gap['upper']:.4f}]。合成数据，不代表研究结论")

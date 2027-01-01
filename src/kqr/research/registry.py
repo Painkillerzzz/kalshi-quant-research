@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -125,6 +125,29 @@ class Registry:
             if self._get("dev_open", experiment_id) is None:
                 self._append("dev_open", experiment_id, {"environment": e.scope.environment, "series": list(e.scope.series), "start_ns": e.split.start_ns, "end_ns": e.split.blind_start_ns, "sealed": [list(x) for x in sealed]})
             return tuple(sealed)
+
+    def begin_dev(self, experiment_id: str, protocol_digest: str) -> int:
+        """一批描述性运行开始。逐轮的运行另行登记，这里记整批是否得出了报告。"""
+        with self._write():
+            self.experiment(experiment_id)
+            return self._append("dev_begin", str(len(self._bodies("dev_begin"))), {"experiment_id": experiment_id, "protocol_digest": protocol_digest})
+
+    def finish_dev(self, batch: int, attempts: Sequence[int], *, report_sha256: str | None = None, failure: str | None = None) -> None:
+        if (report_sha256 is None) == (not failure):
+            raise ValueError("须恰有报告摘要与失败原因之一")
+        with self._write():
+            if batch not in dict(self._numbered("dev_begin")) or self._get("dev_finish", str(batch)) is not None:
+                raise ValueError("没有这批运行，或已结束")
+            self._append("dev_finish", str(batch), {"attempts": list(attempts), "report_sha256": report_sha256, "failure": failure})
+
+    def dev_runs(self, experiment_id: str) -> list[dict]:
+        """各批的状态。有开始而没有结束的是 started：仍在运行，或中途被终止而没有报告。"""
+        out = []
+        for seq, body in self._numbered("dev_begin"):
+            if body["experiment_id"] == experiment_id:
+                done = self._get("dev_finish", str(seq))
+                out.append({"batch": seq, **body, "status": "started" if done is None else "failed" if done["failure"] else "completed", **(done or {})})
+        return out
 
     # ---- 盲测 ----
 
