@@ -10,7 +10,7 @@
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from itertools import accumulate
 
@@ -367,12 +367,31 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
 
     delivered = {(t["at_ns"], digest(t["report"]["body"])) for t in r.trace if t["type"] == "report"}
     settled = {(at, digest(encode(f))) for at, f in exchange.settled}
+    full = _filled_up(r.trace, {i.intent_id: i.count_e2 for i in approved.values()})
     for f, at in facts:  # 成交在重放账本时已逐笔核对
-        if isinstance(f, OrderClosed) and (at, digest(plain(f))) not in delivered:
+        if isinstance(f, OrderClosed) and (at, digest(plain(f))) not in delivered and not (f.reason == "filled" and (at, f.intent_id, f.filled_count_e2, f.evidence_id) in full):
             raise ValueError(f"{f.intent_id} 的成交或终态不在该时刻送达的回报中")
         if isinstance(f, (Determination, SettlementPaid)) and (at, digest(encode(f))) not in settled:
             raise ValueError(f"{f.ticker} 的结果或到账不在该时刻送达的事件中")
     return exchange
+
+
+def _filled_up(trace, counts: Mapping[str, int]) -> set[tuple]:
+    """使订单恰好全部成交的那笔成交：(送达时刻, 意图, 数量, 证据)。订单管理此时即记终态，以该笔成交为据，不等随后的终态回报。
+
+    同一成交重复送达只计一次。限制：成交曾被搁置、由别的订单的回报带动入账时，终态时刻晚于成交送达，这里对不上，导出拒绝。
+    """
+    out, got, seen = set(), Counter(), set()
+    for t in trace:
+        if t["type"] == "report" and t["report"]["kind"] == "fill":
+            f = t["report"]["body"]
+            if f["fill_id"] in seen:
+                continue
+            seen.add(f["fill_id"])
+            got[f["intent_id"]] += f["count_e2"]
+            if got[f["intent_id"]] == counts.get(f["intent_id"]):
+                out.add((t["at_ns"], f["intent_id"], got[f["intent_id"]], f["evidence_id"]))
+    return out
 
 
 def _check_fee_use(source: Source, used: dict[int, list[dict]]) -> set[str]:
