@@ -96,6 +96,7 @@ class Vault:
 
     def settlements(self, environment: str, tickers: Iterable[str], known_by_ns: int) -> Mapping[str, tuple[LabelRow, ...]]:
         """各市场截至 known_by_ns（含）有据可知的全部行，按先后排列，供样本外入口核对回放中的结算。没有时间证据的（V3）不列出。"""
+        self._permit()
         found = {t: tuple(r for r in self._labels.get((environment, t), ()) if r.available_at_ns is not None and r.available_at_ns <= known_by_ns) for t in tickers}
         return {t: rows for t, rows in found.items() if rows}
 

@@ -503,8 +503,8 @@ def test_every_question_to_the_vault_is_refused_once_a_label_source_is_withdrawn
     full = License(local_use="allowed", training="allowed", basis="测试")
     now = {"settlement": full, "listing": full}
     v, ids = labelled(tmp_path, now, use="training"), [r.sample.sample_id for r in real()[2] if r.selected]
-    asks = [lambda: v.known_at(ids), lambda: v.labels(ids, 10**19), lambda: v.targets(ids, TARGETS[0].name, 10**19), lambda scorer=v.scorer(10**19): scorer(ids)]
-    assert {n for n in vars(Vault) if not n.startswith("_")} == {"known_at", "labels", "targets", "scorer"}, "新增的取法也须核对许可，并加进这里"
+    asks = [lambda: v.known_at(ids), lambda: v.labels(ids, 10**19), lambda: v.targets(ids, TARGETS[0].name, 10**19), lambda scorer=v.scorer(10**19): scorer(ids), lambda: v.settlements(ENV, [r.ticker for r in LABELS], 10**19)]
+    assert {n for n in vars(Vault) if not n.startswith("_")} == {"known_at", "labels", "targets", "scorer", "settlements"}, "新增的取法也须核对许可，并加进这里"
     assert all(ask() for ask in asks)
     for to in (replace(full, training="denied"), replace(full, training="unknown"), None):
         now.pop(name, None) if to is None else now.update({name: to})
