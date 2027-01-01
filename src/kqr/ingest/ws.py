@@ -72,13 +72,14 @@ def _refused(e: InvalidStatus) -> tuple[_EndSession | None, float]:
     return _EndSession(f"handshake_{status}{hint}", stop=300 <= status < 400), 0.0
 
 
-def _replies(text: str, command: int | None) -> bool:
-    """是否为该命令的回复。成功与出错都算：两者都排在此前发出的行情之后。"""
+def _listed(text: str, command: int | None) -> bool:
+    """是否为该 list_subscriptions 命令的回复：现有订阅的数组，或带整数错误码的错误。两者都排在此前发出的行情之后，形状不符的不算。"""
     try:
-        found = loads(text)["id"]
+        msg = loads(text)
+        found, kind, body = msg["id"], msg["type"], msg["msg"]
     except (ValueError, KeyError, TypeError):
         return False
-    return whole(found) and found == command
+    return whole(found) and found == command and (kind == "ok" and isinstance(body, list) or kind == "error" and isinstance(body, dict) and whole(body.get("code")))
 
 
 class Recorder:
@@ -233,7 +234,7 @@ class Recorder:
                 text = raw if isinstance(raw, str) else raw.decode("utf-8", "backslashreplace")
                 self._record("ws_frame", connection, raw=text)
                 self._answer(text, pending, connection)
-                if self._paused is not None and _replies(text, self._marker):
+                if self._paused is not None and _listed(text, self._marker):
                     lasted, self._paused = now() - self._paused, None
                     self._record("ws_event", connection, event="receive_paused", state="ended", lasted_ms=round(lasted * 1000))
                     self.store.release(connection, resumed=True)
