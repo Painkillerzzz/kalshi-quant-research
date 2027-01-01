@@ -1,18 +1,21 @@
 """合约目录接到撮合与策略两侧：变更何时在交易所一侧生效、两端各跑一遍、无从证明的时段降级。全部为合成数据。"""
 
 import json
+from collections import Counter
 from dataclasses import replace
+from decimal import Decimal
 
 import pytest
 import test_replay_full_chain as chain
 from replay_stubs import ENV, MS
-from test_book import store  # noqa: F401 夹具
-from test_contracts import BTC, S, T0, Tape, at_utc, closing, table
-from test_replay_book_chain import quiet_until, recorded_for
-from test_replay_chain import CASH, LedgerAccount, cash
+from test_book import Books, store  # noqa: F401 夹具
+from test_contracts import BTC, S, T0, Tape, at_utc, closing, common, table
+from test_replay_book_chain import LEVELS, quiet_until, recorded_for
+from test_replay_chain import CASH, LedgerAccount, cash, intent
 from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog
 
 from kqr.replay.api import Kind, LatencyModel, TiePolicy
+from kqr.replay.baselines import FixedIntents
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events
 from kqr.sim.contracts import Edge, ExchangeRules, VisibleContracts
@@ -51,7 +54,7 @@ def test_提前收盘自区间的上界或下界起生效_不看收到时刻(edg
     assert grades(r, SEEN - 1, SEEN, T0, T0 + 1, high - 1, high) == [Grade.UNUSABLE, Grade.C, Grade.C, Grade.B, Grade.B, Grade.C]
     change = r.events()[-1]
     assert (change.kind, change.entity, change.stream, change.exchange_at_ns, change.available_at_ns, change.evidence_id) == (Kind.MARKET_RULES, (ENV, BTC), f"rules:{BTC}", at, T0 + 200 * S, ref)
-    assert change.payload == {"field": "close_time_ns", "value": NEW, "reason": None, "after_ns": T0, "by_ns": T0 + 100 * S, "precision_ns": MS, "edge": str(edge), "related_evidence": ()}
+    assert change.payload == {"field": "close_time_ns", "value": NEW, "reason": None, "after_ns": T0, "by_ns": T0 + 100 * S, "precision_ns": MS, "edge": str(edge), "related_evidence": (), "unusable": None}
     assert [e.payload["field"] for e in r.events()[:-1]] == ["close_time_ns", "open_time_ns", "price_ranges"]
 
 
@@ -104,7 +107,7 @@ def test_出现过没有来源时刻的取值时整个市场不可用():
     t.markets(20, closing("15:00:00", "14:05:00"))
     r = built(t)
     assert closes(r, SEEN, T0 + 10 * S, OLD) == [None] * 3 and set(grades(r, SEEN, T0 + 10 * S, OLD)) == {Grade.UNUSABLE}
-    assert "undated" in {e.payload["reason"] for e in r.events()}
+    assert "undated" in {e.payload["reason"] for e in r.events()} and r.unusable(BTC, OLD) == "undated"
 
 
 def test_读不出的取值按不可交易处理():
@@ -115,6 +118,24 @@ def test_读不出的取值按不可交易处理():
     r = built(t)
     assert closes(r, T0 + 30 * S - 1, T0 + 30 * S, T0 + 40 * S) == [OLD, None, OLD]
     assert grades(r, T0 + S, T0 + 30 * S, T0 + 40 * S) == [Grade.B, Grade.UNUSABLE, Grade.C]
+
+
+@pytest.mark.parametrize("edge", Edge)
+@pytest.mark.parametrize("gap_s", [0, -60])
+def test_收盘不晚于开盘时该市场不可用并写明原因_恢复后可用(edge, gap_s):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    opened = built(t).rules(BTC, T0).open_ns
+    move(t, 90, "15:00:00")  # 90 秒时仍是旧值，把两端夹在 90 至 100 秒
+    t.frame(100, "close_date_updated", close_ts=opened // S + gap_s, seq=2)
+    move(t, 190, "14:50:00", seq=3)
+    r = built(t, edge)
+    began, again = (T0 + 90 * S + 1, T0 + 100 * S + 1) if edge is Edge.EARLY else (T0 + 100 * S + MS, T0 + 190 * S + MS)
+    assert closes(r, began - 1, began, again - 1, again) == [OLD, None, None, NEW]
+    assert grades(r, began, again - 1) == [Grade.UNUSABLE] * 2 and grades(r, T0, T0 + 190 * S + MS) == [Grade.C] * 2
+    assert [r.unusable(BTC, x) for x in (SEEN - 1, began - 1, began, again)] == ["unknown", None, "close_not_after_open", None]
+    out = [e.payload for e in r.events()]
+    assert [(p["value"], p["reason"], p["unusable"]) for p in out[-2:]] == [(opened + gap_s * S, None, "close_not_after_open"), (NEW, None, None)]
 
 
 # 接进回放
@@ -177,3 +198,47 @@ def test_两端结论可以不同_因此各跑一遍(books, monkeypatch, edge, c
     """改动把收盘定在 2 秒，早于消息发出：取晚端时 2.05 秒的委托已成交一半，取早端时市场已经收盘。"""
     order = run(books, monkeypatch, TiePolicy.ADVERSE_FIRST, edge, 2)[1].record("i1")
     assert (order.closed_at_ns, order.filled_e2, order.cause, order.grade) == (closed_ns, filled, cause, Grade.B)
+
+
+OTHER = TICKER + "-X"
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("edge", Edge)
+@pytest.mark.parametrize("close_s", [2, 1])
+def test_一个市场的开收盘矛盾时_只停它自己_恢复后再可交易(store, policy, edge, close_s):  # noqa: F811
+    """两市场 2 秒开盘、5 秒收盘。一个市场 2.5 秒仍如此，3 秒把收盘改到不晚于开盘，4 秒改为 8 秒。"""
+    tape = Books().open(0.05, markets=(TICKER, OTHER))
+    for n, ticker in enumerate((TICKER, OTHER)):
+        tape.snap(0.1, n + 1, ticker, levels=LEVELS)
+    for n, ticker in enumerate((TICKER, OTHER)):
+        quiet_until(tape, 8, n + 3, ticker)
+    books = store(tape)
+    t = Tape()
+    row = {**chain.ROW, "open_time": "1970-01-01T00:00:02Z", "close_time": "1970-01-01T00:00:05Z", "updated_time": "1970-01-01T00:00:01Z"}
+    t.markets(0, *(common({**row, "ticker": x}, exchange_index=0, updated_time=row["updated_time"]) for x in (TICKER, OTHER)), series="SYNHIGH")
+    for seq, (ms, close) in enumerate([(2500, 5), (3000, close_s), (4000, 8)], 1):
+        t.frame(Decimal(ms) / 1000 - T0 // S, "close_date_updated", ticker=TICKER, close_ts=close, seq=seq)
+    rules = ExchangeRules(table(t.rows, approvals=chain.APPROVED), ENV, [TICKER, OTHER], edge)
+    events = [*(e for x in (TICKER, OTHER) for e in book_events((ENV, x), books.exchange_changes(x, 0, 10_000 * MS))), *rules.events()]
+    cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), policy, 1, {}, {"book": "0" * 64}, "test")
+
+    def order(name, ticker, ms):
+        base = intent(tif="gtc")
+        return replace(base, intent_id=name, market=replace(base.market, ticker=ticker), decided_at_ns=ms * MS, valid_until_ns=60_000 * MS)
+
+    plan = {2000 * MS: (order("held", TICKER, 2000), order("other", OTHER, 2000)), 3000 * MS: (order("during", TICKER, 3000),), 5000 * MS: (order("after", TICKER, 5000),)}
+    account, venue = LedgerAccount(), SimVenue(data_environment=ENV, rules=rules.rules, grade=rules.graded(lambda *_: Grade.C), gtc="rest")
+    replay(cfg, events, {"book": books}, FixedIntents(plan, cfg.decision_times()), venue, account)
+    account.ledger.audit()
+    held, other, during, after = (venue.record(x) for x in ("held", "other", "during", "after"))
+    assert (held.filled_e2, held.closed_at_ns, held.cause) == (200, (2500 * MS + 1 if edge is Edge.EARLY else 3001 * MS) + 1, "market_closed")  # 事件区间末刻的后一纳秒
+    assert (other.filled_e2, other.closed_at_ns, other.cause, other.grade) == (200, 5000 * MS, "market_closed", Grade.C)
+    # 早端时 3 秒起已恢复，但仍在区间之内，等级为 B
+    assert (during.closed_reason, during.grade) == (("cancelled", Grade.B) if edge is Edge.EARLY else ("rejected", Grade.UNUSABLE))
+    assert (after.closed_reason, after.closed_at_ns, after.grade) == ("cancelled", 8000 * MS, Grade.C)
+    assert cash(account.ledger)[1] == 0
+    holds = [(e.cause_id, e.cause_type, abs(e.legs[0][1])) for e in account.ledger.entries if e.cause_type in ("reserve", "release")]
+    assert Counter((name, kind) for name, kind, _ in holds if kind == "release") == {("held", "release"): 2, ("other", "release"): 2, ("during", "release"): 1, ("after", "release"): 1}  # 成交时一次，终结时余量一次
+    for name in ("held", "other", "during", "after"):
+        assert sum(v if kind == "reserve" else -v for who, kind, v in holds if who == name) == 0

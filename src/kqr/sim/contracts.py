@@ -53,6 +53,7 @@ class ExchangeRules:
     |---|---|---|
     | 变更区间之内 | 按所取的一端 | 至多 B：两端结论可能不同，只支持成交与损益区间 |
     | 首个取值之前、来源矛盾、读不出 | 无，按不可交易处理，不沿用旧值 | UNUSABLE |
+    | 各字段单独可读，但收盘不晚于开盘 | 无，不沿用旧值，到组合恢复合法为止 | UNUSABLE |
     | 任一字段出现过没有来源时刻的取值 | 该市场自始至终无规则 | UNUSABLE |
     """
 
@@ -86,22 +87,32 @@ class ExchangeRules:
         return spans
 
     def rules(self, ticker: str, at_ns: int) -> MarketRules | None:
-        values = [self._value(spans, at_ns) for spans in self._spans.get(ticker, {}).values()]
-        if not values or None in values:
+        if self.unusable(ticker, at_ns):
             return None
-        close_ns, open_ns, ranges = values
+        close_ns, open_ns, ranges = (s.value for s in self._at(ticker, at_ns))
         return MarketRules(PriceGrid(tuple((r.start_e4, r.end_e4, r.step_e4) for r in ranges)), COUNT_STEP_E2, open_ns, close_ns)
 
-    @staticmethod
-    def _value(spans: list[_Span], at_ns: int) -> object | None:
-        n = bisect_right(spans, at_ns, key=lambda s: s.start_ns)
-        return spans[n - 1].value if n else None
+    def unusable(self, ticker: str, at_ns: int) -> str | None:
+        """此刻没有规则的原因，可用时为空。各字段分别读出，所以合起来是否成立要在这里查，不能等撮合报错而连累其他市场。"""
+        spans = self._at(ticker, at_ns)
+        if None in spans:
+            return "unknown"
+        if reason := next((s.change.reason for s in spans if s.change.reason), None):
+            return reason
+        close_ns, open_ns, _ = (s.value for s in spans)
+        return None if open_ns < close_ns else "close_not_after_open"
+
+    def _at(self, ticker: str, at_ns: int) -> list[_Span | None]:
+        """各字段此刻所在的段，次序同 FIELDS，首个取值之前为空。"""
+        lines = self._spans.get(ticker, {})
+        found = [(line, bisect_right(line, at_ns, key=lambda s: s.start_ns)) for line in (lines.get(f, []) for f in FIELDS)]
+        return [line[n - 1] if n else None for line, n in found]
 
     def graded(self, grade: Callable[[str, int], Grade]) -> Callable[[str, int], Grade]:
         """在原有等级上，按规则的证据降级，不抬高。"""
 
         def lowered(ticker: str, at_ns: int) -> Grade:
-            if self.rules(ticker, at_ns) is None:
+            if self.unusable(ticker, at_ns):
                 return Grade.UNUSABLE
             between = any(low <= at_ns < high for low, high in self._between[ticker])
             return min(grade(ticker, at_ns), Grade.B) if between else grade(ticker, at_ns)
@@ -111,7 +122,7 @@ class ExchangeRules:
     def events(self) -> list[Event]:
         """每个字段的每一段一条 MARKET_RULES，含首段，使清单的事件摘要也约束撮合所用的规则。
 
-        事件时刻是所取的生效时刻，来源原有的两端写在内容里。它不能早于规则实际改变：先叫醒撮合，撮合查到的仍是旧规则，之后就不再核对。
+        事件时刻是所取的生效时刻，来源原有的两端写在内容里；`unusable` 为该时刻三个字段合起来不可用的原因。它不能早于规则实际改变：先叫醒撮合，撮合查到的仍是旧规则，之后就不再核对。
         """
         out = []
         for ticker, fields in self._spans.items():
@@ -119,6 +130,6 @@ class ExchangeRules:
             for n, s in enumerate(spans):
                 c = s.change
                 value = [[r.start_e4, r.end_e4, r.step_e4] for r in s.value] if c.field == "price_ranges" and s.value else s.value
-                body = {"field": c.field, "value": value, "reason": c.reason, "after_ns": c.after_ns, "by_ns": c.by_ns, "precision_ns": c.precision_ns, "edge": str(self.edge), "related_evidence": list(c.related_evidence)}
+                body = {"field": c.field, "value": value, "reason": c.reason, "after_ns": c.after_ns, "by_ns": c.by_ns, "precision_ns": c.precision_ns, "edge": str(self.edge), "related_evidence": list(c.related_evidence), "unusable": self.unusable(ticker, s.start_ns)}
                 out.append(Event(f"rules:{ticker}", n, Kind.MARKET_RULES, (self.environment, ticker), s.start_ns, 1, c.known_at_ns, Tier.V1, c.evidence_id, body))
         return out
