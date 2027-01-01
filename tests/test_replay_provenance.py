@@ -18,7 +18,7 @@ from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
-from kqr.replay.provenance import Unverified, replay_from_books, require_sample, verify_book_events
+from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, require_sample, verify_book_events
 from kqr.replay.record import lines
 from kqr.replay.timeline import book_events
 from kqr.sim.evidence import Grade
@@ -417,7 +417,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/2"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/3"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -434,15 +434,15 @@ def test_延迟压力下策略看不到的恢复不得当作可见的零交易(s
         return replay_from_books(settings(11 * S, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
 
     r, record = go(0)
-    assert record["coverage"] == {M1: [[0, 1, True, None]]}
+    assert record["coverage"] == {M1: [[0, 1, True, None, None]]}
     require_sample(r, record, [M1])
     r, record = go(2 * S)
-    ((_, _, usable, reason),) = record["coverage"][M1]
+    ((_, _, usable, reason, _),) = record["coverage"][M1]
     assert usable and reason
-    with pytest.raises(Unverified, match="又看得到可用盘口"):
+    with pytest.raises(Unverified, match="又看得到未过期的可用盘口"):
         require_sample(r, record, [M1])
     r, record = go(2 * S, end_ns=15 * S, step_ns=S)  # 之后的决策看得到，可以收入；看不到的那次仍在分母里
-    assert record["coverage"][M1] == [[0, 1, True, reason], [1, 4, True, None]]
+    assert record["coverage"][M1] == [[0, 1, True, reason, reason], [1, 4, True, None, None]]
     require_sample(r, record, [M1])
 
 
@@ -453,13 +453,76 @@ def test_逐次决策的覆盖与策略和撮合各自所见一致(store):  # no
         for _ in range(8):
             at, stress = r.randrange(0, 150 * S), r.choice([0, 1, S // 2, 5 * S])
             config = settings(at, end_ns=at + 60 * S, step_ns=r.choice([S // 2, 7 * S // 3]), latency=replace(LAG, feed_stress_ns=stress))
-            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+            limit, seen_by_policy = r.choice([None, 0, S, 10 * S]), []
+
+            class Look(NeverTrade):
+                def decide(self, clock, state, account, params):
+                    seen_by_policy.append(state.as_of(("synthetic", "book", M1), max_age_ns=limit))
+                    return super().decide(clock, state, account, params)
+
+            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, Look(), StubVenue(), StubAccount(), max_age_ns=limit)
             rows, times = record["coverage"][M1], config.decision_times()
             assert [i for a, b, *_ in rows for i in range(a, b)] == list(range(len(times)))
-            for a, b, usable, reason in rows:
+            for a, b, usable, reason, unfit in rows:
                 for i in range(a, b):
                     seen = books.as_of(("synthetic", "book", M1), times[i] - stress, max_age_ns=None)
                     assert reason == (None if seen.ok else ":".join(x for x in (seen.reason, seen.detail) if x))
+                    got = seen_by_policy[i]
+                    assert (unfit is None) == got.ok and (got.ok or unfit.split(":")[0] == got.reason or got.reason == "stale" and limit < stress)  # 本就看不到的，保留看不到的原因
                     assert usable == any(x <= times[i] < y for x, y in record["windows"][0]["usable"])
-                kinds.add((usable, reason is None))
-    assert len(kinds) == 4
+                kinds.add((usable, reason is None, unfit is None))
+    assert len(kinds) == 6
+
+
+def test_没有新行情时跨过龄期上限一纳秒即不算策略可用(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(60, 2, M1)
+    books, ok, far = store(t), [True, None, None], [True, None, "stale"]
+
+    def go(at, age, stress=0, **kw):
+        return replay_from_books(settings(at, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 50 * S, [], {}, NeverTrade(), StubVenue(), StubAccount(), max_age_ns=age)
+
+    r, record = go(15 * S, 5 * S, end_ns=15 * S + 2)  # 每纳秒决策一次：恰在上限时有效，多 1 纳秒过期，其间没有任何更新
+    assert record["coverage"][M1] == [[0, 1, *ok], [1, 2, *far]] and record["max_age_ns"] == 5 * S
+    require_sample(r, record, [M1])
+    r, record = go(15 * S + 1, 5 * S)
+    with pytest.raises(Unverified, match="未过期"):
+        require_sample(r, record, [M1])
+    require_sample(*go(15 * S + 1, None), [M1])
+    assert go(15 * S, 5 * S, 2 * S)[1]["coverage"][M1] == [[0, 1, *ok]]  # 压力计入龄期，不放宽也不重复计算
+    assert go(15 * S + 1, 5 * S, 2 * S)[1]["coverage"][M1] == [[0, 1, *far]]
+    assert go(15 * S, 2 * S, 2 * S + 1)[1]["coverage"][M1] == [[0, 1, *far]]  # 延迟大于上限
+    for bad in (-1, 1.5, True):
+        with pytest.raises(ValueError, match="龄期"):
+            go(15 * S, bad)
+
+
+def test_两市场只交错可用时不算共同有效且仍留在分母(store):  # noqa: F811
+    t = Books().open(0)
+    t.snap(10, 1, M1)
+    t.delta(18, 2, M1)
+    t.delta(20, 4, M1)  # 断号：此前只有 M1 有快照，之后只有 M2
+    t.snap(21, 5, M2)
+    t.delta(40, 6, M2)
+    books = store(t)
+    r, record = replay_from_books(settings(5 * S + 1, end_ns=35 * S, step_ns=S), books.root, sha(books), [M1, M2], 38 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+    require_sample(r, record, [M1, M2])  # 各自都有过有效决策
+    assert all(joint_coverage(record, [m])["joint"] > 5 for m in (M1, M2))
+    assert joint_coverage(record, [M1, M2]) == {"decisions": 30, "joint": 0, "runs": []}
+    for bad in ([], [M1, "SYN-M3"]):
+        with pytest.raises(Unverified):
+            joint_coverage(record, bad)
+
+
+def test_共同有效的各段与逐次判断一致():
+    r = random.Random(3)
+    for _ in range(200):
+        n, flags = r.randrange(1, 12), {}
+        for m in "ABC"[: r.randrange(1, 4)]:
+            flags[m] = [(r.random() < 0.8, r.choice([None, None, None, "stale"])) for _ in range(n)]
+        record = {"coverage": {m: [[i, i + 1, u, None, x] for i, (u, x) in enumerate(f)] for m, f in flags.items()}}
+        got = joint_coverage(record, flags)
+        want = [i for i in range(n) if all(f[i] == (True, None) for f in flags.values())]
+        assert [i for a, b in got["runs"] for i in range(a, b)] == want
+        assert (got["decisions"], got["joint"]) == (n, len(want)) and all(a[1] < b[0] for a, b in zip(got["runs"], got["runs"][1:], strict=False))

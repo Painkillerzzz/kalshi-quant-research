@@ -9,6 +9,7 @@ Event 与 sources 都可以由任何人构造：时刻范围成对且单调不�
 """
 
 from bisect import bisect_right
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path
@@ -22,7 +23,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/3"  # /1 的裁窗清单没有版本，/2 没有逐次决策的覆盖，不再接受
+RECORD_SCHEMA = "book-provenance/4"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，不再接受
 
 
 class Unverified(RuntimeError):
@@ -40,35 +41,47 @@ def _record(**values) -> dict:
     return record | {"record_sha256": digest(record)}
 
 
-def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int) -> list[list]:
-    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因]。
+def _reason(a) -> str | None:
+    return None if a.ok else ":".join(x for x in (a.reason, a.detail) if x)
+
+
+def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int, max_age_ns: int | None) -> list[list]:
+    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因, 计入龄期上限后策略不可用的原因]。
 
     撮合按交易所线判断，策略按收到时刻减去行情延迟压力查询，两者可以不同。各段合起来恰为全部决策，坏段不剔除。
+    过期可以发生在没有任何更新的时候，所以有龄期上限时逐次查询。
     """
     out, entity = [], (books.environment, "book", w.market)
     turns = books.update_times(w.market, 0, max(times[-1] - stress_ns, 0) + 1)  # 可见状态只在这些时刻改变
-    last = reason = None
+    last = hidden = None
     for i, t in enumerate(times):
         usable = bool((k := bisect_right(w.usable, t, key=lambda x: x[0])) and t < w.usable[k - 1][1])
         known = t - stress_ns
         if (turn := bisect_right(turns, known)) != last:
             a = books.as_of(entity, known, max_age_ns=None)
-            last, reason = turn, None if a.ok else ":".join(x for x in (a.reason, a.detail) if x)
-        if out and out[-1][2:] == [usable, reason]:
+            last, hidden = turn, _reason(a)
+        if hidden or max_age_ns is None:
+            unfit = hidden
+        else:  # 与回放引擎的换算相同：龄期从决策时刻算，已含延迟压力
+            unfit = "stale" if max_age_ns < stress_ns else _reason(books.as_of(entity, known, max_age_ns=max_age_ns - stress_ns))
+        if out and out[-1][2:] == [usable, hidden, unfit]:
             out[-1][1] = i + 1
         else:
-            out.append([i, i + 1, usable, reason])
+            out.append([i, i + 1, usable, hidden, unfit])
     return out
 
 
 def replay_from_books(
     config: ReplayConfig, root: Path, books_sha256: str, markets: Iterable[str], until_ns: int, events: Iterable[Event],
-    sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account,
+    sources: Mapping[str, AsOf], strategy: Strategy, venue: Venue, account: Account, *, max_age_ns: int | None = None,
 ) -> tuple[ReplayResult, dict]:  # fmt: skip
     """由登记的标准层运行一次回放。events 与 sources 只给盘口以外的部分；盘口窗口为 [首次决策, until_ns)。
 
     config.inputs["book"] 可以不给，给了就须与实物相符。
+    max_age_ns 为登记的盘口龄期上限，只用于判断覆盖；策略自己的查询不受它约束，两者须由登记保证一致。
     """
+    if max_age_ns is not None and (type(max_age_ns) is not int or max_age_ns < 0):
+        raise ValueError("龄期上限须为非负整数")
     books = BookStore(root)  # 自己打开，不接受调用方已打开、可能被替换过内容的对象
     actual = books.manifest["books_sha256"]
     if actual != books_sha256 or config.inputs.get("book", actual) != actual:
@@ -93,7 +106,7 @@ def replay_from_books(
     return result, _record(
         policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
-        coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns) for w in windows},
+        coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
     )  # fmt: skip
 
 
@@ -135,7 +148,7 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
 
     同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：记录与运行相符；目标市场非空，逐一有窗口，且至少一次决策
-    时撮合有可用盘口、策略也看得到，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
+    时撮合有可用盘口、策略也看得到且未超过登记的龄期上限，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
     发生在该市场的窗口之内。
     撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
@@ -168,5 +181,26 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 没有终结")
         if max([t["at_ns"], *(r["occurred_at_ns"] for r in got)]) >= windows[market]["end_ns"]:
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
-    if empty := sorted(m for m in targets if not any(usable and reason is None for _, _, usable, reason in record["coverage"][m])):
-        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到可用盘口：{', '.join(empty)}")
+    if empty := sorted(m for m in targets if not any(usable and unfit is None for _, _, usable, _, unfit in record["coverage"][m])):
+        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期的可用盘口：{', '.join(empty)}")
+
+
+def joint_coverage(record: Mapping, targets: Iterable[str]) -> dict:
+    """各目标在同一次决策时都有效（撮合可用、策略看得到且未过期）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
+    if not (targets := set(targets)) or not targets <= record["coverage"].keys():
+        raise Unverified("目标市场为空或没有覆盖记录")
+    lost = Counter()  # 差分：每个序号上无效的目标数
+    for m in targets:
+        for a, b, usable, _, unfit in record["coverage"][m]:
+            if not usable or unfit is not None:
+                lost[a] += 1
+                lost[b] -= 1
+        total = record["coverage"][m][-1][1]
+    runs, bad, start = [], 0, 0
+    for i in sorted(lost):
+        if not bad and i > start:
+            runs.append([start, i])
+        bad, start = bad + lost[i], i
+    if start < total:
+        runs.append([start, total])
+    return {"decisions": total, "joint": sum(b - a for a, b in runs), "runs": runs}
