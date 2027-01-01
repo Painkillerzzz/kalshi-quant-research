@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "tools" / "check_ml.sh"
-PARTS = ("src/kqr/learn/__main__.py", "tests/learn_samples.py", "tests/test_learn_demo.py", "requirements-ml.txt")
+GROUPS = tuple(f"tests/test_learn_{g}.py" for g in ("demo", "predictions", "sequences", "tabular", "torch"))
+PARTS = ("src/kqr/learn/__main__.py", "tests/learn_samples.py", *GROUPS, "requirements-ml.txt")
 
 
 def run(root, parts):
@@ -31,10 +32,10 @@ def test_nothing_integrated_yet_ends_without_checking(tmp_path):
 @pytest.mark.parametrize("lost", PARTS)
 def test_one_missing_part_fails(tmp_path, lost):
     r = run(tmp_path, [p for p in PARTS if p != lost])
-    assert r.returncode == 1 and "不完整" in r.stderr and r.stderr.count("learn") + r.stderr.count("requirements") == 1 and "reached" not in r.stdout
+    assert r.returncode == 1 and "不完整" in r.stderr and r.stderr.split("缺:")[1].split() == [lost] and "reached" not in r.stdout
 
 
-@pytest.mark.parametrize("only", PARTS)
+@pytest.mark.parametrize("only", [*PARTS, "tests/test_learn_renamed.py"])
 def test_one_part_alone_fails(tmp_path, only):
     r = run(tmp_path, [only])
     assert r.returncode == 1 and "不完整" in r.stderr and "reached" not in r.stdout
