@@ -683,3 +683,133 @@ def test_wrongly_registered_models_are_refused_with_or_without_questions(case, e
         with pytest.raises(KeyError):
             run.results(asked)
     assert run.results(job).rows == kept
+
+
+# ---- 切片须含清单的全部列；许可在训练途中撤回即停 ----
+
+
+@pytest.mark.parametrize("part", ["training", "questions"])
+@pytest.mark.parametrize("kind", ["scalar", "sequence"])
+def test_a_column_missing_from_both_slices_and_requests_is_refused(case, part, kind):
+    w, job = first(case)
+    calls, fitted = [], []
+
+    def trim(s):
+        return replace(s, values=s.values[:-1]) if kind == "scalar" else replace(s, sequences=s.sequences[1:])
+
+    def fit(r):
+        fitted.append(1)
+        return counting(calls)(r)
+
+    wanted = getattr(job, part)
+    run = Launcher(Reader(w, lambda rows: [trim(s) if s.sample.sample_id in wanted else s for s in rows]), w.universe, w.states, w.outcomes, {"model": fit}, LABELS)
+    short = {i: trim(w.access.get(i)).request(w.universe[i], w.access.features) for i in wanted}
+    asked = {i: replace(x, request=short[i]) for i, x in wanted.items()} if part == "training" else short
+    with pytest.raises(ValueError, match="特征或序列与清单不一致"):
+        run(replace(job, **{part: asked}))
+    assert not calls and len(fitted) == (part == "questions")
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+class Licensed(Reader):
+    """带现行许可的读取器；revoked 置真后，清单里有一个来源不再准许；gone 为 terms 时是合约条款不准许，一列也不可读。"""
+
+    def __init__(self, w, gone="one"):
+        super().__init__(w, lambda rows: rows)
+        self.revoked, self.gone = False, gone
+
+    def allowed(self):
+        names = {x.name for x in (*self.features.features, *self.features.sequences)}
+        return names - ({min(names)} if self.gone == "one" else names) if self.revoked else names
+
+
+@pytest.mark.parametrize("when", ["before_second", "between_batches", "before_answering", "between_answers"])
+def test_withdrawn_permission_stops_the_round(case, when):
+    w, job = first(case)
+    access, seen = Licensed(w), []
+
+    def one(r):
+        seen.append("fit one")
+        a, run = table(r)
+        access.revoked = when == "before_second"
+
+        def answer(s):
+            seen.append("answer one")
+            access.revoked = when == "between_answers"
+            return run(s)
+
+        return a, answer
+
+    def two(r):
+        seen.append("fit two")
+        rows = [(i, *v) for i, v in r.targets.lookup().items()]
+        for k, _ in enumerate(r.tally.passing([rows[:1], rows[1:]], read=columns)):
+            seen.append(f"batch {k}")
+            access.revoked = when == "between_batches"
+        a, run = table(r)
+        access.revoked = when == "before_answering"
+        return a, lambda s: seen.append("answer two") or run(s)
+
+    run = Launcher(access, w.universe, w.states, w.outcomes, {"one": one, "two": two}, LABELS)
+    with pytest.raises(PermissionError, match="不准许"):
+        run(job)
+    full = ["fit one", "fit two", "batch 0", "batch 1", "answer one", "answer two"]
+    assert seen == full[: {"before_second": 1, "between_batches": 3, "before_answering": 4, "between_answers": 5}[when]]
+    with pytest.raises(KeyError):
+        run.results(job)
+    access.revoked = False
+    when = "never"
+    run(job)
+    assert run.results(job).rows.keys() == {"one", "two"}
+
+
+@pytest.mark.parametrize("part", ["training", "questions"])
+def test_real_samples_without_a_live_permission_check_are_refused(case, part):
+    """只转发读取方法的包装器丢了 allowed，撤权就查不出来，所以只有合成样本可以没有它。"""
+    w, job = first(case)
+    calls, fitted = [], []
+
+    def fit(r):
+        fitted.append(1)
+        return counting(calls)(r)
+
+    def real(rows):
+        return [replace(s, sample=replace(s.sample, environment="prod")) if s.sample.sample_id in getattr(job, part) else s for s in rows]
+
+    run = Launcher(Reader(w, real), w.universe, w.states, w.outcomes, {"model": fit}, LABELS)
+    with pytest.raises(PermissionError, match="不能现场核对许可"):
+        run(job)
+    assert not calls and len(fitted) == (part == "questions")
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+@pytest.mark.parametrize("gone", ["one", "terms"])
+def test_permission_withdrawn_while_the_last_model_answers_keeps_only_other_folds(case, gone):
+    w, _, dev = case
+    access, stop = Licensed(w, gone), []
+
+    def fit(r):
+        a, run = table(r)
+
+        def answer(s):
+            access.revoked = bool(stop)
+            return run(s)
+
+        return a, answer
+
+    jobs = [dev.job(k, "test", params={}, seed=1) for k in range(len(dev.allocations))]
+    run = Launcher(access, w.universe, w.states, w.outcomes, {"table": table, "model": fit}, LABELS)
+    for job in jobs:
+        run(job)
+    kept = dict(run.results(jobs[0]).folds)
+    stop.append(1)
+    with pytest.raises(PermissionError, match="不准许"):
+        run(jobs[0])
+    left = {k: v for k, v in kept.items() if k != jobs[0].fold.index}
+    if left:
+        assert run.results(jobs[0]).folds == left
+    else:
+        with pytest.raises(KeyError):
+            run.results(jobs[0])

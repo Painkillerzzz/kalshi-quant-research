@@ -109,6 +109,7 @@ class ForecastTable:
             raise ValueError("一张表须恰为一个模型的一个版本")
         self.exploratory = exploratory
         self.model, self.sha256, self.unproven = (rows[0]["model_id"], rows[0]["model_version"]), digest(sorted(digest(r) for r in rows)), 0
+        self._rows: list[tuple[str, int, str, str, str]] = []  # 表内全部原始行：(场次, 首次可用, 球队, 原始引用, 证明)，含因没有证明而不用的
         groups: dict[tuple[str, int], list[tuple]] = {}
         for n, r in enumerate(rows, 1):
             if None in r or not all(isinstance(r[c], str) and (r[c].strip() or c == "available_ref") for c in COLUMNS):
@@ -124,6 +125,7 @@ class ForecastTable:
             if proof == ref:
                 raise ValueError(f"第 {n} 行以概率自身的引用作首次可用的证明")
             self.unproven += not proof
+            self._rows.append((r["fixture_id"], seen, r["team_id"], ref, proof))
             if proof or exploratory:
                 # 分数不是可冻结的事实类型，表内存原文
                 row = r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, ref, proof
@@ -149,6 +151,16 @@ class ForecastTable:
         value = GameForecast(game.fixture_id, *views[0], made, max(r[2] for r in rows), *self.model, tuple(sorted(sources)), found.available_at_ns, () if "" in proofs else tuple(sorted(proofs)))
         return Answer(value, None, found.evidence_id, found.available_at_ns, tier, age_from_ns=found.age_from_ns)
 
+    def trace(self, game: Game, decision_time_ns: int, *, max_age_ns: int | None) -> dict:
+        """这一场到决策时刻为止的原始行、因没有证明而不用的行，以及实际选用的版本。只有一队的行被选用时，另一队由它推得，不算另有验证。"""
+        rows = [r for r in self._rows if r[0] == game.fixture_id and r[1] <= decision_time_ns]
+        found, answer = self._facts.as_of((game.fixture_id,), decision_time_ns, max_age_ns=max_age_ns), self.forecast(game, decision_time_ns, max_age_ns=max_age_ns)
+        made, used = found.value if found.ok else (None, ())
+        return {
+            "rows": len(rows), "rows_without_proof": sum(not r[4] for r in rows), "left_out": [] if self.exploratory else sorted([r[2], r[3]] for r in rows if not r[4]),
+            "used": sorted([r[0], r[3], r[4]] for r in used), "generated_at_ns": made, "available_at_ns": found.available_at_ns if found.ok else None, "reason": answer.reason, "detail": answer.detail if answer.reason else None,
+        }  # fmt: skip
+
 
 def _versions(groups: dict[tuple[str, int], list[tuple]]) -> Iterable[Fact]:
     """同一场同一生成时刻的各行按首次可用的先后累积：每次有新行可用便是一版，各队只留当时最近可用的。迟到的修订因此不改写此前的答案。"""
@@ -164,13 +176,19 @@ def _versions(groups: dict[tuple[str, int], list[tuple]]) -> Iterable[Fact]:
             yield Fact((fixture,), (made, seen), (made, state), refs[0] if len(refs) == 1 else f"forecast:{digest(refs)}", seen, "V2", made)
 
 
-def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evidence_ids: tuple[str, ...]) -> GameForecast | None:
-    """市场基准。同一支付有两个市场报价，取两处最优买卖价的中点；缺一侧或交叉即不给出。上下界就是买卖价。"""
+def home_top(away: Quote, home: Quote) -> tuple[int | None, int | None]:
+    """主队获胜的最优买价与卖价，e4。同一支付有两个市场报价，取两处较优者；没有挂单的一侧为空。"""
     bids = [q for q in (home.bid and home.bid[0], away.ask and ONE_E4 - away.ask[0]) if q]
     asks = [q for q in (home.ask and home.ask[0], away.bid and ONE_E4 - away.bid[0]) if q]
-    if not bids or not asks or max(bids) > min(asks):
+    return max(bids, default=None), min(asks, default=None)
+
+
+def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evidence_ids: tuple[str, ...]) -> GameForecast | None:
+    """市场基准，取最优买卖价的中点；缺一侧或交叉即不给出。上下界就是买卖价。"""
+    top = home_top(away, home)
+    if None in top or top[0] > top[1]:
         return None
-    bid, ask = Fraction(max(bids), ONE_E4), Fraction(min(asks), ONE_E4)
+    bid, ask = (Fraction(x, ONE_E4) for x in top)
     teams = both_sides(game.home_team_id, game.away_team_id, WinProbability(bid, (bid + ask) / 2, ask), Fraction(0))
     return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, *BASELINES["market_mid"], tuple(dict.fromkeys(evidence_ids)))  # 两个报价常出自同一页
 

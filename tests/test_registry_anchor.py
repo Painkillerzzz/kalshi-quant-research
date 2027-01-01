@@ -146,7 +146,8 @@ class Killed(BaseException):
 
 @pytest.mark.parametrize("theirs", ["confirmed", "pending"])
 @pytest.mark.parametrize("ours", ["read", "append", "recover"])
-def test_a_rival_copy_between_check_and_write_cannot_be_overwritten(tmp_path, e, monkeypatch, ours, theirs):
+@pytest.mark.parametrize("between", [False, True])  # 原件提交锚点之后、提交登记库之前，是否让复制件先走完
+def test_a_rival_copy_between_check_and_write_cannot_be_overwritten(tmp_path, e, monkeypatch, ours, theirs, between):
     """G5-EVAL-163-01：原件核对锚点之后、写入之前，复制件同时登记。
 
     谁先谁后都可以，但报告成功的尝试必须留在唯一有效的那条链里，恰好一次；过时的一份不能推进或退回锚点。
@@ -172,12 +173,15 @@ def test_a_rival_copy_between_check_and_write_cannot_be_overwritten(tmp_path, e,
     main = threading.current_thread()
 
     def rival():
+        begun = False
         try:
             with opened(tmp_path, "copy") as new:
+                begun = True
                 new.begin(started(e, seed=3))
                 done.append(3)
         except Killed:
-            done.append(3)
+            if begun:  # 打开时先替原件补完那一行，停在那里的还没有登记自己的
+                done.append(3)
         except StaleRegistry:
             pass
 
@@ -190,6 +194,8 @@ def test_a_rival_copy_between_check_and_write_cannot_be_overwritten(tmp_path, e,
             rival_started.set()
             threads[0].start()
             threads[0].join(0.5)  # 旧实现里复制件在此完成；串行化之后它要等原件结束
+        elif between and at == "before_commit" and threads:
+            threads[0].join(5)
 
     rival_started = threading.Event()
     monkeypatch.setattr(registry, "_step", lambda at: None)

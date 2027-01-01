@@ -87,8 +87,9 @@ class Tally:
     每一遍都须恰好给出名单内的全部样本各一次；要调权重用样本权重，不用重复样本。有意不用的样本先以 skip 写明原因。
     """
 
-    def __init__(self, given: Mapping[str, tuple[int | float, float]]):
-        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。"""
+    def __init__(self, given: Mapping[str, tuple[int | float, float]], permit: Callable[[], None] = lambda: None):
+        """given 为样本到目标与权重，取自 Targets.lookup()。批次里的目标与权重也与它核对。permit 在每批交出之前调用，不再准许时报错。"""
+        self._permit = permit
         self._given, self._ids, self._skipped = dict(given), frozenset(given), {}
         self._started = self._passes = 0
 
@@ -119,6 +120,7 @@ class Tally:
                 if not np.array_equal(want, np.asarray(found)):
                     raise ValueError(f"训练批次里的{what}与本轮给出的不符")
             seen |= set(now)
+            self._permit()
             yield b
         if seen != self._ids:
             raise ValueError(f"这一遍训练缺少 {len(self._ids - seen)} 个样本")
@@ -135,11 +137,15 @@ class Tally:
         return {"passes": self._passes, "used": len(self._ids), "used_sha256": roster(self._ids), "weights_sha256": digest([[i, repr(self._given[i][1])] for i in sorted(self._ids)]), "skipped": counted(self._skipped)}
 
 
-def still_allowed(access) -> None:
-    """缓冲里的样本交出之前再核对一次现行许可。没有许可登记的内存数据不核对。"""
-    if ask := getattr(access, "allowed", None):
-        if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
-            raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
+def still_allowed(access, rows: Iterable[Slice] | None = None) -> None:
+    """样本交出之前再核对一次现行许可。数据入口没有 allowed 时，只放行 rows 全为合成样本的；不给 rows 即看不到环境，一律拒绝。"""
+    ask = getattr(access, "allowed", None)
+    if ask is None:
+        if rows is None or any(s.sample.environment != "synthetic" for s in rows):
+            raise PermissionError("数据入口没有 allowed，不能现场核对许可，只可用于合成样本。包装器须一并转发 allowed")
+        return
+    if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
+        raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
 
 
 @dataclass(frozen=True)
