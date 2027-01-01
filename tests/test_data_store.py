@@ -493,19 +493,19 @@ def test_a_failing_register_is_never_replaced_by_the_stored_one(tmp_path):
 class Named:
     """用存储内部也在用的名称给特征、序列与通道命名。"""
 
-    NAMES = ("sample_id", "decision_time_ns", "sample", "group_id", "exploratory", "reason", "truncated", "stamp", "steps", "from")
+    NAMES = ("sample_id", "decision_time_ns", "sample", "group_id", "reason", "truncated", "stamp", "steps", "from", "exploratory")
     cell = staticmethod(lambda n: FeatureSpec(n, "fixed", "", "演示", ("book",)))
 
     def __init__(self):
         channels = tuple(map(self.cell, self.NAMES))
-        named = ("terms", "features", "universe", "sequences", "manifest.json", "..", "../features", "/a b")
-        self.features = FeatureSet("named", "1", tuple(map(self.cell, self.NAMES)), tuple(SequenceSpec(n, "visible", S, 2, channels) for n in named))
+        named = (self.NAMES[-1], "terms", "features", "universe", "sequences", "manifest.json", "..", "../features", "/a b")
+        self.features = FeatureSet("named", "1", tuple(map(self.cell, self.NAMES[:-1])), tuple(SequenceSpec(n, "visible", S, 2, channels) for n in named))
 
     def slice(self, row, snapshot):
         t, n = row.sample.decision_time_ns, len(self.NAMES)
         stamp = Stamp(("e",), "V1", t, received_at_ns=t)
         terms = (MarketTerms(row.tickers[0], "d" * 64, "greater", "1", None, "USD", t + S, "terms:1", "V1", 0),)
-        values = tuple(Value(name, i, None, stamp) for i, name in enumerate(self.NAMES))
+        values = tuple(Value(name, i, None, stamp) for i, name in enumerate(self.NAMES[:-1]))
         return Slice(row.sample, snapshot, self.features.feature_version, row.group_id, terms, values,
                      tuple(Sequence(q.name, (Step(t, tuple(range(k, k + n)), (None,) * n, stamp),)) for k, q in enumerate(self.features.sequences)))  # fmt: skip
 
@@ -525,7 +525,10 @@ def named(tmp_path):
 def test_names_used_inside_the_store_are_free_for_features(named, tmp_path):
     d, _, made = named
     assert list(d.slices()) == made and [p.name for p in tmp_path.iterdir()] == ["d"]
-    assert [s.sequences for s in d.slices(columns=["terms"])] == [s.sequences[:1] for s in made]
+    (b,) = d.batches(1000)
+    assert b.values["steps"].to_pylist() == [s.values[Named.NAMES.index("steps")].value for s in made]
+    assert all(b.series[q.name].values["steps"].to_pylist() == [s.sequences[k].steps[0].values[Named.NAMES.index("steps")] for s in made] for k, q in enumerate(d.features.sequences))
+    assert [s.sequences for s in d.slices(columns=["terms"])] == [s.sequences[1:2] for s in made]
     assert [s.values for s in d.slices(columns=["sample_id"])] == [s.values[:1] for s in made]
 
 
