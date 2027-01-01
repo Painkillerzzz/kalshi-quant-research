@@ -15,10 +15,10 @@ from test_replay_full_chain import TICKER
 from test_sim_contracts import RestWhenDiscovered, shortened
 
 from kqr.ledger.book import Book
-from kqr.ledger.types import CashMove, Determination, Fill, Reserve, SettlementPaid
+from kqr.ledger.types import CashMove, Determination, Fill, OrderClosed, Reserve, SettlementPaid
 from kqr.replay.api import Kind, LatencyModel, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
-from kqr.replay.edges import _orders, _replayed, compare_edges
+from kqr.replay.edges import _held, _orders, _replayed, compare_edges
 from kqr.replay.engine import ReplayConfig
 from kqr.replay.provenance import Unverified, ledger_row, replay_from_books
 from kqr.sim.contracts import Edge, ExchangeRules, VisibleContracts
@@ -56,19 +56,19 @@ class Watched(LedgerAccount):
 def both(store):  # noqa: F811
     books = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER)))
 
-    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True, strategy=lambda edge: RestWhenDiscovered(), venue_type=SimVenue, jitter_ns=0, end_s=4, account_type=Watched):
+    def go(close_s, seed=1, edges=(Edge.LATE, Edge.EARLY), bound=True, strategy=lambda edge: RestWhenDiscovered(), venue_type=SimVenue, jitter_ns=0, end_s=4, account_type=Watched, latency=(10, 40, 30), max_age_ns=None):
         """收盘原为 5 秒，3 秒时发出改动，改为 close_s 秒。委托 2.05 秒到达，先成交一半，余量挂单。"""
         t = Tape()
         t.markets(0, common({**chain.ROW, "close_time": "1970-01-01T00:00:05Z"}, exchange_index=0), series="SYNHIGH")
         rows = [{**r, "received_at_ns": 1500 * MS if r.get("path") == "/markets" else 0} for r in t.rows]
         contracts = chain.table(shortened(rows, 3000, 7500, close_s), approvals=chain.APPROVED)
-        config = ReplayConfig(ENV, 1000 * MS, end_s * 1000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter_ns), TiePolicy.ADVERSE_FIRST, seed, {}, {"contract": "1" * 64}, "test")
+        config = ReplayConfig(ENV, 1000 * MS, end_s * 1000 * MS, 1000 * MS, LatencyModel(*(x * MS for x in latency), jitter_ns=jitter_ns), TiePolicy.ADVERSE_FIRST, seed, {}, {"contract": "1" * 64}, "test")
         out = []
         for edge in edges:
             rules = ExchangeRules(contracts, ENV, [TICKER], edge)
             venue = venue_type.from_contracts(rules, lambda *_: Grade.C, gtc="rest") if bound else SimVenue(data_environment=ENV, rules=rules.rules, grade=lambda *_: Grade.C, gtc="rest")
             account = account_type()
-            pair = replay_from_books(config, books.root, books.manifest["books_sha256"], [TICKER], 8000 * MS, [], {"contract": VisibleContracts(contracts)}, strategy(edge), venue, account)
+            pair = replay_from_books(config, books.root, books.manifest["books_sha256"], [TICKER], 8000 * MS, [], {"contract": VisibleContracts(contracts)}, strategy(edge), venue, account, max_age_ns=max_age_ns)
             go.ledgers[id(pair[0])] = account.ledger
             out.append((*pair, list(getattr(account, "kept", ()))))
         return out
@@ -258,7 +258,7 @@ def test_只有费率不同的事实互换时拒绝(both, monkeypatch):
     monkeypatch.setattr(simple, "FEE", replace(simple.FEE, taker_rate="0"))
     a, early = both(4, strategy=lambda edge: at_two(order))
     (x,), (y,) = rows([a]), rows([b])
-    assert {k for k in x if x[k] != y[k]} == {"reservation"} and x["reservation"][0][1] < y["reservation"][0][1]
+    assert {k for k in x if x[k] != y[k]} == {"reservation", "peak_reserved_e6"} and x["reservation"][0][1] < y["reservation"][0][1]
     with pytest.raises(Unverified, match="不是这次运行留下的"):
         compare_edges((*a[:2], b[2]), early)
 
@@ -363,3 +363,59 @@ def test_漏掉后续改判或到账时拒绝_重送不影响(desk):  # noqa: F8
     for n in settled:
         with pytest.raises(Unverified, match="不是这次运行留下的"):
             _orders(r, record, facts[:n] + facts[n + 1 :])
+
+
+class Broken(NeverTrade):
+    """指明的决策序号上抛错，其余不交易；另可按指定龄期上限查询盘口。"""
+
+    def __init__(self, bad=(), age=None):
+        super().__init__()
+        self.bad, self.age, self.config = bad, age, {}
+
+    def decide(self, clock, state, account, params):
+        if self.age:
+            state.as_of((ENV, "book", TICKER), max_age_ns=self.age)
+        if clock.decision_index in self.bad:
+            raise KeyError("x")
+        return super().decide(clock, state, account, params)
+
+
+@pytest.mark.parametrize("late, early", [((1,), (1,)), ((1, 2), ()), ((), (2,)), ((), ())])
+def test_策略出错分端列明_不显示成没有分歧(both, late, early):
+    """G4-EDGE-170-09：两端同错时委托与决策差异都为零，也须看得见。早端始终没有有效规则，这本身不算问题。"""
+    got = compare_edges(*both(2, strategy=lambda edge: Broken(late if edge is Edge.LATE else early)))
+    for name, bad in (("late", late), ("early", early)):
+        assert got[name]["strategy_errors"] == [[n, "strategy_error:KeyError"] for n in bad]
+    assert got["decisions_differing"] == len(set(late) ^ set(early)) and got["orders"] == 0
+    assert got["attribution"] == ("blocked" if late or early else "unproven")
+    assert got["early"]["valid_runs"] == {TICKER: []} and got["decisions"] == 3
+
+
+def test_策略实际用的龄期上限与登记不同时列明(both):
+    got = compare_edges(*both(4, strategy=lambda edge: Broken(age=5000 * MS), max_age_ns=9000 * MS))
+    assert [got[e]["other_ages_ns"] for e in ("late", "early")] == [[5000 * MS]] * 2 and got["late"]["strategy_errors"] == [] and got["attribution"] == "blocked"
+    got = compare_edges(*both(4, strategy=lambda edge: Broken(age=9000 * MS), max_age_ns=9000 * MS))
+    assert [got[e]["other_ages_ns"] for e in ("late", "early")] == [[]] * 2 and got["attribution"] == "unproven"
+
+
+def test_零延迟下同刻冻结后归零仍看得到峰值(both):
+    """G4-EDGE-170-10。"""
+    for run in both(8, strategy=lambda edge: at_two(intent(count=200)), latency=(0, 0, 0)):
+        row = _orders(*run)["i1"]
+        assert {at for at, _ in row["reservation"]} == {2000 * MS} and row["reservation"][-1][1] == 0
+        assert row["peak_reserved_e6"] == row["reservation"][0][1] > 0 and row["hold"] == "released"
+
+
+def test_同刻先释放再冻结_与从未占用可区分():
+    def order(name, side, price, tif="gtc"):
+        return Reserve(replace(intent(name, 200, tif), outcome_side=side, limit_yes_e4=price), (simple.FEE,), False, name)
+
+    book, t = Book(ENV, 100, False), 1000 * MS
+    opening = simple.FillBooking(Fill(ENV, "f", "open", "KXSYN-A", "yes", 5400, 200, "taker", t, 1, "f"), simple.FEE)
+    for fact, at in ((CashMove(ENV, "d", "external_flow", 0, CASH, "d"), 0), (order("open", "yes", 5500, "ioc"), t), (opening, t), (OrderClosed(ENV, "open", 200, "filled", "c"), t),
+                     (order("close", "no", 5300), t + 1), (order("b", "no", 5300), t + 2), (OrderClosed(ENV, "b", 0, "cancelled", "c"), t + 3), (order("d", "no", 5300), t + 3)):  # fmt: skip
+        assert book.apply(fact, at).status == "applied"
+    held = _held(book.entries)
+    a, b, c = held["close"]
+    assert [x[0] for x in (a, b, c)] == [t + 2, t + 3, t + 3] and a[1] == c[1] > b[1] == 0
+    assert "close" not in _held([e for e in book.entries if e.at_ns <= t + 1])
