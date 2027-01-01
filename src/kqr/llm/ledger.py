@@ -20,12 +20,14 @@ from kqr.llm.wire import dumps
 VERSION = 1
 SCHEMA = f"""
 BEGIN;
-CREATE TABLE predictions (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, result TEXT, link TEXT, seal TEXT) STRICT;
+CREATE TABLE predictions (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, result TEXT, link TEXT, seal TEXT, tally TEXT) STRICT;
 CREATE TABLE attempts (
     id INTEGER PRIMARY KEY, request_id TEXT NOT NULL REFERENCES predictions, sample_id TEXT NOT NULL, issued_at_ns INTEGER NOT NULL,
     tokens INTEGER NOT NULL, cost_microusd INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('open', 'unknown', 'known', 'reconciled')), note TEXT
 ) STRICT;
 CREATE INDEX by_request ON attempts (request_id);
+CREATE TABLE book (predictions INTEGER NOT NULL, attempts INTEGER NOT NULL) STRICT;
+INSERT INTO book VALUES (0, 0);
 PRAGMA user_version = {VERSION};
 COMMIT;
 """
@@ -64,7 +66,7 @@ class Ledger:
     """每个方法是一个事务，返回时已推到持久介质。线程安全。"""
 
     def __init__(self, path: str | Path, may_store: Callable[[tuple[str, ...]], bool], *, create: bool = False):
-        path = Path(path)
+        path = Path(path).resolve()  # 绝对路径，否则 SQLite 会把 :memory: 之类当成内存库
         if create:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         elif not path.is_file():
@@ -84,6 +86,9 @@ class Ledger:
                     os.close(folder)
             if self.db.execute("PRAGMA user_version").fetchone() != (VERSION,) or self.db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError("文件不是本版账本，或已损坏")
+            if not os.path.samefile(self.db.execute("PRAGMA database_list").fetchone()[2] or os.devnull, path):
+                raise ValueError("账本没有落在指定的文件里")
+            self._audit()
         except sqlite3.Error as e:
             self.db.close()
             busy = (getattr(e, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_BUSY
@@ -91,6 +96,25 @@ class Ledger:
         except BaseException:
             self.db.close()
             raise
+
+    def _audit(self) -> None:
+        """打开时逐条核对：少一行、挪一行、改一个数，都不能带着少计的额度往下走。整份换回旧备份看不出来。"""
+        whole = self.db.execute("SELECT (SELECT count(*) FROM predictions), (SELECT count(*) FROM attempts)").fetchone()
+        sound = self.db.execute("SELECT predictions, attempts FROM book").fetchall() == [whole] and not self.db.execute("PRAGMA foreign_key_check").fetchall()
+        if not sound or any(kept != self._tally(request_id) for request_id, kept in self.db.execute("SELECT request_id, tally FROM predictions")):
+            raise ValueError("账目对不上，有记录丢失或被改动。停下核查，不要另建")
+
+    def _tally(self, request_id: str) -> str:
+        """一次预测名下全部发送的摘要。"""
+        rows = self.db.execute("SELECT * FROM attempts WHERE request_id = ? ORDER BY id", (request_id,)).fetchall()
+        (fingerprint,) = self.db.execute("SELECT fingerprint FROM predictions WHERE request_id = ?", (request_id,)).fetchone()
+        return digest({"llm-ledger-tally/1": [fingerprint, list(map(list, rows))]})
+
+    def _retally(self, request_id: str | None, predictions: int = 0, attempts: int = 0) -> None:
+        """与改动在同一事务里。"""
+        if request_id is not None:
+            self.db.execute("UPDATE predictions SET tally = ? WHERE request_id = ?", (self._tally(request_id), request_id))
+        self.db.execute("UPDATE book SET predictions = predictions + ?, attempts = attempts + ?", (predictions, attempts))
 
     def close(self) -> None:
         self.db.close()
@@ -123,16 +147,21 @@ class Ledger:
         """发送之前写下。request 为整次预测的原请求，重试与工具循环的每一次都归到它名下。"""
         with self.lock, self.db as db:  # 出错即回滚
             db.execute("BEGIN")
-            db.execute("INSERT OR IGNORE INTO predictions (request_id, fingerprint) VALUES (?, ?)", (request.request_id, request.fingerprint()))
-            return db.execute("INSERT INTO attempts (request_id, sample_id, issued_at_ns, tokens, cost_microusd, state) VALUES (?, ?, ?, ?, ?, 'open')",
+            new = db.execute("INSERT OR IGNORE INTO predictions (request_id, fingerprint) VALUES (?, ?)", (request.request_id, request.fingerprint())).rowcount
+            if db.execute("SELECT fingerprint, done FROM predictions WHERE request_id = ?", (request.request_id,)).fetchone() != (request.fingerprint(), 0):
+                raise ValueError("这次预测已经了结，或标识属于另一个请求")
+            row = db.execute("INSERT INTO attempts (request_id, sample_id, issued_at_ns, tokens, cost_microusd, state) VALUES (?, ?, ?, ?, ?, 'open')",
                               (request.request_id, request.sample_id, issued_at_ns, tokens, cost_microusd)).lastrowid  # fmt: skip
+            self._retally(request.request_id, new, 1)
+            return row
 
     def void(self, attempt: int) -> None:
         """写下之后没有放行，确知没有发出。"""
         with self.lock, self.db as db:
             db.execute("BEGIN")
-            db.execute("DELETE FROM attempts WHERE id = ? AND state = 'open'", (attempt,))
-            db.execute("DELETE FROM predictions WHERE done = 0 AND request_id NOT IN (SELECT request_id FROM attempts)")
+            request_id = _only(db.execute("DELETE FROM attempts WHERE id = ? AND state = 'open' RETURNING request_id", (attempt,)).fetchall())
+            empty = db.execute("DELETE FROM predictions WHERE request_id = ? AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.request_id = predictions.request_id)", (request_id,)).rowcount
+            self._retally(None if empty else request_id, -empty, -1)
 
     def settle(self, attempt: int, tokens: int, cost_microusd: int, *, known: bool) -> None:
         """未知的须仍按预留给出数目。"""
@@ -145,7 +174,11 @@ class Ledger:
             kept, link = dumps(result.record()), dumps(LastTurn.of(last).record())
         mine = request.fingerprint()
         with self.lock:
-            self.db.execute("UPDATE predictions SET done = 1, result = ?, link = ?, seal = ? WHERE request_id = ? AND fingerprint = ? AND done = 0 AND EXISTS (SELECT 1 FROM attempts a WHERE a.request_id = predictions.request_id)", (kept, link, seal(mine, kept, link), request.request_id, mine))
+            if self.db.execute("SELECT 1 FROM predictions WHERE request_id = ?", (request.request_id,)).fetchone() is None:
+                return
+            changed = self.db.execute("UPDATE predictions SET done = 1, result = ?, link = ?, seal = ? WHERE request_id = ? AND fingerprint = ? AND done = 0", (kept, link, seal(mine, kept, link), request.request_id, mine)).rowcount
+            if changed != 1:
+                raise ValueError("这次预测已经了结，或标识属于另一个请求")
 
     def unreconciled(self) -> list[Attempt]:
         """须与供应商账单核对的各次发送。"""
@@ -159,8 +192,14 @@ class Ledger:
         self._change("UPDATE attempts SET tokens = ?, cost_microusd = ?, state = 'reconciled', note = ? WHERE id = ? AND state IN ('open', 'unknown')", tokens, cost_microusd, note, attempt, stopped=True)
 
     def _change(self, sql: str, *args, stopped: bool = False) -> None:
-        with self.lock:
+        with self.lock, self.db as db:
             if stopped and self.attached:  # 与接管同一把锁：要么接管看到新数目，要么不许改
                 raise ValueError("账本已交给 Gate，须停下后再对账")
-            if self.db.execute(sql, args).rowcount != 1:
-                raise ValueError("账本里没有这次发送，或它已经结清")
+            db.execute("BEGIN")
+            self._retally(_only(db.execute(sql + " RETURNING request_id", args).fetchall()))
+
+
+def _only(rows: list[tuple[str]]) -> str:
+    if len(rows) != 1:
+        raise ValueError("账本里没有这次发送，或它已经结清")
+    return rows[0][0]

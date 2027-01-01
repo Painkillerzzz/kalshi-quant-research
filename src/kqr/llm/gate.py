@@ -230,7 +230,7 @@ class Gate:
     def _recall(self, request: GenerationRequest) -> GenerationResult | None:
         """此前进程问过的同一标识。问过而没有结果的，可能已经发出并计费，不重发，费用未知。"""
         old = self._book(lambda b: b.recall(request))
-        if old is None or not old.attempts:
+        if old is None:
             return None
         if old.fingerprint != request.fingerprint():
             raise ValueError("同一逻辑标识只能重投完全相同的请求，内容或发出时刻不同的须另用标识")

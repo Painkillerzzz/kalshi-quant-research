@@ -234,6 +234,62 @@ def test_an_answer_altered_or_lost_in_the_file_is_refused(change, tmp_path):
         live(ledger=opened(tmp_path / "x")).ask(**ASK)
 
 
+LOSE = "DELETE FROM attempts WHERE request_id = 'r1'"
+DAMAGE = {
+    "all": LOSE, "one": LOSE + " AND id = (SELECT max(id) FROM attempts WHERE request_id = 'r1')", "sample": "UPDATE attempts SET sample_id = 's9' WHERE request_id = 'r1'",
+    "cost": "UPDATE attempts SET cost_microusd = 0 WHERE request_id = 'r1'", "tokens": "UPDATE attempts SET tokens = tokens - 1 WHERE id = 1", "state": "UPDATE attempts SET state = 'reconciled' WHERE id = 1",
+    "moved": "UPDATE attempts SET request_id = 'r0' WHERE request_id = 'r1'", "both": LOSE + "; DELETE FROM predictions WHERE request_id = 'r1'",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+@pytest.mark.parametrize("case", ["single", "retry", "tools", "unknown", "withheld", "interrupted"])
+def test_lost_or_altered_attempts_never_free_any_budget(case, damage, tmp_path):
+    """丢掉全部或部分尝试、记错样本、费用归零：打开账本时就拒绝，不会带着少计的数目接管，更不会重发。"""
+    path, ask = tmp_path / "x", ASK
+    if case == "interrupted":
+        b = interrupted(path)
+    else:
+        script = {"retry": [FAILED, OK], "unknown": [LATER, LATER]}.get(case, [OK])
+        ledger = opened(path, lambda sources: case != "withheld", create=True)
+        b, ask = (Bench(call(), answer("F1"), ledger=ledger), {"tools": (FORECAST.spec,)}) if case == "tools" else (live(*script, ledger=ledger), ASK)
+        b.ask(**ask)
+    b.gate.ledger.close()
+    opened(path).close()  # 完好时可以打开
+    sql, db = DAMAGE[damage], sqlite3.connect(path)
+    before = list(db.iterdump())
+    db.executescript(sql)
+    changed = list(db.iterdump()) != before
+    db.close()
+    if not changed:
+        assert (case, damage) == ("tools", "cost")  # 合成替身本来就是零费用
+        return
+    with pytest.raises(ValueError, match="账目对不上"):
+        opened(path)
+
+
+def test_a_settled_prediction_takes_no_more_attempts(tmp_path):
+    b = live(OK, ledger=opened(tmp_path / "x", create=True))
+    asked, was = b.request(**ASK), b.ask(**ASK)
+    ledger = b.gate.ledger
+    with pytest.raises(ValueError, match="已经了结"):
+        ledger.send(asked, 100, 1, 1)
+    with pytest.raises(ValueError, match="已经了结"):
+        ledger.finish(asked, asked, was)
+    assert ledger.recall(asked).attempts == 1
+
+
+@pytest.mark.parametrize("name", [":memory:", "./:memory:", "sub/../:memory:", "file::memory:", "file:x?mode=memory", "file:x?mode=memory&cache=shared"])
+def test_a_special_name_is_still_a_file_on_disk(name, tmp_path, monkeypatch):
+    """SQLite 把这些名字当成内存库：须真的落在那个文件里，进程被杀后仍能恢复。"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    run = subprocess.run([sys.executable, str(Path(__file__).resolve()), name, "in_flight"], env=os.environ | {"PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path))}, capture_output=True, text=True)
+    assert run.returncode == 9, run.stderr
+    b = live(OK, ledger=opened(name))
+    assert Path(name).stat().st_size and spent(b)[2] > 0 and b.ask(**ASK).reason == "interrupted" and len(b.left) == 1
+
+
 @pytest.mark.parametrize("amount", [3, 10**6])
 def test_reconciling_and_taking_over_exclude_each_other(amount, tmp_path):
     """接管恰好插在对账动手之前：对账被拒，库不变。反过来先对完账，接管看到的就是新数目。"""
