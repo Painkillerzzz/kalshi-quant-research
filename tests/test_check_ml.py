@@ -1,7 +1,6 @@
 """tools/check_ml.sh 缺材料时必须失败。只测装依赖之前的判断，完整运行由 ml-checks 与 merge-check 执行。"""
 
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,10 +13,10 @@ GROUPS = tuple(f"tests/test_learn_{g}.py" for g in NAMES)
 PARTS = ("src/kqr/learn/__main__.py", "tests/learn_samples.py", *GROUPS, "requirements-ml.txt")
 
 
-def run(root, parts):
+def run(root, parts, groups=NAMES):
     """以给定的材料运行。传入的解释器只会报告自己被调用，从而看出检查是否继续往下走。"""
     (root / "tools").mkdir()
-    shutil.copy(SCRIPT, root / "tools")
+    (root / "tools" / "check_ml.sh").write_text(SCRIPT.read_text().replace(f"groups=({' '.join(NAMES)})", f"groups=({' '.join(groups)})"))
     for p in parts:
         (root / p).parent.mkdir(parents=True, exist_ok=True)
         (root / p).touch()
@@ -49,11 +48,36 @@ def test_a_complete_set_is_actually_checked(tmp_path):
     assert r.returncode == 7 and "reached" in r.stdout
 
 
+@pytest.mark.parametrize("content", ["", "def check_a(): pass\n", "def test_a(): pass\n"], ids=["空文件", "不可收集", "正常"])
+def test_an_unregistered_file_fails_before_installing(tmp_path, content):
+    """G0-CI-154-02：空的或收集不到的新文件不会出现在报告里，只能比对文件名。"""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_learn_new.py").write_text(content)
+    r = run(tmp_path, PARTS)
+    assert r.returncode == 1 and "未登记" in r.stderr and "test_learn_new.py" in r.stderr and "reached" not in r.stdout
+
+
+def test_the_list_may_be_reordered_and_extended(tmp_path):
+    groups = ["new", *reversed(NAMES)]
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    r = run(tmp_path / "a", PARTS, groups)
+    assert r.returncode == 1 and r.stderr.split("缺:")[1].split() == ["tests/test_learn_new.py"]
+    assert run(tmp_path / "b", [*PARTS, "tests/test_learn_new.py"], groups).returncode == 7
+
+
+def test_a_change_to_any_tool_it_runs_triggers_the_workflow():
+    """G0-CI-154-01：只改报告器时也要真正断网跑一遍。"""
+    paths = (SCRIPT.parents[1] / ".github" / "workflows" / "ml-checks.yml").read_text().split("paths: &paths")[1].split("push:")[0]
+    listed = {line.strip("- ") for line in paths.splitlines()}
+    assert {"tools/check_ml.sh", *re.findall(r"tools/\w+\.\w+", SCRIPT.read_text())} <= listed
+
+
 CASES = {"全部通过": 0, "清空": 1, "改成不可收集的名字": 1, "只剩跳过": 1, "有一项跳过": 1, "有一项失败": 1, "多出未登记的组": 1}
 
 
+@pytest.mark.parametrize("broken", [NAMES[0], NAMES[-1]])
 @pytest.mark.parametrize("state", CASES)
-def test_every_group_must_actually_run(tmp_path, state):
+def test_every_group_must_actually_run(tmp_path, state, broken):
     """G0-CI-144-01：只看总数时，深度组清空而别组正常仍会通过。这里真的逐组收集并运行。"""
     (tmp_path / "tests").mkdir()
     for g in GROUPS:
@@ -63,7 +87,7 @@ def test_every_group_must_actually_run(tmp_path, state):
     extra = ["tests/test_learn_new.py"] if state == "多出未登记的组" else []
     for g in extra:
         (tmp_path / g).write_text("def test_a(): pass\n")
-    (tmp_path / GROUPS[-1]).write_text({
+    (tmp_path / f"tests/test_learn_{broken}.py").write_text({
         "清空": "", "改成不可收集的名字": "def check_a(): pass\n", "只剩跳过": skip,
         "有一项跳过": skip + "def test_b(): pass\n", "有一项失败": "def test_a(): assert 0\ndef test_b(): pass\n",
     }.get(state, "def test_a(): pass\n"))
@@ -71,4 +95,4 @@ def test_every_group_must_actually_run(tmp_path, state):
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *GROUPS, *extra], cwd=tmp_path, capture_output=True, timeout=60)
     r = subprocess.run([sys.executable, str(SCRIPT.with_name("ml_report.py")), str(report), *NAMES], capture_output=True, text=True, timeout=30)
     assert r.returncode == CASES[state], r.stderr
-    assert r.returncode == 0 or ("new" if extra else "torch") in r.stderr
+    assert r.returncode == 0 or ("new" if extra else broken) in r.stderr
