@@ -4,6 +4,7 @@
 只用于质量区间，不对策略开放。
 """
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -14,6 +15,9 @@ ENDS_SUBSCRIPTION = {10, 25}  # 频道错误、缓冲溢出
 BOOK_FRAMES = ("orderbook_snapshot", "orderbook_delta")
 CONTROL_FRAMES = ("ok", "error", "unsubscribed")  # 协议允许在盘口订阅上占用序号的控制消息：命令成功、命令出错、退订
 SEEN_LIMIT = 200_000
+HOUR_NS = 3600 * 10**9
+LATE_MS = 5_000  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见。晚到毫秒数向上取整，判据与统计用同一个数
+FOREVER = 2**63 - 1  # 没有终点的时段，由使用方裁到区间末尾
 DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
 
 
@@ -35,6 +39,10 @@ def whole(x) -> bool:
 @dataclass
 class _Market:
     spans: list = field(default_factory=list)  # (start_ns, state, cause, evidence_ref)
+    late: list = field(default_factory=list)  # 互不相交的 [起, 止, 首个证据]：变化已经发生而还没收到
+    unproven: list = field(default_factory=list)  # 同上：收到了变化，但说不清它何时发生
+    timed_ns: int = 0  # 已收到的变化中最近一次可信的交易所时刻，不晚于收到时刻。变化按次序送达，其后的变化不会更早
+    delays: dict = field(default_factory=dict)  # 小时 → {晚到的毫秒数，没有交易所时刻的为空: 增量数}；另以 rejected、unverified 计数
     book: dict | None = None  # {(side, price_e4): count_e2}；None 表示不可用
     determined_by: set = field(default_factory=set)  # 可采信的判定帧
     uncertain: bool = False  # 有相互冲突的判定消息，空簿可能是收盘，也可能只是无挂单
@@ -64,6 +72,26 @@ class _Market:
         while self.spans and self.spans[-1][0] >= start:
             self.spans.pop()
         self.spans += [(start, "gap", cause, ref), (stop, *after[1:]), *reversed(later)]
+
+
+def arrival(rec: dict) -> int | None:
+    """本机时钟在收到时的读数。重建盘口时 received_at_ns 换成了严格递增的可见时刻，原读数另存；没有读数的插入标记为空。"""
+    return rec["arrived_at_ns"] if "arrived_at_ns" in rec else rec.get("received_at_ns")
+
+
+def touching(spans: list, start: int, end: int) -> tuple[int, int]:
+    """互不相交、按时间排列的 [起, 止, …] 中，与 [start, end] 相交或相接的是哪几段：下标 [i, j)。"""
+    return bisect_left(spans, start, key=lambda s: s[1]), bisect_right(spans, end, key=lambda s: s[0])
+
+
+def join_span(spans: list, start: int, end: int, ref: str) -> None:
+    """并入互不相交、按时间排列的 [起, 止, 首个证据]。时钟回拨时新的一段可能更早，只与确实相交或相接的合并。"""
+    if start >= end:
+        return
+    i, j = touching(spans, start, end)
+    if i < j:
+        start, end, ref = min(start, spans[i][0]), max(end, spans[j - 1][1]), spans[i][2]
+    spans[i:j] = [[start, end, ref]]
 
 
 def level(side, price, count) -> tuple[tuple[str, int], int]:
@@ -113,6 +141,9 @@ class Continuity:
         self.markets = {m: _Market() for m in markets}
         self.start_ns = start_ns
         self.current: str | None = None
+        self.opened_ns = self.opened_reading = start_ns  # 连接打开的可见时刻，与本机时钟的原读数，见 arrival
+        self.pausing: tuple | None = None  # 录制端停读的起点与证据，尚无终点
+        self.paused: list = []  # [起, 止, 证据]，互不相交
         self.sid: int | None = None
         self.last_seq: int | None = None
         # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
@@ -125,6 +156,7 @@ class Continuity:
         self.differences: deque | list = deque(maxlen=DIFFERENCE_LIMIT) if conflicted is None else []
         self.closes: list[dict] = []  # 先清空、后判定的收盘：清空时刻与获知时刻
         self.resumptions: list[dict] = []  # 清空之后由本市场增量证实仍在交易：基准快照与证实它的增量
+        self.message = None  # 最近一帧的解析结果，不可读时为空；录制端据此处理命令回复，不再解析一遍
         self.conflated = False
         self.need_snapshot = False
         self.need_reconnect = False
@@ -132,21 +164,27 @@ class Continuity:
             m.enter(self.good_ns, "gap", "not_connected", "start")
 
     def feed(self, rec: dict) -> None:
-        kind = rec["kind"]
+        kind, self.message = rec["kind"], None
         if kind == "ws_open":
             self._opened(rec)
         elif kind == "ws_superseded":  # 重算时由后继连接的打开推出，不是段内记录
             if rec["connection_instance_id"] == self.current:
+                self._resumed(rec["received_at_ns"])
                 self._break("recorder_killed")
                 self.current = None
         elif rec.get("connection_instance_id") != self.current or self.current is None:
             if kind == "ws_frame":
                 self._isolate(rec, "late_from_closed_connection")
         elif kind == "ws_close":
+            self._resumed(rec["received_at_ns"])
             self._break("connection_closed")
             self.current = None
         elif kind == "ws_event":
-            if rec.get("event") == "snapshot_check" and self._counted(rec):
+            if rec.get("event") == "receive_paused" and self.end_ns is not None:
+                self._resumed(rec["received_at_ns"])
+                if rec["state"] == "started":
+                    self.pausing = rec["received_at_ns"], rec["raw_ref"]
+            elif rec.get("event") == "snapshot_check" and self._counted(rec):
                 for name in rec["markets"]:
                     if name in self.checks:
                         self.checks[name]["requested"] += 1
@@ -156,6 +194,7 @@ class Continuity:
     def finish(self, end_ns: int) -> list[dict]:
         """产出互斥且完备的区间。最后一个连续帧之后没有证据，记为缺口。"""
         out = []
+        self._resumed(FOREVER)
         for name, m in self.markets.items():
             if m.emptied:  # 始终没有说明：上一份快照至清空之间同样无法证实
                 m.revoke(m.emptied.since, m.emptied.at, "empty_unexplained", m.emptied.ref)
@@ -178,9 +217,11 @@ class Continuity:
         return [m for m in self.markets.values() if not m.closed]
 
     def _opened(self, rec: dict) -> None:
+        self._resumed(rec["received_at_ns"])
         if self.current is not None:  # 上一连接没有关闭记录，说明录制进程被杀
             self._break("recorder_killed")
-        self.current = rec["connection_instance_id"]
+        self.current, self.opened_ns = rec["connection_instance_id"], rec["received_at_ns"]
+        self.opened_reading = arrival(rec)
         self.sid = self.last_seq = None
         self.acknowledged = False
         self.book_command = rec.get("book_command_id")
@@ -211,7 +252,7 @@ class Continuity:
 
     def _frame(self, rec: dict) -> None:
         try:
-            msg = loads(rec["raw"])
+            self.message = msg = loads(rec["raw"])
             kind = msg["type"]
         except (ValueError, KeyError, TypeError):
             self._isolate(rec, "unreadable_frame")
@@ -305,6 +346,9 @@ class Continuity:
         m = self.markets.get(name)
         if m is None:
             return self._isolate(rec, "unplanned_market")
+        ms = self._delayed(m, rec, body.get("ts_ms")) if kind == "orderbook_delta" else None
+        if kind == "orderbook_delta" and (m.closed or m.book is None):
+            self._tally(m, rec, ms, "unverified")
         if m.closed:
             return
         try:
@@ -336,14 +380,51 @@ class Continuity:
                 else:
                     m.book.pop(key, None)
                 m.had_depth = bool(m.book)
+                self._tally(m, rec, ms)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             # 只影响该市场：订阅序号仍连续
             self._isolate(rec, "inconsistent_book")
+            if kind == "orderbook_delta":
+                self._tally(m, rec, ms, "rejected")
             at, ref = self._previous_good
             m.book = m.empty_since = None
             m.enter(at, "gap", "inconsistent_book", ref)
             m.enter(self.good_ns, "resync", "awaiting_snapshot", rec["raw_ref"])
             self.need_snapshot = True
+
+    def _delayed(self, m: _Market, rec: dict, ts_ms: object) -> int | None:
+        """增量晚到的毫秒数，含网络与两端时钟差；没有交易所时刻的为空。超过门槛的记下时段，与该增量之后是否可用无关。在线录制不判定。
+
+        是否超过门槛只看本机时钟的原读数，不受为排序而推迟的可见时刻影响；时段的起止则用可见时刻。是否远在未来按纳秒判断，不用取整后的毫秒数。
+        起点不早于本连接打开：更早的变化已含在快照里。时钟回拨期间的读数不可靠，由 quality.Setbacks 整段处理。
+        """
+        if self.end_ns is None:
+            return None
+        ms = -(-arrival(rec) // 10**6) - ts_ms if whole(ts_ms) else None
+        read = arrival(rec)
+        if ms is None or self.conflated or ts_ms * 10**6 - read > LATE_MS * 10**6:
+            # 说不清何时发生：没有时刻，聚合模式只给最后一次变化的时刻，或时刻远在收到之后。最早可能紧接在上一次变化之后，这样算仍不超过门槛的才算及时
+            if read - max(m.timed_ns, self.opened_reading) > LATE_MS * 10**6:
+                join_span(m.unproven, max(m.timed_ns, self.opened_ns), rec["received_at_ns"], rec["raw_ref"])
+            return ms
+        m.timed_ns = min(ts_ms * 10**6, read)
+        if ms > LATE_MS and (start := max(ts_ms * 10**6, self.opened_ns)) < rec["received_at_ns"]:
+            join_span(m.late, start, rec["received_at_ns"], rec["raw_ref"])
+        return ms
+
+    def _tally(self, m: _Market, rec: dict, ms: int | None, mark: str | None = None) -> None:
+        """每条属于本市场的增量恰好计一次。rejected 已隔离，只计条数，不进延迟统计；unverified 没有簿可供核对，照常统计并另计条数。"""
+        if self.end_ns is None or not self._counted(rec):
+            return
+        seen = m.delays.setdefault(rec["received_at_ns"] // HOUR_NS * HOUR_NS, {})
+        for key in ([mark] if mark else []) + ([ms] if mark != "rejected" else []):
+            seen[key] = seen.get(key, 0) + 1
+
+    def _resumed(self, at: int) -> None:
+        """停读到此为止：已读完积下的内容，或连接已经结束。"""
+        if self.pausing:
+            join_span(self.paused, *sorted((self.pausing[0], at)), self.pausing[1])
+        self.pausing = None
 
     def _check(self, m: _Market, name: str, book: dict, rec: dict) -> None:
         """把按序处理到该快照之前的本地簿，与快照给出的新基准比较。

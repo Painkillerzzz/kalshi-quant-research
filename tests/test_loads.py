@@ -34,6 +34,21 @@ def test_ordinary_json_is_unchanged():
     assert value["d"] == "\U0001f600" and value["e"] == r"\ud800" and value["c"] == 12345678901234567890 and digest(value) == digest(json.loads(text, parse_float=Decimal))
 
 
+
+@pytest.mark.parametrize("text", ['{"a": [1, 2.50, -0.0, null, true]}', " [1]\n", '"x"', "{}x", "", "NaN", "\ufeff{}", '{"a": 1, "a": 2}'])
+def test_the_kept_decoder_reads_exactly_as_json_loads(text):
+    """解码器只建一次。接受与拒绝都须同 json.loads 一致，含字节串与字节次序标记。"""
+
+    def outcome(read, form):
+        try:
+            return repr(read(form))
+        except ValueError:
+            return "拒绝"
+
+    for form in (text, text.encode(), text.encode("utf-16")):
+        assert outcome(loads, form) == outcome(lambda x: json.loads(x, parse_float=Decimal), form)
+
+
 @pytest.mark.parametrize("text", BAD.values(), ids=BAD)
 def test_one_bad_frame_or_page_never_stops_the_build(tmp_path, text):
     tape = Tape()

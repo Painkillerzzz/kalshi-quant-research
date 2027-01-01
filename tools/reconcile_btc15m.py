@@ -7,8 +7,16 @@ inputs 给出两个目录的输入版本，样本外复验之前须先记下口�
 用法（范围按收盘时刻，含终点、不含起点）：
   python tools/reconcile_btc15m.py --index-dir <回补目录> --catalog-dir <目录采集> --from 2030-01-01T00:00:00Z --to 2030-01-20T00:00:00Z
 先用一段确定口径。多种口径并列相符时 verdict 为 ambiguous，不挑选。再用从未看过的另一段加 --frozen <取点,端点,舍入> 复验。复验只报告该口径，免得又拿样本外数据去挑。
+复验的窗口、口径、规则与代码版本须在样本开始之前登记。样本收齐后先加 --check-inputs 跑一遍，须同时给 --frozen：只看数据是否齐全，不求均值、不与公布值比较，退出码 0 只表示样本完整，3 表示不完整。不齐可以补采后再查；齐全后封存，不再写入目录，正式复算一次，以 inputs 相同为证。
+首份的开盘窗口与末份的收盘秒所在的小时都须已回补，即使冻结的口径不用收盘那一秒：终点恰为整点时，要多回补一小时。
 
-异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
+异常比例为 anomalous_contracts / anomaly_denominator，分子按合约去重。contracts 是取用的份数，compared 是结算值真正比过的份数。sample_complete 要求每个应有的刻钟恰有一份合约，范围内出现过的合约份份比过结算值与目标价，且没有损坏段；不满足时不给分母，比例不可引用。
+交易所每周四美东 03:00 至 05:00 例行维护（kqr.plan.maintenance，官方公布，与采到什么无关）。开盘到收盘整段都在其中的刻钟是候选，计入 quarters_in_maintenance，其中已有的合约照常取用并计入 contracts_in_maintenance。没有合约的分三级，只有最后一级不要求有合约，其余仍算缺：
+- 日历只说明暂停交易，不说明没有挂牌，单凭它不豁免。
+- quarters_unobserved：市场目录有一次完整的采集（verify_runs 判为完整、每页条数为正、各行都属本系列，且在收盘一小时之后才开始），并且没有一页提到其间的合约。这只是没有见到，不豁免。
+- quarters_confirmed_unlisted：在上一级之外，另有 --absence-dir 的独立证据证实没有挂牌（见 kqr.ingest.absence）：按代码点查为 404、两侧对照查得到，且事件枚举与市场目录在整个范围内逐个一致。没有通过的原因见 absence_problems。
+只有一部分在维护内的刻钟仍是应有。
+没有一份合约比过时样本不完整，也没有分母。
 未回补或尚未齐全的小时计入 index_not_fetched，不算不相符。历史为每秒五点，实时为每秒一点：两者的整秒点是同一口径，即 last,close_inclusive 或 first,close_exclusive。
 
 退出码：0 口径确定（或冻结的口径逐份相符）、样本完整，没有异常或损坏段；3 其中任一不满足；1 输入不可用，两个目录不属同一环境，或读取期间目录有变化（停止写入或复制一份后再运行）。
@@ -26,8 +34,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.core.canonical import FIXED, utc_ns  # noqa: E402
 from kqr.external.cfbench_history import HOUR, read  # noqa: E402
+from kqr.ingest.absence import MARGIN, event_name, paused, prove  # noqa: E402
+from kqr.ingest.catalog import SIDES, verify_runs  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
-from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, reconcile  # noqa: E402
+from kqr.models.btc15m.reconcile import CANDIDATES, Candidate, Settled, readiness, reconcile  # noqa: E402
 
 SERIES, QUARTER, NS = "KXBTC15M", 900, 10**9
 
@@ -115,6 +125,34 @@ def fetched(pages, contracts: list[Settled]) -> tuple[list[tuple[int, str]], lis
     return points, kept, len(contracts) - len(kept)
 
 
+def unobserved(records, quiet: set[int], first: int, last: int) -> tuple[set[int], dict[str, int] | None]:
+    """(quiet 中完整目录没有见到合约的刻钟, 范围内见到的全部事件与收盘)。没有见到不等于没有挂牌。有合约的收盘或归属说不清时第二项为空。"""
+    began, closes, odd = [], {}, set()
+    for rec in records():
+        if rec["kind"] != "rest_page" or rec["path"] not in SIDES:
+            continue
+        limit = rec["params"].get("limit")
+        if type(limit) is not int or limit < 1:
+            odd.add(rec.get("run_id"))  # 一页也不要的请求不能当作没有的证据
+        try:
+            rows = market_rows(rec["raw"])[0]
+        except PageError:
+            return set(), None
+        for row in rows:
+            ours = [str(row.get(k)).partition("-")[0] == SERIES for k in ("ticker", "event_ticker")]
+            if not all(ours):
+                odd.add(rec.get("run_id"))
+            if any(ours):
+                closes.setdefault(str(row.get("event_ticker")), set()).add(second(row.get("close_time")))
+    for name, v in verify_runs(records()).items():
+        if v["chain_complete"] and v["start_proven"] and v["series"] == SERIES and name not in odd:
+            began.append(v["began_at_ns"])
+    if any(None in c or len(c) > 1 for c in closes.values()):
+        return set(), None
+    known = {e: c for e, (c,) in closes.items() if first < c <= last}
+    return {q for q in quiet if any((q + MARGIN) * NS <= t for t in began) and event_name(SERIES, q) not in closes and not any(q - QUARTER < c <= q for c in known.values())}, known
+
+
 def one_environment(*readers: SegmentReader) -> str:
     """两个目录的全部段须来自同一环境，否则不能互相核对。"""
     seen = {next(iter(r.segment(n)))["environment"] if n else None for r in readers for n in r.segments or [None]}
@@ -128,37 +166,52 @@ def version(reader: SegmentReader) -> dict:
     return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest()}
 
 
-def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: Candidate | None = None) -> tuple[dict, bool]:
+def summary(index_dir: Path, catalog_dir: Path, first: int, last: int, frozen: Candidate | None = None, absence_dir: Path | None = None, inputs_only: bool = False) -> tuple[dict, bool]:
     catalog, history = SegmentReader(catalog_dir), SegmentReader(index_dir)
-    environment, damaged = one_environment(catalog, history), len(catalog.damaged_spans()) + len(history.damaged_spans())
+    sources = [(catalog_dir, catalog), (index_dir, history)]
+    if absence_dir:
+        sources.append((absence_dir, absence := SegmentReader(absence_dir)))
+    environment, damaged = one_environment(*(r for _, r in sources)), sum(len(r.damaged_spans()) for _, r in sources)
     contracts, skipped = settled(catalog.records(), first, last)
     points, kept, unfetched = fetched(read(index_dir), contracts)
+    quiet = paused(first, last)
+    unseen, known = unobserved(catalog.records, quiet, first, last) if quiet else (set(), None)
+    # 日历只给出候选，目录走完也只说明没有见到；另有独立的事件证据才算证实没有挂牌
+    nothing, problems = prove(absence.records(), SERIES, quiet, known, first, last) if absence_dir and quiet and known is not None else (set(), ["no_evidence" if known is not None else "market_list_unclear"] if quiet else [])
+    nothing &= unseen
     # read 自行列出段。段只增不改，读完再列一次，两次相同才说明结果出自所报的版本
-    if any(version(SegmentReader(d)) != version(r) or len(SegmentReader(d).damaged_spans()) != len(r.damaged_spans()) for d, r in ((catalog_dir, catalog), (index_dir, history))):
+    if any(version(SegmentReader(d)) != version(r) or len(SegmentReader(d).damaged_spans()) != len(r.damaged_spans()) for d, r in sources):
         raise ValueError("读取期间目录有变化")
-    r = reconcile(points, kept)
+    # 逐个刻钟核对，不比总数：缺一份与多一份不能相抵
+    grid, got = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept)
+    odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
+    missing, extra = sum(q not in nothing for q in grid - got), (got - grid).total()
+    whole = not (missing or extra or odd_span)
+    # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
+    unused = sum(skipped.values()) + unfetched
     name = lambda c: ",".join((c.sampling, c.endpoint, c.rounding))  # noqa: E731
+    sound = lambda compared, targets: bool(kept) and whole and not unused and not damaged and compared == targets == len(kept)  # noqa: E731
+    coverage = {
+        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog), "absence": version(absence) if absence_dir else None}, "quarters": (last - first) // QUARTER, "quarters_in_maintenance": len(quiet), "quarters_unobserved": len(unseen), "quarters_confirmed_unlisted": len(nothing), "absence_problems": problems, "contracts_in_maintenance": sum(got[q] for q in quiet), "contracts": len(contracts),
+        "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span,
+    }  # fmt: skip
+    if inputs_only:  # 到此为止都与相符无关；下面也不比对，口径由调用方给定，不由数据选出
+        ready = readiness(points, kept, frozen)
+        full = sound(ready.comparable, ready.target_comparable)
+        return coverage | {"mode": "inputs_only", "convention": name(frozen), "unusable": dict(ready.unusable), "comparable": ready.comparable, "target_comparable": ready.target_comparable, "sample_complete": full}, full
+    r = reconcile(points, kept)
     chosen = frozen or r.determined
     row = r.rows[chosen] if chosen else None
     complete = bool(kept) and not r.unusable and not any(v.unresolved for v in r.rows.values())
     verdict = "holdout" if frozen else "unique" if r.determined else "incomplete" if not complete else "ambiguous" if r.consistent else "none_fits"
-    # 逐个刻钟核对，不比总数：缺一份与多一份不能相抵
-    due, got = Counter(range(first + QUARTER, last + 1, QUARTER)), Counter(m.close_s for m in kept)
-    odd_span = sum(m.close_s - m.open_s != QUARTER for m in kept)
-    missing, extra = (due - got).total(), (got - due).total()
-    whole = not (missing or extra or odd_span)
-    # 范围内出现过的合约须份份可比。同刻钟另有正常合约，也不能掩盖一份有争议或没取用的
-    unused = sum(skipped.values()) + unfetched
     # 取用了也未必比过：公布值不能用，或窗口缺点。按所用口径数，口径未定时取各口径中最少的
     judged = [row] if row else list(r.rows.values())
     compared = min(v.matched + v.mismatched for v in judged)
-    full = whole and not unused and not damaged and compared == len(kept) and not any(v.target_unresolved for v in judged)
+    full = sound(compared, len(kept) - sum(r.unusable.values()) - max(v.target_unresolved for v in judged))
     agrees = bool(row and kept and not r.unusable and not row.unresolved and not row.mismatched)
     odd = len(r.result_anomalies | row.target_anomalies) if row else None  # 去重后的份数，冻结口径时 Report 不给出
-    out = {
-        "series": SERIES, "environment": environment, "damaged_segments": damaged, "inputs": {"index": version(history), "catalog": version(catalog)}, "mode": "holdout" if frozen else "selection", "quarters": (last - first) // QUARTER, "contracts": len(contracts), "compared": compared,
-        "index_not_fetched": unfetched, "skipped": dict(sorted(skipped.items())), "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None,
-        "agrees_with_every_contract": agrees, "sample_complete": full, "covers_every_quarter": whole, "quarters_missing": missing, "contracts_repeated_or_off_quarter": extra, "contracts_of_other_length": odd_span, "result_mismatched": r.result_mismatched,
+    out = coverage | {
+        "mode": "holdout" if frozen else "selection", "compared": compared, "unusable": dict(r.unusable), "verdict": verdict, "convention": name(chosen) if chosen else None, "agrees_with_every_contract": agrees, "sample_complete": full, "result_mismatched": r.result_mismatched,
         "anomaly_items": r.result_mismatched + row.target_mismatched + row.target_unresolved if row else None, "anomalous_contracts": odd, "anomaly_denominator": len(kept) if row and full else None,  # 样本不完整时不给分母，免得没比过的合约冲淡比例
         "candidates": {
             name(c): {"matched": v.matched, "mismatched": v.mismatched, "unresolved": dict(v.unresolved), "target_mismatched": v.target_mismatched, "target_unresolved": v.target_unresolved}
@@ -179,15 +232,19 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="逐份复算 KXBTC15M 的结算值，只输出份数")
     p.add_argument("--index-dir", required=True, type=Path)
     p.add_argument("--catalog-dir", required=True, type=Path)
+    p.add_argument("--absence-dir", type=Path, help="kqr.ingest.absence 的取证目录；不给则维护时段一律不豁免")
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
     p.add_argument("--frozen", type=convention, help="已冻结的口径，用于样本外复验")
+    p.add_argument("--check-inputs", action="store_true", help="只查数据是否齐全，不比对；须同时给 --frozen")
     a = p.parse_args(argv)
     first, last = second(a.first), second(a.last)
     if first is None or last is None or first % QUARTER or last % QUARTER or first >= last:
         p.error("--from 与 --to 须为整刻钟且先后有序")
+    if a.check_inputs and not a.frozen:
+        p.error("--check-inputs 须同时给 --frozen：口径若由数据选出，齐全与否也会透露是否相符")
     try:
-        out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen)
+        out, good = summary(a.index_dir, a.catalog_dir, first, last, a.frozen, a.absence_dir, a.check_inputs)
     except (OSError, ValueError, KeyError, TypeError, StoreFailed) as e:
         print(f"输入不可用：{type(e).__name__}", file=sys.stderr)  # 不转述内容，免得带出数值
         return 1
