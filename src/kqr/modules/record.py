@@ -39,6 +39,11 @@ def _rows(text: str) -> list[str]:
     return text.split("\n")[:-1]
 
 
+def _text(path: Path) -> str:
+    """按原始字节解码。文本模式会把 CRLF 归一为 LF，只改换行的文件就看不出被动过。"""
+    return path.read_bytes().decode()
+
+
 def _replayable(plan: Plan, outcomes: Sequence[Outcome]) -> None:
     """重放从空状态与空缓存开始，依赖两者之外内容的结果无法单凭记录重现，不写成记录。"""
     _need(not any(row["shared_from"] == CACHED for o in outcomes for row in o.trace), "有结果来自跨运行的缓存，本记录格式不支持；须不带缓存重新执行")
@@ -71,8 +76,8 @@ def write(directory: Path, plan: Plan, outcomes: Sequence[Outcome]) -> None:
     texts = _texts(plan, outcomes)
     directory.mkdir(parents=True)
     for name, text in texts.items():
-        (directory / name).write_text(text, encoding="utf-8")
-    (directory / "manifest.json").write_text(_manifest(plan, outcomes, texts, environment()), encoding="utf-8")
+        (directory / name).write_bytes(text.encode())
+    (directory / "manifest.json").write_bytes(_manifest(plan, outcomes, texts, environment()).encode())
 
 
 def verify(directory: Path, leaves: Registry) -> list[Outcome]:
@@ -82,13 +87,13 @@ def verify(directory: Path, leaves: Registry) -> list[Outcome]:
 
     同一份源码与同样锁定的依赖是逐字节相同的必要条件。运行环境与记录时不同仍会重跑：逐字节相同即一致，有任何差别即报不可比较，不设容差。
     """
-    listed = (directory / "manifest.json").read_text(encoding="utf-8")
+    listed = _text(directory / "manifest.json")
     manifest = json.loads(listed)
     _need(manifest.get("schema") == SCHEMA, f"记录格式不是 {SCHEMA}")
     where, here = manifest["environment"], environment()
     changed = sorted(k for k in where.keys() | here.keys() if where.get(k) != here.get(k))
     note = f"；运行环境与记录时不同，两份结果不可比较: {[(k, where.get(k), here.get(k)) for k in changed]}" if changed else ""
-    texts = {name: (directory / name).read_text(encoding="utf-8") for name in FILES}
+    texts = {name: _text(directory / name) for name in FILES}
     _need({name: sha256(text) for name, text in texts.items()} == manifest["files"], "记录的文件被改动")
     _need(manifest["code_version"] == code_version(), "代码与记录时不同，不能逐字节重放")
     *inner, top = [graph_from(g) for g in json.loads(texts["graphs.json"])]

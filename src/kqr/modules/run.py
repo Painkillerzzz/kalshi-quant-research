@@ -59,7 +59,7 @@ class _Watched:
             _need(self._exploratory, "没有可见时间证据的内容只能用于探索")
             self.unproven = True
         a = self._state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
-        self._note(entity[1], [list(entity), a.evidence_id, a.reason], (a.evidence_id, *a.related_evidence))
+        self._answer(entity[1], list(entity), a)
         return a
 
     def trades(self, market, *, since_ns=None):
@@ -70,8 +70,12 @@ class _Watched:
 
     def trade_coverage(self, market):
         a = self._state.trade_coverage(market)
-        self._note("trades", [["trade_coverage", market], a.evidence_id, a.reason], (a.evidence_id, *a.related_evidence))
+        self._answer("trades", ["trade_coverage", market], a, value=a.value)  # 迟到的争议会缩短时段而主证据不变，所以连同取值一起记
         return a
+
+    def _answer(self, kind: str, query: list, a, **more) -> None:
+        rest = {"available_at_ns": a.available_at_ns, "detail": a.detail, "related_evidence": a.related_evidence} | more
+        self._note(kind, [query, a.evidence_id, a.reason, rest], (a.evidence_id, *a.related_evidence))
 
     def _note(self, kind: str, row: list, ids) -> None:
         self.reads.append(row)
@@ -300,7 +304,7 @@ class _Step:
     def envelope(self, leaf, inputs, subject, status, reason, start, finish, result: Result | None = None, watched=None, account=None) -> Envelope:
         ok = status == OK
         evidence = set(result.evidence_ids) if result and status in (OK, ABSTAINED) else set()
-        if ok and not evidence:  # 没有逐条引用时，依据就是全部有效上游与读过的内容
+        if status in (OK, ABSTAINED) and not evidence:  # 没有逐条引用时，依据就是全部有效上游与读过的内容，弃权也一样
             evidence = {e for got in inputs.values() for r in got if r.envelope.ok for e in r.envelope.evidence_ids} | (watched.evidence if watched else set())
         carried = inherited(subject, [r for got in inputs.values() for r in got], leaf.spec, result)
         kept, unproven = self.kept(leaf)

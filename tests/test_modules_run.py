@@ -417,7 +417,7 @@ def test_只有声明过的能力才给句柄_读过的证据与来源由宿主�
     out, calls = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), account={"cash": 1}, capabilities=("visible_state", "account_view"))
     assert calls[0].account == {"cash": 1} and out.output.evidence_ids == ("book:1",)
     assert out.output.sources == ("account", "syn", "visible:book")
-    assert out.trace[0]["reads"] == [[["synthetic", "book", "A-1"], "book:1", None]]
+    assert out.trace[0]["reads"] == [[["synthetic", "book", "A-1"], "book:1", None, {"available_at_ns": T - 1, "detail": None, "related_evidence": ()}]]
     other, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), account={"cash": 2}, capabilities=("visible_state", "account_view"))
     assert other.output.input_sha256 != out.output.input_sha256
 
@@ -435,7 +435,20 @@ def test_逐笔是否收全可以查询_答案原样交出_依据与来源由宿
     out, _ = execute(graph(probe()), run_spec(permissions=grant), act=read, visible=State(), capabilities=("visible_state",))
     assert seen == [State().trade_coverage(market)]
     assert out.output.ok and out.output.evidence_ids == ids and out.output.sources == ("syn", "visible:trades")
-    assert out.trace[0]["reads"] == [[["trade_coverage", market], *row]]
+    a = State().trade_coverage(market)
+    assert out.trace[0]["reads"] == [[["trade_coverage", market], *row, {"available_at_ns": T - 1, "detail": a.detail, "related_evidence": a.related_evidence, "value": a.value}]]
+
+
+def test_逐笔没有收全而弃权的_结果照样不能外发():
+    """弃权也带着读过的来源与依据，下游不能绕过许可。"""
+    def look(inputs, ctx):
+        return Result.abstain(ctx.visible.trade_coverage("B-1").detail)
+
+    calls, r = outbound(look, caps=("visible_state",))
+    send = NodeSpec("e", "send", "1", {}, (Link("p", "s"), Link("p", "x")), min_valid={"p": 1})
+    out, _ = execute(graph(NodeSpec("s", "src", "1", {}, ()), leaf("x", 0.4), send, mean("m", "x", "e")), run_spec(permissions=Permissions(("external", "visible_state"), {"acme": ("syn",)})), r=r, visible=State())
+    assert (out.envelopes["s"].status, out.envelopes["s"].evidence_ids) == ("abstained", ("proof:2", "trade:9"))
+    assert calls == [] and out.envelopes["e"].reason == "egress:acme:visible:trades"
 
 
 def test_认证运行不得读取没有时间证据的内容():

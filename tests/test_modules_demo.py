@@ -163,6 +163,21 @@ def test_文字里有任何换行符_记录都能照原样重放(tmp_path, mark)
     assert [o.sha256 for o in record.verify(tmp_path / "r", demo.leaves())] == [o.sha256 for o in done]
 
 
+@pytest.mark.parametrize("name", ("manifest.json", *record.FILES))
+@pytest.mark.parametrize("change", (lambda b: b.replace(b"\n", b"\r\n"), lambda b: b[:-1]), ids=("换成CRLF", "截去末尾换行"))
+def test_只改换行也算改动(saved, name, change):
+    """按磁盘上的原始字节核对，不先归一换行。"""
+    path, _ = saved
+    (path / name).write_bytes(change((path / name).read_bytes()))
+    with pytest.raises(ValueError, match="改动|清单"):
+        record.verify(path, demo.leaves())
+
+
+def test_没有执行过的图也能写出与核对(tmp_path):
+    record.write(tmp_path / "r", demo.load(GRAPHS / "blend.json", demo.leaves()), [])
+    assert record.verify(tmp_path / "r", demo.leaves()) == []
+
+
 def counting():
     def factory(params):
         return Probe(params, count, [], state_version="1")

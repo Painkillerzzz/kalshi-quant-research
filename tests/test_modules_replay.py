@@ -218,8 +218,40 @@ def test_模块经正式盘口库查询逐笔是否收全_与同一时刻直接�
     assert early.ok and late.ok and early.value.proved_ns < late.value.proved_ns == books.trade_coverage_as_of(TICKER, 7000 * MS).value.proved_ns
     for o in s.outcomes:
         a = seen[o.run.decision_time_ns]
-        assert o.trace[0]["reads"] == [[["trade_coverage", TICKER], a.evidence_id, a.reason]]
+        assert o.trace[0]["reads"][0][:3] == [["trade_coverage", TICKER], a.evidence_id, a.reason] and o.trace[0]["reads"][0][3]["value"] == a.value
         assert o.output.reason == "no_trade" and "visible:trades" in o.output.sources and {a.evidence_id, *a.related_evidence} - {None} == set(o.output.evidence_ids)
+
+
+class Counting(Asking):
+    """数 [2, 3) 秒的逐笔。没有证明收全就弃权，不当作零。不列依据，由宿主补上。"""
+
+    def run(self, inputs, ctx):
+        a = self._seen[ctx.clock.now_ns] = ctx.visible.trade_coverage(TICKER)
+        if not a.ok or a.value.since_ns > 2000 * MS or a.value.proved_ns < 3000 * MS:
+            return Result.abstain("trades_unproven")
+        return Result.abstain(f"trades:{sum(2000 <= t.trade_time_ms < 3000 for t in ctx.visible.trades(TICKER))}")
+
+
+def test_迟到的争议缩短了收全的时段_读取记录能区分两次答案(store, desk):  # noqa: F811
+    """G5-MOD-192-01：两份记录只差 7 秒收到的一条矛盾逐笔。主证据相同、都成功，可证明的起点不同。"""
+    def go(disputed):
+        seen, steps = {}, [lambda t, at=at, q=q: t.trade(at, f"t{q}", q, m=TICKER) for q, at in enumerate((0.5, 2.5, 6.0), 1)]
+        if disputed:
+            steps.append(lambda t: t.open(6.5, "c2", sub="b", markets=(TICKER,)).trade(7, "t2", 1, m=TICKER, conn="c2", count="9.00", ts_ms=2500))
+        spec = GraphSpec("g", "1", ("event",), (GraphInput("request", "features"),), (NodeSpec("x", "asking", "1", {}, (Link("request", "input:request"),)),), "x", "strategy")
+        s = GraphStrategy(compile_graph(spec, registry(asking=lambda p: Counting(p, seen))), prepare, run_id="r", prepare_version="1", compute_budget_ns=MS, permissions=LOCAL)
+        run(store(recorded_for(TICKER, *steps, lambda t: quiet_until(t, 8, 2, TICKER))), s, desk(Fixed("0.07")))
+        (last,) = [o for o in s.outcomes if o.run.decision_time_ns == 8000 * MS]
+        return seen[8000 * MS], last, s.outcomes
+
+    (a, clean, all_clean), (b, late, all_late) = go(False), go(True)
+    assert a.ok and b.ok and a.evidence_id == b.evidence_id and a.value.proved_ns == b.value.proved_ns
+    assert a.value.since_ns < 2500 * MS < b.value.since_ns and not a.related_evidence and len(b.related_evidence) == 2
+    assert clean.trace[0]["reads"][0] != late.trace[0]["reads"][0]  # 只看覆盖这一条读取就能区分
+    assert clean.run == late.run and clean.output.input_sha256 != late.output.input_sha256
+    assert (clean.output.reason, late.output.reason) == ("trades:1", "trades_unproven")  # 缺失照记一次决策，不是零成交
+    assert len(all_clean) == len(all_late) and set(b.related_evidence) < set(late.output.evidence_ids)
+    assert go(True)[1].sha256 == late.sha256
 
 
 @pytest.mark.parametrize("make", [NeverTrade, BuyWhenDiscovered])
