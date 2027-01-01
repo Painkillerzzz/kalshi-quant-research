@@ -14,6 +14,7 @@ def _decimal(text: str) -> Decimal:
     return value
 
 
+DEEPEST = 100  # 对象与数组的嵌套层数上限。此后逐层递归的规范化、比较与摘要在此范围内不会耗尽调用栈
 _DECODER = json.JSONDecoder(parse_float=_decimal)  # json.loads 带参数时每次都新建解码器，占解析的三分之一
 
 
@@ -26,8 +27,25 @@ def loads(text: str | bytes):
         if "\\ud" in (text if isinstance(text, str) else text.decode("utf-8", "replace")).lower():
             json.dumps(value, ensure_ascii=False, default=str).encode()
     except (ArithmeticError, RecursionError) as e:
-        raise ValueError(f"JSON 无法解析（{type(e).__name__}）") from None
+        raise TooDeep if isinstance(e, RecursionError) else ValueError(f"JSON 无法解析（{type(e).__name__}）") from None
+    if sum(map(text.count, "[{" if isinstance(text, str) else (b"[", b"{"))) > DEEPEST and _too_deep(value):
+        raise TooDeep
     return value
+
+
+class TooDeep(ValueError):
+    def __init__(self):
+        super().__init__(f"嵌套超过 {DEEPEST} 层")
+
+
+def _too_deep(value) -> bool:
+    """逐层展开，不递归。"""
+    level = [value]
+    for _ in range(DEEPEST):
+        level = [c for v in level for c in (v.values() if type(v) is dict else v) if type(c) in (dict, list)]
+        if not level:
+            return False
+    return True
 
 
 def _plain(value):
