@@ -223,6 +223,17 @@ def test_an_answer_after_tools_is_checked_as_when_it_was_first_given(wrong, tmp_
     assert b.seen == []
 
 
+@pytest.mark.parametrize("change", ["replace(result, '0.6', '0.7')", "NULL"])
+def test_an_answer_altered_or_lost_in_the_file_is_refused(change, tmp_path):
+    """概率被改、正文丢失，逐项核对看不出来，靠绑定值拦下；丢失的也不当成“不许留存”。"""
+    b = live(OK, ledger=opened(tmp_path / "x", create=True))
+    b.ask(**ASK)
+    b.gate.ledger.close()
+    edit(tmp_path / "x", f"UPDATE predictions SET result = {change}")
+    with pytest.raises(RecordFault, match="账本"):
+        live(ledger=opened(tmp_path / "x")).ask(**ASK)
+
+
 @pytest.mark.parametrize("amount", [3, 10**6])
 def test_reconciling_and_taking_over_exclude_each_other(amount, tmp_path):
     """接管恰好插在对账动手之前：对账被拒，库不变。反过来先对完账，接管看到的就是新数目。"""
