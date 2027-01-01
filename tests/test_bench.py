@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_pipeline as bench  # noqa: E402
+import bench_receive  # noqa: E402
 
 import kqr.ingest.compact as bench_compact  # noqa: E402
 from kqr.build import build  # noqa: E402
@@ -163,3 +164,8 @@ def test_g1_45_boundary_reads_packed_segments_independently(tmp_path):
     path.write_bytes(pack(good.replace(b"SYN", b"SYX", 1)))
     with pytest.raises(AssertionError):
         bench.originals(root)
+
+
+def test_receive_bench_reads_every_frame():
+    found = bench_receive.measure(3000)
+    assert found["received"] == 3000 and found["frames_per_s"] > 0

@@ -467,6 +467,42 @@ def test_a_second_pause_before_the_reply_is_read_extends_the_first(tmp_path):
     assert order(found) == ["started", 2, "ended"]
 
 
+def test_a_steady_stream_is_read_without_gaps_in_the_periodic_checks(tmp_path):
+    """行情连续不断时一次读多帧，期限、快照核对仍按时进行，每一帧都留存且次序不变。"""
+
+    async def steps(store, ws, r):
+        seq, end = 1, time.monotonic() + 1.2
+        while time.monotonic() < end:
+            for _ in range(3):
+                seq += 1
+                ws.put(change(seq))
+            await asyncio.sleep(0.006)
+        await until(ws.queue.empty)
+        await until(lambda: r.state.last_seq == seq)
+
+    found, ws = scripted(tmp_path, ignore, steps, snapshot_interval_s=0.3)
+    seqs = order(found)
+    assert seqs == list(range(2, len(seqs) + 2)) and len(seqs) > 100
+    checks = [r["received_at_ns"] for r in found if r.get("event") == "snapshot_check"]
+    assert len(checks) >= 3 and all(0.29e9 <= b - a <= 0.6e9 for a, b in zip(checks, checks[1:]))
+
+
+def test_compression_is_not_offered(tmp_path):
+    """逐帧解压占去接收时间的三成，且只有一个进程在收。"""
+    offered = []
+
+    async def session(ws):
+        offered.append(ws.request.headers.get("Sec-WebSocket-Extensions"))
+
+    async def go(store):
+        async with serve(session, "127.0.0.1", 0) as s:
+            await Recorder(store, [M], port=s.sockets[0].getsockname()[1], subscription_id="x").run(max_connections=1)
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        asyncio.run(go(store))
+    assert offered == [None]
+
+
 def test_staggered_pauses_are_told_from_the_first_to_the_last(tmp_path):
     told = []
     with queued(tmp_path / "d", lambda alert, reason: told.append(alert)) as q:

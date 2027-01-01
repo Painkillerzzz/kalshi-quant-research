@@ -323,8 +323,11 @@ def _tighten(root: Path) -> None:
                 p.chmod(stat.S_IMODE(mode) & 0o700)
 
 
+_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+
+
 def _dump(record: dict) -> bytes:
-    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    return _ENCODER.encode(record).encode() + b"\n"
 
 
 def _fsync_dir(path: Path) -> None:
