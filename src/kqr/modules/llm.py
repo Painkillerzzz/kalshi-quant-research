@@ -26,6 +26,8 @@ class LlmModule:
     frozen 由宿主给出：提示、模型版本与参数定下来的时刻及依据。未给出或晚于决策的，输出只能用于探索。
     """
 
+    reusable = False  # 每次运行都经过 Gate：封存文件、节点与在线准入都不在缓存键里，跨运行命中会绕过它们
+
     def __init__(self, gate: Gate, params: Mapping[str, str], frozen: Frozen | None = None):
         _need(REQUIRED <= set(params) <= REQUIRED | set(OPTIONAL), f"参数须为 {sorted(REQUIRED)}，可选 {sorted(OPTIONAL)}")
         _need(params["output"] in ("distribution", "choice"), "输出只能是 distribution 或 choice")
