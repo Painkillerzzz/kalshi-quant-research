@@ -3,7 +3,7 @@
 是否跑完不只看退出码：每个进程记下选中的全部用例和各自的阶段结果，逐项核对。进程中途以 0 退出时没有记录；
 pytest 会话被提前结束时，没跑的用例会缺结果。
 
-用法：python tools/run_tests.py [并行数]，默认取处理器数，至少 4：不少用例在等超时，macOS 执行机只有 3 个处理器，4 路实测更快。最后列出最慢的文件，便于跟踪耗时。
+用法：python tools/run_tests.py [并行数]，默认取处理器数，至少 5：不少用例在等超时，macOS 执行机只有 3 个处理器，5 路实测更快。最后列出最慢的文件，便于跟踪耗时。
 
 预计耗时长的文件先跑，免得最后只剩一个长文件。预计值取自 tools/test_seconds.json（macOS 执行机实测，秒）；它只影响先后，
 跑哪些文件始终以 tests/ 下实际存在的为准，文件缺失、过时或有多余条目都不影响结果。
@@ -96,7 +96,7 @@ def estimator(sizes: dict[str, int], known: dict[str, float]) -> Callable[[str],
 
 
 def main() -> int:
-    workers = int(sys.argv[1]) if len(sys.argv) > 1 else max(4, os.cpu_count() or 1)
+    workers = int(sys.argv[1]) if len(sys.argv) > 1 else max(5, os.cpu_count() or 1)
     found = list((ROOT / "tests").glob("test_*.py"))
     nested = [p for p in (ROOT / "tests").rglob("*test*.py") if p.name.startswith("test_") and p.parent != ROOT / "tests" or p.name.endswith("_test.py")]
     if not found or nested:
