@@ -670,9 +670,10 @@ def test_input_order_does_not_matter(reg):
     assert frozen(reg).digest == frozen(reg, world()[::-1]).digest != frozen(reg, world(49)[1:]).digest
 
 
-def test_real_data_is_not_written_into_a_repository(reg, tmp_path):
+def test_real_data_is_not_written_into_a_repository(tmp_path):
     e = experiment(scope={"environment": "production"})
-    dev = frozen(reg, [sample(d, 1, env="production") for d in range(40)], e=e)
+    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed", anchor=tmp_path / "anchor.sqlite") as reg:
+        dev = frozen(reg, [sample(d, 1, env="production") for d in range(40)], e=e)
     (tmp_path / ".git").mkdir()
     with pytest.raises(ValueError, match="Git"):
         archive(dev, tmp_path / "x", code_commit="c" * 40)
