@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 from kqr.data.types import DataAccess
 from kqr.learn.sequences import CODES, Collator, ModelBatch
 from kqr.learn.torchdata import SliceDataset, arrays_of, load_arrays, tensors
-from kqr.learn.training import Scope, Targets
+from kqr.learn.training import Scope, Tally, Targets
 
 WIDTH = 8
 OBSERVED = CODES.index("observed")
@@ -49,14 +49,15 @@ def loader(access: DataAccess, collate: Collator, targets: Targets, scope: Scope
     return SliceDataset(access, collate, batch_size=32, targets=targets, shuffle=(seed, scope))
 
 
-def fit(access: DataAccess, collate: Collator, targets: Targets, scope: Scope, classes: int, *, seed: int, epochs: int) -> dict[str, np.ndarray]:
+def fit(access: DataAccess, collate: Collator, targets: Targets, scope: Scope, classes: int, *, seed: int, epochs: int, tally: Tally | None = None) -> dict[str, np.ndarray]:
     torch.manual_seed(seed)
+    tally = tally or Tally(targets.lookup())
     data = loader(access, collate, targets, scope, seed=seed)
     net = _net(next(iter(data)), classes)
     optimizer = torch.optim.Adam(net.parameters(), lr=0.01)
     for epoch in range(epochs):
         data.set_epoch(epoch)
-        for b in DataLoader(data, batch_size=None):
+        for b in tally.passing(DataLoader(data, batch_size=None)):
             loss = (cross_entropy(net(b), b["y"], reduction="none") * b["weight"]).sum() / b["weight"].sum()
             optimizer.zero_grad()
             loss.backward()
