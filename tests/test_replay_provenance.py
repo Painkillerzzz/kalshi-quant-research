@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 import pytest
 from replay_stubs import StubAccount, StubRules, StubVenue, buy
 from test_book import EVIDENCE, M1, M2, S, Books, faulty, in_order, noisy, restated, store  # noqa: F401
-from test_contracts import Tape, common, table
+from test_contracts import GRID, Tape, common, table
 from test_replay_book_chain import LEVELS, SETTLED, quiet_until, recorded, recorded_for
 from test_replay_chain import ENV, MS, RULES, LedgerAccount, intent
 from test_replay_chain import TICKER as CHAIN_TICKER
@@ -376,13 +376,13 @@ def unsaid(ticker):
     return {"kind": "ws_frame", "environment": ENV, "received_at_ns": 0, "ingest_seq": 10**6, "raw_ref": "unsaid", "raw": raw, "raw_sha256": "x", "connection_instance_id": "c1"}
 
 
-def untraded(store, rows, snap=None, grade=Grade.C, edge=Edge.LATE, extra=(), updates=(), events=(), max_age=None, strategy=None, venues=None):  # noqa: F811
-    """两市场都有认证完好的盘口，策略始终空仓。1 至 7 秒每秒一次决策。rows 为目录里各市场的字段，缺省 2 秒起有据、5 秒收盘；snap 为各市场首份盘口的时刻，updates 为其后的（时刻，市场），max_age 为撮合自己的快照龄期上限。"""
+def untraded(store, rows, snap=None, grade=Grade.C, edge=Edge.LATE, extra=(), updates=(), events=(), max_age=None, strategy=None, venues=None, levels=None):  # noqa: F811
+    """两市场都有认证完好的盘口，策略始终空仓。1 至 7 秒每秒一次决策。rows 为目录里各市场的字段，缺省 2 秒起有据、5 秒收盘；snap 为各市场首份盘口的时刻，updates 为其后的（时刻，市场[，改动]），levels 替换 TICKER 的首份盘口，max_age 为撮合自己的快照龄期上限。"""
     tape = Books().open(0.05, markets=(TICKER, OTHER))
     for n, (at, ticker) in enumerate(sorted((({} if snap is None else snap).get(x, 0.1), x) for x in (TICKER, OTHER))):
-        tape.snap(at, n + 1, ticker, levels=LEVELS)
-    for n, (at, ticker) in enumerate([*updates, (8, TICKER), (8, OTHER)]):
-        quiet_until(tape, at, n + 3, ticker)
+        tape.snap(at, n + 1, ticker, levels=levels if levels and ticker == TICKER else LEVELS)
+    for n, (at, ticker, *change) in enumerate([*updates, (8, TICKER), (8, OTHER)]):
+        tape.delta(at, n + 3, ticker, **(change[0] if change else {"price": "0.1000"}))
     books, t = store(tape), Tape()
     base = {**ROW, "close_time": "1970-01-01T00:00:05Z", "updated_time": STATED}
     t.markets(0, *(common({**base, "ticker": x}, **{"exchange_index": 0, "updated_time": STATED, **kw}) for x, kw in rows.items()), series="SYNHIGH")
@@ -488,6 +488,57 @@ def test_停牌与提前关闭按实际应用的次序计入有效决策(store, 
         return require_sample(r, record, [TICKER, OTHER], joint=True)
     with pytest.raises(Unverified, match=f"可用盘口：{TICKER}$"):
         require_sample(r, record, [TICKER])
+
+
+def regrid(ranges, ms=3500):
+    """来源称 ms 毫秒时改了价格网格，此前最后一次证明旧网格是目录页。"""
+    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "sending_ts_ms": ms, "msg": {"market_ticker": TICKER, "event_type": "price_level_structure_updated", "price_ranges": ranges}})
+    return {"kind": "ws_frame", "environment": ENV, "received_at_ns": ms * MS, "ingest_seq": 10**6, "raw_ref": "regrid", "raw": raw, "raw_sha256": "x", "connection_instance_id": "c1"}
+
+
+COARSE, FINE = GRID, [{"start": "0.0000", "end": "1.0000", "step": "0.0010"}]
+DEEP_ASK = {**LEVELS, "no": [["0.4600", "2.00"], ["0.4390", "3.00"]]}  # 最优价合规，只有卖二 0.5610 越格
+DEEP_BID = {**LEVELS, "yes": [["0.5000", "10.00"], ["0.4390", "3.00"]]}
+OFF = "off_grid_book"
+
+
+@pytest.mark.parametrize("edge, levels, kw, spans", [
+    (Edge.LATE, DEEP_ASK, {}, [[1, 4, OFF]]),
+    (Edge.LATE, DEEP_BID, {}, [[1, 4, OFF]]),
+    (Edge.LATE, DEEP_ASK, {"updates": [(3.5, TICKER, {"price": "0.4390", "side": "no", "d": "-3.00"})]}, [[1, 3, OFF], [3, 4, None]]),  # 越格的一档撤走
+    (Edge.LATE, DEEP_ASK, {"extra": [regrid(FINE)]}, [[1, 3, OFF], [3, 4, None]]),  # 盘口没有更新，只有网格改变
+    (Edge.EARLY, DEEP_ASK, {"extra": [regrid(FINE)]}, [[1, 4, None]]),
+    (Edge.LATE, DEEP_ASK, {"rows": {TICKER: {"price_ranges": FINE}, OTHER: {}}, "extra": [regrid(COARSE)]}, [[1, 3, None], [3, 4, OFF]]),
+    (Edge.EARLY, DEEP_ASK, {"rows": {TICKER: {"price_ranges": FINE}, OTHER: {}}, "extra": [regrid(COARSE)]}, [[1, 4, OFF]]),
+])  # fmt: skip
+def test_任一档价格不在当时的网格上时不算有效_与实际委托一致(store, edge, levels, kw, spans):  # noqa: F811
+    """撮合遇到越格的任一档即整簿拒绝，只买第一档也一样。每个决策时刻各以一张限价合规的委托对照。"""
+    kw = {"rows": BOTH, "edge": edge, "levels": levels, **kw}
+    r, record = untraded(store, **kw)
+    assert record["venue_coverage"] == {TICKER: [NORMAL[0], *spans, NORMAL[2]], OTHER: NORMAL}
+    runs = [[a, b] for a, b, reason in spans if reason is None]
+    got = joint_coverage(r, record, [TICKER, OTHER])
+    assert valid_runs(r, record, [TICKER]) == {TICKER: runs} and got == {"decisions": 7, "joint": sum(b - a for a, b in runs), "runs": runs}
+    require_sample(r, record, [OTHER])
+    if runs:
+        require_sample(r, record, [TICKER, OTHER], joint=True)
+    else:
+        with pytest.raises(Unverified, match=f"可用盘口：{TICKER}$"):
+            require_sample(r, record, [TICKER])
+    order = lambda i: replace(intent(), intent_id=f"i{i}", market=replace(intent().market, ticker=TICKER), count_e2=50, decided_at_ns=(i + 1) * 1000 * MS, valid_until_ns=(i + 2) * 1000 * MS)  # noqa: E731
+    venues = []
+    untraded(store, **kw, venues=venues, strategy=FixedIntents({(i + 1) * 1000 * MS: (order(i),) for i in (1, 2, 3)}, range(1000 * MS, 7001 * MS, 1000 * MS)))
+    for a, b, reason in spans:
+        for i in range(a, b):
+            row = venues[0].record(f"i{i}")
+            assert (row.cause == OFF and row.filled_e2 == 0) if reason else (row.cause is None and row.filled_e2 == 50), (i, row)
+
+
+def test_可成交量被吃完不改变有效决策(store):  # noqa: F811
+    order = replace(intent(), market=replace(intent().market, ticker=TICKER), limit_yes_e4=5600, count_e2=500, decided_at_ns=2000 * MS, valid_until_ns=3000 * MS)
+    venues = []
+    r, record = untraded(store, BOTH, venues=venues, strategy=FixedIntents({2000 * MS: (order,)}, range(1000 * MS, 7001 * MS, 1000 * MS)))
+    assert venues[0].record("i1").filled_e2 == 500 and record["venue_coverage"][TICKER] == NORMAL
 
 
 def test_询问撮合不影响回放结果(store, monkeypatch):  # noqa: F811
