@@ -93,13 +93,13 @@ def compact_segment(root: Path, name: str) -> int | None:
 
 
 def compact(root: Path, reported: set[str], kept: set[str] | None = None) -> tuple[int, int]:
-    """压缩现有的全部原文段，先旧后新。单段失败只报告一次，不影响其余。返回 (段数, 省下的字节)。
+    """压缩现有的全部原文段，先旧后新。单段失败只报告一次，不影响其余；目录列不出则报错退出，由录制端按已有的间隔重新启动。返回 (段数, 省下的字节)。
 
     kept 收集压缩后不更小的段，再次调用时跳过。
     """
     done = saved = 0
     kept = set() if kept is None else kept
-    waiting = [(p.lstat().st_mtime_ns, p.name.removesuffix(PLAIN)) for p in (root / "sealed").glob(f"*{PLAIN}")]
+    waiting = [(p.lstat().st_mtime_ns, p.name.removesuffix(PLAIN)) for p in listing(root / "sealed", PLAIN)]
     for _, name in sorted(waiting):
         if name in kept or name == MARKER_NAME:
             continue
