@@ -36,10 +36,11 @@ def code_sha256() -> str:
 
 
 def _checked(records):
-    """逐条核对环境，并核对每一轮读到的内容相同。返回 (来源, 已见环境, 已见的最晚接收时刻)。"""
-    seen, through, rounds = set(), [None], []
+    """逐条核对环境，并核对每一轮读到的内容相同。返回 (来源, 已见环境, 已见的最晚接收时刻, 收尾核对)。"""
+    seen, through, rounds, started = set(), [None], [], []
 
     def source():
+        started.append(1)
         content = hashlib.sha256()
         for r in records() if callable(records) else sorted(records, key=lambda r: r["ingest_seq"]):
             seen.add(r["environment"])
@@ -48,11 +49,15 @@ def _checked(records):
             through[0] = r["received_at_ns"] if through[0] is None else max(through[0], r["received_at_ns"])
             content.update(marshal.dumps(r, 2))  # 版本 2 不含对象引用，字节只取决于内容；比转成文本快数倍
             yield r
-        rounds.append(content.digest())
-        if rounds[-1] != rounds[0]:
+        if rounds and content.digest() != rounds[0]:
             raise ValueError("数据源各轮给出的记录不同，无法确定盘口与截止时刻出自同一份输入")
+        rounds.append(content.digest())  # 只计与首轮一致的，读取方吞掉上面的异常也不能发布
 
-    return source, seen, through
+    def settle():
+        if len(rounds) != len(started):
+            raise ValueError("有一轮没有读到末尾或内容不同，未与首轮比对一致，不能发布")
+
+    return source, seen, through, settle
 
 
 def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> dict:
@@ -63,7 +68,7 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
     given, damages = copy.deepcopy(dict(inputs or {})), copy.deepcopy(list(damages))
     if extra := set(given) - INPUT_FIELDS:
         raise ValueError(f"输入清单不能给出这些字段：{', '.join(sorted(extra))}")
-    source, environments, through = _checked(records)
+    source, environments, through, settle = _checked(records)
     tmp = out.with_name(f".{uuid.uuid4()}.partial")
     tmp.mkdir(mode=0o700)
     writer, rows, places = TableWriter(tmp), {}, {}
@@ -74,6 +79,7 @@ def write_books(records, out: Path, damages=(), inputs: dict | None = None) -> d
             for kind in ("market", "lane"):
                 if kind in row:
                     places.setdefault(kind, {}).setdefault(row[kind], set()).add(part)
+        settle()
         manifest = {
             "schema_version": SCHEMA_VERSION, "environment": next(iter(environments), None), "records_through_ns": through[0], "segments": [], **given, "damaged": damages,
             "code_sha256": code_sha256(), "pyarrow": pyarrow.__version__, "rows": dict(sorted(rows.items())), "files": writer.close(),
