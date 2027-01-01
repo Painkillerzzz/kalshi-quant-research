@@ -1,6 +1,8 @@
 """数据入口的落盘数据集直接喂给表格与深度模型：换分区、换并行度、逐个读取，得到的张量逐位相同。合成数据。"""
 
+from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 from learn_samples import HAVE, needs
@@ -15,11 +17,13 @@ if all(HAVE.values()):
     from kqr.data.store import Dataset, write
     from kqr.data.synthetic import manifest, opener, world
     from kqr.data.view import build
-    from kqr.learn import columns, sequences
+    from kqr.learn import columns, demo, sequences
+    from kqr.learn.launch import Launcher, table
     from kqr.learn.sequences import Collator, SeriesPrep
     from kqr.learn.tabular import TabularPrep
     from kqr.learn.torchdata import SliceDataset
     from kqr.learn.training import Scope
+    from kqr.research.devset import Job
 
 H = 3600 * 10**9
 
@@ -92,18 +96,101 @@ def test_withdrawn_contract_terms_stop_the_next_batch(tmp_path, columnar, shuffl
         next(batches)
 
 
+READS = {"sequences": lambda access, join, **kw: sequences.stream(access, **kw), "columns": lambda access, join, **kw: columns.stream(access, join, **kw)}
+
+
 class Forwarding:
-    """只转发读取方法的包装器，没有转发 allowed。"""
+    """转发读取方法与 allowed 的包装器，自称以训练用途打开。"""
 
     use = "training"
 
     def __init__(self, access):
-        self.features, self.snapshot_id, self.batches = access.features, access.snapshot_id, access.batches
+        self._access = access
+
+    def __getattr__(self, name):
+        return getattr(self._access, name)
 
 
+@pytest.fixture(scope="module")
+def real(tmp_path_factory):
+    """内容仍是合成的，只把环境名改成 prod。样本全集另有一个来源 roster，没有任何一列用到它。"""
+    w, root = world("btc15m"), tmp_path_factory.mktemp("real") / "d"
+    m = manifest(w, "btc15m")
+    m = replace(m, environment="prod", universe_sources=("roster",), sources=(*m.sources, replace(m.sources[0], name="roster")))
+    licenses = {s.name: s.license for s in m.sources}
+    prod = lambda x: replace(x, sample=replace(x.sample, environment="prod"))  # noqa: E731
+    rows = sorted(map(prod, w.universe), key=lambda r: (r.sample.decision_time_ns, r.sample.sample_id))
+    made = {s.sample.sample_id: s for s in map(prod, build(w.universe, partial(opener, "btc15m", 6, 1), m.snapshot_id))}
+    write(root, m, w.extractor.features, rows, (made[r.sample.sample_id] for r in rows if r.selected), licenses=lambda: licenses)
+    return root, licenses
+
+
+def opened(root, licenses, **kw):
+    """以训练用途打开，并备好预处理器与读取参数。"""
+    good = Dataset(root, use="training", licenses=licenses)
+    rows = list(good.slices())
+    scope = Scope(0, rows[-1].sample.decision_time_ns + 1, frozenset(s.sample.sample_id for s in rows))
+    return good, collator(good.features, rows, scope), {"sample_ids": scope.ids, "batch_size": 2} | ({"shuffle": (1, scope)} if kw.get("shuffled") else {})
+
+
+@pytest.mark.parametrize("how", ["sequences", "columns"])
 @pytest.mark.parametrize("shuffled", [False, True])
-def test_columnar_batches_need_a_live_permission_check(built, shuffled):
-    """按列成批的读取看不到样本的环境，所以一律须能现场核对许可。"""
-    day, _, _, half, scope = built
-    with pytest.raises(PermissionError, match="不能现场核对许可"):
-        next(columns.stream(Forwarding(day), collator(day.features, half, scope), sample_ids=scope.ids, shuffle=(1, scope) if shuffled else None))
+@pytest.mark.parametrize("use", ["training", "local_use"])
+def test_a_wrapper_cannot_stand_in_for_the_dataset(real, how, shuffled, use):
+    """外层自称训练用途，里面却按本地使用打开：只准本地使用的列会被当成可训练。包着正确打开的数据集也不收，因为无从分辨。"""
+    root, licenses = real
+    good, join, kw = opened(root, lambda: licenses, shuffled=shuffled)
+    local = {k: replace(v, training="denied") for k, v in licenses.items()}
+    inner = good if use == "training" else Dataset(root, use=use, licenses=lambda: local)
+    assert next(READS[how](good, join, **kw))
+    with pytest.raises(PermissionError, match="只收 Dataset 本身"):
+        next(READS[how](Forwarding(inner), join, **kw))
+
+
+@pytest.mark.parametrize("how", ["sequences", "columns"])
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("gone", ["contract", "everything"])
+def test_real_samples_stop_when_their_registry_changes(real, how, shuffled, gone):
+    """只有合约条款撤回、登记整份失效，都不再交出下一批。"""
+    root, licenses = real
+    now = dict(licenses)
+    good, join, kw = opened(root, lambda: now, shuffled=shuffled)
+    batches = READS[how](good, join, **kw)
+    next(batches)
+    for name in list(now) if gone == "everything" else [gone]:
+        now[name] = replace(now[name], training="unknown")
+    with pytest.raises(PermissionError, match="不准许"):
+        next(batches)
+
+
+def test_launcher_trains_on_a_dataset_and_stops_when_its_terms_are_withdrawn(tmp_path):
+    """落盘数据集直接交给 Launcher。第一个模型训练后只撤回合约条款，第二个模型拿不到样本，这一折不留结果。"""
+    w = demo.build("btc15m", seed=0)
+    slices = list(w.access.slices())
+    m = manifest(world("btc15m"), "btc15m")
+    allowed = replace(m.sources[0], name="x")
+    m = replace(m, sources=tuple(replace(allowed, name=n) for n in ("contract", "roster", "synthetic")), universe_sources=("roster",), feature_version=w.access.features.feature_version,
+                start_ns=slices[0].sample.decision_time_ns, end_ns=slices[-1].sample.decision_time_ns + 1)  # fmt: skip
+    write(tmp_path / "d", m, w.access.features, [w.universe[s.sample.sample_id] for s in slices], (replace(s, snapshot_id=m.snapshot_id) for s in slices), partition_ns=10**18)
+    now, seen = {s.name: s.license for s in m.sources}, []
+    data = Dataset(tmp_path / "d", use="training", licenses=lambda: now)
+    f, by = demo.splits(w)[0], {s.sample.sample_id: s for s in data.slices()}
+    asked = lambda i: by[i].request(w.universe[i], data.features)  # noqa: E731
+    job = Job(SimpleNamespace(index=f.scope.fold, fit_time_ns=f.scope.cutoff_ns), {i: replace(demo.example(w, by[i]), request=asked(i)) for i in f.train}, {}, {i: asked(i) for i in f.test}, {}, 1, "test", {i: by[i].group_id for i in (*f.train, *f.test)})
+    stop = []
+
+    def one(r):
+        made = table(r)
+        seen.append("one")
+        if stop:
+            now["contract"] = replace(now["contract"], training="denied")
+        return made
+
+    run = Launcher(data, w.universe, w.states, w.outcomes, {"one": one, "two": lambda r: seen.append("two") or table(r)}, "labels-v1")
+    assert run(job)["two"].keys() == job.questions.keys() and seen == ["one", "two"]
+    stop.append(1)
+    with pytest.raises(PermissionError, match="不准许"):
+        run(job)
+    assert seen == ["one", "two", "one"]
+    with pytest.raises(KeyError):
+        run.results(job)
