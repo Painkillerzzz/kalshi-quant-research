@@ -116,6 +116,16 @@ class Game:
 
 
 @dataclass(frozen=True)
+class FixtureRow:
+    """赛程页里的一行，照原样记下，不含任何判断。"""
+
+    updated_ns: int
+    fixture: Fixture
+    content_sha256: str  # 入样所依据各字段的摘要，同一版出现两种即矛盾
+    row_sha256: str  # 整行的摘要，含近况等不参与判断的字段
+
+
+@dataclass(frozen=True)
 class FixturePage:
     """一张含本场赛程的页。摘要取自原文，与收到的先后无关。"""
 
@@ -123,7 +133,21 @@ class FixturePage:
     sha256: str
     rows: int  # 整页的里程碑条数
     more: bool  # 页尾还有游标，即本页不全
-    versions: tuple[int, ...]  # 本页给出的各版来源更新时刻
+    observed: tuple[FixtureRow, ...]  # 本场的每一行，重复的也各记一次，与页内次序无关
+
+    @property
+    def versions(self) -> tuple[int, ...]:
+        """本页给出的各版来源更新时刻。"""
+        return tuple(sorted({r.updated_ns for r in self.observed}))
+
+    @property
+    def fixture_ids(self) -> tuple[str, ...]:
+        return tuple(sorted({r.fixture.fixture_id for r in self.observed}))
+
+    @property
+    def doubtful(self) -> bool:
+        """本页不全，或一个事件对应多场：不据此认定是哪一场。"""
+        return self.more or len(self.fixture_ids) > 1
 
 
 @dataclass(frozen=True)
@@ -132,10 +156,13 @@ class FixtureVersion:
 
     updated_ns: int
     selected: bool  # 来源最新的一版，入样判断依据它
-    conflict: bool  # 同一版出现过不同内容
+    conflict: bool  # 同一版出现过不同内容，只看逐行观察
+    ambiguous: bool  # 是某张存疑页的最新一版，因此判为 fixture_ambiguous
     late: bool  # 首次收到时已经见过更新的版本
     paged: bool  # 有页面带着未取完的游标
+    fixture_ids: tuple[str, ...]
     contents: tuple[str, ...]  # 各种内容的摘要，已排序
+    content_refs: tuple[str, ...]  # 与 contents 逐项对应：首次给出该内容的页。全部所属页见 NbaCatalog.fixture_pages
     first_seen_ns: int
     last_seen_ns: int
     pages: int
@@ -172,7 +199,8 @@ class NbaCatalog:
         self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
         facts, self._starts, self._events, self._pages = [], {}, {}, {}
         self.event_of: dict[str, str] = {}  # 市场 → 比赛，取自目录页的字段，不拆解市场代码
-        said: dict[tuple, set[Fixture]] = {}
+        said: dict[tuple, set[str]] = {}
+        doubted: set[tuple] = set()
         sources, self._terms, terms_url, documents = None, [], None, {}
         for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
             if rec.get("environment") != environment:
@@ -191,15 +219,19 @@ class NbaCatalog:
                     self._terms.append((at, documents.get(terms_url)))
                 elif path == "/milestones" and "related_event_ticker" in params:
                     event = params["related_event_ticker"]
-                    given = _fixtures(body, event)
-                    if given:
-                        page = FixturePage(ref, sha256(rec["raw"]), len(body["milestones"]), bool(body["cursor"]), tuple(sorted(given)))
-                        self._pages.setdefault(event, []).append((at, page, {u: {digest(asdict(f)) for f in found} for u, found in given.items()}))
-                    for updated, versions in given.items():
-                        # 来源同一版给出两种内容，谁对谁错无从判断。此后重送其中任何一种都不能了结，只有更新的版本才恢复
-                        known = said.setdefault((event, updated), set())
-                        known |= versions
-                        fixture = Fixture(problem="fixture_conflict") if len(known) > 1 else next(iter(known))
+                    page = FixturePage(ref, sha256(rec["raw"]), len(body["milestones"]), bool(body["cursor"]), _observed(body, event))
+                    if page.observed:
+                        self._pages.setdefault(event, []).append((at, page))
+                    for updated in page.versions:
+                        key, rows = (event, updated), [r for r in page.observed if r.updated_ns == updated]
+                        # 来源同一版给出两种内容，谁对谁错无从判断。此后重送其中任何一种都不能了结，只有更新的版本才恢复。存疑页同此
+                        known = said.setdefault(key, set())
+                        known |= {r.content_sha256 for r in rows}
+                        if page.doubtful and updated == page.versions[-1]:
+                            doubted.add(key)
+                        fixture = Fixture(problem="fixture_ambiguous") if key in doubted else Fixture(problem="fixture_conflict") if len(known) > 1 else rows[0].fixture
+                        if page.doubtful and not fixture.problem:
+                            continue  # 存疑页里较旧的一版只用来发现矛盾，不当作可用的赛程
                         # 来源更新时刻为主，晚到的旧版不覆盖新版；同一版再次收到只刷新龄期
                         facts.append(Fact((environment, "fixture", event), (updated, *order), fixture, ref, at, "V1", at))
                         self._starts.setdefault(event, []).append((at, updated, fixture.start_ns if not fixture.problem else None, ref))
@@ -241,21 +273,25 @@ class NbaCatalog:
 
     def fixture_pages(self, event: str, decision_time_ns: int) -> tuple[FixturePage, ...]:
         """当时已收到的全部赛程页，按标识排列。"""
-        return tuple(sorted((p for at, p, _ in self._pages.get(event, ()) if at <= decision_time_ns), key=lambda p: (p.ref, p.sha256)))
+        return tuple(sorted((p for at, p in self._pages.get(event, ()) if at <= decision_time_ns), key=lambda p: (p.ref, p.sha256)))
 
     def fixture_versions(self, event: str, decision_time_ns: int) -> tuple[FixtureVersion, ...]:
-        groups: dict[int, list] = {}
-        for at, page, contents in self._pages.get(event, ()):
-            if at <= decision_time_ns:
-                for updated, found in contents.items():
-                    groups.setdefault(updated, []).append((at, page, found))
-        first = {u: min(at for at, *_ in rows) for u, rows in groups.items()}
-        out = []
+        """逐版汇总当时已收到的逐行观察。矛盾与分页取自原始各行，不取自判定结果。"""
+        groups: dict[int, list[tuple[int, FixturePage]]] = {}
+        for at, page in self._pages.get(event, ()):
+            for u in page.versions if at <= decision_time_ns else ():
+                groups.setdefault(u, []).append((at, page))
+        first, out = {u: rows[0][0] for u, rows in groups.items()}, []  # 各页已按收到先后排列
         for u, rows in sorted(groups.items()):
-            contents = tuple(sorted({c for *_, found in rows for c in found}))
+            refs, ids = {}, set()
+            for _, page in rows:
+                for x in page.observed:
+                    if x.updated_ns == u:
+                        refs.setdefault(x.content_sha256, page.ref)
+                        ids.add(x.fixture.fixture_id)
             out.append(FixtureVersion(
-                u, u == max(groups), len(contents) > 1, any(v > u and at < first[u] for v, at in first.items()), any(p.more for _, p, _ in rows), contents, first[u], max(at for at, *_ in rows),
-                len(rows), digest(sorted([p.ref, p.sha256] for _, p, _ in rows)),
+                u, u == max(groups), len(refs) > 1, any(p.doubtful and u == p.versions[-1] for _, p in rows), any(v > u and at < first[u] for v, at in first.items()), any(p.more for _, p in rows),
+                tuple(sorted(ids)), tuple(sorted(refs)), tuple(refs[c] for c in sorted(refs)), first[u], rows[-1][0], len(rows), digest(sorted([p.ref, p.sha256] for _, p in rows)),
             ))  # fmt: skip
         return tuple(out)
 
@@ -323,23 +359,24 @@ def _series(body: dict) -> tuple[tuple[str, ...], str]:
     return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
 
 
-def _fixtures(body: dict, event: str) -> dict[int, set[Fixture]]:
-    """以该事件为主赛事的各版赛程：来源更新时刻 → 该版给出的不同内容。逐行按自己的版本归类，与页内次序无关。"""
-    rows, out = [m for m in body["milestones"] if m["details"].get("main_game_event_ticker") == event], {}
-    for m in rows:
-        out.setdefault(utc_ns(m["last_updated_ts"]), set()).add(_fixture(m))
-    if rows and (len({m["id"] for m in rows}) > 1 or body["cursor"]):
-        return {max(out): {Fixture(problem="fixture_ambiguous")}}
-    return out
+def _observed(body: dict, event: str) -> tuple[FixtureRow, ...]:
+    """以该事件为主赛事的每一行，逐行按自己的版本归类，与页内次序无关。"""
+    out = []
+    for m in body["milestones"]:
+        if m["details"].get("main_game_event_ticker") == event:
+            f, d = _fixture(m), m["details"]
+            raw = [m.get("type"), m.get("start_date"), d.get("away_team_id"), d.get("home_team_id")]  # 读不出球队的行，原样内容也要分得开
+            out.append(FixtureRow(utc_ns(m["last_updated_ts"]), f, digest([asdict(f), raw if f.problem else None]), digest(m)))
+    return tuple(sorted(out, key=lambda r: (r.updated_ns, r.content_sha256, r.row_sha256)))
 
 
 def _fixture(m: dict) -> Fixture:
     d = m["details"]
-    away, home = d.get("away_team_id"), d.get("home_team_id")
+    away, home, season = d.get("away_team_id"), d.get("home_team_id"), d.get("season_type")
+    league, season, status = str(d.get("league")), season if isinstance(season, str) else None, str(d.get("status") or "")
     if m["type"] != "basketball_game" or not (isinstance(away, str) and isinstance(home, str) and away and home and away != home):
-        return Fixture(problem="teams_unknown")
-    season = d.get("season_type")
-    return Fixture(_text(m, "id"), away, home, str(d.get("league")), season if isinstance(season, str) else None, utc_ns(m["start_date"]), str(d.get("status") or ""))
+        return Fixture(_text(m, "id"), league=league, season_type=season, status=status, problem="teams_unknown")
+    return Fixture(_text(m, "id"), away, home, league, season, utc_ns(m["start_date"]), status)
 
 
 def _past(body: dict, event: str):
