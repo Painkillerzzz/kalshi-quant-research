@@ -1,8 +1,10 @@
 """同一份样本送进正式回放与账本后的执行后指标。全部为合成数据，盈亏没有市场含义。"""
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -238,6 +240,14 @@ def test_decisions_in_the_settlement_tail_are_left_out_of_both_experiments(tmp_p
     assert report["universe"]["planned"] == 2 * 2 * 28 and report["universe"]["not_scorable"] == {"excluded:settlement_tail": 2 * 28}
     assert all(r["samples"]["excluded:settlement_tail"] == 28 and sum(r["samples"].values()) == 56 for r in x["runs"])
     assert [(f["planned"], f["decidable"], f["excluded"]) for f in x["scope"]] == [(56, 28, {"settlement_tail": 28})] * 2
+
+
+def test_parallel_build_from_the_command_line_gives_the_same_samples(tmp_path):
+    """以 python -m 运行时，子进程须能找到打开输入的函数。"""
+    for jobs in ("1", "2"):
+        done = subprocess.run([sys.executable, "-m", "kqr.samples.btc15m", "build", "--out", str(tmp_path / jobs), "--quarters", "2", "--jobs", jobs], capture_output=True, text=True, timeout=120, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
+        assert done.returncode == 0, done.stderr[-500:]
+    assert len({Dataset(tmp_path / j / "dataset").manifest["dataset_sha256"] for j in ("1", "2")}) == 1
 
 
 def test_a_signal_the_replay_never_reached_is_an_error():

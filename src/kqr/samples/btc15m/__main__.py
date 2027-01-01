@@ -67,7 +67,7 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
     tmp = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     tmp.mkdir(parents=True)
     try:
-        write(tmp / "dataset", m, Btc15m().features, rows, build(rows, partial(_open, params), m.snapshot_id, jobs=jobs))
+        write(tmp / "dataset", m, Btc15m().features, rows, build(rows, partial(synthetic.opened, params), m.snapshot_id, jobs=jobs))
         write_labels(tmp / "labels", labels)
         d = Dataset(tmp / "dataset")
         report = coverage(d) | {"index_seconds_after_the_fact": audit_summary(d.slices(columns=()), index_facts(w.ticks, synthetic.ENVIRONMENT))}
@@ -87,10 +87,6 @@ def _world(root: Path) -> synthetic.World | None:
         return None
     params = json.loads(path.read_text(encoding="utf-8"))
     return synthetic.world(**params | {"scenarios": tuple(params.get("scenarios", synthetic.SCENARIOS))})
-
-
-def _open(params: dict):
-    return synthetic.world(**params).open()
 
 
 def _compared(report: dict) -> int:

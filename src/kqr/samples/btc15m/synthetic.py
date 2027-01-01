@@ -95,6 +95,11 @@ def world(quarters: int = len(SCENARIOS), seed: int = 1, convention: Convention 
     return World(*(join(n) for n in ("plan", "definitions", "books", "trades", "feeds", "ticks", "results")), {k: v for p in parts for k, v in p.scenarios.items()})
 
 
+def opened(params: dict):
+    """重建环境并打开，供并行构建的子进程调用，所以不能放在 __main__。"""
+    return world(**params).open()
+
+
 def _day(rng: random.Random, first: int, quarters: int, convention: Convention, sigma: float, scenarios: tuple[str, ...]) -> World:
     closes = [first + LENGTH_S * (i + 1) for i in range(quarters)]
     kinds = {c: scenarios[i % len(scenarios)] for i, c in enumerate(closes)}
