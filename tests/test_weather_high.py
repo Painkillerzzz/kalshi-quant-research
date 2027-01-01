@@ -597,6 +597,18 @@ def test_two_decision_times_of_one_day_count_as_one_outcome():
     assert a.states == b.states
 
 
+def test_training_refuses_a_day_mixing_normal_and_scalar_results():
+    """每次请求都同样混合、同一市场又不自相矛盾时，只看各请求是否含标量支付是发现不了的。全为标量的站日照常学习。"""
+    examples = lessons(-3)[0]
+    fit = lambda rows: adapter.Trainer(NY, "W3", mdl.UNSPECIFIED).fit(rows, fit_time_ns=START, params=FIT, seed=0)  # noqa: E731
+    i = next(i for i, e in enumerate(examples) if e.labels[0].result == "scalar")
+    fit(examples)
+    first, *rest = examples[i].labels
+    examples[i] = replace(examples[i], labels=(replace(first, result="no"), *rest))
+    with pytest.raises(ValueError, match="结算情况不一致"):
+        fit(examples)
+
+
 def test_training_refuses_foreign_samples_and_unknown_parameters():
     examples = lessons(-3, n=1)[0]
     with pytest.raises(ValueError):

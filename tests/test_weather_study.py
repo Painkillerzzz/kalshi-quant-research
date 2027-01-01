@@ -196,8 +196,8 @@ def test_the_same_group_covers_every_bucket_of_a_station_day(built):
 GROWN = date(2030, 3, 2)
 
 
-def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, early=lambda m: m, gap=30 * H):
-    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚 gap。early、change 分别改动第一次与第二次公布的结算。"""
+def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, early=lambda m: m, gap=30 * H, wait=0, extra=(), **changes):
+    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚 gap。early、change 分别改动第一次与第二次公布的结算，wait 推迟两次公布，extra 为另加的记录。"""
     start, _ = climate_day(STATIONS["KNYC"], GROWN)
     event = sources.event_ticker("SYNHIGHNY", GROWN)
 
@@ -214,11 +214,11 @@ def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, ear
                         yield when, page(found[:n])
                 else:
                     first, last = settled
-                    yield at, page([early(m) for m in found[:first]])
-                    yield at + gap, page([change(i, m) for i, m in enumerate(found[first:last])])
+                    yield at + wait, page([early(m) for m in found[:first]])
+                    yield at + wait + gap, page([change(i, m) for i, m in enumerate(found[first:last])])
 
-    synthetic._write(out, "catalog", list(rows()))
-    s = config.parse(synthetic.config())
+    synthetic._write(out, "catalog", [*rows(), *extra])
+    s = config.parse({**synthetic.config(), **changes})
     return s, sources.load(root / "weather", [out], s, synthetic.approvals())
 
 
@@ -367,6 +367,74 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, t
     assert {e["result"] == "scalar" for e in gap["evidence"]} == {True, False} and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
     assert (label(made, GROWN)["training_excluded"], label(made, GROWN)["missing"]) == ("abnormal_differs", "label_inconsistent")
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5 and scores(made, "KMDW") == scores(built, "KMDW")
+
+
+# ---- 推送帧的筛选 ----
+
+
+def pushed(at, seq, body, kind="market_lifecycle_v2", escaped=False):
+    """一条推送帧。escaped 时类型名的下划线写作 \\u005f，含义不变。"""
+    raw = json.dumps({"type": kind, "sid": 1, "seq": seq, "sending_ts_ms": at // 10**6, "msg": body})
+    raw = raw.replace(kind, kind.replace("_", "\\u005f")) if escaped else raw
+    assert json.loads(raw)["type"] == kind
+    return at, {"kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": "synthetic-1", "raw": raw, "raw_sha256": sha256(raw)}
+
+
+def determined(at, seq, place, result, value, escaped):
+    """纽约该站日按分桶次序第 place 个市场的结果。"""
+    return pushed(at, seq, {"market_ticker": synthetic.markets("KNYC", GROWN, 0)[place]["ticker"], "event_type": "determined", "result": result, "settlement_value": value, "determination_ts": at // 10**9}, escaped=escaped)
+
+
+def outcome(made):
+    """不含证据编号的全部结论。编号含文件摘要，编码一变就不同，只数个数。"""
+    drop = lambda rows: [{**r, "evidence": [{k: v for k, v in e.items() if k != "evidence"} for e in r["evidence"]]} for r in rows]  # noqa: E731
+    gaps = {**made["coverage"]["gaps"], "training": drop(made["coverage"]["gaps"]["training"])}
+    labels = [(r["group_id"], r["missing"], r["training_excluded"], r["final_f"]) for r in made["labels"]]
+    return scores(made, "KNYC", "KMDW"), made["coverage"]["training"], made["coverage"]["markets"], gaps, labels
+
+
+SHORT = {"last_day": "2030-03-06"}
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("frame_first", [False, True])
+def test_an_escaped_frame_counts_exactly_like_a_plain_one(root, tmp_path, frame_first, offset):
+    """两桶由目录页正常结算，第三桶只由推送帧得知异常支付。后到的一方落在拟合时刻前后，帧的写法不得影响任何结论。"""
+    start, day = climate_day(STATIONS["KNYC"], GROWN)[0], date(2030, 3, 5)
+    early, late = start + 33 * H, start + 66 * H + offset
+    made = []
+    for escaped in (False, True):
+        frame = determined(early if frame_first else late, 7, 2, "scalar", "0.5000", escaped)
+        made.append(dataset.build(*grow(root, tmp_path / f"catalog-{escaped}", wait=late - early if frame_first else 0, gap=2000 * H, extra=[frame], **SHORT)))
+    assert outcome(made[0]) == outcome(made[1])
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "abnormal_differs"}]
+    assert [one_fit(made[1], d)[0]["contradictory"] for d in (day, date(2030, 3, 6))] == [left_out if offset < 0 else [], left_out]
+    (gap,) = made[1]["coverage"]["gaps"]["training"]
+    assert (gap["reason"], gap["samples"], len(gap["evidence"])) == ("abnormal_differs", 5, 3) and all(e["evidence"] for e in gap["evidence"])
+
+
+def test_conflicting_frames_are_found_whichever_of_them_is_escaped(root, tmp_path):
+    """同一连接、同一序号而内容不同的两帧都不能作证。漏读其中一帧，另一帧就会被当真。"""
+    at, seen = climate_day(STATIONS["KNYC"], GROWN)[0] + 40 * H, []
+    for n, (a, b) in enumerate([(False, False), (True, False), (False, True), (True, True)]):
+        frames = [determined(at, 7, 2, "no", "0.0000", a), determined(at + H, 7, 2, "scalar", "0.5000", b)]
+        seen.append(outcome(dataset.build(*grow(root, tmp_path / f"catalog-{n}", gap=2000 * H, extra=frames, **SHORT))))
+    assert seen[0] == seen[1] == seen[2] == seen[3]
+    (gap,) = seen[0][3]["training"]
+    assert gap["reason"] == "label_conflict" and seen[0][3]["training"][0]["samples"] == 5
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_a_series_proven_only_by_an_event_frame_is_read(root, built, tmp_path, escaped):
+    """事件所属系列也可能只由推送帧给出，不能在读入时丢掉。"""
+    event, rows = sources.event_ticker("SYNHIGHNY", GROWN), []
+    for at, r in (x for s in synthetic.PLACES for x in synthetic._catalog(s)):
+        alone = r.get("path") == "/events" and event in r["raw"]
+        rows.append(pushed(at, 1, {"event_ticker": event, "series_ticker": "SYNHIGHNY"}, "event_lifecycle", escaped) if alone else (at, r))
+    synthetic._write(tmp_path / "catalog", "catalog", rows)
+    made = rebuild_with(root / "weather", tmp_path / "catalog", **SHORT)
+    assert {r["contract_problem"] for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}"} == {None}
+    assert one_fit(made, date(2030, 3, 5)) == one_fit(built, date(2030, 3, 5))
 
 
 # ---- 拟合时刻的边界 ----

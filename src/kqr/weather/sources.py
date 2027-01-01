@@ -8,9 +8,10 @@ from pathlib import Path
 from kqr.catalog.contracts import ContractTable
 from kqr.catalog.mappings import Approval
 from kqr.catalog.markets import PageError, market_rows
+from kqr.catalog.roster import RECEIPTS
 from kqr.catalog.rules import MONTHS
 from kqr.catalog.settlements import SettlementTable
-from kqr.core.canonical import digest, sha256
+from kqr.core.canonical import digest, loads, sha256
 from kqr.external import gfs
 from kqr.external.batches import Batch, assess, plan_from_record
 from kqr.external.facts import STATIONS as SPOTS
@@ -21,6 +22,7 @@ from kqr.weather.config import Study
 
 H = 3600 * 10**9
 LOOKBACK = 72 * H  # 首个决策之前再读多久的预报批次。模型最多用 24 小时前初始化的批次，其余只为如实给出“过旧”
+LIFECYCLE = ("market_lifecycle_v2", "event_lifecycle")  # 目录与结算表所认的推送类型
 WEATHER = ("batch_plan", "external_object", "external_text", "schedule_event")
 
 
@@ -58,8 +60,19 @@ def _read(root: Path, role: str, s: Study, inputs: list[dict]) -> Iterator[dict]
 
 
 def _catalog(r: dict) -> bool:
-    """盘口帧占录制的绝大多数，与目录无关，读入即弃。"""
-    return r["kind"] in ("rest_page", "contract_terms") or (r["kind"] == "ws_frame" and "market_lifecycle_v2" in r["raw"])
+    """盘口帧占录制的绝大多数，与目录无关，读入即弃。
+
+    先看原文，只为少解码：类型名可以写成转义，凡含 \\u 的都留待解码。去留只按解码后的类型定。
+    """
+    if r["kind"] != "ws_frame":
+        return r["kind"] in ("rest_page", "contract_terms") or r.get("event") in RECEIPTS
+    if "_lifecycle" not in r["raw"] and "\\u" not in r["raw"]:
+        return False
+    try:
+        msg = loads(r["raw"])
+    except ValueError:
+        return False  # 各表同样不认解不开的帧，由质量报告统计
+    return isinstance(msg, dict) and msg.get("type") in LIFECYCLE
 
 
 def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: Iterable[Approval]) -> Sources:
