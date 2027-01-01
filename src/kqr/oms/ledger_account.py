@@ -55,13 +55,8 @@ class LedgerAccount:
 
     def _keep(self, used_for: str, ref: str, intent_id: str, segments: tuple[FeeSegment, ...]) -> None:
         for s in segments:
-            body = {
-                "fee_version_id": s.terms.fee_version_id, "taker_rate": s.terms.taker_rate, "maker_rate": s.terms.maker_rate,
-                "effective_from_ns": s.terms.effective_from_ns, "effective_to_ns": s.terms.effective_to_ns, "status": s.terms.status,
-                "status_reason": s.status_reason, "evidence_id": s.evidence_id, "tier": s.tier, "fee_environment": self.fee_environment,
-                "available_at_ns": s.available_at_ns, "known_as_of_ns": s.decided_at_ns,
-            }
-            row = used_for, ref, intent_id, json.dumps(body, sort_keys=True)
+            body = s.evidence(used_for, ref, intent_id, self.fee_environment)
+            row = *(body.pop(k) for k in ("used_for", "ref", "intent_id")), json.dumps(body, sort_keys=True)
             self._db.execute("INSERT INTO oms_fee_evidence(used_for, ref, intent_id, body) VALUES (?,?,?,?)", row)
 
     def fee_evidence(self) -> list[dict]:

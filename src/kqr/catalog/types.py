@@ -107,17 +107,18 @@ class RuleChange:
 
 @dataclass(frozen=True)
 class CatalogMember:
-    """某时刻已知的一个市场。reason 与 contract_as_of 当时的原因相同；为空才有可用的定义。"""
+    """某时刻已知的一个市场。reason 为空才有可用的定义。与 contract_as_of 当时的原因相同，只多一种：合约可用而所属事件有争议时为 conflict，detail 为 event_ticker。"""
 
     ticker: str
-    event_ticker: str | None  # 来源未给出则为空
+    event_ticker: str | None  # 来源未给出，或各来源不一致又分不清先后时为空
     close_time_ns: int | None  # 当时所知的收盘时刻，不论映射是否获批。没有来源写明、读不出、或各来源不一致又分不清先后时为空
     first_seen_ns: int  # 首次收到提及该市场的证据。证据可以是目录页、帧或事件内嵌的市场
     evidence_id: str  # 首次见到的证据
     reason: str | None
     detail: str | None
     related_evidence: tuple[str, ...] = ()
-    close_evidence_ids: tuple[str, ...] = ()  # 收盘时刻所据的证据；收盘为空时是相争或读不出的各份
+    close_evidence_ids: tuple[str, ...] = ()  # 收盘时刻所据的证据；收盘为空时是相争或读不出的各份。仅凭所列的证据即可重得收盘时刻
+    event_evidence_ids: tuple[str, ...] = ()  # 所属事件所据的证据；事件为空时是相争的各份
 
 
 @dataclass(frozen=True)

@@ -90,6 +90,11 @@ def sha256(data: str | bytes) -> str:
     return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
 
 
+def is_sha256(value) -> bool:
+    """是否为本项目写法的 SHA-256 摘要：64 位小写十六进制文本。"""
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
 FIXED = re.compile(r"(-?)([0-9]+)(?:\.([0-9]+))?")
 
 

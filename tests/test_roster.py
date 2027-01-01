@@ -607,3 +607,104 @@ def test_the_pages_of_this_round_are_counted_apart_from_the_pages_it_rests_on():
     assert r.complete and (r.pages, len(r.evidence_ids)) == (1, 3)
     receipt(t, 70, row(1), row(2), kept=refs, saved=True, pages=1)  # 自称另存，页数却对不上
     assert roster(t, 75).last_failure.reason == "receipt_unmatched"
+
+
+# ---- 事件归属 ----
+
+M = "SYNBTC-E1-T"
+
+
+def owned(event, updated, **kw):
+    return {**row(1), "event_ticker": event, "updated_time": updated and f"2030-01-01T{updated}Z", **kw}
+
+
+def owner(t, at):
+    r = roster(t, at)
+    (m,) = [m for m in r.members if m.ticker == M]
+    return m, [e.event_ticker for e in r.events_without_markets if e.event_ticker.startswith("SYNBTC-E")]
+
+
+def both_events(t):
+    t.events(0, ("SYNBTC-E1", "SYNBTC"), ("SYNBTC-E2", "SYNBTC"))
+
+
+@pytest.mark.parametrize("newer_first", [True, False])
+def test_an_outdated_page_never_moves_a_market_to_another_event(newer_first):
+    t = Tape()
+    both_events(t)
+    new, old = owned("SYNBTC-E1", "14:02:00"), owned("SYNBTC-E2", "14:01:00", close_time="2030-01-01T14:50:00Z")
+    (a,), (b,) = (listing(t, minute(m), [x]) for m, x in zip((3, 4), (new, old) if newer_first else (old, new), strict=True))
+    early, late = owner(t, minute(3)), owner(t, minute(5))
+    assert (late[0].event_ticker, late[0].close_time_ns, late[0].reason, late[1]) == ("SYNBTC-E1", tc.C1500, None, ["SYNBTC-E2"])
+    assert late[0].event_evidence_ids == ((a,) if newer_first else (b,)) and late[0].evidence_id == a
+    assert table(t.rows).contract_as_of(ENV, M, T0 + minute(5) * S, max_age_ns=None).value.definition.event_ticker == "SYNBTC-E1"
+    assert (early[0].event_ticker, early[1]) == (("SYNBTC-E1", ["SYNBTC-E2"]) if newer_first else ("SYNBTC-E2", ["SYNBTC-E1"]))
+
+
+@pytest.mark.parametrize(("updated", "recovers"), [("14:02:00", "14:03:30"), (None, "14:05:30")])
+def test_an_ownership_that_cannot_be_ordered_is_unproven_until_a_newer_page(updated, recovers):
+    """同一更新时刻，或都没写更新时刻，两页各说一个事件：不取其一，两个事件也都不算没有市场。"""
+    t = Tape()
+    both_events(t)
+    (a,), (b,) = (listing(t, minute(m), [owned(e, updated)]) for m, e in ((3, "SYNBTC-E1"), (4, "SYNBTC-E2")))
+    before, m = owner(t, minute(3)), owner(t, minute(5))
+    assert (m[0].event_ticker, m[0].reason, set(m[0].event_evidence_ids), m[1]) == (None, "conflict", {a, b}, [])
+    listing(t, minute(6), [owned("SYNBTC-E2", recovers)])
+    late = owner(t, minute(6))
+    assert (late[0].event_ticker, late[0].reason, late[1]) == ("SYNBTC-E2", None, ["SYNBTC-E1"])
+    assert owner(t, minute(5)) == m and owner(t, minute(3)) == before and before[0].event_ticker == "SYNBTC-E1"
+
+
+@pytest.mark.parametrize(("nested", "event", "reason"), [("14:04:00", "SYNBTC-E2", "conflict"), ("14:01:00", "SYNBTC-E1", None), (None, None, "conflict"), ("14:02:00", None, "conflict")])
+def test_an_event_that_claims_a_market_defined_under_another_makes_it_unusable_unless_outdated(nested, event, reason):
+    """定义只认目录页，名单的归属还要看事件内嵌的市场。两者不一时，名单不给出可用。"""
+    t = Tape()
+    both_events(t)
+    (a,) = listing(t, minute(3), [owned("SYNBTC-E1", "14:02:00")])
+    b = {k: v for k, v in owned("SYNBTC-E2", nested).items() if v is not None}
+    t.page(minute(5), "/events", {"events": [{"event_ticker": "SYNBTC-E2", "series_ticker": "SYNBTC", "markets": [b]}], "cursor": ""}, series_ticker="SYNBTC", with_nested_markets=True)
+    m, _ = owner(t, minute(6))
+    assert (m.event_ticker, m.reason) == (event, reason) and (reason is None or m.detail == "event_ticker" and set(m.event_evidence_ids) <= set(m.related_evidence) and a in m.related_evidence)
+
+
+def test_a_market_later_proven_to_belong_to_another_series_is_not_usable_in_the_first():
+    t = Tape()
+    both_events(t)
+    listing(t, minute(3), [owned("SYNBTC-E1", "14:02:00")])
+    page(t, minute(4), [owned("OTHER-E1", "14:03:00")], series_ticker="OTHER")
+    m, alone = owner(t, minute(5))
+    assert (m.event_ticker, m.reason is None, alone) == ("OTHER-E1", False, ["SYNBTC-E1", "SYNBTC-E2"])
+
+
+# ---- 收盘证据可复核 ----
+
+
+@pytest.mark.parametrize("again", [True, False])
+def test_the_listed_close_evidence_alone_reproduces_the_answer(again):
+    """14:05 才收到 14:02 发出的延期帧。14:04 又见到没写更新时刻的旧收盘，先后便不可证，所列证据须含 14:04 那份。"""
+    t = Tape()
+    first = nested_b(t, 0, updated=None)
+    second = nested_b(t, minute(4), updated=None) if again else None
+    f = close_frame(t, minute(5), "15:00:00", sent=minute(2), **B)
+    nested_b(t, minute(8), updated=None)
+    listing(t, minute(6), [row(1)])
+    r, m = member_b(t, minute(7))
+    assert (m.close_time_ns, m.evidence_id) == (None if again else tc.C1500, first) and m.close_evidence_ids == ((second, f) if again else (f,))
+    assert (r.unresolved, r.missing) == ((m.ticker,), ()) if again else ((), (m.ticker,))
+    alone = Tape()
+    alone.rows = [x for x in t.rows if x["raw_ref"] in m.close_evidence_ids]
+    assert member_b(alone, minute(7))[1].close_time_ns == m.close_time_ns
+    assert member_b(t, minute(4))[1].close_time_ns == utc_ns("2030-01-01T14:05:00Z")
+
+
+def test_redelivered_contradictions_list_the_copy_that_sets_their_time():
+    """两份没写更新时刻而内容不同的目录页，其后又重送一份：相争的范围到重送为止，所列证据须含它。"""
+    t = Tape()
+    x, y = (closing(c, "13:00:00", **B, event_ticker="SYNBTC-E1", updated_time=None) for c in ("14:05:00", "14:06:00"))
+    for at, one in ((0, x), (30, y), (minute(4), y)):
+        page(t, at, [one])
+    close_frame(t, minute(5), "15:00:00", sent=minute(2), **B)
+    _, m = member_b(t, minute(7))
+    alone = Tape()
+    alone.rows = [r for r in t.rows if r["raw_ref"] in m.close_evidence_ids]
+    assert m.close_time_ns is None and member_b(alone, minute(7))[1].close_time_ns is None and len(m.close_evidence_ids) == 4

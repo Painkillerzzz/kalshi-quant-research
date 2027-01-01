@@ -171,7 +171,8 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 `roster_as_of(environment, series, t, max_listing_age_ns=)` 列出该系列在 `t` 已知的全部市场，供评估独立恢复预测全集。只用 `t` 已收到的现行目录页、帧与事件记录，历史目录不在此列。
 
 - 成员只进不出。映射未批准、有争议、读不出、归属不可证的市场照样列出，`reason` 与 `contract_as_of` 当时的原因相同；归属不可证时为 `unsupported`，`detail` 为 `series_mismatch` 或 `series_unproven`。已收盘的也在内，由使用方按 `close_time_ns` 取舍。
-- `close_time_ns` 是当时所知的收盘时刻，与可交易的定义分开，不论映射是否获批。来源有目录页、事件内嵌的市场与收盘变更帧。每份说法按来源时刻的精度范围排序，能证明更早的作废，其余须一致；分不清先后而不一致、读不出、或同一出处自相矛盾时为空，不能当作已收盘排除。没有写明来源时刻的只知道不晚于收到。`close_evidence_ids` 是所据或相争的证据。
+- `close_time_ns` 是当时所知的收盘时刻，与可交易的定义分开，不论映射是否获批。来源有目录页、事件内嵌的市场与收盘变更帧。每份说法按来源时刻的精度范围排序，能证明更早的作废，其余须一致；分不清先后而不一致、读不出、或同一出处自相矛盾时为空，不能当作已收盘排除。没有写明来源时刻的只知道不晚于收到。`close_evidence_ids` 是所据或相争的证据，仅凭它们即可重得同一结论：同一说法重送而使先后更难证明时，列的是重送的那份，首次见到的证据另在 `evidence_id`。
+- `event_ticker` 是当时所知的所属事件，来源为目录页与事件内嵌的市场，排序与收盘时刻同一办法：更早的页不能改写归属；分不清先后而不一致时为空，`event_evidence_ids` 列出各方。合约可用而定义所属的系列或事件与此不一致时，`reason` 为 `conflict`、`detail` 为 `event_ticker`，这是与 `contract_as_of` 唯一的不同；合约本就不可用的保留原来的原因，须另看 `event_ticker` 是否为空。归属相争的各个事件都不列入 `events_without_markets`。
 - 事件目录或事件帧提到、但还没有见到市场的事件列在 `events_without_markets`。
 - 事件记录内嵌的市场（`with_nested_markets`）也是成员线索，逐项取用，读不出的一项不连累其余。它不产生定义，不批准映射，也不证明目录走完。要求了内嵌而事件缺 `markets` 或为 `null`，算读不出，不算没有市场。
 - `complete` 为真须同时满足：最近一次走完的目录在龄期内；起点之前已知的市场要么在列，要么可证已收盘；其后没有读不出的内嵌市场。证明已收盘的是当时所知的收盘时刻已过，或收到未作废的判定、结算帧。
@@ -198,6 +199,8 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 | 标准 | `contract_versions`、`rule_templates`、`contract_observations`、`fee_versions`、`book_snapshots`、`book_deltas`、`trades_public`、`trade_evidence`、`candles`、`lifecycle_events`、`external_facts`、`entity_mappings`、`conflicts`、`quarantine`、`quality_intervals` |
 | 标签 | `settlements`、`settlement_corrections` |
 | 研究 | `feature_values`、`predictions`、`intents`、`risk_decisions`、`orders`、`fills`、`ledger_entries`、`equity`、`run_manifests`、`experiments` |
+
+研究侧的样本键、特征、预测与标签的类型见 [data-access.md](data-access.md)。
 
 标签表由 `src/kqr/catalog/settlements.py` 建立，`known_at` 返回某一刻为止收到的最后一条，只供记账、训练与评估，不经 `as_of`，不得进入策略特征。
 

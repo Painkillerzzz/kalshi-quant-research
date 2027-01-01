@@ -15,33 +15,34 @@ RECEIPTS = ("discovery_checked", "discovery_failed", "discovery_skipped")  # 录
 SHAPE = ("ticker", "event_ticker", "status", "open_time", "close_time")
 
 
-class Closes:
-    """各市场收盘时刻的说法，只用于判断漏列的成员是否已收盘，与可交易的定义分开。
+class Claims:
+    """各市场某一项（收盘时刻，或所属的系列与事件）的说法，与可交易的定义分开。
 
     每条说法有来源时刻的范围；来源没写时刻的，只知道不晚于收到。能证明更早的说法作废，其余须一致，否则为未知。
     """
 
     def __init__(self):
-        self._said: dict[tuple, dict[tuple, tuple[int, tuple[str, ...]]]] = {}  # (环境, 合约) → (下界, 收盘, 是否作废) → (上界, 证据)
+        self._said: dict[tuple, dict[tuple, tuple[int, tuple[str, ...]]]] = {}  # (环境, 合约) → (下界, 内容, 是否作废) → (上界, 使上界成立的证据)
 
-    def say(self, rec: dict, ticker: str, span: tuple[int, int] | None, close: int | None, *, refs: tuple[str, ...] = (), voided: bool = False) -> None:
+    def say(self, rec: dict, ticker: str, span: tuple[int, int] | None, value, *, refs: tuple[str, ...] = (), voided: bool = False) -> None:
         said = self._said.setdefault((rec["environment"], ticker), {})
         lo, hi = span or (-1, rec["received_at_ns"])
-        known, first = said.get((lo, close, voided), (hi, ()))
-        said[lo, close, voided] = max(hi, known), first or (*refs, rec["raw_ref"])
+        key = lo, value, voided
+        if key not in said or hi > said[key][0]:
+            said[key] = hi, (*refs, rec["raw_ref"])  # 重送使先后更难证明时，所列证据随之更换，凭它能重得同一结论
         latest = max(k[0] for k in said)
         self._said[rec["environment"], ticker] = {k: v for k, v in said.items() if v[0] > latest}
 
-    def void(self, rec: dict, ticker: str, spans: list[tuple[int, int] | None], first_ref: str) -> None:
-        """同一出处内容矛盾，各方都不作证：在各方时刻的范围内收盘未知。"""
-        known = [s or (-1, rec["received_at_ns"]) for s in spans]
-        self.say(rec, ticker, (min(s[0] for s in known), max(s[1] for s in known)), None, refs=(first_ref,), voided=True)
+    def void(self, rec: dict, ticker: str, sides: list[tuple[tuple[int, int] | None, str]]) -> None:
+        """同一出处内容矛盾，各方都不作证：在各方时刻的范围内为未知。sides 为各方的（范围, 证据）。"""
+        known = [s or (-1, rec["received_at_ns"]) for s, _ in sides]
+        self.say(rec, ticker, (min(s[0] for s in known), max(s[1] for s in known)), None, refs=tuple(ref for _, ref in sides), voided=True)
 
-    def now(self, environment: str, ticker: str) -> tuple[int | None, tuple[str, ...]]:
-        """(收盘, 所据或相争的证据)。"""
+    def now(self, environment: str, ticker: str) -> tuple[object, tuple[str, ...], tuple]:
+        """(内容, 所据或相争的证据, 各方的内容)。"""
         said = self._said.get((environment, ticker), {})
-        closes = {k[1] for k in said}
-        return closes.pop() if len(closes) == 1 else None, tuple(dict.fromkeys(ref for _, refs in said.values() for ref in refs))
+        values = tuple(dict.fromkeys(k[1] for k in said))
+        return values[0] if len(values) == 1 else None, tuple(dict.fromkeys(ref for _, refs in said.values() for ref in refs)), values
 
 
 class Sightings:
@@ -198,7 +199,8 @@ class Sightings:
         last = failures[n - 1] if (n := bisect_right(failures, t, key=lambda f: f.at_ns)) else None
         if last and a.age_from_ns is not None and last.at_ns <= since:
             last = None
-        blurred = a.age_from_ns is not None and any(since < at <= t for at in self._blurred.get((environment, series), []))
+        vague = self._blurred.get((environment, series), [])
+        blurred = a.age_from_ns is not None and bisect_right(vague, since) < bisect_right(vague, t)
         return a, self._table.as_of(entity, t, max_age_ns=None).value, self._tried.get((environment, series), t + 1) <= t, last, blurred
 
 
