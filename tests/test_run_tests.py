@@ -74,7 +74,7 @@ def test_known_files_use_their_history_and_unknown_ones_are_estimated_by_size():
     assert sorted(sizes, key=bare) == ["test_a.py", "test_b.py", "test_new.py"]
 
 
-@pytest.mark.parametrize("text", [None, "", "[]", "null", '{"test_a.py": "x", "test_b.py": null, "test_c.py": -1, "test_d.py": NaN}'])
+@pytest.mark.parametrize("text", [None, "", "[]", "null", '{"test_a.py": "x", "test_b.py": null, "test_c.py": -1, "test_d.py": NaN}', f'{{"test_a.py": {10**400}}}', "[" * 200_000])
 def test_unusable_history_never_changes_what_runs(tmp_path, text):
     """历史文件缺失或损坏时照常全跑。"""
     (tmp_path / "tools").mkdir()

@@ -84,7 +84,7 @@ def expected_seconds() -> dict[str, float]:
     try:
         known = json.loads((ROOT / "tools/test_seconds.json").read_text())
         return {n: float(s) for n, s in known.items() if type(s) in (int, float) and 0 <= s < float("inf")}
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, OverflowError, RecursionError):
         return {}
 
 

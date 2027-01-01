@@ -1,15 +1,19 @@
-"""本机模拟服务器不得触发名称反查：macOS 执行机上每个进程首次反查约等 35 秒（issue #145）。"""
+"""测试辅助与生产的差别须另有真实检查（issue #145）：本机服务器不做名称反查，刷盘改用 fsync。"""
 
 import contextlib
-import fcntl
 import http.client
+import json
+import os
 import socket
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 from helpers import http_server
 
-from kqr.core import durable
+HERE = Path(__file__).parent
 
 
 def get(port, path):
@@ -21,7 +25,7 @@ def get(port, path):
 
 @pytest.fixture
 def no_lookup(monkeypatch):
-    """只在本用例内阻止反查：一旦调用就失败，不会真的去等。"""
+    """只在本用例内阻止反查：一旦调用就失败，不会真的去等。macOS 执行机上每个进程首次反查约等 35 秒。"""
 
     def blocked(*a):
         raise AssertionError("启动本机服务器时做了名称反查")
@@ -57,11 +61,30 @@ def test_http_server_still_answers_concurrently(no_lookup):
         assert got == [(200, b"{}")] * 2 and len(seen) == 2
 
 
-def test_a_real_file_can_be_fully_synced(tmp_path, monkeypatch):
-    """其余用例只用 fsync（见 conftest.py）；这里按生产设置真实刷盘一次，macOS 上即 F_FULLFSYNC。"""
-    monkeypatch.setattr(durable, "_FULL", getattr(fcntl, "F_FULLFSYNC", None))
-    with open(tmp_path / "f", "wb") as f:
-        f.write(b"x")
-        f.flush()
-        durable.sync(f.fileno())
-    assert (tmp_path / "f").read_bytes() == b"x"
+def synced(root, mode):
+    return subprocess.run([sys.executable, "-B", str(HERE / "sync_child.py"), str(root), mode], capture_output=True, text=True, timeout=30, env={**os.environ, "PYTHONPATH": str(HERE.parent / "src")})
+
+
+MAC = sys.platform == "darwin"
+
+
+@pytest.mark.parametrize(("mode", "flush"), [
+    ("ok", [["full", "ok"]] if MAC else [["fsync", "ok"]]),
+    ("unsupported", [["full", "ENOTSUP"], ["fsync", "ok"]] if MAC else [["fsync", "ok"]]),
+    ("broken", [["full", "EIO"]] if MAC else [["fsync", "EIO"]]),
+])  # fmt: skip
+def test_production_really_syncs_with_the_native_setting(tmp_path, mode, flush):
+    """G0-CI-161-01：全新进程按生产导入，真实落盘。macOS 须真的执行 F_FULLFSYNC，明确不支持才退回，EIO 直接报错、不再试 fsync。"""
+    r = synced(tmp_path / "d", mode)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["flush"] == flush and out["flushed"] is (mode != "broken")
+    if out["flushed"]:
+        assert out["kept"] == ["x"] and len(out["all"]) > len(flush)  # 封段与目录项另有刷盘
+        assert {tuple(c) for c in out["all"]} == {tuple(c) for c in flush}
+
+
+def test_a_wrong_native_setting_is_noticed(tmp_path):
+    """平台提供 F_FULLFSYNC 而生产取了 None 时，上面的检查必须失败。"""
+    r = synced(tmp_path / "d", "misread")
+    assert r.returncode == 1 and "AssertionError: 生产配置为 None" in r.stderr
