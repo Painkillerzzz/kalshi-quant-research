@@ -5,7 +5,7 @@
 
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from fractions import Fraction
 from pathlib import Path
 
@@ -19,7 +19,8 @@ from kqr.nba.forecasts import BASELINES, ForecastTable, GameForecast, WinProbabi
 from kqr.nba.rules import APPROVALS, Approval, GameRule
 from kqr.nba.strategy import Execution, FeeSource, legs
 
-SCHEMA = "nba-slate/1"
+SCHEMA = "nba-slate/2"  # 第 1 版把首次可用的证明混在原始引用里，分不清，不再接受
+FORECAST_KEYS = {x.name for x in fields(GameForecast)} | {"exploratory"}
 
 
 def records(root: Path) -> list[dict]:
@@ -63,7 +64,7 @@ class _Top:
 
 
 def _forecast(f: GameForecast) -> dict:
-    return {**vars(f), "teams": {t: [str(p.low), str(p.mid), str(p.high)] for t, p in f.teams.items()}, "p_void": str(f.p_void), "evidence_ids": list(f.evidence_ids)}
+    return {**vars(f), "teams": {t: [str(p.low), str(p.mid), str(p.high)] for t, p in f.teams.items()}, "p_void": str(f.p_void), "evidence_ids": list(f.evidence_ids), "available_refs": list(f.available_refs), "exploratory": f.exploratory}
 
 
 def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, str]]:
@@ -79,8 +80,12 @@ def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, 
             continue
         g = row["game"]
         game = Game(**g | {"rule": GameRule(**g["rule"]), "evidence_ids": tuple(g["evidence_ids"])})
+        if set(f) != FORECAST_KEYS or type(f["exploratory"]) is not bool or any(type(f[k]) is not list for k in ("evidence_ids", "available_refs")):
+            raise ValueError(f"{event} 的概率字段不齐或多余")  # 缺字段不当作已证实
         teams = {t: WinProbability(*map(Fraction, p)) for t, p in f["teams"].items()}
-        made = GameForecast(**f | {"teams": teams, "p_void": Fraction(f["p_void"]), "evidence_ids": tuple(f["evidence_ids"])})
+        made = GameForecast(**{k: v for k, v in f.items() if k != "exploratory"} | {"teams": teams, "p_void": Fraction(f["p_void"]), "evidence_ids": tuple(f["evidence_ids"]), "available_refs": tuple(f["available_refs"])})
+        if made.exploratory != f["exploratory"]:
+            raise ValueError(f"{event} 的探索标记与首次可用的证明不符")
         if (made.available_at_ns is None) != (source in BASELINES) or source in BASELINES and (made.model_id, made.model_version) != BASELINES[source]:
             raise ValueError(f"{event} 的概率与来源 {source} 不符")
         sides = {t: tuple(Leg(x["ticker"], x["outcome_side"], tuple(map(tuple, x["levels"])), x["reason"]) for x in legs_) for t, legs_ in row["legs"].items()}

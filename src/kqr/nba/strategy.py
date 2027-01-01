@@ -172,7 +172,7 @@ class PortfolioStrategy:
             intent_id = f"{self.strategy_id}:{clock.decision_index}:{o.ticker}"
             self.decided[intent_id] = c, o.team_id
             intents.append(Intent(self.environment, intent_id, self.strategy_id, ref, o.outcome_side, o.limit_yes_e4, o.count_e2, "ioc",
-                                  clock.now_ns, until, tuple(dict.fromkeys((*c.forecast.evidence_ids, *c.game.evidence_ids))), None))  # fmt: skip
+                                  clock.now_ns, until, tuple(dict.fromkeys((*c.forecast.evidence_ids, *c.forecast.available_refs, *c.game.evidence_ids))), None))  # fmt: skip
         return Decision.submit(*intents)
 
     def _holdings(self, state, account: Snapshot) -> list[Holding] | None:

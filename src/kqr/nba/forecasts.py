@@ -50,11 +50,25 @@ class GameForecast:
     data_cutoff_ns: int
     model_id: str
     model_version: str
-    evidence_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]  # 概率本身的原始引用，不证明何时可用
     available_at_ns: int | None = None  # 首次可用的时刻。由决策时已知内容当场算出的基准为空
-    exploratory: bool = False  # 首次可用的时刻只是假定，没有证据
+    available_refs: tuple[str, ...] = ()  # 首次可用的证明，与上面分开保存。外部概率为空即只供探索
+
+    @property
+    def exploratory(self) -> bool:
+        """首次可用的时刻只是假定，没有证明。由上面两项推出，不另存，免得标记与证据不符。"""
+        return self.available_at_ns is not None and not self.available_refs
 
     def __post_init__(self):
+        for refs in (self.evidence_ids, self.available_refs):
+            if type(refs) is not tuple or any(type(x) is not str or not x or x != x.strip() for x in refs) or len(set(refs)) != len(refs):
+                raise ValueError("引用须为互不相同的非空字符串，前后不带空白")
+        if not self.evidence_ids:
+            raise ValueError("概率须写明原始引用")
+        if set(self.evidence_ids) & set(self.available_refs):
+            raise ValueError("概率自身的引用不能当作首次可用的证明")
+        if self.available_at_ns is None and self.available_refs:
+            raise ValueError("写了首次可用的证明，却没有时刻")
         if not isinstance(self.p_void, Fraction) or self.p_void < 0:
             raise ValueError("异常结算概率须为不小于零的分数")
         if any(t.high + self.p_void > 1 for t in self.teams.values()):
@@ -69,8 +83,6 @@ class GameForecast:
             raise ValueError("外部概率须写明首次可用的时刻")
         if self.available_at_ns is not None and self.available_at_ns < self.generated_at_ns:
             raise ValueError("首次可用早于生成时刻")
-        if type(self.exploratory) is not bool:
-            raise ValueError("exploratory 须为布尔值")
 
 
 def both_sides(team: str, other: str, p: WinProbability, void: Fraction) -> dict[str, WinProbability]:
@@ -108,11 +120,13 @@ class ForecastTable:
             void = probability(r["p_void"])
             if p.high + void > 1:
                 raise ValueError(f"第 {n} 行的胜率上限与异常结算之和超过一")
-            proof = r["available_ref"].strip()
+            proof, ref = r["available_ref"].strip(), r["evidence_id"].strip()
+            if proof == ref:
+                raise ValueError(f"第 {n} 行以概率自身的引用作首次可用的证明")
             self.unproven += not proof
             if proof or exploratory:
                 # 分数不是可冻结的事实类型，表内存原文
-                row = r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, (r["evidence_id"], *([proof] if proof else ())), not proof
+                row = r["team_id"], tuple(r[c] for c in COLUMNS[2:6]), cutoff, ref, proof
                 groups.setdefault((r["fixture_id"], made), []).append((seen, row))
         self._facts = FactTable(_versions(groups))
 
@@ -121,8 +135,9 @@ class ForecastTable:
         if not found.ok:
             return found
         made, rows = found.value
-        refs, assumed = tuple(sorted({e for r in rows for e in r[3]})), any(r[4] for r in rows)
-        tier = "V3" if assumed else found.tier
+        sources, proofs = ({r[i] for r in rows} for i in (3, 4))
+        refs = tuple(sorted(sources | proofs - {""}))
+        tier = "V3" if "" in proofs else found.tier  # 有一行没有证明，整份即没有证明
         views = []
         for team, (p, low, high, void), *_ in rows:
             if team not in game.teams:
@@ -131,7 +146,7 @@ class ForecastTable:
             views.append((both_sides(team, other, WinProbability(*map(Fraction, (low, p, high))), Fraction(void)), Fraction(void)))
         if any(v != views[0] for v in views[1:]):
             return Answer(None, "conflict", found.evidence_id, found.available_at_ns, tier, "teams_disagree", refs)
-        value = GameForecast(game.fixture_id, *views[0], made, max(r[2] for r in rows), *self.model, refs, found.available_at_ns, assumed)
+        value = GameForecast(game.fixture_id, *views[0], made, max(r[2] for r in rows), *self.model, tuple(sorted(sources)), found.available_at_ns, () if "" in proofs else tuple(sorted(proofs)))
         return Answer(value, None, found.evidence_id, found.available_at_ns, tier, age_from_ns=found.age_from_ns)
 
 
@@ -145,7 +160,7 @@ def _versions(groups: dict[tuple[str, int], list[tuple]]) -> Iterable[Fact]:
                     latest[row[0]] = seen, set()
                 latest[row[0]][1].add(row)
             state = tuple(sorted(r for _, kept in latest.values() for r in kept))
-            refs = sorted({e for r in state for e in r[3]})
+            refs = sorted({e for r in state for e in r[3:] if e})
             yield Fact((fixture,), (made, seen), (made, state), refs[0] if len(refs) == 1 else f"forecast:{digest(refs)}", seen, "V2", made)
 
 
@@ -163,7 +178,7 @@ def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evid
         return None
     bid, ask = (Fraction(x, ONE_E4) for x in top)
     teams = both_sides(game.home_team_id, game.away_team_id, WinProbability(bid, (bid + ask) / 2, ask), Fraction(0))
-    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, *BASELINES["market_mid"], evidence_ids)
+    return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, *BASELINES["market_mid"], tuple(dict.fromkeys(evidence_ids)))  # 两个报价常出自同一页
 
 
 @dataclass(frozen=True)

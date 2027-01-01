@@ -225,7 +225,7 @@ TIMES = {
     "生成晚一纳秒": ("external", _late("generated_at_ns", 1), 1),
     "生成晚于可用": ("external", lambda f, at: f.update(available_at_ns=f["generated_at_ns"] - 1), 1),
     "缺可用时刻": ("external", lambda f, at: f.update(available_at_ns=None), 1),
-    "冒充当场算出": ("external", lambda f, at: f.update(available_at_ns=None, model_id="market_mid", model_version="1"), 1),
+    "冒充当场算出": ("external", lambda f, at: f.update(available_at_ns=None, available_refs=[], exploratory=False, model_id="market_mid", model_version="1"), 1),
     "中价生成恰在此刻": ("market_mid", _late("generated_at_ns", 0), 0),
     "中价生成晚一纳秒": ("market_mid", _late("generated_at_ns", 1), 1),
 }
@@ -246,6 +246,51 @@ def test_命令_快照摘要一致但概率晚于决策时刻也拒绝_不写报
         c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
         out = tmp_path / f"r{n}.json"
         assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", source, "--out", str(out)]) == code and out.exists() == (not code)
+
+
+UNPROVEN = {  # 改法 → 不带预算时的返回码；带预算（含零）一律为 1
+    "删去探索字段并清空引用": (lambda f: (f.pop("exploratory"), f.update(evidence_ids=[], available_refs=[])), 1),
+    "删去探索字段": (lambda f: f.pop("exploratory"), 1),
+    "删去证明字段": (lambda f: f.pop("available_refs"), 1),
+    "证明为空却自称已证实": (lambda f: f.update(available_refs=[]), 1),
+    "有证明却标为探索": (lambda f: f.update(exploratory=True), 1),
+    "证明为空白": (lambda f: f.update(available_refs=[" "]), 1),
+    "证明不是列表": (lambda f: f.update(available_refs="receipt"), 1),
+    "以原始引用充当证明": (lambda f: f.update(available_refs=list(f["evidence_ids"])), 1),
+    "没有原始引用": (lambda f: f.update(evidence_ids=[]), 1),
+    "探索标记不是布尔值": (lambda f: f.update(exploratory=0), 1),
+    "多出字段": (lambda f: f.update(proven=True), 1),
+    "如实标为探索": (lambda f: f.update(available_refs=[], exploratory=True), 0),
+}
+
+
+@pytest.mark.parametrize("damage, free", UNPROVEN.values(), ids=UNPROVEN.keys())
+@pytest.mark.parametrize("which", [0, -1])
+def test_命令_快照里首次可用没有证明或标记不符_不得带预算(tmp_path, damage, free, which):
+    """只改一场，第一场或最后一场；命令行同时评估三种分配。"""
+    table, built, c = tmp_path / "p.csv", tmp_path / "s.json", tmp_path / "c.json"
+    table.write_text(rows())
+    assert main(["build", "--synthetic", "--forecasts", str(table), "--out", str(built)]) == 0
+    slate = json.loads(built.read_text())
+    games = [g for g in slate["games"] if "external" in g.get("forecasts", {})]
+    assert len(games) > 1 and all(g["forecasts"]["external"]["available_refs"] and g["forecasts"]["external"]["exploratory"] is False for g in games)
+    damage(games[which]["forecasts"]["external"])
+    slate["sha256"] = digest({k: v for k, v in slate.items() if k != "sha256"})
+    built.write_text(json.dumps(slate))
+    for n, (budget, code) in enumerate(((s.CONFIG.budget_e6, 1), (0, 1), (None, free))):
+        c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
+        out = tmp_path / f"r{n}.json"
+        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--out", str(out)]) == code and out.exists() == (not code)
+        assert code or json.loads(out.read_text())["exploratory"] is True
+
+
+def test_旧版快照分不清证明与引用_不再接受(tmp_path):
+    built = tmp_path / "s.json"
+    assert main(["build", "--synthetic", "--out", str(built)]) == 0
+    slate = json.loads(built.read_text()) | {"schema": "nba-slate/1"}
+    slate["sha256"] = digest({k: v for k, v in slate.items() if k != "sha256"})
+    with pytest.raises(ValueError, match="格式"):
+        candidates(slate, "market_mid")
 
 
 def test_并列比较列出各自的约束与机会(go):
@@ -313,7 +358,7 @@ def days_candidate(catalog, g, now):
     made = Game(event(*g), f"game-{g[0]}", f"team-{a}", f"team-{h}", f"{event(*g)}-{a}", f"{event(*g)}-{h}", 3, now + 12 * HOUR, now + 12 * HOUR, str(catalog.known_day(event(*g), now)), "REG", 0, RULE, ("p",))
     teams = both_sides(f"team-{a}", f"team-{h}", WinProbability(*map(Fraction, ("0.58", "0.60", "0.62"))), Fraction(0))
     legs = {f"team-{x}": (Leg(f"{event(*g)}-{x}", "yes", ((5000, 10**7),)),) for x in (a, h)}
-    return Candidate(made, GameForecast(made.fixture_id, teams, Fraction(0), T0, T0, "syn", "1", ("e",), T0), legs, Fraction("0.07"))
+    return Candidate(made, GameForecast(made.fixture_id, teams, Fraction(0), T0, T0, "syn", "1", ("e",), T0, ("r",)), legs, Fraction("0.07"))
 
 
 @pytest.mark.parametrize("now, other, bound, limit", [
