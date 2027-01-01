@@ -92,19 +92,47 @@ def test_missing_values_are_counted_and_not_compared(check):
 @pytest.mark.parametrize(("how", "elsewhere"), [({"drop": (2,)}, 1), ({"asked": LAST - 60}, 2)])
 def test_a_list_that_did_not_reach_the_end_or_began_too_early_proves_nothing(check, how, elsewhere):
     code, out, _ = check(market(1), live=[market(2)], **how)
-    assert (code, out["run"], out["contracts"], out["outside_run"]["contracts"]) == (3, None, 0, elsewhere)
+    assert (code, out["run"], out["contracts"], out["outside_run"]["missing"]) == (3, None, 0, elsewhere)
 
 
 def test_only_the_pages_of_the_chosen_complete_run_are_counted(check):
     """走完的那次在范围内没有合约，中断的另一次才有一份相符的：不能互相背书。"""
     code, out, _ = check(market(9), more=[{"rows": [market(1)], "run": "broken", "drop": (3,), "asked": FIRST + 95000}])
-    assert (code, out["run"]["run_id"], out["contracts"], out["outside_run"]["contracts"]) == (3, "r", 0, 1)
+    assert (code, out["run"]["run_id"], out["contracts"], out["outside_run"]["missing"]) == (3, "r", 0, 1)
 
 
 def test_the_latest_complete_run_is_chosen_and_an_earlier_one_must_add_nothing(check):
     later = {"rows": [market(1), market(2)], "run": "later", "asked": FIRST + 95000}
     code, out, _ = check(market(1), more=[later])
-    assert (code, out["run"]["run_id"], out["run"]["pages"], out["contracts"], out["outside_run"]["contracts"]) == (0, "later", 2, 2, 0)
+    assert (code, out["run"]["run_id"], out["run"]["pages"], out["contracts"], out["outside_run"]["missing"]) == (0, "later", 2, 2, 0)
+
+
+NEW = {"run": "s", "asked": FIRST + 80000}  # 早于所选采集的另一次
+
+
+@pytest.mark.parametrize(("rows", "found"), [
+    ([market(2, status="active", result="", settlement_ts=None)], {"observed": 1, "missing": 1}),  # 链外只见到、且未终态
+    ([market(2, status="determined")], {"observed": 1, "missing": 1}),
+    ([market(1, close_time=iso(FIRST + 99 * QUARTER))], {"observed": 1, "final": 1, "moved": 1, "changed": 1}),
+    ([market(1, close_time="x", status="active", result="")], {"observed": 1, "moved": 1}),
+    ([market(1, "100.01")], {"observed": 1, "final": 1, "changed": 1}),
+    ([market(1, event_ticker="OTHER-1")], {"unreadable": 1}),
+])  # fmt: skip
+def test_what_other_pages_saw_must_agree_with_the_chosen_run(check, rows, found):
+    code, out, _ = check(market(1), more=[{"rows": rows, **NEW}])
+    assert (code, out["run"]["run_id"], out["contracts"]) == (3, "r", 1)
+    assert {k: v for k, v in out["outside_run"].items() if v} == found
+
+
+def test_a_contract_the_chosen_run_moved_out_of_range_is_not_hidden_by_its_name(check):
+    code, out, _ = check(market(1), market(2, close_time=iso(FIRST + 99 * QUARTER)), more=[{"rows": [market(2)], **NEW}])
+    assert code == 3 and out["contracts"] == 1 and out["outside_run"]["moved"] == 1 and out["outside_run"]["missing"] == 0
+
+
+def test_ordinary_progress_and_repeated_pages_are_not_disagreements(check):
+    early = {"rows": [market(1, "", result="", status="active", settlement_ts=None), market(9)], **NEW}
+    code, out, _ = check(market(1), market(2), more=[early, {"rows": [market(1), market(2)], "run": "again", "asked": FIRST + 85000}])
+    assert code == 0 and out["outside_run"] == {"observed": 2, "final": 2, "missing": 0, "moved": 0, "changed": 0, "unreadable": 0}
 
 
 @pytest.mark.parametrize("row", [market(1, ""), market(1, result="void")])
