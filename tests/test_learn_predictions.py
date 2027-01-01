@@ -53,7 +53,7 @@ def made(n=2, p=0.7, model=None, **kw):
 
 
 def checked(given, samples, **kw):
-    base = dict(output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples], requests=[ask(s) for s in samples], features=TABLE)
+    base = dict(output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples], requests=[ask(s) for s in samples], features=TABLE, model=artifact())
     return check(given, samples, **base | kw)
 
 
@@ -292,7 +292,7 @@ def test_abstentions_keep_their_columns():
     none = replace(base, rows=[abstain(r, "late") for r in base.rows])
     x = stacked(samples, splits, none, base)
     assert x.shape == (4, 4) and np.isnan(x[:, :2]).all() and not np.isnan(x[:, 2:]).any()
-    late = check(base.rows[:1], samples[:2], output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples[:2]], requests=[ask(s) for s in samples[:2]], features=TABLE)
+    late = check(base.rows[:1], samples[:2], output="settlement", outcomes=outcomes, now_ns=NOW, universe=[listed(s) for s in samples[:2]], requests=[ask(s) for s in samples[:2]], features=TABLE, model=base.artifacts[0])
     assert np.isnan(stacked(samples, splits, replace(base, rows=[*late, *base.rows[2:]]))[1]).all()  # 外部漏答，由入库补成弃权
 
 
@@ -342,7 +342,7 @@ def test_external_models_need_a_training_record_unless_exploratory():
     bare = replace(base, artifacts=None)
     with pytest.raises(ValueError, match="训练登记"):
         stacked(samples, splits, bare)
-    record = {k: Trained(a.model_id, a.version, a.fold, a.cutoff_ns, a.scope_sha256, a.snapshot_id) for k, a in base.artifacts.items()}
+    record = {k: Trained(a.model_id, a.version, a.fold, a.cutoff_ns, a.scope_sha256, a.snapshot_id, exploratory=False, basis="按发出的训练数据登记") for k, a in base.artifacts.items()}
     assert stacked(samples, splits, replace(base, artifacts=record)).shape == (4, 2)
     leaked = Scope(1, CUT + 1, splits[1].scope.ids | splits[1].held)  # 行内声明全对，训练时却混入了第 1 折的测试样本
     with pytest.raises(ValueError, match="训练名单"):
@@ -350,6 +350,56 @@ def test_external_models_need_a_training_record_unless_exploratory():
     loose = [replace(s, exploratory=True) for s in samples]
     given = [replace(r, exploratory=True, request_digest=ask(s).digest()) for s, r in zip(loose, base.rows, strict=True)]
     assert stacked(loose, splits, replace(bare, rows=given, requests=[ask(s) for s in loose])).shape == (4, 2)
+
+
+def test_base_models_must_predict_the_same_event_of_a_sample():
+    """两个基模型各给一个事件，各自都合法，横拼到一行却是两回事。"""
+    s = piece(0, terms=(*terms(0), MarketTerms("N0", "d", "greater", "1", None, "usd", T0 + 200 * H, "terms:1", "V1", T0 - S)))
+    row = UniverseRow(s.sample, "KX", ("E0", "F0"), ("M0", "N0"), s.group_id, ("index",), ticker_events=("E0", "F0"))
+    split = Split(Scope(0, T0, frozenset(["old"])), frozenset([s.sample.sample_id]), {s.sample.sample_id: s.group_id, "old": "g"})
+
+    def base(event, names=None, absent=False):
+        q = s.request(row, TABLE, names, event_ticker=event)
+        a = artifact(output="final", states=(), unit="usd", scope_sha256=split.scope.digest())
+        given = rows([s], a, None, [q], np.array([70.0]), now_ns=NOW, mode="out_of_fold")
+        return Base([abstain(r, "late") for r in given] if absent else given, [q], "final", ("value",), None, {0: a}, unit="usd")
+
+    joined = lambda *bases: stack(bases, [s], universe=[row], features=TABLE, splits=[split])  # noqa: E731
+    for other in (base("F0"), base("F0", absent=True)):
+        for pair in ((base("E0"), other), (other, base("E0"))):
+            with pytest.raises(ValueError, match="同一事件"):
+                joined(*pair)
+    narrow = base("E0", ["gap"])  # 同一事件、不同特征子集，请求摘要不同也可以横拼
+    assert narrow.requests[0].digest() != base("E0").requests[0].digest() and joined(base("E0"), narrow).tolist() == [[70.0, 70.0]]
+
+
+def test_exploratory_or_unknown_training_cannot_serve_formal_samples():
+    """绕开 rows，直接提交宣称正式的行。"""
+    samples, splits, base = oof()
+    marked = {k: replace(a, exploratory=True) for k, a in base.artifacts.items()}
+    given = [replace(r, model_version=marked[r.fold].version) for r in base.rows]
+    record = {k: Trained(a.model_id, a.version, a.fold, a.cutoff_ns, a.scope_sha256, a.snapshot_id) for k, a in marked.items()}  # 用途未登记
+    for models in (marked, record, {k: replace(a, exploratory=True, basis="含推定时刻的数据") for k, a in record.items()}):
+        with pytest.raises(ValueError, match="探索"):
+            stacked(samples, splits, replace(base, rows=given, artifacts=models))
+        with pytest.raises(ValueError, match="探索"):
+            checked(given[:2], samples[:2], model=models[0])
+    with pytest.raises(ValueError, match="登记"):
+        checked(given[:2], samples[:2], model=None)
+    with pytest.raises(ValueError, match="依据"):
+        replace(record[0], exploratory=False)
+    loose = [replace(s, exploratory=True) for s in samples]
+    given = [replace(r, exploratory=True, request_digest=ask(s).digest()) for s, r in zip(loose, given, strict=True)]
+    for models in (marked, record):
+        assert stacked(loose, splits, replace(base, rows=given, requests=[ask(s) for s in loose], artifacts=models)).shape == (4, 2)
+        assert checked(given[:2], loose[:2], model=models[0]) == given[:2]
+
+
+def test_import_checks_the_registered_model():
+    samples, given = made()
+    for change in ({"model_id": "other"}, {"seed": 8}, {"cutoff_ns": T0 - 1}):
+        with pytest.raises(ValueError, match="登记"):
+            checked(given, samples, model=artifact(**change))
 
 
 def test_mixed_events_of_one_sample_are_named_as_such():

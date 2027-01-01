@@ -29,6 +29,19 @@ class Scope:
         return digest([self.fold, self.cutoff_ns, sorted(self.ids)])
 
 
+def for_training(access) -> None:
+    """训练只收以训练用途打开的数据。仅准许本地研究的来源，以训练用途打开时由数据入口拒绝。"""
+    if (use := getattr(access, "use", None)) != "training":
+        raise PermissionError(f"训练须以训练用途打开数据集（use=\"training\"），现为 {use}")
+
+
+def still_allowed(access) -> None:
+    """缓冲里的样本交出之前再核对一次现行许可。没有许可登记的内存数据不核对。"""
+    if ask := getattr(access, "allowed", None):
+        if gone := {x.name for x in (*access.features.features, *access.features.sequences)} - ask():
+            raise PermissionError(f"来源现已不准许用于 {access.use}: {sorted(gone)}")
+
+
 @dataclass(frozen=True)
 class Split:
     """一轮冻结的切分：训练名单、留出的样本与各自的分组。二级模型据此核对折外预测。"""

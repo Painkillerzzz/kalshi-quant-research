@@ -11,7 +11,7 @@ import pyarrow.compute as pc
 from kqr.data.columnar import Batch, Series
 from kqr.learn.sequences import CODES, Collator, ModelBatch, SeriesPrep, Steps
 from kqr.learn.tabular import TabularBatch
-from kqr.learn.training import Scope
+from kqr.learn.training import Scope, for_training, still_allowed
 
 _EXACT = 2**53  # 更大的整数先转浮点会多舍入一次
 
@@ -86,10 +86,20 @@ def _picked(join: Collator, b: ModelBatch, rows: np.ndarray) -> ModelBatch:
     return ModelBatch(ids, groups, TabularBatch(ids, groups, s.decision_time_ns[rows], s.names, s.x[rows], s.reasons[rows]), series)
 
 
+def segment(batch_size: int, buffer: int) -> int:
+    """打乱时每段实际读入的样本数：不超过 buffer 的最大整批倍数。"""
+    if buffer < batch_size:
+        raise ValueError("buffer 须不小于每批的样本数")
+    return buffer // batch_size * batch_size
+
+
 def stream(
     access, join: Collator, *, sample_ids: Collection[str] | None = None, batch_size: int = 256, shard: tuple[int, int] = (0, 1), shuffle: tuple[int, Scope] | None = None, buffer: int = 4096,
 ) -> Iterator[ModelBatch]:  # fmt: skip
-    """同 sequences.stream，但直接给出批次。打乱以连续的 buffer 个样本为一段，段内随机，次序与逐个读取的不同。"""
+    """同 sequences.stream，但直接给出批次。打乱以连续的 segment(batch_size, buffer) 个样本为一段，段内随机、段间不混，次序与逐个读取的不同。
+
+    现行许可在读入每段之前与交出每个小批之前各核对一次。已交出的批次无法收回。
+    """
     version = access.features.feature_version
     if not shuffle:
         for b in access.batches(batch_size, sample_ids=sample_ids, shard=shard):
@@ -97,9 +107,11 @@ def stream(
         return
     if sample_ids is None or set(sample_ids) - shuffle[1].ids:
         raise ValueError("只有训练段内部可以打乱")
+    for_training(access)
     rng = np.random.default_rng([shuffle[0], *shard])
-    for b in access.batches(math.ceil(buffer / batch_size) * batch_size, sample_ids=sample_ids, shard=shard):
+    for b in access.batches(segment(batch_size, buffer), sample_ids=sample_ids, shard=shard):
         whole = collate(join, b, version)
         order = rng.permutation(len(whole.ids))
         for k in range(0, len(order), batch_size):
+            still_allowed(access)
             yield _picked(join, whole, order[k : k + batch_size])

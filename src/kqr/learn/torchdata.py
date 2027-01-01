@@ -11,7 +11,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from kqr.data.types import DataAccess
 from kqr.learn.sequences import Collator, ModelBatch, stream
-from kqr.learn.training import Scope, Targets
+from kqr.learn.training import Scope, Targets, for_training
 
 SERIES = ("x", "observed", "code", "length", "offset_ns", "age_ns")
 
@@ -29,7 +29,7 @@ def tensors(batch: ModelBatch, targets: Mapping[str, tuple[int | float, float]] 
 
 
 class SliceDataset(IterableDataset):
-    """不给 targets 即为推理，批次里没有目标。给出时只读有目标的训练样本。"""
+    """不给 targets 即为推理，批次里没有目标。给出时只读有目标的训练样本，access 须以训练用途打开。"""
 
     def __init__(
         self, access: DataAccess, collate: Collator, *, batch_size: int, sample_ids: Collection[str] | None = None, targets: Targets | None = None,
@@ -44,7 +44,18 @@ class SliceDataset(IterableDataset):
         """每轮换一种打乱次序，同一轮可重复。须在建立迭代器之前调用。"""
         self.epoch = epoch
 
+    def config(self) -> dict:
+        """决定批次内容与次序的全部设置，写进 Artifact.config。另受读取进程数影响，由调用方一并记录。"""
+        out = {"batch_size": self.batch_size, "columnar": self.columnar, "shuffle_seed": self.shuffle and self.shuffle[0], "buffer": self.buffer if self.shuffle else None, "shard": list(self.shard)}
+        if self.shuffle and self.columnar:
+            from kqr.learn.columns import segment
+
+            out["segment"] = segment(self.batch_size, self.buffer)
+        return out
+
     def __iter__(self) -> Iterator[dict]:
+        if self.targets is not None:
+            for_training(self.access)
         info = get_worker_info()
         k, n = (info.id, info.num_workers) if info else (0, 1)
         shuffle = self.shuffle and (self.shuffle[0] * 1_000_003 + self.epoch, self.shuffle[1])

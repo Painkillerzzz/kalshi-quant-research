@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.data.types import MISSING, DataAccess, FeatureSet, Sequence, Slice
 from kqr.learn.tabular import TabularBatch, TabularPrep
-from kqr.learn.training import Scope, plain
+from kqr.learn.training import Scope, for_training, still_allowed, plain
 
 CODES = ("padding", "observed", *MISSING)  # code 数组的取值
 
@@ -196,9 +196,11 @@ class Collator:
 def stream(
     access: DataAccess, *, sample_ids: Collection[str] | None = None, batch_size: int = 256, shard: tuple[int, int] = (0, 1), shuffle: tuple[int, Scope] | None = None, buffer: int = 4096,
 ) -> Iterator[list[Slice]]:  # fmt: skip
-    """流式成批。shuffle 为（种子, 训练段），在 buffer 个样本的缓冲内打乱，只许用于训练段。"""
+    """流式成批。shuffle 为（种子, 训练段），在 buffer 个样本的缓冲内打乱，只许用于训练段，且须以训练用途打开。每批交出前核对现行许可。"""
     if shuffle and (sample_ids is None or set(sample_ids) - shuffle[1].ids):
         raise ValueError("只有训练段内部可以打乱")
+    if shuffle:
+        for_training(access)
     rows = access.slices(sample_ids=sample_ids, shard=shard)
     if shuffle:
         rows = _shuffled(rows, np.random.default_rng([shuffle[0], *shard]), buffer)
@@ -206,9 +208,11 @@ def stream(
     for r in rows:
         batch.append(r)
         if len(batch) == batch_size:
+            still_allowed(access)
             yield batch
             batch = []
     if batch:
+        still_allowed(access)
         yield batch
 
 

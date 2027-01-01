@@ -1,5 +1,6 @@
 """按列成批读取与逐个切片得到逐位相同的批次。合成数据。"""
 
+from dataclasses import replace
 from functools import partial
 
 import pytest
@@ -13,9 +14,11 @@ if all(HAVE.values()):
     from torch.utils.data import DataLoader
 
     from kqr.data.store import Dataset, write
+    from kqr.data.manifest import License
     from kqr.data.synthetic import manifest, opener, world
+    from kqr.data.types import Value
     from kqr.data.view import build
-    from kqr.learn.columns import collate
+    from kqr.learn.columns import collate, stream
     from kqr.learn.sequences import Collator, SeriesPrep, Take
     from kqr.learn.tabular import TabularPrep
     from kqr.learn.torchdata import SliceDataset
@@ -98,3 +101,67 @@ def test_shuffling_by_column_keeps_every_row_intact(built):
     assert [i for b in loaded(ds, 0) for i in b["sample_id"]] != order
     with pytest.raises(ValueError, match="训练段"):
         loaded(SliceDataset(d, join, batch_size=3, shuffle=(1, scope), columnar=True), 0)
+
+
+def test_buffer_is_a_real_upper_bound(built):
+    """每段至多 buffer 个：7 与 3 取 6，不向上取成 9。"""
+    d, _, half, scope = built
+    join, order = next(joins(d, half, scope)), [s.sample.sample_id for s in half]
+    got = [i for b in stream(d, join, batch_size=3, sample_ids=scope.ids, shuffle=(1, scope), buffer=7) for i in b.ids]
+    assert all(set(got[k : k + 6]) == set(order[k : k + 6]) for k in range(0, len(order), 6))
+    ds = SliceDataset(d, join, batch_size=3, sample_ids=scope.ids, shuffle=(1, scope), buffer=7, columnar=True)
+    assert ds.config() == {"batch_size": 3, "columnar": True, "shuffle_seed": 1, "buffer": 7, "segment": 6, "shard": [0, 1]}
+    with pytest.raises(ValueError, match="buffer"):
+        next(stream(d, join, batch_size=8, sample_ids=scope.ids, shuffle=(1, scope), buffer=7))
+
+
+def test_shuffled_shards_cover_every_sample_once(built):
+    d, _, half, scope = built
+    join = next(joins(d, half, scope))
+    got = [[i for b in stream(d, join, batch_size=2, sample_ids=scope.ids, shard=(k, 3), shuffle=(1, scope), buffer=5) for i in b.ids] for k in range(3)]
+    assert sorted(i for part in got for i in part) == sorted(scope.ids)
+
+
+def opened(d, use, licenses):
+    return Dataset(d.root, use=use, licenses=licenses)
+
+
+@pytest.mark.parametrize("columnar", [False, True])
+def test_training_needs_a_training_licence_and_notices_withdrawal(built, columnar):
+    d, _, half, scope = built
+    join, names = next(joins(d, half, scope)), {s["name"] for s in d.manifest["manifest"]["sources"]}
+    full, local = License(*["allowed"] * 6, basis="测试"), License(local_use="allowed", basis="测试")
+    how = dict(batch_size=2, sample_ids=scope.ids, shuffle=(1, scope), columnar=columnar)
+    with pytest.raises(PermissionError, match="训练用途"):  # 仅准许本地研究，且如实以该用途打开
+        next(iter(SliceDataset(opened(d, "local_use", lambda: dict.fromkeys(names, local)), join, **how)))
+    for licence in (local, License()):
+        with pytest.raises(PermissionError, match="training"):
+            next(iter(SliceDataset(opened(d, "training", lambda x=licence: dict.fromkeys(names, x)), join, **how)))
+    now = dict.fromkeys(names, full)
+    batches = iter(SliceDataset(opened(d, "training", lambda: now), join, **how))
+    assert next(batches)["sample_id"]
+    now.update(dict.fromkeys(names, local))  # 撤回训练许可，同一段里还没交出的小批也不再给
+    with pytest.raises(PermissionError, match="training"):
+        next(batches)
+
+
+def test_large_integers_with_gaps_are_divided_once(tmp_path):
+    """超过 2^53 的定点数先转浮点会多舍入一次，含空值的列尤其容易被转成浮点。"""
+    big = next(n for n in range(2**53 + 1, 2**53 + 999, 2) if n / 100 != float(n) / 100)
+    w = world("btc15m")
+    m, name = manifest(w, "btc15m"), next(f.name for f in w.extractor.features.features if f.dtype == "fixed" and f.places == 2)
+
+    def changed():
+        for k, s in enumerate(build(w.universe, partial(opener, "btc15m", 6, 1), m.snapshot_id)):
+            stamp = next(v.stamp for v in s.values if v.stamp)
+            yield replace(s, values=tuple(v if v.name != name else Value(name, None, "not_yet_available") if k % 2 else Value(name, big, stamp=stamp) for v in s.values))
+
+    write(tmp_path / "d", m, w.extractor.features, w.universe, changed(), partition_ns=H)
+    d = Dataset(tmp_path / "d", use="training")
+    rows = list(d.slices())
+    scope = Scope(0, rows[-1].sample.decision_time_ns + 1, frozenset(s.sample.sample_id for s in rows))
+    join = Collator(TabularPrep.fit(d.features, rows, scope, style="tree"), SeriesPrep.fit(d.features, rows, scope))
+    (b,) = (collate(join, b, d.features.feature_version) for b in d.batches(1000))
+    same(b, join(rows))
+    got = b.static.x[:, b.static.names.index(name)]
+    assert set(got[~np.isnan(got)]) == {big / 100} and np.isnan(got).any()
