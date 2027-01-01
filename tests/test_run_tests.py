@@ -66,14 +66,20 @@ def test_many_cases_in_any_order_are_counted_and_the_one_unfinished_is_named():
     assert check(names, reports[:-1]) == ({"收集": 50_000, "执行": 49_999}, ["没有跑完 n0"])
 
 
-def test_files_expected_to_take_longest_go_first_and_unknown_ones_are_estimated_by_size():
-    order = load().longest_first
-    known = {"test_a.py": 1, "test_b.py": 30, "test_gone.py": 99}  # 已删除的文件不会因此出现
-    sizes = {"test_a.py": 100, "test_b.py": 1000, "test_new.py": 1500, "test_small.py": 10}
-    assert order(sizes, known) == ["test_b.py", "test_new.py", "test_a.py", "test_small.py"]  # 每字节 0.02 秒：新文件约 30 秒，与 b 相同则按名
-    assert order(dict(reversed(sizes.items())), known) == order(sizes, known)
-    assert order(sizes, {}) == ["test_new.py", "test_b.py", "test_a.py", "test_small.py"]  # 没有历史时退回按大小
-    assert order({}, known) == []
+def test_known_files_use_their_history_and_unknown_ones_are_estimated_by_size():
+    sizes = {"test_a.py": 100, "test_b.py": 1000, "test_new.py": 1500}
+    cost = load().estimator(sizes, {"test_a.py": 1, "test_b.py": 30, "test_gone.py": 99})
+    assert [cost(n) for n in sizes] == [1, 30, 30]  # 每字节 0.01 与 0.03 秒，中位数 0.02
+    bare = load().estimator(sizes, {})
+    assert sorted(sizes, key=bare) == ["test_a.py", "test_b.py", "test_new.py"]
+
+
+def test_every_file_goes_to_exactly_one_shard_and_the_split_is_repeatable():
+    cost = {"a": 9, "b": 5, "c": 4, "d": 3, "e": 0}
+    assign = load().assign
+    assert assign(list(cost), cost.get, 2) == [["a", "d"], ["b", "c", "e"]]
+    for n in (1, 2, 3, 7):
+        assert sorted(sum(assign(list(cost), cost.get, n), [])) == sorted(cost)
 
 
 @pytest.mark.parametrize("text", [None, "", "[]", "null", '{"test_a.py": "x", "test_b.py": null, "test_c.py": -1, "test_d.py": NaN}'])
@@ -88,3 +94,73 @@ def test_unusable_history_never_changes_what_runs(tmp_path, text):
         (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
     r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
     assert r.returncode == 0 and "2 个文件，收集 2 项，执行 2 项" in r.stdout, r.stdout + r.stderr
+
+
+# ---- 分片汇总 ----
+
+DONE = [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]
+
+
+def part(k, *names, **kw):
+    record = lambda n: {"recorded": True, "code": 0, "collected": [f"{n}::x"], "reports": [[f"{n}::x", *d] for d in DONE]}  # noqa: E731
+    return {"shard": k, "shards": 2, "digest": "v", "began_at": 0, "ended_at": 1, "files": {n: record(n) for n in names}} | kw
+
+
+def spoiled(k, name, **kw):
+    p = part(k, name)
+    p["files"][name] |= kw
+    return p
+
+
+def test_shards_that_cover_everything_once_pass():
+    assert load().merge(["a", "b", "c"], "v", 2, [part(2, "c"), part(1, "a", "b")]) == ({"收集": 3, "执行": 3}, [])
+
+
+@pytest.mark.parametrize(("parts", "why"), [
+    ([part(1, "a")], ["缺第 2 片", "没有跑 b"]),
+    ([], ["缺第 1 片", "缺第 2 片", "没有跑 a", "没有跑 b"]),
+    ([part(1, "a", "b"), part(1, "a", "b")], ["缺第 2 片", "第 1 片有 2 份", "跑了 2 次 a", "跑了 2 次 b"]),
+    ([part(1, "a"), part(2, "a", "b")], ["跑了 2 次 a"]),
+    ([part(1, "a"), part(2)], ["没有跑 b"]),
+    ([part(1, "a"), part(2, "b", "z")], ["不在清单里 z"]),
+    ([part(1, "a"), part(2, "b", digest="w")], ["第 2 片测的不是同一版本"]),
+    ([part(1, "a"), part(2, "b", shards=3)], ["第 2 片按 3 片划分，应为 2"]),
+    ([part(1, "a"), part(2, "b"), part(3)], ["第 3 片有 1 份"]),
+    ([part(1, "a"), spoiled(2, "b", code=1)], ["b 退出码 1"]),
+    ([part(1, "a"), spoiled(2, "b", recorded=False, collected=[], reports=[])], ["b 没有结束记录"]),
+    ([part(1, "a"), spoiled(2, "b", reports=[["b::x", "setup", "passed"]])], ["b 没有跑完 b::x"]),
+    ([part(1, "a"), spoiled(2, "b", reports=[["b::x", "setup", "passed"], ["b::x", "call", "failed"], ["b::x", "teardown", "passed"]])], ["b 失败 b::x"]),
+    ([part(1, "a"), spoiled(2, "b", reports=[["b::x", *d] for d in DONE] * 2)], ["b 没有跑完 b::x"]),
+    ([part(1, "a"), spoiled(2, "b", collected=[], reports=[])], ["b 没有用例"]),
+], ids=["missing", "none", "same_twice", "overlap", "gap", "stranger", "other_version", "other_split", "extra_shard", "nonzero", "no_record", "cut_short", "failed", "ran_twice", "no_cases"])  # fmt: skip
+def test_incomplete_or_inconsistent_shards_never_pass(parts, why):
+    assert load().merge(["a", "b"], "v", 2, parts)[1] == why
+
+
+def test_two_shards_run_apart_and_are_merged(tmp_path):
+    """各片分别运行再汇总；其后改动任一测试文件，旧记录即不再算数。"""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    shutil.copy(TOOL, tmp_path / "tools")
+    for n in "abc":
+        (tmp_path / f"tests/test_{n}.py").write_text(GOOD)
+
+    def go(*args):
+        r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), *args, "--out", str(tmp_path / "out")], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    code, text = go("2", "--shard", "1", "2")
+    assert code == 0 and "2 个文件，收集 2 项" in text, text
+    code, text = go("--merge", "2")
+    assert code == 1 and "缺第 2 片" in text, text
+    assert go("2", "--shard", "2", "2")[0] == 0
+    code, text = go("--merge", "2")
+    assert code == 0 and "3 个文件，收集 3 项，执行 3 项，跳过 0 项\n全部通过" in text, text
+    (tmp_path / "tests/test_a.py").write_text(GOOD + "\n")
+    code, text = go("--merge", "2")
+    assert code == 1 and "不是同一版本" in text, text
+
+
+@pytest.mark.parametrize("args", [["--shard", "1", "2"], ["--merge", "2"], ["--shard", "3", "2", "--out", "x"], ["--shard", "0", "2", "--out", "x"], ["--merge", "0", "--out", "x"]])
+def test_bad_shard_arguments_are_refused(args):
+    assert subprocess.run([sys.executable, str(TOOL), *args], capture_output=True).returncode == 2
