@@ -12,7 +12,7 @@ from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of, terms_from_version
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
-from test_fees import SCHEDULE, T0, H, Polls, fee_frame
+from test_fees import SCHEDULE, T0, H, Polls, S, fee_frame
 from test_ledger_fees import ODD_DECIMALS
 
 ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
@@ -137,12 +137,21 @@ def test_segments_after_a_stop_carry_the_page_that_ended_it():
     assert (s.evidence_id, s.available_at_ns) == (page, T0 + H + 10) and s.terms.effective_from_ns == T0 + H + 10
 
 
+def test_a_window_reaching_into_a_change_that_cannot_be_ordered_gives_no_rate():
+    p = Polls().quiet(H)
+    p.event(3 * H, asked=3 * H - 3 * S, fee_type_override="quadratic", fee_multiplier_override=3)
+    booked = terms(p, decided=T0 + 3 * H)
+    fee_frame(p, 3 * H + S, sent=3 * H - 2 * S)
+    assert terms(p, decided=END) == () and terms(p, decided=T0 + 3 * H) == booked and len(booked) == 2
+    assert len(terms(p, end=T0 + 3 * H, decided=END)) == 2  # 停用之前的窗口照常
+
+
 def test_a_segment_after_a_clearing_carries_the_clearing():
     p = Polls().quiet(H)
-    fee_frame(p, H + 1)
-    clearing = fee_frame(p, H + 10, kind=None, mult=None, seq=2)
+    fee_frame(p, H + S)
+    clearing = fee_frame(p, H + 2 * S, kind=None, mult=None, seq=2)
     (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)
-    assert (s.evidence_id, s.available_at_ns, s.terms.effective_from_ns) == (clearing, T0 + H + 10, T0 + H + 10)
+    assert (s.evidence_id, s.available_at_ns, s.terms.effective_from_ns) == (clearing, T0 + H + 2 * S, T0 + H + 2 * S)
 
 
 def test_each_segment_is_queried_exactly_once():

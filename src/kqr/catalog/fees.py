@@ -236,11 +236,23 @@ class FeeTable:
             return self._distrust(env, event, now, [last.statement.evidence_id, ref])
         if prior and new.after(prior) is None and prior.statement.fee != fee and now - prior.statement.known_at_ns <= CLOCK_GRACE_NS:
             return self._distrust(env, event, now, [prior.statement.evidence_id, ref])  # 刚到过一份先后不明的，可能比这份更晚
-        asked = self._asked.get(key)
-        if new.sent_ns is not None and asked is not None and new.sent_ns <= asked:  # 发出后才去取的事件页给出另一种内容
-            return self._distrust(env, event, now, [ref]) if asked - new.sent_ns <= CLOCK_GRACE_NS else None
-        if new.sent_ns is None and asked is not None and now - asked <= CLOCK_GRACE_NS:  # 没有写发出时刻，可能早于刚取的事件页
-            return self._distrust(env, event, now, [ref])
+        # 与已见的事件页、已到期的排期比先后。页面内容取自请求与收到之间，其间发出的推送分不清；排期在到期那一刻生效
+        bounds, page = [], self._paged.get((env, "event", event))
+        if page:
+            bounds.append((self._asked.get(key), *page))
+        bounds += [(s.since_ns, s.since_ns, s.evidence_id) for s in _at(known, now)[1] if s in self._scheduled((env, "event", event))]
+        unsure = []
+        for begun, ended, source in bounds:
+            if new.sent_ns is None:  # 没有写发出时刻，可能早于刚见的这份
+                clash = now - ended <= CLOCK_GRACE_NS
+            elif begun is not None and new.sent_ns < begun - CLOCK_GRACE_NS:
+                return  # 早已被它取代
+            else:
+                clash = new.sent_ns <= ended
+            if clash:
+                unsure.append(source)
+        if unsure:
+            return self._distrust(env, event, now, [*unsure, ref])
         if due := next((s for s in known if s.fee == fee and s.since_ns > now), None):  # 也可能只是预告已排期的变更，协议没有说明
             return self._distrust(env, event, now, [ref], (due.since_ns, fee))
         self._seen.setdefault((env, "event", event), []).append(new.statement)
@@ -317,6 +329,8 @@ class FeeTable:
             if halt is None and scope == "event" and (shown := [s.evidence_id for s in self._seen.get(key, ()) if s.since_ns in stale]):
                 self._distrust(env, ticker, now, [*shown, ref])  # 刚由推送或页面得知新值，随后请求的页却是之前的值：页面滞后，或又改了回去，分不清
             return  # 变更刚生效，页面仍是旧值，等下一轮
+        if asked is not None and (due := [s.evidence_id for s in self._scheduled(key) if asked <= s.since_ns <= now]):
+            return None if halt or scope != "event" else self._distrust(env, ticker, now, [*due, ref])  # 在途期间有排期到期，页面是其前还是其后分不清
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         if freed:
             self._halts[key][-1] = ended
@@ -325,6 +339,9 @@ class FeeTable:
     def _current(self, key: tuple) -> tuple[_Statement, ...]:
         rows = [*self._changes.get(key, {}).values(), *self._seen.get(key, [])]
         return tuple(sorted(rows, key=lambda s: (s.since_ns, s.known_at_ns, s.evidence_id, _null_first(s.fee))))
+
+    def _scheduled(self, key: tuple) -> list[_Statement]:
+        return list(self._changes.get(key, {}).values())
 
     def _record(self, env: str, scope: str, ticker: str, now: int) -> None:
         key = (env, scope, ticker)
@@ -349,11 +366,14 @@ class FeeTable:
         here = _resolve(series, event, trade_time_ns)
         if here is None:
             return Answer(reason="not_yet_available")
-        freed = [h.freed_by for h in event.halts if h.freed_by and h.to_ns <= trade_time_ns][-1:]  # 停用过的，此后的答案都以恢复它的页为前提
-        latest = max((*here.sources, *freed), key=lambda s: (s.known_at_ns, s.evidence_id))
+        # 停用过的，此后的答案都以恢复它的页为前提；又在停用中的，只凭使它停用的证据
+        freed = [] if any(h.covers(trade_time_ns) for h in event.halts) else [h.freed_by for h in event.halts if h.freed_by and h.to_ns <= trade_time_ns][-1:]
+        basis = (*here.sources, *freed)
+        latest = max(basis, key=lambda s: (s.known_at_ns, s.evidence_id))  # 最晚得知的一份为准，其余所依据的另列
+        related = tuple(sorted({s.evidence_id for s in basis} - {latest.evidence_id}))
         about = {"evidence_id": latest.evidence_id, "available_at_ns": latest.known_at_ns, "tier": "V1"}
         if here.fee is None:
-            return Answer(None, "conflict", related_evidence=tuple(sorted({s.evidence_id for s in here.sources} - {latest.evidence_id})), **about)
+            return Answer(None, "conflict", related_evidence=related, **about)
         kind, multiplier = here.fee
         if kind not in MAKER_MULTIPLIER:
             return Answer(None, "unsupported", detail=kind, **about)
@@ -375,8 +395,7 @@ class FeeTable:
         }  # fmt: skip
         version = FeeVersion(digest(content), **content, effective_from_ns=start, effective_to_ns=end, account_precision_e6=None,
                              status="scenario" if reasons else "verified", status_reason=",".join(reasons) or None)  # fmt: skip
-        others = {s.evidence_id for s in here.sources} - {latest.evidence_id}
-        return Answer(version, related_evidence=tuple(sorted(others)), **about)  # 最晚得知的一份为准，其余所依据的另列
+        return Answer(version, related_evidence=related, **about)
 
     def _known(self, env: str, scope: str, ticker: str, decided: int) -> _State:
         times, states = self._history.get((env, scope, ticker), ((), ()))
