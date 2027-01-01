@@ -27,12 +27,13 @@ JOINT_STRESS = "joint"
 LOWER_BOUND = "net_daily_mean_lower_e6"  # 日净收益均值的分块置信下界，已按尝试次数校正
 STRESS_LOSS = "worst_loss_e6"
 COVERAGE = "coverage"  # 双方都打分的市场决策数除以预测全集
+BOOK_COVERAGE = "book_coverage"  # 盘口有效的市场决策数除以目录当时未收盘的全部市场决策数
 # 指标的好坏方向：1 越大越好，-1 越小越好。晋级条件须朝好的方向，否决条件须朝坏的方向
 DIRECTIONS = {
     LOWER_BOUND: 1, STRESS_LOSS: -1,
     "net_total_e6": 1, "net_daily_mean_e6": 1, "worst_day_e6": 1, "max_drawdown_e6": -1,
     "fill_rate": 1, "return_on_occupied_capital": 1, "top_group_share": -1, "net_without_top_group_e6": 1,
-    "brier": -1, "log_loss": -1, COVERAGE: 1, "effective_blocks": 1,
+    "brier": -1, "log_loss": -1, COVERAGE: 1, BOOK_COVERAGE: 1, "effective_blocks": 1,
 }  # fmt: skip
 RELATIVE = ("brier_minus_", "log_loss_minus_")  # 后接基准名，越小越好
 PHASES = ("train", "validation", "test", "blind")
@@ -304,7 +305,8 @@ def evidence_names(experiment: Experiment, scenario: str) -> tuple[str, ...]:
         return ()
     run = "ledger_digest", "input_digest", "manifest_sha256", "trace_sha256"
     names = rivals(experiment, scenario)
-    return (*run, *(f"no_trade:{k}" for k in run), *(("forecast_universe", *(f"forecast:{n}" for n in ("model", *names))) if names else ()))
+    book = ("book_record", "book_roster") if any((c.metric, c.scenario) == (BOOK_COVERAGE, scenario) for c in experiment.criteria) else ()
+    return (*run, *book, *(f"no_trade:{k}" for k in run), *(("forecast_universe", *(f"forecast:{n}" for n in ("model", *names))) if names else ()))
 
 
 def rivals(experiment: Experiment, scenario: str) -> tuple[str, ...]:

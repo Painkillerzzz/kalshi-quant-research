@@ -1,0 +1,70 @@
+"""正式样本的收样：盘口须同源，并按事先登记的目标、龄期上限与共同分母计算覆盖率。
+
+目标市场取自时点目录，不由运行结果反推。分母为每个目标市场当时未收盘的各次决策，没有盘口的、定义不可用的都留在其中，
+是否足够由登记的 `book_coverage` 门槛判定。来源不符、策略出错、实际所用的龄期上限与登记不符的，整次作废。
+"""
+
+from bisect import bisect_right
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+
+from kqr.core.canonical import digest, is_sha256
+from kqr.core.strict import strict
+from kqr.replay.engine import ReplayResult
+from kqr.replay.provenance import Unverified, _intact, require_sample, valid_runs
+from kqr.research.universe import Roster
+
+
+@dataclass(frozen=True)
+@strict
+class SampleRule:
+    """在运行前写定，计入评估口径的摘要。"""
+
+    max_age_ns: int  # 策略查询盘口时允许的最大龄期，须与策略实际所用相同
+    joint: bool  # 策略须同时持有同一事件的多个市场：一次决策里任一腿无效，该事件的各腿都不算有效
+    evidence_sha256: str  # 盘口所出的原始输入，取自同一批原始段质量报告的同名字段
+
+    def __post_init__(self):
+        if self.max_age_ns <= 0:
+            raise ValueError("盘口的龄期上限须为正")
+        if not is_sha256(self.evidence_sha256):
+            raise ValueError("收样须登记原始输入的摘要")
+
+
+def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books_sha256: str) -> tuple[dict[str, int], dict[str, str]]:
+    """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。"""
+    if record is None:
+        raise Unverified("没有同源记录，不得收入正式样本")
+    total = _intact(result, record)
+    if total != len(decisions):
+        raise Unverified("同源记录的决策次数与登记的决策表不符")
+    if record["books_sha256"] != books_sha256:
+        raise Unverified("回放所用的标准层不是登记的那一份")
+    if type(record["max_age_ns"]) is not int or record["max_age_ns"] != rule.max_age_ns:
+        raise Unverified(f"同源记录的龄期上限 {record['max_age_ns']} 与登记的 {rule.max_age_ns} 不符")
+    if not any(known.due(s, t) for s, t in known.members):
+        raise Unverified("目录在整个时段里没有未收盘的市场，构不成样本")
+    targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None}
+    if absent := sorted(targets - record["coverage"].keys()):
+        raise Unverified(f"目标市场没有盘口窗口：{', '.join(absent[:5])}，共 {len(absent)} 个")  # 没有数据的市场也有空窗口，所以这是遗漏
+    runs = valid_runs(result, record, targets)
+    seen = {m for m, r in runs.items() if r}
+    require_sample(result, record, seen, evidence_sha256=rule.evidence_sha256)  # 从未有过可用盘口的不在其中：它们留在分母里，向它们发出请求则作废
+
+    def valid(m, i: int) -> bool:
+        k = bisect_right(r := runs.get(m.ticker, []), i, key=lambda x: x[0])
+        return m.reason is None and k > 0 and i < r[k - 1][1]
+
+    found = {"total": len(known.unseen), "valid": 0, "unusable": len(known.unseen), "missing_markets": len(targets - seen)}
+    for s, t in known.members:
+        i, events = decisions.index(t), defaultdict(list)
+        for m in known.due(s, t):
+            events[m.event_ticker].append((valid(m, i), m))
+        for legs in events.values():
+            good = sum(v for v, _ in legs)
+            found["total"] += len(legs)
+            found["valid"] += 0 if rule.joint and good < len(legs) else good
+            found["unusable"] += sum(m.reason is not None for _, m in legs)
+    members = [[s, t, [asdict(m) for m in known.members[s, t]]] for s, t in sorted(known.members)]
+    return found, {"book_record": record["record_sha256"], "book_roster": digest([members, known.unseen, known.listings])}
