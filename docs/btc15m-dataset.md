@@ -44,7 +44,7 @@ PYTHONPATH=src python -m kqr.samples.btc15m build --out /tmp/btc15m --days 14 [-
 PYTHONPATH=src python -m kqr.samples.btc15m compare --root /tmp/btc15m --out /tmp/btc15m-compare
 ```
 
-`PathSimulation` 为候选，对照 `MarketMid` 与 `RandomWalk`，参数固定，不在样本上挑选。切分、标签隔离、共同样本、按 UTC 日分块的区间与登记都由 `kqr.research.devset` 完成。训练段只用来定波动分界。`scorer/` 由评分端自留，含归档、登记库、逐样本的 `predictions.parquet` 与描述性的 `report.json`、执行后指标 `execution.json`；`fit/fold-N/` 是交给第 N 轮拟合方的样本，不含该轮答案。退出码 3 表示样本不足以给出区间。对照至少要 14 天；`build` 把合成参数写进 `synthetic.json`，`compare` 据此重建同一份盘口供回放。口径、试跑结果与上游对照见 [离线对照](../research/experiments/btc15m-offline.md)。
+`PathSimulation` 为候选，对照 `MarketMid` 与 `RandomWalk`，参数固定，不在样本上挑选。切分、标签隔离、共同样本、按 UTC 日分块的区间与登记都由 `kqr.research.devset` 完成。训练段只用来定波动分界。`scorer/` 由评分端自留，含归档、登记库、逐样本的 `predictions.parquet` 与描述性的 `report.json`、执行后指标 `execution.json` 与结算核对 `settlements.json`；`fit/fold-N/` 是交给第 N 轮拟合方的样本，不含该轮答案。退出码 3 表示样本不足以给出区间。对照至少要 14 天；`build` 把合成参数写进 `synthetic.json`，`compare` 据此重建同一份盘口供回放。口径、试跑结果与上游对照见 [离线对照](../research/experiments/btc15m-offline.md)。
 
 `--clean` 的合成路径没有任何异常，且本身就是随机游走，可核对校准。默认的合成样本含强制平局与提早收盘，价格会突然跳到门槛上，所以模型在那些合约上的损失偏高，这是夹具造成的。
 
