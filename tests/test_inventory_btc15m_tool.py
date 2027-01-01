@@ -49,7 +49,7 @@ class World:
     def __init__(self, root):
         self.root, self.env = root, "synthetic"
         self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
-        self.frames = []  # (收到时刻, 合约, 事件, 其他字段)，序号默认依次递增
+        self.frames = []  # (收到时刻, 合约, 事件, 其他字段)，序号默认依次递增；seq、conn、kind 属于帧而不是正文
         self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
         self.wrong = {}  # 源时刻 → 另一份不同的数值
         self.book_gap, self.book_late, self.one_sided = (), (), ()
@@ -66,8 +66,10 @@ class World:
             for at, path, *rows in self.pages:
                 page(at, path, {"markets": rows, "cursor": ""}, series_ticker="SYNBTC")
             for n, (at, ticker, event, kw) in enumerate(self.frames, 1):
-                msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": kw.get("seq", n), "sending_ts_ms": at * 1000, "msg": {"market_ticker": ticker, "event_type": event, **{k: v for k, v in kw.items() if k != "seq"}}}
-                s.append({"source": "kalshi_ws", "connection_instance_id": "c", "kind": "ws_frame", "received_at_ns": at * S, "raw": json.dumps(msg)})
+                msg = {"type": "market_lifecycle_v2", "sid": 1, "seq": kw.get("seq", n), "sending_ts_ms": at * 1000, "msg": {"market_ticker": ticker, "event_type": event, **{k: v for k, v in kw.items() if k not in ("seq", "conn", "kind")}}}
+                if kw.get("kind"):
+                    msg = {**msg, "type": kw["kind"], "msg": {"event_ticker": ticker}}
+                s.append({"source": "kalshi_ws", "connection_instance_id": kw.get("conn", "c"), "kind": "ws_frame", "received_at_ns": at * S, "raw": json.dumps(msg)})
         return d
 
     def books(self):
@@ -420,6 +422,95 @@ def test_a_frame_replaced_by_sealed_content_still_makes_the_open_market_a_confli
     world.frames = [(CLOSE + 50, MARKET, "determined", {"seq": 1, "result": "yes", "settlement_value": "1.0000"}), (CLOSE + 51, sealed["ticker"], "determined", {"seq": 1, "result": "scalar", "settlement_value": "0.1357"})]
     _, detail = take()
     assert slot(detail)["label"]["state"] == "conflict" and not [r for r in parsed["raws"] if sealed["ticker"] in r or "1357" in r]
+
+
+YES_FRAME = {"seq": 7, "result": "yes", "settlement_value": "1.0000"}
+ELSEWHERE = {"seq": 7, "result": "scalar", "settlement_value": "0.1357"}
+
+
+def whole(world, at=None):
+    """不裁剪，用全部记录直接建两张表的判断。"""
+    records = list(tool.SegmentReader(world.root / "records").records())
+    a = tool.ContractTable(records, tool.APPROVALS).contract_as_of("synthetic", MARKET, (at or CLOSE - 10) * S, max_age_ns=None)
+    rows, left = tool.label_rows(settlements.SettlementTable(records), records, "synthetic", [MARKET], regime="R", assumed_delay_ns=0)
+    return tool.standing(rows, left.get(MARKET)), None if a.ok else a.reason
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+@pytest.mark.parametrize("frames, state", [
+    ([ELSEWHERE], "conflict"),
+    ([{**ELSEWHERE, "conn": "other"}], "usable"),  # 不同连接的同一序号无关
+    ([{**ELSEWHERE, "seq": 8}], "usable"),
+])  # fmt: skip
+def test_a_frame_shared_with_another_series_is_judged_as_by_the_whole_record(world, take, parsed, ours_first, frames, state):
+    """另一系列的帧原文完全不含本系列。目录页先给出可信结果，矛盾随后到达。"""
+    pair = [(MARKET, YES_FRAME), *(("OTHER-1-A", f) for f in frames)]
+    world.frames = [(CLOSE + 100 + n, ticker, "determined", kw) for n, (ticker, kw) in enumerate(pair if ours_first else reversed(pair))]
+    summary, detail = take()
+    raws, parsed["raws"] = parsed["raws"], []
+    assert slot(detail)["label"]["state"] == state == whole(world)[0][0]
+    assert summary["samples"]["comparable"] == (7 if state == "usable" else 0) and not [r for r in raws if "OTHER" in r or "1357" in r]
+
+
+def test_a_newer_page_restores_a_market_after_a_shared_frame(world, take):
+    world.frames = [(CLOSE + 100, MARKET, "determined", YES_FRAME), (CLOSE + 101, "OTHER-1-A", "determined", ELSEWHERE)]
+    world.pages.append((CLOSE + 200, "/markets", settled_row(updated_time=iso(CLOSE + 190))))
+    assert slot(take()[1])["label"]["state"] == "usable" == whole(world)[0][0]
+
+
+def test_the_same_frame_delivered_twice_is_not_a_conflict(world, take):
+    world.frames = [(CLOSE + 100, MARKET, "determined", YES_FRAME)]
+    records = world.records
+
+    def twice():
+        d = records()
+        with SegmentStore(d, environment="synthetic") as s:
+            raw = next(r["raw"] for r in tool.SegmentReader(d).records() if r["kind"] == "ws_frame")
+            s.append({"source": "kalshi_ws", "connection_instance_id": "c", "kind": "ws_frame", "received_at_ns": (CLOSE + 150) * S, "raw": raw})
+        return d
+
+    world.records = twice
+    assert slot(take()[1])["label"]["state"] == "usable" == whole(world)[0][0]
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+@pytest.mark.parametrize("kind", [None, "event_lifecycle"])
+def test_a_shared_frame_also_stops_the_contract_definition(world, take, ours_first, kind):
+    """合约规则表按同一帧号判断矛盾，事件消息与市场消息共用序号。"""
+    pair = [(MARKET, "close_date_updated", {"seq": 7, "close_ts": CLOSE}), ("OTHER-1", "determined", {"seq": 7, "kind": kind})]
+    world.frames = [(OPEN + 400 + n, *x) for n, x in enumerate(pair if ours_first else reversed(pair))]
+    got = missing(take()[1])
+    assert got[600] == [] and got[300] == ["contract:conflict"] and whole(world)[1] == "conflict" and whole(world, CLOSE - 600)[1] is None
+
+
+@pytest.mark.parametrize("close", ["half", None, "x"])
+@pytest.mark.parametrize("newer_first", [True, False])
+def test_a_market_whose_quarter_cannot_be_told_is_not_parsed(world, take, parsed, monkeypatch, close, newer_first):
+    """旧页收盘恰在盲区起点，带结果的新页收盘多半秒、缺失或读不出。同一页里的正常邻居照常核对。"""
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    after = other(CLOSE + 1800)
+    late = iso(CLOSE)[:-1] + ".5Z" if close == "half" else close
+    newer = (CLOSE + 1000, "/markets", settled_row(**SECRET, close_time=late))
+    world.pages[1:] = [(CLOSE + 2000, "/markets", settled_row(updated_time=iso(CLOSE + 1990)), settled_row(**after))]
+    world.pages.insert(0 if newer_first else 2, newer if not newer_first else (OPEN - 1, *newer[1:]))
+    summary, detail = take(last=CLOSE + 1800)
+    assert slot(detail)["state"] == "ambiguous" and set(map(tuple, missing(detail).values())) == {("contract:ambiguous_listing",)}
+    assert slot(detail, CLOSE + 900)["state"] == ("ambiguous" if close == "half" else "unobserved") and slot(detail, CLOSE + 1800)["label"]["state"] == "usable"
+    assert set(parsed["pages"]) == {after["ticker"]} and not [r for r in parsed["raws"] if MARKET in r or "1357" in r]
+    assert summary["samples"]["planned"] == 28 and summary["slots"]["planned"] == 4
+
+
+def test_a_close_moved_into_the_sealed_range_by_a_frame_is_not_parsed(world, take, parsed, monkeypatch):
+    monkeypatch.setattr(tool, "SEALED", (CLOSE, CLOSE + 900))
+    world.frames = [(OPEN + 500, MARKET, "close_date_updated", {"close_ts": CLOSE + 1})]
+    _, detail = take()
+    assert slot(detail)["state"] == "ambiguous" and parsed["tables"] == 0
+
+
+def test_a_close_a_nanosecond_into_the_next_quarter_belongs_there(world, take):
+    world.pages = [(at, path, {**r, "close_time": iso(CLOSE)[:-1] + ".000000001Z"}) for at, path, r in world.pages]
+    _, detail = take()
+    assert slot(detail)["state"] == "unobserved" and slot(detail, CLOSE + 900)["state"] == "listed"
 
 
 def test_output_has_no_prices_index_values_or_results(take, world):

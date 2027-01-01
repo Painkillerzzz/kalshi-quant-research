@@ -14,7 +14,7 @@ comparable 指三个模型可以同样本比较，须同时满足（原因前缀
 - contract：决策时已能看到完整的合约定义与目标价，且规则映射已获批准。登记仍为 proposed，或规则、条款变了而登记里没有的，都是 needs_mapping。
 - book：回看 60 秒的每一秒，都在 30 秒内证明过连续、事后认证通过、买卖两侧都有报价。决策那一秒不合格就写它的原因，否则写最早不合格的一秒的；各原因的秒数在 causes。
 - index：最新可见的整秒不早于 5 秒前；从那一秒往前数 600 秒，没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
-- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的，结算时刻只在历史接口见到，没有当时的收到时刻；comparable_with_forward_label 是除去它们之后的可比数。盲测时段的市场在建结算表之前剔除，结果不被解析。
+- label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。判断与写标签库（kqr.data.settled）相同：前向记录与历史回补相左、各页对所属事件说法不一的，写明原因，不算可用。tier 为 V3 的，结算时刻只在历史接口见到，没有当时的收到时刻；comparable_with_forward_label 是除去它们之后的可比数。盲测时段的市场在建结算表之前剔除，结果不被解析。收盘在各页与改期帧里说法不一、或有一处读不出的，不能断定属于哪个刻钟，记为 ambiguous_listing，也不解析。
 登记中有 proposed 时，另给 exploratory_if_mapped：假设它们都获批准，还缺什么。只供提前发现问题，不进 comparable，也不能用来挑选正式样本。
 逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
 settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import sys
+from array import array
 from collections import Counter, defaultdict
 from dataclasses import replace
 from decimal import Decimal
@@ -58,6 +59,7 @@ INDEX_BACK, INDEX_AGE, VOLATILITY = 600, 5, (60, 600)
 BOOK_BACK, BOOK_AGE, SETTLE = 60, 30, 60
 SEALED = (utc_ns("2027-01-02T00:00:00Z") // NS, utc_ns("2027-01-09T00:00:00Z") // NS)  # 收盘在 (起, 止] 内的已登记盲测
 KINDS = ("contract", "book", "index", "label")
+LIFECYCLE, WIDTH = ("market_lifecycle_v2", "event_lifecycle"), 5
 
 
 def second(text) -> int | None:
@@ -72,13 +74,57 @@ def second(text) -> int | None:
 # ---- 读取 ----
 
 
+def quarter_of(text) -> int | None:
+    """收盘所在的刻钟，按完整精度取：恰在刻钟上的属该刻钟，晚一纳秒即属下一刻钟。读不出的为空。"""
+    try:
+        return -(-utc_ns(text) // (QUARTER * NS)) * QUARTER
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return None
+
+
 def relevant(rec: dict) -> bool:
-    """只留与本系列的定义和结算有关的记录，推送帧极多，不全部留在内存。"""
-    if rec["kind"] == "contract_terms":
-        return True
-    if rec["kind"] == "ws_frame":
-        return "_lifecycle" in rec["raw"] and f'"{SERIES}-' in rec["raw"]
-    return rec["kind"] == "rest_page" and SERIES in rec["raw"] and (rec["path"] in (*SIDES, "/events") or rec["path"] == f"/series/{SERIES}")
+    """与本系列的定义和结算有关的页面与条款。"""
+    return rec["kind"] == "contract_terms" or rec["kind"] == "rest_page" and SERIES in rec["raw"] and (rec["path"] in (*SIDES, "/events") or rec["path"] == f"/series/{SERIES}")
+
+
+class Frames:
+    """生命周期帧。推送跨全部市场，只有本系列的整条留下。
+
+    同一连接、同一订阅、同一序号给出过两份内容的，合约规则表与结算表都不采信，另一份可能属于别的系列。
+    因此其余各帧只记身份、时刻与原文摘要，每帧 40 字节；读完后仅把与本系列撞号的还原成没有合约与结果的空帧。
+    """
+
+    def __init__(self):
+        self.own, self._keys, self._others = [], set(), defaultdict(lambda: array("q"))
+
+    def add(self, rec: dict) -> None:
+        if "_lifecycle" not in rec["raw"]:
+            return
+        try:
+            message = loads(rec["raw"])
+            kind, sid, seq, sent = (message.get(k) for k in ("type", "sid", "seq", "sending_ts_ms"))
+        except (ValueError, AttributeError, RecursionError):
+            return
+        if kind not in LIFECYCLE:
+            return
+        body = message.get("msg")
+        name = body.get("market_ticker") or body.get("event_ticker") if isinstance(body, dict) else None
+        if isinstance(name, str) and name.partition("-")[0] == SERIES:
+            self.own.append(rec)
+            self._keys.add((rec["connection_instance_id"], str(sid), str(seq)))
+        elif type(seq) is int and abs(seq) < 2**63:  # 序号不是整数的帧不合协议，无从撞号
+            sent = sent if type(sent) is int and 0 <= sent < 2**53 else -1
+            self._others[rec["connection_instance_id"], str(sid), kind].extend((seq, sent, rec["received_at_ns"], rec["ingest_seq"], int(rec["raw_sha256"][:15], 16)))
+
+    def kept(self, environment: str) -> list[dict]:
+        out = list(self.own)
+        for (conn, sid, kind), rows in self._others.items():
+            for i in range(0, len(rows), WIDTH):
+                seq, sent, got, order, sha = rows[i : i + WIDTH]
+                if (conn, sid, str(seq)) in self._keys:
+                    raw = {"type": kind, "sid": int(sid) if sid.lstrip("-").isdecimal() else sid, "seq": seq, "sending_ts_ms": None if sent < 0 else sent, "msg": {"market_ticker": ""}}
+                    out.append({"environment": environment, "kind": "ws_frame", "source": "kalshi_ws", "connection_instance_id": conn, "received_at_ns": got, "ingest_seq": order, "raw_ref": f"elsewhere:{conn}:{order}", "raw_sha256": f"elsewhere:{sha:015x}", "raw": json.dumps(raw)})
+        return out
 
 
 def watched(reader: SegmentReader, seen: set[str]):
@@ -95,10 +141,19 @@ def version(reader: SegmentReader) -> dict:
     return {"segments": len(reader.segments), "sha256": hashlib.sha256("\n".join(sorted(reader.segments)).encode()).hexdigest(), "damaged_segments": len(reader.damaged_spans()), "unsealed": reader.unsealed}
 
 
-def listings(records) -> tuple[dict[int, set[str]], Counter]:
-    """{刻钟: 合约}。归属按收盘所在的刻钟，提早收盘的仍属原刻钟；同一合约前后所称的刻钟不同，各处都记。"""
-    out, skipped = defaultdict(set), Counter()
+def listings(records) -> tuple[dict[int, set[str]], dict[str, set[int | None]], Counter]:
+    """({刻钟: 合约}, {合约: 各处所称的刻钟}, 读不出的行数)。归属按收盘所在的刻钟，提早收盘的仍属原刻钟。
+
+    所称的刻钟取自各页与改期帧，读不出的记为空。不止一种说法，或有一处读不出，都不能断定它属于哪个刻钟。
+    """
+    out, claims, skipped = defaultdict(set), defaultdict(set), Counter()
     for rec in records:
+        if rec["kind"] == "ws_frame":
+            body = loads(rec["raw"])["msg"]
+            if body.get("event_type") == "close_date_updated" and body.get("market_ticker"):
+                at = body.get("close_ts")
+                claims[body["market_ticker"]].add(-(-at // QUARTER) * QUARTER if type(at) is int else None)
+            continue
         if rec["kind"] != "rest_page" or rec["path"] not in SIDES:
             continue
         try:
@@ -107,13 +162,15 @@ def listings(records) -> tuple[dict[int, set[str]], Counter]:
             skipped["unreadable_page"] += 1
             continue
         for row in rows:
-            if str(row.get("event_ticker")).partition("-")[0] != SERIES:
+            ours = str(row.get("event_ticker")).partition("-")[0] == SERIES
+            if not ours and row["ticker"].partition("-")[0] != SERIES:
                 continue
-            if (closes := second(row.get("close_time"))) is None:
-                skipped["unreadable_close"] += 1
-            else:
-                out[-(-closes // QUARTER) * QUARTER].add(row["ticker"])
-    return out, skipped
+            closes = quarter_of(row.get("close_time"))
+            claims[row["ticker"]].add(closes)
+            skipped["unreadable_close"] += closes is None
+            if ours and closes is not None:
+                out[closes].add(row["ticker"])
+    return out, claims, +skipped
 
 
 class Index:
@@ -229,7 +286,7 @@ def contract_at(table: ContractTable, environment: str, ticker: str, t: int, clo
     if not a.ok:
         return a.reason
     d = a.value.definition
-    if not close - QUARTER < d.close_time_ns / NS <= close:
+    if not (close - QUARTER) * NS < d.close_time_ns <= close * NS:
         return "other_quarter"
     return "closed_early" if d.close_time_ns <= t * NS else "strike_pending" if d.strike_status != "known" or d.floor_strike is None else None
 
@@ -259,22 +316,28 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
     store = BookStore(books) if books else None
     seen = {store.environment} if store else set()
     versions = {"records": [version(r) for r in readers], "index_live": feed and version(feed), "index_history": past and version(past), "books": store and {"sha256": store.manifest["books_sha256"], "records_through_ns": store.manifest["records_through_ns"]}}
-    kept = [rec for r in readers for rec in watched(r, seen) if relevant(rec)]
+    kept, frames = [], Frames()
+    for rec in (rec for r in readers for rec in watched(r, seen)):
+        if rec["kind"] == "ws_frame":
+            frames.add(rec)
+        elif relevant(rec):
+            kept.append(rec)
     index = Index(watched(feed, seen), first - QUARTER - INDEX_BACK - INDEX_AGE, last) if feed else None
     if past:
         next(watched(past, seen), None)
     if not seen:
         raise ValueError("输入里没有记录")
     (environment,) = seen
+    kept += frames.kept(environment)
     mapping = [a for a in APPROVALS if (a.environment, a.series_ticker) == (environment, SERIES)]
     contracts = ContractTable(kept, mapping)
     supposed = ContractTable(kept, [replace(a, status="mapped") if a.status == "proposed" else a for a in mapping]) if any(a.status == "proposed" for a in mapping) else None
-    listed, skipped = listings(kept)
+    listed, claims, skipped = listings(kept)
     hours = backfilled(history) if past else None
     if past and version(SegmentReader(history)) != versions["index_history"]:
         raise ValueError("读取期间回补目录有变化")
     quiet, slots, closes = paused(first, last), [], range(first + QUARTER, last + 1, QUARTER)
-    only = {q: names[0] for q in closes if len(names := sorted(listed.get(q, ()))) == 1 and not any(names[0] in others for other, others in listed.items() if other != q)}
+    only = {q: names[0] for q in closes if len(names := sorted(listed.get(q, ()))) == 1 and claims[names[0]] == {q}}
     # 与写标签库用同一套判断。制度标识与假定延迟不影响现状，这里不写库，也不带出结果。盲区与归属不明的市场先剔除，再建结算表。
     labels, unfit = {}, {}
     if asked := [t for q, t in only.items() if not SEALED[0] < q <= SEALED[1]]:
