@@ -23,6 +23,7 @@ from kqr.weather.sources import event_ticker
 S = 10**9
 H, MIN = 3600 * S, 60 * S
 ENV, FIRST, LAST = "synthetic", date(2030, 2, 24), date(2030, 3, 12)  # 3 月 10 日起夏令时
+DECISIONS = (-6, 6, 12, 15, 18)
 HOURS, FIELDS = list(range(49)), [("TMP", "2 m above ground")]
 TERMS_URL, TERMS = "https://assets.kalshi.com/contract_terms/SYNTHETIC.pdf", b"synthetic terms"
 # 站点 → (系列, 日报地点, 基准气温, 15° 网格上的格点序号)
@@ -36,6 +37,14 @@ CASES = {
     "proxy_differs": date(2030, 3, 9),  # 最终值比观测代理高两度，仅纽约
     "dst": date(2030, 3, 10),  # 夏令时开始，气候日与民用日不同
     "backfilled_run": date(2030, 3, 11),  # 只有历史回补的批次
+    "no_number": date(2030, 3, 9),  # 分桶结果正常，但最终值没有写数值，仅芝加哥
+}
+# 盘口的反例：(站点, 日期, 决策时刻) → 情形
+QUOTES = {
+    ("KMDW", date(2030, 3, 7), 12): "missing",  # 没有订阅
+    ("KNYC", date(2030, 3, 7), 15): "disconnected",  # 决策前已断线
+    ("KNYC", date(2030, 3, 11), 6): "late",  # 报价在决策之后才到
+    ("KNYC", date(2030, 3, 9), 6): "wide",  # 价差过大
 }
 
 
@@ -232,8 +241,51 @@ def _catalog(station: str) -> Iterator[tuple[int, dict]]:
             end_state = {"result": "yes" if yes else "no", "settlement_value_dollars": "1.0000" if yes else "0.0000", "expiration_value": str(value)}
             if station == "KNYC" and day == CASES["abnormal"]:
                 end_state = {"result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}
+            if station == "KMDW" and day == CASES["no_number"]:
+                end_state["expiration_value"] = ""
             rows.append({**m, "status": "finalized", "settlement_ts": _iso(paid - 5 * MIN), **end_state})
         yield paid, _page("/markets", {"markets": rows, "cursor": ""}, series_ticker=series)
+
+
+def _normal(x: float) -> float:
+    return 0.5 * math.erfc(-x / math.sqrt(2))
+
+
+def quotes(station: str, day: date, hour: int) -> dict[str, tuple[int, int]]:
+    """各桶的最优买卖价，单位美分；买价为 0 表示没有买盘，卖价为 100 表示没有卖盘。由终值加固定波动得出，只为走通流程，不代表真实市场。"""
+    start, _ = climate_day(STATIONS[station], day)
+    sd = 0.8 + 1.7 * (18 - hour) / 24
+    mean, out = final_f(station, day) + sd * 0.8 * _wave(day.toordinal() * 7 + hour, 5), {}
+    for m in markets(station, day, start):
+        floor, cap = m.get("floor_strike"), m.get("cap_strike")
+        low = -math.inf if floor is None else floor + (0.5 if m["strike_type"] == "greater" else -0.5)
+        high = math.inf if cap is None else cap + (-0.5 if m["strike_type"] == "less" else 0.5)
+        cents = round(100 * (_normal((high - mean) / sd) - _normal((low - mean) / sd)))
+        half = 15 if QUOTES.get((station, day, hour)) == "wide" else 1
+        out[m["ticker"]] = max(cents - half, 0), min(cents + half, 100)
+    return out
+
+
+def _books() -> Iterator[tuple[int, dict]]:
+    """每次决策前一分钟开一个订阅，给出六个桶的快照，决策后断开。"""
+    for station in PLACES:
+        for day in _days():
+            for hour in DECISIONS:
+                case, at = QUOTES.get((station, day, hour)), climate_day(STATIONS[station], day)[0] + hour * H
+                if case == "missing":
+                    continue
+                conn, book = f"{station}-{day}-{hour}", quotes(station, day, hour)
+                about = {"source": "kalshi_ws", "connection_instance_id": conn}
+                begin, end = at + (30 * S if case == "late" else -MIN), at + (-10 * S if case == "disconnected" else 2 * MIN)
+                yield begin, {**about, "kind": "ws_open", "subscription": {"market_tickers": list(book), "use_yes_price": True}, "subscription_id": f"synthetic-{station}-{day}", "book_command_id": 1}
+                frames = [{"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 1}}]
+                for n, (ticker, (bid, ask)) in enumerate(book.items(), 1):
+                    sides = {"yes_dollars_fp": [[f"{bid / 100:.4f}", "10.00"]] if bid else None, "no_dollars_fp": [[f"{ask / 100:.4f}", "10.00"]] if ask < 100 else None}
+                    frames.append({"type": "orderbook_snapshot", "sid": 1, "seq": n, "msg": {"market_ticker": ticker, "market_id": "", "clock": n, **{k: v for k, v in sides.items() if v}}})
+                for n, f in enumerate(frames, 1):
+                    raw = json.dumps(f)
+                    yield begin + n * S, {**about, "kind": "ws_frame", "raw": raw, "raw_sha256": sha256(raw)}
+                yield end, {**about, "kind": "ws_close", "reason": "synthetic"}
 
 
 def _write(root: Path, name: str, rows: list[tuple[int, dict]]) -> None:
@@ -248,10 +300,11 @@ def _write(root: Path, name: str, rows: list[tuple[int, dict]]) -> None:
 
 
 def write(root: Path) -> dict:
-    """写出 weather 与 catalog 两个采集目录，返回相应的研究配置。"""
+    """写出 weather、catalog 与 market 三个采集目录，返回相应的研究配置。"""
     root.mkdir(parents=True)
     _write(root / "weather", "weather", [*_batches(), *(r for s in PLACES for r in (*_observations(s), *_climate(s)))])
     _write(root / "catalog", "catalog", [r for s in PLACES for r in _catalog(s)])
+    _write(root / "market", "market", list(_books()))
     return config()
 
 
@@ -262,7 +315,7 @@ def config() -> dict:
         "first_day": FIRST.isoformat(),
         "last_day": LAST.isoformat(),
         "data_until": _iso(climate_day(STATIONS["KMDW"], LAST)[1] + 12 * H),
-        "decision_hours": [-6, 6, 12, 15, 18],
+        "decision_hours": list(DECISIONS),
         "capture": {"hours": HOURS, "fields": [list(f) for f in FIELDS], "stations": list(PLACES), "climate_locations": [p[1] for p in PLACES.values()], "observation_interval_s": 3600, "climate_interval_s": 43200},
         "forecast_version": "synthetic",
         "forecast_first_init": "2030-01-01T00:00:00Z",
@@ -276,3 +329,32 @@ def config() -> dict:
         "params": {"window_days": "60", "shrink": "5", "prior_sd_f": "3", "min_samples": "5", "regimes": "W3", "confidence": "0.9"},
         "assumed_delay_s": 21600,
     }
+
+
+def evaluation() -> dict:
+    """与合成数据相配的评估配置。实验内容只为走通流程，没有研究含义。"""
+    day = 24 * H
+    origin = climate_day(STATIONS["KNYC"], FIRST)[0] - 7 * H  # 每日 22:00 UTC，早于两站当天的首次决策
+    axes = {**config()["params"], "kind": "nowcast", "market_max_age_s": "300", "market_max_spread": "0.2000"}
+    return {
+        "schema_version": "weather-evaluation/1",
+        "params": axes,
+        "alpha": "0.05",
+        "experiment": {
+            "schema_version": "experiment/1", "kind": "forecast", "family_id": "SYN-WEATHER", "title": "合成示例：天气分桶概率",
+            "hypothesis": {
+                "edge_source": "合成示例，无研究含义", "counterparty": "合成示例", "valid_when": "合成示例", "invalid_when": "合成示例",
+                "predictions": [{"statement": "合成示例", "metric": "brier_minus_simple", "expected": "小于零"}],
+            },
+            "scope": {"environment": ENV, "series": [p[0] for p in PLACES.values()], "universe_rule": "登记时段内每个站日的每个决策时刻", "exclusions": ["历史回补批次"], "decision_interval_ns": 3 * H, "evidence_levels": ["A"], "exploratory": False},
+            "split": {
+                "start_ns": origin, "end_ns": origin + 17 * day, "train_ns": 8 * day, "validation_ns": day, "test_ns": 2 * day, "step_ns": 2 * day, "embargo_ns": day,
+                "expanding": True, "group_rule": "station_day", "blind_start_ns": origin + 18 * day, "blind_end_ns": origin + 30 * day,
+            },
+            "baselines": ["no_trade", "market_mid", "simple", "empirical"],
+            "grid": [{"name": k, "values": [v]} for k, v in axes.items()],
+            "criteria": [{"metric": "brier_minus_market_mid", "op": "ge", "threshold": "0", "effect": "reject", "scenario": "base"}],
+            "resampling": {"day_offset_ns": 0, "block_days": 1, "resamples": 2000, "seed": 7},
+            "costs": None, "power": None, "loss_budget_e6": None, "supersedes": None,
+        },
+    }  # fmt: skip

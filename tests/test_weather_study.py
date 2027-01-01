@@ -237,7 +237,7 @@ def lessons(s, src, after):
     """此后第几日首个决策拟合时，从该站日学到的各样本的决策时刻与市场数。"""
     start, _ = climate_day(STATIONS["KNYC"], GROWN)
     past = [x for x in dataset.collect(s, src) if x.layer == "forward" and x.place.station == "KNYC" and x.day == GROWN]
-    found = dataset._examples(s, src, past, start + after * 24 * H - 6 * H)
+    found, _ = dataset.teach(s, src, past, start + after * 24 * H - 6 * H)
     assert all(sorted(x.request.tickers) == sorted(y.ticker for y in x.labels) for x in found)
     return [((x.request.decision_time_ns - start) // H, len(x.labels)) for x in found]
 
@@ -379,7 +379,7 @@ def test_a_weather_part_is_refused_under_another_reading_scope(root, changes):
 # ---- 命令 ----
 
 
-@pytest.mark.parametrize("modules,parts", [("__main__", output.CODE), ("slices", output.SHARED)])
+@pytest.mark.parametrize("modules,parts", [("__main__", output.CODE), ("slices", output.SHARED), ("evaluate", output.EVALUATION)])
 def test_the_code_digest_covers_every_module_the_command_loads(modules, parts):
     code = f"import sys, kqr.weather.{modules}; print(*[m.__file__ for n, m in sys.modules.items() if n.startswith('kqr') and getattr(m, '__file__', None)], sep='\\n')"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}).stdout.split()
