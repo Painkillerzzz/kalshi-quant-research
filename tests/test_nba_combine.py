@@ -8,11 +8,12 @@ import pytest
 
 from kqr.core.canonical import utc_ns
 from kqr.core.visibility import Answer
-from kqr.ledger.book import Book
+from kqr.ledger.book import PRECISIONS_E6, Book
 from kqr.ledger.types import FeeTerms, Intent, MarketRef
 from kqr.nba.combine import Candidate, Config, Holding, Leg, Stake, hold_e6, plan, stress
 from kqr.nba.fixtures import EntryPolicy, Game, Quote
 from kqr.nba.forecasts import COLUMNS, ForecastTable, GameForecast, WinProbability, both_sides, market_mid, rating
+from kqr.nba.strategy import Execution
 from kqr.nba.synthetic import HOUR, MIN, RULE, T0, event, standard
 
 F = Fraction
@@ -163,12 +164,58 @@ def test_同一场不得出现两次():
         plan([SLATE[0], SLATE[0]], {}, [], CFG, **KW)
 
 
+@pytest.mark.parametrize("precision", PRECISIONS_E6)
 @pytest.mark.parametrize("side, limit, count, step", [("yes", 5300, 700, 100), ("no", 3100, 12_300, 100), ("yes", 100, 1, 1), ("no", 9900, 77, 1)])
-def test_占用与账本的预留一致(side, limit, count, step):
+def test_占用与账本的预留一致(side, limit, count, step, precision):
     ref = MarketRef("M", "E", "S", 3, step, "binary_1usd")
     fee = FeeTerms("v", "0.07", None, 0, None, "scenario")
     i = Intent("synthetic", "i", "s", ref, side, limit, count, "ioc", 1, 2, ("e",), None)
-    assert Book("synthetic", 100, False).quote(i, (fee,)) == hold_e6(RATE, side, limit, count, step, 100)
+    assert Book("synthetic", precision, False).quote(i, (fee,)) == hold_e6(RATE, side, limit, count, step, precision)
+
+
+@pytest.mark.parametrize("precision", PRECISIONS_E6)
+@pytest.mark.parametrize("step", [1, 100, 1000])
+@pytest.mark.parametrize("allocator", ["equal", "risk_limited"])
+def test_合法的精度与步长_各侧占用不超过现金目标与限额(precision, step, allocator):
+    """第一场只有 YES 可买，第二场买对手的 NO；现金从紧到宽。"""
+    no_side = (Leg(f"{event('CCCDDD')}-DDD", "no", ((5000, 10**7),)),)
+    slate, seen = [cand("AAABBB"), cand("CCCDDD", away_legs=no_side)], set()
+    for cash in (0, 700_000, 30_000_001, 10**12):
+        p = plan(slate, {}, [], replace(CFG, allocator=allocator), cash_e6={3: cash}, step_e2=step, precision_e6=precision)
+        assert all(o.hold_e6 == hold_e6(RATE, o.outcome_side, o.limit_yes_e4, o.count_e2, step, precision) > 0 and o.count_e2 % step == 0 for o in p.orders)
+        assert sum(o.hold_e6 for o in p.orders) <= cash and all(0 <= r.planned_e6 <= r.target_e6 for r in p.rows)
+        caps = {"total": CFG.total_cap_ppm} | ({"game": CFG.game_cap_ppm, "team": CFG.team_cap_ppm, "day": CFG.day_cap_ppm} if allocator == "risk_limited" else {})
+        assert all(v <= CFG.budget_e6 * cap // 10**6 for kind, cap in caps.items() for v in p.exposure[kind].values())
+        seen |= {o.outcome_side for o in p.orders}
+    assert seen == {"yes", "no"}
+
+
+BAD_UNITS = [{"precision_e6": x} for x in (-1_000_000, -100, 0, 1, 1000, 100.0, True, "100", None)] + [{"step_e2": x} for x in (0, -100, 1.0, True, "1", None)]
+BAD_CASH = [{"cash_e6": x} for x in ({3: -1}, {3: True}, {3: 1.5}, {3: "1"}, {3: None}, {"3": 1}, {True: 1}, {-1: 1}, [3])]
+
+
+@pytest.mark.parametrize("bad", BAD_UNITS + BAD_CASH, ids=str)
+@pytest.mark.parametrize("budget", [CFG.budget_e6, None])
+def test_精度步长现金不合法_规划入口拒绝(bad, budget):
+    with pytest.raises(ValueError, match="步长|精度|现金"):
+        plan(SLATE, {}, [], replace(CFG, budget_e6=budget), **KW | bad)
+    if "cash_e6" not in bad:
+        with pytest.raises(ValueError):
+            Execution(**{"step_e2": 100, "precision_e6": 100} | bad)
+        with pytest.raises(ValueError):
+            hold_e6(RATE, "yes", 5000, 100, **{"step_e2": 100, "precision_e6": 100} | bad)
+
+
+def test_档位费率与持仓成本不合法即拒绝():
+    for levels in (((5000, -1),), ((0, 1),), ((10_000, 1),), ((5000.0, 1),), ((5000, True),)):
+        with pytest.raises(ValueError, match="档位"):
+            Leg("M", "yes", levels)
+    with pytest.raises(ValueError, match="方向"):
+        Leg("M", "both")
+    with pytest.raises(ValueError, match="费率"):
+        replace(SLATE[0], taker_rate=F(-1))
+    with pytest.raises(ValueError, match="成本"):
+        Holding(event("AAABBB"), "team-AAA", ("team-AAA", "team-BBB"), "2030-01-04", 3, -1)
 
 
 # ---- 概率 ----
