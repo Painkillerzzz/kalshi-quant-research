@@ -12,7 +12,7 @@ from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of, terms_from_version
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
-from test_fees import SCHEDULE, T0, H, Polls
+from test_fees import SCHEDULE, T0, H, Polls, S, fee_frame
 from test_ledger_fees import ODD_DECIMALS
 
 ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
@@ -118,6 +118,87 @@ def test_doubtful_segment_says_why_and_unknown_window_gives_nothing():
     assert (s.terms.status, s.status_reason) == ("scenario", "series_not_confirmed")
     gone = Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H))
     assert fee_segments_as_of(FeeTable(gone.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
+
+
+def test_a_window_touching_a_stop_or_a_possible_announcement_gives_no_rate():
+    """停用的时段里没有费率，只在其外的窗口照常。"""
+    for bad in ({"seq": 0}, {"mult": 0.5}):  # 撞不了号的坏帧；与未到期排期相同的推送
+        p = Polls().quiet(H)
+        p.event_changes(H + 1, ("c", "SYN-E", "quadratic", 0.5, 3 * H))
+        fee_frame(p, 2 * H + 1, **bad)
+        assert terms(p, decided=END) == () and len(terms(p, start=T0 + H, end=T0 + 2 * H, decided=END)) == 1
+
+
+def test_segments_after_a_stop_carry_the_page_that_ended_it():
+    p = Polls().quiet(H)
+    fee_frame(p, H + 1, seq=0)
+    page = p.event(H + 10)
+    (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.evidence_id, s.available_at_ns) == (page, T0 + H + 10) and s.terms.effective_from_ns == T0 + H + 10
+
+
+def test_a_window_reaching_into_a_change_that_cannot_be_ordered_gives_no_rate():
+    p = Polls().quiet(H)
+    p.event(3 * H, asked=3 * H - 3 * S, fee_type_override="quadratic", fee_multiplier_override=3)
+    booked = terms(p, decided=T0 + 3 * H)
+    fee_frame(p, 3 * H + S, sent=3 * H - 2 * S)
+    assert terms(p, decided=END) == () and terms(p, decided=T0 + 3 * H) == booked and len(booked) == 2
+    assert len(terms(p, end=T0 + 3 * H, decided=END)) == 2  # 停用之前的窗口照常
+
+
+def test_a_window_opening_on_overlapping_pages_during_a_stop_gives_no_rate():
+    p, three, four = Polls().quiet(H), {"fee_type_override": "quadratic", "fee_multiplier_override": 3}, {"fee_type_override": "quadratic", "fee_multiplier_override": 4}
+    p.event(H + 3 * S, asked=H, **three)
+    fee_frame(p, H + 4 * S, sent=H + S)
+    p.event(H + 8 * S, asked=H + 3 * S + S // 2, **four)
+    p.event(H + 9 * S, asked=H + 5 * S, **three)
+    at = T0 + H + 9 * S
+    assert terms(p, start=at, end=at + H, decided=at) == ()
+    p.event(H + 20 * S, asked=H + 19 * S, **four)
+    assert terms(p, start=at, end=at + H, decided=END) == () and len(terms(p, start=T0 + H + 20 * S, end=END, decided=END)) == 1
+
+
+def test_a_notice_arriving_after_its_change_took_effect_leaves_no_rate_from_then_on():
+    """603 秒才收到的排期不改写 602 秒的决定，此后的窗口没有费率，恢复后回看仍没有。"""
+    p = Polls().quiet(H)
+    fee_frame(p, H + 602 * S, sent=H + 599 * S)
+    then, now = T0 + H + 602 * S, T0 + H + 603 * S
+    booked = terms(p, start=then, end=END, decided=then)
+    p.event_changes(H + 603 * S, ("c", "SYN-E", "quadratic", 3, H + 600 * S), asked=H + 598 * S)
+    assert terms(p, start=then, end=END, decided=then) == booked and len(booked) == 1
+    assert terms(p, start=now, end=END, decided=now) == ()
+    p.event(H + 900 * S, fee_type_override="quadratic", fee_multiplier_override=3)
+    assert terms(p, start=now, end=END, decided=END) == () and len(terms(p, start=T0 + H + 900 * S, end=END, decided=END)) == 1
+
+
+def test_a_late_series_notice_prices_the_window_as_if_it_had_come_in_time():
+    got = []
+    for notice in (H + 599 * S, H + 603 * S):
+        p, row = Polls().quiet(H), ("c", "quadratic", 3, H + 600 * S)
+        for at, call in sorted([(notice, lambda: p.series_changes(notice, row)), (H + 602 * S, lambda: p.page(H + 602 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 1}}, H + 601 * S))], key=lambda x: x[0]):
+            call()
+        now = T0 + H + 603 * S
+        (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", now, END, now, 100)
+        got.append(s.terms)
+        assert s.available_at_ns == T0 + notice
+    assert got[0] == got[1] and got[0].effective_from_ns == T0 + H + 600 * S
+
+
+def test_a_push_that_may_only_announce_a_later_noticed_change_gives_no_rate_until_it_is_due():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    p.event_changes(2 * H + S, ("c", "SYN-E", "quadratic", 2, 3 * H), asked=2 * H - S)
+    now = T0 + 2 * H + S
+    assert terms(p, start=now, end=T0 + 3 * H - 1, decided=now) == terms(p, start=now, end=END, decided=now) == ()
+    assert len(terms(p, decided=T0 + 2 * H)) == 1 and len(terms(p, start=T0 + 3 * H, end=END, decided=now)) == 1
+
+
+def test_a_segment_after_a_clearing_carries_the_clearing():
+    p = Polls().quiet(H)
+    fee_frame(p, H + S)
+    clearing = fee_frame(p, H + 2 * S, kind=None, mult=None, seq=2)
+    (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.evidence_id, s.available_at_ns, s.terms.effective_from_ns) == (clearing, T0 + H + 2 * S, T0 + H + 2 * S)
 
 
 def test_each_segment_is_queried_exactly_once():
