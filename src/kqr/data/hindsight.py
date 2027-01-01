@@ -50,7 +50,7 @@ def _check(row) -> None:
 class LabelRow(_Known):
     """一个市场在一次观测后的已知结算，主键为 (environment, ticker, revision, observation)。
 
-    结果或已有字段被更正、撤回，是新修订。结果不变、只补齐空着的字段，或把只到秒的结算时刻补足到同一秒之内，是同一修订的下一次观测。
+    结果或已有字段被更正、撤回，是新修订。结果不变、只补齐空着的字段，或把标明只到秒的结算时刻补足到同一秒之内，是同一修订的下一次观测。
     每行只写到那次观测为止已知的字段，可知时刻是那次观测的时刻，因此后补的字段不会提前，先知道的结果也不推迟。旧行全部保留。
     """
 
@@ -69,6 +69,7 @@ class LabelRow(_Known):
     assumed_at_ns: int | None = None  # 仅 V3
     reason: str | None = None  # 结果为空或异常支付的原因
     observation: int = 0  # 同一修订内按可知先后编号，同一时刻也以此为序
+    settled_at_coarse: bool = False  # 来源只给到秒，例如结算帧。由写入方按来源标明，不从数值推断；没有依据的按精确处理
 
     _fixed = ("event_ticker", "regime", "result", "yes_value_e4")
     _filled = ("final_value_raw", "settled_at_ns", "reason")
@@ -81,6 +82,8 @@ class LabelRow(_Known):
             raise ValueError("没有结果时须写明原因，且不得写支付")
         if self.result is not None and (self.result not in RESULTS or self.yes_value_e4 != {"yes": 10_000, "no": 0}.get(self.result, self.yes_value_e4) or not 0 <= self.yes_value_e4 <= 10_000):
             raise ValueError("结果与支付不符")
+        if self.settled_at_coarse and (self.settled_at_ns is None or self.settled_at_ns % NS):
+            raise ValueError("只到秒的结算时刻须为整秒")
 
     @property
     def key(self) -> tuple:
@@ -125,8 +128,12 @@ class TargetRow(_Known):
         return self.environment, self.entity, self.name, self.revision, self.observation
 
 
-def _agrees(name: str, was, now) -> bool:
-    return was == now or name == "settled_at_ns" and was % NS == 0 and was // NS == now // NS
+def _continues(name: str, a, b) -> bool:
+    """b 的字段与 a 相同，或补足了它的精度。精度不得倒退。"""
+    was, now = getattr(a, name), getattr(b, name)
+    if name == "settled_at_ns" and a.settled_at_coarse:
+        return now is not None and was // NS == now // NS
+    return was == now and not (name == "settled_at_ns" and b.settled_at_coarse)
 
 
 def _check_revision(rows: list) -> None:
@@ -138,12 +145,11 @@ def _check_revision(rows: list) -> None:
     for f in rows[0]._filled:
         for chain in (proven, unproven):
             for a, b in pairwise(chain):
-                was, now = getattr(a, f), getattr(b, f)
-                if was is not None and (now is None or not _agrees(f, was, now)):
+                if getattr(a, f) is not None and not _continues(f, a, b):
                     raise ValueError(f"同一修订内改写或清空了 {f}，须另立修订: {b.key}")
         # 各自连续之后，最后一次给出的即最精确的
-        p, u = (next((v for r in reversed(chain) if (v := getattr(r, f)) is not None), None) for chain in (proven, unproven))
-        if p is not None and u is not None and not (_agrees(f, p, u) or _agrees(f, u, p)):
+        p, u = (next((r for r in reversed(chain) if getattr(r, f) is not None), None) for chain in (proven, unproven))
+        if p and u and not (_continues(f, p, u) or _continues(f, u, p)):
             raise ValueError(f"同一修订内 {f} 相左，须另立修订: {rows[-1].key}")
     for chain in (proven, unproven):
         for a, b in pairwise(chain):

@@ -426,7 +426,7 @@ class Slice:
             raise ValueError("样本全集的这一行不是这份切片的")
         if event_ticker is None and len(row.event_tickers) != 1:
             raise ValueError("样本含多个事件，须点名其一")
-        event = event_ticker or row.event_tickers[0]
+        event = row.event_tickers[0] if event_ticker is None else event_ticker
         listed, terms = row.markets(event), {m.ticker: m for m in self.terms}
         if len(terms) != len(self.terms) or terms.keys() - set(row.tickers) or set(listed) - terms.keys():
             raise ValueError(f"条款未恰好覆盖 {event} 的全部市场")
