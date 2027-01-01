@@ -15,7 +15,7 @@ from kqr.models.btc15m.inputs import SECOND, IndexTick
 from kqr.models.btc15m.settlement import Convention, window_seconds
 from kqr.samples.btc15m import slices as x
 from kqr.samples.btc15m import synthetic
-from kqr.samples.btc15m.__main__ import main
+from kqr.samples.btc15m.__main__ import main, make
 from kqr.samples.btc15m.synthetic import SCENARIOS, world
 
 W = world()
@@ -401,11 +401,10 @@ def test_failed_build_publishes_nothing(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path, monkeypatch):
+def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path):
     """按决策时刻的 UTC 日分区。零点收盘的合约七行都在前一日，零点后开盘的都在当日，同一合约不跨分区。"""
     midnight = 1_800_057_600
-    monkeypatch.setattr(synthetic, "START_S", midnight - 900)
-    assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2", "--clean"]) == 0
+    make(tmp_path / "a", quarters=2, scenarios=("normal",), start_s=midnight - 900)
     d, day = Dataset(tmp_path / "a/dataset"), 86_400 * SECOND
     assert len(list((tmp_path / "a/dataset/features").iterdir())) == 2
     before, after = ([s.sample.entity[2] for s in d.slices(start_ns=a, end_ns=a + day)] for a in (midnight * SECOND - day, midnight * SECOND))
