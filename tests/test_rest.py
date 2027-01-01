@@ -123,6 +123,14 @@ def test_a4_retry_after():
     assert len(seen) == 1  # 不提前重试
 
 
+def test_失败时把服务端要求的等待时长交给调用方():
+    date = "Fri, 01 Jan 2027 00:05:00 GMT"  # 时钟为 00:00:00
+    for status, header, want in ((429, "300", 300), (429, date, 300), (503, "7", 7), (404, "9", 9), (429, "0", 0), (429, "-5", 0), (429, "inf", None), (429, "nan", None), (429, "x", None), (429, None, None)):
+        with http_server(lambda *a: (status, {"Retry-After": header} if header else {}, {})) as (port, _), pytest.raises(RequestFailed) as e:
+            client(port, max_attempts=1, clock=lambda: 1798761600 * 10**9).get("/markets")
+        assert (e.value.status, e.value.retry_after_s) == (status, want), header
+
+
 def test_client_errors_not_retried():
     with http_server(lambda *a: (400, {}, {})) as (port, seen), pytest.raises(RequestFailed):
         client(port).get("/markets")

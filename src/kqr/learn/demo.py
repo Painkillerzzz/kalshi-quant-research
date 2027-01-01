@@ -31,6 +31,8 @@ T0 = 20_000 * DAY
 class Memory:
     """内存中的 DataAccess，只供演示与测试。"""
 
+    use = "training"  # 合成数据
+
     features: FeatureSet
     rows: tuple[Slice, ...]
     snapshot_id: str = "synthetic"
@@ -240,8 +242,9 @@ def train(w: World, fold: Fold, path: str, *, seed: int, epochs: int = 3) -> Art
 
         series = SeriesPrep.fit(features, samples, scope)
         preps["series"] = series.to_json()
-        config |= {"epochs": epochs, "width": demo_net.WIDTH}
-        arrays = demo_net.fit(w.access, Collator(static, series), targets, scope, len(w.states), seed=seed, epochs=epochs)
+        join = Collator(static, series)
+        config |= {"epochs": epochs, "width": demo_net.WIDTH, "loader": demo_net.loader(w.access, join, targets, scope, seed=seed).config()}
+        arrays = demo_net.fit(w.access, join, targets, scope, len(w.states), seed=seed, epochs=epochs)
     return Artifact(
         model_id=f"demo-{path}", output="settlement", states=w.states, unit="", feature_version=features.feature_version, fold=scope.fold, cutoff_ns=scope.cutoff_ns, scope_sha256=scope.digest(),
         training_digest=targets.digest, training_samples=len(targets.ids), snapshot_id=w.access.snapshot_id, seed=seed, config=config, preps=preps, arrays=arrays, code="demo", environment=runtime(),
