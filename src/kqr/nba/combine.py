@@ -82,6 +82,9 @@ class Leg:
             raise ValueError(f"买入方向不合法: {self.outcome_side!r}")
         if any(type(x) is not int or x <= 0 for level in self.levels for x in level) or any(price >= 10_000 for price, _ in self.levels):
             raise ValueError(f"{self.ticker} 的档位不合法")
+        costs = [own_price_e4(self.outcome_side, price) for price, _ in self.levels]
+        if any(a >= b for a, b in zip(costs, costs[1:])):
+            raise ValueError(f"{self.ticker} 的档位须由优到劣且价格不重复")
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,31 @@ def unit_cost(rate: Fraction, outcome_side: str, yes_price_e4: int) -> Fraction:
     return Fraction(own_price_e4(outcome_side, yes_price_e4) * 100 + model_fee(rate, yes_price_e4, 100), PPM)
 
 
+def _check_sides(found: list[Candidate], holdings: list[Holding]) -> None:
+    """概率、球队、市场与方向须指同一场的同一侧：看好一队只能买它自己市场的 YES 或对手市场的 NO，各至多一次。可以缺买法，不可错买法。"""
+    used: list[str] = []
+    for c in found:
+        g, e = c.game, c.game.event_ticker
+        if len(set(g.teams)) != 2 or g.away_ticker == g.home_ticker:
+            raise ValueError(f"{e} 须为两支不同的球队、两个不同的市场")
+        if c.forecast.fixture_id != g.fixture_id or set(c.forecast.teams) != set(g.teams):
+            raise ValueError(f"{e} 的概率不属于这一场")
+        if set(c.legs) != set(g.teams):
+            raise ValueError(f"{e} 的买法须恰按两队列出")
+        for team, legs in c.legs.items():
+            other = next(t for t in g.teams if t != team)
+            sides = [(x.ticker, x.outcome_side) for x in legs]
+            if len(set(sides)) != len(sides) or not set(sides) <= {(g.ticker_of(team), "yes"), (g.ticker_of(other), "no")}:
+                raise ValueError(f"{e} 看好 {team} 的买法与支付不符或重复: {sides}")
+        used += [g.fixture_id, g.away_ticker, g.home_ticker]
+    if len(set(used)) != len(used):
+        raise ValueError("不同场次用了同一赛程或同一市场")
+    teams = {c.game.event_ticker: set(c.game.teams) for c in found}
+    for h in holdings:
+        if h.team_id not in h.teams or len(set(h.teams)) != 2 or set(h.teams) != teams.get(h.event_ticker, set(h.teams)):
+            raise ValueError(f"{h.event_ticker} 的持仓球队与场次不符")
+
+
 def _usable(c: Candidate, team: str, min_edge_e4: int) -> list[tuple[Fraction, Leg]]:
     """(该买法的最优含费成本, 只留仍有优势的各档)，由便宜到贵。异常结算的所得未知，按零计，所以直接用已扣除它的胜率下限。"""
     out, low = [], c.forecast.teams[team].low
@@ -205,6 +233,7 @@ def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings:
     names = [c.game.event_ticker for c in found]
     if len(set(names)) != len(names) or set(names) & set(excluded):
         raise ValueError("同一场比赛出现多次")
+    _check_sides(found, holdings)
     base = UNIT_E6 if config.budget_e6 is None else config.budget_e6
     held: dict[tuple[str, str], int] = {}
     sides: dict[str, set[str]] = {}

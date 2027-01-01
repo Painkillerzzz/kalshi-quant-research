@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from kqr.core.canonical import digest
 from kqr.ledger.types import Fill, Intent, MarketRef, OrderClosed
 from kqr.nba import scenario as s
 from kqr.nba.__main__ import main
@@ -170,6 +171,42 @@ def test_命令_探索概率只做归一化研究(tmp_path):
     for name in ALLOCATORS:
         with pytest.raises(ValueError, match="首次可用"):
             plan(found, excluded, (), replace(s.CONFIG, allocator=name), cash_e6={3: 10**9}, step_e2=100, precision_e6=100)
+
+
+def _swap(g):
+    a, b = g["game"]["away_team_id"], g["game"]["home_team_id"]
+    g["legs"][a], g["legs"][b] = g["legs"][b], g["legs"][a]
+
+
+def _repeat(g):
+    g["legs"][g["game"]["away_team_id"]] *= 2
+
+
+def _foreign(g):
+    for f in g["forecasts"].values():
+        f["fixture_id"] = "game-other"
+
+
+def _negative(g):
+    for f in g["forecasts"].values():
+        f["p_void"], f["teams"] = "-1/5", {t: ["29/50", "3/5", "31/50"] for t in f["teams"]}
+
+
+@pytest.mark.parametrize("damage", [None, _swap, _repeat, _foreign, _negative])
+def test_命令_快照摘要一致但买法或概率对不上也拒绝_不写报告(tmp_path, damage):
+    built, c = tmp_path / "s.json", tmp_path / "c.json"
+    assert main(["build", "--synthetic", "--out", str(built)]) == 0
+    slate = json.loads(built.read_text())
+    good = [g for g in slate["games"] if not g["reason"] and "market_mid" in g["forecasts"]]
+    if damage:
+        damage(good[-1])
+    slate["sha256"] = digest({k: v for k, v in slate.items() if k != "sha256"})
+    built.write_text(json.dumps(slate))
+    for n, budget in enumerate((s.CONFIG.budget_e6, None)):
+        c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(replace(s.CONFIG, budget_e6=budget))}))
+        out = tmp_path / f"r{n}.json"
+        assert main(["evaluate", "--slate", str(built), "--config", str(c), "--source", "market_mid", "--out", str(out)]) == (1 if damage else 0)
+        assert out.exists() == (not damage)
 
 
 def test_并列比较列出各自的约束与机会(go):
