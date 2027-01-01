@@ -7,7 +7,7 @@ import pytest
 
 from kqr.models.interface import Abstention, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
 from kqr.research.experiment import Resampling
-from kqr.research.forecast import compare, evaluate, score
+from kqr.research.forecast import CLIP, compare, evaluate, score, score_events
 
 H = 3_600 * 10**9
 D = 24 * H
@@ -163,3 +163,35 @@ def test_unproven_labels_or_inputs_cannot_enter_a_certified_comparison(kw):
 
 def test_unproven_label_counts_even_when_the_model_abstained():
     assert score([case(1, None, "yes", reason="stale", tier="V3")]).exploratory
+
+
+def buckets(probabilities, yes, *, gap=0.0, abnormal=0.0, results=None):
+    """三个温度桶与桶间空隙。`probabilities` 以正常结算为条件。"""
+    names = [f"B{i}" for i in range(3)]
+    markets = tuple(MarketTerms(n, "sha", "between", "1", "2", "degF", D, "def", "V1", -(10**18)) for n in names)
+    req = PredictionRequest("synthetic", "S", "E", markets, H, "f1", ())
+    ex = TrainingExample(req, tuple(Label(n, (results or {}).get(n, "yes" if n == yes else "no"), "e", "V1", 2 * D) for n in names), "station-day")
+    states = (*(State(n, p * (1 - abnormal), (n,)) for n, p in zip(names, probabilities)), State("gap", gap * (1 - abnormal)), State("x", abnormal, abnormal=True))
+    return ex, Prediction.answer(req, card=CARD, states=states, intervals={n: (0.0, 1.0) for n in names}, interval_level=None, evidence_ids=())
+
+
+def test_hand_computed_event_distribution_scores():
+    (r,) = score_events([buckets((0.2, 0.5, 0.2), "B1", gap=0.1, abnormal=0.5)])
+    assert r.log_loss == pytest.approx(-math.log(0.5)) and r.brier == pytest.approx(0.04 + 0.25 + 0.04 + 0.01)
+
+
+def test_falling_between_buckets_is_an_outcome_of_its_own():
+    (r,) = score_events([buckets((0.2, 0.5, 0.2), None, gap=0.1)])
+    assert r.log_loss == pytest.approx(-math.log(0.1))
+
+
+def test_an_outcome_the_model_never_listed_has_probability_zero():
+    (r,) = score_events([buckets((0.3, 0.3, 0.4), None, results={"B0": "yes", "B1": "yes"})])
+    assert r.assigned == 0 and r.log_loss == pytest.approx(-math.log(CLIP)) and r.brier == pytest.approx(0.09 + 0.09 + 0.16 + 1)
+
+
+def test_events_with_any_abnormal_settlement_or_abstention_are_not_scored():
+    ex, _ = buckets((0.3, 0.3, 0.4), "B0")
+    assert score_events([buckets((0.3, 0.3, 0.4), "B0", results={"B2": "scalar"})]) == () == score_events([(ex, Abstention.answer(ex.request, "stale"))])
+    with pytest.raises(ValueError, match="重复"):
+        score_events([buckets((0.3, 0.3, 0.4), "B0")] * 2)

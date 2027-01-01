@@ -11,7 +11,7 @@ from test_book import store  # noqa: F401 夹具
 from test_modules_demo import GRAPHS, demo
 from test_oms_ledger import CASH, Fixed
 from test_replay_account_chain import desk, end  # noqa: F401 夹具
-from test_replay_full_chain import ENV, MS, TICKER, BuyWhenDiscovered, Contracts, books, catalog, lifecycle, rules_from, settlement_events  # noqa: F401 夹具
+from test_replay_full_chain import ENV, MS, TICKER, BuyWhenDiscovered, books, catalog, lifecycle, rules_from, settlement_events  # noqa: F401 夹具
 
 from kqr.models.interface import Feature, MarketTerms, PredictionRequest
 from kqr.modules.adapters import StrategyModule
@@ -24,6 +24,7 @@ from kqr.replay.api import LatencyModel, TiePolicy
 from kqr.replay.baselines import NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.timeline import book_events
+from kqr.sim.contracts import VisibleContracts
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
@@ -58,7 +59,7 @@ def run(books, strategy, account, *, seen_ms=1500, latency=LATENCY, go=replay_gr
     events = [*book_events((ENV, TICKER), books.exchange_changes(TICKER, 0, 10_000 * MS)), *settlement_events(lifecycle(result))]
     cfg = ReplayConfig(ENV, 1000 * MS, 9000 * MS, 1000 * MS, latency, TiePolicy.ADVERSE_FIRST, 1, {}, {"book": "0" * 64, "contract": "1" * 64}, "test")
     venue = SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
-    r = go(cfg, events, {"book": books, "contract": Contracts(contracts)}, strategy, venue, account)
+    r = go(cfg, events, {"book": books, "contract": VisibleContracts(contracts)}, strategy, venue, account)
     account.ledger.audit()
     return r
 

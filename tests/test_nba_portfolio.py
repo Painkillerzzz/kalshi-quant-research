@@ -354,7 +354,7 @@ def test_同刻收到两种归属_从该时刻起拒绝(go, flip):
     data = with_clash("BBB", at, flip)
     assert data.catalog.owner_at(s.ticker("BBB"), at - 1).value == (A, "team-BBB") and data.catalog.owner_at(s.ticker("BBB"), at).reason == "conflict"
     run = go(data=data)
-    assert reasons(run, 0) == {A: "market_identity_conflict", C: None, E: None, event("GGGHHH"): "fixture_not_yet_available"} and gates(run) == []
+    assert reasons(run, 0) == {A: "market_identity_conflict", C: None, E: None, event("GGGHHH"): "market_identity_conflict"} and gates(run) == []
     first = Pages().series(T0)
     first.markets(T0, pair_markets("AAABBB")).markets(T0, [market("GGGHHH", "GGG") | {"ticker": s.ticker("BBB")}])
     assert NbaCatalog(first.rows[::flip], ENV, APPROVED).owner_at(s.ticker("BBB"), T0).reason == "conflict"  # 首次收到即矛盾，不取其一

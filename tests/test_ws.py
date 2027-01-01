@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import json
+import time
 import tracemalloc
 from http import HTTPStatus
 from pathlib import Path
@@ -706,3 +707,61 @@ def test_g1_41_lost_first_acknowledgement(tmp_path, capsys, reply, listed, recov
     if '"seq": 1, "id"' in json.dumps(reply(1)) and '"sid": 1' in json.dumps(reply(1)):
         return  # 这条回应自称占用盘口的 1 号序号，与快照冲突，盘口理应失效重取
     assert {s["cause"] for s in out} <= {None, "not_connected", "awaiting_snapshot", "connection_closed"} and any(s["state"] == "valid" for s in out)
+
+
+def test_trd_136_01_trades_on_both_sides_of_a_degraded_channel_are_never_joined(tmp_path):
+    """确认丢失而服务端已在推送：频道降级后以同一标识恢复，序号恰好相接。由采集器录到建表，证明不得跨过降级。"""
+    from kqr.book.build import write_books
+    from kqr.book.store import BookStore
+
+    now, tries = time.time_ns() // 10**6, []
+    trade = lambda seq, ago: json.dumps({"type": "trade", "sid": 7, "seq": seq, "msg": {  # noqa: E731
+        "trade_id": f"t{seq}", "market_ticker": M1, "yes_price_dollars": "0.4000", "count_fp": "1.00", "taker_outcome_side": "yes", "ts_ms": now - ago * 1000}})  # fmt: skip
+
+    async def go():
+        done = asyncio.Event()
+
+        async def handler(ws):
+            async for text in ws:
+                c = json.loads(text)
+                if c["cmd"] != "subscribe":
+                    continue
+                channel = c["params"]["channels"][0]
+                if channel != "trade":
+                    await ws.send(json.dumps({"id": c["id"], "type": "subscribed", "msg": {"channel": channel, "sid": 1 if channel == "orderbook_delta" else 9}}))
+                    if channel == "orderbook_delta":
+                        await ws.send(json.dumps(snapshot(1, M1)))
+                        await ws.send(json.dumps(snapshot(2, M2)))
+                    continue
+                tries.append(c["id"])
+                if len(tries) == 1:
+                    for seq, ago in ((1, 90), (2, 80), (3, 70)):
+                        await ws.send(trade(seq, ago))
+                elif len(tries) == 2:
+                    await ws.send(json.dumps({"id": c["id"], "type": "ok", "sid": 7}))
+                    for seq, ago in ((4, 60), (5, 50)):
+                        await ws.send(trade(seq, ago))
+                    done.set()
+
+        async with serve(handler, "127.0.0.1", 0) as srv:
+            s, r = recorder(tmp_path / "m", srv.sockets[0].getsockname()[1], ack_timeout_s=0.5, degraded_retry_s=0.02)
+            task = asyncio.ensure_future(r.run())
+            async with asyncio.timeout(8):
+                await done.wait()
+            await asyncio.sleep(0.15)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            s.close()
+
+    asyncio.run(go())
+    rows = list(SegmentReader(tmp_path / "m").records())
+    at = {json.loads(r["raw"])["seq"]: r["received_at_ns"] + 1000 for r in rows if r["kind"] == "ws_frame" and '"trade"' in r["raw"] and '"yes_price' in r["raw"]}
+    (down,), (up,) = ([r["received_at_ns"] for r in rows if r.get("event") == e] for e in ("channel_degraded", "channel_recovered"))
+    assert at[3] < down < up < at[4]
+    write_books(rows, tmp_path / "books")
+    books = BookStore(tmp_path / "books")
+    ask = lambda ns: books.trade_coverage_as_of(M1, ns)  # noqa: E731
+    ends = lambda a: tuple((x // 10**6 - now) // 1000 for x in (a.value.since_ns, a.value.proved_ns))  # noqa: E731
+    assert ends(ask(at[3])) == (-89, -71)  # 降级之前的答案不变
+    assert ask(down + 1000).detail == "channel_degraded" and not ask(at[4]).ok
+    assert ends(ask(at[5])) == (-59, -51)

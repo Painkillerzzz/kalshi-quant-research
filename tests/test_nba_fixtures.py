@@ -31,7 +31,7 @@ def test_三场都可入样且主客队与市场按标识相连():
     assert [(g.away_team_id, g.away_ticker[-3:], g.home_team_id, g.home_ticker[-3:]) for g in games] == [(f"team-{a}", a, f"team-{h}", h) for a, h in (("AAA", "BBB"), ("CCC", "DDD"), ("EEE", "FFF"))]
     assert {g.game_day for g in games} == {"2030-01-04"}  # 世界时已是次日，比赛日按东部日期
     assert games[0].start_ns == games[0].first_start_ns == START and games[0].revisions == 0
-    assert set(games[0].evidence_ids) == {"p:2", "p:3"}
+    assert set(games[0].evidence_ids) == {"p:0", "p:2", "p:3"}  # 系列、目录、赛程
     assert c.rejected == []
 
 
@@ -291,8 +291,9 @@ def test_坏页整页不用并留下原因():
     p.markets(T0 + 1, [*pair_markets("AAABBB"), {"ticker": "x"}]).page(T0 + 1, "/milestones", {"milestones": [{}]}, related_event_ticker=E).add(T0 + 1, path="/markets", params={"series_ticker": "KXNBAGAME"}, raw="{")
     c = p.catalog()
     assert [ref for ref, _ in c.rejected] == [r["raw_ref"] for r in p.rows[-3:]]
-    assert c.entry(E, T0, POLICY).game and c.entry(E, T0 + 1, POLICY).reason == "fixture_page_incomplete"  # 坏的那页可能带着新状态
-    assert reason(p.fixture(T0 + 2, "AAABBB"), T0 + 2) is None
+    assert c.entry(E, T0, POLICY).game and c.entry(E, T0 + 1, POLICY).reason == "listing_page_unreadable"
+    assert reason(p.markets(T0 + 2, pair_markets("AAABBB")), T0 + 2) == "fixture_page_incomplete"  # 坏的那页可能带着新状态
+    assert reason(p.fixture(T0 + 3, "AAABBB"), T0 + 3) is None
 
 
 CURSORS = {"空串": ({"cursor": ""}, "end"), "缺省": ({}, "missing"), "空值": ({"cursor": None}, "missing"), "非空": ({"cursor": "x"}, "more"), "整数零": ({"cursor": 0}, "invalid"), "布尔": ({"cursor": False}, "invalid")}
@@ -351,6 +352,77 @@ def test_市场先后归给不同球队或不同比赛即拒绝_缩写与标识�
         assert reason(p, T0, pair) is None and reason(p, T0 + 1, pair) == "market_identity_conflict"
 
 
+def no_size(rows, at):
+    """第 at 行少一个买量，归属照样读得出。"""
+    return [{k: v for k, v in m.items() if i != at or k != "yes_bid_size_fp"} for i, m in enumerate(rows)]
+
+
+MOVED = [{**m, "ticker": f"{E}-AAA"} if m["ticker"].endswith("CCC") else m for m in pair_markets("CCCDDD")]  # A 场的一个市场改写在另一场之下
+
+
+@pytest.mark.parametrize("flip", [1, -1], ids=["正序", "倒序"])
+@pytest.mark.parametrize("rows, bad", [
+    (swapped(), 0), (swapped(), 1), (swapped() + pair_markets("EEEFFF"), 3), (MOVED, 0), (MOVED, 1), (MOVED + pair_markets("EEEFFF"), 2),
+], ids=["两队同码_坏在首行", "两队同码_坏在次行", "两队同码_坏在同页另一场", "跨场改属_坏在冲突行", "跨场改属_坏在另一行", "跨场改属_坏在同页另一场"])  # fmt: skip
+def test_同页坏报价不掩盖归属冲突(rows, bad, flip):
+    p, before = standard(), standard().catalog()
+    p.markets(T0 + MIN, no_size(rows, bad)[::flip])
+    for at, good in ((T0 + MIN, ()), (T0 + 2 * MIN, [m for pair in ("AAABBB", "CCCDDD", "EEEFFF") for m in pair_markets(pair)])):  # 冲突页，随后重送正常页
+        if good:
+            p.markets(at, good)
+        c = p.catalog()
+        assert c.entry(E, T0 + MIN - 1, POLICY) == before.entry(E, T0 + MIN - 1, POLICY) and c.owner_at(f"{E}-AAA", T0 + MIN - 1).value == (E, "team-AAA")
+        e = c.entry(E, at, POLICY)
+        assert (e.game, e.reason, c.owner_at(f"{E}-AAA", at).reason) == (None, "market_identity_conflict", "conflict")
+        assert {"p:2", "p:6"} <= set(e.evidence_ids) and {ref for *_, ref in c.owners(f"{E}-AAA", at)} == {"p:2", "p:6"}  # 两份原页
+    assert reason(p, T0 + 2 * MIN, "EEEFFF") is None  # 与冲突无关的一场随正常页恢复
+
+
+@pytest.mark.parametrize("rows", [no_size(pair_markets("AAABBB"), 0), [{**m, "custom_strike": None, "yes_bid_dollars": "x"} for m in pair_markets("AAABBB")], [*pair_markets("AAABBB"), {"ticker": "x"}]])
+def test_单纯读不出报价不算归属冲突_坏页也不放行(rows):
+    p = standard().markets(T0 + MIN, rows)
+    c = p.catalog()
+    assert c.owner_at(f"{E}-AAA", T0 + MIN).value == (E, "team-AAA") and reason(p, T0 + MIN) == "listing_page_unreadable"
+    assert reason(p.markets(T0 + 2 * MIN, pair_markets("AAABBB")), T0 + 2 * MIN) is None
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", '{"markets": {}}', '{"markets": [1]}', '{"markets": [{"ticker": "x"}]}'])
+def test_认不出涉及哪些比赛的目录页_已见过的各场都暂停(raw):
+    p = standard().add(T0 + MIN, path="/markets", params={"series_ticker": "KXNBAGAME"}, raw=raw)
+    assert reason(p, T0 + MIN - 1) is None and {reason(p, T0 + MIN, x) for x in ("AAABBB", "CCCDDD", "EEEFFF")} == {"listing_page_unreadable"}
+    assert reason(p.markets(T0 + 2 * MIN, pair_markets("AAABBB")), T0 + 2 * MIN) is None and reason(p, T0 + 2 * MIN, "CCCDDD") == "listing_page_unreadable"
+
+
+def test_结算来源一变_旧目录的指纹立即不可用():
+    """只换来源名称，条款地址与文件不变。"""
+    old, at = pair_markets("AAABBB"), T0 + MIN
+    p = standard().series(at, sources=("Other League",))
+    c = p.catalog()
+    assert c.entry(E, at - 1, POLICY) == standard().catalog().entry(E, at - 1, POLICY) and c.entry(E, at - 1, POLICY).game
+    e = c.entry(E, at, POLICY)
+    assert e.reason == "settlement_source_changed" and "p:6" in e.evidence_ids  # 目录延迟
+    p.add(at + 1, "schedule_event", source="nba", job="nba:markets", event="failed", reason="超时")
+    assert reason(p, at + 1) == "settlement_source_changed"  # 目录失败
+    assert reason(p.markets(at + 2, old), at + 2) == "needs_mapping"  # 目录到了，新来源没有登记
+    p.series(at + 3)
+    assert reason(p, at + 3) == "settlement_source_changed"  # 来源恢复，目录仍是按另一来源算的
+    assert reason(p.markets(at + 4, old), at + 4) is None
+    assert reason(standard().series(at), at) is None  # 原来源、原文件重取
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", "{}", '{"series": {"ticker": "KXNBAGAME", "settlement_sources": [], "contract_terms_url": "u"}}', '{"series": {"ticker": "KXNBAGAME", "settlement_sources": [{}], "contract_terms_url": "u"}}'])
+def test_系列页读不出或过旧即无法核实来源(raw):
+    at = T0 + MIN
+    p = standard().add(at, path="/series/KXNBAGAME", params={}, raw=raw)
+    assert reason(p, at - 1) is None and reason(p, at) == "series_unreadable"
+    assert p.catalog().entry(E, at, POLICY).evidence_ids[-1] == "p:6" and p.catalog().rejected[-1][0] == "p:6"
+    assert reason(p.series(at + 1), at + 1) is None
+    q, late = standard(), T0 + POLICY.max_series_age_ns
+    for t in (late, late + 1):
+        q.markets(t, pair_markets("AAABBB")).fixture(t, "AAABBB")
+    assert reason(q, late) is None and reason(q, late + 1) == "series_stale"
+
+
 def test_条款文件换成不可用的之后不再沿用旧的():
     p = standard().add(T0 + 1, "contract_terms_rejected", url=URL, blob_sha256="1" * 64, reason="不是 PDF")
     assert reason(p, T0) is None and reason(p, T0 + 1) == "needs_mapping"
@@ -367,9 +439,21 @@ def test_收到先后与记录排列无关且环境不得混用():
         EntryPolicy(margin_ns=0)
 
 
+def test_复核工具单列前后不一的市场_结果由未出变为已出不算():
+    a, b = pair_markets("AAABBB")
+    settled = [a | {"result": "yes"}, b | {"result": "no"}]
+    for pages in ([[a, b], settled], [settled, [a, b]]):
+        events, conflicts = nba_rules.merge([{"markets": m} for m in pages])
+        assert conflicts == {} and [m["result"] for m in events[E]] == ["yes", "no"]
+    for change in ({"rules_secondary": "Changed."}, {"result": "no"}):
+        for pages in ([settled, [settled[0] | change, b]], [[settled[0] | change, b], settled]):
+            events, conflicts = nba_rules.merge([{"markets": m + pair_markets("CCCDDD")} for m in pages])
+            assert conflicts == {f"{E}-AAA": list(change)} and list(events) == [event("CCCDDD")]
+
+
 def test_复核工具按指纹归类并只列出去掉球队名与日期后的差异(tmp_path, capsys, monkeypatch):
     changed = [m | {"rules_secondary": "Synthetic void terms for the game.", "result": r} for m, r in zip(pair_markets("CCCDDD"), ("yes", "no"))]
-    found, texts = nba_rules.classify([{"markets": pair_markets("AAABBB") + changed}, {"markets": pair_markets("AAABBB")}], SOURCES)
+    found, texts = nba_rules.classify(nba_rules.merge([{"markets": pair_markets("AAABBB") + changed}, {"markets": pair_markets("AAABBB")}])[0], SOURCES)
     assert sorted((g["games"], g["results"].popitem()[0]) for g in found.values()) == [(1, "no/yes"), (1, "未结算/未结算")]
     old, new = prints("AAABBB").pop(), (texts.keys() - prints("AAABBB")).pop()
     monkeypatch.setattr(nba_rules, "APPROVALS", tuple(replace(APPROVED[0], fingerprint=f) for f in (old, new)))

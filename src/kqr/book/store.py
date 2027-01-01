@@ -6,15 +6,16 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import fields, replace
 from itertools import islice
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from kqr.book.rules import BUILDER_SHA256
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
-from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade
+from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade, TradeCoverage
 from kqr.core.bounds import Seen, bounds
 from kqr.core.canonical import ListDigest, digest
 from kqr.core.visibility import Answer, _instant
@@ -119,6 +120,11 @@ def crossed(book: Book) -> bool:
     return bool(book.bids and book.asks and book.bids[0][0] >= book.asks[0][0])
 
 
+def _disputed(rows: list[dict]) -> bool:
+    """同一编号内容不同。"""
+    return len({(r["market"], r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"]) for r in rows}) > 1
+
+
 def _window(start_ns: int, end_ns: int) -> None:
     _instant(start_ns, "窗口起点")
     _instant(end_ns, "窗口终点")
@@ -126,13 +132,15 @@ def _window(start_ns: int, end_ns: int) -> None:
 
 class BookStore:
     def __init__(self, root: Path):
-        """打开时核对清单与每个文件的摘要。"""
+        """打开时核对清单与每个文件的摘要，以及构建规则与当前代码一致。"""
         self.root = Path(root)
         try:
             self.manifest = json.loads((self.root / "manifest.json").read_text())
             stated = {k: v for k, v in self.manifest.items() if k != "books_sha256"}
             if self.manifest["schema_version"] != SCHEMA_VERSION or digest(stated) != self.manifest["books_sha256"]:
                 raise StoreInvalid(f"清单的版本或摘要不符。版本须为 {SCHEMA_VERSION}，旧版须由原始段重建")
+            if self.manifest.get("builder_sha256") != BUILDER_SHA256:  # 旧逻辑生成的库，版本与摘要都可以自洽
+                raise StoreInvalid("构建这份库的规则与当前代码不同，须由原始段重建")
             for name, sha in self.manifest["files"].items():
                 with open(self.root / name, "rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:
@@ -140,7 +148,7 @@ class BookStore:
         except (OSError, ValueError, KeyError) as e:
             raise StoreInvalid(f"标准层缺失或不可读：{type(e).__name__}: {e}") from None
         self.environment = self.manifest["environment"]
-        self._books, self._proofs, self._trades, self._spans, self._disputes = {}, {}, {}, {}, None
+        self._books, self._proofs, self._trades, self._spans, self._tapes, self._disputes = {}, {}, {}, {}, {}, None
 
     # ---- 查询 ----
 
@@ -161,6 +169,12 @@ class BookStore:
     def certified_as_of(self, market: str, at_ns: int) -> Answer:
         _instant(at_ns, "查询时刻")
         return self._answer(market, at_ns, None, True)
+
+    def lane_doubt(self, market: str, lane: str, at_ns: int) -> str | None:
+        """该时刻可见的簿取自 lane 时，这一路事后不获认证的原因。获认证为 None。别的路是否获认证不影响它。"""
+        _instant(at_ns, "查询时刻")
+        c = next(b for b in self._lanes(market) if b.lane == lane).certificate(at_ns)
+        return None if c and c["state"] == "valid" else f"invalid_book:{c['cause'] if c else 'outside_records'}"
 
     def exchange_changes(self, market: str, start_ns: int, end_ns: int) -> Iterator[BookChange]:
         _window(start_ns, end_ns)  # 不写成生成器，使不合法的窗口在调用时即被拒绝
@@ -221,21 +235,47 @@ class BookStore:
         _instant(decision_time_ns, "决策时刻")
         if since_ns is not None:
             _instant(since_ns, "窗口起点")
-        seen = {}
-        series = self._trade_series(market)
-        for r in series.rows[: series.upto(decision_time_ns)]:  # 已含同一编号出现在其他市场的证据
-            if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > decision_time_ns:
-                seen.setdefault(r["trade_id"], []).append(r)
         out = []
-        for rows in seen.values():
-            if len({(r["market"], r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"]) for r in rows}) > 1:
-                continue  # 同一编号内容不同，当时已有争议
+        for rows in self._trades_known(market, decision_time_ns):
+            if _disputed(rows):
+                continue
             r = rows[0]
             if r["market"] != market:
                 continue
             if since_ns is None or r["available_at_ns"] >= since_ns:
                 out.append(PublicTrade(r["trade_id"], market, r["yes_price_e4"], r["count_e2"], r["taker_outcome_side"], r["is_block_trade"], r["trade_time_ms"], r["available_at_ns"], r["raw_ref"]))
         return tuple(out)
+
+    def trade_coverage_as_of(self, market: str, decision_time_ns: int) -> Answer:
+        every = self.trade_coverages_as_of(market, decision_time_ns)
+        if not every:
+            return Answer(reason="not_yet_available")
+        return min(every.values(), key=lambda a: (not a.ok, -a.value.proved_ns if a.ok else 0))  # 同样晚的取名称在前的一路
+
+    def trade_coverages_as_of(self, market: str, decision_time_ns: int) -> dict[str, Answer]:
+        _instant(decision_time_ns, "决策时刻")
+        out, doubts = {}, None
+        for b in self._lanes(market):
+            series = self._tape_proofs(b.lane)
+            if not (n := series.upto(decision_time_ns)):
+                continue
+            r = series.rows[n - 1]
+            about = {"evidence_id": r["evidence_ref"], "available_at_ns": r["available_at_ns"], "tier": "V1"}
+            if r["cause"] is not None:
+                out[b.lane] = Answer(reason="not_yet_available", detail=r["cause"], **about)
+                continue
+            if doubts is None:
+                doubts = self._trade_doubts(market, decision_time_ns)
+            since, known, refs = r["since_ms"], r["available_at_ns"], ()
+            if inside := [d for d in doubts if since <= d[0] < r["proved_ms"]]:  # 从最晚的一笔之后起算；同一毫秒有几笔的，以最早得知的为准
+                ms, known, refs = max(inside, key=lambda d: (d[0], -d[1]))
+                since, known = ms + 1, max(known, r["available_at_ns"])
+            about |= {"available_at_ns": known, "related_evidence": refs}
+            if since < r["proved_ms"]:
+                out[b.lane] = Answer(TradeCoverage(since * 10**6, r["proved_ms"] * 10**6, b.lane), **about)
+            else:
+                out[b.lane] = Answer(reason="not_yet_available", detail="disputed_trade", **about)
+        return out
 
     def table(self, name: str) -> Iterator[dict]:
         """逐行读出一张表，供审计。"""
@@ -288,6 +328,38 @@ class BookStore:
         if lane not in self._proofs:
             self._proofs[lane] = [r["available_at_ns"] for r in self._read("book_proofs", "lane", lane)]
         return self._proofs[lane]
+
+    def _tape_proofs(self, lane: str) -> _Series:
+        if lane not in self._tapes:
+            self._tapes[lane] = _Series(self._read("trade_proofs", "lane", lane))
+        return self._tapes[lane]
+
+    def _trades_known(self, market: str, at: int) -> Iterable[list[dict]]:
+        """截至某时刻的逐笔证据，按编号归拢，已含同一编号出现在其他市场的。"""
+        seen, series = {}, self._trade_series(market)
+        for r in series.rows[: series.upto(at)]:
+            if r["withdrawn_at_ns"] is None or r["withdrawn_at_ns"] > at:
+                seen.setdefault(r["trade_id"], []).append(r)
+        return seen.values()
+
+    def _trade_doubts(self, market: str, at: int) -> list[tuple[int, int, tuple[str, ...]]]:
+        """截至某时刻不能当作收全的成交：(成交时刻毫秒, 得知之时, 依据)。有争议的不在 trades_as_of 之内，所在的帧已撤回的不可信。
+
+        一经得知便不再解除，即使之后另有一份没有争议的证据，因此标注的得知时刻总能重现同一答案。
+        """
+        groups, out, series = {}, [], self._trade_series(market)
+        for r in series.rows[: series.upto(at)]:
+            groups.setdefault(r["trade_id"], []).append(r)
+        for rows in groups.values():
+            other = next((r for r in rows[1:] if _disputed([rows[0], r])), None)
+            for r in rows:
+                if r["market"] != market:
+                    continue
+                if other:
+                    out.append((r["trade_time_ms"], max(r["available_at_ns"], other["available_at_ns"]), tuple(dict.fromkeys((rows[0]["raw_ref"], other["raw_ref"], r["raw_ref"])))))
+                if r["withdrawn_at_ns"] is not None and r["withdrawn_at_ns"] <= at:
+                    out.append((r["trade_time_ms"], r["withdrawn_at_ns"], (r["raw_ref"],)))
+        return out
 
     def _trade_series(self, market: str) -> _Series:
         if market not in self._trades:

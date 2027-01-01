@@ -21,7 +21,7 @@ from kqr.ingest.live import Compactor
 from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
 from kqr.ingest.segments import SegmentStore, StoreFailed
-from kqr.nba.fixtures import SERIES, check_fixture_page
+from kqr.nba.fixtures import SERIES, check_fixture_page, series_page
 
 NS = 10**9
 
@@ -67,7 +67,7 @@ class Capture:
     def _series(self) -> None:
         r = self.client.get(f"/series/{SERIES}")
         self._save(r)
-        url = loads(r.text)["series"].get("contract_terms_url")
+        _, url = series_page(loads(r.text))  # 先留原文再判断
         got = self.terms.fetch(url)
         data, problem = got.pop("data"), got.pop("problem")
         row = {"source": "kalshi_terms", "url": url, "blob_sha256": self.store.put_blob(data), "size_bytes": len(data), **got}
