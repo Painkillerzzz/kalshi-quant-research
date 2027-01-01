@@ -33,7 +33,7 @@ def models():
 def requests(tmp_path_factory):
     root = tmp_path_factory.mktemp("btc") / "data"
     make(root)
-    return [s.request for s in develop.samples(Dataset(root / "dataset")) if s.request]
+    return list(develop.samples(Dataset(root / "dataset"))[1].values())
 
 
 def graph(*names, frozen=Frozen(0, "test:fixed"), mean=False):

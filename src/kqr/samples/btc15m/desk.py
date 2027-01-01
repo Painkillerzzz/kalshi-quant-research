@@ -43,6 +43,7 @@ RULE = {"min_edge_e4": "200", "count_e2": "100"}  # 占位值，不是交易参�
 TAKER, FEE_VERSION = "0.07", "synthetic-fee"
 EXTRA = ("fee=1.5", "fee=2")
 BOOK_AGE = 30 * SECOND
+STEP_NS = 10 * SECOND  # 回放的决策间隔。各剩余时刻须都落在格点上
 TAIL_NS = HOUR  # 每个测试段末尾只等结算、不再决策的时长
 PREDICTORS = ("path_simulation", "random_walk", "market_mid")
 
@@ -232,7 +233,7 @@ def experiment(split: Mapping, seed: int) -> Experiment:
         "hypothesis": {"edge_source": "合成：无，只核对链路", "counterparty": "合成：无", "valid_when": "不适用", "invalid_when": "合成盘口与指数无关",
                        "predictions": [{"statement": "以市场中价为概率时，扣除半个价差与费用后没有委托", "metric": "fill_rate", "expected": "为空"}]},
         "scope": {"environment": ENVIRONMENT, "series": [SERIES], "universe_rule": "计划内的全部刻钟", "exclusions": ["未观测到挂牌", "决策时已收盘", "合约规则不可用"],
-                  "decision_interval_ns": 10 * SECOND, "evidence_levels": ["C"], "exploratory": False},
+                  "decision_interval_ns": STEP_NS, "evidence_levels": ["C"], "exploratory": False},
         "split": dict(split), "baselines": ["no_trade", "market_mid", "random_walk"], "grid": [{"name": "predictor", "values": list(PREDICTORS)}, *({"name": k, "values": [v]} for k, v in RULE.items())],
         "criteria": [*lower, {"metric": "worst_loss_e6", "op": "le", "threshold": "50000000", "effect": "promote", "scenario": "joint"},
                      {"metric": "net_total_e6", "op": "lt", "threshold": "-50000000", "effect": "reject", "scenario": "base"}],

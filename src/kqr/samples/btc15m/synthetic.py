@@ -20,7 +20,7 @@ from kqr.models.btc15m.settlement import DEFAULT, Convention, settle
 from kqr.samples.btc15m.labels import Rules, rule_history
 from kqr.samples.btc15m.slices import DEFINITION, LENGTH_S, SERIES, SOURCES, Btc15m, Planned, Spec, TradeFeed, feature_set, planned, sources, universe
 
-ENVIRONMENT, START_S = "synthetic", 1_800_000_000
+ENVIRONMENT, START_S = "synthetic", 1_768_464_000  # 2026-01-15 08:00 UTC。须早于运行时刻：模型的完成时刻不得早于它的信息截止
 SCENARIOS = (
     "normal", "strike_late", "index_gap_in_window", "index_late_in_window", "index_conflict", "tie", "book_break", "one_sided_book",
     "closed_early", "unobserved", "unsettled", "listed_in_maintenance",
@@ -139,6 +139,7 @@ def _day(rng: random.Random, first: int, quarters: int, convention: Convention, 
     closes = [first + LENGTH_S * (i + 1) for i in range(quarters)]
     kinds = {c: scenarios[i % len(scenarios)] for i, c in enumerate(closes)}
     ticks = _index(rng, first - LENGTH_S, closes, kinds, sigma)
+    true = _true(ticks)
     definitions, books, trades, feeds, results = [], [], [], [], []
     for close in closes:
         kind, opened = kinds[close], close - LENGTH_S
@@ -146,13 +147,13 @@ def _day(rng: random.Random, first: int, quarters: int, convention: Convention, 
         if kind == "unobserved":
             continue
         ticker = f"{SERIES}-SYN{close}"
-        strike = settle(_true(ticks), opened, 0, convention).value_e2
+        strike = settle(true, opened, 0, convention).value_e2
         seen = opened + (100 if kind == "strike_late" else 1)
         definitions += _definitions(ticker, strike, opened, close, seen, kind)
         books += _books(rng, ticker, opened, ended, kind)
         trades += _trades(rng, ticker, opened, ended)
         feeds += _feeds(ticker, opened, ended)
-        outcome = settle(_true(ticks), ended, strike, convention)
+        outcome = settle(true, ended, strike, convention)
         done = None if kind == "unsettled" else (ended + 60) * SECOND
         results.append(OfficialResult(close * SECOND, ticker, ticker, outcome.outcome if done else None, outcome.value_e2 if done else None, done, done and done + SECOND, f"result-{close}" if done else None, ended * SECOND))
     listed = {c * SECOND: f"{SERIES}-SYN{c}" for c in closes if kinds[c] != "unobserved"}

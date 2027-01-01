@@ -42,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--root", type=Path, required=True)
     d.add_argument("--out", type=Path, required=True)
     d.add_argument("--seed", type=int, default=1)
+    d.add_argument("--table", action="store_true", help="另加表格基线，须先按 requirements-ml.txt 安装可选依赖")
     return a
 
 
@@ -49,9 +50,9 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "compare":
-            return _compared(develop.run(args.root, args.out, seed=args.seed, world=_world(args.root)))
+            return _compared(develop.run(args.root, args.out, seed=args.seed, world=_world(args.root), table=args.table))
         _say(make(args.out, quarters=args.quarters, seed=args.seed, days=args.days, scenarios=("normal",) if args.clean else synthetic.SCENARIOS, jobs=args.jobs, **({"mapping": "proposed"} if args.proposed else {})))
-    except (OSError, ValueError) as e:
+    except (ImportError, OSError, ValueError) as e:
         print(f"失败: {e}", file=sys.stderr)
         return 1
     return 0

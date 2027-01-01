@@ -9,17 +9,19 @@ import json
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from uuid import uuid4
 
 from kqr.catalog.types import ContractQuery
 from kqr.core.canonical import sha256
 from kqr.data.hindsight import LabelRow
-from kqr.data.store import Dataset, read_rows
+from kqr.data.store import Dataset, discard, publish, read_rows
 from kqr.data.types import text_sha256
 from kqr.data.vault import Vault, write_labels
 from kqr.samples.btc15m.slices import QUERIES, contract_at, mode
 
-SCHEMA, TABLE, SOURCE, RULES = "btc15m-labels/2", "labels.parquet", "source.json", "rules.json"
-BASIS = ("definition_sha256", "definition_evidence", "mapping_status")
+SCHEMA, TABLE, SOURCE, RULES = "btc15m-labels/3", "labels.parquet", "source.json", "rules.json"
+KEY = ("environment", "ticker", "revision", "observation")
+BASIS = ("event_ticker", "definition_sha256", "definition_evidence", "mapping_status")
 Rules = tuple[dict, ...]
 
 
@@ -34,7 +36,7 @@ def rule_history(contracts: ContractQuery, environment: str, changes: Mapping[st
         for at in sorted(set(changes[ticker])):
             now = _basis(contracts, environment, ticker, at, exploratory=True)
             if now != last:
-                out.append({"ticker": ticker, "from_ns": at} | now)
+                out.append({"environment": environment, "ticker": ticker, "from_ns": at} | now)
                 last = now
     return tuple(out)
 
@@ -43,15 +45,19 @@ def _basis(contracts: ContractQuery, environment: str, ticker: str, at_ns: int, 
     known = contract_at(contracts, environment, ticker, at_ns, exploratory=exploratory)
     if not known.ok:
         raise ValueError(f"{ticker} 没有可核对的合约定义: {known.reason}")
-    return dict(zip(BASIS, (known.value.definition.definition_sha256, known.evidence_id, known.value.mapping_status if exploratory else "mapped"), strict=True))
+    status = known.value.mapping_status if exploratory else "mapped"
+    return dict(zip(BASIS, (known.value.definition.event_ticker, known.value.definition.definition_sha256, known.evidence_id, status), strict=True))
 
 
 def write_rules(path: Path, rules: Rules) -> None:
     path.write_text(json.dumps(rules, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _key(r: LabelRow) -> tuple:
-    return r.ticker, r.revision, r.observation
+def _entry(r: LabelRow, basis: dict) -> dict:
+    """一次观测所附的依据。标签所属的事件须与当时的合约定义相同，不能只凭合约代码认领结果。"""
+    if r.event_ticker != basis["event_ticker"]:
+        raise ValueError(f"{r.ticker} 的标签所属事件与合约定义不符")
+    return {k: getattr(r, k) for k in KEY} | basis
 
 
 def _known_at(r: LabelRow, exploratory: bool) -> int:
@@ -61,15 +67,23 @@ def _known_at(r: LabelRow, exploratory: bool) -> int:
 
 
 def write_settled(root: Path, snapshot_id: str, rows: Sequence[LabelRow], contracts: ContractQuery, *, exploratory: bool = False) -> None:
-    """写出标签目录，并在 source.json 记下它属于哪份样本，以及每次观测可知时依据哪一版条款及其映射状态，供 settled 核对。"""
-    rules = [dict(zip(("ticker", "revision", "observation"), _key(r), strict=True)) | _basis(contracts, r.environment, r.ticker, _known_at(r, exploratory), exploratory=exploratory) for r in rows]
-    write_labels(root, rows)
-    source = {"schema": SCHEMA, "snapshot_id": snapshot_id, "contracts": QUERIES[exploratory], "labels_sha256": _sha(root / TABLE), "rules": rules}
-    (root / SOURCE).write_text(json.dumps(source, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    """写出标签目录，并在 source.json 记下它属于哪份样本，以及每次观测可知时依据哪一版条款及其映射状态，供 settled 核对。两者一批发布，中途失败不留内容，已有目录不覆盖。"""
+    rules = [_entry(r, _basis(contracts, r.environment, r.ticker, _known_at(r, exploratory), exploratory=exploratory)) for r in rows]
+    if root.exists():
+        raise FileExistsError(f"{root} 已存在，不覆盖")
+    tmp = root.with_name(f".{root.name}.{uuid4().hex}.tmp")
+    try:
+        write_labels(tmp, rows)
+        source = {"schema": SCHEMA, "snapshot_id": snapshot_id, "contracts": QUERIES[exploratory], "labels_sha256": _sha(tmp / TABLE), "rules": rules}
+        (tmp / SOURCE).write_text(json.dumps(source, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        publish(tmp, root)
+    except BaseException as e:
+        discard(tmp, e)
+        raise
 
 
 def settled(root: Path, d: Dataset) -> Vault:
-    """打开 root/labels。须属于这份样本、与它用同一种合约查询，每次观测的规则依据须完整，并与样本所绑定的规则历史逐项相同；
+    """打开 root/labels。须属于这份样本、与它用同一种合约查询，每次观测的规则依据须完整，并与样本所绑定的规则历史逐项相同，所属环境与事件也须一致；
 
     正式样本的每条标签都须依据已核准的映射。单独换掉标签目录、其中的表或其中的依据都不收。
     """
@@ -83,18 +97,18 @@ def settled(root: Path, d: Dataset) -> Vault:
     for name, want, what in (("schema", SCHEMA, "版本"), ("snapshot_id", d.snapshot_id, "所属样本"), ("contracts", QUERIES[explored], "合约查询方式"), ("labels_sha256", _sha(labels / TABLE), "内容摘要")):
         if source[name] != want:
             raise ValueError(f"标签目录的{what}与样本不符")
-    versions: dict[str, list[dict]] = {}
+    versions: dict[tuple[str, str], list[dict]] = {}
     for v in history:
-        versions.setdefault(v["ticker"], []).append(v)
+        versions.setdefault((v["environment"], v["ticker"]), []).append(v)
     want = []
     for r in read_rows(labels / TABLE, LabelRow):
-        at, known = _known_at(r, explored), versions.get(r.ticker, [])
+        at, known = _known_at(r, explored), versions.get((r.environment, r.ticker), [])
         if not (n := bisect_right([v["from_ns"] for v in known], at)):
-            raise ValueError(f"{r.ticker} 的标签可知时，规则历史里还没有它的条款")
+            raise ValueError(f"{r.ticker} 的标签可知时，规则历史里没有它在环境 {r.environment} 的条款")
         basis = {k: known[n - 1][k] for k in BASIS}
         if not explored and basis["mapping_status"] != "mapped":
             raise ValueError(f"{r.ticker} 的标签依据的规则映射尚未核准，不能用于正式样本")
-        want.append(dict(zip(("ticker", "revision", "observation"), _key(r), strict=True)) | basis)
+        want.append(_entry(r, basis))
     order = lambda rows: sorted(json.dumps(x, sort_keys=True) for x in rows)  # noqa: E731
     if order(source["rules"]) != order(want):
         raise ValueError("标签所附的规则依据与样本的规则历史不符")
