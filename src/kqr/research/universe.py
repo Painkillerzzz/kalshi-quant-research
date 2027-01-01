@@ -32,8 +32,8 @@ class Case:
         return self.event_ticker, self.decision_time_ns
 
 
-def fixed(cases: Iterable[Case], scope: Scope, decisions: range, end_ns: int) -> tuple[Case, ...]:
-    """核对全集与登记相符，按时刻与事件排列。"""
+def fixed(cases: Iterable[Case], scope: Scope, group_rule: str, decisions: range, end_ns: int) -> tuple[Case, ...]:
+    """核对全集与登记相符，按时刻与事件排列。一个事件的一次决策只能是一项，且含该事件当时已有定义的全部市场。"""
     cases, seen = sorted(cases, key=lambda c: (c.decision_time_ns, c.event_ticker)), set()
     if not cases:
         raise ValueError("预测全集为空")
@@ -53,6 +53,24 @@ def fixed(cases: Iterable[Case], scope: Scope, decisions: range, end_ns: int) ->
             if (t, c.decision_time_ns) in seen:
                 raise ValueError(f"{t} 的同一次决策重复列入全集")
             seen.add((t, c.decision_time_ns))
+    if len({c.key for c in cases}) != len(cases):
+        raise ValueError("同一事件的同一次决策拆成了几项，须合为一项")
+    events: dict[str, tuple[str, str]] = {}
+    owner: dict[str, str] = {}
+    known: dict[str, dict[str, int]] = {}  # 事件 → 市场 → 最早何时已有定义
+    for c in cases:
+        if events.setdefault(c.event_ticker, (c.series_ticker, c.group_id)) != (c.series_ticker, c.group_id):
+            raise ValueError(f"{c.event_ticker} 的系列或分组前后不一")
+        for m in c.markets:
+            if owner.setdefault(m.ticker, c.event_ticker) != c.event_ticker:
+                raise ValueError(f"{m.ticker} 列在两个事件下")
+            since = decisions.start if m.available_at_ns is None else m.available_at_ns
+            known.setdefault(c.event_ticker, {})[m.ticker] = min(since, known.get(c.event_ticker, {}).get(m.ticker, since))
+    if group_rule == "event" and len({g for _, g in events.values()}) != len(events):
+        raise ValueError("按事件分组时，不同事件不得同组")
+    for c in cases:
+        if absent := {t for t, since in known[c.event_ticker].items() if since <= c.decision_time_ns} - {m.ticker for m in c.markets}:
+            raise ValueError(f"{c.key} 缺少该事件的市场: {sorted(absent)}")
     return tuple(cases)
 
 

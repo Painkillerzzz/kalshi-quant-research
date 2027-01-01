@@ -280,7 +280,7 @@ class OutOfSample:
         if not any(rivals(self._e, s) for s in required_scenarios(self._e)):
             return ()
         decisions = range(setup.start_ns, setup.decision_end_ns, setup.step_ns)
-        return fixed(self._protocol.universe(decisions, setup.end_ns), self._e.scope, decisions, setup.end_ns)
+        return fixed(self._protocol.universe(decisions, setup.end_ns), self._e.scope, self._e.split.group_rule, decisions, setup.end_ns)
 
     def _forecasts(self, setup: Setup, done: Completed, cases: tuple[Case, ...], attempts: int) -> dict[str, str]:
         """登记了相对预测标准时，由应答与标签当场打分，不接受算好的分数。分母为事先取定的全集。"""

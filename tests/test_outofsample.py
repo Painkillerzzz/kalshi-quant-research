@@ -386,11 +386,11 @@ def cases(times, end):
 
 
 def answer(c, p, fit=0):
-    """p 为空即放弃。"""
+    """p 为空即放弃。另有市场时，恰在首个市场为 NO 时为 YES。"""
     req = PredictionRequest(ENV, c.series_ticker, c.event_ticker, c.markets, c.decision_time_ns, "f", ())
-    (m,), card = c.markets, ModelCard("m", "1", "raw", "f", fit)
+    (m, *rest), card = c.markets, ModelCard("m", "1", "raw", "f", fit)
     given = Abstention.answer(req, "hard") if p is None else Prediction.answer(
-        req, card=card, states=(State("yes", p, (m.ticker,)), State("no", 1 - p), State("x", 0.0, abnormal=True)), intervals={m.ticker: (p, p)}, interval_level=None, evidence_ids=())  # fmt: skip
+        req, card=card, states=(State("yes", p, (m.ticker,)), State("no", 1 - p, tuple(x.ticker for x in rest)), State("x", 0.0, abnormal=True)), intervals={m.ticker: (p, p)} | {x.ticker: (1 - p, 1 - p) for x in rest}, interval_level=None, evidence_ids=())  # fmt: skip
     return TrainingExample(req, c.labels, c.group_id), given
 
 
@@ -484,6 +484,62 @@ def test_the_universe_itself_is_checked_against_the_registration_and_the_replay(
         parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
     with pytest.raises(ValueError, match=match):
         judged(registry, change, universe)
+
+
+def second(setup, parts):
+    """每个事件另有一个市场 N，同样 1 时起有盘口、12 时出结果。"""
+    w = parts["world"]
+    for day in range(setup.start_ns // D, setup.end_ns // D):
+        w.show(day * D + H, asks=((6000, 400),), ticker=f"N{day}")
+        w.settle(day * D + 12 * H, 0, f"N{day}")
+
+
+def pair(c, **kw):
+    """(M 单独一项, N 单独一项, 两者合为一项)。"""
+    (m,), (x,) = c.markets, c.labels
+    n, y = replace(m, ticker=m.ticker.replace("M", "N")), replace(x, ticker=x.ticker.replace("M", "N"), result="no")
+    return c, replace(c, markets=(n,), labels=(y,), **kw), replace(c, markets=(m, n), labels=(x, y))
+
+
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("kw", [{}, {"excluded": ROW["scope"]["exclusions"][0]}, {"labels": ()}])
+def test_one_decision_on_an_event_cannot_be_split(registry, tmp_path, flip, kw):
+    """G5-EVAL-24：同一事件同刻的两个市场拆成两项，双方只答其中一项，不得以覆盖率掩盖；盲测失败仍封存。"""
+    def split(times, end):
+        return [replace(x, **(kw if x.markets[0].ticker[0] == "N" else {})) for c in cases(times, end) for x in pair(c)[:2][:: -1 if flip else 1]]
+
+    def universe(times, end):
+        return [pair(c)[2] for c in cases(times, end)] if good[0] else split(times, end)
+
+    def change(setup, parts):
+        second(setup, parts)
+        asked = universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns)
+        if not good[0]:  # 只答后列的一项；N 不可作答时只答 M
+            asked = [c for c in asked if c.markets[0].ticker[0] == ("M" if kw or flip else "N")]
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+    good = [False]
+    d = desk(registry, Lab(change=change), rated(), universe=universe, universe_id="pair/1")
+    with pytest.raises(ValueError, match="拆成"):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+    good[0] = True
+    m = go(d)[0].metrics  # 合为一项、两个市场都作答
+    assert (m["coverage:total"], float(m["coverage"])) == ("44", 1)
+    good[0] = False
+    with pytest.raises(BlindRefused, match="中断"):
+        d.blind({"size": "100"}, seed=1, code_commit=CODE)
+    assert "拆成" in next((tmp_path / "sealed").iterdir()).read_text()
+
+
+@pytest.mark.parametrize("edit, match", [
+    (lambda c, i: pair(c)[2] if i % 2 else c, "缺少该事件的市场"),
+    (lambda c, i: replace(c, group_id=f"g{i % 2}"), "前后不一"),
+    (lambda c, i: replace(c, group_id="all"), "不得同组"),
+    (lambda c, i: replace(c, event_ticker=f"{c.event_ticker}-{i % 2}", group_id=f"{c.event_ticker}-{i % 2}"), "两个事件"),
+])  # fmt: skip
+def test_an_event_keeps_its_markets_series_and_group(registry, edit, match):
+    with pytest.raises(ValueError, match=match):
+        judged(registry, second, lambda ts, end: [edit(c, i) for i, c in enumerate(cases(ts, end))])
 
 
 def listing(hour, **label):
