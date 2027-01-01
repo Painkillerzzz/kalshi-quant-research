@@ -18,7 +18,7 @@ from kqr.modules.adapters import StrategyModule
 from kqr.modules.entry import READ_ONLY, GraphStrategy, Prepared, replay_graph
 from kqr.modules.graph import GraphInput, GraphSpec, Link, NodeSpec, Permissions, compile_graph
 from kqr.modules.sealed import SealedModel, tape_key
-from kqr.modules.types import Amount, Envelope, Frozen, Intents, ModuleSpec, Port, Result, StateDef, Subject
+from kqr.modules.types import Amount, Envelope, Frozen, Halt, Intents, ModuleSpec, Port, Result, StateDef, Subject
 from kqr.oms.engine import Conflict
 from kqr.replay.api import LatencyModel, TiePolicy
 from kqr.replay.baselines import NeverTrade
@@ -111,6 +111,28 @@ def test_计算时限超过回放假定的延迟即拒绝_超时则放弃(books,
     r = run(books, strategy(slow, **GRANT), account)
     assert not list(account.oms.orders())
     assert decisions(r)[1] == (2000, "module_expired:deadline_passed", 0)
+
+
+def test_封存记录缺一次请求即终止回放_不当作放弃(books, desk, tape):  # noqa: F811
+    """只删中间一次：须停在那里，不再执行之后的决策，也没有可评估的结果。"""
+    whole = strategy(tape, **GRANT)
+    run(books, whole, desk(Fixed("0.07")))
+    gone = len(whole.outcomes) // 2
+    assert 0 < gone < len(whole.outcomes) - 1
+    key = tape_key("v1", whole.outcomes[gone].run.inputs["request"].payload.digest())
+    s = strategy({k: v for k, v in tape.items() if k != key}, **GRANT)
+    with pytest.raises(Halt, match="replay_missing"):
+        run(books, s, desk(Fixed("0.07")))
+    assert [(o.run.decision_time_ns, o.output.payload) for o in s.outcomes] == [(o.run.decision_time_ns, o.output.payload) for o in whole.outcomes[:gone]]
+
+
+def test_旧策略的普通异常仍按放弃处理(books, desk):  # noqa: F811
+    class Broken(NeverTrade):
+        def decide(self, clock, state, account, params):
+            raise RuntimeError("x")
+
+    r = run(books, Broken(), desk(Fixed("0.07")), go=replay)
+    assert {reason for _, reason, _ in decisions(r)} == {"strategy_error:RuntimeError"}
 
 
 def test_能力没有授予时在构造时拒绝_不留到回放中变成策略异常():

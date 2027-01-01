@@ -134,6 +134,58 @@ def test_记录被改动即报错(saved, name):
         record.verify(path, demo.leaves())
 
 
+def rewrite(path, name, change):
+    """改动一个文件，并同步它在清单中的摘要。"""
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    rows = [json.loads(x) for x in (path / name).read_text(encoding="utf-8").splitlines()]
+    text = "".join(record._line(x) for x in change(rows))
+    (path / name).write_text(text, encoding="utf-8")
+    manifest["files"][name] = record.sha256(text)
+    (path / "manifest.json").write_text(record._line(manifest), encoding="utf-8")
+
+
+CHANGES = {
+    "原因": lambda rows: [rows[0] | {"reason": "other"}, *rows[1:]],
+    "用量": lambda rows: [rows[0] | {"envelope": rows[0]["envelope"] | {"used": {"calls": 9, "tokens": 0, "cost_micro_usd": 0}}}, *rows[1:]],
+    "删行": lambda rows: rows[:-1],
+    "多行": lambda rows: [*rows, rows[-1]],
+    "换序": lambda rows: [rows[1], rows[0], *rows[2:]],
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_节点记录与重跑不一致即报错_摘要同步也一样(saved, change):
+    path, _ = saved
+    rewrite(path, "nodes.jsonl", CHANGES[change])
+    with pytest.raises(ValueError, match="nodes.jsonl"):
+        record.verify(path, demo.leaves())
+
+
+@pytest.mark.parametrize("field, value", [("outcomes", 5), ("modules", {}), ("extra", 1)])
+def test_清单须与重跑内容一致(saved, field, value):
+    path, _ = saved
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    (path / "manifest.json").write_text(record._line(manifest | {field: value}), encoding="utf-8")
+    with pytest.raises(ValueError, match="清单"):
+        record.verify(path, demo.leaves())
+
+
+def test_删去整次执行即报错(saved):
+    path, _ = saved
+    rewrite(path, "runs.jsonl", lambda rows: rows[:-1])
+    with pytest.raises(ValueError, match="nodes.jsonl"):
+        record.verify(path, demo.leaves())
+
+
+def test_训练入口拒绝拟合时尚不可知的标签():
+    examples = demo.training()
+    last = max(e.known_at_ns() for e in examples)
+    params = {"features": "gap,lag0", "steps": "1", "rate": "0.5"}
+    LogisticTrainer().fit(examples, fit_time_ns=last, params=params, seed=0)
+    with pytest.raises(ValueError, match="尚不可知"):
+        LogisticTrainer().fit(examples, fit_time_ns=last - 1, params=params, seed=0)
+
+
 def test_模型改变后不能冒充原记录(saved):
     path, _ = saved
     other = Registry()
@@ -164,5 +216,5 @@ def test_示例命令可写出并重放_坏配置退出码为二(tmp_path):
 def test_弃权的模型在图里仍是弃权():
     r = demo.request(0)
     gap = replace(r.features[0], value=None, reason="stale")
-    model = LogisticTrainer().fit(demo.training(), fit_time_ns=1, params={"features": "gap,lag0", "steps": "1", "rate": "0.5"}, seed=0)
+    model = LogisticTrainer().fit(demo.training(), fit_time_ns=demo.START - 1, params={"features": "gap,lag0", "steps": "1", "rate": "0.5"}, seed=0)
     assert isinstance(model.predict(replace(r, features=(gap, *r.features[1:]))), Abstention)

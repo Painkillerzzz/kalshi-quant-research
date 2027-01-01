@@ -262,12 +262,12 @@ def test_关闭外部调用后外发节点不运行_本地路径照常():
 def test_来源逐层继承_经聚合也不能外发():
     """本地模型用过的数据没有外发许可，把它的平均结果交给外部模块同样拒绝。"""
     ext = {"inputs": (Port("p", "distribution"),), **EXTERNAL}
-    spec = graph(leaf("x", 0.4), leaf("y", 0.6), mean("m", "x", "y"), probe("e", "m", port="p"))
+    spec = graph(leaf("x", 0.4), leaf("y", 0.6), mean("m", "x", "y"), probe("e", "m", port="p", limits=Amount(1)))
     s = subject()
     private = replace(given(request(), s), sources=("licensed",))
     out, calls = execute(spec, run_spec(permissions=GRANT, inputs={"request": private}), **ext)
     assert calls == [] and (out.output.status, out.output.reason) == ("denied", "egress:acme:licensed")
-    assert execute(spec, run_spec(permissions=GRANT), **ext)[0].output.ok
+    assert execute(spec, run_spec(permissions=GRANT, limits=Amount(1)), **ext)[0].output.ok
 
 
 def test_失败的上游也带着来源():
@@ -333,11 +333,11 @@ def test_没有写明来源的输入不能外发_与写明的混在一起也一�
 
 def test_没有读过任何内容的本地节点以自己为来源_须逐个许可():
     calls, r = outbound(half, caps=())
-    spec = graph(NodeSpec("s", "src", "1", {}, ()), NodeSpec("e", "send", "1", {}, (Link("p", "s"),), min_valid={"p": 1}))
+    spec = graph(NodeSpec("s", "src", "1", {}, ()), NodeSpec("e", "send", "1", {}, (Link("p", "s"),), min_valid={"p": 1}, limits=Amount(1)))
     plain = run_spec(permissions=GRANT, inputs={})
     spec = replace(spec, inputs=())
     assert execute(spec, plain, r=r)[0].output.reason == "egress:acme:module:src" and calls == []
-    assert execute(spec, run_spec(permissions=Permissions(("external",), {"acme": ("module:src",)}), inputs={}), r=r)[0].output.ok and len(calls) == 1
+    assert execute(spec, run_spec(permissions=Permissions(("external",), {"acme": ("module:src",)}), inputs={}, limits=Amount(1)), r=r)[0].output.ok and len(calls) == 1
 
 
 @pytest.mark.parametrize("version", ("1", "instance"))
@@ -358,6 +358,35 @@ def test_状态里留着的旧来源也要核对_检查点恢复后仍在(versio
         session = Session(plan, "run", checkpoint=session.checkpoint())
     out = session.execute(replace(at(1, permissions=grant), inputs={}), visible=State())
     assert calls == [] and out.envelopes["s"].sources == ("visible:book",) and out.output.reason == "egress:acme:visible:book"
+
+
+@pytest.mark.parametrize("egress, reason", [({}, "egress:acme:unlisted"), ({"other": ("syn",)}, "egress:acme:unlisted"), ({"acme": ()}, "egress:acme:module:send"), ({"acme": ("syn",)}, "egress:acme:module:send")])
+def test_没有输入的外发节点也须许可供应商与来源(egress, reason):
+    """它仍能从上下文看到样本与市场，所以空来源不等于无需许可。"""
+    calls = []
+    r = registry(send=lambda p: Named("send", lambda i, c: calls.append(c) or spend(i, c), inputs=(), **EXTERNAL))
+    spec = graph(leaf("x", 0.4), NodeSpec("e", "send", "1", {}, (), limits=Amount(1, 10)), mean("m", "x", "e"))
+    out, _ = execute(spec, run_spec(permissions=Permissions(("external",), egress), limits=Amount(1, 10)), r=r)
+    assert calls == [] and (out.envelopes["e"].status, out.envelopes["e"].reason) == ("denied", reason)
+    assert p_yes(out.output) == pytest.approx(0.4) and out.used == Amount()
+    allowed = run_spec(permissions=Permissions(("external",), {"acme": ("module:send",)}), limits=Amount(1, 10))
+    assert execute(spec, allowed, r=r)[0].envelopes["e"].ok and len(calls) == 1
+
+
+@pytest.mark.parametrize("node, total", [(Amount(), Amount()), (Amount(), Amount(5, 100)), (Amount(0, 10), Amount(5, 100)), (Amount(1, 10), Amount())])
+def test_没有预留到调用次数即不发送(node, total):
+    spec = graph(leaf("x", 0.4), probe("e", limits=node), mean("m", "x", "e"))
+    out, calls = execute(spec, run_spec(permissions=GRANT, limits=total), act=spend, **EXTERNAL)
+    assert calls == [] and out.envelopes["e"].status == "over_budget" and out.used == Amount()
+    assert p_yes(out.output) == pytest.approx(0.4)
+
+
+def test_跨运行缓存命中外发结果时不再发送也不扣费():
+    cache, calls, spec = {}, [], graph(probe(limits=Amount(1, 10)))
+    for i, total in enumerate((Amount(1, 10), Amount())):
+        out, _ = execute(spec, run_spec(run_id=f"r{i}", permissions=GRANT, limits=total), calls=calls, act=spend, cache=cache, **EXTERNAL)
+        assert out.output.ok and out.used == (total if i == 0 else Amount())
+    assert len(calls) == 1
 
 
 # ---- 可见状态、账户 ----
@@ -466,6 +495,76 @@ def test_检查点可恢复_换了图则拒绝():
         Session(stateful(duration_ns=1), "run", checkpoint=saved)
     with pytest.raises(ValueError, match="检查点"):
         Session(stateful(), "other", checkpoint=saved)
+
+
+def both(plan, first):
+    """同一会话，以及从检查点恢复的会话。"""
+    for restore in (False, True):
+        session = Session(plan, "run")
+        assert session.execute(first).output.ok
+        yield Session(plan, "run", checkpoint=session.checkpoint()) if restore else session
+
+
+def test_状态在产生之前不可读_排队后重新核对截止():
+    """第一次在 T+80 才算完。第二次从 T+1 开始，须等到 T+80，最早 T+160 完成，已过 T+101 的截止。"""
+    for session in both(stateful(duration_ns=80), at(0)):
+        late = session.execute(at(1)).output
+        assert (late.status, late.reason, late.started_at_ns, late.available_at_ns) == ("expired", "deadline", T + 80, T + 101)
+        assert session.checkpoint()["states"] == {"p": "1"}
+        assert p_yes(session.execute(at(80)).output) == 0.2  # 恰在可用时刻，不必等
+
+
+def test_等待之后仍来得及则有效_起点为状态可用时刻():
+    for session in both(stateful(duration_ns=80), at(0)):
+        e = session.execute(replace(at(1), deadline_ns=T + 160)).output
+        assert (p_yes(e), e.started_at_ns, e.available_at_ns) == (0.2, T + 80, T + 160)
+
+
+def test_等到截止仍不可读的不运行_在截止时刻结束():
+    for session in both(stateful(duration_ns=80), at(0)):
+        e = session.execute(replace(at(1), deadline_ns=T + 50)).output
+        assert (e.status, e.reason, e.available_at_ns) == ("expired", "deadline_passed", T + 50)
+
+
+def test_等待计入复合模块的时限():
+    r = registry(probe=lambda p: Probe(p, count, [], state_version="1"))
+    r.add_graph(graph(probe(duration_ns=80), graph_id="inner"))
+    plan = compile_graph(graph(NodeSpec("n", "inner", "1", {}, (Link("request", "input:request"),), timeout_ns=90)), r)
+    for session in both(plan, at(0)):
+        e = session.execute(replace(at(1), deadline_ns=T + 500)).output
+        assert (e.status, e.available_at_ns) == ("expired", T + 91)
+
+
+class Counter:
+    """状态在对象内部。"""
+
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self, inputs, ctx):
+        self.n += 1
+        return Result.ok(dist(ctx.subject, self.n / 10))
+
+
+def held(**node):
+    return compile_graph(graph(probe(**node)), registry(probe=lambda p: Probe(p, Counter(), [], state_version="instance")))
+
+
+def test_对象内部的状态同样须等待():
+    session = Session(held(duration_ns=80), "run")
+    session.execute(at(0))
+    e = session.execute(replace(at(1), deadline_ns=T + 160)).output
+    assert (p_yes(e), e.started_at_ns, e.available_at_ns) == (0.2, T + 80, T + 160)
+
+
+def test_超时已改变对象内部状态的节点不再使用():
+    session = Session(held(duration_ns=80), "run")
+    session.execute(at(0))
+    assert session.execute(at(1)).output.reason == "deadline"
+    for t in (1000, 2000):
+        e = session.execute(at(t)).output
+        assert (e.status, e.reason) == ("error", "state_lost")
+
 
 
 # ---- 跨运行缓存 ----

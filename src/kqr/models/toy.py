@@ -38,6 +38,9 @@ class LogisticTrainer:
 
     def fit(self, examples: Sequence[TrainingExample], *, fit_time_ns: int, params: Mapping[str, str], seed: int) -> Logistic:
         names, rate = tuple(params["features"].split(",")), float(params["rate"])
+        known = [e.known_at_ns(exploratory=e.request.exploratory) for e in examples]
+        if any(t is None or t > fit_time_ns for t in known):
+            raise ValueError("训练样本含拟合时尚不可知的标签")
         rows = []
         for e in examples:
             x = [e.request.feature(n).value for n in names]

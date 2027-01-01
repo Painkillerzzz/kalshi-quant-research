@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from itertools import zip_longest
 from pathlib import Path
 
 from kqr.core.canonical import sha256
@@ -19,28 +20,36 @@ def _line(row) -> str:
     return json.dumps(_plain(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
 
 
-def write(directory: Path, plan: Plan, outcomes: Sequence[Outcome]) -> None:
-    """写入新目录；已存在则拒绝，不覆盖旧记录。"""
-    _need(all(o.plan_sha256 == plan.sha256 for o in outcomes), "结果不是由这张图产生的")
-    texts = {
+def _texts(plan: Plan, outcomes: Sequence[Outcome]) -> dict[str, str]:
+    return {
         "graphs.json": _line([g.to_dict() for g in plan.graphs()]),
         "runs.jsonl": "".join(_line({"outcome_sha256": o.sha256, "run": o.run}) for o in outcomes),
         "nodes.jsonl": "".join(_line({"run": i, **row, "envelope": o.envelopes[row["path"]]}) for i, o in enumerate(outcomes) for row in o.trace),
     }
+
+
+def _manifest(plan: Plan, outcomes: Sequence[Outcome], texts: Mapping[str, str]) -> str:
+    return _line({"schema": SCHEMA, "plan_sha256": plan.sha256, "code_version": code_version(), "outcomes": len(outcomes), "modules": {n.path: n.spec for n in plan.nodes},
+                  "files": {name: sha256(text) for name, text in texts.items()}})  # fmt: skip
+
+
+def write(directory: Path, plan: Plan, outcomes: Sequence[Outcome]) -> None:
+    """写入新目录；已存在则拒绝，不覆盖旧记录。"""
+    _need(all(o.plan_sha256 == plan.sha256 for o in outcomes), "结果不是由这张图产生的")
+    texts = _texts(plan, outcomes)
     directory.mkdir(parents=True)
     for name, text in texts.items():
         (directory / name).write_text(text, encoding="utf-8")
-    manifest = {"schema": SCHEMA, "plan_sha256": plan.sha256, "code_version": code_version(), "outcomes": len(outcomes), "modules": {n.path: n.spec for n in plan.nodes},
-                "files": {name: sha256(text) for name, text in texts.items()}}  # fmt: skip
-    (directory / "manifest.json").write_text(_line(manifest), encoding="utf-8")
+    (directory / "manifest.json").write_text(_manifest(plan, outcomes, texts), encoding="utf-8")
 
 
 def verify(directory: Path, leaves: Registry) -> list[Outcome]:
-    """重新执行全部记录，任何一处不同即报错。leaves 为只含叶模块的注册表，复合模块从记录里读取。
+    """重新执行全部记录，由结果重新生成各文件与清单，任何一处不同即报错。leaves 为只含叶模块的注册表，复合模块从记录里读取。
 
     只适用于事后计算且输入全部封存的图；读可见状态或账户的图须经回放重跑，前向运行的实测时刻不可重现。
     """
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    listed = (directory / "manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(listed)
     _need(manifest.get("schema") == SCHEMA, f"记录格式不是 {SCHEMA}")
     texts = {name: (directory / name).read_text(encoding="utf-8") for name in FILES}
     _need({name: sha256(text) for name, text in texts.items()} == manifest["files"], "记录的文件被改动")
@@ -55,6 +64,11 @@ def verify(directory: Path, leaves: Registry) -> list[Outcome]:
     done = list(_again(plan, [_run(plan, r["run"]) for r in rows]))
     for i, (row, o) in enumerate(zip(rows, done, strict=True)):
         _need(o.sha256 == row["outcome_sha256"], f"第 {i} 次执行的结果与记录不同")
+    again = _texts(plan, done)
+    for name in FILES:
+        pairs = enumerate(zip_longest(texts[name].splitlines(), again[name].splitlines()), 1)
+        _need(again[name] == texts[name], f"{name} 第 {next((i for i, (a, b) in pairs if a != b), '末')} 行与重新执行的结果不同")
+    _need(_manifest(plan, done, again) == listed, "清单与重新执行的结果不同")
     return done
 
 
@@ -62,7 +76,9 @@ def _again(plan: Plan, runs: Iterable[RunSpec]) -> Iterable[Outcome]:
     sessions: dict[str, Session] = {}
     for run in runs:
         _need(run.mode == "offline", "前向运行的实测时刻不可重现")
-        yield sessions.setdefault(run.run_id, Session(plan, run.run_id)).execute(run)
+        if run.run_id not in sessions:
+            sessions[run.run_id] = Session(plan, run.run_id)
+        yield sessions[run.run_id].execute(run)
 
 
 def _run(plan: Plan, row: dict) -> RunSpec:

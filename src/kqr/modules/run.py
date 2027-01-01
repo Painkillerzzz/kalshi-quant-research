@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 
 from kqr.modules.graph import INPUT, Leaf, Plan, RunSpec, bind
-from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Halt, PredictionRequest, Received, Result, Subject, _need, check_payload, digest, inherited
+from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, PredictionRequest, Received, Result, Subject, _need, check_payload, digest, inherited
 from kqr.replay.api import Clock
 from kqr.replay.engine import source_sha256
 
@@ -102,6 +102,8 @@ class Session:
         self._stateful = any(n.spec.state_version for n in plan.nodes)
         self._states: dict[str, str] = {}
         self._origins: dict[str, tuple[tuple[str, ...], bool]] = {}  # 有状态节点历次依据过的来源与探索标记。状态里可能留着旧内容，所以只增不减
+        self._ready: dict[str, int] = {}  # 有状态节点的状态最早可读的时刻。下一决策时刻可以更早，那时须等待
+        self._lost: set[str] = set()  # 对象内部的状态被过期的运行改变过，无法退回，不再使用
         self._last_ns: int | None = None
         if checkpoint is not None:
             self._restore(checkpoint)
@@ -111,13 +113,14 @@ class Session:
     def checkpoint(self) -> dict:
         held = [n.path for n in self.plan.nodes if n.spec.state_version == INSTANCE]
         _need(not held, f"状态在对象内部，不能导出检查点: {held}")
-        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states),
+        return {"schema": CHECKPOINT, "plan_sha256": self.plan.sha256, "run_id": self.run_id, "code": self._code, "decision_time_ns": self._last_ns, "states": dict(self._states), "ready": dict(self._ready),
                 "origins": {k: [list(s), x] for k, (s, x) in self._origins.items()}}  # fmt: skip
 
     def _restore(self, saved: Mapping) -> None:
         mine = self.checkpoint()
         _need(set(saved) == set(mine) and all(saved[k] == mine[k] for k in ("schema", "plan_sha256", "run_id", "code")), "检查点不属于这张图、这份代码或这次运行")
         self._states, self._last_ns = dict(saved["states"]), saved["decision_time_ns"]
+        self._ready = dict(saved["ready"])
         self._origins = {k: (tuple(s), x) for k, (s, x) in saved["origins"].items()}
 
     # 执行
@@ -155,31 +158,32 @@ class _Step:
             out[port].append(Received(name, subject, e))
         return {k: tuple(v) for k, v in out.items()}
 
-    def deadlines(self, leaf: Leaf, start: int) -> tuple[int, int]:
-        """上级的截止，以及再计入本节点时限之后的截止。"""
+    def deadlines(self, leaf: Leaf, begun: int, start: int) -> tuple[int, int]:
+        """上级的截止，以及再计入本节点时限之后的截止。等待状态的时间计入各层复合模块，不计入本节点自己的时限。"""
         end = self.run.deadline_ns
         for g in leaf.groups:
-            own = end if g.timeout_ns is None else start + g.timeout_ns
+            own = end if g.timeout_ns is None else begun + g.timeout_ns
             end = min(end, self.group_end.setdefault(g.path, own))
         return end, end if leaf.node.timeout_ns is None else min(end, start + leaf.node.timeout_ns)
 
     def visit(self, leaf: Leaf) -> None:
-        start = self.cursor if self.s._now is None else max(self.cursor, self.s._now())
+        begun = self.cursor if self.s._now is None else max(self.cursor, self.s._now())
+        start = max(begun, self.s._ready.get(leaf.path, begun))  # 等到上一决策时刻写的状态可读
         inputs, subject = self.upstream(leaf), self.run.subjects[leaf.scope]
-        above, deadline = self.deadlines(leaf, start)
+        above, deadline = self.deadlines(leaf, begun, start)
         row = {"path": leaf.path, "scope": leaf.scope, "module": [leaf.spec.module_id, leaf.spec.version], "deadline_ns": deadline, "seed": self.seed(leaf, subject),
                "upstream": [[p, r.source, r.envelope.sha256] for p, got in inputs.items() for r in got], "shared_from": None, "reserved": None, "reads": []}  # fmt: skip
-        write = lambda status, reason: self.envelope(leaf, inputs, subject, status, reason, start, start)  # noqa: E731
+        write = lambda status, reason, at=begun: self.envelope(leaf, inputs, subject, status, reason, at, at)  # noqa: E731
         key = self.key(leaf, inputs, subject, above, row["seed"])
         if start >= deadline:
-            e = write(EXPIRED, "deadline_passed")
+            e = write(EXPIRED, "deadline_passed", max(begun, deadline))
         elif (blocked := self.blocked(leaf, inputs)) is not None:
             e = write(*blocked)
         elif (hit := self.lookup(key)) is not None:
             row["shared_from"], e = hit
             if e.available_at_ns > deadline:
                 e = self.envelope(leaf, inputs, subject, EXPIRED, "deadline", start, deadline)
-        elif not self.meter.allows(leaf):
+        elif leaf.spec.provider and not leaf.node.limits.calls or not self.meter.allows(leaf):  # 外发须先预留到至少一次调用
             e = write(OVER_BUDGET, "reservation")
         else:
             e = self.call(leaf, inputs, subject, start, deadline, row)
@@ -190,6 +194,8 @@ class _Step:
 
     def blocked(self, leaf: Leaf, inputs) -> tuple[str, str] | None:
         """不运行即可得出的失败。"""
+        if leaf.path in self.s._lost:
+            return ERROR, "state_lost"
         for p in leaf.spec.inputs:
             bad = [r for r in inputs[p.name] if not r.envelope.ok]
             if bad and not p.tolerant:
@@ -200,8 +206,10 @@ class _Step:
         if leaf.spec.provider:
             if "external" not in self.run.permissions.capabilities:
                 return DENIED, "external_disabled"
-            allowed = self.run.permissions.egress.get(leaf.spec.provider, ())
-            if extra := sorted((_sources(inputs) | set(self.kept(leaf)[0])) - set(allowed)):
+            if leaf.spec.provider not in self.run.permissions.egress:
+                return DENIED, f"egress:{leaf.spec.provider}:unlisted"
+            found = _sources(inputs) | set(self.kept(leaf)[0]) or {_own(leaf)}  # 没有输入的也能看到样本与市场，须许可它自己
+            if extra := sorted(found - set(self.run.permissions.egress[leaf.spec.provider])):
                 return DENIED, f"egress:{leaf.spec.provider}:{','.join(extra)}"
         return None
 
@@ -217,9 +225,7 @@ class _Step:
             result = self.s._modules[leaf.path].run(inputs, ctx)
             if not isinstance(result, Result):
                 result = Result.failed("bad_output", used=None)
-        except Halt:
-            raise
-        except Exception as e:  # noqa: BLE001 一个模块出错不中断整张图；只记类型，消息里可能有输入内容
+        except Exception as e:  # noqa: BLE001 一个模块出错不中断整张图；只记类型，消息里可能有输入内容。Halt 不在此列，照常向上抛出
             result = Result.failed(type(e).__name__, used=None)
         actual = node.limits if result.used is None else result.used
         self.meter.charge(leaf, actual)
@@ -232,8 +238,13 @@ class _Step:
             status, reason = OVER_BUDGET, "used_more_than_reserved"
         if finish > deadline:
             status, reason, finish = EXPIRED, "deadline", deadline
+            if spec.state_version == INSTANCE:
+                self.s._lost.add(leaf.path)
         if result.state is not None and status in (OK, ABSTAINED):
             self.s._states[leaf.path] = result.state
+            self.s._ready[leaf.path] = finish
+        elif spec.state_version == INSTANCE:
+            self.s._ready[leaf.path] = finish
         e = self.envelope(leaf, inputs, subject, status, reason, start, finish, result, watched, account)
         if spec.state_version:  # 失败或过期也记：对象内部的状态可能已经改变
             self.s._origins[leaf.path] = e.sources, e.exploratory
@@ -267,7 +278,7 @@ class _Step:
         carried = inherited(subject, [r for got in inputs.values() for r in got], leaf.spec, result)
         kept, unproven = self.kept(leaf)
         found = {*carried["sources"], *kept, *(watched.sources if watched else ()), *((ACCOUNT,) if account is not None else ())}
-        carried["sources"] = tuple(sorted(found or {f"module:{leaf.spec.module_id}"}))  # 什么都没有读的节点，来源就是它自己
+        carried["sources"] = tuple(sorted(found or {_own(leaf)}))  # 什么都没有读的节点，来源就是它自己
         carried["exploratory"] |= unproven or bool(watched and watched.unproven)
         if ok and isinstance(result.payload, PredictionRequest):  # 改写出的请求另算一个，原请求仍留在依据里
             carried["requests"] = tuple(sorted({*carried["requests"], result.payload.digest()}))
@@ -305,6 +316,10 @@ class _Step:
         self.shared[key] = leaf.path, e
         if self.s._cache is not None and e.status in (OK, ABSTAINED):  # 失败只在本次运行内共享，下次可以重试
             self.s._cache[key] = e
+
+
+def _own(leaf: Leaf) -> str:
+    return f"module:{leaf.spec.module_id}"
 
 
 def _sources(inputs) -> set[str]:

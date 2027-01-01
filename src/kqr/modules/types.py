@@ -590,8 +590,11 @@ class Context:
     order_environment: str | None = None  # 意图与撤单须写的委托环境，可以与行情环境不同；为空时不接受意图
 
 
-class Halt(Exception):
-    """须让整次运行停下的错误，不当作一个节点的失败。例如封存记录里没有这次调用。"""
+class Halt(BaseException):
+    """须让整次运行停下的错误，不当作一个节点的失败，也不当作策略放弃。例如封存记录里没有这次调用。
+
+    不继承 Exception：回放入口把策略的普通异常记为放弃并继续，这一种不能被它接住。
+    """
 
 
 class Module(Protocol):
