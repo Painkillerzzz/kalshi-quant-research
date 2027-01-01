@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from kqr.catalog.types import ContractQuery
+from kqr.catalog.types import CatalogMember, ContractQuery
 from kqr.core.strict import strict
 from kqr.models.interface import Abstention, Label, MarketTerms, Prediction, TrainingExample
 from kqr.replay.api import Event, Kind
@@ -87,44 +87,64 @@ class Roll:
     listings: tuple[tuple[str, int, int, tuple[str, ...]], ...] = ()  # (系列, 时刻, 目录的起点, 证据)
 
 
-def recover(cases: tuple[Case, ...], catalog: ContractQuery, environment: str, series: Iterable[str], decisions: range, max_listing_age_ns: int) -> Roll:
-    """逐个决策时刻从目录取当时已知的市场，与全集核对，不依赖盘口。
+@dataclass(frozen=True)
+class Roster:
+    """各决策时刻目录里已知的市场。只取自目录，与策略、模型和盘口无关。"""
 
-    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。目录证明不了完整的时刻无从核对，整次作废。
-    """
-    listed: dict[tuple[str, int], dict[str, tuple[Case, MarketTerms]]] = {}
-    for c in cases:
-        listed.setdefault((c.series_ticker, c.decision_time_ns), {}).update((m.ticker, (c, m)) for m in c.markets)
-    unusable, blocked, listings = [], {}, []
+    members: Mapping[tuple[str, int], tuple[CatalogMember, ...]]  # (系列, 时刻) → 全部已知市场
+    unseen: tuple[tuple[str, int], ...]  # 目录走完之后才提到、还没有见到市场的事件，各至少计一项
+    listings: tuple[tuple[str, int, int, tuple[str, ...]], ...]  # (系列, 时刻, 目录的起点, 证据)
+
+    def due(self, series: str, t: int) -> tuple[CatalogMember, ...]:
+        """当时未收盘的，含收盘时刻不明的。"""
+        return tuple(m for m in self.members[series, t] if m.close_time_ns is None or m.close_time_ns > t)
+
+
+def roster(catalog: ContractQuery, environment: str, series: Iterable[str], decisions: range, max_listing_age_ns: int) -> Roster:
+    """逐个决策时刻取名单。目录证明不了完整的时刻无从核对，整次作废。"""
+    members, unseen, listings = {}, [], []
     for s in sorted(series):
         for t in decisions:
             r = catalog.roster_as_of(environment, s, t, max_listing_age_ns=max_listing_age_ns)
             if not r.complete:
                 raise ValueError(f"{s} 在 {t} 的目录不能证明完整（{r.reason}），无从核对预测全集")
-            given, events = listed.get((s, t), {}), {}
-            if unknown := set(given) - {m.ticker for m in r.members}:
-                raise ValueError(f"预测全集含目录当时没有的市场: {min(unknown)}，时刻 {t}")
-            for c, _ in given.values():
-                events[c.event_ticker] = c.key
-            for m in r.members:
-                c, terms = given.get(m.ticker, (None, None))
-                if c and m.event_ticker not in (None, c.event_ticker):
-                    raise ValueError(f"{m.ticker} 所属的事件与目录不符")
-                if c and m.reason is None and m.close_time_ns != terms.close_time_ns:
-                    raise ValueError(f"{m.ticker} 的收盘时刻与目录当时所知不符，时刻 {t}")
-                if c is None and m.close_time_ns is not None and m.close_time_ns <= t:
-                    continue
-                if m.reason is not None:
-                    if c is None:
-                        unusable.append((m.ticker, m.event_ticker, t, m.reason))
-                    if key := c.key if c else events.get(m.event_ticker):
-                        blocked[key] = None
-                elif c is None:
-                    raise ValueError(f"目录当时已有的市场没有列入预测全集: {m.ticker}，时刻 {t}")
-            # 目录走完时已知而没有市场的事件，当时没有未收盘的市场；之后才提到的，市场数目未知，至少计一项
-            unusable += [("", e.event_ticker, t, "no_markets_seen") for e in r.events_without_markets if e.first_seen_ns > r.listed_at_ns]
+            members[s, t] = r.members
+            # 目录走完时已知而没有市场的事件，当时没有未收盘的市场；之后才提到的，市场数目未知
+            unseen += [(e.event_ticker, t) for e in r.events_without_markets if e.first_seen_ns > r.listed_at_ns]
             listings.append((s, t, r.listed_at_ns, r.evidence_ids))
-    return Roll(cases, tuple(unusable), tuple(blocked), tuple(listings))
+    return Roster(members, tuple(unseen), tuple(listings))
+
+
+def recover(cases: tuple[Case, ...], known: Roster) -> Roll:
+    """逐个决策时刻把全集与目录当时已知的市场核对，不依赖盘口。
+
+    当时未收盘（含收盘时刻不明）的市场须全部列入，定义不可用的除外，后者由此计入分母。
+    """
+    listed: dict[tuple[str, int], dict[str, tuple[Case, MarketTerms]]] = {}
+    for c in cases:
+        listed.setdefault((c.series_ticker, c.decision_time_ns), {}).update((m.ticker, (c, m)) for m in c.markets)
+    unusable, blocked = [("", event, t, "no_markets_seen") for event, t in known.unseen], {}
+    for (s, t), members in known.members.items():
+        given, due = listed.get((s, t), {}), {m.ticker for m in known.due(s, t)}
+        if unknown := set(given) - {m.ticker for m in members}:
+            raise ValueError(f"预测全集含目录当时没有的市场: {min(unknown)}，时刻 {t}")
+        events = {c.event_ticker: c.key for c, _ in given.values()}
+        for m in members:
+            c, terms = given.get(m.ticker, (None, None))
+            if c and m.event_ticker not in (None, c.event_ticker):
+                raise ValueError(f"{m.ticker} 所属的事件与目录不符")
+            if c and m.reason is None and m.close_time_ns != terms.close_time_ns:
+                raise ValueError(f"{m.ticker} 的收盘时刻与目录当时所知不符，时刻 {t}")
+            if c is None and m.ticker not in due:
+                continue
+            if m.reason is not None:
+                if c is None:
+                    unusable.append((m.ticker, m.event_ticker, t, m.reason))
+                if key := c.key if c else events.get(m.event_ticker):
+                    blocked[key] = None
+            elif c is None:
+                raise ValueError(f"目录当时已有的市场没有列入预测全集: {m.ticker}，时刻 {t}")
+    return Roll(cases, tuple(unusable), tuple(blocked), known.listings)
 
 
 def check_replay(roll: Roll, events: Iterable[Event], decisions: range) -> tuple[Case, ...]:
