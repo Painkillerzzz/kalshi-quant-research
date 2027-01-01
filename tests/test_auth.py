@@ -572,7 +572,8 @@ def test_every_directory_check_leaves_a_receipt(tmp_path, keys, monkeypatch):
 
 def directory(*pages, first_cursor=None):
     """逐页的目录响应，各页相隔 1 毫秒收到。pages 为 [{市场: 规则文本}, …]。"""
-    row = lambda m, rule: {"ticker": m, "event_ticker": "SYNB-1", "status": "active", "market_type": "binary", "open_time": stamp(-60), "close_time": stamp(600), "rules_primary": rule}  # noqa: E731
+    row = lambda m, rule: {"ticker": m, "event_ticker": "SYNB-1", "status": "active", "market_type": "binary", "open_time": opens, "close_time": closes, "rules_primary": rule}  # noqa: E731
+    opens, closes = stamp(-60), stamp(600)  # 只取一次：各行分别取时，恰好跨秒就成了两页内容不同
     now, out = time.time_ns(), []
     for i, markets in enumerate(pages):
         text = json.dumps({"markets": [row(m, rule) for m, rule in markets.items()], "cursor": f"p{i + 1}" if i + 1 < len(pages) else ""})

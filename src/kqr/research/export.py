@@ -22,7 +22,7 @@ from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
-from kqr.replay.provenance import VenueLog
+from kqr.replay.provenance import VenueLog, ledger_digest
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
 from kqr.research.settlements import check_content
@@ -188,15 +188,15 @@ def export_run(
     booked = {digest(encode(f)) for f, _ in facts if isinstance(f, (Determination, SettlementPaid))}
     issues |= {f"settlement_not_booked: {f.ticker}" for at, f in exchange.settled if f.ticker in refs and at <= end_ns and digest(encode(f)) not in booked}
     issues |= {f"scenario_exit_fee: {v.fee_version_id}" for v in valuations if v.fee_status not in (None, "verified")} | found
-    ledger_digest = digest([[book.environment, book.precision, book.precision_verified], [[at, encode(f)] for f, at in facts]])
+    ledger_sha256 = ledger_digest(book, facts)
     inputs = {
-        "ledger": ledger_digest, "manifest": source.result.manifest_sha256, "trace": source.result.trace_sha256,  # 清单已含全部事件的摘要
+        "ledger": ledger_sha256, "manifest": source.result.manifest_sha256, "trace": source.result.trace_sha256,  # 清单已含全部事件的摘要
         "period": [start_ns, end_ns], "marks": marks, "max_quote_age_ns": max_quote_age_ns, "groups": groups,
         "records": [plain(r) for r in exchange.venue.records()], "valuations": [plain(v) for v in valuations],
         "fees": fee_evidence, "issues": sorted(issues),
     }  # fmt: skip
     return TradingRun(
-        ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
+        ledger_sha256, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
         (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills), {m: tuple(map(tuple, rows)) for m, rows in exchange.log_of_venue.rows.items()},
     )  # fmt: skip
 

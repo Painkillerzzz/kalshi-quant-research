@@ -95,6 +95,8 @@ class Job:
     questions: Mapping[str, PredictionRequest]
     params: Mapping[str, str]
     seed: int
+    evaluate_on: str
+    groups: Mapping[str, str]  # 样本 → 冻结的分组，含训练、验证与待答样本；切分与评分都按它，拟合的权重也须按它
 
 
 class Labels(Protocol):
@@ -147,7 +149,8 @@ class DevSet:
     def job(self, fold: int, evaluate_on: str, *, params: Mapping[str, str], seed: int) -> Job:
         if evaluate_on not in ("validation", "test"):
             raise ValueError("只能评估验证段或测试段")
-        return Job(self._at(fold).fold, self.training(fold), self.training(fold, "validation") if evaluate_on == "test" else {}, self.questions(fold, evaluate_on), dict(params), seed)
+        parts = self.training(fold), self.training(fold, "validation") if evaluate_on == "test" else {}, self.questions(fold, evaluate_on)
+        return Job(self._at(fold).fold, *parts, dict(params), seed, evaluate_on, {i: self.samples[i].group_id for part in parts for i in part})
 
     def _at(self, fold: int) -> Allocation:
         if type(fold) is not int or not 0 <= fold < len(self.allocations):
