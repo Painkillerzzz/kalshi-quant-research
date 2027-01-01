@@ -23,7 +23,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/4"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，不再接受
+RECORD_SCHEMA = "book-provenance/5"  # /2 及更早没有逐次决策的覆盖，/3 没有龄期上限，/4 没有策略实际使用的上限，不再接受
 
 
 class Unverified(RuntimeError):
@@ -39,6 +39,28 @@ def _covered(w: BookWindow, start_ns: int, end_ns: int, latency) -> None:
 def _record(**values) -> dict:
     record = {"schema": RECORD_SCHEMA, **values}
     return record | {"record_sha256": digest(record)}
+
+
+class _Watched:
+    """记下策略查询盘口时实际用的龄期上限，其余原样转交。引擎自己为成交归因所做的查询不经过这里。"""
+
+    def __init__(self, strategy: Strategy):
+        self.strategy_id, self.version, self.config = strategy.strategy_id, strategy.version, strategy.config
+        self._decide, self.ages = strategy.decide, set()
+
+    def decide(self, clock, state, account, params):
+        ages = self.ages
+
+        class State:
+            __slots__ = ()
+
+            def as_of(self, entity, *, max_age_ns, min_tier="V2"):
+                answer = state.as_of(entity, max_age_ns=max_age_ns, min_tier=min_tier)
+                if entity[1] == "book":
+                    ages.add(max_age_ns)
+                return answer
+
+        return self._decide(clock, State(), account, params)
 
 
 def _reason(a) -> str | None:
@@ -78,7 +100,7 @@ def replay_from_books(
     """由登记的标准层运行一次回放。events 与 sources 只给盘口以外的部分；盘口窗口为 [首次决策, until_ns)。
 
     config.inputs["book"] 可以不给，给了就须与实物相符。
-    max_age_ns 为登记的盘口龄期上限，只用于判断覆盖；策略自己的查询不受它约束，两者须由登记保证一致。
+    max_age_ns 为登记的盘口龄期上限，只用于判断覆盖，不约束策略的查询；策略实际用过的上限另记在 policy_ages_ns，收样时核对两者一致。
     """
     if max_age_ns is not None and (type(max_age_ns) is not int or max_age_ns < 0):
         raise ValueError("龄期上限须为非负整数")
@@ -102,11 +124,13 @@ def replay_from_books(
         _covered(w, config.start_ns, config.end_ns, plain(config.latency))
         windows.append(w)
         feeds.append(book_feed((books.environment, m), changes))
-    result = replay(replace(config, inputs={**config.inputs, "book": actual}), others, {**sources, "book": books}, strategy, venue, account, feeds=feeds)
+    watched = _Watched(strategy)
+    result = replay(replace(config, inputs={**config.inputs, "book": actual}), others, {**sources, "book": books}, watched, venue, account, feeds=feeds)
     return result, _record(
         policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
+        policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)),
     )  # fmt: skip
 
 
@@ -144,14 +168,8 @@ def verify_book_events(manifest: Mapping, books: BookStore, windows: Sequence[Bo
     )  # fmt: skip
 
 
-def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> None:
-    """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
-
-    同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：记录与运行相符；目标市场非空，逐一有窗口，且至少一次决策
-    时撮合有可用盘口、策略也看得到且未超过登记的龄期上限，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
-    发生在该市场的窗口之内。
-    撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
-    """
+def _intact(result: ReplayResult, record: Mapping) -> int:
+    """记录完好、属于这次运行，且各市场的覆盖恰为全部决策。返回决策次数，由运行清单推出，不取自覆盖记录。"""
     stated = {k: v for k, v in record.items() if k != "record_sha256"}
     if digest(stated) != record.get("record_sha256") or record.get("policy_book") != "same_store":
         raise Unverified("没有完好的同源记录")
@@ -159,6 +177,35 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
         raise Unverified(f"同源记录格式不是 {RECORD_SCHEMA}")
     if (record["replay_manifest_sha256"], record["trace_sha256"]) != (sha256(lines([result.manifest])), sha256(lines(result.trace))):
         raise Unverified("同源记录不属于这次运行")
+    total = len(range(*(result.manifest[k] for k in ("start_ns", "end_ns", "step_ns"))))
+    if record["coverage"].keys() != {w["market"] for w in record["windows"]}:
+        raise Unverified("覆盖记录与盘口窗口的市场不一致")
+    for m, rows in record["coverage"].items():
+        at = 0
+        for row in rows:
+            if len(row) != 5 or any(type(x) is not int for x in row[:2]) or type(row[2]) is not bool or any(x is not None and (type(x) is not str or not x) for x in row[3:]):
+                raise Unverified(f"{m} 的覆盖记录字段不合法")
+            if row[0] != at or row[1] <= at or row[3] is not None and row[4] is None:
+                raise Unverified(f"{m} 的覆盖记录有缺段、重叠、空段或自相矛盾")
+            at = row[1]
+        if at != total:
+            raise Unverified(f"{m} 的覆盖记录止于第 {at} 次决策，运行共 {total} 次")
+    return total
+
+
+def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str], *, joint: bool = False) -> None:
+    """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
+
+    同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：
+    - 记录完好、与运行相符，覆盖恰为全部决策；策略查询盘口用的龄期上限与登记的一致。
+    - 目标市场非空，逐一有窗口，且至少一次决策时撮合有可用盘口、策略也看得到且未过期，否则没有数据会被当作没有交易。
+      须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
+    - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
+      撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
+    """
+    _intact(result, record)
+    if other := [x for x in record["policy_ages_ns"] if x != record["max_age_ns"]]:
+        raise Unverified(f"策略查询盘口用的龄期上限 {other} 与登记的 {record['max_age_ns']} 不一致")
     targets, windows = set(targets), {w["market"]: w for w in record["windows"]}
     if not targets:
         raise Unverified("没有目标市场")
@@ -183,10 +230,13 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
     if empty := sorted(m for m in targets if not any(usable and unfit is None for _, _, usable, _, unfit in record["coverage"][m])):
         raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到未过期的可用盘口：{', '.join(empty)}")
+    if joint and not joint_coverage(result, record, targets)["joint"]:
+        raise Unverified("没有一次决策时各目标市场同时有效")
 
 
-def joint_coverage(record: Mapping, targets: Iterable[str]) -> dict:
+def joint_coverage(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> dict:
     """各目标在同一次决策时都有效（撮合可用、策略看得到且未过期）的各段 [首次序号, 末次序号之后) 与次数。分母为全部决策，不剔除缺腿的。"""
+    total = _intact(result, record)
     if not (targets := set(targets)) or not targets <= record["coverage"].keys():
         raise Unverified("目标市场为空或没有覆盖记录")
     lost = Counter()  # 差分：每个序号上无效的目标数
@@ -195,7 +245,6 @@ def joint_coverage(record: Mapping, targets: Iterable[str]) -> dict:
             if not usable or unfit is not None:
                 lost[a] += 1
                 lost[b] -= 1
-        total = record["coverage"][m][-1][1]
     runs, bad, start = [], 0, 0
     for i in sorted(lost):
         if not bad and i > start:

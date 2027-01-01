@@ -12,14 +12,13 @@ from test_replay_chain import TICKER as CHAIN_TICKER
 from test_replay_full_chain import TICKER, BuyWhenDiscovered, Contracts, catalog, lifecycle, rules_from, settlement_events
 
 from kqr.book.store import StoreInvalid
-from kqr.core.canonical import digest, sha256
+from kqr.core.canonical import digest
 from kqr.core.visibility import FactTable
 from kqr.ledger.types import CancelRequested
-from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
+from kqr.replay.api import Decision, Event, GateResult, Kind, LatencyModel, Report, Submission, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, require_sample, verify_book_events
-from kqr.replay.record import lines
 from kqr.replay.timeline import book_events
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
@@ -316,11 +315,6 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
     assert {t["report"]["request_id"] for t in cancelled[0].trace if t["type"] == "report"} == {"i1"}
     require_sample(*cancelled, [CHAIN_TICKER])
-    r, record = cancelled  # 账户自行撤单记为 guard，与策略撤单同样处理
-    trace = tuple({**t, "type": "guard", "cause": "report"} if t["type"] == "gate" and t["at_ns"] == 3000 * MS else t for t in r.trace)
-    assert trace != r.trace
-    stated = {k: v for k, v in record.items() if k != "record_sha256"} | {"trace_sha256": sha256(lines(trace))}
-    require_sample(replace(r, trace=trace), stated | {"record_sha256": digest(stated)}, [CHAIN_TICKER])
     with pytest.raises(Unverified, match="窗口之外"):  # 不撤单则挂到 4.6 秒，跨出窗口
         require_sample(*go({1000 * MS: (order,)}, 4500), [CHAIN_TICKER])
     require_sample(*go({1000 * MS: (order,)}, 4700), [CHAIN_TICKER])
@@ -417,7 +411,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/3"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/4"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -462,6 +456,7 @@ def test_逐次决策的覆盖与策略和撮合各自所见一致(store):  # no
 
             _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, Look(), StubVenue(), StubAccount(), max_age_ns=limit)
             rows, times = record["coverage"][M1], config.decision_times()
+            assert record["policy_ages_ns"] == [limit]
             assert [i for a, b, *_ in rows for i in range(a, b)] == list(range(len(times)))
             for a, b, usable, reason, unfit in rows:
                 for i in range(a, b):
@@ -508,21 +503,127 @@ def test_两市场只交错可用时不算共同有效且仍留在分母(store):
     books = store(t)
     r, record = replay_from_books(settings(5 * S + 1, end_ns=35 * S, step_ns=S), books.root, sha(books), [M1, M2], 38 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
     require_sample(r, record, [M1, M2])  # 各自都有过有效决策
-    assert all(joint_coverage(record, [m])["joint"] > 5 for m in (M1, M2))
-    assert joint_coverage(record, [M1, M2]) == {"decisions": 30, "joint": 0, "runs": []}
+    assert all(joint_coverage(r, record, [m])["joint"] > 5 for m in (M1, M2))
+    assert joint_coverage(r, record, [M1, M2]) == {"decisions": 30, "joint": 0, "runs": []}
+    with pytest.raises(Unverified, match="同时有效"):
+        require_sample(r, record, [M1, M2], joint=True)
+    require_sample(r, record, [M1], joint=True)
     for bad in ([], [M1, "SYN-M3"]):
         with pytest.raises(Unverified):
-            joint_coverage(record, bad)
+            joint_coverage(r, record, bad)
 
 
-def test_共同有效的各段与逐次判断一致():
-    r = random.Random(3)
-    for _ in range(200):
-        n, flags = r.randrange(1, 12), {}
-        for m in "ABC"[: r.randrange(1, 4)]:
-            flags[m] = [(r.random() < 0.8, r.choice([None, None, None, "stale"])) for _ in range(n)]
-        record = {"coverage": {m: [[i, i + 1, u, None, x] for i, (u, x) in enumerate(f)] for m, f in flags.items()}}
-        got = joint_coverage(record, flags)
-        want = [i for i in range(n) if all(f[i] == (True, None) for f in flags.values())]
-        assert [i for a, b in got["runs"] for i in range(a, b)] == want
-        assert (got["decisions"], got["joint"]) == (n, len(want)) and all(a[1] < b[0] for a, b in zip(got["runs"], got["runs"][1:], strict=False))
+def resealed(record, **changes):
+    """改动后重算记录摘要：摘要只防意外损坏，不能代替内容核对。"""
+    stated = {k: v for k, v in {**record, **changes}.items() if k != "record_sha256"}
+    return stated | {"record_sha256": digest(stated)}
+
+
+def many(books, n):
+    return replay_from_books(settings(15 * S, end_ns=15 * S + n), books.root, sha(books), [M1, M2], 25 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+
+def test_共同有效的各段与逐次判断一致(store):  # noqa: F811
+    r, books = random.Random(3), store(tape())
+    for n in range(1, 11):
+        run_, record = many(books, n)
+        for _ in range(20):
+            flags = {m: [(r.random() < 0.8, r.choice([None, None, None, "stale"])) for _ in range(n)] for m in (M1, M2)}
+            got = joint_coverage(run_, resealed(record, coverage={m: [[i, i + 1, u, None, x] for i, (u, x) in enumerate(f)] for m, f in flags.items()}), [M1, M2])
+            want = [i for i in range(n) if all(f[i] == (True, None) for f in flags.values())]
+            assert [i for a, b in got["runs"] for i in range(a, b)] == want
+            assert (got["decisions"], got["joint"]) == (n, len(want)) and all(a[1] < b[0] for a, b in zip(got["runs"], got["runs"][1:], strict=False))
+
+
+def test_覆盖记录不完整时一律拒绝而不虚增(store):  # noqa: F811
+    run_, record = many(store(tape()), 3)
+    ok, whole = [True, None, None], [[0, 3, True, None, None]]
+    good = resealed(record, coverage={M1: whole, M2: [[0, 1, *ok], [1, 2, False, None, None], [2, 3, *ok]]})
+    for targets in ([M1, M2], [M2, M1]):
+        assert joint_coverage(run_, good, targets) == {"decisions": 3, "joint": 2, "runs": [[0, 1], [2, 3]]}
+    for rows in ([[0, 1, *ok], [2, 3, *ok]], [[0, 2, *ok]], [[0, 4, *ok]], [[1, 3, *ok]], [[0, 2, *ok], [1, 3, *ok]], [], [[0, 0, *ok], [0, 3, *ok]],  # 缺段、截尾、超出、缺头、重叠、空、零长
+                 [[0, 3, 1, None, None]], [[0, 3, True, None]], [[0, 3, True, "stale", None]], [[0, 3, True, None, ""]], [[False, 3, *ok]]):  # fmt: skip
+        for a, b in ((rows, whole), (whole, rows)):
+            bad = resealed(record, coverage={M1: a, M2: b})
+            for targets in ([M1, M2], [M2, M1], [M1]):
+                for check in (joint_coverage, require_sample):
+                    with pytest.raises(Unverified, match="覆盖记录"):
+                        check(run_, bad, targets)
+    for changed in ({M1: whole}, {M1: whole, M2: whole, "SYN-M3": whole}):
+        with pytest.raises(Unverified, match="不一致"):
+            joint_coverage(run_, resealed(record, coverage=changed), [M1])
+    with pytest.raises(Unverified, match="同源记录"):
+        joint_coverage(run_, {**record, "coverage": {M1: whole, M2: whole}}, [M1])
+
+
+def test_策略实际所用龄期上限与登记不一致时不得收入样本(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(60, 2, M1)
+    books = store(t)
+
+    def go(used, registered, at=13 * S):  # 盘口此时已有 3 秒
+        class Look(NeverTrade):
+            def decide(self, clock, state, account, params):
+                for age in used:
+                    state.as_of(("synthetic", "book", M1), max_age_ns=age)
+                return super().decide(clock, state, account, params)
+
+        return replay_from_books(settings(at), books.root, sha(books), [M1], 50 * S, [], {}, Look(), StubVenue(), StubAccount(), max_age_ns=registered)
+
+    for used, registered in (([1 * S], 5 * S), ([None], 5 * S), ([5 * S], None), ([5 * S, 1 * S], 5 * S)):
+        r, record = go(used, registered)
+        assert record["coverage"][M1][0][4] is None and record["policy_ages_ns"] == sorted(used, key=lambda x: x or 0)
+        with pytest.raises(Unverified, match="龄期上限"):
+            require_sample(r, record, [M1])
+    for used, registered in (([5 * S], 5 * S), ([None], None), ([], 5 * S)):
+        require_sample(*go(used, registered), [M1])
+
+
+class Halting(LedgerAccount):
+    """自 halt_ns 起自行撤掉未终结的委托；撤单先到而被拒时补撤。"""
+
+    def __init__(self, halt_ns):
+        super().__init__()
+        self.halt_ns, self.open, self.tries, self.waiting, self.closed = halt_ns, False, 0, False, 0
+
+    def on_intents(self, intents, now_ns):
+        self.open = True
+        return super().on_intents(intents, now_ns)
+
+    def on_report(self, report, now_ns):
+        super().on_report(report, now_ns)
+        if report.kind in ("closed", "rejected"):
+            self.open, self.closed = False, self.closed + 1
+        if report.kind == "cancel_rejected":
+            self.waiting = False
+
+    def on_clock(self, now_ns):
+        if now_ns < self.halt_ns or not self.open or self.waiting:
+            return GateResult((), ())
+        self.tries, self.waiting = self.tries + 1, True
+        return GateResult((Submission(f"guard:i1:{self.tries}", (ENV, CHAIN_TICKER), CancelRequested(ENV, "i1", "halt")),), ())
+
+
+def test_账户自行撤单经真实引擎运行后归到原委托且只释放一次(store):  # noqa: F811
+    books = store(recorded(lambda t: quiet_until(t, 8, 2)))
+    order, seen = replace(intent(tif="gtc"), valid_until_ns=4600 * MS), set()
+
+    def go(seed, jitter, end, halt=2000):
+        config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), TiePolicy.ADVERSE_FIRST, seed, {}, {}, "test")
+        venue, account = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), Halting(halt * MS)
+        strategy = FixedIntents({1000 * MS: (order,)}, config.decision_times())
+        out = replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, account)
+        account.ledger.audit()
+        assert account.closed == 1 and account.ledger.shard(0).reserved_e6 == 0
+        return out, account, venue
+
+    for seed in range(12):
+        (r, record), account, venue = go(seed, 1500, 7500)
+        assert sum(len(t["submissions"]) for t in r.trace if t["type"] == "guard") == account.tries
+        require_sample(r, record, [CHAIN_TICKER])
+        seen |= {t["report"]["kind"] for t in r.trace if t["type"] == "report"} | {("补撤", account.tries > 1), ("部分成交", venue.record("i1").filled_e2 > 0)}
+    assert {"cancel_rejected", "closed", "fill", ("补撤", True), ("补撤", False), ("部分成交", True)} <= seen
+    (r, record), *_ = go(1, 0, 4500, halt=9000)  # 没有及时停机，挂到 4.6 秒才到期
+    with pytest.raises(Unverified, match="窗口之外"):
+        require_sample(r, record, [CHAIN_TICKER])
