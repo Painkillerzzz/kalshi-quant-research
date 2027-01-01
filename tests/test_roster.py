@@ -222,16 +222,28 @@ def test_a_bad_page_of_one_capture_does_not_break_another():
     assert r.complete and r.listed_at_ns == T0 and (r.last_failure.reason, r.last_failure.at_ns) == ("unreadable_page", T0 + S)
 
 
-@pytest.mark.parametrize(("run", "whole"), [("r", True), (None, False)])
-def test_a_page_fetched_again_is_a_retry_only_inside_one_capture(run, whole):
-    """续传重取最后一页，以新取的为准。没有采集标识时分不清是重试还是另一次查询。"""
+@pytest.mark.parametrize(("run", "again", "why"), [("r", [2, 3], None), ("r", [3, 2], None), ("r", [3], "resume_mismatch"), ("r", [], "resume_mismatch"), (None, [2, 3], "cursor_unmatched")])
+def test_a_page_fetched_again_is_a_retry_only_with_its_anchor_inside_one_capture(run, again, why):
+    """续传重取某页须仍含当时的首条，与采集器同一条件；换了内容即游标可能已失效。没有采集标识时分不清是重试还是另一次查询。"""
     t = Tape()
+    (whole,) = listing(t, 0, [row(1)])
     refs = []
-    for n, (rows, cursor, following) in enumerate([([row(1)], None, "a"), ([row(2)], "a", "b"), ([row(3)], "a", "c"), ([row(4)], "c", "")]):
+    for n, (rows, cursor, following) in enumerate([([row(1)], None, "a"), ([row(2)], "a", "b"), ([row(k) for k in again], "a", "c"), ([row(4)], "c", "")], 10):
         refs.append(page(t, n, rows, cursor, following))
         t.rows[-1]["run_id"] = run
-    r = roster(t, 5)
-    assert r.complete == whole and r.evidence_ids == ((refs[0], *refs[2:]) if whole else ()) and set(names(r)) == {"E1", "E2", "E3", "E4"}
+    r, failed = roster(t, 20), roster(t, 12).last_failure
+    assert r.evidence_ids == ((whole,) if why else (refs[0], *refs[2:])) and r.complete and set(names(r)) == {"E1", "E2", "E4", *(f"E{k}" for k in again)}
+    assert (failed and failed.reason) == why and (r.last_failure is None) == (why is None)
+    fresh = listing(t, 30, [row(1)], [row(2), row(3)], [row(3), row(4)])
+    assert (late := roster(t, 30)).complete and late.evidence_ids == tuple(fresh)
+
+
+def test_an_empty_page_has_no_anchor_to_check():
+    t = Tape()
+    for n, (rows, cursor, following) in enumerate([([row(1)], None, "a"), ([], "a", "b"), ([row(2)], "a", "")]):
+        page(t, n, rows, cursor, following)
+        t.rows[-1]["run_id"] = "r"
+    assert roster(t, 5).complete
 
 
 def test_a_page_asked_for_before_the_previous_one_arrived_does_not_follow_it():
@@ -320,8 +332,116 @@ def test_unreadable_nested_markets_leave_the_list_unproven_until_the_next_listin
     nested_events(t, 5, bad)
     assert [(r.complete, r.reason, r.detail) for r in (roster(t, 4), roster(t, 5))] == [(True, None, None), (False, "unsupported", "unreadable_nested_markets")]
     listing(t, 10, [row(1)])
-    nested_events(t, 11, None)
     assert roster(t, 12).complete
+
+
+@pytest.mark.parametrize("asked", [True, "true", False, None])
+@pytest.mark.parametrize("shown", [{"markets": None}, {}])
+def test_nested_markets_that_were_asked_for_but_not_given_are_not_an_empty_list(asked, shown):
+    t = Tape()
+    listing(t, 0, [row(1)])
+    t.page(5, "/events", {"events": [{"event_ticker": "SYNBTC-E1", "series_ticker": "SYNBTC", **shown}], "cursor": ""}, with_nested_markets=asked)
+    r = roster(t, 6)
+    assert (r.complete, r.detail) == ((False, "unreadable_nested_markets") if asked in (True, "true") else (True, None))
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_bad_entry_does_not_hide_the_readable_markets_beside_it(first, times):
+    t = Tape()
+    b, bad = {**row(2), "ticker": "SYNBTC-E1-B", "event_ticker": "SYNBTC-E1"}, {"event_ticker": "SYNBTC-E1"}
+    refs = [nested_events(t, n, [bad, b] if first else [b, bad]) for n in range(1, 1 + times)]
+    r = roster(t, 5)
+    assert [(m.ticker, m.evidence_id, m.close_time_ns) for m in r.members] == [("SYNBTC-E1-B", refs[0], tc.C1500)]
+    for at in (10, 20):
+        listing(t, at, [row(1)])
+        r = roster(t, at)
+        assert (r.complete, r.detail, r.missing) == (False, "missing_known_markets", ("SYNBTC-E1-B",))
+    listing(t, 30, [row(1), b])
+    assert roster(t, 30).complete and roster(t, 20) == r
+
+
+def test_a_bad_event_does_not_hide_the_markets_of_the_events_beside_it():
+    """整页不能证明归属，但其中可辨认的事件与市场仍是线索。"""
+    t = Tape()
+    good = {"event_ticker": "SYNBTC-E2", "series_ticker": "SYNBTC", "markets": [row(2)]}
+    t.page(1, "/events", {"events": [{"series_ticker": "SYNBTC"}, 1, good], "cursor": ""}, series_ticker="SYNBTC", with_nested_markets=True)
+    listing(t, 0, [row(1)])
+    r = roster(t, 5)
+    assert set(names(r)) == {"E1", "E2"} and r.detail == "unreadable_nested_markets"
+    listing(t, 10, [row(1)])
+    assert roster(t, 10).missing == ("SYNBTC-E2-T",)
+
+
+def minute(m, s=0):
+    return m * 60 + s
+
+
+def nested_b(t, at, close="14:05:00", updated="13:00:00"):
+    b = closing(close, updated or "13:00:00", ticker="SYNBTC-E1-B", event_ticker="SYNBTC-E1")
+    return nested_events(t, at, [b if updated else {k: v for k, v in b.items() if k != "updated_time"}])
+
+
+def member_b(t, at):
+    r = roster(t, at)
+    (m,) = [m for m in r.members if m.ticker == "SYNBTC-E1-B"]
+    return r, m
+
+
+B = {"ticker": "SYNBTC-E1-B"}
+
+
+def test_an_extension_of_a_market_seen_only_in_an_event_keeps_it_open():
+    """事件里 B 原定 14:05 收盘，14:03 延期到 15:00；14:06 的目录只列 A。"""
+    t = Tape()
+    n = nested_b(t, 0)
+    f = close_frame(t, minute(3), "15:00:00", **B)
+    listing(t, minute(6), [row(1)])
+    r, m = member_b(t, minute(7))
+    assert (r.complete, r.missing, r.unresolved) == (False, ("SYNBTC-E1-B",), ()) and (m.close_time_ns, m.close_evidence_ids, m.reason) == (tc.C1500, (f,), "not_yet_available")
+    before = member_b(t, minute(2))
+    assert (before[1].close_time_ns, before[1].close_evidence_ids) == (utc_ns("2030-01-01T14:05:00Z"), (n,))
+    listing(t, minute(8), [row(1), {**row(2), "ticker": "SYNBTC-E1-B", "event_ticker": "SYNBTC-E1", "updated_time": "2030-01-01T14:03:30Z"}])
+    assert roster(t, minute(8)).complete and member_b(t, minute(7)) == (r, m) and member_b(t, minute(2)) == before
+
+
+def test_without_an_extension_such_a_market_is_closed_on_time():
+    t = Tape()
+    nested_b(t, 0)
+    listing(t, minute(6), [row(1)])
+    assert roster(t, minute(7)).complete
+
+
+@pytest.mark.parametrize(("build", "close", "gap"), [
+    (lambda t: (nested_b(t, 60, "15:00:00", "14:00:30"), close_frame(t, 90, "14:05:00", sent=10, **B)), tc.C1500, "missing"),  # 迟到的旧帧
+    (lambda t: (nested_b(t, 60, updated=None), close_frame(t, 90, "15:00:00", sent=80, **B)), tc.C1500, "missing"),  # 更新时刻不详，但帧在收到之后才发出
+    (lambda t: (nested_b(t, 60, updated=None), close_frame(t, 90, "15:00:00", sent=50, **B)), None, "unresolved"),  # 分不清先后
+    (lambda t: (nested_b(t, 60, updated=None), close_frame(t, 90, "14:05:00", sent=50, **B)), utc_ns("2030-01-01T14:05:00Z"), None),  # 分不清先后，但说法一致
+    (lambda t: (nested_b(t, 60), close_frame(t, 90, "15:00:00", seq=9, **B), close_frame(t, 100, "14:04:00", seq=9, **B)), None, "unresolved"),  # 同一帧键内容矛盾
+    (lambda t: (nested_b(t, 60), t.frame(90, "close_date_updated", close_ts="x", **B)), None, "unresolved"),
+    (lambda t: (nested_b(t, 60), nested_b(t, 90, "14:04:00")), None, "unresolved"),  # 同一更新时刻，两种说法
+    (lambda t: (nested_b(t, 60), nested_b(t, 90, "15:00:00", "14:01:00")), tc.C1500, "missing"),
+    (lambda t: (t.frame(60, "created", **B), close_frame(t, 90, "15:00:00", seq=2, **B)), tc.C1500, "missing"),
+])  # fmt: skip
+def test_the_close_of_a_market_without_a_definition_follows_the_provable_order(build, close, gap):
+    t = Tape()
+    refs = build(t)
+    listing(t, minute(6), [row(1)])
+    r, m = member_b(t, minute(7))
+    assert (m.close_time_ns, r.missing, r.unresolved) == (close, *(("SYNBTC-E1-B",) if gap == k else () for k in ("missing", "unresolved"))) and r.complete == (gap is None)
+    assert m.reason == "not_yet_available" and set(m.close_evidence_ids) <= set(refs) and (close is not None or refs[-1] in m.close_evidence_ids)
+    listing(t, minute(8), [row(1), closing("15:00:00", "14:07:30", **B, event_ticker="SYNBTC-E1")])
+    assert (late := member_b(t, minute(8)))[0].complete and late[1].close_time_ns == tc.C1500 and member_b(t, minute(7)) == (r, m)
+
+
+def test_an_event_may_show_a_later_close_than_the_last_market_page():
+    """成员的收盘证据与可交易的定义分开：定义只认目录页与帧。"""
+    t = Tape()
+    page(t, 0, [closing("14:05:00", "13:00:00", **B, event_ticker="SYNBTC-E1")])
+    nested_b(t, minute(3), "15:00:00", "14:02:00")
+    listing(t, minute(6), [row(1)])
+    r, m = member_b(t, minute(7))
+    assert r.missing == ("SYNBTC-E1-B",) and m.close_time_ns == tc.C1500
 
 
 @pytest.mark.parametrize("bad", [1.0, None, "0"])
