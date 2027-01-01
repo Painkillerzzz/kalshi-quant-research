@@ -4,11 +4,13 @@
 持仓盈亏之和必须与净值变化相等，否则拒绝出报告：有样本被漏掉，或成本被扣了两次。
 """
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
+from kqr.core.canonical import digest
 from kqr.core.strict import strict
 from kqr.research.experiment import LOWER_BOUND, STRESS_LOSS, Resampling
 from kqr.research.stats import Interval, mean_interval
@@ -106,6 +108,20 @@ class Valuation:
 
 @dataclass(frozen=True)
 @strict
+class FillPoint:
+    """一笔成交入账。时刻为送达本方、计入净值的时刻。"""
+
+    at_ns: int
+    market: str
+    count_e2: int
+
+    def __post_init__(self):
+        if self.count_e2 <= 0:
+            raise ValueError("成交数量须为正")
+
+
+@dataclass(frozen=True)
+@strict
 class TradingRun:
     ledger_digest: str  # 只覆盖账本事实
     input_digest: str  # 覆盖评估的全部输入：事实、回放清单与记录、撮合记录、估值时刻与依据、分组
@@ -116,6 +132,7 @@ class TradingRun:
     orders: tuple[OrderOutcome, ...]  # 按到达先后，未到达的在后
     valuations: tuple[Valuation, ...]
     issues: tuple[str, ...]  # 使本次结果不可认证的事项，来自账本与撮合；为空才可认证
+    fills: tuple[FillPoint, ...] = ()  # 按入账先后；省略时不能扣除其他成本
 
     def __post_init__(self):
         if not self.ledger_digest or not self.input_digest:
@@ -127,6 +144,17 @@ class TradingRun:
             raise ValueError("净值须从评估起点开始，按时间排列，且不超出时段")
         if any(p.equity_low_e6 > p.equity_high_e6 for p in self.equity):
             raise ValueError("净值下界高于上界")
+        if self.fills:
+            booked = [f.at_ns for f in self.fills]
+            if booked != sorted(booked) or booked[0] < self.start_ns or booked[-1] > self.end_ns:
+                raise ValueError("成交须按入账先后排列，且不超出时段")
+            filled: Counter = Counter()
+            for o in self.orders:
+                filled[o.market] += o.filled_e2
+            for f in self.fills:
+                filled[f.market] -= f.count_e2
+            if any(filled.values()):
+                raise ValueError("逐笔成交与各意图的成交量不符")
         _shared_depth(self.orders)
 
 
@@ -198,6 +226,38 @@ def evaluate(run: TradingRun, resampling: Resampling, *, alpha: float, attempts:
         top_group_share=max(map(abs, groups.values())) / gross if gross else None,
         net_without_top_group_e6=total - max(0, *groups.values()) if groups else None,
         input_digest=run.input_digest, issues=run.issues,
+    )  # fmt: skip
+
+
+def with_extra_cost(run: TradingRun, extra_cost_e6: int) -> TradingRun:
+    """扣除登记的、账本没有记入的每张其他成本。随每笔成交入账时扣，之后的成交不影响此前的净值。
+
+    同一市场按累计数量向上取整到 1e-6 美元，每笔扣增量，各笔之和因此等于期末累计应扣数。
+    """
+    if type(extra_cost_e6) is not int or extra_cost_e6 < 0:
+        raise ValueError("其他成本须为非负整数")
+    if not extra_cost_e6:
+        return run
+    counts: dict[str, int] = defaultdict(int)
+    charges: list[tuple[int, int]] = []  # (入账时刻, 至此累计扣款)
+    due = lambda n: -(-extra_cost_e6 * n // 100)  # noqa: E731
+    total = 0
+    for f in run.fills:
+        total += due(counts[f.market] + f.count_e2) - due(counts[f.market])
+        counts[f.market] += f.count_e2
+        charges.append((f.at_ns, total))
+    if set(counts) != {p.market for p in run.positions}:
+        raise ValueError("有成交的市场与持仓不一致")
+
+    def taken(at_ns: int) -> int:
+        i = bisect_right(charges, at_ns, key=lambda c: c[0])
+        return charges[i - 1][1] if i else 0
+
+    return replace(
+        run, input_digest=digest([run.input_digest, "extra_cost_e6", extra_cost_e6]),
+        # 期初净值先于起点时刻的成交，不扣
+        equity=tuple(p if i == 0 else replace(p, equity_low_e6=p.equity_low_e6 - taken(p.at_ns), equity_high_e6=p.equity_high_e6 - taken(p.at_ns)) for i, p in enumerate(run.equity)),
+        positions=tuple(replace(p, net_e6=p.net_e6 - due(counts[p.market])) for p in run.positions),
     )  # fmt: skip
 
 
