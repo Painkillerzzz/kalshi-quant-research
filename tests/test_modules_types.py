@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from modules_synthetic import ENV, T, YES_NO, dist, given, request, subject
 
-from kqr.ledger.types import Intent, MarketRef
+from kqr.ledger.types import CancelRequested, Intent, MarketRef
 from kqr.modules import types as m
 
 
@@ -86,10 +86,10 @@ def test_目标仓位不是意图_意图须属于本样本的市场与时刻():
     m.check_payload("target", target, s)
     with pytest.raises(ValueError, match="intents"):
         m.check_payload("intents", target, s)
-    m.check_payload("intents", m.Intents((intent(),)), s)
-    for bad in (intent("B-1", "B"), intent(at=T + 1)):
+    m.check_payload("intents", m.Intents((intent(),)), s, orders=ENV)
+    for bad in (intent("B-1", "B"), intent(at=T + 1), intent(event="B")):  # 末项: 市场属于本样本，事件却写成另一个
         with pytest.raises(ValueError, match="意图"):
-            m.check_payload("intents", m.Intents((bad,)), s)
+            m.check_payload("intents", m.Intents((bad,)), s, orders=ENV)
     with pytest.raises(ValueError, match="市场"):
         m.check_payload("target", m.Target((("B-1", 1),)), s)
     with pytest.raises(ValueError):
@@ -103,11 +103,118 @@ def test_数值须有单位_联合场景之和为一且事件一致():
         m.Quantity("high", 80.0, "")
     with pytest.raises(ValueError):
         m.Quantity("high", 80.0, "degF", (("0.9", 70.0), ("0.1", 60.0)))
-    m.Scenarios((m.Scenario(0.25, (("A", "yes"), ("B", "yes"))), m.Scenario(0.75, (("A", "no"), ("B", "no")))))
-    with pytest.raises(ValueError):
-        m.Scenarios((m.Scenario(0.5, (("A", "yes"),)), m.Scenario(0.5, (("B", "yes"),))))
-    with pytest.raises(ValueError):
-        m.Scenarios((m.Scenario(0.5, (("A", "yes"),)),))
+    tables = {"A": "ta", "B": "tb"}
+    m.Scenarios((m.Scenario(0.25, (("A", "yes"), ("B", "yes"))), m.Scenario(0.75, (("A", "no"), ("B", "no")))), tables)
+    for items, named in [
+        ((m.Scenario(0.5, (("A", "yes"),)), m.Scenario(0.5, (("B", "yes"),))), tables),
+        ((m.Scenario(0.5, (("A", "yes"),)),), {"A": "ta"}),
+        ((m.Scenario(1.0, (("A", "yes"),)),), tables),  # 状态表须与情景覆盖同一组事件
+    ]:
+        with pytest.raises(ValueError):
+            m.Scenarios(items, named)
+
+
+# ---- 意图与联合情景所属的对象 ----
+
+
+def slate(*members):
+    return m.Subject.slate("slate-1", "SLATE", members or (subject("A"), subject("B")))
+
+
+def test_新增与撤销意图都须属于宿主指定的委托环境():
+    s, cancel = subject(), lambda env: CancelRequested(env, "i0", "e")
+    for item in (intent, cancel):
+        make = (lambda env, item=item: item(env=env)) if item is intent else item
+        m.check_payload("intents", m.Intents((make("replay"),)), s, orders="replay")  # 委托环境可以与行情环境不同
+        for other in ("synthetic", "paper", "prod"):
+            with pytest.raises(ValueError, match="环境"):
+                m.check_payload("intents", m.Intents((make(other),)), s, orders="replay")
+    with pytest.raises(ValueError, match="环境"):  # 一项合法不能带入另一项
+        m.check_payload("intents", m.Intents((intent(), cancel("paper"))), s, orders=ENV)
+    with pytest.raises(ValueError, match="环境"):  # 宿主没有指定即不接受意图
+        m.check_payload("intents", m.Intents((intent(),)), s)
+
+
+def test_组合的意图按成员核对市场与事件():
+    s = slate()
+    both = m.Intents((intent(), dataclasses.replace(intent("B-1", "B"), intent_id="i2"), CancelRequested(ENV, "i0", "e")))
+    m.check_payload("intents", both, s, orders=ENV)
+    for bad in (intent("A-1", "B"), intent("A-1", "SLATE"), intent("C-1", "C")):
+        with pytest.raises(ValueError, match="意图"):
+            m.check_payload("intents", m.Intents((bad,)), s, orders=ENV)
+
+
+def test_组合对象由成员决定():
+    a, b = subject("A"), subject("B")
+    s = slate(a, b)
+    assert s.tickers == ("A-1", "B-1") and s.environment == ENV and s.decision_time_ns == T
+    assert s.sha256 != slate(a, subject("B", definition="v2")).sha256  # 成员换了规则版本即是另一个组合
+    for bad in [(), (a, a), (a, subject("B", at=T + 1)), (a, subject("B", env="prod")), (a, slate(b))]:
+        with pytest.raises(ValueError):
+            m.Subject.slate("slate-1", "SLATE", bad)
+    with pytest.raises(ValueError, match="成员"):  # 市场与规则不得与成员不符
+        dataclasses.replace(s, tickers=("A-1", "C-1"))
+
+
+def joint(*members, states=("yes", "no")):
+    tables = {x.event_ticker: x.table_sha256 for x in members}
+    return m.Scenarios(tuple(m.Scenario(0.5, tuple((e, name) for e in tables)) for name in states), tables)
+
+
+def test_联合情景绑定成员事件_规则与状态表():
+    a, b = subject("A"), subject("B")
+    m.check_payload("scenarios", joint(a, b), slate(a, b))
+    swapped = dataclasses.replace(b, states=(m.StateDef("yes"), m.StateDef("no", ("B-1",)), m.StateDef("abnormal", abnormal=True)))
+    for bad, message in [
+        (joint(a, subject("C")), "事件"),  # 整批用错赛事
+        (joint(a), "事件"),
+        (joint(a, subject("B", definition="v2")), "状态表"),
+        (joint(a, swapped), "状态表"),  # 同名不同支付
+        (joint(a, b, states=("yes", "maybe")), "状态"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            m.check_payload("scenarios", bad, slate(a, b))
+
+
+# ---- 信封的请求绑定与继承 ----
+
+
+def test_信封绑定它所依据的请求_内层探索标记不得丢失():
+    s, r = subject(), request()
+    assert given(r, s).requests == (r.digest(),)
+    explore = dataclasses.replace(r, exploratory=True)
+    e = given(explore, s)
+    assert e.exploratory
+    with pytest.raises(ValueError, match="探索"):
+        dataclasses.replace(e, exploratory=False)
+    with pytest.raises(ValueError, match="请求"):
+        dataclasses.replace(given(r, s), requests=())
+    with pytest.raises(ValueError, match="请求"):
+        dataclasses.replace(given(r, s), payload=request(value=2.0))
+
+
+def received(name, e, s=None):
+    return m.Received(name, s or subject(), e)
+
+
+def test_继承规则_来源与请求取并集_标记取并集_分层不一致记为混合():
+    s, r, other = subject(), request(), request(value=2.0)
+    a = envelope(sources=("x",), requests=(r.digest(),), strata={"phase": "before", "slot": "1"}, quality_flags=("late",))
+    b = envelope(sources=("y",), requests=(other.digest(),), strata={"phase": "during", "slot": "1"}, quality_flags=("edge", "late"), exploratory=True)
+    got = m.inherited(s, (received("a", a), received("b", b)))
+    assert got == {"sources": ("x", "y"), "requests": tuple(sorted((r.digest(), other.digest()))), "exploratory": True,
+                   "strata": {"phase": "mixed", "slot": "1"}, "quality_flags": ("edge", "late")}  # fmt: skip
+    own = m.Result.ok(dist(s, 0.5), strata={"phase": "after"}, quality_flags=("own",))
+    got = m.inherited(s, (received("a", a), received("b", b)), own)
+    assert got["strata"] == {"phase": "after", "slot": "1"} and got["quality_flags"] == ("edge", "late", "own")
+
+
+def test_继承规则_无效上游仍带来源与请求_其他事件的分层不并入():
+    s, o = subject("A"), subject("B")
+    bad = envelope("error", sources=("x",), requests=("q",), strata={"phase": "before"}, quality_flags=("late",))
+    far = envelope(s=o, strata={"phase": "during"}, quality_flags=("edge",))
+    got = m.inherited(s, (received("a", bad), received("b", far, o)))
+    assert (got["sources"], got["requests"], got["strata"], got["quality_flags"]) == (("x",), ("q",), {}, ("edge",))
 
 
 @pytest.mark.parametrize(

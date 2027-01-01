@@ -16,10 +16,13 @@ from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.strict import strict
+from kqr.models.interface import PredictionRequest
 from kqr.modules.types import CAPABILITIES, KINDS, MODES, Amount, Envelope, Module, ModuleSpec, Port, Subject, _need, _plain, _unique, check_payload, digest, freeze
 
 MAX_NODES = 256  # 展开后的节点上限，防止嵌套成指数增长
 INPUT = "input:"
+LOCAL = ("replay", "paper")  # 意图可以进入的委托环境，没有任何真实环境
+ORDERS = {"synthetic": ("synthetic", "replay"), "paper": LOCAL, "demo": LOCAL, "prod": LOCAL}  # 行情环境 → 允许的委托环境
 ENTRIES = ("module", "strategy")  # strategy 表示可作回放入口，输出须为 intents
 
 
@@ -154,6 +157,7 @@ class Group:
     """一个复合模块实例。它的时限与用量上限由其下全部节点共用。"""
 
     path: str
+    module: str  # 标识与版本，例如 pair@1
     timeout_ns: int | None
     limits: Amount
 
@@ -187,6 +191,15 @@ class Plan:
     def sha256(self) -> str:
         s = self.spec
         return digest({"graph": [s.graph_id, s.version, s.entry], "scopes": s.scopes, "inputs": s.inputs, "nodes": [n.row() for n in self.nodes], "output": self.output})
+
+    @cached_property
+    def composites(self) -> Mapping[str, str]:
+        """各复合模块实例的路径 → 摘要。含自己与其下每一层的标识和版本，所以内层换版本，各层祖先都随之改变。"""
+        found: dict[str, list] = {}
+        for n in self.nodes:
+            for depth, g in enumerate(n.groups):
+                found.setdefault(g.path, []).append(n.row() | {"groups": n.groups[depth:]})
+        return {path: digest(rows) for path, rows in found.items()}
 
     @property
     def kind(self) -> str:
@@ -259,7 +272,7 @@ def _expand(spec: GraphSpec, registry: Registry, prefix: str, inputs: Mapping[st
             _need(mapped.setdefault(name, e[3]) == e[3], f"{path} 的对象 {name} 同时接到了不同对象")
         _need(set(mapped) == set(inner.scopes), f"{path} 有对象无法由输入确定: {sorted(set(inner.scopes) - set(mapped))}")
         ends = {INPUT + link.port: e for link, e in found}
-        return _expand(inner, registry, path + "/", ends, mapped, (*groups, Group(path, node.timeout_ns, node.limits)), (*stack, key), leaves)
+        return _expand(inner, registry, path + "/", ends, mapped, (*groups, Group(path, f"{node.module}@{node.version}", node.timeout_ns, node.limits)), (*stack, key), leaves)
 
     result = end(spec.output, "输出")
     _need(set(nodes) <= set(done), f"有节点没有用到: {sorted(prefix + n for n in set(nodes) - set(done))}")
@@ -290,10 +303,12 @@ class Permissions:
 
     capabilities: tuple[str, ...] = ()
     egress: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # 供应商 → 可以发给它的数据来源。没有列出的一律拒绝
+    order_environment: str | None = None  # 意图与撤单须属于的委托环境；没有写明即不接受意图
 
     def __post_init__(self):
         freeze(self, "egress")
         _need(set(self.capabilities) <= set(CAPABILITIES), "未知的能力")
+        _need(self.order_environment is None or self.order_environment in {x for v in ORDERS.values() for x in v}, f"不接受委托环境 {self.order_environment}")
 
 
 @dataclass(frozen=True)
@@ -337,10 +352,36 @@ def bind(plan: Plan, run: RunSpec) -> None:
         _need(e.available_at_ns <= run.decision_time_ns, f"输入 {i.name} 在决策之后才可用")
         _need(run.exploratory or not e.exploratory, f"输入 {i.name} 只能用于探索")
         if e.ok:
-            check_payload(i.kind, e.payload, subject)
+            check_payload(i.kind, e.payload, subject, orders=run.permissions.order_environment)
             _need(i.kind != "quantity" or e.payload.unit == i.unit, f"输入 {i.name} 的单位不符")
+    if any(n.spec.output == "intents" for n in plan.nodes) or any(i.kind == "intents" for i in spec.inputs):
+        _need(run.permissions.order_environment in ORDERS[subjects[0].environment], f"行情环境 {subjects[0].environment} 的意图不能进入委托环境 {run.permissions.order_environment}")
+    _check_sources(plan, run)
     for n in plan.nodes:
         local = set(n.spec.capabilities) - {"external"}  # 关闭外部调用不影响本地节点：该节点在执行时记为 denied，由上层按最低有效数处理
         _need(local <= set(run.permissions.capabilities), f"{n.path} 需要的能力没有授予: {n.spec.capabilities}")
         _need(n.spec.ready_at_ns <= run.decision_time_ns, f"{n.path} 在决策之后才就绪")
         _need(run.exploratory or not n.spec.exploratory, f"{n.path} 只能用于探索")
+
+
+def _check_sources(plan: Plan, run: RunSpec) -> None:
+    """编译时只知道输入的名称，这里按实际内容再核对一次：同一来源不得换个名称重复计入，组合的上游须是它的成员。"""
+    inputs = {INPUT + i.name: i for i in plan.spec.inputs}
+    identity = {name: _identity(name, run.inputs[i.name]) for name, i in inputs.items()}
+    scope = {name: plan.spec.scope_of(i) for name, i in inputs.items()} | {n.path: n.scope for n in plan.nodes}
+    for n in plan.nodes:
+        for p in n.spec.inputs:
+            _need(_unique(identity[source] for port, source, _ in n.links if port == p.name), f"{n.path}.{p.name} 接入的多个输入其实是同一来源")
+        identity[n.path] = digest([n.spec.sha256, n.node.replica, n.scope, [(port, identity[source]) for port, source, _ in n.links]])
+        if members := run.subjects[n.scope].members:
+            known = {x.sha256 for x in (run.subjects[n.scope], *members)}
+            _need(all(run.subjects[scope[source]].sha256 in known for _, source, _ in n.links), f"{n.path} 的上游不是组合的成员")
+
+
+def _identity(name: str, e: Envelope) -> str:
+    """外部输入的来源身份。取得时刻与用量不算；没有有效结果的不会被计入，各自独立。"""
+    if not e.ok:
+        return name
+    if isinstance(e.payload, PredictionRequest):
+        return digest(e.payload)
+    return digest([e.module_id, e.module_version, e.config_sha256, e.input_sha256, e.subject_sha256, e.payload, e.evidence_ids, e.sources])

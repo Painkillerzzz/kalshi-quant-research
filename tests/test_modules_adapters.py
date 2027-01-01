@@ -1,17 +1,24 @@
 """旧接口的适配：概率模型与策略不改一行即可成为模块，输出与直接调用相同。"""
 
+import random
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
+import weather_synthetic as sky
 from modules_synthetic import MS, T, given, request, subject
 
 from kqr.ledger.types import CancelRequested, Intent, MarketRef
-from kqr.models.interface import Abstention, ModelCard, Prediction, State
+from kqr.models.interface import Abstention, Label, MarketTerms, ModelCard, Prediction, State, TrainingExample
+from kqr.models.weather_high import adapter as weather
+from kqr.models.weather_high import model as wx
 from kqr.modules.adapters import ModelModule, StrategyModule, decision_of, prediction_of
 from kqr.modules.graph import Registry
-from kqr.modules.types import Amount, Context, Envelope, Received, Result, StateDef, check_payload
+from kqr.modules.types import Amount, Context, Envelope, Received, Result, StateDef, Subject, check_payload, inherited
 from kqr.replay.api import Clock, Decision
 from kqr.replay.baselines import FixedIntents, NeverTrade
+from kqr.research.experiment import Resampling
+from kqr.research.forecast import evaluate, score
 
 
 class Model:
@@ -38,8 +45,10 @@ def ask(model, s=None, r=None):
     return ModelModule(model).run({"request": (Received("input:request", s, given(r, s)),)}, context(s))
 
 
-def wrap(result, s, available=T + 5):
-    return Envelope("m", "1", "c", "i", s.sha256, result.status, T, T, available, result.payload, result.reason, result.evidence_ids)
+def wrap(result, s, r=None, t=T, **kw):
+    """宿主写信封：上游是唯一的请求。"""
+    up = (Received("input:request", s, given(r or request(), s)),)
+    return Envelope("m", "1", "c", "i", s.sha256, result.status, t, t, t + 5, result.payload, result.reason, result.evidence_ids, **(inherited(s, up, result) | kw))
 
 
 def test_概率模型的输出按支付归并到样本的状态表():
@@ -83,6 +92,89 @@ def test_模块输出可还原为既有预测并通过原有核对():
     a = prediction_of(wrap(Result.abstain("tie"), s), s, r, Model.card)
     a.check(r)
     assert isinstance(a, Abstention) and a.reason == "tie"
+
+
+@pytest.mark.parametrize("result", [Result.abstain("tie"), None])
+def test_答案只能交给它所依据的那个请求(result):
+    """规则、决策时刻、特征值、证据任一改变，旧结果都不能重新署名，弃权也一样。"""
+    s, r = subject(), request()
+    e = wrap(result or ask(Model()), s)
+    prediction_of(e, s, r, Model.card)
+    later = replace(r, decision_time_ns=T + 1)
+    evidence = replace(r, features=(replace(r.features[0], evidence_ids=("y-A",)),))
+    for other in (request(definition="v2"), later, request(value=2.0), evidence):
+        for about in (s, Subject.of(other, s.sample_id, s.states)):
+            with pytest.raises(ValueError, match="请求|样本"):
+                prediction_of(e, about, other, Model.card)
+
+
+def test_依据多个请求的组合不能算作其中一个请求的答案():
+    s, r, other = subject(), request(), request(value=2.0)
+    e = wrap(ask(Model()), s)
+    both = replace(e, requests=tuple(sorted((r.digest(), other.digest()))))
+    for bad in (both, replace(e, requests=())):
+        for q in (r, other):
+            with pytest.raises(ValueError, match="请求"):
+                prediction_of(bad, s, q, Model.card)
+
+
+@pytest.mark.parametrize("result", [Result.abstain("tie"), None])
+def test_探索标记不能在还原时丢失(result):
+    s, r = subject(), request()
+    explore = replace(r, exploratory=True)
+    e = wrap(result or ask(Model(), r=explore), s, explore)
+    assert e.exploratory and prediction_of(e, s, explore, Model.card).exploratory
+    with pytest.raises(ValueError, match="请求"):
+        prediction_of(e, s, r, Model.card)
+    for bad, q in [(wrap(result or ask(Model()), s, exploratory=True), r), (replace(e, exploratory=False), explore)]:
+        with pytest.raises(ValueError, match="探索"):
+            prediction_of(bad, s, q, Model.card)
+
+
+def weather_samples(n=6):
+    """合成天气的评估样本：三个时段，其中一部分带日界不确定标记。"""
+    rng, made, outcomes, out = random.Random(3), {k: [] for k in sky.SLOTS}, [], []
+    for i in range(60 + n):
+        day = sky.FIRST + timedelta(days=i)
+        run, seen, label, high = sky.world(day, rng)
+        start, end = sky.climate_day(sky.NY, day)
+        for slot in sky.SLOTS:
+            f = wx.features(sky.NY, day, "SYN", start + slot * sky.H, [run], seen)
+            if i >= 60:
+                f = replace(f, flags=("day_boundary_uncertain",)) if i % 2 else replace(f, flags=())
+                rows = []
+                for b in sky.ladder(high):
+                    kind = "less" if b.lo is None else "greater" if b.hi is None else "between"
+                    low, top = (None, str(b.hi + 1)) if b.lo is None else (str(b.lo - 1), None) if b.hi is None else (str(b.lo), str(b.hi))
+                    won = (b.lo is None or int(label.value) >= b.lo) and (b.hi is None or int(label.value) <= b.hi)
+                    terms = MarketTerms(f"{day}-{b.ticker}", "0" * 64, kind, low, top, "degF", end, f"terms-{b.ticker}", "V1", start - 100 * sky.H)
+                    rows.append((terms, Label(terms.ticker, "yes" if won else "no", label.evidence_id, "V1", label.known_at_ns)))
+                req = weather.request("synthetic", "SYN", f"E-{day}", tuple(t for t, _ in rows), sky.NY, day, "SYN", wx.UNSPECIFIED, f, f.decision_ns)
+                fit = start - 10 * sky.H
+                model = weather.Model(wx.ROLLING, sky.PARAMS, sky.NY, "SYN", wx.UNSPECIFIED, fit, made[slot], outcomes)
+                out.append((TrainingExample(req, tuple(x for _, x in rows), weather.group_id(sky.NY, day), ()), model))
+            made[slot].append(wx.sample(f, seen, label))
+        outcomes.append(wx.outcome(sky.NY, label, seen))
+    return out
+
+
+def test_天气模型经模块往返后分层_质量标记与各组评分都不变():
+    direct, through = [], []
+    for example, model in weather_samples():
+        r = example.request
+        answer = model.predict(r)
+        table = tuple(StateDef(x.name, x.yes_markets, x.abnormal) for x in answer.states)
+        s = Subject.of(r, example.group_id, table)
+        e = wrap(ask(model, s, r), s, r, r.decision_time_ns)
+        back = prediction_of(e, s, r, model.card)
+        assert (back.strata, back.quality_flags) == (answer.strata, answer.quality_flags)
+        direct.append((example, answer))
+        through.append((example, back))
+    a, b = score(direct), score(through)
+    assert a == b
+    rs = Resampling(block_days=1, day_offset_ns=0, resamples=1000, seed=1)
+    x, y = evaluate(a, rs, alpha=0.1), evaluate(b, rs, alpha=0.1)
+    assert x.strata == y.strata and {"flag:day_boundary_uncertain", "phase:before", "phase:during"} <= set(x.strata)
 
 
 def test_投票结果不能还原为可评分的预测():

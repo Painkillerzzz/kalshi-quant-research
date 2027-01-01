@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from functools import cached_property
@@ -96,7 +96,8 @@ class StateDef:
 class Subject:
     """一个输出说的是什么：环境、样本、事件、规则版本、决策时刻与状态表。任一不同即不是同一对象，不能直接相连。
 
-    states 为空表示该任务没有结算状态分布，此时不接受概率与类别输出。跨事件的组合自成一个对象，tickers 为全部成员市场。
+    states 为空表示该任务没有结算状态分布，此时不接受概率与类别输出。
+    跨事件的组合自成一个对象，用 slate 构造：members 为各成员事件，市场与规则版本由成员得出。
     """
 
     environment: str
@@ -106,10 +107,15 @@ class Subject:
     rules_sha256: str
     decision_time_ns: int
     states: tuple[StateDef, ...] = ()
+    members: tuple[Subject, ...] = ()
 
     def __post_init__(self):
         _need(self.environment in ENVIRONMENTS and all((self.sample_id, self.event_ticker, self.rules_sha256, self.tickers)), "对象不完整或环境未知")
         _need(_unique(self.tickers), "市场重复")
+        if self.members:
+            _need(_unique(x.event_ticker for x in self.members) and not any(x.members for x in self.members), "成员事件重复，或成员本身又是组合")
+            _need({(x.environment, x.decision_time_ns) for x in self.members} == {(self.environment, self.decision_time_ns)}, "成员须属于同一环境与同一决策时刻")
+            _need((self.tickers, self.rules_sha256) == _joined(self.members), "组合的市场或规则版本与成员不符")
         if not self.states:
             return
         normal = [frozenset(s.yes_markets) for s in self.states if not s.abnormal]
@@ -122,6 +128,20 @@ class Subject:
     def of(cls, request: PredictionRequest, sample_id: str, states: tuple[StateDef, ...] = ()) -> Subject:
         return cls(request.environment, sample_id, request.event_ticker, tuple(m.ticker for m in request.markets), rules_of(request), request.decision_time_ns, states)
 
+    @classmethod
+    def slate(cls, sample_id: str, name: str, members: tuple[Subject, ...], states: tuple[StateDef, ...] = ()) -> Subject:
+        """跨事件的组合。name 写在 event_ticker 处，不是真实事件。"""
+        _need(bool(members), "组合没有成员")
+        return cls(members[0].environment, sample_id, name, *_joined(members), members[0].decision_time_ns, states, members)
+
+    @property
+    def events(self) -> Mapping[str, Subject]:
+        """事件 → 说明它的对象。单个事件即它自己。"""
+        return {x.event_ticker: x for x in self.members or (self,)}
+
+    def event_of(self, ticker: str) -> str | None:
+        return next((e for e, x in self.events.items() if ticker in x.tickers), None)
+
     @cached_property
     def sha256(self) -> str:
         return digest(self)
@@ -129,6 +149,10 @@ class Subject:
     @cached_property
     def table_sha256(self) -> str:
         return digest([self.event_ticker, self.rules_sha256, self.states])
+
+
+def _joined(members: tuple[Subject, ...]) -> tuple[tuple[str, ...], str]:
+    return tuple(t for x in members for t in x.tickers), digest([[x.event_ticker, x.rules_sha256] for x in members])
 
 
 def rules_of(request: PredictionRequest) -> str:
@@ -201,10 +225,13 @@ class Scenarios:
     """多个事件的联合情景。各情景覆盖同一组事件，概率之和为一。"""
 
     items: tuple[Scenario, ...]
+    tables: Mapping[str, str]  # 事件 → 所依据的状态表，见 Subject.table_sha256
 
     def __post_init__(self):
+        freeze(self, "tables")
         events = {tuple(sorted(e for e, _ in s.outcomes)) for s in self.items}
         _need(len(events) == 1 and _unique(next(iter(events))) and bool(next(iter(events))), "各情景须覆盖同一组事件，每个事件一次")
+        _need(events == {tuple(sorted(self.tables))}, "状态表须与情景覆盖同一组事件")
         _need(all(0 <= s.probability <= 1 for s in self.items) and abs(math.fsum(s.probability for s in self.items) - 1) <= TOLERANCE, "情景概率之和不为一")
 
 
@@ -243,8 +270,12 @@ KINDS = {
 Payload = PredictionRequest | Distribution | Choice | Quantity | Scenarios | Target | Intents
 
 
-def check_payload(kind: str, payload: Payload, subject: Subject) -> None:
-    """载荷须是声明的类型，且说的正是这个对象。"""
+def check_payload(kind: str, payload: Payload, subject: Subject, *, orders: str | None = None) -> None:
+    """载荷须是声明的类型，且说的正是这个对象。
+
+    orders 是宿主为本次运行指定的委托环境，可以与行情环境不同；没有指定即不接受任何意图。
+    撤单只写委托标识，它是哪个市场的委托由账户核对。
+    """
     _need(type(payload) is KINDS[kind], f"应为 {kind}，实为 {type(payload).__name__}")
     if isinstance(payload, PredictionRequest):
         mine = (payload.environment, payload.event_ticker, payload.decision_time_ns, rules_of(payload))
@@ -260,8 +291,16 @@ def check_payload(kind: str, payload: Payload, subject: Subject) -> None:
     elif isinstance(payload, Target):
         _need({t for t, _ in payload.positions} <= set(subject.tickers), "目标仓位含其他市场")
     elif isinstance(payload, Intents):
-        new = [i for i in payload.items if isinstance(i, Intent)]
-        _need(all(i.market.ticker in subject.tickers and i.decided_at_ns == subject.decision_time_ns for i in new), "意图的市场或决策时刻与样本不符")
+        _need(orders is not None and all(i.environment == orders for i in payload.items), f"意图或撤单不属于宿主指定的委托环境 {orders}")
+        for i in payload.items:
+            if isinstance(i, Intent):
+                event = subject.event_of(i.market.ticker)
+                _need(event is not None and i.market.event_ticker == event and i.decided_at_ns == subject.decision_time_ns, "意图的市场、事件或决策时刻与样本不符")
+    elif isinstance(payload, Scenarios):
+        _need(set(payload.tables) == set(subject.events), "情景的事件与样本不符")
+        for event, member in subject.events.items():
+            _need(bool(member.states) and payload.tables[event] == member.table_sha256, f"情景中 {event} 的状态表与样本不符")
+            _need({name for s in payload.items for e, name in s.outcomes if e == event} <= {x.name for x in member.states}, f"情景中 {event} 的状态不在状态表内")
 
 
 # ---- 模块声明 ----
@@ -359,8 +398,11 @@ class Result:
     used: Amount | None = Amount()  # 空表示实际用量未知，宿主按预留的全额计
     elapsed_ns: int = 0  # 封存记录中的实测耗时；宿主取它与自己计时中较长者
     state: str | None = None  # 有状态模块更新后的状态，由模块自行编码成文本
+    strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签。只写自己得出的，上游的由宿主继承
+    quality_flags: tuple[str, ...] = ()  # 同上
 
     def __post_init__(self):
+        freeze(self, "strata")
         _need(self.status in (OK, ABSTAINED, ERROR), f"模块不能宣布 {self.status}")
         _need((self.payload is not None) == (self.status == OK) == (self.reason is None) and self.reason != "", "须恰有载荷与原因之一")
         _need(self.elapsed_ns >= 0, "耗时不能为负")
@@ -398,8 +440,15 @@ class Envelope:
     sources: tuple[str, ...] = ()  # 直接与间接依据过的全部数据来源，逐层继承，外发许可据此判定
     used: Amount | None = Amount()
     exploratory: bool = False
+    requests: tuple[str, ...] = ()  # 直接与间接依据过的全部请求的摘要。还原为既有评估的答案时，须恰为被评估的那一个请求
+    strata: Mapping[str, str] = field(default_factory=dict)
+    quality_flags: tuple[str, ...] = ()
 
     def __post_init__(self):
+        freeze(self, "strata")
+        if isinstance(self.payload, PredictionRequest):
+            _need(self.payload.digest() in self.requests, "信封没有绑定它所含的请求")
+            _need(self.exploratory or not self.payload.exploratory, "请求只能用于探索，信封却没有标明")
         _need(self.status in STATUSES, f"未知的状态 {self.status}")
         _need((self.payload is not None) == (self.status == OK) == (self.reason is None) and self.reason != "", "须恰有载荷与原因之一")
         _need(self.started_at_ns <= self.finished_at_ns <= self.available_at_ns, "开始、完成、可用时刻须依次不减")
@@ -414,12 +463,20 @@ class Envelope:
 
     @classmethod
     def given(cls, payload: Payload | None, subject: Subject, *, evidence_ids: tuple[str, ...], sources: tuple[str, ...], available_at_ns: int,
-              reason: str | None = None, exploratory: bool = False) -> Envelope:  # fmt: skip
-        """图的外部输入。没有取到时 payload 为空并写明原因，状态为缺失。"""
+              reason: str | None = None, exploratory: bool = False, producer: str = "input", requests: tuple[str, ...] = ()) -> Envelope:  # fmt: skip
+        """图的外部输入。没有取到时 payload 为空并写明原因，状态为缺失。
+
+        producer 说明由谁得出：两份依据相同的结果出自不同来源时须写不同名称，否则视为同一份。
+        requests 只在载荷是由某个请求算出的结果时填写；载荷本身是请求时自动绑定。
+        """
         _need(available_at_ns <= subject.decision_time_ns, "外部输入在决策之后才可用")
         exploratory = exploratory or isinstance(payload, PredictionRequest) and payload.exploratory
+        if isinstance(payload, PredictionRequest):
+            _need(not requests, "请求自动绑定，不得另写")
+            requests = (payload.digest(),)
         t = available_at_ns
-        return cls("input", "1", "input", digest(payload), subject.sha256, MISSING if payload is None else OK, t, t, t, payload, reason, evidence_ids, sources, exploratory=exploratory)
+        return cls(producer, "1", "input", digest(payload), subject.sha256, MISSING if payload is None else OK, t, t, t, payload, reason, evidence_ids, sources,
+                   exploratory=exploratory, requests=requests)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -430,6 +487,33 @@ class Received:
     source: str
     subject: Subject
     envelope: Envelope
+
+
+MIXED = "mixed"
+
+
+def inherited(subject: Subject, upstream: Iterable[Received], result: Result | None = None) -> dict:
+    """宿主写信封时由上游继承的字段，模块不能自报也不能去掉。
+
+    - 来源、请求与探索标记取并集。无效上游也算：失败的原因里可能带着它看过的内容。
+    - 质量标记取全部有效上游与本模块的并集。
+    - 分层只取同一对象的有效上游。取值不一致时记为 mixed，不挑其中一个；本模块自己给出的优先。
+    """
+    upstream = tuple(upstream)
+    every, good = [r.envelope for r in upstream], [r for r in upstream if r.envelope.ok]
+    strata: dict[str, str] = {}
+    for r in good:
+        if r.subject.sha256 == subject.sha256:
+            for k, v in r.envelope.strata.items():
+                strata[k] = v if strata.get(k, v) == v else MIXED
+    union = lambda groups: tuple(sorted({x for g in groups for x in g}))  # noqa: E731
+    return {
+        "sources": union(e.sources for e in every),
+        "requests": union(e.requests for e in every),
+        "exploratory": any(e.exploratory for e in every),
+        "strata": strata | dict(result.strata if result else {}),
+        "quality_flags": union([*(r.envelope.quality_flags for r in good), result.quality_flags if result else ()]),
+    }
 
 
 # ---- 执行 ----
@@ -452,6 +536,7 @@ class Context:
     visible: VisibleState | None = None
     account: object | None = None
     state: str | None = None  # 有状态模块上次提交的状态，首次为空
+    order_environment: str | None = None  # 意图与撤单须写的委托环境，可以与行情环境不同；为空时不接受意图
 
 
 class Halt(Exception):

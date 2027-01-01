@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 
 from kqr.models.interface import Abstention, ModelCard, Prediction, PredictionRequest, ProbabilityModel, State
-from kqr.modules.types import ABSTAINED, Context, Distribution, Envelope, Intents, ModuleSpec, Port, Received, Result, Subject, _need, digest
+from kqr.modules.types import ABSTAINED, Context, Distribution, Envelope, Intents, ModuleSpec, Port, Received, Result, Subject, _need, check_payload, digest
 from kqr.replay.api import Decision, Strategy
 from kqr.replay.record import plain
 
@@ -31,7 +31,7 @@ class ModelModule:
         if isinstance(answer, Abstention):
             return Result.abstain(answer.reason, evidence_ids=answer.evidence_ids)
         p = Distribution(ctx.subject.table_sha256, _by_payout(answer.states, ctx.subject), answer.intervals, answer.interval_level)
-        return Result.ok(p, evidence_ids=answer.evidence_ids)
+        return Result.ok(p, evidence_ids=answer.evidence_ids, strata=answer.strata, quality_flags=answer.quality_flags)
 
 
 def _by_payout(states: tuple[State, ...], subject: Subject) -> dict[str, float]:
@@ -47,19 +47,25 @@ def _by_payout(states: tuple[State, ...], subject: Subject) -> dict[str, float]:
 def prediction_of(envelope: Envelope, subject: Subject, request: PredictionRequest, card: ModelCard) -> Prediction | Abstention:
     """概率输出 → 既有评估入口。只接受概率分布；没有区间的写成单点，不声称覆盖率。
 
+    信封须恰好依据这一个请求，弃权与失败也一样；依据了多个请求的组合，须先由研究线合成一个请求再评估。
     既有预测只能引用请求内的证据，所以经其他输入得到的证据只留在信封里。
     """
+    _need(envelope.subject_sha256 == subject.sha256, "输出与样本不符")
+    check_payload("features", request, subject)
+    _need(envelope.requests == (request.digest(),), "输出不是由这个请求得出的")
+    _need(envelope.exploratory == request.exploratory, "探索标记与请求不一致")
     evidence = tuple(e for e in envelope.evidence_ids if e in request.evidence_ids)
     if not envelope.ok:
         return Abstention.answer(request, envelope.reason if envelope.status == ABSTAINED else f"module_{envelope.status}:{envelope.reason}", evidence)
     p = envelope.payload
     _need(isinstance(p, Distribution), f"只有 distribution 可以评分，实为 {type(p).__name__}")
-    _need(envelope.subject_sha256 == subject.sha256 and p.table_sha256 == subject.table_sha256, "输出与样本不符")
+    check_payload("distribution", p, subject)
     states = tuple(State(s.name, p.probabilities[s.name], s.yes_markets, s.abnormal) for s in subject.states)
     point = {t: min(1.0, math.fsum(s.probability for s in states if t in s.yes_markets)) for t in subject.tickers}
     intervals = {t: p.intervals.get(t, (x, x)) for t, x in point.items()}
     level = p.interval_level if set(p.intervals) == set(subject.tickers) else None
-    answer = Prediction.answer(request, card=card, states=states, intervals=intervals, interval_level=level, evidence_ids=evidence)
+    answer = Prediction.answer(request, card=card, states=states, intervals=intervals, interval_level=level, evidence_ids=evidence,
+                               strata=envelope.strata, quality_flags=envelope.quality_flags)  # fmt: skip
     answer.check(request)
     return answer
 

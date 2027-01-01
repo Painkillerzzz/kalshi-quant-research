@@ -7,7 +7,8 @@ import pytest
 from modules_synthetic import MS, Fixed, T, dist, given, graph, leaf, mean, registry, request, run_spec, subject
 
 from kqr.modules.graph import MAX_NODES, GraphInput, GraphSpec, Link, NodeSpec, Registry, bind, Permissions, compile_graph, graph_from
-from kqr.modules.types import Amount, Envelope, ModuleSpec, Port, Result
+from kqr.ledger.types import CancelRequested
+from kqr.modules.types import Amount, Envelope, Intents, ModuleSpec, Port, Result, Subject
 
 TWO = (GraphInput("a", "features", "a"), GraphInput("b", "features", "b"))
 
@@ -102,6 +103,22 @@ def test_子模块改变则复合模块与整图的摘要都改变():
         return compile_graph(graph(sub("s"), label("v", "s")), r).sha256
 
     assert digest("0.6") == digest("0.6") != digest("0.7")
+
+
+def test_仅改复合模块的版本_各层祖先的摘要都改变():
+    """叶节点与路径完全相同，只把最内层的 pair@1 换成 pair@2。"""
+
+    def plan(version):
+        r = registry()
+        r.add_graph(dataclasses.replace(ensemble(), version=version))
+        r.add_graph(graph(dataclasses.replace(sub("left"), version=version), leaf("solo", 0.9), mean("top", "left", "solo"), graph_id="outer"))
+        return compile_graph(graph(sub("o", "outer"), label("vote", "o")), r)
+
+    one, same, two = plan("1"), plan("1"), plan("2")
+    assert one.sha256 == same.sha256 != two.sha256 and one.composites == same.composites
+    assert set(one.composites) == {"o", "o/left"}
+    assert all(one.composites[k] != two.composites[k] for k in one.composites)
+    assert [n.path for n in one.nodes] == [n.path for n in two.nodes] and [n.spec for n in one.nodes] == [n.spec for n in two.nodes]
 
 
 def test_复合模块的端口与叶模块同样受检():
@@ -209,8 +226,8 @@ def test_跨规则版本的输入拒绝():
 
 
 class Needy:
-    def __init__(self, params, **kw):
-        self.spec = ModuleSpec("needy", "1", params, (Port("request", "features"),), "distribution", **kw)
+    def __init__(self, params, kind="features", output="distribution", **kw):
+        self.spec = ModuleSpec("needy", "1", params, (Port("request", kind),), output, **kw)
 
     def run(self, inputs, ctx):
         return Result.abstain("unused")
@@ -230,6 +247,77 @@ def test_未授予的能力_未就绪与探索模块在运行前拒绝():
     with pytest.raises(ValueError, match="探索"):
         bind(needy(exploratory=True), run_spec())
     bind(needy(exploratory=True), run_spec(exploratory=True))
+
+
+PAIR = (GraphInput("a", "distribution"), GraphInput("b", "distribution"))
+
+
+def outside(p=0.5, producer="input", source="syn", **kw):
+    s = subject()
+    return Envelope.given(dist(s, p), s, evidence_ids=("x-A",), sources=(source,), producer=producer, **({"available_at_ns": T - 1} | kw))
+
+
+def test_同一份外部结果换个输入名不能当作两名成员():
+    plan = compile_graph(graph(mean("m", "input:a", "input:b", min_valid=2), inputs=PAIR), registry())
+    for a, b in [(outside(), outside()), (outside(), outside(available_at_ns=T - 2))]:  # 换个时刻再交一次也还是同一份
+        with pytest.raises(ValueError, match="同一来源"):
+            bind(plan, run_spec(inputs={"a": a, "b": b}))
+    for b in (outside(producer="other"), outside(source="other"), outside(0.6)):  # 独立来源恰好给出相同概率是允许的
+        bind(plan, run_spec(inputs={"a": outside(), "b": b}))
+
+
+def test_同一请求换个输入名再经相同模块也不能当作两名成员():
+    inputs, r, s = (GraphInput("a", "features"), GraphInput("b", "features")), request(), subject()
+    nodes = lambda **kw: graph(leaf("x", 0.4, "input:a"), leaf("y", kw.pop("p", 0.4), "input:b", **kw), mean("m", "x", "y", min_valid=2), inputs=inputs)  # noqa: E731
+    twice = run_spec(inputs={"a": given(r, s), "b": dataclasses.replace(given(r, s), sources=("other",))})
+    with pytest.raises(ValueError, match="同一来源"):
+        bind(compile_graph(nodes(), registry()), twice)
+    bind(compile_graph(nodes(replica=1), registry()), twice)  # 有意的独立重复
+    bind(compile_graph(nodes(p=0.6), registry()), twice)  # 不同的模型
+    bind(compile_graph(nodes(), registry()), run_spec(inputs={"a": given(r, s), "b": given(request(value=2.0), s)}))
+
+
+def test_两个缺失的输入不算重复():
+    plan = compile_graph(graph(mean("m", "input:a", "input:b"), inputs=PAIR), registry())
+    gone = Envelope.given(None, subject(), evidence_ids=(), sources=("syn",), available_at_ns=T - 1, reason="no_data")
+    bind(plan, run_spec(inputs={"a": gone, "b": gone}))
+
+
+def test_会给出意图的图须由宿主指定委托环境且不得是真实环境():
+    spec = graph(NodeSpec("n", "needy", "1", {}, (Link("request", "input:request"),)))
+    plan = compile_graph(spec, registry(needy=lambda p: Needy(p, output="intents")))
+    with pytest.raises(ValueError, match="委托环境"):
+        bind(plan, run_spec())
+    for env in ("synthetic", "replay"):
+        bind(plan, run_spec(permissions=Permissions(order_environment=env)))
+    with pytest.raises(ValueError, match="委托环境"):  # 合成行情的意图不得进入模拟盘
+        bind(plan, run_spec(permissions=Permissions(order_environment="paper")))
+    for env in ("prod", "demo", "other"):
+        with pytest.raises(ValueError, match="委托环境"):
+            Permissions(order_environment=env)
+
+
+def test_外部给入的撤单同样核对委托环境():
+    plan = compile_graph(graph(NodeSpec("n", "needy", "1", {}, (Link("request", "input:i"),)), inputs=(GraphInput("i", "intents"),)), registry(needy=lambda p: Needy(p, kind="intents")))
+    s, allowed = subject(), Permissions(order_environment="replay")
+    give = lambda env: Envelope.given(Intents((CancelRequested(env, "i0", "e"),)), s, evidence_ids=(), sources=("syn",), available_at_ns=T)  # noqa: E731
+    bind(plan, run_spec(inputs={"i": give("replay")}, permissions=allowed))
+    with pytest.raises(ValueError, match="环境"):
+        bind(plan, run_spec(inputs={"i": give("synthetic")}, permissions=allowed))
+
+
+def test_组合节点的上游须是它声明的成员():
+    nodes = leaf("x", source="input:a", scope="a"), leaf("y", source="input:b", scope="b")
+    joined = NodeSpec("m", "mean_cross", "1", {}, (Link("members", "x"), Link("members", "y")), "slate", {"members": 2})
+    plan = compile_graph(graph(*nodes, joined, inputs=TWO, scopes=("a", "b", "slate")), registry())
+    a, b, c = subject("A"), subject("B"), subject("C")
+
+    def run(*members):
+        return run_spec(subjects={"a": a, "b": b, "slate": Subject.slate("s1", "SLATE", members)}, inputs={"a": given(request("A"), a), "b": given(request("B"), b)})
+
+    bind(plan, run(a, b))
+    with pytest.raises(ValueError, match="成员"):
+        bind(plan, run(a, c))
 
 
 def test_探索输入不能进入认证运行():
