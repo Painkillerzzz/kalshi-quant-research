@@ -12,14 +12,13 @@ from test_replay_chain import TICKER as CHAIN_TICKER
 from test_replay_full_chain import TICKER, BuyWhenDiscovered, catalog, lifecycle, rules_from, settlement_events
 
 from kqr.book.store import StoreInvalid
-from kqr.core.canonical import digest, sha256
+from kqr.core.canonical import digest
 from kqr.core.visibility import FactTable
 from kqr.ledger.types import CancelRequested
-from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
+from kqr.replay.api import Decision, Event, GateResult, Kind, LatencyModel, Report, Submission, TiePolicy, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
-from kqr.replay.provenance import Unverified, replay_from_books, require_sample, verify_book_events
-from kqr.replay.record import lines
+from kqr.replay.provenance import Unverified, joint_coverage, replay_from_books, require_sample, verify_book_events
 from kqr.replay.timeline import book_events
 from kqr.sim.contracts import VisibleContracts
 from kqr.sim.evidence import Grade
@@ -317,11 +316,6 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
     assert {t["report"]["request_id"] for t in cancelled[0].trace if t["type"] == "report"} == {"i1"}
     require_sample(*cancelled, [CHAIN_TICKER])
-    r, record = cancelled  # 账户自行撤单记为 guard，与策略撤单同样处理
-    trace = tuple({**t, "type": "guard", "cause": "report"} if t["type"] == "gate" and t["at_ns"] == 3000 * MS else t for t in r.trace)
-    assert trace != r.trace
-    stated = {k: v for k, v in record.items() if k != "record_sha256"} | {"trace_sha256": sha256(lines(trace))}
-    require_sample(replace(r, trace=trace), stated | {"record_sha256": digest(stated)}, [CHAIN_TICKER])
     with pytest.raises(Unverified, match="窗口之外"):  # 不撤单则挂到 4.6 秒，跨出窗口
         require_sample(*go({1000 * MS: (order,)}, 4500), [CHAIN_TICKER])
     require_sample(*go({1000 * MS: (order,)}, 4700), [CHAIN_TICKER])
@@ -418,7 +412,7 @@ def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
     r, record = through(books, [M1])
     with pytest.raises(Unverified, match="格式"):
         verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
-    for bad in ({"schema": "book-provenance/2"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+    for bad in ({"schema": "book-provenance/4"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
         stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
         with pytest.raises(Unverified, match="格式"):
             require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
@@ -435,15 +429,15 @@ def test_延迟压力下策略看不到的恢复不得当作可见的零交易(s
         return replay_from_books(settings(11 * S, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
 
     r, record = go(0)
-    assert record["coverage"] == {M1: [[0, 1, True, None]]}
+    assert record["coverage"] == {M1: [[0, 1, True, None, None]]}
     require_sample(r, record, [M1])
     r, record = go(2 * S)
-    ((_, _, usable, reason),) = record["coverage"][M1]
+    ((_, _, usable, reason, _),) = record["coverage"][M1]
     assert usable and reason
-    with pytest.raises(Unverified, match="又看得到可用盘口"):
+    with pytest.raises(Unverified, match="又看得到未过期的可用盘口"):
         require_sample(r, record, [M1])
     r, record = go(2 * S, end_ns=15 * S, step_ns=S)  # 之后的决策看得到，可以收入；看不到的那次仍在分母里
-    assert record["coverage"][M1] == [[0, 1, True, reason], [1, 4, True, None]]
+    assert record["coverage"][M1] == [[0, 1, True, reason, reason], [1, 4, True, None, None]]
     require_sample(r, record, [M1])
 
 
@@ -454,13 +448,233 @@ def test_逐次决策的覆盖与策略和撮合各自所见一致(store):  # no
         for _ in range(8):
             at, stress = r.randrange(0, 150 * S), r.choice([0, 1, S // 2, 5 * S])
             config = settings(at, end_ns=at + 60 * S, step_ns=r.choice([S // 2, 7 * S // 3]), latency=replace(LAG, feed_stress_ns=stress))
-            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+            limit, seen_by_policy = r.choice([None, 0, S, 10 * S]), []
+
+            class Look(NeverTrade):
+                def decide(self, clock, state, account, params):
+                    seen_by_policy.append(state.as_of(("synthetic", "book", M1), max_age_ns=limit))
+                    return super().decide(clock, state, account, params)
+
+            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, Look(), StubVenue(), StubAccount(), max_age_ns=limit)
             rows, times = record["coverage"][M1], config.decision_times()
+            assert record["policy_ages_ns"] == [limit]
             assert [i for a, b, *_ in rows for i in range(a, b)] == list(range(len(times)))
-            for a, b, usable, reason in rows:
+            for a, b, usable, reason, unfit in rows:
                 for i in range(a, b):
                     seen = books.as_of(("synthetic", "book", M1), times[i] - stress, max_age_ns=None)
                     assert reason == (None if seen.ok else ":".join(x for x in (seen.reason, seen.detail) if x))
+                    got = seen_by_policy[i]
+                    assert (unfit is None) == got.ok and (got.ok or unfit.split(":")[0] == got.reason or got.reason == "stale" and limit < stress)  # 本就看不到的，保留看不到的原因
                     assert usable == any(x <= times[i] < y for x, y in record["windows"][0]["usable"])
-                kinds.add((usable, reason is None))
-    assert len(kinds) == 4
+                kinds.add((usable, reason is None, unfit is None))
+    assert len(kinds) == 6
+
+
+def test_没有新行情时跨过龄期上限一纳秒即不算策略可用(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(60, 2, M1)
+    books, ok, far = store(t), [True, None, None], [True, None, "stale"]
+
+    def go(at, age, stress=0, **kw):
+        return replay_from_books(settings(at, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 50 * S, [], {}, NeverTrade(), StubVenue(), StubAccount(), max_age_ns=age)
+
+    r, record = go(15 * S, 5 * S, end_ns=15 * S + 2)  # 每纳秒决策一次：恰在上限时有效，多 1 纳秒过期，其间没有任何更新
+    assert record["coverage"][M1] == [[0, 1, *ok], [1, 2, *far]] and record["max_age_ns"] == 5 * S
+    require_sample(r, record, [M1])
+    r, record = go(15 * S + 1, 5 * S)
+    with pytest.raises(Unverified, match="未过期"):
+        require_sample(r, record, [M1])
+    require_sample(*go(15 * S + 1, None), [M1])
+    assert go(15 * S, 5 * S, 2 * S)[1]["coverage"][M1] == [[0, 1, *ok]]  # 压力计入龄期，不放宽也不重复计算
+    assert go(15 * S + 1, 5 * S, 2 * S)[1]["coverage"][M1] == [[0, 1, *far]]
+    assert go(15 * S, 2 * S, 2 * S + 1)[1]["coverage"][M1] == [[0, 1, *far]]  # 延迟大于上限
+    for bad in (-1, 1.5, True):
+        with pytest.raises(ValueError, match="龄期"):
+            go(15 * S, bad)
+
+
+def test_两市场只交错可用时不算共同有效且仍留在分母(store):  # noqa: F811
+    t = Books().open(0)
+    t.snap(10, 1, M1)
+    t.delta(18, 2, M1)
+    t.delta(20, 4, M1)  # 断号：此前只有 M1 有快照，之后只有 M2
+    t.snap(21, 5, M2)
+    t.delta(40, 6, M2)
+    books = store(t)
+    r, record = replay_from_books(settings(5 * S + 1, end_ns=35 * S, step_ns=S), books.root, sha(books), [M1, M2], 38 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+    require_sample(r, record, [M1, M2])  # 各自都有过有效决策
+    assert all(joint_coverage(r, record, [m])["joint"] > 5 for m in (M1, M2))
+    assert joint_coverage(r, record, [M1, M2]) == {"decisions": 30, "joint": 0, "runs": []}
+    with pytest.raises(Unverified, match="同时有效"):
+        require_sample(r, record, [M1, M2], joint=True)
+    require_sample(r, record, [M1], joint=True)
+    for bad in ([], [M1, "SYN-M3"]):
+        with pytest.raises(Unverified):
+            joint_coverage(r, record, bad)
+
+
+def resealed(record, **changes):
+    """改动后重算记录摘要：摘要只防意外损坏，不能代替内容核对。"""
+    stated = {k: v for k, v in {**record, **changes}.items() if k != "record_sha256"}
+    return stated | {"record_sha256": digest(stated)}
+
+
+def many(books, n):
+    return replay_from_books(settings(15 * S, end_ns=15 * S + n), books.root, sha(books), [M1, M2], 25 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+
+def test_共同有效的各段与逐次判断一致(store):  # noqa: F811
+    r, books = random.Random(3), store(tape())
+    for n in range(1, 11):
+        run_, record = many(books, n)
+        for _ in range(20):
+            flags = {m: [(r.random() < 0.8, r.choice([None, None, None, "stale"])) for _ in range(n)] for m in (M1, M2)}
+            got = joint_coverage(run_, resealed(record, coverage={m: [[i, i + 1, u, None, x] for i, (u, x) in enumerate(f)] for m, f in flags.items()}), [M1, M2])
+            want = [i for i in range(n) if all(f[i] == (True, None) for f in flags.values())]
+            assert [i for a, b in got["runs"] for i in range(a, b)] == want
+            assert (got["decisions"], got["joint"]) == (n, len(want)) and all(a[1] < b[0] for a, b in zip(got["runs"], got["runs"][1:], strict=False))
+
+
+def test_覆盖记录不完整时一律拒绝而不虚增(store):  # noqa: F811
+    run_, record = many(store(tape()), 3)
+    ok, whole = [True, None, None], [[0, 3, True, None, None]]
+    good = resealed(record, coverage={M1: whole, M2: [[0, 1, *ok], [1, 2, False, None, None], [2, 3, *ok]]})
+    for targets in ([M1, M2], [M2, M1]):
+        assert joint_coverage(run_, good, targets) == {"decisions": 3, "joint": 2, "runs": [[0, 1], [2, 3]]}
+    for rows in ([[0, 1, *ok], [2, 3, *ok]], [[0, 2, *ok]], [[0, 4, *ok]], [[1, 3, *ok]], [[0, 2, *ok], [1, 3, *ok]], [], [[0, 0, *ok], [0, 3, *ok]],  # 缺段、截尾、超出、缺头、重叠、空、零长
+                 [[0, 3, 1, None, None]], [[0, 3, True, None]], [[0, 3, True, "stale", None]], [[0, 3, True, None, ""]], [[False, 3, *ok]]):  # fmt: skip
+        for a, b in ((rows, whole), (whole, rows)):
+            bad = resealed(record, coverage={M1: a, M2: b})
+            for targets in ([M1, M2], [M2, M1], [M1]):
+                for check in (joint_coverage, require_sample):
+                    with pytest.raises(Unverified, match="覆盖记录"):
+                        check(run_, bad, targets)
+    for changed in ({M1: whole}, {M1: whole, M2: whole, "SYN-M3": whole}):
+        with pytest.raises(Unverified, match="不一致"):
+            joint_coverage(run_, resealed(record, coverage=changed), [M1])
+    with pytest.raises(Unverified, match="同源记录"):
+        joint_coverage(run_, {**record, "coverage": {M1: whole, M2: whole}}, [M1])
+
+
+def test_策略实际所用龄期上限与登记不一致时不得收入样本(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(60, 2, M1)
+    books = store(t)
+
+    def go(used, registered, at=13 * S):  # 盘口此时已有 3 秒
+        class Look(NeverTrade):
+            def decide(self, clock, state, account, params):
+                for age in used:
+                    state.as_of(("synthetic", "book", M1), max_age_ns=age)
+                return super().decide(clock, state, account, params)
+
+        return replay_from_books(settings(at), books.root, sha(books), [M1], 50 * S, [], {}, Look(), StubVenue(), StubAccount(), max_age_ns=registered)
+
+    for used, registered in (([1 * S], 5 * S), ([None], 5 * S), ([5 * S], None), ([5 * S, 1 * S], 5 * S)):
+        r, record = go(used, registered)
+        assert record["coverage"][M1][0][4] is None and record["policy_ages_ns"] == sorted(used, key=lambda x: x or 0)
+        with pytest.raises(Unverified, match="龄期上限"):
+            require_sample(r, record, [M1])
+    for used, registered in (([5 * S], 5 * S), ([None], None), ([], 5 * S)):
+        require_sample(*go(used, registered), [M1])
+
+
+class Halting(LedgerAccount):
+    """自 halt_ns 起自行撤掉未终结的委托；撤单先到而被拒时补撤。"""
+
+    def __init__(self, halt_ns):
+        super().__init__()
+        self.halt_ns, self.open, self.tries, self.waiting, self.closed = halt_ns, False, 0, False, 0
+
+    def on_intents(self, intents, now_ns):
+        self.open = True
+        return super().on_intents(intents, now_ns)
+
+    def on_report(self, report, now_ns):
+        super().on_report(report, now_ns)
+        if report.kind in ("closed", "rejected"):
+            self.open, self.closed = False, self.closed + 1
+        if report.kind == "cancel_rejected":
+            self.waiting = False
+
+    def on_clock(self, now_ns):
+        if now_ns < self.halt_ns or not self.open or self.waiting:
+            return GateResult((), ())
+        self.tries, self.waiting = self.tries + 1, True
+        return GateResult((Submission(f"guard:i1:{self.tries}", (ENV, CHAIN_TICKER), CancelRequested(ENV, "i1", "halt")),), ())
+
+
+def test_账户自行撤单经真实引擎运行后归到原委托且只释放一次(store):  # noqa: F811
+    books = store(recorded(lambda t: quiet_until(t, 8, 2)))
+    order, seen = replace(intent(tif="gtc"), valid_until_ns=4600 * MS), set()
+
+    def go(seed, jitter, end, halt=2000):
+        config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS, jitter_ns=jitter * MS), TiePolicy.ADVERSE_FIRST, seed, {}, {}, "test")
+        venue, account = SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest"), Halting(halt * MS)
+        strategy = FixedIntents({1000 * MS: (order,)}, config.decision_times())
+        out = replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, account)
+        account.ledger.audit()
+        assert account.closed == 1 and account.ledger.shard(0).reserved_e6 == 0
+        return out, account, venue
+
+    for seed in range(12):
+        (r, record), account, venue = go(seed, 1500, 7500)
+        assert sum(len(t["submissions"]) for t in r.trace if t["type"] == "guard") == account.tries
+        require_sample(r, record, [CHAIN_TICKER])
+        seen |= {t["report"]["kind"] for t in r.trace if t["type"] == "report"} | {("补撤", account.tries > 1), ("部分成交", venue.record("i1").filled_e2 > 0)}
+    assert {"cancel_rejected", "closed", "fill", ("补撤", True), ("补撤", False), ("部分成交", True)} <= seen
+    (r, record), *_ = go(1, 0, 4500, halt=9000)  # 没有及时停机，挂到 4.6 秒才到期
+    with pytest.raises(Unverified, match="窗口之外"):
+        require_sample(r, record, [CHAIN_TICKER])
+
+
+@pytest.mark.parametrize("stress", [0, 3 * S // 2])
+def test_可信入口不改变策略所见的逐笔盘口与意图(store, stress):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.trade(12, "早", 1)
+    t.trade(14, "晚", 2)
+    t.delta(30, 2, M1)
+    books = store(t)
+
+    class Reader(BuyAtSeenAsk):
+        def decide(self, clock, state, account, params):
+            looks.append((clock.now_ns // S, [[x.trade_id for x in state.trades(M1, **kw)] for kw in ({}, {"since_ns": None}, {"since_ns": 13 * S})]))
+            return super().decide(clock, state, account, params)
+
+    config = settings(12 * S, end_ns=17 * S, step_ns=S, latency=replace(LAG, feed_stress_ns=stress))
+    out = []
+    for entry in (True, False):
+        looks, strategy, args = [], Reader(), (StubVenue(), StubAccount())
+        if entry:
+            r, record = replay_from_books(config, books.root, sha(books), [M1], 25 * S, [], {}, strategy, *args)
+        else:
+            r = replay(replace(config, inputs={"book": sha(books)}), events_of(books.window(M1, 12 * S, 25 * S)[1]), {"book": books}, strategy, *args)
+        out.append((r.trace, r.manifest, r.stats, strategy.seen, looks))
+    assert out[0] == out[1] and "strategy_errors" not in out[0][2] and any(t["type"] == "arrival" for t in out[0][0])
+    first, second = (12, 14) if stress == 0 else (14, 16)  # 压力 1.5 秒时，14 秒的一笔到 16 秒才可见
+    for now, (plain_, none, since) in looks:
+        want = ["早"] * (now >= first) + ["晚"] * (now >= second)
+        assert plain_ == none == want and since == [x for x in want if x == "晚"]
+    require_sample(r, record, [M1])
+
+
+def test_策略出错的运行不得当作没有交易收入样本(store):  # noqa: F811
+    books = store(tape())
+
+    class Broken(NeverTrade):
+        def decide(self, clock, state, account, params):
+            if clock.decision_index in bad:
+                raise AttributeError("x")
+            return super().decide(clock, state, account, params)
+
+    for bad in ({0, 1, 2}, {1}, set()):
+        r, record = replay_from_books(settings(15 * S, end_ns=15 * S + 3), books.root, sha(books), [M1], 25 * S, [], {}, Broken(), StubVenue(), StubAccount())
+        assert record["coverage"][M1] == [[0, 3, True, None, None]] and record["policy_ages_ns"] == []
+        if bad:
+            with pytest.raises(Unverified, match="策略出错"):
+                require_sample(r, record, [M1])
+        else:
+            require_sample(r, record, [M1])
