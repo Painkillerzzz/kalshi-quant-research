@@ -25,7 +25,7 @@ class Gate:
                  tools: Iterable[Tool] = (), views: Callable[[GenerationRequest], object] | None = None, prices: Mapping[tuple[str, str], Price] | None = None, backoff_ns: int = 10**9, recorder: Recorder | None = None):  # fmt: skip
         self.policy, self.generators, self.budget, self.write, self.clock, self.sleep, self.recorder = policy, dict(generators), budget, write, clock, sleep, recorder
         self.tools, self.views, self.prices = {t.spec.name: t for t in tools}, views, dict(prices or {})
-        self.backoff_ns, self.lock, self.seen, self.generator, self.fault, self.counts = backoff_ns, threading.Lock(), {}, None, None, Counts()
+        self.backoff_ns, self.lock, self.seen, self.generator, self.fault, self.counts = backoff_ns, threading.RLock(), {}, None, None, Counts()
 
     def predict(self, request: GenerationRequest) -> GenerationResult:
         """同一逻辑标识只执行一次，原样重投得到同一个结果，不会多出一票。发出时刻不同的拒绝：旧结果对晚发的请求来说太早。
@@ -59,11 +59,8 @@ class Gate:
             return self._done(request, request, [self._stop(request, "denied", reason)])
         with self.lock:
             if self.generator is None:
-                try:
-                    self.generator = self.generators[self.policy.mode]()
-                except Exception as e:
-                    self.fault = self.fault or RecordFault(f"{self.policy.mode} 的生成器构造不出来：{type(e).__name__}")
-                    raise self.fault from e
+                self._halted()
+                self.generator = self._guard(f"{self.policy.mode} 的生成器构造不出来", self.generators[self.policy.mode])
         view = self.views(request) if request.tools else None
         if view is not None and view.now_ns != request.decision_time_ns:
             raise ValueError("视图没有绑定在决策时刻")
@@ -126,16 +123,20 @@ class Gate:
         return result
 
     def _seal(self, result: GenerationResult, price: Price | None, n: int, last: bool, counted: tuple[int, int, int]) -> None:
-        """许可查询、序列化与写入任一出错都停机。错误里只写类型，原文可能在异常信息里。"""
-        if self.recorder is None or self.policy.mode == "replay":
-            return
+        """许可查询、序列化与写入任一出错都停机。"""
+        if self.recorder is not None and self.policy.mode != "replay":
+            self._guard("封存记录写不下去", lambda: self.recorder.seal(result, price, attempt=n, last=last, counted=counted))
+
+    def _guard[T](self, what: str, act: Callable[[], T]) -> T:
+        """执行一步，任何一步出错即停机。原异常的说明里可能有原文，所以只留下它的类型，连异常链也不带。"""
         try:
-            self.recorder.seal(result, price, attempt=n, last=last, counted=counted)
+            return act()
         except Exception as e:
-            fault = RecordFault(f"封存记录写不下去：{type(e).__name__}")
-            with self.lock:
-                self.fault = self.fault or fault
-            raise fault from None
+            kind = type(e).__name__
+        fault = RecordFault(f"{what}：{kind}")  # 在 except 之外抛出，原异常不会挂在 __context__ 上
+        with self.lock:
+            self.fault = self.fault or fault
+        raise fault
 
     def _once(self, turn: GenerationRequest, spent: Spent, n: int) -> GenerationResult:
         self._halted()
@@ -157,13 +158,15 @@ class Gate:
             self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 放行点：先记再发，中断后也查得到。已停机或记不下就不发，预留全部退回
             actual, used, admitted = None, None, True
             if self.policy.mode == "replay":
-                result, counted = self.generator.read(turn)
+                result, counted, tries = self.generator.read(turn)
             else:
                 result = self.generator.generate(turn)
+                tries = [result]
             unsent = result.attempts == 0  # 只由本地给出，与供应商的错误码无关
             u = result.usage
             used = 0 if unsent else u.total if u else None
-            worth = cost_of(result, price)
+            costs = [cost_of(t, price) for t in tries]  # 逐次进位再合计，与当初计价的粒度相同
+            worth = None if None in costs else sum(costs)
             if self.policy.mode == "replay" and result.status != "replay_missing":
                 reached, actual, more = "replayed", 0, {"revalued_microusd": worth}  # 原费用照旧，按现价重估的另列
             else:
@@ -269,11 +272,7 @@ class Gate:
         with self.lock:
             if kind == "send":
                 self._halted()
-            try:
-                self.write(dumps(row | more) + "\n")
-            except Exception as e:
-                self.fault = self.fault or RecordFault(f"审计写不下去：{type(e).__name__}")
-                raise self.fault from e
+            self._guard("审计写不下去", lambda: self.write(dumps(row | more) + "\n"))
             if kind == "send":
                 self._add(admitted=1, pending=1)
 

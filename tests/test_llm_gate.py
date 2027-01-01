@@ -605,9 +605,9 @@ def test_a_sealed_run_replays_with_the_same_cost_usage_and_attempts(outcomes, co
     assert same(r, was) and again.gate.counts == Counts(asked=1, admitted=1, replayed=1)
 
 
-def rerun(b, lines, **kw):
-    """只凭封存记录重跑 b 的同一请求，价格表已经变了。"""
-    again = replayed("".join(lines), rules=replace(b.policy, mode="replay"), prices={("openai", "gpt"): Price(9, 9)})
+def rerun(b, lines, price=Price(9, 9), **kw):
+    """只凭封存记录重跑 b 的同一请求，价格表默认已经变了。"""
+    again = replayed("".join(lines), rules=replace(b.policy, mode="replay"), prices=price and {("openai", "gpt"): price})
     r = again.ask(model=GPT, **kw)
     assert again.budget.total.cost_microusd == 0 and again.gate.counts.sent == 0
     return again, r
@@ -616,6 +616,22 @@ def rerun(b, lines, **kw):
 def same(r, was):
     fields = ("status", "reason", "available_at_ns", "attempts", "usage", "cost_microusd", "forecast")
     return [getattr(r, k) for k in fields] == [getattr(was, k) for k in fields]
+
+
+FAILED = HttpResponse(200, {}, json.dumps({"id": "x", "model": "gpt", "status": "failed", "error": {"code": "rate_limit_exceeded", "message": "x"}, "usage": {"input_tokens": 5, "output_tokens": 5}, "output": []}))
+
+
+@pytest.mark.parametrize("outcomes, was, now", [([FAILED, OK], 2, 4), ([FAILED, FAILED, OK], 3, 6), ([NotSent("x"), FAILED, OK], 2, 4), ([NotSent("x")] * 3, 0, 0), ([LATER, OK], None, None)],
+                         ids=["busy_ok", "busy_busy_ok", "unsent_busy_ok", "unsent", "unknown"])  # fmt: skip
+def test_revaluing_rounds_each_attempt_up_like_the_original(outcomes, was, now):
+    """每次小额各自进位后再合计，所以按原价重估恰得原费用；未知仍未知，回放本身零支出。"""
+    lines, ask, small = [], {"limits": Limits(max_attempts=3, max_cost_microusd=10**9)}, Price(1, 1)
+    b = live(*outcomes)
+    b.gate.prices, b.gate.recorder = {("openai", "gpt"): small}, Recorder(lines.append, lambda sources: True)
+    assert b.ask(model=GPT, **ask).cost_microusd == was and len(lines) == len(outcomes)
+    for price, worth in ((small, was), (Price(150_000, 150_000), now), (None, was and None)):
+        again, r = rerun(b, lines, price, **ask)
+        assert (r.cost_microusd, again.audit("call")[0]["revalued_microusd"]) == (was, worth)
 
 
 SIZE = 10**5
@@ -672,51 +688,86 @@ def test_a_refused_retry_that_may_not_be_stored_keeps_only_its_sources():
     assert rerun(b, lines, **ask)[1].reason == "content_withheld"
 
 
-@pytest.mark.parametrize("broken", ["permission", "serialize", "write"])
-@pytest.mark.parametrize("known", [True, False])
-def test_any_fault_while_sealing_stops_those_still_waiting(broken, known, monkeypatch):
-    """并发上限 1，一个在途、一个排队：封存的哪一步出错都先停机再归还名额，且只坏一次也不恢复。"""
-    lines, left = [], [1]
+class Slots(Budget):
+    """并发上限 1：第一个占住名额，等第二个排进来才往下走。每份预留须恰好结一次。"""
 
-    def fail(ok):
+    def __init__(self):
+        caps = Caps(50, 10**7, 10**9, 1)
+        super().__init__(caps, caps)
+        self.queued, self.held, self.settled = threading.Event(), [], []
+
+    def reserve(self, sample_id, *args):
+        if sample_id == "s2":
+            self.queued.set()
+        self.held.append(super().reserve(sample_id, *args))
+        assert sample_id == "s2" or self.queued.wait(10)
+        return self.held[-1]
+
+    def settle(self, held, **kw):
+        self.settled.append(held)
+        super().settle(held, **kw)
+
+
+FAULTS = ["construct", "seal_permission", "seal_serialize", "seal_write", *(f"audit_{how}_{kind}" for how in ("serialize", "write") for kind in ("send", "call", "result"))]
+
+
+@pytest.mark.parametrize("broken", FAULTS)
+@pytest.mark.parametrize("known", [True, False])
+def test_any_fault_in_the_records_stops_those_still_waiting_and_shows_no_content(broken, known, monkeypatch):
+    """一个在途、一个排队、一个重投在途的：哪一步出错都停机，只坏一次也不恢复；完整的异常链里没有原文。"""
+    rows, left = [], [1]
+
+    def fail(ok, when=""):
         def run(*args):
-            if left:
+            if left and when in str(args):
                 left.pop()
+                b.lines.append('{"kind": "fault"}')
                 raise OSError("含有原文的说明")
             return ok(*args)
 
         return run
 
     b = live(OK if known else LATER, OK)
-    recorder = Recorder(fail(lines.append) if broken == "write" else lines.append, fail(lambda sources: True) if broken == "permission" else lambda sources: True)
-    if broken == "serialize":
+    write, may_store, kind = rows.append, lambda sources: True, broken.rpartition("_")[2]
+    if broken == "construct":
+        b.gate.generators["online"] = fail(b.gate.generators["online"])
+    elif broken == "seal_permission":
+        may_store = fail(may_store)
+    elif broken == "seal_write":
+        write = fail(write)
+    elif broken == "seal_serialize":
         monkeypatch.setattr("kqr.llm.replay.dumps", fail(dumps))
-    queued, caps = threading.Event(), Caps(50, 10**7, 10**9, 1)
-
-    class Slots(Budget):
-        def reserve(self, sample_id, *args):
-            if sample_id == "s2":
-                queued.set()
-            held = super().reserve(sample_id, *args)
-            assert sample_id == "s2" or queued.wait(10)
-            return held
-
-    b.gate.recorder, b.gate.budget = recorder, Slots(caps, caps)
+    elif broken.startswith("audit_write"):
+        b.gate.write = fail(b.gate.write, f'"kind":"{kind}"')
+    else:
+        monkeypatch.setattr("kqr.llm.gate.dumps", fail(dumps, f"'kind': '{kind}'"))
+    b.gate.recorder, b.gate.budget = Recorder(write, may_store), Slots()
     ask = {"model": GPT, "limits": Limits(max_cost_microusd=10**9)}
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(3) as pool:
         first = pool.submit(b.ask, **ask)
-        while not b.gate.budget.total.concurrency:
+        while not (b.gate.budget.total.concurrency or first.done()):
             pass
         second = pool.submit(b.ask, request_id="r2", sample_id="s2", **ask)
-        for f in (first, second):
-            with pytest.raises(RecordFault) as e:
-                f.result()
-            assert "原文" not in "".join(traceback.format_exception(e.value))
-    with pytest.raises(RecordFault, match="不再发送"):
+        again = pool.submit(b.ask, **ask)
+    with pytest.raises(RecordFault, match="不再发送") as later:
         b.ask(request_id="r3", **ask)
-    sent, total = b.audit("send"), b.gate.budget.total
-    assert len(sent) == 1 == total.requests and lines == [] and len(b.left) == 1 and total.concurrency == 0
-    assert total.cost_microusd == (10 if known else sent[0]["reserved_microusd"])
+    faults = [f.exception() for f in (first, again, second)]
+    if kind == "result" and faults[2] is None:
+        faults.pop()  # 名额在记整次结果之前已归还，排队的可能已在停机之前发出
+    for e in (*faults, later.value):
+        assert type(e) is RecordFault and "原文" not in "".join(traceback.format_exception(e))
+        while e is not None:  # 连被压下的原异常也不留
+            assert isinstance(e, RecordFault)
+            e = e.__cause__ or e.__context__
+    kinds, budget = [r["kind"] for r in map(json.loads, b.lines)], b.gate.budget
+    sent = b.audit("send")
+    assert "send" not in kinds[kinds.index("fault") :] and budget.settled and len(budget.settled) == len(budget.held) if broken != "construct" else not budget.held
+    assert sorted(map(id, budget.settled)) == sorted(map(id, budget.held)) and budget.total.concurrency == 0
+    assert budget.total.requests == len(sent) == 2 - len(b.left)
+    assert kind == "result" or len(sent) == (broken != "construct" and kind != "send")
+    if len(sent) < 2:
+        assert budget.total.cost_microusd == sum(10 if known else x["reserved_microusd"] for x in sent)
+    assert rows == [] or not broken.startswith("seal")
 
 
 @pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])

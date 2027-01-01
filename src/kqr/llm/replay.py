@@ -45,6 +45,7 @@ class _Row:
     last: bool
     result: GenerationResult | None  # 不许留存内容的为空
     counted: tuple[int, int, int]
+    price: Price | None = None  # 进位后费用相同的，单价仍可能不同，所以也要核对
     withheld: tuple[str, ...] = ()
 
 
@@ -72,8 +73,8 @@ class Replay:
     def generate(self, request: GenerationRequest) -> GenerationResult:
         return self.read(request)[0]
 
-    def read(self, request: GenerationRequest) -> tuple[GenerationResult, tuple[int, int, int]]:
-        """一整轮的结果，以及它当初计入单次预测上限的数目。
+    def read(self, request: GenerationRequest) -> tuple[GenerationResult, tuple[int, int, int], list[GenerationResult]]:
+        """一整轮的结果，它当初计入单次预测上限的数目，以及其中的各次尝试。
 
         复用的是整轮，含此前的失败与退避：保持原可用时刻；请求发出得更晚时加上整轮原耗时，命中不会让答案变快。
         """
@@ -86,14 +87,18 @@ class Replay:
         rows = whole.get(request.request_id) if request.request_id in by_id else next(iter(whole.values())) if len(whole) == 1 else None
         if rows is None:
             return _missing(request, "ambiguous_record" if len(whole) > 1 and request.request_id not in by_id else "incomplete_record")
+        tries = [r.result for r in rows]
         try:
-            return _joined([r.result for r in rows]).reuse(request), tuple(map(sum, zip(*(r.counted for r in rows), strict=True)))
-        except ValueError as e:
-            raise RecordFault(f"封存记录与请求不符：{e}") from e
+            result = _joined(tries).reuse(request)
+        except ValueError:
+            result = None
+        if result is None:
+            raise RecordFault("封存记录与请求不符")
+        return result, tuple(map(sum, zip(*(r.counted for r in rows), strict=True))), tries
 
 
-def _missing(request: GenerationRequest, reason: str) -> tuple[GenerationResult, tuple[int, int, int]]:
-    return GenerationResult.of(request, "replay_missing", started_at_ns=request.issued_at_ns, completed_at_ns=request.issued_at_ns, reason=reason, attempts=0), (1, 0, 0)
+def _missing(request: GenerationRequest, reason: str) -> tuple[GenerationResult, tuple[int, int, int], list[GenerationResult]]:
+    return GenerationResult.of(request, "replay_missing", started_at_ns=request.issued_at_ns, completed_at_ns=request.issued_at_ns, reason=reason, attempts=0), (1, 0, 0), []
 
 
 def _joined(tries: list[GenerationResult]) -> GenerationResult:
@@ -118,15 +123,16 @@ def _row(row: dict) -> tuple[str, str, int, _Row]:
     where = row["request"], row["id"], row["attempt"]
     if set(row) == shared | {"result", "price", "counted"}:
         result = GenerationResult.from_record(row["result"])
-        if result.cost_microusd != cost_of(result, None if row["price"] is None else Price(**row["price"])):
+        price = None if row["price"] is None else Price(**row["price"])
+        if result.cost_microusd != cost_of(result, price):
             raise ValueError("封存记录的费用与所记单价不符")
         counted = row["counted"]
         if (result.request_digest, result.request_id) == where[:2] and isinstance(counted, list) and len(counted) == 3 and all(map(_natural, counted)):
-            return *where, _Row(row["last"], result, tuple(counted))
+            return *where, _Row(row["last"], result, tuple(counted), price)
     elif set(row) == shared | {"withheld"}:
         sources = row["withheld"]
         if isinstance(sources, list) and sources and all(isinstance(x, str) and x.strip() for x in sources):
-            return *where, _Row(row["last"], None, (0, 0, 0), tuple(sources))
+            return *where, _Row(row["last"], None, (0, 0, 0), withheld=tuple(sources))
     raise ValueError("封存记录的字段或归属不对")
 
 

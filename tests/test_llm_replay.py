@@ -8,7 +8,7 @@ import pytest
 
 from kqr.llm.client import finish
 from kqr.llm.replay import Recorder, Replay, Scripted
-from kqr.llm.types import GenerationRequest, Message, ModelRef, Question, Text, ToolCall, ToolSpec
+from kqr.llm.types import GenerationRequest, Message, ModelRef, Question, Text, ToolCall, ToolSpec, Usage
 from kqr.llm.wire import Reply
 
 Q = Question("SYN-1", "收盘不低于门槛", "rule-1", 10_000, ("yes", "no"))
@@ -209,3 +209,19 @@ def test_reuse_takes_the_whole_round_including_earlier_failures_and_waiting(expl
         assert (r.status, r.available_at_ns, r.attempts) == ("ok", at, 2)
     late = replay.generate(replace(asked, request_id="r2", issued_at_ns=5))
     assert (late.status, late.available_at_ns, late.forecast, late.payload) == ("late", 15, None, None)
+
+
+@pytest.mark.parametrize("usage, prices", [(Usage(5, 5), [(1, 1), (2, 2)]), (None, [(1, 1), (2, 2)]), (None, [(1, 1), None])], ids=["same_cost", "unknown_cost", "unpriced"])
+def test_one_attempt_recorded_at_two_prices_is_a_conflict(usage, prices):
+    """小额进位后费用可能相同，用量未知时也看不出换价，所以单价本身也要一致。"""
+    asked = replace(R, model=ModelRef("openai", "m"))
+    row = json.loads(lines(Reply(text=ANSWER, usage=usage))[0])
+    result = finish(asked, Reply(text=ANSWER, usage=usage), 125, 150)
+    cost = 1 if usage else None
+    row |= {"request": asked.digest(), "result": replace(result, cost_microusd=cost).record()}
+    a, b = (json.dumps(row | {"price": p and {"input": p[0], "output": p[1]}}) + "\n" for p in prices)
+    for same in (a, b):
+        assert load(same, same).generate(asked).cost_microusd == cost
+    for rows in ((a, b), (b, a)):
+        with pytest.raises(ValueError, match="冲突"):
+            load(*rows)
