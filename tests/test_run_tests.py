@@ -103,6 +103,23 @@ def test_unusable_history_never_changes_what_runs(tmp_path, text):
     assert r.returncode == 0 and "2 个文件，收集 2 项，执行 2 项" in r.stdout, r.stdout + r.stderr
 
 
+def test_a_huge_but_finite_history_cannot_stop_the_run(tmp_path):
+    """PM G0-CI-176-01：新文件比唯一有历史的文件大四倍，折算溢出为无穷。过时的名称也在内，用例照常全跑。"""
+    big = GOOD + "#" * (4 * len(GOOD))
+    verdict(tmp_path, {"test_a.py": GOOD, "test_b.py": big, "test_c.py": GOOD}, 0, "3 个文件，收集 3 项，执行 3 项", '{"test_a.py": 1e308, "test_gone.py": 1e308}')
+
+
+def test_files_dominated_by_shared_setup_are_not_split(tmp_path):
+    """分份会让每份各建一次模块级夹具，总耗时反而更长。"""
+    tool = load()
+    for name in tool.WHOLE:
+        assert (TOOL.parents[1] / "tests" / name).exists()
+    name = min(tool.WHOLE)
+    verdict(tmp_path, {name: "def test_x():\n    pass\ndef test_y():\n    pass\n"}, 0, "执行 2 项", f'{{"{name}": 1000}}')
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True)
+    assert r.returncode == 0 and "分 2 份" not in r.stdout
+
+
 def test_parts_of_a_slow_file_together_run_every_case_once(tmp_path):
     """七项分三份：编号不变，每项恰好跑一次，每份是独立进程。"""
     (tmp_path / "tools").mkdir()

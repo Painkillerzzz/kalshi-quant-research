@@ -28,6 +28,7 @@ from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 PART_SECONDS = 40
+WHOLE = {"test_btc15m_desk.py", "test_btc15m_develop.py"}  # 耗时大半在模块级夹具，分份会各建一次，总耗时反而更长
 
 
 class Recorder:
@@ -109,10 +110,11 @@ def expected_seconds() -> dict[str, float]:
 
 
 def estimator(sizes: dict[str, int], known: dict[str, float]) -> Callable[[str], float]:
-    """预计耗时。没有历史的文件（新增或改名）按大小折算：乘以已知文件每字节耗时的中位数；全无历史时即按大小。"""
+    """预计耗时。没有历史的文件（新增或改名）按大小折算：乘以已知文件每字节耗时的中位数；全无历史时即按大小。折算溢出的当作 0，不分份。"""
     rates = [known[n] / size for n, size in sizes.items() if n in known and size]
     rate = median(rates) if rates else 1.0
-    return lambda n: known.get(n, sizes[n] * rate)
+    guess = lambda n: known.get(n, sizes[n] * rate)  # noqa: E731
+    return lambda n: seconds if math.isfinite(seconds := guess(n)) else 0.0
 
 
 def main() -> int:
@@ -124,7 +126,8 @@ def main() -> int:
         return 1
     compileall.compile_dir(ROOT / "src", quiet=2)  # 各进程都以 -B 运行，不先编译就要各自重复编译一遍
     cost = estimator({p.name: p.stat().st_size for p in found}, known := expected_seconds())
-    parts = {p: min(workers, max(1, math.ceil(cost(p.name) / PART_SECONDS))) if known.keys() & {p.name for p in found} else 1 for p in found}  # 全无历史时预计值不是秒，不拆
+    timed = bool(known.keys() & {p.name for p in found})  # 全无历史时预计值不是秒，不拆
+    parts = {p: min(workers, max(1, math.ceil(cost(p.name) / PART_SECONDS))) if timed and p.name not in WHOLE else 1 for p in found}
     todo = sorted(((p, n) for p in found for n in range(parts[p])), key=lambda x: (x[0].name in known, -cost(x[0].name) / parts[x[0]], x[0].name, x[1]))  # 没有历史的估不准，最先跑；其余长的先跑，少等尾巴；次序确定
     failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:

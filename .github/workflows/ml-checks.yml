@@ -7,9 +7,11 @@ on:
       - tests/learn_samples.py
       - tests/test_learn_*.py
       - tests/conftest.py
+      - research/examples/**
       - pyproject.toml
       - requirements-*.txt
       - tools/check_ml.sh
+      - tools/ml_report.py
       - tests/test_check_ml.py
       - .github/workflows/ml-checks.yml
   push:
