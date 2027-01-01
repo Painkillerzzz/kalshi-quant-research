@@ -11,6 +11,7 @@ from functools import cache
 from types import SimpleNamespace
 
 import pytest
+from helpers import btc15m_samples_read_once
 
 from kqr.book.types import Book
 from kqr.core.visibility import Answer
@@ -28,6 +29,12 @@ from kqr.samples.btc15m.slices import label_rows
 
 WORLD = {"days": 14, "quarters": 4, "scenarios": ("normal", "unsettled", "strike_late", "unobserved")}
 REF = MarketRef("M", "E", "KXBTC15M", 0, 1, "binary_1usd")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def samples_read_once():
+    with btc15m_samples_read_once():
+        yield
 
 
 def decide(*signals, bid=4900, ask=5100, params=desk.RULE, reason=None):

@@ -33,7 +33,9 @@ def walk(hours=3):
     end = FIRST + QUARTER
     total = sum(out[s * 1000] for s in range(end - 59, end + 1))
     out[end * 1000] += (30 - total) % 120
-    return {ms: f"{v // 100}.{v % 100:02}" for ms, v in out.items()}
+    # 复算只看每个刻钟边界前后的点；其余时段每 10 秒留一点，免得每例都反复读几兆原文
+    near = lambda ms: abs((ms // 1000 - START + QUARTER // 2) % QUARTER - QUARTER // 2) <= 90  # noqa: E731
+    return {ms: f"{v // 100}.{v % 100:02}" for ms, v in out.items() if near(ms) or ms % 10_000 == 0}
 
 
 INDEX = walk()
