@@ -311,3 +311,168 @@ def test_digest_follows_the_pages_and_settings_but_not_the_input_order():
         FeeTable(rows, SCHEDULE, max_poll_age_ns=1), FeeTable(rows, dataclasses.replace(SCHEDULE, confirmed_series=frozenset())),
     ]  # fmt: skip
     assert len({base, *(t.sha256 for t in changed)}) == len(changed) + 1
+
+
+# ---- 推送帧 ----
+
+
+def fee_frame(polls, t, kind="quadratic", mult=2, seq=1, sent="same", conn="a", sid=1, event="SYN-E", what="event_fee_update", **msg):
+    """事件费率变更的推送。sent 为相对时刻，None 为没有写。"""
+    body = {"event_ticker": event, "fee_type_override": kind, "fee_multiplier_override": mult} | msg
+    raw = {"type": what, "sid": sid, "seq": seq, "sending_ts_ms": None if sent is None else (T0 + (t if sent == "same" else sent)) // 10**6, "msg": body}
+    raw, n = json.dumps({k: v for k, v in raw.items() if v is not None}), len(polls.rows)
+    polls.rows.append({"kind": "ws_frame", "source": "kalshi_ws", "environment": "synthetic", "connection_instance_id": conn, "received_at_ns": T0 + t, "ingest_seq": n, "raw_ref": f"r{n}", "raw": raw, "raw_sha256": sha256(raw)})  # fmt: skip
+    return f"r{n}"
+
+
+def mults(polls, *times, **kw):
+    """各时刻以当时所知查得的乘数，或原因。"""
+    return [(a.reason or a.value.multiplier) for a in (ask(polls, t, **kw) for t in times)]
+
+
+CLEAR = {"kind": None, "mult": None}
+
+
+def test_a_pushed_override_counts_from_when_it_arrived_until_it_is_cleared():
+    p = Polls().quiet(H)
+    ref = fee_frame(p, 2 * H, sent=2 * H - S)
+    fee_frame(p, 2 * H + 30 * S, seq=2, **CLEAR)
+    assert mults(p, 2 * H - 1, 2 * H, 2 * H + 29 * S, 2 * H + 30 * S) == ["1", "2", "2", "1"]
+    a = ask(p, 2 * H)
+    assert (a.value.scope, a.evidence_id, a.available_at_ns - T0) == ("event", ref, 2 * H)
+    assert ask(p, 3 * H, decided=2 * H - 1).value.multiplier == "1"  # 当时还不知道
+
+
+def test_a_page_still_showing_what_was_just_replaced_waits_for_the_next_round():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    fee_frame(p, 2 * H + 30 * S, seq=2, **CLEAR)
+    p.event(2 * H + 40 * S, fee_type_override="quadratic", fee_multiplier_override=2)
+    assert mults(p, 2 * H + 50 * S) == ["1"]
+    p.event(2 * H + 600 * S, fee_type_override="quadratic", fee_multiplier_override=2)
+    assert mults(p, 2 * H + 600 * S) == ["2"]
+
+
+def test_the_other_route_delivering_an_older_change_late_does_not_bring_it_back():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    fee_frame(p, 2 * H + 10 * S, seq=2, **CLEAR)
+    fee_frame(p, 2 * H + 12 * S, conn="b", sent=2 * H)
+    fee_frame(p, 2 * H + 13 * S, conn="b", seq=2, sent=2 * H + 10 * S, **CLEAR)
+    assert mults(p, 2 * H + 9 * S, 2 * H + 12 * S, 2 * H + 13 * S) == ["2", "1", "1"]
+
+
+@pytest.mark.parametrize("sent", [None, 2 * H])
+def test_different_changes_that_cannot_be_ordered_stop_until_a_page(sent):
+    """两条订阅给出不同内容，没有发出时刻或时刻相同。"""
+    p = Polls().quiet(H)
+    a = fee_frame(p, 2 * H, sent=sent)
+    b = fee_frame(p, 2 * H + S, mult=3, conn="b", sent=sent)
+    fee_frame(p, 2 * H + 2 * S, mult=3, seq=2)
+    got = ask(p, 2 * H + 3 * S)
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b}) and mults(p, 2 * H) == ["2"]
+    p.event(2 * H + 600 * S, fee_type_override="quadratic", fee_multiplier_override=3)
+    assert mults(p, 2 * H + 599 * S, 2 * H + 600 * S) == ["conflict", "3"]
+
+
+def test_within_one_subscription_the_sequence_decides():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H, seq=5, sent=None)
+    fee_frame(p, 2 * H + S, seq=4, sent=None, mult=3)
+    assert mults(p, 2 * H + 2 * S) == ["2"]
+    fee_frame(p, 2 * H + 3 * S, seq=6, sent=None, mult=3)
+    assert mults(p, 2 * H + 3 * S) == ["3"]
+
+
+@pytest.mark.parametrize("fee_first", [True, False])
+@pytest.mark.parametrize("other", ["event_fee_update", "market_lifecycle_v2", "event_lifecycle", "event_finalized", "milestone_updated"])
+def test_another_content_under_the_same_key_stops_the_event(other, fee_first):
+    """同一频道的各种帧共用序号。"""
+    p = Polls().quiet(H)
+    steps = [lambda t: fee_frame(p, t, seq=7), lambda t: fee_frame(p, t, seq=7, what=other, event="SYN-F", mult=3)]
+    refs = {step(t) for step, t in zip(steps if fee_first else steps[::-1], (2 * H, 2 * H + S), strict=True)}
+    a = ask(p, 2 * H + S)
+    assert (a.reason, {a.evidence_id, *a.related_evidence}) == ("conflict", refs)
+    assert mults(p, 2 * H) == ["2" if fee_first else "1"]
+
+
+def test_a_collision_found_after_a_later_page_confirmed_the_fee_changes_nothing():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H, seq=7)
+    p.event(2 * H + 600 * S, fee_type_override="quadratic", fee_multiplier_override=2)
+    p.rows[-1]["requested_at_ns"] = p.rows[-1]["received_at_ns"] - S
+    fee_frame(p, 2 * H + 700 * S, seq=7, what="event_finalized")
+    assert mults(p, 2 * H + 700 * S) == ["2"]
+
+
+@pytest.mark.parametrize("bad", [{"sid": 0}, {"seq": -1}, {"seq": "1"}, {"sid": None}, {"sid": True}, {"mult": "2"}, {"mult": -1}, {"kind": 5}, {"kind": ""}])
+def test_a_change_that_cannot_be_read_or_keyed_is_not_applied_and_stops_the_event(bad):
+    p = Polls().quiet(H)
+    ref = fee_frame(p, 2 * H, **bad)
+    table = FeeTable(p.rows, SCHEDULE)
+    a = ask(p, 2 * H)
+    assert (a.reason, a.evidence_id) == ("conflict", ref) and [r["raw_ref"] for r in table.rejected] == [ref]
+    assert mults(p, 2 * H, event="SYN-F") == ["1"] and mults(p, 2 * H - 1) == ["1"]
+    p.event(2 * H + 600 * S)
+    assert mults(p, 2 * H + 600 * S) == ["1"]
+
+
+@pytest.mark.parametrize("gone", ["fee_type_override", "fee_multiplier_override"])
+def test_an_absent_field_is_not_read_as_cleared(gone):
+    """协议要求两个字段必有，清除写作 null。"""
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    body = json.loads(p.rows[-1]["raw"])
+    del body["msg"][gone]
+    p.rows[-1]["raw"] = json.dumps(body)
+    assert mults(p, 2 * H) == ["conflict"]
+
+
+def test_a_frame_sent_before_the_last_page_was_asked_for_does_not_override_it():
+    """稍早的分不清先后，停用；早出时钟宽限的是旧消息，不理会。内容相同则无事。"""
+    for early, mult, want in ((S, 2, "conflict"), (600 * S, 2, "1"), (S, None, "1")):
+        p = Polls().quiet(H)
+        p.event(2 * H)
+        p.rows[-1]["requested_at_ns"] = T0 + 2 * H - S
+        fee_frame(p, 2 * H + S, kind=None, mult=mult, sent=2 * H - S - early)
+        assert mults(p, 2 * H + S) == [want]
+
+
+def test_frames_do_not_depend_on_reading_order_and_are_part_of_the_input_digest():
+    p = Polls().quiet(H)
+    plain = FeeTable(p.rows, SCHEDULE).sha256
+    fee_frame(p, 2 * H, what="orderbook_delta")
+    assert FeeTable(p.rows, SCHEDULE).sha256 == plain
+    fee_frame(p, 2 * H)
+    fee_frame(p, 2 * H)  # 重送
+    fee_frame(p, 2 * H + S, seq=2, mult=3)
+    fee_frame(p, 2 * H + 2 * S, conn="b", sent=2 * H)
+    want = FeeTable(p.rows, SCHEDULE).sha256, mults(p, 2 * H, 2 * H + 2 * S)
+    assert want[0] != plain and want[1] == ["2", "3"]
+    for seed in range(5):
+        random.Random(seed).shuffle(p.rows)
+        assert (FeeTable(p.rows, SCHEDULE).sha256, mults(p, 2 * H, 2 * H + 2 * S)) == want
+
+
+def test_a_frame_does_not_stand_in_for_the_event_page():
+    """推送只说明这一次变更，不证明没有漏掉别的。"""
+    p = Polls()
+    p.series(H)
+    p.series_changes(H)
+    p.event_changes(H)
+    fee_frame(p, H)
+    assert ask(p, H).value.status_reason == "event_page_stale"
+
+
+def test_a_push_matching_a_change_not_yet_due_may_only_announce_it():
+    p = Polls().quiet(H)
+    p.event_changes(2 * H, ("c1", "SYN-E", "quadratic", 2, 5 * H))
+    fee_frame(p, 2 * H + S)
+    fee_frame(p, 5 * H, seq=2)
+    assert mults(p, 2 * H, 2 * H + S, 5 * H) == ["1", "conflict", "2"]
+
+
+def test_records_may_come_as_a_stream():
+    p = Polls().quiet(H)
+    fee_frame(p, 2 * H)
+    assert FeeTable(iter(p.rows), SCHEDULE).sha256 == FeeTable(p.rows, SCHEDULE).sha256

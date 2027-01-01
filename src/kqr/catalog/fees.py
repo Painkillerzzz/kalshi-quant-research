@@ -1,6 +1,6 @@
-"""费率版本：由留存的公开页重放出每个时刻所知的费率陈述，再按成交时刻取生效的一段。
+"""费率版本：由留存的公开页与事件费率推送帧重放出每个时刻所知的费率陈述，再按成交时刻取生效的一段。
 
-一条陈述是“自某刻起，费率为某值”，来自已排期的变更，或系列页、事件页给出的现状。费用计算不在此处。
+一条陈述是“自某刻起，费率为某值”，来自已排期的变更，或系列页、事件页、推送帧给出的现状。费用计算不在此处。
 """
 
 import re
@@ -12,9 +12,12 @@ from decimal import Decimal
 from kqr.catalog.types import ROUNDING_RULE, FeeVersion
 from kqr.core.canonical import digest, loads, sha256, utc_ns
 from kqr.core.visibility import Answer, _instant
+from kqr.standard.relay import frame_key
 
 SERIES_PAGE = re.compile(r"/series/(?!fee_changes$)([A-Za-z0-9_.-]+)")
 SERIES_CHANGES, EVENT_CHANGES, EVENTS = "/series/fee_changes", "/events/fee_changes", "/events"
+FEE_FRAME = "event_fee_update"
+CHANNEL = {FEE_FRAME, "market_lifecycle_v2", "event_lifecycle", "event_finalized", "milestone_updated"}  # 同一频道的全部帧，共用序号
 CLOCK_GRACE_NS = 120 * 10**9  # 本机与服务端时钟之差。临近生效时从待生效列表消失，按已生效处理。这是建模假设，尚无实测
 
 
@@ -44,9 +47,27 @@ class _BadPage(ValueError):
 @dataclass(frozen=True)
 class _Statement:
     since_ns: int
-    fee: tuple[str | None, str | None]  # (类型, 乘数)。事件层的空值表示回落到系列
+    fee: tuple[str | None, str | None] | None  # (类型, 乘数)。事件层的空值表示回落到系列；整个为空表示推送不可信，此刻起未知
     known_at_ns: int
     evidence_id: str
+
+
+@dataclass(frozen=True)
+class _Pushed:
+    """一份推送的变更。"""
+
+    sent_ns: int | None
+    subscription: tuple  # (连接, 订阅)
+    seq: int
+    statement: _Statement
+
+    def after(self, other: "_Pushed") -> bool | None:
+        """是否晚于另一份；分不清为空。同一订阅按序号，否则按发出时刻。"""
+        if self.subscription == other.subscription:
+            return self.seq > other.seq
+        if None in (self.sent_ns, other.sent_ns) or self.sent_ns == other.sent_ns:
+            return None
+        return self.sent_ns > other.sent_ns
 
 
 @dataclass(frozen=True)
@@ -57,7 +78,7 @@ class _Segment:
 
 
 class FeeTable:
-    """records 为任意次序的留存记录，只读其中的公开费率页。rejected 列出整页隔离的坏页。"""
+    """records 为任意次序的留存记录，只读其中的公开费率页与生命周期频道的帧。rejected 列出整页隔离的坏页与不可信的推送。"""
 
     def __init__(self, records: Iterable[dict], schedule: FeeSchedule = CURRENT, *, max_poll_age_ns: int = 3600 * 10**9):
         _instant(schedule.effective_from_ns, "effective_from_ns")
@@ -71,18 +92,28 @@ class FeeTable:
         self._changes: dict[tuple, dict[str, _Statement]] = {}  # (环境, 层, 对象) → 变更编号 → 陈述
         self._seen: dict[tuple, list[_Statement]] = {}  # (环境, 层, 对象) → 现状页给出的陈述
         self._chain: dict[str, tuple[str, set]] = {}  # 环境 → 未走完的事件变更轮询：(下一游标, 已见编号)
-        rows = [r for r in records if r["kind"] == "rest_page" and (r["path"] in (SERIES_CHANGES, EVENT_CHANGES, EVENTS) or SERIES_PAGE.fullmatch(r["path"]))]
+        self._frames: dict[tuple, dict[str, tuple[str | None, int, str]]] = {}  # 帧键 → 原文摘要 → (所改费率的事件，其他帧为空, 收到时刻, 证据)
+        self._pushed: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最晚的一份推送
+        self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
+        rows, frames = [], {}
+        for r in records:  # 其余记录不留在内存里
+            if r["kind"] == "ws_frame":
+                if (msg := _frame(r["raw"])) is not None:
+                    rows.append(r)
+                    frames[id(r)] = msg
+            elif r["kind"] == "rest_page" and (r["path"] in (SERIES_CHANGES, EVENT_CHANGES, EVENTS) or SERIES_PAGE.fullmatch(r["path"])):
+                rows.append(r)
         for r in rows:
             _instant(r["received_at_ns"], "received_at_ns")
         rows.sort(key=lambda r: (r["received_at_ns"], r["ingest_seq"], r["raw_ref"]))
         # 除代码版本外（回放清单另记源码摘要），决定全部答案的输入：所读各页（与给出次序无关）、官方费表与轮询时长上限
-        self.sha256 = digest([[[r["environment"], r["path"], r["params"], r["received_at_ns"], r["ingest_seq"], r["raw_ref"], sha256(r["raw"])] for r in rows],
+        self.sha256 = digest([[[r["environment"], *([r["connection_instance_id"]] if id(r) in frames else [r["path"], r["params"]]), r["received_at_ns"], r["ingest_seq"], r["raw_ref"], sha256(r["raw"])] for r in rows],
                               {**vars(schedule), "confirmed_series": sorted(schedule.confirmed_series)}, max_poll_age_ns])  # fmt: skip
         for rec in rows:
             try:
-                self._apply(rec)
+                self._push(rec, frames[id(rec)]) if id(rec) in frames else self._apply(rec)
             except _BadPage as e:
-                self.rejected.append({"raw_ref": rec["raw_ref"], "path": rec["path"], "reason": str(e)})
+                self.rejected.append({"raw_ref": rec["raw_ref"], "path": rec.get("path", FEE_FRAME), "reason": str(e)})
 
     # ---- 重放 ----
 
@@ -109,12 +140,73 @@ class FeeTable:
             for ticker, fee in found:
                 self._state(env, "event", ticker, fee, now, ref)
                 self._mark(env, "event_page", ticker, now)
+                if "requested_at_ns" in rec:
+                    self._asked[env, ticker] = rec["requested_at_ns"]
         else:
             series, ticker = body.get("series"), SERIES_PAGE.fullmatch(path)[1]
             if not isinstance(series, dict) or _text(series, "ticker") != ticker:
                 raise _BadPage("系列页与所请求的系列不符")
             self._state(env, "series", ticker, _fee(series, "fee_type", "fee_multiplier", nullable=False), now, ref)
             self._mark(env, "series_page", ticker, now)
+
+    def _push(self, rec: dict, msg: dict) -> None:
+        """推送从收到时起算。同一帧键有过两份内容、没有合格的帧键、读不出或分不清先后的，都不采用，该事件停到之后的事件页为止。"""
+        env, now, ref, sha = rec["environment"], rec["received_at_ns"], rec["raw_ref"], sha256(rec["raw"])
+        body = msg.get("msg")
+        event = body.get("event_ticker") if msg["type"] == FEE_FRAME and isinstance(body, dict) else None
+        event = event if isinstance(event, str) and event else None
+        (sid, seq), subscription = frame_key(msg), rec["connection_instance_id"]
+        if sid is not None:
+            sides = self._frames.setdefault((env, subscription, sid, seq), {})
+            if sha in sides:
+                return
+            sides[sha] = event, now, ref
+            if len(sides) > 1:
+                for name in sorted({e for e, at, _ in sides.values() if e and at >= self._asked.get((env, e), at)}):  # 之后另有事件页的，不再靠这份推送
+                    self._distrust(env, name, now, [r for _, _, r in sides.values()])
+                return
+        if msg["type"] != FEE_FRAME:
+            return
+        try:
+            if event is None:
+                raise _BadPage("缺少 event_ticker")
+            if sid is None:
+                raise _BadPage("sid 或 seq 不是不小于 1 的整数")
+            if not {"fee_type_override", "fee_multiplier_override"} <= set(body):
+                raise _BadPage("缺少费率字段")  # 清除写作 null，缺字段不是清除
+            fee = _fee(body, "fee_type_override", "fee_multiplier_override", nullable=True)
+        except _BadPage:
+            if event is not None:
+                self._distrust(env, event, now, [ref])
+            raise
+        key, sent = (env, event), msg.get("sending_ts_ms")
+        new = _Pushed(sent * 10**6 if type(sent) is int else None, (subscription, sid), seq, _Statement(now, fee, now, ref))
+        last = self._pushed.get(key)
+        later = True if last is None else new.after(last)
+        if later is None and fee != last.statement.fee:
+            return self._distrust(env, event, now, [last.statement.evidence_id, ref])
+        if not later:
+            return
+        self._pushed[key] = new
+        known = self._current((env, "event", event))
+        here, sources = _at(known, now)
+        if here == fee or (sources and here is None):
+            return  # 已如此；或已停用，只有事件页能恢复
+        asked = self._asked.get(key)
+        if new.sent_ns is not None and asked is not None and new.sent_ns <= asked:  # 发出后才去取的事件页给出另一种内容
+            return self._distrust(env, event, now, [ref]) if asked - new.sent_ns <= CLOCK_GRACE_NS else None
+        if any(s.fee == fee and s.since_ns > now + CLOCK_GRACE_NS for s in known):  # 也可能只是预告已排期的变更，协议没有说明
+            return self._distrust(env, event, now, [ref])
+        self._seen.setdefault((env, "event", event), []).append(new.statement)
+        self._record(env, "event", event, now)
+
+    def _distrust(self, env: str, event: str, now: int, refs: list[str]) -> None:
+        key = (env, "event", event)
+        here, sources = _at(self._current(key), now)
+        if sources and here is None:
+            return
+        self._seen.setdefault(key, []).extend(_Statement(now, None, now, r) for r in refs)
+        self._record(*key, now)
 
     def _join(self, env: str, params: dict, following: str, ids: set) -> set | None:
         """事件变更分页。只有从首页接到末页的完整一轮，才返回其中全部编号。"""
@@ -155,7 +247,7 @@ class FeeTable:
         if known and _at(known, now)[0] == fee:
             return
         recent = [s.since_ns for s in known if now - CLOCK_GRACE_NS < s.since_ns <= now]
-        if recent and _at(known, min(recent) - 1)[0] == fee:
+        if any(_at(known, t - 1)[0] == fee for t in recent):
             return  # 变更刚生效，页面仍是旧值，等下一轮
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         self._record(env, scope, ticker, now)
@@ -237,15 +329,15 @@ class FeeTable:
         return [name for name, doubtful in checks if doubtful]
 
 
-def _null_first(fee: tuple) -> tuple:
-    return tuple((v is not None, v or "") for v in fee)
+def _null_first(fee: tuple | None) -> tuple:
+    return () if fee is None else tuple((v is not None, v or "") for v in fee)
 
 
 def _at(statements: tuple[_Statement, ...], t: int) -> tuple[tuple | None, tuple[_Statement, ...]]:
-    """t 时生效的陈述。同一时刻起效而内容不同时，费率为空，双方都列出。没有则为 (None, ())。"""
+    """t 时生效的陈述。同一时刻起效而内容不同，或推送不可信时，费率为空，各方都列出。没有则为 (None, ())。"""
     past = [s for s in statements if s.since_ns <= t]
     last = [s for s in past if s.since_ns == past[-1].since_ns]
-    if len({s.fee for s in last}) > 1:
+    if len({s.fee for s in last}) > 1 or last and last[0].fee is None:
         return None, tuple(last)
     return (last[0].fee, (last[0],)) if last else (None, ())
 
@@ -269,6 +361,14 @@ def _resolve(series: tuple[_Statement, ...], event: tuple[_Statement, ...], t: i
 
 
 # ---- 解析 ----
+
+
+def _frame(raw: str) -> dict | None:
+    try:
+        msg = loads(raw)
+    except ValueError:
+        return None  # 无法辨认的帧由质量报告统计
+    return msg if isinstance(msg, dict) and isinstance(msg.get("type"), str) and msg["type"] in CHANNEL else None
 
 
 def _body(raw: str) -> dict:
