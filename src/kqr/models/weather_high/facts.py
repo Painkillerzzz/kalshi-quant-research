@@ -5,7 +5,7 @@ models 只依赖 core，所以这里不导入上游类型：合约为 kqr.catalo
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Protocol
@@ -118,11 +118,12 @@ def event(answers: Sequence[Answer]) -> Event:
     return Event(environment, series, ticker, station, date.fromisoformat(day), rule.regime, terms)
 
 
-def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2") -> core.Features | core.Absent:  # fmt: skip
+def features(query: WeatherQuery, environment: str, station: Station, day: date, regime: str, decision_ns: int, product: Product, *, min_tier: str = "V2", assumed_delay_ns: int | None = None) -> core.Features | core.Absent:  # fmt: skip
     """读到的批次有一个不属于 product 即放弃，不挑选。
 
     只读仍可使用的批次，逐时回放因此不随历史变长而变慢。窗口内一个也没有时逐次加倍回看，找到为止，以便如实给出原因。
     声明的版本启用之前的批次属于别的版本，不读。
+    assumed_delay_ns 只供探索，此时 query 可另外给出没有可见时间的 V3 批次，见 core.features。
     """
     start, end = climate_day(station, day)
     found, back = (), core.MAX_RUN_AGE
@@ -150,7 +151,7 @@ def features(query: WeatherQuery, environment: str, station: Station, day: date,
     ]
     # 冲突的读数按没有温度处理，由断档规则决定是否放弃
     readings = [Obs(at, a.value.temperature_c if a.ok else None, a.available_at_ns, a.tier, a.evidence_id) for at, a in seen]
-    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=product.step_ns, product=product.key)
+    return core.features(station, day, regime, decision_ns, runs, readings, max_step_ns=product.step_ns, assumed_delay_ns=assumed_delay_ns, product=product.key)
 
 
 def _mismatch(a: Answer, decision_ns: int, reason: str = "facts_mismatch") -> core.Absent:
@@ -187,23 +188,31 @@ def label(e: Event, settlements: Sequence) -> Labels | core.Absent:
     if None in known.values():
         return core.Absent("label_time_unknown")
     ordered = [rows[m.ticker] for m in e.markets]
-    finals = {s.final_value for s in ordered if s.final_value}
-    if len(finals) > 1:
+    if clash(e, ordered):
         return core.Absent("label_inconsistent")
+    finals = {s.final_value for s in ordered if s.final_value}
     last = max(ordered, key=lambda s: (known[s.ticker], s.ticker))
     day = core.Label(e.day, next(iter(finals), None), any(s.result == "scalar" for s in ordered), known[last.ticker], e.regime, max(s.tier for s in ordered), last.evidence_id)
-    if not day.scalar and not _agrees(e, day, ordered):
-        return core.Absent("label_inconsistent")
     markets = tuple(
         MarketLabel(s.ticker, s.result, s.evidence_id, s.tier, *((None, known[s.ticker]) if s.tier == "V3" else (known[s.ticker], None))) for s in ordered
     )
     return Labels(day, markets)
 
 
-def _agrees(e: Event, day: core.Label, rows: Sequence) -> bool:
-    """整数最终值须恰好解释每个市场的结果；没有整数最终值时，至多一个市场为 YES。"""
-    yes = {s.ticker for s in rows if s.result == "yes"}
-    if day.whole is None:
-        return len(yes) <= 1
-    ranges = [bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in e.markets]
-    return yes == {b.ticker for b in ranges if (b.lo is None or day.whole >= b.lo) and (b.hi is None or day.whole <= b.hi)}
+def clash(e: Event, settlements: Iterable) -> bool:
+    """已有结果的市场是否互相矛盾。不要求每个市场都有结果，因此能与尚未齐备区分开。
+
+    最终值只能有一种，整数最终值须恰好解释每个已知结果；没有整数最终值时，至多一个市场为 YES。正常与标量支付不得并存，全为标量支付时不以最终值核对。
+    """
+    rows = [s for s in settlements if s.result is not None]
+    finals = {s.final_value for s in rows if s.final_value}
+    if len(finals) > 1:
+        return True
+    if "scalar" in (kinds := {s.result for s in rows}):
+        return len(kinds) > 1
+    yes, whole = {s.ticker for s in rows if s.result == "yes"}, core.whole(next(iter(finals), None))
+    if whole is None:
+        return len(yes) > 1
+    known = {s.ticker for s in rows}
+    ranges = [bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in e.markets if m.ticker in known]
+    return yes != {b.ticker for b in ranges if (b.lo is None or whole >= b.lo) and (b.hi is None or whole <= b.hi)}
