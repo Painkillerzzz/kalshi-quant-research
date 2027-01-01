@@ -11,12 +11,15 @@ import pytest
 from jsonschema import Draft202012Validator
 from test_rules import btc, high
 
+from kqr.catalog import contracts
 from kqr.catalog.contracts import ContractTable, as_row
 from kqr.catalog.fees import FeeTable
 from kqr.catalog.mappings import APPROVALS, Approval
+from kqr.catalog.markets import merge_markets
 from kqr.catalog.rules import template
+from kqr.catalog.settlements import SettlementTable
 from kqr.catalog.types import AverageRule, DailyHighRule, PriceRange
-from kqr.core.canonical import loads, utc_ns
+from kqr.core.canonical import DEEPEST, loads, utc_ns
 from kqr.core.visibility import Answer
 
 ENV = "synthetic"
@@ -1192,6 +1195,81 @@ def test_three_versions_of_one_frame_void_every_market_they_name(order):
     for ticker in (BTC, "SYNBTC-OTHER"):
         got = [(h.reason, h.after_ns, {h.evidence_id, *h.related_evidence}) for h in c.history(ENV, ticker) if h.field == "price_ranges"]
         assert got[1:] == [("conflict", U13, refs)]
+
+
+@pytest.mark.parametrize("how", ["page", "frame"])
+def test_a_flood_of_versions_and_repeats_keeps_one_gap_and_every_reference(how):
+    """同一出处 300 份异文，各重送一次：区间、证据集合与当前答复同只有两份时一样。"""
+    send = lambda t, n: (  # noqa: E731
+        t.markets(40, closing("14:50:00", "14:00:10", custom_strike={"n": [n]})) if how == "page" else close_frame(t, 40, "14:50:00", sent=10, note=n)
+    )
+    def run(count):  # noqa: E306
+        t = Tape()
+        t.markets(0, closing("15:00:00", "13:00:00"))
+        refs = {send(t, n) for _ in range(2) for n in range(count)}
+        c = table(t.rows)
+        got = [h for h in c.history(ENV, BTC) if h.reason]
+        assert all({h.evidence_id, *h.related_evidence} == refs and len(h.related_evidence) == len(refs) - 1 for h in got)
+        assert {(h.field, h.reason) for h in got} == {(h.field, "conflict") for h in table(t.rows[:5]).history(ENV, BTC)} and len(got) == len(contracts.FIELDS)
+        return [(h.field, h.reason, h.after_ns, h.by_ns) for h in got], ask(c, 50).reason, ask(c, 39).value
+
+    assert run(300) == run(2) and run(2)[1] == "conflict"
+
+
+def test_finding_a_version_does_not_compare_it_with_every_other():
+    compared = []
+
+    class Text(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            compared.append(1)
+            return str.__eq__(self, other)
+
+    source = contracts._Source()
+    for n in range(1000):
+        source.add({"rules_primary": Text(f"v{n}")}, contracts._Claim(None, None, n, str(n)))
+    source.add({"rules_primary": Text("v7")}, contracts._Claim(None, None, 1000, "again"))
+    assert len(compared) < 100 and len(source.claims()[0].others) == 1001
+
+
+def nested(levels):
+    """对象与数组交替，共 levels 层。"""
+    return "".join('{"a":' if n % 2 else "[" for n in range(levels)) + "1" + "".join("}" if n % 2 else "]" for n in reversed(range(levels)))
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize(("levels", "kept"), [(DEEPEST - 3, True), (DEEPEST - 2, False), (5000, False)])
+def test_a_deeply_nested_row_neither_stops_the_build_nor_is_half_used(levels, kept, live):
+    """整页、市场数组与该行各占一层。界内照常留证，界外整页拒绝并留下引用。都不得影响当前定义与之后的市场。"""
+    t = Tape()
+    other = closing("15:00:00", "13:00:00", ticker="SYNBTC-OTHER")
+    a = t.markets(0, closing("15:00:00", "13:00:00"))
+    for n in range(2):  # 较早的来源时刻，且同一时刻两份只有深处不同
+        raw = json.dumps({"markets": [closing("14:50:00", "12:00:00", custom_strike="DEEP")], "cursor": ""}, default=float).replace('"DEEP"', nested(levels).replace("1", str(n)))
+        deep = t.add(10 + n, "rest_page", path="/markets" if live else "/historical/markets", params={"series_ticker": "SYNBTC"}, raw=raw)
+    t.markets(20, other)
+    c = table(t.rows)
+    assert ask(c, 30).value.definition.close_time_ns == C1500 and ask(c, 30).evidence_id == a and ask(c, 30, "SYNBTC-OTHER").ok
+    assert [x["reason"] for x in c.rejected if x["raw_ref"] == deep] == ((["superseded"] if live else []) if kept else [f"嵌套超过 {DEEPEST} 层"])
+    assert [x[0] for x in line(t.rows)] == (["conflict", C1500] if kept and live else [C1500])
+    bad = []
+    definitions, _ = merge_markets(t.rows, bad)
+    assert len(bad) == (0 if kept else 2) and {k[1] for k in definitions} == {BTC, "SYNBTC-OTHER"}
+
+
+@pytest.mark.parametrize("levels", [DEEPEST - 2, DEEPEST - 1, 5000])
+def test_a_deeply_nested_frame_or_reference_page_does_not_stop_the_build(levels):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    body = {"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "sending_ts_ms": (T0 + 10 * S) // MS, "msg": {"market_ticker": BTC, "event_type": "determined", "x": "DEEP"}}
+    for n, kind in enumerate(("market_lifecycle_v2", "event_lifecycle")):
+        raw = json.dumps({**body, "type": kind, "seq": n}).replace('"DEEP"', nested(levels))
+        t.add(10, "ws_frame", raw=raw, raw_sha256=str(n), connection_instance_id="c1")
+    t.add(11, "rest_page", path="/series/SYNBTC", params={}, raw=json.dumps({"series": {**series_body("SYNBTC", "Synthetic Index")["series"], "settlement_sources": "DEEP"}}).replace('"DEEP"', nested(levels)))
+    t.markets(20, closing("15:00:00", "13:00:00", ticker="SYNBTC-OTHER"))
+    assert table(t.rows)._markets.keys() == {(ENV, BTC), (ENV, "SYNBTC-OTHER")}
+    SettlementTable(t.rows)
 
 
 def test_history_ignores_notation_labels_historical_rows_and_input_order():

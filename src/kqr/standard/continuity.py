@@ -156,6 +156,7 @@ class Continuity:
         self.differences: deque | list = deque(maxlen=DIFFERENCE_LIMIT) if conflicted is None else []
         self.closes: list[dict] = []  # 先清空、后判定的收盘：清空时刻与获知时刻
         self.resumptions: list[dict] = []  # 清空之后由本市场增量证实仍在交易：基准快照与证实它的增量
+        self.message = None  # 最近一帧的解析结果，不可读时为空；录制端据此处理命令回复，不再解析一遍
         self.conflated = False
         self.need_snapshot = False
         self.need_reconnect = False
@@ -163,7 +164,7 @@ class Continuity:
             m.enter(self.good_ns, "gap", "not_connected", "start")
 
     def feed(self, rec: dict) -> None:
-        kind = rec["kind"]
+        kind, self.message = rec["kind"], None
         if kind == "ws_open":
             self._opened(rec)
         elif kind == "ws_superseded":  # 重算时由后继连接的打开推出，不是段内记录
@@ -251,7 +252,7 @@ class Continuity:
 
     def _frame(self, rec: dict) -> None:
         try:
-            msg = loads(rec["raw"])
+            self.message = msg = loads(rec["raw"])
             kind = msg["type"]
         except (ValueError, KeyError, TypeError):
             self._isolate(rec, "unreadable_frame")

@@ -4,11 +4,13 @@ import os
 import random
 import shutil
 import sqlite3
+from pathlib import Path
 
 import pytest
 from helpers import Tape, delta, http_server, market, snapshot
 from test_rest import client, pages
 
+from kqr.book.store import BookStore
 from kqr.build import build, main
 from kqr.core.canonical import ListDigest, digest, sha256, utc_ns
 from kqr.external.batches import BatchPlan, Input
@@ -19,7 +21,7 @@ from kqr.ingest.backup import backup, restore
 from kqr.ingest.catalog import capture_series, verify_runs
 from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.rest import Endpoint, PaginationError, RequestFailed, RequestRefused
-from kqr.ingest.segments import SCHEMA, SegmentReader, SegmentStore, StoreFailed
+from kqr.ingest.segments import FOREVER, SCHEMA, SegmentReader, SegmentStore, StoreFailed
 from kqr.standard.continuity import join_span, judge_frames, ordered
 from kqr.standard.quality import Setbacks, quality_report
 
@@ -290,9 +292,92 @@ def test_damage_on_disk_reaches_the_report(tmp_path):
     path.write_bytes(data)
     SegmentStore(tmp_path, environment="synthetic", clock=lambda: next(clock)).close()
     (d,) = SegmentReader(tmp_path).damaged_spans()
-    assert (d["start_ns"], d["end_ns"]) == (100 * S, 104 * S)
+    assert (d["start_ns"], d["end_ns"]) == (0, FOREVER)  # 前后都没有完好的段
     r = build(tmp_path, plan(200, start=90))
-    assert seconds(r["quality"]) == [("gap", "never_subscribed", 90, 100), ("gap", "damaged_segment", 100, 200)]
+    assert seconds(r["quality"]) == [("gap", "damaged_segment", 90, 200)]
+
+
+@pytest.mark.parametrize("old,new", [(b'"received_at_ns":12000000000', b'"received_at_ns":19000000000'), (b'"received_at_ns":28000000000', b'"received_at_ns":21000000000')], ids=["最早后移", "最晚前移"])
+@pytest.mark.parametrize("stuck", [False, True])
+@pytest.mark.parametrize("lost", [False, True], ids=["清单保留", "首次重启前清单丢失"])
+def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_path, monkeypatch, old, new, stuck, lost):
+    """段内时刻不可信：从上一条已封记录（10 秒）到下一段首条（30 秒）都是缺口。报告与盘口库一致，重建清单后也一样。"""
+    from kqr.book.build import main
+
+    root, real = tmp_path / "d", os.replace
+    tape = Tape()
+    opened(tape, 0, markets=(M1,), sub="a")
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    for i, t in enumerate((10, 12, 20, 28, 30, 40), 2):
+        tape.delta(t, i, M1)
+    parts = [tape.rows[:-5], tape.rows[-5:-2], tape.rows[-2:]]
+    strip = lambda rec: {k: v for k, v in rec.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")}  # noqa: E731
+    late = lambda: 10**18  # 积压时段头晚于其中的记录  # noqa: E731
+    with pytest.raises(StoreFailed), SegmentStore(root, environment="synthetic", clock=late) as s:
+        for x in parts[0]:
+            s.append(strip(x))
+        s.seal()
+        promote = s._promote
+        s._promote = lambda path: (path.write_bytes(path.read_bytes().replace(old, new)), promote(path))[1]
+        if stuck:
+            monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(5, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
+        for x in parts[1]:
+            s.append(strip(x))
+        s.seal()
+    monkeypatch.setattr(os, "replace", real)
+    if lost:
+        fresh_manifest(root)
+    with SegmentStore(root, environment="synthetic", clock=late) as s:
+        rest = opened(Tape(), 30, conn="c2", markets=(M1,), sub="a")
+        rest.rows[0]["subscription"]["use_yes_price"] = False
+        rest.delta(40, 2, M1, "c2")
+        for x in rest.rows:
+            s.append(strip(x))
+    for again in range(2):
+        if again:
+            fresh_manifest(root)
+            SegmentStore(root, environment="synthetic").close()
+        (d,) = SegmentReader(root).damaged_spans()
+        assert d["start_ns"] == 10 * S and 30 * S - 1 <= d["end_ns"]
+        r = build(root, plan(40, (M1,)))["quality"]
+        lost = [(c, a, b) for state, c, a, b in seconds(r) if state != "valid"]
+        assert lost[0][:2] == ("damaged_segment", 10) and lost[-1][2] == 30 and all(a[2] == b[1] for a, b in zip(lost, lost[1:]))
+        out = tmp_path / f"book{again}"
+        assert main(["--data-dir", str(root), "--out", str(out)]) == 0
+        book = BookStore(out)
+        assert [book.as_of(("synthetic", "book", M1), t * S + 1000, max_age_ns=None, min_tier="V2").ok for t in (9, 11, 15, 25, 29, 31)] == [True, False, False, False, False, True]
+
+
+def test_g1_109_01_no_report_or_book_when_the_damaged_directory_cannot_be_listed(tmp_path, monkeypatch):
+    """损坏段列不出时不出报告，也不建盘口库，不能当作没有损坏。"""
+    from test_writer import unreadable
+
+    from kqr.book.build import main as build_book
+
+    tape = Tape()
+    opened(tape, 0, markets=(M1,), sub="a")
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        for x in tape.rows:
+            s.append({k: v for k, v in x.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")})
+    wanted = plan(40, (M1,))
+    for nth in range(1, 10):
+        with monkeypatch.context() as m:
+            seen = unreadable(m, root / "damaged", nth)
+            try:
+                build(root, wanted)
+            except StoreFailed:
+                continue
+            assert len(seen) < nth
+            break
+    assert nth > 1
+    unreadable(monkeypatch, root / "damaged", 1)
+    try:
+        code = build_book(["--data-dir", str(root), "--out", str(tmp_path / "book")])
+    except StoreFailed:
+        code = 1
+    assert code != 0 and not (tmp_path / "book").exists()
 
 
 # ---- G1-08 流式判定与全量定义一致 ----
@@ -1144,8 +1229,9 @@ def test_g1_55_original_damaged_after_adoption_never_yields_another_segment(tmp_
             assert [d[:2] for d in s.damages] == [(name, sha256(data))] and s._seq == (4 if sealed else 1)
         assert SegmentReader(root).segments == ([a, b] if sealed else [a]) and (root / "damaged" / name).read_bytes() == data and not list((root / "adopted").iterdir())
     spans = SegmentReader(root).damaged_spans()
-    assert spans == ([] if sealed else [{"name": name, "start_ns": 5, "end_ns": spans[0]["end_ns"]}])
+    assert spans == ([] if sealed else [{"name": name, "start_ns": 1, "end_ns": FOREVER}])
     one_segment(root, 9)
+    spans = SegmentReader(root).damaged_spans()
     restore(backup(root, tmp_path / "bak"), tmp_path / "back")
     assert (tmp_path / "back" / "damaged" / name).read_bytes() == data and SegmentReader(tmp_path / "back").damaged_spans() == spans
     seqs = [r["ingest_seq"] for r in SegmentReader(tmp_path / "back").records()]

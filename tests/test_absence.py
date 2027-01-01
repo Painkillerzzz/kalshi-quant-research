@@ -250,3 +250,41 @@ def test_the_command_reports_counts_only(tmp_path, capsys):
     with http_server(lambda *a: (400, {}, {})) as (port, _):
         assert absence.main([*window, "--loopback-port", str(port)]) == 1
     assert absence.main([*window[:-5], iso(FIRST), "--to", iso(FIRST + QUARTER), "--loopback-port", "1"]) == 1  # 没有候选
+
+
+def command(tmp_path, exchange, *args):
+    with http_server(exchange) as (port, seen):
+        code = absence.main(["--environment", "synthetic", "--series", SERIES, "--data-dir", str(tmp_path), "--from", iso(FIRST), "--to", iso(LAST), "--loopback-port", str(port), *args])
+    return code, len(seen)
+
+
+def test_every_request_waits_two_seconds_by_default(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(absence, "time", type("T", (), {"sleep": staticmethod(waits.append)}))
+    code, asked = command(tmp_path, Exchange())
+    assert code == 0 and asked > 10 and waits == [2] * asked
+
+
+@pytest.mark.parametrize("pause", ["-1", "-0.001", "nan", "inf", "-inf", "x"])
+def test_an_invalid_pause_is_refused_before_any_request(tmp_path, pause):
+    with pytest.raises(SystemExit) as e:
+        command(tmp_path / "d", Exchange(), f"--pause-s={pause}")
+    assert e.value.code == 2 and not (tmp_path / "d").exists()
+
+
+@pytest.mark.parametrize("after", ["3600", "0"])
+def test_a_throttled_capture_stops_and_proves_nothing(tmp_path, after, monkeypatch):
+    """要求等待超过上限时不提前重试；等待后仍被限流则次数有限。两者都中止，限流不当作没有挂牌。"""
+    monkeypatch.setattr(ReadClient, "_delay", (lambda real: lambda self, *a: real(self, *a) * 0)(ReadClient._delay))
+    ex, hits = Exchange(), []
+
+    def throttled(path, params, n):
+        if path.startswith("/events/"):
+            hits.append(path)
+            return 429, {"Retry-After": after}, {}
+        return ex(path, params, n)
+
+    code, _ = command(tmp_path, throttled, "--pause-s", "0")
+    assert code == 1 and len(hits) == (1 if after == "3600" else 5)
+    proven, problems = judge(SegmentReader(tmp_path).records())
+    assert not proven and problems
