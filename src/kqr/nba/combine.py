@@ -163,6 +163,18 @@ def unit_cost(rate: Fraction, outcome_side: str, yes_price_e4: int) -> Fraction:
     return Fraction(own_price_e4(outcome_side, yes_price_e4) * 100 + model_fee(rate, yes_price_e4, 100), PPM)
 
 
+def _check_times(found: list[Candidate], at_ns: int) -> None:
+    """决策时刻须能解释每一份输入：概率已生成且已可用，比赛尚未开始。数据截止不晚于生成、生成不晚于可用由 GameForecast 保证。"""
+    if type(at_ns) is not int or at_ns <= 0:
+        raise ValueError(f"决策时刻须为正整数纳秒: {at_ns!r}")
+    for c in found:
+        f, e = c.forecast, c.game.event_ticker
+        if max(f.generated_at_ns, f.available_at_ns or 0) > at_ns:
+            raise ValueError(f"{e} 的概率在决策时刻还不可用")
+        if c.game.start_ns <= at_ns:
+            raise ValueError(f"{e} 在决策时刻已经开赛")
+
+
 def _check_sides(found: list[Candidate], holdings: list[Holding]) -> None:
     """概率、球队、市场与方向须指同一场的同一侧：看好一队只能买它自己市场的 YES 或对手市场的 NO，各至多一次。可以缺买法，不可错买法。"""
     used: list[str] = []
@@ -182,10 +194,11 @@ def _check_sides(found: list[Candidate], holdings: list[Holding]) -> None:
         used += [g.fixture_id, g.away_ticker, g.home_ticker]
     if len(set(used)) != len(used):
         raise ValueError("不同场次用了同一赛程或同一市场")
-    teams = {c.game.event_ticker: set(c.game.teams) for c in found}
-    for h in holdings:
-        if h.team_id not in h.teams or len(set(h.teams)) != 2 or set(h.teams) != teams.get(h.event_ticker, set(h.teams)):
-            raise ValueError(f"{h.event_ticker} 的持仓球队与场次不符")
+    owners = {c.game.event_ticker: (set(c.game.teams), c.game.game_day, c.game.exchange_index) for c in found}
+    for h in holdings:  # 同一场的多笔持仓须彼此一致，已不在候选里的场次也一样，否则同一份敞口会分散到不同的组
+        mine = set(h.teams), h.game_day, h.exchange_index
+        if h.team_id not in h.teams or len(h.teams) != 2 or len(mine[0]) != 2 or owners.setdefault(h.event_ticker, mine) != mine:
+            raise ValueError(f"{h.event_ticker} 的持仓球队、赛日或分片与场次不符，或彼此矛盾")
 
 
 def _usable(c: Candidate, team: str, min_edge_e4: int) -> list[tuple[Fraction, Leg]]:
@@ -221,8 +234,8 @@ def _groups(event: str, teams: Iterable[str], day: str) -> list[tuple[str, str]]
     return [("game", event), *(("team", t) for t in sorted(teams)), ("day", day), ("original_day", original_day(event, day)), ("total", "all")]
 
 
-def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings: Iterable[Holding], config: Config, *, cash_e6: Mapping[int, int], step_e2: int, precision_e6: int) -> Plan:
-    """excluded 为已判定不可入样的比赛与原因，照样列入机会集合。结果与各输入的次序无关。"""
+def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings: Iterable[Holding], config: Config, *, at_ns: int, cash_e6: Mapping[int, int], step_e2: int, precision_e6: int) -> Plan:
+    """at_ns 为决策时刻，当时还不可用的输入一律拒绝。excluded 为已判定不可入样的比赛与原因，照样列入机会集合。结果与各输入的次序无关。"""
     check_units(step_e2, precision_e6)
     check_cash(cash_e6)
     found = sorted(candidates, key=lambda c: c.game.event_ticker)
@@ -233,6 +246,7 @@ def plan(candidates: Iterable[Candidate], excluded: Mapping[str, str], holdings:
     names = [c.game.event_ticker for c in found]
     if len(set(names)) != len(names) or set(names) & set(excluded):
         raise ValueError("同一场比赛出现多次")
+    _check_times(found, at_ns)
     _check_sides(found, holdings)
     base = UNIT_E6 if config.budget_e6 is None else config.budget_e6
     held: dict[tuple[str, str], int] = {}

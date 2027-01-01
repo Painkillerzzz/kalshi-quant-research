@@ -15,7 +15,7 @@ from kqr.core.visibility import Answer
 from kqr.ingest.segments import SegmentReader
 from kqr.nba.combine import Candidate, Leg
 from kqr.nba.fixtures import RECORD_KINDS, EntryPolicy, Game, NbaCatalog
-from kqr.nba.forecasts import ForecastTable, GameForecast, WinProbability, market_mid, rating
+from kqr.nba.forecasts import BASELINES, ForecastTable, GameForecast, WinProbability, market_mid, rating
 from kqr.nba.rules import APPROVALS, Approval, GameRule
 from kqr.nba.strategy import Execution, FeeSource, legs
 
@@ -81,6 +81,8 @@ def candidates(slate: Mapping, source: str) -> tuple[list[Candidate], dict[str, 
         game = Game(**g | {"rule": GameRule(**g["rule"]), "evidence_ids": tuple(g["evidence_ids"])})
         teams = {t: WinProbability(*map(Fraction, p)) for t, p in f["teams"].items()}
         made = GameForecast(**f | {"teams": teams, "p_void": Fraction(f["p_void"]), "evidence_ids": tuple(f["evidence_ids"])})
+        if (made.available_at_ns is None) != (source in BASELINES) or source in BASELINES and (made.model_id, made.model_version) != BASELINES[source]:
+            raise ValueError(f"{event} 的概率与来源 {source} 不符")
         sides = {t: tuple(Leg(x["ticker"], x["outcome_side"], tuple(map(tuple, x["levels"])), x["reason"]) for x in legs_) for t, legs_ in row["legs"].items()}
         found.append(Candidate(game, made, sides, Fraction(row["taker_rate"])))
     return found, excluded

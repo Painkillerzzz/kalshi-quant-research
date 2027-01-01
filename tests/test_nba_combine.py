@@ -19,7 +19,7 @@ from kqr.nba.synthetic import HOUR, MIN, RULE, T0, event, standard
 F = Fraction
 RATE = F("0.07")
 CFG = Config("risk_limited", 1_000_000_000, 100, 250_000, 50_000, 60_000, 100_000, 200_000)
-KW = {"cash_e6": {3: 10**12}, "step_e2": 100, "precision_e6": 100}
+KW = {"at_ns": T0, "cash_e6": {3: 10**12}, "step_e2": 100, "precision_e6": 100}
 
 
 def game(pair, day="2030-01-04", shard=3, away=None, code="30JAN04"):
@@ -35,7 +35,7 @@ def cand(pair, p="0.60", *, band="0.02", ask=5000, size=10**7, away_legs=None, h
         g.away_team_id: away_legs if away_legs is not None else (Leg(g.away_ticker, "yes", ((ask, size),)),),
         g.home_team_id: home_legs if home_legs is not None else (Leg(g.home_ticker, "yes", ((ask, size),)),),
     }
-    return Candidate(g, GameForecast(g.fixture_id, teams, F(0), T0, T0, "syn", "1", ("e",)), legs, RATE)
+    return Candidate(g, GameForecast(g.fixture_id, teams, F(0), T0, T0, "syn", "1", ("e",), T0), legs, RATE)
 
 
 SLATE = [cand("AAABBB", "0.62"), cand("CCCDDD", "0.60"), cand("EEEFFF", "0.58"), cand("GGGHHH", "0.50")]
@@ -116,7 +116,7 @@ def test_已冻结在别场的资金占用预算与同日限额():
 
 
 def test_现金按分片限制():
-    p = plan([*SLATE[:2], cand("KKKLLL", "0.6", shard=5)], {}, [], CFG, cash_e6={3: 30_000_000, 5: 0}, step_e2=100, precision_e6=100)
+    p = plan([*SLATE[:2], cand("KKKLLL", "0.6", shard=5)], {}, [], CFG, at_ns=T0, cash_e6={3: 30_000_000, 5: 0}, step_e2=100, precision_e6=100)
     assert sum(o.hold_e6 for o in p.orders) <= 30_000_000 and not any(o.event_ticker == event("KKKLLL") for o in p.orders)
     assert all("shard" in r.bound_by for r in p.rows)
 
@@ -181,7 +181,7 @@ def test_合法的精度与步长_各侧占用不超过现金目标与限额(pre
     no_side = (Leg("CCCDDD-DDD", "no", ((5000, 10**7),)),)
     slate, seen = [cand("AAABBB"), cand("CCCDDD", away_legs=no_side)], set()
     for cash in (0, 700_000, 30_000_001, 10**12):
-        p = plan(slate, {}, [], replace(CFG, allocator=allocator), cash_e6={3: cash}, step_e2=step, precision_e6=precision)
+        p = plan(slate, {}, [], replace(CFG, allocator=allocator), at_ns=T0, cash_e6={3: cash}, step_e2=step, precision_e6=precision)
         assert all(o.hold_e6 == hold_e6(RATE, o.outcome_side, o.limit_yes_e4, o.count_e2, step, precision) > 0 and o.count_e2 % step == 0 for o in p.orders)
         assert sum(o.hold_e6 for o in p.orders) <= cash and all(0 <= r.planned_e6 <= r.target_e6 for r in p.rows)
         caps = {"total": CFG.total_cap_ppm} | ({"game": CFG.game_cap_ppm, "team": CFG.team_cap_ppm, "day": CFG.day_cap_ppm} if allocator == "risk_limited" else {})
@@ -269,6 +269,62 @@ def test_持仓的球队须与场次相符():
             plan([GOOD], {}, [Holding(GOOD.game.event_ticker, team, teams, "2030-01-04", 3, 1)], CFG, **KW)
 
 
+def timed(c, cutoff=T0, made=T0, seen=T0):
+    return replace(c, forecast=replace(c.forecast, data_cutoff_ns=cutoff, generated_at_ns=made, available_at_ns=seen))
+
+
+@pytest.mark.parametrize("allocator", ALLOCATORS)
+def test_决策时刻还不可用的概率与已开赛的场次即拒绝_恰好相等可用(allocator):
+    mid = replace(GOOD.forecast, model_id="market_mid", available_at_ns=None)
+    rated = replace(mid, model_id="last_games_rating")
+    late = [timed(GOOD, seen=T0 + 1), timed(GOOD, made=T0 + 1, seen=T0 + 1), timed(GOOD, T0 + 1, T0 + 1, T0 + 1), replace(GOOD, forecast=replace(mid, generated_at_ns=T0 + 1)), replace(GOOD, forecast=replace(rated, generated_at_ns=T0 + 1)), replace(GOOD, game=replace(GOOD.game, start_ns=T0))]
+    for budget in (CFG.budget_e6, 0, None):
+        cfg = replace(CFG, allocator=allocator, budget_e6=budget)
+        for bad in late:
+            for slate in ([bad], [bad, OTHER], [OTHER, bad]):
+                with pytest.raises(ValueError, match="AAABBB.*(还不可用|已经开赛)"):
+                    plan(slate, {}, [], cfg, **KW)
+        on_time = plan([GOOD, OTHER], {}, [], cfg, **KW)
+        for good in (timed(GOOD), timed(GOOD, T0 - 2, T0 - 1, T0), replace(GOOD, forecast=mid), replace(GOOD, forecast=rated), replace(GOOD, game=replace(GOOD.game, start_ns=T0 + 1))):
+            assert plan([good, OTHER], {}, [], cfg, **KW) == on_time
+        assert plan([timed(GOOD, seen=T0 + 1), OTHER], {}, [], cfg, **KW | {"at_ns": T0 + 1}) == on_time  # 到了可用时刻即恢复
+    for at in (None, True, 0, float(T0), str(T0)):
+        with pytest.raises(ValueError, match="决策时刻"):
+            plan([GOOD], {}, [], CFG, **KW | {"at_ns": at})
+
+
+def test_概率自身的时刻须依次不减_外部概率须写明首次可用():
+    for times in ((T0 + 1, T0, T0 + 1), (T0, T0 + 1, T0), (T0, T0, float(T0)), (T0, T0, True), (T0, T0, None)):
+        with pytest.raises(ValueError, match="时刻"):
+            timed(GOOD, *times)
+
+
+@pytest.mark.parametrize("pairs, ok", [
+    ([(AWAY, HOME), (AWAY, HOME)], True),
+    ([(AWAY, HOME), (HOME, AWAY)], True),  # 两队次序不论
+    ([(AWAY, HOME), (AWAY, "team-CCC")], False),
+])  # fmt: skip
+@pytest.mark.parametrize("event_, excluded", [(event("IIIJJJ"), {}), (event("IIIJJJ"), {event("IIIJJJ"): "fixture_postponed"}), (GOOD.game.event_ticker, {})])
+def test_同一场的多笔旧仓须归属一致_反序相同_合法的全部计入(pairs, ok, event_, excluded):
+    held = [Holding(event_, AWAY, teams, "2030-01-04", 3, cost) for cost, teams in zip((1_000_000, 2_000_000), pairs, strict=True)]
+    for cfg in (CFG, replace(CFG, allocator="flat"), replace(CFG, budget_e6=None)):
+        for order in (held, held[::-1]):
+            if ok:
+                p = plan([OTHER], excluded, order, cfg, **KW)
+                assert p.exposure["game"][event_] == p.exposure["team"][AWAY] == p.exposure["team"][HOME] == 3_000_000
+            else:
+                with pytest.raises(ValueError, match="彼此矛盾"):
+                    plan([OTHER], excluded, order, cfg, **KW)
+
+
+@pytest.mark.parametrize("change", [{"game_day": "2030-01-05"}, {"exchange_index": 5}])
+def test_旧仓的赛日与分片也须一致(change):
+    one = Holding(GOOD.game.event_ticker, AWAY, (AWAY, HOME), "2030-01-04", 3, 1)
+    for found, held in (([GOOD], [replace(one, **change)]), ([], [one, replace(one, **change)]), ([], [replace(one, **change), one])):
+        with pytest.raises(ValueError, match="彼此矛盾"):
+            plan(found, {}, held, CFG, **KW)
+
+
 def test_档位须由优到劣且不重复():
     for side, levels in (("yes", ((5000, 1), (5000, 1))), ("yes", ((5100, 1), (5000, 1))), ("no", ((5000, 1), (5000, 1))), ("no", ((4900, 1), (5000, 1)))):
         with pytest.raises(ValueError, match="由优到劣"):
@@ -308,11 +364,11 @@ def test_补上首次可用证据后_之前不可用_之后恢复带预算的规
     row = {"available_at": "2030-01-04T12:01:00Z"}
     assumed = ForecastTable(csv(row | {"available_ref": ""}), exploratory=True).forecast(c.game, seen, max_age_ns=None).value
     with pytest.raises(ValueError, match="首次可用"):
-        plan([replace(c, forecast=assumed)], {}, [], CFG, **KW)
+        plan([replace(c, forecast=assumed)], {}, [], CFG, **KW | {"at_ns": seen})
     for exploratory in (False, True):  # 允许探索的表里，有证据的行仍算有证据
         proven = ForecastTable(csv(row), exploratory=exploratory)
         assert not proven.forecast(c.game, seen - 1, max_age_ns=None).ok
-        assert plan([replace(c, forecast=proven.forecast(c.game, seen, max_age_ns=None).value)], {}, [], replace(CFG, min_edge_e4=10), **KW).orders
+        assert plan([replace(c, forecast=proven.forecast(c.game, seen, max_age_ns=None).value)], {}, [], replace(CFG, min_edge_e4=10), **KW | {"at_ns": seen}).orders
 
 
 def test_档位费率与持仓成本不合法即拒绝():

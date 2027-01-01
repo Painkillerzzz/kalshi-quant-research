@@ -1,5 +1,6 @@
 """NBA 轻量留存：服务端为本机模拟。"""
 
+import threading
 from dataclasses import replace
 from email.utils import formatdate
 
@@ -230,7 +231,7 @@ def test_节流器按发出时刻计_叫停后不再发出():
         halted()
 
 
-def held(tmp_path, respond, until, interval_s=60, slow_s=0.0):
+def held(tmp_path, respond, until, interval_s=60, slow_s=0.0, timeout_s=10.0):
     """按主循环的节奏跑到虚拟时刻 until。respond(路径, 该路径第几次, 此刻) 返回 None 即正常答复；每个请求耗时 slow_s。返回 (收到各请求的时刻与路径, 记录, 采集器)。"""
     world, sent, counts = World(), [], {}
 
@@ -242,6 +243,7 @@ def held(tmp_path, respond, until, interval_s=60, slow_s=0.0):
 
     with http_server(server) as (port, _), SegmentStore(tmp_path / "d", environment="synthetic") as store:
         c = world.capture(store, port, interval_s=interval_s)
+        c.client.client.timeout_s = timeout_s
         while world.s < until:
             began = world.s
             c.round()
@@ -250,6 +252,12 @@ def held(tmp_path, respond, until, interval_s=60, slow_s=0.0):
 
 
 SERIES_PATH = f"/series/{SERIES}"
+
+
+def header(now, asked, dated):
+    """(Retry-After 的写法, 它对应的最早重发时刻)。HTTP 日期只到秒，向上取整，期限按日期本身算。"""
+    at = -(-(T0 / 1e9 + now + asked) // 1)
+    return (formatdate(at, usegmt=True), at - T0 / 1e9) if dated else (str(asked), now + asked)
 
 
 @pytest.mark.parametrize("asked", [300, 3600])  # 后者超过本地 10 分钟上限
@@ -265,16 +273,51 @@ def test_服务端要求的最早重试时刻跨轮有效_到期前一次请求�
             return None
         if i < nth:
             return 429, {}, {}
-        answered.append(now)
-        return 429, {"Retry-After": formatdate(-(-(T0 / 1e9 + now + asked) // 1), usegmt=True) if dated else str(asked)}, {}
+        text, due = header(now, asked, dated)
+        answered.append(due)
+        return 429, {"Retry-After": text}, {}
 
     sent, rows, _ = held(tmp_path, respond, asked + 1500, slow_s=slow_s)
-    (at,) = answered
+    (due,) = answered
     later = sent[[p for _, p in sent].index(path) + nth :]
-    assert at + asked - 1e-6 <= later[0][0] <= at + asked + 62  # 不提前，到期后一个间隔内恢复
+    assert due - 1e-5 <= later[0][0] <= due + 62  # 不提前，到期后一个间隔内恢复
     assert any(p == path for _, p in later)
     assert sum(r["kind"] == "rest_page" for r in rows) == sum(p != "/contract_terms/SYN.pdf" for _, p in sent) - nth * (where != "条款")  # 等待前后取得的都留着
     assert len([r for r in rows if r["kind"] == "schedule_event"]) == 1
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("dated", [False, True])
+@pytest.mark.parametrize("broken", ["中断", "超时"])
+@pytest.mark.parametrize("path, nth", [(SERIES_PATH, 1), (SERIES_PATH, 3), ("/markets", 1), ("/milestones", 3)])
+def test_已收到等待要求而正文中断或超时_期限照样有效(tmp_path, status, dated, broken, path, nth):
+    answered, gone = [], threading.Event()
+
+    def respond(p, i, now):
+        if p != path or i > nth:
+            return None
+        if i < nth:
+            return status, {}, {}
+        asked, due = header(now, 300, dated)
+        answered.append(due)
+        return status, {"Retry-After": asked} | ({"Content-Length": "500"} if broken == "中断" else {}), "{" if broken == "中断" else lambda: gone.wait(0.5)
+
+    try:
+        sent, rows, _ = held(tmp_path, respond, 1500, timeout_s=0.25 if broken == "超时" else 10.0)
+    finally:
+        gone.set()
+    (due,) = answered
+    later = sent[[i for i, (_, p) in enumerate(sent) if p == path][nth - 1] + 1 :]
+    assert due - 1e-5 <= later[0][0] <= due + 62 and any(p == path for _, p in later)
+    assert len([r for r in rows if r["kind"] == "schedule_event"]) == 1
+    assert sum(r["kind"] == "rest_page" for r in rows) == sum(p != "/contract_terms/SYN.pdf" for _, p in sent) - nth
+
+
+def test_正文中断的_200_不算取到_也不留作证据(tmp_path):
+    cut = lambda p, i, now: (200, {"Content-Length": "500"}, '{"markets": []') if p == "/markets" and i <= 3 else None  # noqa: E731
+    sent, rows, _ = held(tmp_path, cut, 100)
+    assert [p for _, p in sent].count("/markets") == 4 and len([r for r in rows if r.get("path") == "/markets"]) == 1
+    assert [r["job"] for r in rows if r["kind"] == "schedule_event"] == ["nba:markets"]
 
 
 def test_没有等待头时逐轮加倍退避_恢复后回到原间隔(tmp_path):

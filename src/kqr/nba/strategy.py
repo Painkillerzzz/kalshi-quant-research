@@ -159,7 +159,7 @@ class PortfolioStrategy:
         if holdings is None:
             return Decision.abstain("holding_unmapped")
         found, excluded = self._slate(state)
-        p = plan(found, excluded, holdings, self.c, cash_e6=account.available_e6, step_e2=self.x.step_e2, precision_e6=self.x.precision_e6)
+        p = plan(found, excluded, holdings, self.c, at_ns=clock.now_ns, cash_e6=account.available_e6, step_e2=self.x.step_e2, precision_e6=self.x.precision_e6)
         self.plans.append((clock.now_ns, p))
         if not p.orders:
             return Decision.abstain("no_target")

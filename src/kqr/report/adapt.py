@@ -1,4 +1,4 @@
-"""把回放、模拟撮合、账本、订单管理与研究评估的正式输出转成 report-input/3。
+"""把回放、模拟撮合、账本、订单管理与研究评估的正式输出转成 report-input/4。
 
 只读取传入对象的公开字段与查询方法，不改动它们，也不导入产生它们的模块，因此看板没有写账本的途径。
 """
@@ -34,7 +34,7 @@ class _Evidence:
         return ref if ref in self.rows else self(ref, kind)
 
     def section(self, name: str, environment: str, run_id: str, alerts=(), **body) -> dict:
-        head = {"schema_version": VERSION, "section": name, "environment": environment, "run_id": run_id, "converted_from": None, "alerts": list(alerts)}
+        head = {"schema_version": VERSION, "section": name, "environment": environment, "run_id": run_id, "converted_from": None, "source": None, "alerts": list(alerts)}
         return check_section(name, head | body | {"evidence": list(self.rows.values())})
 
 
@@ -45,7 +45,7 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
     """ledger 为账本，records 为撮合的委托记录，trace 为回放记录。
 
     结算只取账本 `outcomes()` 中已接受的，不接收调用者另传的结果；被隔离的事实列为告警。quotes 的格式同 `ledger.equity()`；
-    end_ns 是估值时刻，不得早于账本、回放记录与告警中的最后一项，因为这里只有末态。scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；market_environment 取运行清单的 environment，不给则只核对全程一致；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
+    end_ns 是估值时刻，不得早于账本、回放记录与告警中的最后一项，因为这里只有末态。scenario_results 为 (情景, 等级, 净损益 _e6, 运行清单摘要)；market_environment 取运行清单的 environment，不给则取自请求并只核对全程一致，没有请求时页面写“未注明”；oms 提供 `orders()` 与 `alerts()` 时，订单状态与批准数量以它为准。
     """
     seen, quotes = _Evidence(), quotes or {}
     ends = {"账本": ledger.last_at_ns, "回放记录": max((t["at_ns"] for t in trace), default=0)}
@@ -103,14 +103,12 @@ def account_section(ledger, records, trace, *, run_id: str, end_ns: int, scenari
     for e in entries:
         seen.cite(e["evidence_id"], "ledger_cause")
     mark = seen(f"{run_id}:valuation", "valuation", "账本 equity() 按传入深度给出的上下界")
-    issues = list(ledger.certification_issues())
-    if ledger.environment != "synthetic" and "synthetic" in {market_environment, *(s["entity"][0] for t in trace if t["type"] in ("gate", "guard") for s in t["submissions"])}:
-        issues.append("合成行情：只用于验证，不代表任何真实行情、成交或收益")  # 页面横幅按账户环境给出，看不出行情是合成的
+    market_environment = market_environment or next((s["entity"][0] for t in trace if t["type"] in ("gate", "guard") for s in t["submissions"]), None)  # _records 已核对全程一致
     total, held = sum(ledger.cash_totals().values()), ledger.balance("cash_reserved")
     low, high = ledger.equity(quotes)
     return seen.section(
         "account", ledger.environment, run_id, [*_incidents(ledger, seen), *(_oms_alerts(oms.alerts(only_open=False), seen) if oms else ())],
-        lot_method="fifo", scenario=scenario, certification_issues=issues, entries=entries, orders=orders, fills=fills, settlements=settlements,
+        lot_method="fifo", scenario=scenario, certification_issues=ledger.certification_issues(), market_environment=market_environment, entries=entries, orders=orders, fills=fills, settlements=settlements,
         scenario_results=[{"scenario": s, "grade": _grade(g), "net_e6": net, "evidence_id": seen(f"manifest:{ref}", "run_manifest", f"情景 {s} 的运行清单", ref)} for s, g, net, ref in scenario_results],
         positions=_positions(ledger, quotes, latest, end_ns, mark),
         equity=[{"at_ns": end_ns, "cash_available_e6": total - held, "cash_reserved_e6": held, "equity_low_e6": low, "equity_high_e6": high, "evidence_id": mark}],
@@ -436,11 +434,11 @@ def _funnel(trace, records, ref) -> list[dict]:
 
 def _outcome(record) -> tuple[str, str | None, str | None]:
     if record is None:
-        return "unfilled", "not_arrived", None
+        return "unfilled", "not_arrived", "replay_trace"
     if record.filled_e2 == record.intent.count_e2:
         return "filled", None, None
     stage = "partially_filled" if record.filled_e2 else "unfilled"
-    return (stage, record.cause, "venue_record") if record.cause else (stage, record.closed_reason, "venue_report") if record.closed_reason else (stage, "still_open", None)
+    return (stage, record.cause, "venue_record") if record.cause else (stage, record.closed_reason, "venue_report") if record.closed_reason else (stage, "still_open", "replay_trace")
 
 
 # ---- 模型 ----

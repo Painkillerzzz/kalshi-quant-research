@@ -1,0 +1,477 @@
+"""样本外入口的收样：盘口经可信入口取自同一份标准层，目标取自时点目录，分母不剔除缺失（G5-EVAL-25）。
+
+每天一个市场 M，1 时差一分起有盘口，2 时买入，12 时收盘结算；可另有同一事件的市场 N。全部为合成数据。
+"""
+
+import json
+from collections import Counter
+from dataclasses import replace
+
+import pytest
+from test_book import Books
+from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, experiment, go, member
+from test_quality import plan
+from test_trading_export import RULES
+
+from kqr.book.build import main as build_books
+from kqr.book.build import write_books
+from kqr.book.origin import Origin
+from kqr.book.store import BookStore, StoreInvalid
+from kqr.build import build
+from kqr.core.canonical import digest
+from kqr.ingest.segments import SegmentStore
+from kqr.ledger.fees import terms_from_version
+from kqr.ledger.types import CancelRequested
+from kqr.replay.api import Decision
+from kqr.replay.baselines import NeverTrade
+from kqr.replay.engine import ReplayConfig
+from kqr.replay.provenance import Unverified, replay_from_books
+from kqr.replay.timeline import book_events
+from kqr.research.experiment import Experiment, evidence_names, missing_evidence, required_scenarios
+from kqr.research.export import Source
+from kqr.research.outofsample import NO_TRADE, Completed, OutOfSample, Protocol
+from kqr.research.registry import BlindRefused, Registry
+from kqr.research.sample import SampleRule
+from kqr.research.verdict import judge
+from kqr.sim.evidence import Grade
+from kqr.sim.venue import SimVenue
+
+DAYS, AGE = range(7, 27), 30 * H
+LEVELS = {"yes": [["0.4000", "4.00"]], "no": [["0.5000", "4.00"], ["0.4000", "4.00"]]}  # 卖一 0.50
+
+
+def tape(names=("M",), skip=lambda name, day: False, at=lambda name, day: 1):
+    """`skip` 的市场全程没有盘口；`at` 为当天第几时起决策看得到盘口，快照早一分钟到。"""
+    t = Books().open(0, markets=tuple(f"{n}{d}" for n in names for d in DAYS))
+    rows = sorted((d * 24 + at(n, d), f"{n}{d}") for n in names for d in DAYS if not skip(n, d))
+    for seq, (hour, m) in enumerate(rows):
+        t.snap(hour * 3600 - 60, seq + 1, m, levels=LEVELS)
+    for n, (_, m) in enumerate(rows):  # 后续增量证明此前一直连续
+        t.delta(28 * 86400, len(rows) + 1 + n, m, price="0.1000")
+    return t
+
+
+def catalog(names=("M",), reason=lambda name, day: None):
+    """当天零时起已知，12 时收盘。同一天的市场属于同一事件。"""
+    def edit(t, r):
+        d = t // D
+        return replace(r, members=tuple(member(f"{n}{d}", f"EV-M{d}", d * D + 12 * H, reason(n, d)) for n in names))
+    return Listing(edit)
+
+
+class Reader(Fitted):
+    """每次决策都按 `age` 查询当天市场的盘口，再按计划下单。"""
+
+    age, broken = AGE, False
+
+    def decide(self, clock, state, account, params):
+        if self.broken and clock.index == 3:
+            raise RuntimeError("synthetic")
+        state.as_of((ENV, "book", f"M{clock.now_ns // D}"), max_age_ns=self.age)
+        return super().decide(clock, state, account, params)
+
+
+class Lab:
+    def __init__(self, books, names=("M",), change=lambda setup, parts: None):
+        self.books, self.names, self.change = books, names, change
+
+    def __call__(self, setup):
+        w = World(fees=setup.fees)
+        w.moves = [(replace(w.moves[0][0], amount_e6=setup.opening_cash_e6), setup.start_ns)]
+        days = range(setup.start_ns // D, setup.end_ns // D)
+        markets = [f"{n}{d}" for d in days for n in self.names]
+        for d in days:
+            w.order(f"o{d}", d * D + 2 * H, ticker=f"M{d}")
+            w.settle(d * D + 12 * H, 10_000, f"M{d}")
+        w.terms = terms_from_version(setup.fees.fee_as_of(ENV, "SYN", "E", setup.start_ns, setup.start_ns).value, 100)
+        config = ReplayConfig(setup.environment, setup.start_ns, setup.decision_end_ns, setup.step_ns, setup.latency, setup.tie_policy, setup.seed, setup.params, setup.inputs, setup.code_version)
+        strategy = NeverTrade() if setup.role == NO_TRADE else Reader(w.plan, config.decision_times(), setup.fit_cutoff_ns)
+        parts = {"world": w, "strategy": strategy, "markets": markets, "age": AGE, "books": self.books, "record": lambda r: r}
+        self.change(setup, parts)
+        account, books = w.account(w), parts["books"]
+        venue = lambda: SimVenue(data_environment=ENV, rules=lambda t, at: replace(RULES, close_ns=100 * D), grade=lambda t, at: Grade.C, model=setup.fill)  # noqa: E731
+        until = setup.end_ns
+        result, record = replay_from_books(config, books.root, books.manifest["books_sha256"], parts["markets"], until, w.events, {}, parts["strategy"], venue(), account, max_age_ns=parts["age"])
+        events = [*w.events, *(e for m in parts["markets"] for e in book_events((ENV, m), books.window(m, setup.start_ns, until)[1]))]
+        return Completed(account.book, account.facts, Source(result, config, tuple(events), venue(), lambda t, at: Grade.C, setup.fees), {}, parts["record"](record))
+
+
+def gated(threshold="0.9", **kw):
+    row = experiment().as_dict()
+    row["criteria"] = [*(c for c in row["criteria"]), {"metric": "book_coverage", "op": "lt", "threshold": threshold, "effect": "reject", "scenario": "base"}]
+    return Experiment.from_dict(row | kw)
+
+
+def recorded(root, tape):
+    """封存的原始段与同一批段的质量报告。"""
+    root.mkdir()
+    with SegmentStore(root / "raw", environment="synthetic") as s:
+        for row in tape.rows:
+            s.append({k: v for k, v in row.items() if k not in ("ingest_seq", "raw_ref", "environment")})
+    (root / "quality.json").write_text(json.dumps(build(root / "raw", plan(28 * 86400, markets=("M7",)))), encoding="utf-8")
+    return Origin(root / "raw", root / "quality.json", root / "books")
+
+
+class Stored(BookStore):
+    """由封存的原始段构建的盘口库，附三样来源的位置。"""
+
+    def __init__(self, origin):
+        super().__init__(origin.books)
+        self.origin = origin
+
+    def rule(self, age=AGE, joint=False, **kw):
+        q = json.loads(self.origin.report.read_text(encoding="utf-8"))
+        return SampleRule(**{"max_age_ns": age, "joint": joint, "evidence_sha256": q["evidence_sha256"], "quality_sha256": q["build_sha256"]} | kw)
+
+
+@pytest.fixture
+def store(tmp_path):
+    n = iter(range(100))
+
+    def make(tape):
+        origin = recorded(tmp_path / str(next(n)), tape)
+        assert build_books(["--data-dir", str(origin.data_dir), "--out", str(origin.books)]) == 0
+        return Stored(origin)
+    return make
+
+
+@pytest.fixture
+def registry(tmp_path):
+    with Registry(tmp_path / "r.sqlite", sealed=tmp_path / "sealed") as r:
+        yield r
+
+
+def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, origin=None, **kw):
+    e = e or gated()
+    registry.register(e)
+    protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": lab.books.rule()} | kw))
+    return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names), origin=origin or (protocol.sample and lab.books.origin))
+
+
+def rejected(e, out):
+    return "book_coverage@base" in judge(e, {o.scenario: o.metrics for o in out[:5]}, attempts=1).failed
+
+
+def test_a_sample_is_taken_from_the_registered_books(registry, store):
+    """每天 12 次决策在收盘之前，第一次尚无盘口：11/12。对照与候选同样核对。"""
+    e = gated()
+    out = go(desk(registry, Lab(store(tape())), e=e))
+    m = out[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "22", "0")
+    assert float(m["book_coverage"]) == pytest.approx(11 / 12) and not rejected(e, out)
+    assert out[0].report.daily_net_e6 == (500_000, 500_000)
+    found = registry._bodies("finish")[0]["evidence"]
+    assert {"book_record", "book_roster"} <= set(evidence_names(e, "base")) <= set(found) | {"ledger_digest"} and found["no_trade:book_roster"] == found["book_roster"] != found["book_record"]
+
+
+def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):
+    """市场 N 目录里有，全程没有盘口。多腿策略缺一腿即整次无效。"""
+    books, e = store(tape(("M", "N"), skip=lambda n, d: n == "N")), gated()
+    out = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e))
+    m = out[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("48", "22", "2") and rejected(e, out)
+    joint = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e, sample=books.rule(joint=True)))[0].metrics
+    assert joint["book_coverage:valid"] == "0" == joint["book_coverage"].rstrip("0").rstrip(".")
+    with pytest.raises(Unverified, match="没有盘口窗口：N7"):  # 缺数据的市场也有空窗口，不给窗口即隐瞒
+        go(desk(registry, Lab(books), ("M", "N"), e=e))
+    assert "N7" in registry._bodies("finish")[-1]["failure"]
+
+
+@pytest.mark.parametrize("joint, valid", [(False, "44"), (True, "0")])
+def test_a_leg_of_unknown_event_leaves_no_event_proven_complete(registry, store, joint, valid):
+    """G5-EVAL-150-01：X 归属不明，可能是任何一个事件缺的那条腿。要求各腿共同有效时，当时的事件都不算有效。"""
+    def edit(t, r):
+        d = t // D
+        return replace(r, members=tuple(member(f"{n}{d}", event and f"{event}{d}", d * D + 12 * H, None if event else "conflict") for n, event in (("M", "EV-M"), ("N", "EV-N"), ("X", None))))
+    books = store(tape(("M", "N")))
+    m = go(desk(registry, Lab(books, ("M", "N")), listing=Listing(edit), sample=books.rule(joint=joint)))[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:unusable"], m["book_coverage:valid"]) == ("72", "24", valid)
+
+
+class Shrinking(Listing):
+    """第 `after` 次问到同一时刻起，不再提市场 N。"""
+
+    def __init__(self, after):
+        full, short = catalog(("M", "N")), catalog(("M",))
+        self.asked = Counter()
+        super().__init__(lambda t, r: (full if self.asked[t] <= after else short).edit(t, r))
+
+    def roster_as_of(self, environment, series, t, **kw):
+        self.asked[t] += 1
+        return super().roster_as_of(environment, series, t, **kw)
+
+
+@pytest.mark.parametrize("after", [1, 2, 3], ids=["只有对照见到", "压力情景漏掉", "较后的情景漏掉"])
+def test_every_role_and_scenario_shares_one_frozen_roster(registry, store, tmp_path, after):
+    """G5-EVAL-150-02：N 全程没有盘口，两者都有窗口。目录前后回答不同，也不能把 22/48 变成 22/24 而跨过门槛。"""
+    books, e = store(tape(("M", "N"), skip=lambda n, d: n == "N")), gated()
+    listing = Shrinking(after)
+    d = desk(registry, Lab(books, ("M", "N")), e=e, listing=listing)
+    out = go(d)
+    assert {(o.metrics["book_coverage:total"], o.metrics["book_coverage:valid"]) for o in out} == {("48", "22")} and rejected(e, out)
+    for fold in (0, 1):
+        found = [r["evidence"] for r in registry._bodies("finish") if r["fold"] == fold]
+        assert len({x[k] for x in found for k in ("book_roster", "no_trade:book_roster")}) == 1
+    verdict = d.blind({"size": "100"}, seed=1, code_commit="c" * 40)
+    assert verdict.outcome == "rejected" and "book_coverage@base" in verdict.failed
+    (sealed,) = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "sealed").iterdir()]
+    assert len({x[k] for x in sealed["evidence"].values() for k in ("book_roster", "no_trade:book_roster")}) == 1
+    assert set(listing.asked.values()) == {1}
+
+
+def test_the_sample_evidence_is_required_of_every_scenario_and_the_control():
+    """G5-EVAL-150-02：收样时，每个必跑情景与对照的两项摘要缺一项都不完整。"""
+    e = gated()
+    for s in required_scenarios(e):
+        full = dict.fromkeys(evidence_names(e, s), "a" * 64)
+        for name in ("book_record", "book_roster", "no_trade:book_record", "no_trade:book_roster"):
+            assert missing_evidence(e, s, {k: v for k, v in full.items() if k != name}) == (name,)
+    assert not [n for n in evidence_names(experiment(), "base") if "book" in n]
+
+
+def test_legs_valid_at_different_times_do_not_count_as_joint(registry, store):
+    """N 自 6 时才有盘口：单独计 11 + 6 次，共同有效 6 次、两腿各计。"""
+    books = store(tape(("M", "N"), at=lambda n, d: 1 if n == "M" else 6))
+    got = [go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), sample=books.rule(joint=j)))[0].metrics["book_coverage:valid"] for j in (False, True)]
+    assert got == ["34", "24"]
+
+
+def test_a_stale_leg_is_not_valid(registry, store):
+    """快照之后没有更新，龄期上限 2 小时：只有 1、2 时有效。"""
+    def change(setup, parts):
+        parts["age"] = 2 * H
+        if setup.role != NO_TRADE:
+            parts["strategy"].age = 2 * H
+    e = gated()
+    books = store(tape())
+    out = go(desk(registry, Lab(books, change=change), e=e, sample=books.rule(2 * H)))
+    assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:valid"]) == ("24", "4") and rejected(e, out)
+
+
+@pytest.mark.parametrize("joint, valid", [(False, "22"), (True, "0")])
+def test_a_market_without_a_usable_definition_counts_against_the_sample(registry, store, joint, valid):
+    books = store(tape(("M", "N")))
+    listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
+    m = go(desk(registry, Lab(books, ("M", "N")), listing=listing, sample=books.rule(joint=joint)))[0].metrics
+    assert (m["book_coverage:total"], m["book_coverage:unusable"], m["book_coverage:valid"]) == ("48", "24", valid)
+
+
+def forged(r):
+    stated = {k: v for k, v in r.items() if k != "record_sha256"} | {"coverage": {m: [[0, rows[-1][1], True, None, None]] for m, rows in r["coverage"].items()}, "trace_sha256": "0" * 64}
+    return stated | {"record_sha256": digest(stated)}
+
+
+@pytest.mark.parametrize("change, match", [
+    (lambda s, p: p.update(record=lambda r: None), "没有同源记录"),
+    (lambda s, p: p.update(record=forged), "不属于这次运行"),
+    (lambda s, p: p.update(record=lambda r: json.loads(json.dumps(r)) | {"coverage": {}}), "没有完好"),
+    (lambda s, p: p.update(age=AGE + 1), "与登记的"),  # 记录用另一上限
+    (lambda s, p: p.update(age=None), "与登记的"),
+    (lambda s, p: setattr(p["strategy"], "age", D), "不一致"),  # 策略实际用另一上限
+    (lambda s, p: setattr(p["strategy"], "age", None), "不一致"),
+    (lambda s, p: setattr(p["strategy"], "broken", True), "出错"),
+])  # fmt: skip
+def test_a_run_that_is_not_a_sample_is_a_recorded_failure(registry, store, change, match):
+    candidate = lambda s, p: None if s.role == NO_TRADE else change(s, p)  # noqa: E731
+    with pytest.raises((Unverified, ValueError), match=match):
+        go(desk(registry, Lab(store(tape()), change=candidate)))
+    assert [r["status"] for r in registry._bodies("finish")] == ["failed"]
+
+
+def test_the_control_run_must_be_a_sample_too(registry, store):
+    with pytest.raises(Unverified, match="没有同源记录"):
+        go(desk(registry, Lab(store(tape()), change=lambda s, p: p.update(record=lambda r: None) if s.role == NO_TRADE else None)))
+
+
+def test_an_order_in_a_market_that_never_had_a_book_voids_the_run(registry, store):
+    with pytest.raises(Unverified, match="不在目标市场之内"):
+        go(desk(registry, Lab(store(tape(skip=lambda n, d: d == 8)))))
+
+
+def planned(edit):
+    """改写下单计划：edit 收到 (世界, 原有意图)，写入新的计划。"""
+    def change(setup, parts):
+        w = parts["world"]
+        before, w.plan = [x for xs in w.plan.values() for x in xs], {}
+        edit(w, before)
+        if setup.role != NO_TRADE:
+            parts["strategy"] = Reader(w.plan, range(setup.start_ns, setup.decision_end_ns, setup.step_ns), setup.fit_cutoff_ns)
+    return change
+
+
+@planned
+def no_orders(w, before):
+    pass
+
+
+def usable(hours):
+    """偶数日的市场 M 只在 `hours` 里有可用的定义。每轮两天，恰有一天如此。"""
+    def edit(t, r):
+        d, h = t // D, t % D // H
+        return replace(r, members=(member(f"M{d}", f"EV-M{d}", d * D + 12 * H, "needs_mapping" if d % 2 == PARITY and h not in hours else None),))
+    return Listing(edit)
+
+
+PARITY = 1  # 首轮测试段自奇数日开始
+
+
+@pytest.mark.parametrize("book, hours", [
+    (1, [0]),  # 定义只在零时可用，盘口自 1 时才有：从无一次同时合格
+    (13, range(24)),  # 收盘之后才有盘口
+    (1, [0, 1]),  # 1 时同时合格，2 时下单时定义已不可用
+], ids=["错开", "收盘后", "下单时不可用"])  # fmt: skip
+def test_an_order_needs_a_usable_definition_and_a_book_at_the_same_decisions(registry, store, book, hours):
+    """G5-EVAL-150-03：整次拒收并留下失败；没有下单的，照常留在分母。"""
+    books, e = store(tape(at=lambda n, d: book if d % 2 == PARITY else 1)), gated("0.4")
+    with pytest.raises(Unverified, match="目标市场之内|可用的定义"):
+        go(desk(registry, Lab(books), e=e, listing=usable(hours)))
+    assert [r["status"] for r in registry._bodies("finish")] == ["failed"]
+    m = go(desk(registry, Lab(books, change=no_orders), e=e, listing=usable(hours)))[0].metrics
+    never = len(hours) != 2
+    assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("24", "11" if never else "12", str(int(never)))
+
+
+def test_a_window_without_one_valid_decision_is_a_sample_of_nothing(registry, store):
+    """全程没有盘口也没有下单：覆盖率为零，由门槛否决，不是运行失败。"""
+    books, e = store(tape(("M", "Z"), skip=lambda n, d: n == "M")), gated()
+    out = go(desk(registry, Lab(books, change=no_orders), e=e))
+    assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:missing_markets"]) == ("24", "2") and rejected(e, out)
+
+
+def test_a_window_without_one_usable_definition_is_a_sample_of_nothing(registry, store):
+    listing, e = catalog(("M",), lambda n, d: "needs_mapping"), gated()
+    out = go(desk(registry, Lab(store(tape()), change=no_orders), e=e, listing=listing))
+    assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:unusable"]) == ("24", "24") and rejected(e, out)
+    with pytest.raises(Unverified, match="目标市场之内"):
+        go(desk(registry, Lab(store(tape())), e=e, listing=listing))
+
+
+def test_an_order_at_the_last_valid_decision_may_finish_afterwards(registry, store):
+    """11 时是收盘前最后一次决策，也只有这一次同时合格；回报在其后到达。"""
+    @planned
+    def late(w, before):
+        for x in before:
+            w.order(x.intent_id, x.decided_at_ns + 9 * H, ticker=x.market.ticker)
+    books = store(tape(at=lambda n, d: 11))
+    m = go(desk(registry, Lab(books, change=late), listing=usable([11])))[0]
+    assert (m.metrics["book_coverage:valid"], m.metrics["book_coverage:missing_markets"]) == ("2", "0") and len([x for x in m.report.daily_net_e6 if x]) == 2
+
+
+def test_an_open_order_may_be_cancelled_after_its_definition_turns_unusable(registry, store):
+    """2 时挂单，3 时起定义不可用，4 时撤单：撤单与终结不算新的开仓。"""
+    @planned
+    def rest(w, before):
+        for x in before:
+            w.order(x.intent_id, x.decided_at_ns, limit=4500, ticker=x.market.ticker, tif="gtc", until=x.decided_at_ns + 8 * H)
+            w.plan[x.decided_at_ns + 2 * H] = [CancelRequested(ENV, x.intent_id, "s")]
+    m = go(desk(registry, Lab(store(tape()), change=rest), e=gated("0.4"), listing=usable([0, 1, 2])))[0]
+    assert m.metrics["book_coverage:valid"] == "13" and m.report.daily_net_e6 == (0, 0)
+
+
+def test_a_catalog_without_open_markets_gives_no_sample(registry, store):
+    with pytest.raises(Unverified, match="没有未收盘的市场"):
+        go(desk(registry, Lab(store(tape())), listing=Listing()))
+
+
+def test_registered_digests_must_all_match_the_stored_evidence(registry, store):
+    books = store(tape())
+    for kw, match in (({"evidence_sha256": "0" * 64}, "输入证据"), ({"quality_sha256": "0" * 64}, "质量报告")):
+        with pytest.raises(StoreInvalid, match=match):
+            desk(registry, Lab(books), sample=books.rule(**kw))
+        with pytest.raises(ValueError, match="摘要"):
+            books.rule(**dict.fromkeys(kw, "e"))
+    assert registry._bodies("begin") == []
+
+
+def test_books_from_other_records_claiming_the_same_evidence_are_refused(registry, store, tmp_path):
+    """G2-125-02：两份不同的输入声明同一证据。库、摘要与登记都自洽，只有由原始段重建才看得出。"""
+    honest = store(tape())
+    claimed = {k: honest.manifest[k] for k in ("segments", "evidence_sha256")}
+    for n, rows in enumerate((tape(at=lambda name, d: 3).rows, tape(skip=lambda name, d: d == 9).rows)):
+        write_books(rows, tmp_path / f"f{n}", inputs=claimed)
+        fake = Stored(replace(honest.origin, books=tmp_path / f"f{n}"))
+        assert fake.manifest["evidence_sha256"] == honest.manifest["evidence_sha256"]
+        with pytest.raises(StoreInvalid, match="重建的结果不同"):
+            desk(registry, Lab(fake))
+    assert registry._bodies("begin") == []
+
+
+def test_a_report_or_segments_of_another_recording_are_refused(registry, store):
+    a, b = store(tape()), store(tape(at=lambda n, d: 3))
+    for origin in (replace(a.origin, report=b.origin.report), replace(a.origin, data_dir=b.origin.data_dir), replace(a.origin, books=b.origin.books)):
+        with pytest.raises(StoreInvalid):
+            desk(registry, Lab(a), origin=origin)
+    changed = json.loads(a.origin.report.read_text(encoding="utf-8")) | {"damaged": ["x"]}
+    a.origin.report.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(StoreInvalid, match="质量报告"):
+        desk(registry, Lab(a))
+
+
+def test_another_set_of_books_is_refused(registry, store):
+    """登记一份标准层，回放用另一份。"""
+    a, b = store(tape()), store(tape(at=lambda n, d: 3))
+    with pytest.raises(Unverified, match="标准层"):
+        go(desk(registry, Lab(a, change=lambda s, p: p.update(books=b))))
+
+
+def test_a_consistent_record_left_by_an_older_rule_is_refused(registry, store):
+    """记录与运行成对、摘要自洽，但覆盖不是现行算法所得：把尚无盘口的第一次也算有效。"""
+    def older(r):
+        body = {k: v for k, v in r.items() if k != "record_sha256"} | {"coverage": {m: [[0, rows[-1][1], True, None, None, None]] for m, rows in r["coverage"].items()}}
+        return body | {"record_sha256": digest(body)}
+    with pytest.raises(Unverified, match="重算的结果不符"):
+        go(desk(registry, Lab(store(tape()), change=lambda s, p: p.update(record=older))))
+
+
+def test_the_blind_is_gated_without_revealing_numbers(registry, store, tmp_path):
+    """滚动测试合格而盲测段缺半数盘口：只回否决结论。"""
+    lab = Lab(store(tape(at=lambda n, d: 1 if d < 15 else 2)))
+    d = desk(registry, lab, e=gated("0.9"))
+    go(d)
+    verdict = d.blind({"size": "100"}, seed=1, code_commit="c" * 40)
+    assert verdict.outcome == "rejected" and "book_coverage@base" in verdict.failed
+    assert "book_coverage" not in json.dumps([r.get("metrics") for r in registry._bodies("finish") if r.get("phase") == "blind"])
+
+
+@pytest.mark.parametrize("kw", [
+    {"sample": None}, {"e": experiment()}, {"e": gated("0")}, {"max_listing_age_ns": None}, {"inputs": {"x": "1"}}, {"inputs": {"book": "1" * 63}},
+])  # fmt: skip
+def test_the_rule_threshold_catalog_and_books_are_registered_together(registry, store, kw):
+    with pytest.raises(ValueError, match="收样"):
+        desk(registry, Lab(store(tape())), **kw)
+
+
+def test_the_coverage_gate_must_be_a_rejection(registry, store):
+    """G5-EVAL-150-04：其余晋级与否决条款齐全，只把收样门槛写成晋级条件，低覆盖就只会是“未达到”而不是否决。"""
+    row = gated().as_dict()
+    row["criteria"][-1] |= {"op": "ge", "effect": "promote"}
+    soft = Experiment.from_dict(row)
+    with pytest.raises(ValueError, match="否决"):
+        desk(registry, Lab(store(tape())), e=soft)
+    assert registry._bodies("begin") == []
+
+
+@pytest.mark.parametrize("threshold, outcome", [("0.5", False), ("0.500000001", True)])
+def test_coverage_equal_to_the_threshold_is_not_rejected(registry, store, threshold, outcome):
+    """两天分别自 5 时与 7 时起有盘口，12 时收盘：7 + 5 次，恰为 12/24。"""
+    e = gated(threshold)
+    books = store(tape(at=lambda n, d: 5 + 2 * (d % 2)))
+    out = go(desk(registry, Lab(books, change=no_orders), e=e))
+    assert rejected(e, out) is outcome
+
+
+def test_the_rule_and_the_origin_come_together(registry, store):
+    lab = Lab(store(tape()))
+    desk(registry, lab)
+    with pytest.raises(ValueError, match="来源"):
+        desk(registry, lab, e=experiment(), sample=None, origin=lab.books.origin)
+
+
+def test_the_rule_is_part_of_the_protocol():
+    base = {"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": None, "group_rule": "x"}
+    a, b = "a" * 64, "b" * 64
+    rules = None, SampleRule(AGE, False, a, a), SampleRule(AGE, False, b, a), SampleRule(AGE, False, a, b), SampleRule(AGE, True, a, a), SampleRule(AGE + 1, False, a, a)
+    assert len({Protocol(**base, sample=r).digest for r in rules}) == 6
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises((ValueError, TypeError)):
+            SampleRule(bad, False, a, a)

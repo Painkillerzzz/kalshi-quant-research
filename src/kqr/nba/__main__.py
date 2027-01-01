@@ -58,7 +58,7 @@ def _evaluate(slate: dict, config: dict, source: str) -> tuple[dict, bool]:
         raise ValueError("给出预算时须给出各分片现金")
     made, exploratory = {}, False
     for name in ALLOCATORS:
-        p = plan(found, excluded, (), replace(base, allocator=name), cash_e6=cash, step_e2=config["step_e2"], precision_e6=config["precision_e6"])
+        p = plan(found, excluded, (), replace(base, allocator=name), at_ns=slate["at_ns"], cash_e6=cash, step_e2=config["step_e2"], precision_e6=config["precision_e6"])
         exploratory = p.exploratory
         made[name] = {"chances": chances([p], replace(base, allocator=name)), **construction(found, p, depth=slate["depth"])}
     return {"slate_sha256": slate["sha256"], "source": source, "exploratory": exploratory, "at_ns": slate["at_ns"], "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
