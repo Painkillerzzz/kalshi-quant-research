@@ -33,11 +33,12 @@ FAILURES = (
     "unsupported",  # 所选模型缺少必需能力，发送之前拒绝
     "denied",  # 开关、工具权限或外发许可不允许，未发送
     "budget_exhausted",  # 预留不到预算，未发送
+    "not_sent",  # 本地传输确认没有发出，可以有界重试。只由本地给出，供应商的错误码不会归到这里
     "provider_error",
     "outcome_unknown",  # 连接中断，服务端可能已经处理并计费，不自动重发
     "replay_missing",  # 封存记录里没有这个请求，绝不改为在线调用
 )
-UNSENT = ("unsupported", "denied", "budget_exhausted", "replay_missing")  # 发送次数可以为零的，仅这几种
+UNSENT = ("unsupported", "denied", "budget_exhausted", "not_sent", "replay_missing")  # 发送次数可以为零的，仅这几种
 STATUSES = ("ok", "abstained", "tool_calls", *FAILURES)
 
 
