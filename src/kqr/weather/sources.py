@@ -96,18 +96,16 @@ def load(weather_dir: Path, catalog_dirs: Iterable[Path], s: Study, approvals: I
         return data
 
     external = [r for r in rows if r["kind"] in ("batch_plan", "external_object")]
+    batches = {}
+    for r in external:
+        batches.setdefault(plans[r["plan_id"]].batch, []).append(r)
     keys = sorted({p.batch for p in plans.values() if p.batch[1:4] == ("noaa_gfs", "gfs_0p25", horizon)})
     spots = {p.station: SPOTS[p.station] for p in s.places}
     catalog = [r for i, d in enumerate(catalog_dirs) for r in _read(d, f"catalog-{i}", s, inputs) if _catalog(r)]
     return Sources(
-        WeatherFacts(rows, blob, spots, horizon=horizon), ContractTable(catalog, approvals), SettlementTable(catalog), {k[4]: assess(_of(external, k), k) for k in keys},
+        WeatherFacts(rows, blob, spots, horizon=horizon), ContractTable(catalog, approvals), SettlementTable(catalog), {k[4]: assess(batches[k], k) for k in keys},
         _listed(catalog, s), [r for r in rows if r["kind"] in ("external_text", "schedule_event")], inputs,
     )  # fmt: skip
-
-
-def _of(rows: list[dict], key: tuple) -> list[dict]:
-    mine = {r["plan_id"] for r in rows if r["kind"] == "batch_plan" and plan_from_record(r).batch == key}
-    return [r for r in rows if r["plan_id"] in mine]
 
 
 def event_ticker(series: str, day: date) -> str:

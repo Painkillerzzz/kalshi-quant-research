@@ -354,6 +354,17 @@ def test_the_code_digest_covers_every_module_the_command_loads():
     assert set(loaded) - packages <= {str(p) for p in output.sources()}
 
 
+@pytest.mark.parametrize("name", ["standard/relay.py", "catalog/settlements.py", "models/weather_high/model.py"])
+def test_changing_one_shared_module_changes_the_code_digest(tmp_path, monkeypatch, name):
+    shutil.copytree(Path(output.kqr.__file__).parent, tmp_path / "kqr", ignore=shutil.ignore_patterns("__pycache__"))
+    before = output.code_sha256()
+    monkeypatch.setattr(output.kqr, "__file__", str(tmp_path / "kqr" / "__init__.py"))
+    assert output.code_sha256() == before
+    with open(tmp_path / "kqr" / name, "a") as f:
+        f.write("# 只改这一个文件\n")
+    assert output.code_sha256() != before
+
+
 @pytest.fixture(scope="module")
 def made(tmp_path_factory):
     base = tmp_path_factory.mktemp("cli")

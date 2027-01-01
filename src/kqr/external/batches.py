@@ -6,6 +6,7 @@
 
 import re
 from dataclasses import dataclass
+from functools import cached_property
 
 from kqr.core.canonical import digest
 
@@ -54,8 +55,9 @@ class BatchPlan:
     def batch(self) -> tuple:
         return (self.environment, self.source, self.model, self.horizon, self.run_id)
 
-    @property
+    @cached_property
     def plan_id(self) -> str:
+        """清单不可变，逐条核对对象时反复用到，只算一次。"""
         return digest(self.as_dict())
 
 

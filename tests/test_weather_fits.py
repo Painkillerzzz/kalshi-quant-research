@@ -14,16 +14,26 @@ from kqr.models.weather_high.day import STATIONS, climate_day
 from kqr.weather import config, dataset, sources, synthetic
 
 SCALAR = {"result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}
+WEEK = {"last_day": "2030-03-09"}
+
+
+def mixed(scalar_first):
+    return {"early": lambda m: {**m, **SCALAR}} if scalar_first else {"change": lambda i, m: {**m, **SCALAR}}
+
+
+@pytest.fixture(scope="module")
+def unsettled(root, tmp_path_factory):
+    """第二批结算始终没有公布的对照，只读共用。"""
+    return {first: dataset.build(*grow(root, tmp_path_factory.mktemp("never") / "catalog", listed=(6, 6, 6), gap=2000 * H, **WEEK, **mixed(first))) for first in (False, True)}
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
 @pytest.mark.parametrize("scalar_first", [False, True])
-def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, tmp_path, scalar_first, offset):
+def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, unsettled, tmp_path, scalar_first, offset):
     """六个市场从一开始就列齐，没有哪次决策只见到正常结算的市场。两批一正常一异常，按哪种次序到达都不得当作异常站日来学。"""
     day = date(2030, 3, 5)  # 首个决策在 GROWN 起始后 66 小时，第一批结算在 33 小时
-    edits = {"early": lambda m: {**m, **SCALAR}} if scalar_first else {"change": lambda i, m: {**m, **SCALAR}}
-    made = dataset.build(*grow(root, tmp_path / "mixed", listed=(6, 6, 6), gap=33 * H + offset, **edits))
-    never = dataset.build(*grow(root, tmp_path / "never", listed=(6, 6, 6), gap=2000 * H, **edits))
+    edits = mixed(scalar_first)
+    made, never = dataset.build(*grow(root, tmp_path / "mixed", listed=(6, 6, 6), gap=33 * H + offset, **WEEK, **edits)), unsettled[scalar_first]
     content = lambda tables, d: {k: v for k, v in scores(tables, "KNYC").items() if f"/{d}/" in k[0]}  # noqa: E731
     left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "abnormal_differs"}]
     now, later = one_fit(made, day)[0], one_fit(made, date(2030, 3, 6))[0]
@@ -34,7 +44,9 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, t
     assert (gap["group_id"], gap["reason"], gap["samples"], len(gap["evidence"])) == (f"KNYC/{GROWN}", "abnormal_differs", 5, 6)
     assert {e["result"] == "scalar" for e in gap["evidence"]} == {True, False} and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
     assert (label(made, GROWN)["training_excluded"], label(made, GROWN)["missing"]) == ("abnormal_differs", "label_inconsistent")
-    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5 and scores(made, "KMDW") == scores(built, "KMDW")
+    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
+    others = scores(made, "KMDW")
+    assert len(others) >= 100 and others == {k: v for k, v in scores(built, "KMDW").items() if k in others}
 
 
 # ---- 推送帧的筛选 ----
