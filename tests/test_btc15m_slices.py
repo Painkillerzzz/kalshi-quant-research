@@ -15,7 +15,7 @@ from kqr.models.btc15m.inputs import SECOND, IndexTick
 from kqr.models.btc15m.settlement import Convention, window_seconds
 from kqr.samples.btc15m import slices as x
 from kqr.samples.btc15m import synthetic
-from kqr.samples.btc15m.__main__ import main
+from kqr.samples.btc15m.__main__ import main, make
 from kqr.samples.btc15m.synthetic import SCENARIOS, world
 
 W = world()
@@ -142,21 +142,21 @@ def test_a_clock_off_by_more_than_allowed_voids_the_proof():
     assert {reason(s, n) for n in FLOW} == {"window_unproven"} and {k.reasons for k in grid(s, "trade_feed").steps} == {("window_unproven",)}
 
 
-def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
-    """盘口库按（市场, 决策时刻）答复覆盖证明，见 #136。接上后与登记成事实的同一份证明给出同样的切片，证明作废时写缺失而不是零。"""
+class Store(synthetic.Books):
+    """盘口库的形状：同一份快照既给盘口与逐笔，也给逐笔的覆盖证明，见 #136。"""
 
+    environment, broken = "synthetic", False
     kept = FactTable(W.feeds)  # 不可变，逐次答复共用
 
-    class Store:
-        broken = False
+    def trade_coverage_as_of(self, market, decision_time_ns):
+        a = self.kept.as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
+        return replace(a, value=None, reason="not_yet_available", detail="trade_gap") if self.broken else a
 
-        def trade_coverage_as_of(self, market, decision_time_ns):
-            a = kept.as_of(("synthetic", "trade_feed", market), decision_time_ns, max_age_ns=None)
-            return replace(a, value=None, reason="not_yet_available", detail="trade_gap") if self.broken else a
 
-    store, rows = Store(), [r for r in x.universe("synthetic", W.plan, W.contracts()) if r.selected]
-    extractor, inputs = W.open()
-    made = lambda: list(build(rows, lambda: (extractor, {**inputs, "trade_feed": x.TradeProofs(store)}), "s"))  # noqa: E731
+def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
+    """接上后与登记成事实的同一份证明给出同样的切片，证明作废时写缺失而不是零。"""
+    store, rows = Store(W.books, W.trades), [r for r in x.universe("synthetic", W.plan, W.contracts()) if r.selected]
+    made = lambda: list(build(rows, lambda: (x.Btc15m(), x.sources(W.contracts(), store, x.TradeProofs(store), W.ticks, "synthetic")), "s"))  # noqa: E731
     assert made() == list(build(rows, W.open, "s"))
     store.broken = True
     for s in made():
@@ -164,6 +164,38 @@ def test_trade_proofs_kept_by_the_book_store_are_used_unchanged():
         assert (v.value, v.reason) == (None, "window_unproven") and v.stamp.evidence_ids
     with pytest.raises(ValueError, match="龄期"):
         x.TradeProofs(store).as_of(("synthetic", "trade_feed", "M"), 0, max_age_ns=1)
+
+
+def test_proofs_and_trades_must_come_from_the_same_store():
+    """BTC-117-07：甲库证明齐全，乙库同一市场同一时刻缺逐笔。拿甲的证明配乙的逐笔，会把窗口写成确定的零。"""
+    whole, lacking = Store(W.books, W.trades), Store(W.books, ())
+    ready = lambda books, feeds, environment="synthetic": x.sources(W.contracts(), books, feeds, (), environment)  # noqa: E731
+    with pytest.raises(ValueError, match="同一个"):
+        ready(lacking, x.TradeProofs(whole))
+    with pytest.raises(ValueError, match="环境"):
+        ready(whole, x.TradeProofs(whole), "production")
+    with pytest.raises(ValueError, match="不回答"):
+        x.TradeProofs(whole).as_of(("production", "trade_feed", "M"), 0, max_age_ns=None)
+    with pytest.raises(ValueError, match="合成"):  # 手写的证明事实只供合成
+        ready(whole, FactTable(W.feeds), "production")
+    row = next(r for r in ROWS if r.sample.decision_time_ns == CLOSE["normal"] - 60 * SECOND)
+    quiet = next(build([row], lambda: (x.Btc15m(), x.sources(W.contracts(), lacking, x.TradeProofs(lacking), W.ticks, "synthetic")), "s"))
+    assert value(quiet, "trade_count") == 0  # 同一库既有证明又没有成交，才是真实的零
+    bare = next(build([row], lambda: (x.Btc15m(), x.sources(W.contracts(), lacking, None, W.ticks, "synthetic")), "s"))
+    assert reason(bare, "trade_count") == "window_unproven"
+
+
+def test_a_voided_proof_cites_the_trade_that_voided_it():
+    """BTC-117-08：决策前 10 秒收到证明，前 1 秒才收到一笔时刻晚 6 秒的逐笔。作废的依据不能只指向旧证明。"""
+    t, ticker = CLOSE["normal"] - 60 * SECOND, at("normal", 60).terms[0].ticker
+    odd = replace(W.trades[0], trade_id="odd", evidence_id="odd", market=ticker, is_block_trade=False, trade_time_ms=(t + 5 * SECOND) // 10**6, available_at_ns=t - SECOND)
+    feeds = tuple(f for f in W.feeds if f.entity[2] != ticker or f.available_at_ns <= t - 10 * SECOND)
+    before, after = (built(replace(W, trades=rows, feeds=feeds), ("normal",))[1] for rows in (W.trades, (*W.trades, odd)))
+    assert at("normal", 120, before) == at("normal", 120, after)  # 收到之前的决策不变
+    s, old = at("normal", 60, after), cell(at("normal", 60, before), "trade_count")
+    for stamp in (*(cell(s, n).stamp for n in FLOW), *(k.stamp for k in grid(s, "trade_feed").steps)):
+        assert stamp.available_at_ns == t - SECOND and "odd" in stamp.evidence_ids and any(e.startswith("heartbeat-") for e in stamp.evidence_ids)
+    assert old.value is not None and {reason(s, n) for n in FLOW} == {"window_unproven"} and {k.reasons for k in grid(s, "trade_feed").steps} == {("window_unproven",)}
 
 
 def test_missing_trade_proof_shows_in_the_coverage_report(tmp_path):
@@ -370,11 +402,10 @@ def test_failed_build_publishes_nothing(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path, monkeypatch):
+def test_a_contract_closing_at_midnight_belongs_to_the_day_of_its_decisions(tmp_path):
     """按决策时刻的 UTC 日分区。零点收盘的合约七行都在前一日，零点后开盘的都在当日，同一合约不跨分区。"""
     midnight = 1_800_057_600
-    monkeypatch.setattr(synthetic, "START_S", midnight - 900)
-    assert main(["build", "--out", str(tmp_path / "a"), "--quarters", "2", "--clean"]) == 0
+    make(tmp_path / "a", quarters=2, scenarios=("normal",), start_s=midnight - 900)
     d, day = Dataset(tmp_path / "a/dataset"), 86_400 * SECOND
     assert len(list((tmp_path / "a/dataset/features").iterdir())) == 2
     before, after = ([s.sample.entity[2] for s in d.slices(start_ns=a, end_ns=a + day)] for a in (midnight * SECOND - day, midnight * SECOND))
