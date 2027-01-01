@@ -539,7 +539,7 @@ def test_a_change_arriving_while_the_recovery_page_is_in_flight_is_not_lost(kw, 
     p.event(104 * S, asked=102 * S, **page)  # 与推送同时发起，也不能证明在其后
     assert mults(p, 103 * S, 104 * S) == ["conflict"] * 2
     past = ask(p, 103 * S, decided=104 * S)
-    p.event(110 * S, asked=102 * S + 1, **({} if kw else SETTING))
+    p.event(110 * S, asked=104 * S + 1, **({} if kw else SETTING))
     assert mults(p, 109 * S, 110 * S) == ["conflict", want] and ask(p, 103 * S, decided=200 * S).reason == "conflict" and ask(p, 103 * S, decided=104 * S) == past
 
 
@@ -646,9 +646,73 @@ def test_an_answer_after_a_stop_rests_on_the_page_that_ended_it(override):
     assert ask(p, 900 * S).evidence_id == newer
 
 
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("asked, back, want", [(120 * S - 1, S, "conflict"), (120 * S, S, "conflict"), (120 * S + 1, S, "old"), (119 * S, 2 * S, "conflict"), (119 * S, S // 2, "conflict"), (1, 300 * S, "conflict")])
+def test_a_page_with_the_old_value_is_judged_by_when_it_was_asked_for(clear, asked, back, want):
+    """推送后 120 秒内（含）请求的页显示推送之前的值，不论何时返回都停用；更晚请求的照用。"""
+    p = Polls().quiet(50 * S)
+    old, new = (SETTING, CLEAR) if clear else ({}, {})
+    if clear:
+        p.event(60 * S, **SETTING)
+    fee_frame(p, 300 * S, **new)
+    p.event(300 * S + asked + back, asked=300 * S + asked, **old)
+    at, before = 300 * S + asked + back, ask(p, 301 * S, decided=299 * S)
+    assert mults(p, 300 * S, at) == (["1", "2"] if clear else ["2", "1"])[:1] + [want if want == "conflict" else "2" if clear else "1"]
+    p.event(at + 200 * S, **old)
+    assert mults(p, at + 200 * S) == ["2" if clear else "1"] and ask(p, 301 * S, decided=299 * S) == before
+    if want == "conflict":
+        assert ask(p, at, decided=at + 200 * S).reason == "conflict"
+
+
+@pytest.mark.parametrize("shown", [{}, {**SETTING, "fee_multiplier_override": 3}, SETTING])
+def test_a_page_without_its_request_time_cannot_replace_a_pushed_value(shown):
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 300 * S)
+    p.event(900 * S, **shown)
+    del p.rows[-1]["requested_at_ns"]
+    assert mults(p, 900 * S) == ["2" if shown is SETTING else "conflict"]
+
+
+@pytest.mark.parametrize("by", ["push", "page", "schedule"])
+def test_falling_back_after_a_clearing_rests_on_both_the_clearing_and_the_series(by):
+    p = Polls().quiet(H)
+    never = ask(p, 2 * H - 1)
+    if by == "schedule":
+        clearing, at = p.event_changes(2 * H + 20 * S, ("c", "SYN-E", None, None, 2 * H + 30 * S)), 2 * H + 30 * S
+    fee_frame(p, 2 * H)
+    if by == "push":
+        clearing, at = fee_frame(p, 2 * H + 30 * S, seq=2, **CLEAR), 2 * H + 30 * S
+        fee_frame(p, 2 * H + 31 * S, seq=2, conn="b", sent=2 * H + 30 * S, **CLEAR)  # 另一路的副本
+    elif by == "page":
+        clearing, at = p.event(2 * H + 300 * S), 2 * H + 300 * S
+    a = ask(p, at + 5 * S)
+    known = 2 * H + 20 * S if by == "schedule" else at
+    assert (a.value.scope, a.value.multiplier, a.evidence_id, a.available_at_ns - T0, a.related_evidence) == ("series", "1", clearing, known, ("r0",))
+    assert (never.evidence_id, never.related_evidence) == ("r0", ())  # 从未覆盖的只凭系列
+    s = p.series(at + 600 * S, mult=4)
+    b = ask(p, at + 600 * S)
+    assert (b.value.multiplier, b.evidence_id, b.related_evidence) == ("4", s, (clearing,))
+
+
+def test_overlapping_page_requests_with_different_values_cannot_be_ordered():
+    p = Polls().quiet(50 * S)
+    a = p.event(300 * S, asked=290 * S, **SETTING)
+    b = p.event(450 * S, asked=300 * S - 1)
+    got = ask(p, 450 * S)
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b})
+    p.event(700 * S, asked=450 * S + 1)
+    assert mults(p, 300 * S, 700 * S) == ["2", "1"]
+    p = Polls().quiet(50 * S)
+    p.event(300 * S, **SETTING)
+    p.event(450 * S, asked=420 * S)  # 前一页收到 120 秒内请求的，也可能是页面滞后
+    assert mults(p, 450 * S) == ["conflict"]
+    p.rows[-1]["requested_at_ns"] += 1
+    assert mults(p, 450 * S) == ["1"]
+
+
 def test_a_page_asked_for_before_a_change_arrived_does_not_override_it():
-    """未停用时同理。推送其实早于请求的，两者先后不明，停用。"""
-    for sent, shown, want in ((102 * S, 3, "2"), (None, 3, "conflict"), (100 * S, 3, "conflict"), (100 * S, None, "conflict"), (100 * S, 2, "2")):
+    """未停用时同理。页面可能是之前的，也可能已含更晚的变更，与推送的发出时刻无关。"""
+    for sent, shown, want in ((102 * S, 3, "conflict"), (None, 3, "conflict"), (100 * S, 3, "conflict"), (100 * S, None, "conflict"), (100 * S, 2, "2")):
         p = Polls().quiet(50 * S)
         fee_frame(p, 102 * S, sent=sent)
         p.event(103 * S, asked=101 * S, **({} if shown is None else {**SETTING, "fee_multiplier_override": shown}))
@@ -715,7 +779,7 @@ def test_records_may_come_as_a_stream():
 def test_no_answer_goes_back_behind_evidence_already_received():
     """随机的设置与清除，经两条连接与事件页送达，各有延迟、缺发出时刻、坏帧。给得出费率时，它须是已收到的最新证据当时或其后的真值。
 
-    假设同一连接内不乱序，发出时刻属实；不含排期。
+    假设同一连接内不乱序，发出时刻属实。部分变更事先排期，由变更列表公布。
     """
     values, answered = {None: (None, None), 2: ("quadratic", 2), 3: ("quadratic", 3)}, 0
     for seed in range(300):
@@ -731,11 +795,20 @@ def test_no_answer_goes_back_behind_evidence_already_received():
             asked = 7200 + r.randint(0, t - 7000)
             seen = asked + r.randint(0, 2) + 0.3
             arrivals.append((seen + r.randint(0, 3) + 0.2, seen, [v for s, v in truth if s <= seen][-1], {"asked": round(asked * S + S // 20)}))
+        planned = [(f"c{n}", "SYN-E", *values[v], at * S) for n, (at, v) in enumerate(truth) if at and r.random() < 0.3]
+        for at in {t - r.randint(1, 400) for _ in range(3)} if planned else ():
+            if at > 7200:
+                arrivals.append((at + 0.5, 0, None, [c for c in planned if c[-1] > at * S]))
         newest = 0
         for at, seen, value, kw in sorted(arrivals, key=lambda a: a[0]):
             at, (kind, mult) = round(at * 10) * (S // 10), values[value]
+            if isinstance(kw, list):
+                p.event_changes(at, *kw)
+                continue
             p.event(at, fee_type_override=kind, fee_multiplier_override=mult, **kw) if "asked" in kw else fee_frame(p, at, kind, mult, **kw)
-            newest, a = max(newest, seen), ask(p, at)
+            newest, a, just = max(newest, seen), ask(p, at), ask(p, at, decided=at - 1)
+            if (a.reason, a.value and a.value.multiplier) != (just.reason, just.value and just.value.multiplier):
+                assert a.available_at_ns == T0 + at, seed  # 因刚收到的证据而变的答案，可用时刻就是此刻
             if a.reason is None:
                 answered += 1
                 allowed = {[v for s, v in truth if s <= newest][-1], *(v for s, v in truth if newest < s <= at / S)}

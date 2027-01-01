@@ -122,7 +122,7 @@ class FeeTable:
         self._frames: dict[tuple, dict[str, tuple[str | None, int, str]]] = {}  # 帧键 → 原文摘要 → (所改费率的事件，其他帧为空, 收到时刻, 证据)
         self._pushed: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最晚的一份推送
         self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
-        self._applied: set[str] = set()  # 已采用的推送
+        self._paged: dict[tuple, tuple[int, str]] = {}  # (环境, 层, 对象) → 最近一次现状页的（收到时刻, 证据）
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
         self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
         rows, frames = [], {}
@@ -174,14 +174,16 @@ class FeeTable:
             for ticker, fee in found:
                 self._state(env, "event", ticker, fee, now, ref, asked)
                 self._mark(env, "event_page", ticker, now)
+                self._paged[env, "event", ticker] = now, ref
                 if asked is not None:
                     self._asked[env, ticker] = max(asked, self._asked.get((env, ticker), asked))
         else:
             series, ticker = body.get("series"), SERIES_PAGE.fullmatch(path)[1]
             if not isinstance(series, dict) or _text(series, "ticker") != ticker:
                 raise _BadPage("系列页与所请求的系列不符")
-            self._state(env, "series", ticker, _fee(series, "fee_type", "fee_multiplier", nullable=False), now, ref)
+            self._state(env, "series", ticker, _fee(series, "fee_type", "fee_multiplier", nullable=False), now, ref, asked)
             self._mark(env, "series_page", ticker, now)
+            self._paged[env, "series", ticker] = now, ref
 
     def _push(self, rec: dict, msg: dict) -> None:
         """推送从收到时起算。同一帧键有过两份内容、没有合格的帧键、读不出或分不清先后的，都不采用，该事件停到之后的事件页为止。"""
@@ -242,7 +244,6 @@ class FeeTable:
         if due := next((s for s in known if s.fee == fee and s.since_ns > now), None):  # 也可能只是预告已排期的变更，协议没有说明
             return self._distrust(env, event, now, [ref], (due.since_ns, fee))
         self._seen.setdefault((env, "event", event), []).append(new.statement)
-        self._applied.add(ref)
         self._record(env, "event", event, now)
 
     def _distrust(self, env: str, event: str, now: int, refs: list[str], pending: tuple | None = None) -> None:
@@ -298,7 +299,7 @@ class FeeTable:
         """现状页与已知陈述一致时不新增陈述，否则从看到时起算。停用之后才发起的页解除停用。"""
         key = (env, scope, ticker)
         known, halt = self._current(key), self._halted(key, now)
-        freed = halt is not None and asked is not None and asked > halt.last_ns
+        freed = scope == "event" and halt is not None and asked is not None and asked > halt.last_ns
         ended = replace(halt, to_ns=now, freed_by=_Statement(now, fee, now, ref)) if freed else None
         if known and _at(known, now)[0] == fee:
             if freed:
@@ -306,14 +307,15 @@ class FeeTable:
                 self._record(env, scope, ticker, now)
             return
         push = self._arrived.get((env, ticker)) if scope == "event" else None
-        if push and asked is not None and asked <= push.statement.known_at_ns:  # 请求在途时到了推送，页面未必含它；能证明它在请求之后发出的才照用
-            if halt is None and (push.sent_ns is None or push.sent_ns <= asked):
-                self._distrust(env, ticker, now, [push.statement.evidence_id, ref])
-            return
-        recent = [s.since_ns for s in known if now - CLOCK_GRACE_NS < s.since_ns <= now]
+        if push and (asked is None or asked <= push.statement.known_at_ns):  # 请求在途时到了推送，或没有请求时刻：页面可能是推送之前的，也可能已是更晚的，分不清
+            return None if halt else self._distrust(env, ticker, now, [push.statement.evidence_id, ref])
+        page = self._paged.get(key)
+        if page and asked is not None and asked < page[0]:  # 两次请求重叠，先后同样分不清
+            return None if halt or scope != "event" else self._distrust(env, ticker, now, [page[1], ref])
+        recent = [s.since_ns for s in known if (now if asked is None else asked) - CLOCK_GRACE_NS <= s.since_ns <= now]  # 按请求时刻，返回得慢不影响
         if stale := [t for t in recent if _at(known, t - 1)[0] == fee]:
-            if halt is None and (pushes := [s.evidence_id for s in known if s.since_ns in stale and s.evidence_id in self._applied]):
-                self._distrust(env, ticker, now, [*pushes, ref])  # 推送之后才请求的页却是之前的值：页面滞后，或又改了回去而推送未到
+            if halt is None and scope == "event" and (shown := [s.evidence_id for s in self._seen.get(key, ()) if s.since_ns in stale]):
+                self._distrust(env, ticker, now, [*shown, ref])  # 刚由推送或页面得知新值，随后请求的页却是之前的值：页面滞后，或又改了回去，分不清
             return  # 变更刚生效，页面仍是旧值，等下一轮
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         if freed:
@@ -373,8 +375,8 @@ class FeeTable:
         }  # fmt: skip
         version = FeeVersion(digest(content), **content, effective_from_ns=start, effective_to_ns=end, account_precision_e6=None,
                              status="scenario" if reasons else "verified", status_reason=",".join(reasons) or None)  # fmt: skip
-        others = {s.evidence_id for s in here.sources} - {latest.evidence_id} if latest in freed else ()
-        return Answer(version, related_evidence=tuple(sorted(others)), **about)  # 依据是恢复的页时，费率本身的出处另列
+        others = {s.evidence_id for s in here.sources} - {latest.evidence_id}
+        return Answer(version, related_evidence=tuple(sorted(others)), **about)  # 最晚得知的一份为准，其余所依据的另列
 
     def _known(self, env: str, scope: str, ticker: str, decided: int) -> _State:
         times, states = self._history.get((env, scope, ticker), ((), ()))
@@ -428,7 +430,8 @@ def _resolve(series: _State, event: _State, t: int) -> _Segment | None:
         if base is None:
             return _Segment("series", None, beneath)
         kind, multiplier = kind or base[0], base[1] if multiplier is None else multiplier
-        sources = beneath if scope == "series" else sources + beneath
+        cleared = scope == "event" or any(s.since_ns <= t and s.fee != (None, None) for s in event.statements)
+        sources = sources + beneath if cleared else beneath  # 从未有过覆盖的，只凭系列；有过而清除的，也凭那次清除
     return _Segment(scope, (kind, multiplier), sources)
 
 

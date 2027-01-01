@@ -137,6 +137,14 @@ def test_segments_after_a_stop_carry_the_page_that_ended_it():
     assert (s.evidence_id, s.available_at_ns) == (page, T0 + H + 10) and s.terms.effective_from_ns == T0 + H + 10
 
 
+def test_a_segment_after_a_clearing_carries_the_clearing():
+    p = Polls().quiet(H)
+    fee_frame(p, H + 1)
+    clearing = fee_frame(p, H + 10, kind=None, mult=None, seq=2)
+    (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.evidence_id, s.available_at_ns, s.terms.effective_from_ns) == (clearing, T0 + H + 10, T0 + H + 10)
+
+
 def test_each_segment_is_queried_exactly_once():
     calls = []
 
