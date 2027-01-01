@@ -760,6 +760,16 @@ def test_averages_that_never_came_are_counted(tmp_path, lanes, missing, unreadab
     assert (q["expected"], q["missing"], q["unreadable"], q["quarters"], q["checkable"]) == (due, missing, unreadable, due - missing - unreadable, 0)
 
 
+@pytest.mark.parametrize("value", ["1.00000000", "n/a"])
+@pytest.mark.parametrize("standard", [0, 1])
+def test_averages_on_the_fast_channel_never_count(tmp_path, standard, value):
+    """5Hz 频道不该附带均值。带了的另计，好坏都不进覆盖与核对，也不能填上标准频道的缺口。"""
+    fast = tick(CLOSE, channel=CHANNEL_5HZ, quarter=(value, 60), trailing=(value, 60))
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, fast)], *[[(CLOSE + 50, tick(CLOSE))]] * standard))
+    assert r["quarter_average"] == verdicts("quarters", bounds={}, missing=standard) and r["trailing_average"] == verdicts("minutes", bounds={}, missing=standard)
+    assert r["stray_averages"] == 2 and r["unreadable_averages"] == 0
+
+
 def test_averages_are_not_expected_of_the_fast_channel(tmp_path):
     r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE, channel=CHANNEL_5HZ))]))
     assert r["quarter_average"]["expected"] == r["trailing_average"]["expected"] == 0
