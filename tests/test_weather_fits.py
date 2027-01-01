@@ -143,6 +143,33 @@ def test_an_escaped_frame_counts_exactly_like_a_plain_one(root, tmp_path, frame_
     assert (gap["reason"], gap["samples"], len(gap["evidence"])) == ("abnormal_differs", 5, 3) and all(e["evidence"] for e in gap["evidence"])
 
 
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_an_unusable_correction_without_a_source_time_removes_the_day(root, tmp_path, offset):
+    """六桶都已正常结算，其后收到一份没写发出时刻、支付存不下的更正：自收到后的下一次拟合起整日退出训练，此前的拟合不变。"""
+    fit, day = climate_day(STATIONS["KNYC"], GROWN)[0] + 66 * H, date(2030, 3, 5)
+    at, frame = determined(fit + offset, 7, 2, "scalar", "0.333333", False)
+    raw = json.dumps({k: v for k, v in json.loads(frame["raw"]).items() if k != "sending_ts_ms"})
+    made, never = (dataset.build(*grow(root, tmp_path / n, listed=(6, 6, 6), settled=(6, 6), extra=extra, **SHORT)) for n, extra in (("made", [(at, {**frame, "raw": raw, "raw_sha256": sha256(raw)})]), ("never", [])))
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "label_invalid"}]
+    assert [one_fit(made, d)[0]["contradictory"] for d in (day, date(2030, 3, 6))] == [left_out if offset < 0 else [], left_out]
+    assert (one_fit(made, day) == one_fit(never, day)) == (offset >= 0) and never["coverage"]["gaps"]["training"] == []
+    (gap,) = made["coverage"]["gaps"]["training"]
+    (e,) = [e for e in gap["evidence"] if e["reason"]]
+    assert (gap["samples"], len(gap["evidence"]), e["available_at_ns"], e["disputed"]) == (5, 6, fit + offset, [])
+
+
+def test_a_gap_shows_what_moved_the_boundary_of_a_refusal(root, tmp_path):
+    """两份同原因的不可用结果：第二份推迟了边界，来源时刻介于两者之间的空白页因此不解除，缺口列出第二份的证据。"""
+    start, (row,) = climate_day(STATIONS["KNYC"], GROWN)[0], synthetic.markets("KNYC", GROWN, 0)[2:3]
+    page = lambda h, source, **kw: (start + h * H, synthetic._page("/markets", {"markets": [{**row, "updated_time": synthetic._iso(start + source * H), **kw}], "cursor": ""}, series_ticker="SYNHIGHNY"))  # noqa: E731
+    fine = {**SCALAR, "settlement_value_dollars": "0.333333", "status": "finalized"}
+    pages = [page(41, 40, **fine), page(45, 44, **fine), page(50, 42, status="closed")]
+    made = dataset.build(*grow(root, tmp_path / "catalog", listed=(6, 6, 6), settled=(2, 2), extra=pages, **SHORT))
+    (gap,) = made["coverage"]["gaps"]["training"]
+    (e,) = [e for e in gap["evidence"] if e["ticker"] == row["ticker"]]
+    assert gap["reason"] == "label_value_finer_than_stored" and e["available_at_ns"] == start + 41 * H and [x["received_at_ns"] for x in e["disputed"]] == [start + 45 * H]
+
+
 def test_conflicting_frames_are_found_whichever_of_them_is_escaped(root, tmp_path):
     """同一连接、同一序号而内容不同的两帧都不能作证。漏读其中一帧，另一帧就会被当真。"""
     at, seen = climate_day(STATIONS["KNYC"], GROWN)[0] + 40 * H, []

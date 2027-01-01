@@ -735,7 +735,9 @@ def test_a_result_already_known_keeps_its_own_record_when_a_later_one_is_unusabl
     tape = Tape()
     tape.page(20)
     tape.page(40, result="scalar", settlement_value_dollars="0.333333", expiration_value="")
-    assert known(tape, 40)[1] == "invalid" and refused(tape, 40) is None
+    assert known(tape, 40)[1] == "invalid" and refused(tape, 39) is None and refused(tape, 40) == ("value_finer_than_stored", "r1", 40)
+    tape.page(50)
+    assert known(tape, 50)[1] == "yes" and refused(tape, 50) is None
 
 
 FINE = {"result": "scalar", "settlement_value_dollars": "0.333333", "expiration_value": ""}
@@ -761,7 +763,7 @@ def test_two_pages_of_one_source_moment_leave_the_result_unusable(other, fine_fi
             step(t)
         assert refused(tape, 50) == ("value_finer_than_stored", bad, at) and against(tape, 50) == [side]
     else:
-        assert known(tape, 30)[1] == "invalid" and refused(tape, 30) is None  # 有过可用结果的，由 known_at 停用
+        assert known(tape, 30)[1] == "invalid" and refused(tape, 30) == ("value_finer_than_stored", bad, at) and against(tape, 30) == [side]
     for nudge, clears in (("17.999999999", False), ("18", False), ("18.000000001", True)):
         later = Tape()
         later.rows = list(tape.rows)
@@ -770,7 +772,7 @@ def test_two_pages_of_one_source_moment_leave_the_result_unusable(other, fine_fi
         row["markets"][0]["updated_time"] = iso(0)[:-3] + nudge + "Z"
         later.rows[-1]["raw"] = raw = json.dumps(row)
         later.rows[-1]["raw_sha256"] = sha256(raw)
-        assert (refused(later, 60) is None) == (clears or not (fine_first or other is OPEN))
+        assert (refused(later, 60) is None) == clears
         assert refused(later, 59) == refused(tape, 59)
 
 
@@ -811,3 +813,89 @@ def test_a_page_without_a_source_time_proves_nothing_newer():
     assert refused(bare, 40) == ("value_finer_than_stored", ref, 20) and known(bare, 40) is None
     bare.page(50, updated=21)
     assert refused(bare, 49) and refused(bare, 50) is None and known(bare, 50)[1] == "yes"
+
+
+def timeless(tape):
+    """去掉最后一帧的发出时刻。"""
+    raw = {k: v for k, v in json.loads(tape.rows[-1]["raw"]).items() if k != "sending_ts_ms"}
+    tape.rows[-1]["raw"] = raw = json.dumps(raw)
+    tape.rows[-1]["raw_sha256"] = sha256(raw)
+
+
+@pytest.mark.parametrize("source", ["frame", "page"])
+def test_an_unusable_correction_without_a_source_time_stops_the_known_result(source):
+    """先后不明的矛盾更正自收到时起停用已知结果，此前所知不变；只有晚于收到时刻的内容才恢复。"""
+    tape = Tape()
+    tape.determined(21, seq=7, sent=20)
+    if source == "frame":
+        tape.determined(30, seq=8, result="scalar", value="0.333333")
+        timeless(tape)
+    else:
+        tape.page(30, updated_time=None, **FINE)
+    table, at = SettlementTable(tape.rows), T0 + 30 * S
+    seen = [table.known_at("synthetic", "SYN-E-1", at + d) for d in (-1, 0, 1)]
+    assert [x.reason for x in seen] == [None, "invalid", "invalid"] and seen[0].result == "yes" and seen[1].available_at_ns == at
+    assert table.refused_at("synthetic", "SYN-E-1", at - 1) is None and refused(tape, 30) == ("value_finer_than_stored", "r1", 30)
+    if source == "frame":
+        redeliver(tape, 1, 35)  # 同一帧重送
+    tape.page(40, updated=29)
+    tape.page(41, updated=30, **OPEN)
+    assert SettlementTable(tape.rows).history("synthetic", "SYN-E-1") == table.history("synthetic", "SYN-E-1") and refused(tape, 45) == refused(tape, 30)
+    tape.page(50, updated=31)
+    assert known(tape, 49)[1] == "invalid" and known(tape, 50)[1] == "yes" and refused(tape, 50) is None
+
+
+def test_an_unusable_frame_proven_older_changes_nothing():
+    """同一条订阅里序号更小的，或发出时刻更早的，可证明更旧。"""
+    tape = Tape()
+    tape.determined(21, seq=7, sent=20)
+    tape.determined(30, seq=6, result="scalar", value="0.333333")
+    timeless(tape)
+    tape.determined(31, seq=9, sent=19, result="scalar", value="0.333333")
+    tape.page(32, updated=19, **FINE)
+    assert known(tape, 40) == (0, "yes", 10_000, None) and refused(tape, 40) is None
+
+
+def test_an_unusable_result_after_a_withdrawal_moves_the_boundary():
+    tape = Tape()
+    tape.determined(21, seq=7, sent=20)
+    tape.page(25, updated=24, **OPEN)
+    tape.determined(30, seq=8, result="scalar", value="0.333333")
+    timeless(tape)
+    tape.page(40, updated=27)
+    assert known(tape, 40)[1] == "withdrawn" and refused(tape, 29) is None and refused(tape, 40) == ("value_finer_than_stored", "r2", 30)
+    tape.page(50, updated=31)
+    assert known(tape, 50)[1] == "yes" and refused(tape, 50) is None
+
+
+def test_a_contradicting_result_without_a_source_time_stops_the_known_result_too():
+    """读得出的矛盾结果同样不能以零代替未知时刻而被当作更旧。"""
+    tape = Tape()
+    tape.page(20, updated=18)
+    tape.page(30, updated_time=None, result="no", settlement_value_dollars="0.0000", expiration_value="49.00")
+    assert known(tape, 29)[1] == "yes" and known(tape, 30)[1] == "conflict"
+    tape.page(40, updated=30)
+    assert known(tape, 40)[1] == "conflict"
+    tape.page(50, updated=31)
+    assert known(tape, 50)[1] == "yes"
+
+
+@pytest.mark.parametrize("value", ["0.333333", "0.666667"])
+def test_the_boundary_of_a_refusal_keeps_its_own_evidence(value):
+    """首次拒绝与当前边界各有证据与收到时刻。来源时刻介于两者之间的空白页不解除，能由边界那一份解释。"""
+    tape = Tape()
+    tape.page(20, updated=18, **FINE)
+    tape.page(30, updated=25, **FINE | {"settlement_value_dollars": value})
+    tape.page(40, updated=22, **OPEN)
+    look = lambda t: SettlementTable(tape.rows).refused_at("synthetic", "SYN-E-1", T0 + t * S)  # noqa: E731
+    first, now = look(29), look(40)
+    assert (first.evidence_id, first.bound_evidence_id, first.bound_ns, first.sides) == ("r0", "r0", T0 + 18 * S, ())
+    assert (now.evidence_id, now.available_at_ns, now.bound_evidence_id, now.bound_received_at_ns, now.bound_ns) == ("r0", T0 + 20 * S, "r1", T0 + 30 * S, T0 + 25 * S)
+    assert now.sides == (("r1", T0 + 30 * S),)
+    tape.page(45, updated=25, **FINE | {"settlement_value_dollars": value})
+    tape.page(46, updated=18, **FINE)
+    assert look(50) == now and look(29) == first
+    tape.page(47, updated=25, **FINE | {"settlement_value_dollars": "0.111111"})  # 同刻、同原因而支付不同，另列
+    assert look(50).sides == (("r1", T0 + 30 * S), ("r5", T0 + 47 * S)) and look(46) == now
+    tape.page(60, updated=26, **OPEN)
+    assert look(59) and look(60) is None

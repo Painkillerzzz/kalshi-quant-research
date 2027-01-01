@@ -413,7 +413,8 @@ def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
 def _settlement(s: Study, src: Sources, ticker: str, at: int) -> dict | None:
     """一个市场届时所知的结算及证据。evidence 与 available_at_ns 成对；disputed 列出其余各方证据及各自收到的时刻。"""
     y, d, r = (find(s.environment, ticker, at) for find in (src.settlements.known_at, src.settlements.disputed_at, src.settlements.refused_at))
-    sides = list(zip(d.evidence_ids, d.received_at_ns, strict=True)) if d else list(r.against) if r and not y else []
+    sides = list(zip(d.evidence_ids, d.received_at_ns, strict=True)) if d else []
+    sides += [x for x in (r.sides if r else ()) if x not in sides and x[0] != (y.evidence_id if y else r.evidence_id)]
     row = {"ticker": ticker, "disputed": [{"evidence": ref, "received_at_ns": t} for ref, t in sides]}
     if y:
         return {**row, "result": y.result, "final_value": y.final_value, "reason": y.reason, "evidence": y.evidence_id, "available_at_ns": y.available_at_ns}
