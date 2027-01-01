@@ -98,23 +98,30 @@ class GraphSpec:
 
 def graph_from(row: Mapping) -> GraphSpec:
     """从 JSON 读入。多余或缺少的字段都拒绝，写错的设定不会被静默忽略。"""
-    return _read(GraphSpec, row, "图")
+    return read(GraphSpec, row, "图")
 
 
-def _read(hint, value, where: str):
+def read(hint, value, where: str):
     if get_origin(hint) is UnionType:
         options = [h for h in get_args(hint) if h is not type(None)]
-        return None if value is None else _read(options[0], value, where)
+        return None if value is None else read(options[0], value, where)
     if get_origin(hint) is tuple:
         _need(isinstance(value, list), f"{where} 须为列表")
-        return tuple(_read(get_args(hint)[0], v, where) for v in value)
+        args = get_args(hint)
+        if args[-1] is not Ellipsis:
+            _need(len(args) == len(value), f"{where} 的长度不符")
+            return tuple(read(a, v, where) for a, v in zip(args, value, strict=True))
+        return tuple(read(args[0], v, where) for v in value)
+    if get_origin(hint) is Mapping:
+        _need(isinstance(value, Mapping), f"{where} 须为对象")
+        return {k: read(get_args(hint)[1], v, f"{where}.{k}") for k, v in value.items()}
     if isinstance(hint, type) and hasattr(hint, "__dataclass_fields__"):
         _need(isinstance(value, Mapping), f"{where} 须为对象")
         known = {f.name: f for f in fields(hint)}
         required = {n for n, f in known.items() if f.default is MISSING and f.default_factory is MISSING}
         _need(required <= set(value) <= set(known), f"{where} 的字段不符: 缺 {sorted(required - set(value))}，多 {sorted(set(value) - set(known))}")
         hints = get_type_hints(hint)
-        return hint(**{k: _read(hints[k], v, f"{where}.{k}") for k, v in value.items()})
+        return hint(**{k: read(hints[k], v, f"{where}.{k}") for k, v in value.items()})
     return value
 
 
@@ -200,6 +207,20 @@ class Plan:
             for depth, g in enumerate(n.groups):
                 found.setdefault(g.path, []).append(n.row() | {"groups": n.groups[depth:]})
         return {path: digest(rows) for path, rows in found.items()}
+
+    def graphs(self) -> tuple[GraphSpec, ...]:
+        """本图用到的全部复合模块的配置，去重后按标识排列，末项为本图。"""
+        found: dict[tuple[str, str], GraphSpec] = {}
+
+        def walk(spec: GraphSpec) -> None:
+            for n in spec.nodes:
+                item = self.registry.get(n.module, n.version)
+                if isinstance(item, GraphSpec) and (n.module, n.version) not in found:
+                    found[n.module, n.version] = item
+                    walk(item)
+
+        walk(self.spec)
+        return (*(found[k] for k in sorted(found)), self.spec)
 
     @property
     def kind(self) -> str:

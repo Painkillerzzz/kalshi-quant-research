@@ -1,0 +1,75 @@
+"""执行记录的写出与重放。只凭记录里的配置与封存输入，重新执行并逐次核对摘要。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+
+from kqr.core.canonical import sha256
+from kqr.modules.graph import Plan, Registry, RunSpec, compile_graph, graph_from, read
+from kqr.modules.run import Outcome, Session, code_version
+from kqr.modules.types import KINDS, Envelope, _need, _plain
+
+SCHEMA = "module-run/1"
+FILES = ("graphs.json", "runs.jsonl", "nodes.jsonl")
+
+
+def _line(row) -> str:
+    return json.dumps(_plain(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+
+
+def write(directory: Path, plan: Plan, outcomes: Sequence[Outcome]) -> None:
+    """写入新目录；已存在则拒绝，不覆盖旧记录。"""
+    _need(all(o.plan_sha256 == plan.sha256 for o in outcomes), "结果不是由这张图产生的")
+    texts = {
+        "graphs.json": _line([g.to_dict() for g in plan.graphs()]),
+        "runs.jsonl": "".join(_line({"outcome_sha256": o.sha256, "run": o.run}) for o in outcomes),
+        "nodes.jsonl": "".join(_line({"run": i, **row, "envelope": o.envelopes[row["path"]]}) for i, o in enumerate(outcomes) for row in o.trace),
+    }
+    directory.mkdir(parents=True)
+    for name, text in texts.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    manifest = {"schema": SCHEMA, "plan_sha256": plan.sha256, "code_version": code_version(), "outcomes": len(outcomes), "modules": {n.path: n.spec for n in plan.nodes},
+                "files": {name: sha256(text) for name, text in texts.items()}}  # fmt: skip
+    (directory / "manifest.json").write_text(_line(manifest), encoding="utf-8")
+
+
+def verify(directory: Path, leaves: Registry) -> list[Outcome]:
+    """重新执行全部记录，任何一处不同即报错。leaves 为只含叶模块的注册表，复合模块从记录里读取。
+
+    只适用于事后计算且输入全部封存的图；读可见状态或账户的图须经回放重跑，前向运行的实测时刻不可重现。
+    """
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    _need(manifest.get("schema") == SCHEMA, f"记录格式不是 {SCHEMA}")
+    texts = {name: (directory / name).read_text(encoding="utf-8") for name in FILES}
+    _need({name: sha256(text) for name, text in texts.items()} == manifest["files"], "记录的文件被改动")
+    _need(manifest["code_version"] == code_version(), "代码与记录时不同，不能逐字节重放")
+    *inner, top = [graph_from(g) for g in json.loads(texts["graphs.json"])]
+    for g in inner:
+        leaves.add_graph(g)
+    plan = compile_graph(top, leaves)
+    _need(plan.sha256 == manifest["plan_sha256"], "按记录的配置编译出的图不同")
+    _need(not any({"visible_state", "account_view"} & set(n.spec.capabilities) for n in plan.nodes), "读可见状态或账户的图须经回放重跑")
+    rows = [json.loads(x) for x in texts["runs.jsonl"].splitlines()]
+    done = list(_again(plan, [_run(plan, r["run"]) for r in rows]))
+    for i, (row, o) in enumerate(zip(rows, done, strict=True)):
+        _need(o.sha256 == row["outcome_sha256"], f"第 {i} 次执行的结果与记录不同")
+    return done
+
+
+def _again(plan: Plan, runs: Iterable[RunSpec]) -> Iterable[Outcome]:
+    sessions: dict[str, Session] = {}
+    for run in runs:
+        _need(run.mode == "offline", "前向运行的实测时刻不可重现")
+        yield sessions.setdefault(run.run_id, Session(plan, run.run_id)).execute(run)
+
+
+def _run(plan: Plan, row: dict) -> RunSpec:
+    kinds = {i.name: KINDS[i.kind] for i in plan.spec.inputs}
+    inputs = {k: read(Envelope, {**e, "payload": None, "status": "missing", "reason": "x"}, k) for k, e in row["inputs"].items()}
+    for k, e in row["inputs"].items():
+        fields = {f: getattr(inputs[k], f) for f in Envelope.__dataclass_fields__}
+        inputs[k] = Envelope(**(fields | {"status": e["status"], "reason": e["reason"], "payload": None if e["payload"] is None else read(kinds[k], e["payload"], k)}))
+    rest = read(RunSpec, {**row, "inputs": {}}, "运行")
+    return RunSpec(**({f: getattr(rest, f) for f in RunSpec.__dataclass_fields__} | {"inputs": inputs}))
