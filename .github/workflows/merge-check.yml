@@ -50,6 +50,6 @@ jobs:
       - run: .venv/bin/python tools/check_g0.py
       - run: .venv/bin/python tools/run_tests.py
         timeout-minutes: 12
-      - if: runner.os == 'Linux'  # 合并结果含模型接入时才真正运行
+      - if: runner.os == 'Linux'
         run: bash tools/check_ml.sh "$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1)"
         timeout-minutes: 8

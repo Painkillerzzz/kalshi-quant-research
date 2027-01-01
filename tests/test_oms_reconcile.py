@@ -250,10 +250,19 @@ def test_receipt_without_a_kind_is_unverified_not_equal(make):  # noqa: F811
     assert reconcile(settled(account), account, old) == ("move_type:initial:0:external_flow/unknown",)
 
 
-@pytest.mark.parametrize("bad", [(0, CASH), ("deposit", 0, CASH), ("external_flow", 0, 1.5)])
-def test_malformed_money_receipt_is_refused(bad):
-    with pytest.raises(ValueError):
-        Receipts({}, {}, {"m": bad})
+@pytest.mark.parametrize("field, bad", [
+    *(("moves", row) for row in [(0, CASH), ("deposit", 0, CASH), ("external_flow", 0, 1.5), ("external_flow", False, CASH), ("external_flow", -1, CASH), None]),
+    *(("fees", row) for row in [(0,), (0, 34_800, 0), (0, 34_800.0), (0, True), (False, 34_800), (-1, 34_800), "ab", [0, 34_800], None]),
+    *(("settlements", row) for row in [(1,), (False, 10_000), (0, 10_000.0), (0, True), (-1, 10_000), (0, -1), (0, 10_001), None]),
+])  # fmt: skip
+def test_malformed_receipt_is_refused(field, bad):
+    """G6-OMS-24：False 等于 0、34800.0 等于 34800，不先校验就会被当作一致。"""
+    with pytest.raises(ValueError, match="凭据 x "):
+        Receipts(**{"fees": {}, "settlements": {}, "moves": {}, field: {"x": bad}})
+
+
+def test_refund_zero_price_and_withdrawal_are_valid_receipts():
+    Receipts({"refund": (0, -100), "free": (1, 0)}, {"no": (0, 0), "yes": (3, 10_000)}, {"out": ("external_flow", 0, -100)})
 
 
 FLAT = dataclasses.replace(chain_intent(), intent_id="a", count_e2=100), dataclasses.replace(chain_intent(), intent_id="b", outcome_side="no", limit_yes_e4=5000, count_e2=100)

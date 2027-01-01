@@ -44,32 +44,39 @@ def _record(**values) -> dict:
     return record | {"record_sha256": digest(record)}
 
 
+class VenueLog:
+    """逐次决策记下撮合当时能否成交。相邻且相同的并为一段 [首次序号, 末次序号之后, 原因]。运行时与收样前的重建共用。"""
+
+    def __init__(self, markets: Iterable[str], refused):
+        self.rows: dict[str, list[list]] = {m: [] for m in markets}
+        self._refused = refused
+
+    def ask(self, index: int, at_ns: int) -> None:
+        for m, rows in self.rows.items():
+            reason = self._refused(m, at_ns)
+            if rows and rows[-1][2] == reason:
+                rows[-1][1] = index + 1
+            else:
+                rows.append([index, index + 1, reason])
+
+
 class _Watched:
     """记下策略查询盘口时实际用的龄期上限，其余原样转交。引擎自己为成交归因所做的查询不经过这里。
 
-    另在每次决策的当下问撮合：此刻到达的委托是否必然不能成交。相邻且相同的并为一段 [首次序号, 末次序号之后, 原因]。
+    另在每次决策的当下问撮合：此刻到达的委托是否必然不能成交。
     停牌、收盘、规则、证据等级、撮合自己的簿与龄期都取它当时的实际状态，不看策略是否下单，也不在跑完后用终态推算。
     """
 
-    def __init__(self, strategy: Strategy, markets: Sequence[str], refused):
-        self._strategy, self._refused, self.ages = strategy, refused, set()
-        self.venue_coverage: dict[str, list[list]] = {m: [] for m in markets}
+    def __init__(self, strategy: Strategy, log: VenueLog):
+        self._strategy, self._log, self.ages = strategy, log, set()
         self.broken: Exception | None = None
-
-    def _ask(self, clock) -> None:
-        for m, rows in self.venue_coverage.items():
-            reason = self._refused(m, clock.now_ns)
-            if rows and rows[-1][2] == reason:
-                rows[-1][1] = clock.decision_index + 1
-            else:
-                rows.append([clock.decision_index, clock.decision_index + 1, reason])
 
     def __getattr__(self, name):
         return getattr(self._strategy, name)
 
     def decide(self, clock, state, account, params):
         try:
-            self._ask(clock)
+            self._log.ask(clock.decision_index, clock.now_ns)
         except Exception as e:  # 引擎把这里抛出的异常当作策略放弃，所以记下，跑完后再抛
             self.broken = self.broken or e
         ages = self.ages
@@ -167,7 +174,8 @@ def replay_from_books(
         _covered(w, config.start_ns, config.end_ns, plain(config.latency))
         windows.append(w)
         feeds.append(book_feed((books.environment, m), changes))
-    watched = _Watched(strategy, markets, venue.untradable if rules else lambda *_: "no_rule_source")
+    log = VenueLog(markets, venue.untradable if rules else lambda *_: "no_rule_source")
+    watched = _Watched(strategy, log)
     result = replay(replace(config, inputs={**config.inputs, "book": actual}), [*others, *changes_of_rules], {**sources, "book": books}, watched, venue, account, feeds=feeds)
     if watched.broken is not None:
         raise watched.broken
@@ -176,7 +184,7 @@ def replay_from_books(
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
         coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns, max_age_ns) for w in windows}, max_age_ns=max_age_ns,
         policy_ages_ns=sorted(watched.ages, key=lambda x: (x is not None, x or 0)), rules=rules,
-        venue_coverage=watched.venue_coverage,
+        venue_coverage=log.rows,
     )  # fmt: skip
 
 
@@ -257,14 +265,14 @@ def _intact(result: ReplayResult, record: Mapping) -> int:
     return total
 
 
-def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str], *, evidence_sha256: str, joint: bool = False) -> None:
+def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str], *, evidence_sha256: str, joint: bool = False, allow_empty: bool = False) -> None:
     """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
 
     同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：
     - 记录完好、与运行相符，覆盖恰为全部决策；策略查询盘口用的龄期上限与登记的一致。
     - 盘口由当前的构建规则生成，且出自 evidence_sha256 所指的原始输入。它取自登记，与同一批原始段的质量报告（kqr.build）中的同名字段相同；没有给出输入证据的库不收。
     - 没有一次决策因策略出错而放弃，否则出错会被当作没有交易。
-    - 目标市场非空，逐一有窗口，且至少一次决策时撮合可以成交、有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
+    - 目标市场非空（allow_empty 时可以为空，此时不得有任何请求，缺失由调用方计入分母），逐一有窗口，且至少一次决策时撮合可以成交、有可用盘口、策略也看得到、未过期且事后获认证，否则没有数据会被当作没有交易。
       须同时持有多个市场的策略由调用方给 joint=True，要求至少一次决策时各目标同时有效。
     - 每个目标市场的撮合规则都有来源，变更事件与撮合所用的是同一份。在名单内不等于有规则，逐次决策的可用与否另见 venue_coverage，它还含停牌、收盘与撮合自己的快照龄期。取早端还是晚端记在 rules 中，单独一端只是敏感性情景。
     - 凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都发生在该市场的窗口之内。
@@ -278,7 +286,7 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     if other := [x for x in record["policy_ages_ns"] if x != record["max_age_ns"]]:
         raise Unverified(f"策略查询盘口用的龄期上限 {other} 与登记的 {record['max_age_ns']} 不一致")
     targets, windows = set(targets), {w["market"]: w for w in record["windows"]}
-    if not targets:
+    if not targets and not allow_empty:
         raise Unverified("没有目标市场")
     if missing := sorted(targets - set(windows)):
         raise Unverified(f"目标市场没有盘口窗口：{', '.join(missing)}")

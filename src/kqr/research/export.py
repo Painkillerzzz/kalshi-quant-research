@@ -22,6 +22,7 @@ from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
 from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
+from kqr.replay.provenance import VenueLog
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import by_stream
 from kqr.research.stress import fee_table_sha256
@@ -56,10 +57,12 @@ def export_run(
     group_of: Callable[[MarketRef], str],
     max_quote_age_ns: int,
     marks: Iterable[int] = (),
+    watch: Iterable[str] = (),
 ) -> TradingRun:
     """`facts` 为按送达次序的 (事实, 送达时刻)。报价超龄或费率当时未公布的持仓按没有报价处理。
 
     `marks` 为额外估值时刻；回撤只在估值时刻可见，不是连续路径的上界。
+    `watch` 为须在重跑中逐次决策记下撮合能否成交的市场，见 `TradingRun.venue_coverage`。
     """
     facts, marks = list(facts), list(marks)
     if any(type(t) is not int for t in (start_ns, end_ns, max_quote_age_ns, *marks, *(at for _, at in facts))):
@@ -175,7 +178,7 @@ def export_run(
             mark(at)
     if ledger.entries != book.entries or ledger.snapshot() != book.snapshot() or ledger.incidents() != book.incidents():
         raise ValueError("由这些事实重放的结果与账本不同，事实有遗漏或改动")
-    exchange = _rerun(source, facts, approved)
+    exchange = _rerun(source, facts, approved, tuple(watch))
     issues |= _check_fee_use(source, dict(used))
 
     groups = {t: group_of(r) for t, r in sorted(refs.items())}
@@ -193,7 +196,7 @@ def export_run(
     }  # fmt: skip
     return TradingRun(
         ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
-        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills),
+        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills), {m: tuple(map(tuple, rows)) for m, rows in exchange.log_of_venue.rows.items()},
     )  # fmt: skip
 
 
@@ -254,8 +257,9 @@ class _Callbacks:
 class _Exchange(_Run):
     """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
 
-    def __init__(self, source: Source, bodies: dict[str, object]):
+    def __init__(self, source: Source, bodies: dict[str, object], watch: tuple[str, ...]):
         super().__init__(source.config, source.events, (), {}, None, source.venue, None)
+        self.log_of_venue = VenueLog(watch, source.venue.untradable)
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
@@ -289,7 +293,7 @@ class _Exchange(_Run):
                     self.push(self.arrival_ns(t["at_ns"], s.request_id, t["at_ns"] if own else index), ARRIVAL, (s, None))
 
     def decision(self, at_ns, index) -> None:
-        pass
+        self.log_of_venue.ask(index, at_ns)
 
     def apply(self, at_ns, placed) -> None:
         if placed.event.kind in BOOKS:
@@ -346,7 +350,7 @@ def _check_manifest(source: Source) -> None:
         raise ValueError("重跑须用尚未用过的模拟交易所")
 
 
-def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent]) -> _Exchange:
+def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple[int, str], Intent], watch: tuple[str, ...]) -> _Exchange:
     """`approved` 为账本重放得出的获批意图，数量已按批准的缩减。发出的请求须与之逐一对应，不多不少。"""
     r = source.result
     bodies = {(at, digest(plain(i))): i for (at, _), i in approved.items()}
@@ -354,7 +358,7 @@ def _rerun(source: Source, facts: list[tuple[object, int]], approved: dict[tuple
     if wrong := [i.intent_id for key, i in bodies.items() if sent[key] != 1]:
         raise ValueError(f"账本批准的意图没有恰好发出一次，或发出的内容、数量与批准的不同: {wrong}")
     bodies |= {(at, digest(plain(f))): f for f, at in facts if isinstance(f, CancelRequested)}
-    exchange = _Exchange(source, bodies)
+    exchange = _Exchange(source, bodies, watch)
     exchange.go()
     if _outcome(exchange.trace) != _outcome(r.trace):
         raise ValueError("重跑得到的到达、回报与结算送达同原记录不符")
@@ -449,8 +453,8 @@ def _by_market(events: Iterable[Event], stress_ns: int) -> dict[str, _Market]:
     return {t: _Market(r, stress_ns) for t, r in rows.items()}
 
 
-def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
-    """当时可用于平仓的对侧各档，以及依据。"""
+def _shown(market: _Market | None, at: int, max_age: int) -> tuple[Event | None, dict]:
+    """当时本方看得到、没有过期且市场仍开放的盘口，以及依据。"""
     shown, status = market.at(at) if market else (None, Kind.MARKET_OPEN)
     if shown is None:
         return None, {"basis": "no_quote"}
@@ -464,8 +468,24 @@ def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tupl
         return None, {"basis": e.cause}
     if at - shown.available_at_ns > max_age:
         return None, {"basis": "quote_stale"}
-    levels = shown.payload.bids if position > 0 else shown.payload.asks
-    return levels, {"basis": "quote", "evidence_id": shown.evidence_id, "available_at_ns": shown.available_at_ns, "tier": str(shown.tier)}
+    return shown, {"basis": "quote", "evidence_id": shown.evidence_id, "available_at_ns": shown.available_at_ns, "tier": str(shown.tier)}
+
+
+def _quote(market: _Market | None, position: int, at: int, max_age: int) -> tuple[tuple | None, dict]:
+    """当时可用于平仓的对侧各档，以及依据。"""
+    shown, basis = _shown(market, at, max_age)
+    return None if shown is None else shown.payload.bids if position > 0 else shown.payload.asks, basis
+
+
+def visible_mids(source: Source, wanted: Iterable[tuple[str, int]], max_age_ns: int) -> dict[tuple[str, int], tuple[int | None, dict]]:
+    """(市场, 时刻) → (最优买卖价之和，即中价 e4 的两倍；依据)。口径与估值相同，任一侧没有报价即没有中价。"""
+    markets, out = _by_market(source.events, source.config.latency.feed_stress_ns), {}
+    for ticker, at in wanted:
+        shown, basis = _shown(markets.get(ticker), at, max_age_ns)
+        if shown is not None and not (shown.payload.bids and shown.payload.asks):
+            shown, basis = None, basis | {"basis": "one_sided"}
+        out[ticker, at] = None if shown is None else shown.payload.bids[0][0] + shown.payload.asks[0][0], basis
+    return out
 
 
 # 持仓与订单
