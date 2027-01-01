@@ -73,6 +73,7 @@ class Kind(StrEnum):
     MARKET_OPEN = "market_open"
     MARKET_HALT = "market_halt"
     MARKET_CLOSE = "market_close"
+    MARKET_RULES = "market_rules"  # 该市场的规则（如收盘时刻）自此改变；内容由撮合按时刻查询，事件只负责叫醒它
     # 三个结算时刻分开；这四类只交给账户，不进入策略的可见状态
     RESULT = "result"
     FUNDS_AVAILABLE = "funds_available"
@@ -110,6 +111,8 @@ class Event:
         for name in ("exchange_at_ns", "available_at_ns", "earliest_ns", "settled_ns"):
             if getattr(self, name) is not None:
                 _int(name, getattr(self, name))
+        if not isinstance(self.stream, str) or not isinstance(self.evidence_id, str):
+            raise TypeError("来源与证据标识须为文本")
         if not self.stream or not self.evidence_id:
             raise ValueError("缺少来源或证据标识")
         if (self.available_at_ns is None) != (self.tier is Tier.V3):
@@ -260,6 +263,7 @@ class GateResult:
 
     submissions: tuple[Submission, ...] = ()
     rejections: tuple[tuple[str, str], ...] = field(default=())
+    evidence: tuple[Mapping, ...] = ()  # 本次批准所依据的外部事实（如费率公告），写入运行记录
 
 
 class Venue(Protocol):
@@ -275,11 +279,13 @@ class Venue(Protocol):
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]: ...
 
     def next_deadline_ns(self) -> int | None:
-        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。"""
+        """最早一张挂单因到期或收盘而终结的时刻，没有则为空。调度器在每次 on_* 调用之后询问，到时调用 on_time。
+
+        可以只在该市场被调用时更新：规则改变须由 MARKET_RULES 事件告知。"""
         ...
 
     def on_time(self, at_ns: int) -> Sequence[Report]:
-        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。可能早于实际需要被调用，此时返回空。"""
+        """终结到时的挂单。此后 next_deadline_ns 须晚于 at_ns。没有到时的则返回空。"""
         ...
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
@@ -291,7 +297,10 @@ class Venue(Protocol):
 
 
 class Account(Protocol):
-    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用，now_ns 不倒退。"""
+    """风控、预留与账本，由账户内核与 OMS 实现。只在内容送达本方时被调用，now_ns 不倒退。
+
+    on_report 与 on_account_event 可以返回本次入账所依据的外部事实，写入运行记录；没有则返回空。
+    """
 
     config: Mapping  # 影响结果的全部参数，例如初始资金与限额，原样写入运行清单
 
@@ -303,8 +312,8 @@ class Account(Protocol):
         """先原子预留再返回请求。"""
         ...
 
-    def on_report(self, report: Report, now_ns: int) -> None: ...
+    def on_report(self, report: Report, now_ns: int) -> Sequence[Mapping] | None: ...
 
-    def on_account_event(self, event: Event, now_ns: int) -> None:
+    def on_account_event(self, event: Event, now_ns: int) -> Sequence[Mapping] | None:
         """RESULT、FUNDS_AVAILABLE 与更正。"""
         ...
