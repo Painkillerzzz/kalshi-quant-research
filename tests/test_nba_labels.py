@@ -139,7 +139,7 @@ def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch,
     data, f, opened = tmp_path / "data", tmp_path / "licenses.json", []
     assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
     f.write_text(json.dumps({k: {**states, "basis": "合成数据"} for k in kinds}), encoding="utf-8")
-    both = frame(frame(listed(), NIGHT, f"{A}-AAA", 1, "1.0000"), NIGHT, f"{A}-BBB", 2, "0.0000").rows
+    both = results(frame(frame(listed(), NIGHT, f"{A}-AAA", 1, "1.0000"), NIGHT, f"{A}-BBB", 2, "0.0000"), NIGHT + HOUR, "AAABBB", "1.0000", "0.0000").rows
 
     class Reader:
         def __init__(self, root):
