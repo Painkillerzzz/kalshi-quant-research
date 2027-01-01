@@ -12,7 +12,7 @@ from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.fees import covers_window, fee_segments_as_of, terms_as_of, terms_from_version
 from kqr.ledger.types import CashMove, Fill, FillBooking, Intent, MarketRef, Reserve
-from test_fees import SCHEDULE, T0, H, Polls
+from test_fees import SCHEDULE, T0, H, Polls, fee_frame
 from test_ledger_fees import ODD_DECIMALS
 
 ENV, START, END = "synthetic", T0 + 2 * H, T0 + 4 * H
@@ -118,6 +118,15 @@ def test_doubtful_segment_says_why_and_unknown_window_gives_nothing():
     assert (s.terms.status, s.status_reason) == ("scenario", "series_not_confirmed")
     gone = Polls().quiet(H).quiet(2 * H, ("a", "flat", 1, 3 * H))
     assert fee_segments_as_of(FeeTable(gone.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100) == ()
+
+
+def test_a_window_touching_a_stop_or_a_possible_announcement_gives_no_rate():
+    """停用的时段里没有费率，只在其外的窗口照常。"""
+    for bad in ({"seq": 0}, {"mult": 0.5}):  # 撞不了号的坏帧；与未到期排期相同的推送
+        p = Polls().quiet(H)
+        p.event_changes(H + 1, ("c", "SYN-E", "quadratic", 0.5, 3 * H))
+        fee_frame(p, 2 * H + 1, **bad)
+        assert terms(p, decided=END) == () and len(terms(p, start=T0 + H, end=T0 + 2 * H, decided=END)) == 1
 
 
 def test_each_segment_is_queried_exactly_once():

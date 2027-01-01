@@ -29,10 +29,10 @@ class Polls:
     def __init__(self):
         self.rows = []
 
-    def page(self, t, path, body, **params):
+    def page(self, t, path, body, asked=None, **params):
         raw = body if isinstance(body, str) else json.dumps(body)
         n = len(self.rows)
-        self.rows.append({"kind": "rest_page", "source": "kalshi_rest", "environment": "synthetic", "path": path, "params": params, "received_at_ns": T0 + t,
+        self.rows.append({"kind": "rest_page", "source": "kalshi_rest", "environment": "synthetic", "path": path, "params": params, "requested_at_ns": T0 + (t - 1 if asked is None else asked), "received_at_ns": T0 + t,
                           "ingest_seq": n, "raw_ref": f"r{n}", "raw": raw, "raw_sha256": sha256(raw)})  # fmt: skip
         return f"r{n}"
 
@@ -43,8 +43,8 @@ class Polls:
         body = [{"id": i, "series_ticker": "SYN", "fee_type": k, "fee_multiplier": m, "scheduled_ts": iso(at)} for i, k, m, at in rows]
         return self.page(t, SER, {"series_fee_change_arr": body}, show_historical="true")
 
-    def event(self, t, name="SYN-E", **override):
-        return self.page(t, "/events", {"events": [{"event_ticker": name, "series_ticker": "SYN", **override}], "cursor": ""}, series_ticker="SYN")
+    def event(self, t, name="SYN-E", asked=None, **override):
+        return self.page(t, "/events", {"events": [{"event_ticker": name, "series_ticker": "SYN", **override}], "cursor": ""}, asked, series_ticker="SYN")
 
     def event_changes(self, t, *rows, cursor="", **params):
         body = [{"id": i, "event_ticker": e, "series_ticker": "SYN", "fee_type_override": k, "fee_multiplier_override": m, "scheduled_ts": iso(at)} for i, e, k, m, at in rows]
@@ -464,12 +464,94 @@ def test_a_frame_does_not_stand_in_for_the_event_page():
     assert ask(p, H).value.status_reason == "event_page_stale"
 
 
-def test_a_push_matching_a_change_not_yet_due_may_only_announce_it():
+SETTING = {"fee_type_override": "quadratic", "fee_multiplier_override": 2}
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("early", [3 * H, 121 * S, 120 * S, S, 1, 0])
+def test_a_push_matching_a_change_not_yet_due_is_not_applied_early(early, clear):
+    """也可能只是预告。从收到到到期之间未知，到期后按排期；此前的答案不变。"""
+    p, due = Polls().quiet(H), 5 * H
+    p.event(H + 1, **(SETTING if clear else {}))
+    p.event_changes(H + 2, ("c1", "SYN-E", *((None, None) if clear else ("quadratic", 2)), due))
+    old, new = ("2", "1") if clear else ("1", "2")
+    before = [ask(p, t, decided=due - early - 1) for t in (due - early - 1, due - 1, due)]
+    fee_frame(p, due - early, **(CLEAR if clear else {}))
+    assert mults(p, due - early - 1, due - early, due - 1, due) == [old, *(["conflict"] * 2 if early else [new, old]), new]
+    assert [ask(p, t, decided=due - early - 1) for t in (due - early - 1, due - 1, due)] == before
+    if early:
+        assert [ask(p, t, decided=due - early).reason for t in (due - 1, due)] == ["conflict", None]  # 当时即知到期后的费率
+
+
+def test_an_announcement_later_withdrawn_or_contradicted_waits_for_a_page():
+    for other in (False, True):
+        p = Polls().quiet(H)
+        p.event_changes(2 * H, ("c1", "SYN-E", "quadratic", 2, 5 * H))
+        fee_frame(p, 3 * H)
+        fee_frame(p, 3 * H + S, seq=2, mult=3) if other else p.event_changes(3 * H + S)
+        assert mults(p, 5 * H) == ["conflict"]
+        p.event(6 * H)
+        assert mults(p, 6 * H) == ["1"]
+
+
+@pytest.mark.parametrize("how", ["collision", "unreadable", "unordered"])
+def test_a_scheduled_change_falling_due_does_not_end_a_stop(how):
+    """只有最近一份不可信证据之后才发起的事件页能恢复；停用过的时段此后仍为未知。"""
+    p = Polls().quiet(10 * S)
+    p.event_changes(11 * S, ("c1", "SYN-E", "quadratic", 2, 600 * S))
+    first = {"collision": {"seq": 7, "mult": 3}, "unreadable": {"mult": "x"}, "unordered": {"mult": 3, "sent": 200 * S}}[how]
+    second = {"collision": {"seq": 7, "mult": 4}, "unreadable": {"seq": 0}, "unordered": {"mult": 4, "conn": "b", "sent": 200 * S}}[how]
+    fee_frame(p, 299 * S, **first)
+    fee_frame(p, 300 * S, **second)
+    assert mults(p, 300 * S, 601 * S) == ["conflict"] * 2 and mults(p, 601 * S, event="SYN-F") == ["1"]
+    p.event(602 * S, asked=300 * S, **SETTING)  # 停用之前或同时发起的旧页
+    p.event(603 * S, asked=601 * S, **SETTING)
+    del p.rows[-1]["requested_at_ns"]
+    assert mults(p, 604 * S) == ["conflict"]
+    past = [ask(p, t, decided=604 * S) for t in (298 * S, 300 * S, 601 * S)]
+    p.event(700 * S, asked=604 * S, **SETTING)
+    assert mults(p, 699 * S, 700 * S) == ["conflict", "2"] and ask(p, 699 * S, decided=800 * S).reason == "conflict"
+    assert [ask(p, t, decided=604 * S) for t in (298 * S, 300 * S, 601 * S)] == past and [a.reason for a in past] == [None, "conflict", "conflict"]
+    v = ask(p, 298 * S, decided=800 * S).value
+    assert v.effective_to_ns - T0 == 299 * S
+    assert ask(p, 800 * S).value.effective_from_ns - T0 == 700 * S
+
+
+def test_later_bad_evidence_during_a_stop_needs_a_page_asked_after_it():
     p = Polls().quiet(H)
-    p.event_changes(2 * H, ("c1", "SYN-E", "quadratic", 2, 5 * H))
-    fee_frame(p, 2 * H + S)
-    fee_frame(p, 5 * H, seq=2)
-    assert mults(p, 2 * H, 2 * H + S, 5 * H) == ["1", "conflict", "2"]
+    a, b = fee_frame(p, 2 * H, seq=0), fee_frame(p, 2 * H + 10 * S, seq=-1)
+    p.event(2 * H + 11 * S, asked=2 * H + 5 * S)
+    got = ask(p, 2 * H + 11 * S)
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {a, b})
+    p.event(2 * H + 20 * S, asked=2 * H + 10 * S + 1)
+    assert mults(p, 2 * H + 20 * S) == ["1"]
+
+
+def test_the_time_a_page_was_asked_for_is_part_of_the_input_digest():
+    """只差事件页的请求时刻，答案便不同，摘要也须不同。"""
+    got = {}
+    for asked in (98 * S, 99 * S + S // 2, None):
+        p = Polls().quiet(50 * S)
+        p.event(100 * S, asked=asked or 0)
+        if asked is None:
+            del p.rows[-1]["requested_at_ns"]
+        fee_frame(p, 101 * S, sent=99 * S)
+        got[asked] = FeeTable(p.rows, SCHEDULE).sha256, mults(p, 101 * S)
+        for seed in range(3):
+            random.Random(seed).shuffle(p.rows)
+            assert (FeeTable(p.rows, SCHEDULE).sha256, mults(p, 101 * S)) == got[asked]
+    assert [v[1] for v in got.values()] == [["2"], ["conflict"], ["2"]] and len({v[0] for v in got.values()}) == 3
+
+
+def test_a_page_asked_for_after_it_arrived_is_set_aside_and_a_malformed_time_is_an_error():
+    p = Polls().quiet(H)
+    ref = p.event(2 * H, asked=2 * H + 1, **SETTING)
+    table = FeeTable(p.rows, SCHEDULE)
+    assert [r["raw_ref"] for r in table.rejected] == [ref] and mults(p, 2 * H) == ["1"]
+    for bad in ("1", 1.5, True):
+        p.rows[-1]["requested_at_ns"] = bad
+        with pytest.raises((TypeError, ValueError)):
+            FeeTable(p.rows, SCHEDULE)
 
 
 def test_records_may_come_as_a_stream():
