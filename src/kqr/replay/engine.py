@@ -158,6 +158,9 @@ def _visible_state(sources: Mapping[str, AsOf], environment: str, now_ns: int, s
         def trades(self, market, *, since_ns=None):
             return sources["book"].trades_as_of(market, known_ns, since_ns=since_ns)
 
+        def trade_coverage(self, market):
+            return sources["book"].trade_coverage_as_of(market, known_ns)
+
     return State()
 
 

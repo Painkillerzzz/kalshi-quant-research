@@ -82,6 +82,13 @@ def _listed(msg: object, command: int | None) -> bool:
     return whole(found) and found == command and (kind == "ok" and isinstance(body, list) or kind == "error" and isinstance(body, dict) and whole(body.get("code")))
 
 
+def closure(e: ConnectionClosed) -> tuple[str, dict]:
+    """连接中断的原因，与对方给出的说明。说明照录，不据此判断；没有关闭帧或没有说明时不写。"""
+    if e.rcvd is None:
+        return "closed_abnormal", {}
+    return f"closed_{e.rcvd.code}", {"close_text": e.rcvd.reason} if e.rcvd.reason else {}
+
+
 class Recorder:
     """网络断开时无限次重试，间隔有上限。协议层连续失败（无确认、无快照、被拒）达到上限即停采。"""
 
@@ -184,12 +191,12 @@ class Recorder:
     async def _session(self, ws) -> _EndSession | None:
         connection = str(uuid.uuid4())
         params = self._opened(connection)
-        reason, self._connected, self._connection = "cancelled", True, connection
+        reason, said, self._connected, self._connection = "cancelled", {}, True, connection
         try:
             self.relay()
             await self._pump(ws, connection, params)
         except ConnectionClosed as e:
-            reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
+            reason, said = closure(e)
             raise
         except _EndSession as e:
             reason = str(e)
@@ -200,7 +207,7 @@ class Recorder:
                 self._paused = None
                 self.store.release(connection, resumed=False)
             if not self.store.failed:
-                self._record("ws_close", connection, reason=reason)
+                self._record("ws_close", connection, reason=reason, **said)
                 self.store.flush()
 
     def _opened(self, connection: str) -> dict:

@@ -26,7 +26,7 @@ from kqr.ingest.live import _keep_awake, _until_signal
 from kqr.ingest.rest import Endpoint, ReadClient, RequestFailed, RequestRefused, Response
 from kqr.ingest.segments import SegmentStore, StoreFailed
 from kqr.ingest.writer import BackgroundStore
-from kqr.ingest.ws import NOTICE_AFTER, TRANSIENT, CaptureStopped, Courier, _emit, _NoRedirect, _notice, _quiet, _refused, deliver
+from kqr.ingest.ws import NOTICE_AFTER, TRANSIENT, CaptureStopped, Courier, _emit, _NoRedirect, _notice, _quiet, _refused, closure, deliver
 from kqr.standard.continuity import whole
 
 CHANNEL, CHANNEL_5HZ = "cfbenchmarks_value", "cfbenchmarks_value_5hz"
@@ -227,7 +227,7 @@ class IndexFeed:
         params = _subscription(self.channel)
         with self._local():
             note("ws_open", subscription=params, subscription_id=name)
-        reason, frames, longest, watch = "cancelled", 0, 0.0, None
+        reason, said, frames, longest, watch = "cancelled", {}, 0, 0.0, None
         try:
             await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": params}))
             now = asyncio.get_running_loop().time
@@ -249,7 +249,7 @@ class IndexFeed:
                 watch.blocked += self._busy - busy
                 longest = max(longest, self._busy - busy)
         except ConnectionClosed as e:
-            reason = f"closed_{e.rcvd.code if e.rcvd else 'abnormal'}"
+            reason, said = closure(e)
             raise
         except _Ended as e:
             reason = str(e)
@@ -260,7 +260,7 @@ class IndexFeed:
                     if watch and watch.behind:
                         note("ws_backlog", subscription_id=name, state="lost")
                         _notice("capture_backlog_lost", name, "积压未读完，连接已结束，未读的推送可能已丢")
-                    note("ws_close", reason=reason, frames=frames, longest_block_ms=round(longest * 1000))  # 帧数供离线核对收到与留存是否一致
+                    note("ws_close", reason=reason, **said, frames=frames, longest_block_ms=round(longest * 1000))  # 帧数供离线核对收到与留存是否一致
                     self.store.flush()
 
     def _take(self, raw: str | bytes, name: str, note: Callable) -> bool:
