@@ -304,8 +304,9 @@ class _Step:
     def envelope(self, leaf, inputs, subject, status, reason, start, finish, result: Result | None = None, watched=None, account=None) -> Envelope:
         ok = status == OK
         evidence = set(result.evidence_ids) if result and status in (OK, ABSTAINED) else set()
-        if status in (OK, ABSTAINED) and not evidence:  # 没有逐条引用时，依据就是全部有效上游与读过的内容，弃权也一样
-            evidence = {e for got in inputs.values() for r in got if r.envelope.ok for e in r.envelope.evidence_ids} | (watched.evidence if watched else set())
+        if status in (OK, ABSTAINED) and not evidence:  # 没有逐条引用时，依据就是读过的内容；有结果的还含全部有效上游
+            evidence = set(watched.evidence) if watched else set()
+            evidence |= {e for got in inputs.values() for r in got if ok and r.envelope.ok for e in r.envelope.evidence_ids}
         carried = inherited(subject, [r for got in inputs.values() for r in got], leaf.spec, result)
         kept, unproven = self.kept(leaf)
         found = {*carried["sources"], *kept, *(watched.sources if watched else ()), *((ACCOUNT,) if account is not None else ())}
