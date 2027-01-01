@@ -52,6 +52,10 @@ class GameForecast:
     exploratory: bool = False  # 首次可用的时刻只是假定，没有证据
 
     def __post_init__(self):
+        if not isinstance(self.p_void, Fraction) or self.p_void < 0:
+            raise ValueError("异常结算概率须为不小于零的分数")
+        if any(t.high + self.p_void > 1 for t in self.teams.values()):
+            raise ValueError("胜率上限与异常结算之和超过一")
         if len(self.teams) != 2 or sum(t.mid for t in self.teams.values()) + self.p_void != 1:
             raise ValueError("须恰有两队，且两队胜率与异常结算之和为一")
         if self.data_cutoff_ns > self.generated_at_ns:

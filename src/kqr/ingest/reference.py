@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from kqr.core.canonical import loads
-from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate
+from kqr.ingest.rest import Endpoint, PaginationError, ReadClient, RequestFailed, RequestRefused, paginate, retry_after_s
 from kqr.ingest.segments import SegmentStore, StoreFailed
 
 NS = 10**9
@@ -160,7 +160,7 @@ class TermsClient:
             if 300 <= r.status < 400:
                 raise RequestRefused(f"条款返回 {r.status}，不跟随重定向")
             if r.status != 200:
-                raise RequestFailed(f"条款返回 {r.status}", r.status)
+                raise RequestFailed(f"条款返回 {r.status}", r.status, retry_after_s(r.getheader("Retry-After"), self.clock() / 1e9))
             data = r.read(self.max_bytes + 1)
             if len(data) > self.max_bytes:
                 raise RequestFailed("条款超过大小上限")

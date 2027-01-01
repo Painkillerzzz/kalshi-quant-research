@@ -4,7 +4,7 @@
 须使用独立的数据目录：一个目录只允许一个写进程。
 
 公开接口按来源地址限流，同一台机器上的其他录制共用额度。所以每次实际请求都经同一个节流器：目录翻页、系列页、条款文件、赛程与失败重试合并计数。
-赛程分摊到各轮；遇 429 即停下本轮，并逐次加长间隔。
+赛程分摊到各轮；遇 429 或服务端要求等待，即停下本轮，到期之前一次请求也不发，跨轮次有效。
 
     PYTHONPATH=src python -m kqr.nba.capture --environment prod --data-dir <目录>
 """
@@ -39,13 +39,20 @@ class Stopped(Exception):
 
 
 class Throttle:
-    """每次实际发出请求之前调用。相邻至少隔 GAP_S，任意 WINDOW_S 内至多 WINDOW_MAX 次，跨轮次累计。"""
+    """每次实际发出请求之前调用。相邻至少隔 GAP_S，任意 WINDOW_S 内至多 WINDOW_MAX 次，hold 所定的时刻之前不发；都跨轮次有效。"""
 
     def __init__(self, clock=time.monotonic, sleep=time.sleep):
-        self.clock, self.sleep, self._sent = clock, sleep, deque(maxlen=WINDOW_MAX)
+        self.clock, self.sleep, self._sent, self._until = clock, sleep, deque(maxlen=WINDOW_MAX), float("-inf")
+
+    def hold(self, seconds: float) -> None:
+        """自此刻起至少等这么久。只会延后，不会提前。"""
+        self._until = max(self._until, self.clock() + seconds)
+
+    def remaining(self) -> float:
+        return max(0.0, self._until - self.clock())
 
     def __call__(self) -> None:
-        due = max(self._sent[-1] + GAP_S if self._sent else float("-inf"), self._sent[0] + WINDOW_S if len(self._sent) == WINDOW_MAX else float("-inf"))
+        due = max(self._until, self._sent[-1] + GAP_S if self._sent else float("-inf"), self._sent[0] + WINDOW_S if len(self._sent) == WINDOW_MAX else float("-inf"))
         if (wait := due - self.clock()) > 0:
             self.sleep(wait + 0.001)  # 略多等一点，免得时钟取整后不足
             if self.clock() < due:
@@ -68,16 +75,19 @@ class _Kept:
 class Capture:
     """每轮取一次市场目录页；每场赛程、系列页与条款各隔 fixtures_s 取一次。单项失败留痕后继续，被限流则本轮到此为止，写盘失败向外抛出。"""
 
-    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, fixtures_s: int = 600, batch: int | None = BATCH, throttle: Throttle | None = None):
+    def __init__(self, store: SegmentStore, client: ReadClient, terms: TermsClient, *, interval_s: int = 60, fixtures_s: int = 600, batch: int | None = BATCH, throttle: Throttle | None = None):
         if client.endpoint.environment != store.environment or (terms.loopback_port is None) != (store.environment != "synthetic"):
             raise ValueError("客户端与存储的环境不一致")
         self.throttle = client.pace = throttle or Throttle()  # 重试也经过它
+        client.sleep = self.throttle.hold  # 重试前的等待记在节流器上，由下一次发出前真正等；中途叫停就不再发
+        self.interval_s = self._backoff = interval_s
         self.store, self.client, self.terms, self.fixtures_s, self.batch = store, _Kept(client, self._save), terms, fixtures_s, batch
         self.clock, self.now_ns = self.throttle.clock, client.clock
         self._series_at = float("-inf")
         self._seen: dict[str, float] = {}  # 比赛 → 上次取得完整赛程页的时刻
         self._tried: dict[str, float] = {}  # 比赛 → 上次尝试的时刻，越早越先取，反复失败的不挤占其他场次
-        self.limited = False  # 最近一轮是否被限流
+        self.limited = False  # 最近一轮是否被限流或被要求等待
+        self.skipped = False  # 最近一轮是否因仍在等待期内而一次也没发
 
     def _save(self, r) -> None:
         self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "requested_at_ns": r.requested_at_ns, "received_at_ns": r.received_at_ns, "raw": r.text})
@@ -90,7 +100,11 @@ class Capture:
             return True
         except (RequestFailed, RequestRefused, PaginationError, PageError, ValueError) as e:
             failed.append(job)
-            self.limited = isinstance(e, RequestFailed) and e.status == 429
+            if isinstance(e, RequestFailed) and (e.status == 429 or e.retry_after_s):
+                self.limited = True
+                if e.status == 429:  # 没给等待时长的也要退避，连续被限逐轮加倍
+                    self._backoff = min(self._backoff * 2, max(MAX_PAUSE_S, self.interval_s))
+                self.throttle.hold(max(e.retry_after_s or 0.0, self._backoff if e.status == 429 else 0.0))  # 服务端要求的时长不受本地上限约束
             self.store.append({"kind": "schedule_event", "source": "nba", "job": f"nba:{job}", "event": "failed", "reason": str(e), "received_at_ns": self.now_ns()})
             return False
 
@@ -114,12 +128,22 @@ class Capture:
     def round(self) -> list[str]:
         """返回本轮失败的项目。中途被叫停时已取得的照样落盘。"""
         failed: list[str] = []
+        self.skipped = self.throttle.remaining() > 0
+        if self.skipped:
+            return failed
         try:
             self._round(failed)
+            if not self.limited:
+                self._backoff = self.interval_s
         except Stopped:
             pass
         self.store.flush()
         return failed
+
+    def pause_s(self, elapsed_s: float) -> float:
+        """到下一轮还要等多久。等待期较长时至多等一个间隔就返回，好让封段照常进行。"""
+        held = min(self.throttle.remaining(), self.interval_s)
+        return held if self.skipped else max(0.0, self.interval_s - elapsed_s, held)
 
     def _round(self, failed: list[str]) -> None:
         events, now, self.limited = set(), self.clock(), False
@@ -153,18 +177,17 @@ def main(argv=None) -> int:
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
-    compactor, failed, pause = None if a.once else Compactor(a.data_dir), [], a.interval_s
+    compactor, failed = None if a.once else Compactor(a.data_dir), []
     try:
         config = {"nba": {"interval_s": a.interval_s, "fixtures_s": a.fixtures_s}}
         with SegmentStore(a.data_dir, environment=a.environment, config=config) as store:
             if a.environment == "synthetic":  # 本机模拟不真等，用虚拟时钟
                 passed = [0.0]
-                wait = lambda s: passed.__setitem__(0, passed[0] + s)  # noqa: E731
-                throttle = Throttle(lambda: passed[0], wait)
+                throttle = Throttle(lambda: passed[0], lambda s: passed.__setitem__(0, passed[0] + s))
             else:
-                wait, throttle = stop.wait, Throttle(sleep=stop.wait)
-            client = ReadClient(Endpoint(a.environment, a.loopback_port), max_attempts=3, base_delay_s=5.0, sleep=wait)
-            capture = Capture(store, client, TermsClient(a.loopback_port), fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, throttle=throttle)
+                throttle = Throttle(sleep=stop.wait)
+            client = ReadClient(Endpoint(a.environment, a.loopback_port), max_attempts=3, base_delay_s=5.0)
+            capture = Capture(store, client, TermsClient(a.loopback_port), interval_s=a.interval_s, fixtures_s=a.fixtures_s, batch=None if a.once else BATCH, throttle=throttle)
             sealed = time.monotonic()
             while not stop.is_set():
                 began = time.monotonic()
@@ -176,8 +199,7 @@ def main(argv=None) -> int:
                     store.seal()
                     sealed = time.monotonic()
                 compactor.ensure()
-                pause = min(pause * 2, max(MAX_PAUSE_S, a.interval_s)) if capture.limited else a.interval_s
-                stop.wait(max(0.0, pause - (time.monotonic() - began)))
+                stop.wait(capture.pause_s(time.monotonic() - began))
             store.seal()
     except (RequestRefused, StoreFailed, ValueError, OSError) as e:
         print(f"采集中止：{type(e).__name__}: {e}", file=sys.stderr)

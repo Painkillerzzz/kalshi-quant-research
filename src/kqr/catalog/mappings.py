@@ -34,8 +34,9 @@ def _proposed(series: str, terms: str, rule, basis: str, *fingerprints: str) -> 
 
 APPROVALS: tuple[Approval, ...] = (
     # fmt: off
-    *_proposed("KXBTC15M", CRYPTO_TERMS, BRTI_15M, "收盘前 60 秒均值不低于开盘前 60 秒均值；现行文本",
-               "bac3b0edaf2934585678fbae0a5c461a3654a48f33d92d72015997d5b9c5adce"),
+    *_proposed("KXBTC15M", CRYPTO_TERMS, BRTI_15M, "依次为：目标价写作开盘前 60 秒均值；目标价直接写作数字，约千分之一的合约。证据见 research/rule-mapping-evidence.md",
+               "bac3b0edaf2934585678fbae0a5c461a3654a48f33d92d72015997d5b9c5adce",
+               "9b958a23d1afb9765c67c0bc418924065887406f7d690e013647c75887e86817"),
     *_proposed("KXHIGHNY", TEMPERATURE_TERMS, HIGH_NYC, "2026-09-03 市场日起的现行文本，依次为 between、greater、less",
                "80a6c81946b88fc43d2b7579cad907174aa93aafc6d9d3ede61021bb3917270e",
                "6cd97d2b8c68cb3e41a25e1504bb0a342b3c3a81c2481eba8c2b0919817ec433",

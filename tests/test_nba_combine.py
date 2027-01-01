@@ -123,8 +123,8 @@ def test_现金按分片限制():
 
 def test_过期的一侧不用_也不拿对面深度代替():
     stale = Leg("AAABBB-AAA", "yes", (), "stale")
-    only = plan([cand("AAABBB", away_legs=(stale,), home_legs=(stale,))], {}, [], CFG, **KW)
-    assert only.orders == () and only.rows[0].reason == "no_usable_book" and only.rows[0].unusable_legs == (("AAABBB-AAA", "yes", "stale"),)
+    only = plan([cand("AAABBB", away_legs=(stale,), home_legs=(Leg("AAABBB-BBB", "yes", (), "stale"),))], {}, [], CFG, **KW)
+    assert only.orders == () and only.rows[0].reason == "no_usable_book" and only.rows[0].unusable_legs == (("AAABBB-AAA", "yes", "stale"), ("AAABBB-BBB", "yes", "stale"))
     other = plan([cand("AAABBB", away_legs=(stale, Leg("AAABBB-BBB", "no", ((5000, 500),))))], {}, [], CFG, **KW)
     assert [(o.ticker, o.count_e2) for o in other.orders] == [("AAABBB-BBB", 500)]
 
@@ -178,7 +178,7 @@ def test_占用与账本的预留一致(side, limit, count, step, precision):
 @pytest.mark.parametrize("allocator", ["equal", "risk_limited"])
 def test_合法的精度与步长_各侧占用不超过现金目标与限额(precision, step, allocator):
     """第一场只有 YES 可买，第二场买对手的 NO；现金从紧到宽。"""
-    no_side = (Leg(f"{event('CCCDDD')}-DDD", "no", ((5000, 10**7),)),)
+    no_side = (Leg("CCCDDD-DDD", "no", ((5000, 10**7),)),)
     slate, seen = [cand("AAABBB"), cand("CCCDDD", away_legs=no_side)], set()
     for cash in (0, 700_000, 30_000_001, 10**12):
         p = plan(slate, {}, [], replace(CFG, allocator=allocator), cash_e6={3: cash}, step_e2=step, precision_e6=precision)
@@ -204,6 +204,84 @@ def test_精度步长现金不合法_规划入口拒绝(bad, budget):
             Execution(**{"step_e2": 100, "precision_e6": 100} | bad)
         with pytest.raises(ValueError):
             hold_e6(RATE, "yes", 5000, 100, **{"step_e2": 100, "precision_e6": 100} | bad)
+
+
+ASK = ((5000, 10**7),)
+GOOD, OTHER = cand("AAABBB"), cand("CCCDDD", "0.50")
+AWAY, HOME = GOOD.game.teams
+YES_A, YES_B, NO_A, NO_B = Leg("AAABBB-AAA", "yes", ASK), Leg("AAABBB-BBB", "yes", ASK), Leg("AAABBB-AAA", "no", ASK), Leg("AAABBB-BBB", "no", ASK)
+
+
+def sided(away, home):
+    return replace(GOOD, legs={AWAY: away, HOME: home})
+
+
+MISMATCHED = {
+    "两队的买法互换": sided((YES_B,), (YES_A,)),
+    "本队市场的_NO": sided((NO_A,), (YES_B,)),
+    "对手市场的_YES": sided((YES_A, YES_B), ()),
+    "不看好的一侧错": sided((YES_A,), (YES_A,)),
+    "不可用的腿也不能错": sided((YES_A,), (Leg("AAABBB-AAA", "yes", (), "stale"),)),
+    "别场的市场": sided((Leg("CCCDDD-CCC", "yes", ASK),), ()),
+    "同一买法重复": sided((YES_A, YES_A), ()),
+    "同一买法重复_深度不同": sided((NO_B, Leg("AAABBB-BBB", "no", ((4900, 100),))), ()),
+    "少列一队": replace(GOOD, legs={AWAY: (YES_A,)}),
+    "多列一队": replace(GOOD, legs={AWAY: (YES_A,), HOME: (), "team-CCC": ()}),
+    "球队相同_场次不同的概率": replace(GOOD, forecast=replace(GOOD.forecast, fixture_id="game-AAABBB-2")),
+    "别队的概率": replace(GOOD, forecast=replace(GOOD.forecast, teams=OTHER.forecast.teams)),
+    "两个市场相同": replace(GOOD, game=replace(GOOD.game, home_ticker="AAABBB-AAA"), legs={AWAY: (YES_A,), HOME: ()}),
+}
+
+
+@pytest.mark.parametrize("allocator", ALLOCATORS)
+@pytest.mark.parametrize("bad", MISMATCHED.values(), ids=MISMATCHED.keys())
+def test_概率球队市场方向对不上即拒绝_与分配方式和次序无关(allocator, bad):
+    for budget in (CFG.budget_e6, 0, None):
+        for slate in ([bad], [bad, OTHER], [OTHER, bad]):
+            with pytest.raises(ValueError, match="AAABBB"):
+                plan(slate, {}, [], replace(CFG, allocator=allocator, budget_e6=budget), **KW)
+
+
+@pytest.mark.parametrize("away, home, bought", [
+    ((YES_A,), (), {("AAABBB-AAA", "yes")}),
+    ((NO_B,), (), {("AAABBB-BBB", "no")}),
+    ((YES_A, NO_B), (YES_B, NO_A), {("AAABBB-AAA", "yes"), ("AAABBB-BBB", "no")}),
+    ((NO_B, YES_A), (NO_A,), {("AAABBB-AAA", "yes"), ("AAABBB-BBB", "no")}),
+    ((Leg("AAABBB-AAA", "yes", (), "stale"), NO_B), (Leg("AAABBB-BBB", "yes"),), {("AAABBB-BBB", "no")}),
+    ((Leg("AAABBB-AAA", "yes"),), (), set()),
+])  # fmt: skip
+def test_合法的买法子集照常(away, home, bought):
+    away = tuple(Leg(x.ticker, x.outcome_side, tuple((p, 300) for p, _ in x.levels), x.reason) for x in away)  # 深度小，两种买法都要用到
+    got = plan([sided(away, home)], {}, [], CFG, **KW)
+    assert {(o.ticker, o.outcome_side) for o in got.orders} == bought and all(o.team_id == AWAY and o.count_e2 == 300 for o in got.orders)
+    assert (got.rows[0].reason is None) == bool(bought)
+
+
+def test_不同场次不得共用赛程或市场():
+    twin = replace(GOOD, game=replace(GOOD.game, event_ticker=event("AAABBB", "30JAN05")))  # 另一事件代码，同一批市场：同一份深度会用两次
+    with pytest.raises(ValueError, match="同一赛程或同一市场"):
+        plan([GOOD, twin], {}, [], CFG, **KW)
+
+
+def test_持仓的球队须与场次相符():
+    for team, teams in (("team-CCC", (AWAY, HOME)), ("team-CCC", ("team-CCC", "team-DDD")), (AWAY, (AWAY, AWAY))):
+        with pytest.raises(ValueError, match="持仓球队"):
+            plan([GOOD], {}, [Holding(GOOD.game.event_ticker, team, teams, "2030-01-04", 3, 1)], CFG, **KW)
+
+
+def test_档位须由优到劣且不重复():
+    for side, levels in (("yes", ((5000, 1), (5000, 1))), ("yes", ((5100, 1), (5000, 1))), ("no", ((5000, 1), (5000, 1))), ("no", ((4900, 1), (5000, 1)))):
+        with pytest.raises(ValueError, match="由优到劣"):
+            Leg("AAABBB-AAA", side, levels)
+
+
+def test_异常概率为负或上限超过可分配概率即拒绝():
+    made = lambda a, b, void: replace(GOOD.forecast, teams={AWAY: WinProbability(*map(F, a)), HOME: WinProbability(*map(F, b))}, p_void=void)  # noqa: E731
+    half = ("0.4", "0.5", "0.6")
+    assert made(half, half, F(0)) and made(("0.4", "0.45", "0.9"), ("0.1", "0.45", "0.5"), F("0.1"))  # 零与恰好到界都合法
+    for a, b, void in ((("0.58", "0.6", "0.62"),) * 2 + (F("-0.2"),), (("0.4", "0.45", "0.91"), ("0.09", "0.45", "0.5"), F("0.1")), (half, half, 0), (half, half, 0.0)):
+        with pytest.raises(ValueError, match="异常结算"):
+            made(a, b, void)
 
 
 def explored(c):
