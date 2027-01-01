@@ -45,8 +45,30 @@ def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, u
     assert {e["result"] == "scalar" for e in gap["evidence"]} == {True, False} and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
     assert (label(made, GROWN)["training_excluded"], label(made, GROWN)["missing"]) == ("abnormal_differs", "label_inconsistent")
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
-    others = scores(made, "KMDW")
-    assert len(others) >= 100 and others == {k: v for k, v in scores(built, "KMDW").items() if k in others}
+    until = date.fromisoformat(WEEK["last_day"])
+    others = {k: v for k, v in scores(built, "KMDW").items() if date.fromisoformat(k[0].split("/")[2]) <= until}  # 起止由配置定，不看待测结果有哪些行
+    assert scores(made, "KMDW") == others and {k[0].split("/")[2] for k in others} == {str(d) for d in config.parse({**synthetic.config(), **WEEK}).days}
+
+
+@pytest.mark.parametrize("listed,settled,value,offset", [
+    ((2, 4, 6), (2, 6), "0.333333", -1), ((2, 4, 6), (2, 6), "0.333333", 0), ((2, 4, 6), (2, 6), "0.333333", 1),
+    ((6, 6, 6), (5, 6), "0.333333", -1), ((2, 4, 6), (2, 3), "0.333333", 0), ((2, 4, 6), (2, 6), "0.500000", -1),
+])  # fmt: skip
+def test_a_payout_too_fine_to_store_is_neither_rounded_nor_taken_for_unpublished(root, tmp_path, listed, settled, value, offset):
+    """后一批市场的异常支付细到万分之一美元存不下。它已公布，整个站日从收到后的下一次拟合起退出训练；等值的四位写法照常读取。"""
+    day, fine = date(2030, 3, 5), value == "0.333333"
+    s, src = grow(root, tmp_path / "catalog", listed=listed, settled=settled, gap=33 * H + offset, change=lambda i, m: {**m, **SCALAR, "settlement_value_dollars": value}, **SHORT)
+    late = [m["ticker"] for m in synthetic.markets("KNYC", GROWN, 0)][settled[0] : settled[1]]
+    found = [src.settlements.known_at(s.environment, t, s.data_until_ns - 1) for t in late]
+    assert found == [None] * len(late) if fine else {y.yes_value_e4 for y in found} == {5000}
+    made, reason = dataset.build(s, src), "label_value_finer_than_stored" if fine else "abnormal_differs"
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": reason}]
+    assert [one_fit(made, d)[0]["contradictory"] for d in (day, date(2030, 3, 6))] == [left_out if offset < 0 else [], left_out]
+    (gap,) = made["coverage"]["gaps"]["training"]
+    assert (gap["reason"], gap["samples"], len(gap["evidence"])) == (reason, 5, settled[1]) and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
+    assert [e["reason"] for e in gap["evidence"] if e["ticker"] in late] == ["value_finer_than_stored" if fine else None] * len(late)
+    row = label(made, GROWN)
+    assert row["training_excluded"] == reason and row["missing"] and row["kind"] is None and row["final_value"] is None
 
 
 # ---- 推送帧的筛选 ----

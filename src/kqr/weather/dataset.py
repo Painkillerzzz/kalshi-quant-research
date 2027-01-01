@@ -206,11 +206,13 @@ def _settled(s: Study, src: Sources, rows: list[Sample], at: int) -> dict[facts.
 
 
 def _contradiction(s: Study, src: Sources, rows: list[Sample], at: int) -> str | None:
-    """同一站日已公布的结算是否互相矛盾。看各次决策所见的全部市场，有一处矛盾，较早的子集也不可信；尚未公布的不算矛盾。"""
+    """同一站日已公布的结算是否互相矛盾或不可用。看各次决策所见的全部市场，有一处矛盾，较早的子集也不可信；尚未公布的不算矛盾。"""
     events = list(dict.fromkeys(x.event for x in rows if x.event))
     known = {t: y for t in sorted({m.ticker for e in events for m in e.markets}) if (y := src.settlements.known_at(s.environment, t, at))}
     if bad := next((y.reason for y in known.values() if y.reason), None):
         return f"label_{bad}"
+    if refused := next((r for e in events for m in e.markets if (r := src.settlements.refused_at(s.environment, m.ticker, at))), None):
+        return f"label_{refused.reason}"  # 已公布而不可用，同样不同于尚未公布
     if any(src.settlements.disputed_at(s.environment, m.ticker, at) for e in events for m in e.markets):
         return "label_conflict"  # 结果首次收到时就与另一份内容撞号，从未成为可用的结果，不同于尚未公布
     if len({y.final_value for y in known.values() if y.final_value}) > 1:
@@ -395,7 +397,7 @@ def _label(s: Study, src: Sources, p: Place, day: date, excluded: dict[str, str]
 
 
 def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
-    """截止时刻看来结算互相矛盾、不用于训练的站日，附牵涉的决策数与每个市场的证据。样本全集不受影响。"""
+    """截止时刻看来结算互相矛盾或不可用、不用于训练的站日，附牵涉的决策数与每个市场的证据。样本全集不受影响。"""
     days, at = {}, s.data_until_ns - 1
     for x in samples:
         if x.event:
@@ -410,10 +412,12 @@ def _isolated(s: Study, src: Sources, samples: list[Sample]) -> list[dict]:
 
 def _settlement(s: Study, src: Sources, ticker: str, at: int) -> dict | None:
     """一个市场届时所知的结算及证据。disputed 列出互相矛盾的各方证据。"""
-    y, d = src.settlements.known_at(s.environment, ticker, at), src.settlements.disputed_at(s.environment, ticker, at)
+    y, d, r = (find(s.environment, ticker, at) for find in (src.settlements.known_at, src.settlements.disputed_at, src.settlements.refused_at))
     row = {"ticker": ticker, "disputed": list(d.evidence_ids) if d else []}
     if y:
         return {**row, "result": y.result, "final_value": y.final_value, "reason": y.reason, "evidence": y.evidence_id, "available_at_ns": y.available_at_ns}
+    if r:
+        return {**row, "result": None, "final_value": None, "reason": r.reason, "evidence": r.evidence_id, "available_at_ns": r.available_at_ns}
     return {**row, "result": None, "final_value": None, "reason": "conflict", "evidence": d.evidence_ids[-1], "available_at_ns": d.available_at_ns} if d else None
 
 

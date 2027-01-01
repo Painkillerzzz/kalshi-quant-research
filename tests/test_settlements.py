@@ -693,3 +693,42 @@ def test_keys_equal_only_as_text_are_not_the_same_frame():
     tape.rows[-1]["raw"] = raw = json.dumps(raw)
     tape.rows[-1]["raw_sha256"] = sha256(raw)
     assert known(tape, 30) == (0, "yes", 10_000, None)
+
+
+def refused(tape, t):
+    r = SettlementTable(tape.rows).refused_at("synthetic", "SYN-E-1", T0 + t * S)
+    return r and (r.reason, r.evidence_id, (r.available_at_ns - T0) // S)
+
+
+@pytest.mark.parametrize("source", ["page", "frame"])
+def test_a_first_result_that_cannot_be_kept_is_told_apart_from_no_result(source):
+    """首次公布的支付就存不下或认不出时，known_at 仍为空；它已公布而不可用，不同于尚未公布。能用的结果或更新的空白目录页到达后解除，只自收到时起。"""
+    tape = Tape()
+    ref = tape.page(20, result="scalar", settlement_value_dollars="0.333333", expiration_value="") if source == "page" else tape.determined(20, result="scalar", value="0.333333")
+    table = SettlementTable(tape.rows)
+    assert table.history("synthetic", "SYN-E-1") == () and refused(tape, 19) is None and refused(tape, 20) == ("value_finer_than_stored", ref, 20)
+    blank, good = Tape(), Tape()
+    blank.rows, good.rows = list(tape.rows), list(tape.rows)
+    blank.page(40, **OPEN)
+    good.page(40, result="scalar", settlement_value_dollars="0.3333", expiration_value="")
+    assert refused(blank, 39) == refused(good, 39) == refused(tape, 20) and refused(blank, 40) is refused(good, 40) is None
+    assert known(blank, 40) is None and known(good, 40)[:3] == (0, "scalar", 3333)
+
+
+def test_an_older_page_neither_refuses_nor_clears():
+    """迟到的旧内容不推翻更新的说法。"""
+    tape = Tape()
+    tape.page(20, updated=18, **OPEN)
+    tape.page(30, updated=10, result="scalar", settlement_value_dollars="0.333333", expiration_value="")
+    assert refused(tape, 30) is None
+    ref = tape.page(40, updated=38, result="scalar", settlement_value_dollars="0.333333", expiration_value="")
+    tape.page(50, updated=35, **OPEN)
+    tape.page(55, updated=36)
+    assert refused(tape, 60) == ("value_finer_than_stored", ref, 40) and known(tape, 60) is None
+
+
+def test_a_result_already_known_keeps_its_own_record_when_a_later_one_is_unusable():
+    tape = Tape()
+    tape.page(20)
+    tape.page(40, result="scalar", settlement_value_dollars="0.333333", expiration_value="")
+    assert known(tape, 40)[1] == "invalid" and refused(tape, 40) is None

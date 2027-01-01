@@ -48,6 +48,15 @@ class Dispute:
     available_at_ns: int  # 看到矛盾的时刻
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """来源已公布结果，但内容认不出，或支付存不下而不肯舍入。"""
+
+    reason: str
+    evidence_id: str
+    available_at_ns: int
+
+
 class _Bad(ValueError):
     pass
 
@@ -94,6 +103,7 @@ class SettlementTable:
         self._heard: dict[tuple, set[tuple]] = {}  # 各合约已处理过的（发出时刻, 内容）
         self._disputes: dict[tuple, int] = {}  # 来源自相矛盾的合约 → 双方来源时刻的较晚者。只有更晚的目录页能解除
         self._contested: dict[tuple, list[tuple[int, Dispute | None]]] = {}  # 涉及结算的矛盾，按（得知时刻, 内容）记录，空为已解除
+        self._refused: dict[tuple, list[tuple[int, Refusal | None]]] = {}  # 没有可用结果时收到的不可用结果，按（得知时刻, 内容）记录，空为已解除
         self._paged: dict[tuple, int] = {}  # 目录页的最晚更新时刻
         self._audit: list[dict] = []
         kept = [r for r in records if r["kind"] == "ws_frame" or (r["kind"] == "rest_page" and r["path"] in ("/markets", "/historical/markets"))]
@@ -115,6 +125,11 @@ class SettlementTable:
         """到该时刻为止尚未解除、涉及结算的矛盾。known_at 在矛盾之前没有结果时仍为空，单凭它分不清未公布与不可信。"""
         _instant(time_ns, "time_ns")
         return next((d for at, d in reversed(self._contested.get((environment, ticker), ())) if at <= time_ns), None)
+
+    def refused_at(self, environment: str, ticker: str, time_ns: int) -> Refusal | None:
+        """到该时刻为止，已公布而不可用、也没有更新说法的结果。此前没有结果时 known_at 为空，单凭它分不清尚未公布与不可用；此前已有结果的，known_at 自会给出 invalid。"""
+        _instant(time_ns, "time_ns")
+        return next((r for at, r in reversed(self._refused.get((environment, ticker), ())) if at <= time_ns), None)
 
     def history(self, environment: str, ticker: str) -> tuple[Settlement, ...]:
         return tuple(self._known.get((environment, ticker), ()))
@@ -147,10 +162,12 @@ class SettlementTable:
             except _Bad as e:
                 self._note(rec, row["ticker"], str(e))
                 if live:
-                    self._stop(key, "invalid", said, rec["raw_ref"], rec["received_at_ns"])
+                    self._refuse(key, said, rec, str(e))
                 continue
             if new is None:
                 if live:
+                    if said >= self._denied.get(key, 0):
+                        self._allow(key, rec["received_at_ns"])
                     self._stop(key, "withdrawn", said, rec["raw_ref"], rec["received_at_ns"])
             elif live:
                 self._accept(key, new, _Source(said), exact=True)
@@ -204,7 +221,7 @@ class SettlementTable:
                 result, value = _result(body.get("result"), body.get("settlement_value"))
             except _Bad as e:
                 self._note(rec, ticker, str(e))
-                return self._stop(key, "invalid", said, rec["raw_ref"], now)
+                return self._refuse(key, said, rec, str(e))
             self._accept(key, Settlement(env, ticker, None, 0, result, value, None, _seconds(body.get("determination_ts")), None, rec["raw_ref"], now, "V1"), source)
         elif body.get("event_type") == "settled":
             if last is None or last.reason:
@@ -216,6 +233,16 @@ class SettlementTable:
 
     def _last(self, key: tuple) -> Settlement | None:
         return self._known[key][-1] if key in self._known else None
+
+    def _refuse(self, key: tuple, said: int, rec: dict, why: str) -> None:
+        old, now = self._last(key), rec["received_at_ns"]
+        if (old is None or old.reason) and said >= self._denied.get(key, 0):
+            self._refused.setdefault(key, []).append((now, Refusal(why, rec["raw_ref"], now)))
+        self._stop(key, "invalid", said, rec["raw_ref"], now)
+
+    def _allow(self, key: tuple, now: int) -> None:
+        if key in self._refused:
+            self._refused[key].append((now, None))
 
     def _accept(self, key: tuple, new: Settlement, source: _Source, *, exact: bool = False, restates: bool = True) -> None:
         """restates 为假时，new 只带来补充字段，其结果抄自现有内容，不能作为结果的新证据。"""
@@ -259,6 +286,7 @@ class SettlementTable:
         new = replace(new, revision=0 if old is None else old.revision + (restart or corrected), settled_at_coarse=coarse)
         if old is None or replace(new, evidence_id=old.evidence_id, available_at_ns=old.available_at_ns) != old:
             self._known.setdefault(key, []).append(new)
+            self._allow(key, new.available_at_ns)
 
     def _superseded(self, s: Settlement) -> None:
         self._audit.append({"environment": s.environment, "ticker": s.ticker, "reason": "superseded", "evidence_ref": s.evidence_id})
