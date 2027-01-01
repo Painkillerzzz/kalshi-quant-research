@@ -1,5 +1,6 @@
 """结算复算命令：从两个目录读取，只输出份数。指数与合约全部合成。"""
 
+import functools
 import importlib.util
 import json
 import random
@@ -11,6 +12,7 @@ import pytest
 from test_cfbench import keys  # noqa: F401  夹具
 from test_cfbench_history import START, Source, iso, run, span  # noqa: F401  夹具
 
+from kqr.external import cfbench_history
 from kqr.ingest import absence
 from kqr.ingest.absence import event_name
 from kqr.ingest.segments import SegmentStore
@@ -68,23 +70,42 @@ def capture(store, *pages, live=(), asked=FIRST + 90000, run="r", drop=(), **par
 
 @pytest.fixture(scope="module")
 def made():
+    """已生成的指数目录，按抓取范围与指数内容区分。只供复制，不直接交给用例。"""
     return {}
 
 
+@functools.cache
+def parsed_once(text, start_s):
+    """真实解析，同一份原文每个进程只做一次。存成元组，用例改不到。"""
+    rows, unreadable, extra = parse(text, start_s)
+    return tuple(rows), unreadable, tuple(extra.items())
+
+
+parse = cfbench_history.points
+
+
 @pytest.fixture
-def check(tmp_path, run, capsys, made, tmp_path_factory):  # noqa: F811
+def check(tmp_path, run, capsys, made, tmp_path_factory, monkeypatch):  # noqa: F811
+    def points(text, start_s):
+        rows, unreadable, extra = parsed_once(text, start_s)
+        return list(rows), unreadable, dict(extra)
+
+    monkeypatch.setattr(cfbench_history, "points", points)
+
     def go(rows, *args, hours=(0, 3), index=None, env="synthetic", before=lambda: None, first=FIRST, last=FIRST + 3600, digits=28, path="/historical/markets", since=FIRST + 86400, captures=(), evidence=None):
-        if index is None and hours in made:  # 同一份指数目录只生成一次，各用例拿副本
-            if not (tmp_path / "i").exists():
-                shutil.copytree(made[hours], tmp_path / "i")
+        made_as, here = (hours, None if index is None else tuple(index.items())), tmp_path / "i"
+        if made_as in made and (index is None or not here.exists()):  # 同一份指数目录只生成一次，各用例拿副本
+            if not here.exists():
+                shutil.copytree(made[made_as], here)
         else:
+            fresh = not here.exists()
             source = Source()
             for h in range(3):
                 start = START + h * 3600
                 source.answers[start] = {"data": {"payload": [{"time": ms, "value": v} for ms, v in (index or INDEX).items() if start * 1000 <= ms < (start + 3600) * 1000]}}
-            assert run(source, *span(*hours), "--data-dir", tmp_path / "i") == 0
-            if index is None:
-                made[hours] = shutil.copytree(tmp_path / "i", tmp_path_factory.mktemp("made") / "i")
+            assert run(source, *span(*hours), "--data-dir", here) == 0
+            if fresh:
+                made[made_as] = shutil.copytree(here, tmp_path_factory.mktemp("made") / "i")
         with SegmentStore(tmp_path / "c", environment=env) as s:
             for n, page in enumerate(rows if isinstance(rows[0], list) else [rows]):  # path 可逐页给出；第 n 页在 since 之后 n 秒收到
                 s.append({"kind": "rest_page", "source": "kalshi_rest", "path": path if isinstance(path, str) else path[n], "params": {}, "received_at_ns": (since + n) * 10**9, "raw": json.dumps({"markets": page, "cursor": ""})})
