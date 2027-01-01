@@ -1,4 +1,4 @@
-"""结算指数实测报告：python -m kqr.external.cfbench_report --data-dir <目录> [--against <5Hz 目录>] [--from <起> --to <止>]
+"""结算指数实测报告：python -m kqr.external.cfbench_report --data-dir <目录> [--against <5Hz 目录>] [--from <起> --to <止> [--lane <路>]...]
 
 只读已封段，回答：源时间是否恰在整秒、有几位小数、缺了哪些秒、延迟多大、重连后是否补发，
 以及交易所给出的整刻钟均值对应哪种窗口端点。输出只有计数、时间与延迟，不含指数数值。
@@ -89,10 +89,10 @@ def read(root: Path) -> Iterator[tuple[str, object]]:
             yield "unreadable", r
 
 
-def _one_channel(root: Path, wanted: str | None = None) -> Iterator[tuple[str, object]]:
+def _one_channel(root: Path, wanted: str | None = None, *, required: bool = False) -> Iterator[tuple[str, object]]:
     """两种频道混在一个目录时拒绝：5Hz 的值会补上标准频道缺的秒，或与它冲突，覆盖与均值的结论都不可信。
 
-    值读不出或时间不可信的推送也算。给出 wanted 时，目录须有且只有该频道的推送。
+    值读不出或时间不可信的推送也算。给出 wanted 时只许有该频道的推送，required 时还须至少有一条。
     """
     first = None
     for kind, x in read(root):
@@ -104,7 +104,7 @@ def _one_channel(root: Path, wanted: str | None = None) -> Iterator[tuple[str, o
             raise StoreFailed(f"{root} 里有两种频道的推送，须分目录录制，用 --against 对照")
         if wanted and x != wanted:
             raise StoreFailed(f"{root} 里是 {x} 的推送，此处须为 {wanted}")
-    if wanted and not first:
+    if required and not first:
         raise StoreFailed(f"{root} 里没有 {wanted} 的推送，无从对照")
 
 
@@ -132,12 +132,12 @@ class _Lane:
     """一路订阅跨连接的连续性。断口为上一个连接最后一个点到下一个连接第一个点的本机时间差。"""
 
     def __init__(self):
-        self.connections, self.closed, self.seconds, self.breaks = 0, Counter(), set(), []
+        self.connections, self.closed, self.times, self.breaks = 0, Counter(), set(), []  # times 为源时间的毫秒
         self.received, self.kept, self.counted, self.longest = 0, 0, 0, None
         self.backlogs, self.last = _Backlogs(), None  # last 为 (连接, 收到时刻)
 
     def tick(self, x: Tick) -> None:
-        self.seconds.add(x.source_ms // SECOND_MS)
+        self.times.add(x.source_ms)
         if self.last and self.last[0] != x.connection:
             self.breaks.append((x.received_at_ns - self.last[1]) // 10**6)
         self.last = x.connection, x.received_at_ns
@@ -152,7 +152,7 @@ class _Lane:
         waits = [(b["received_at_ns"] - a["received_at_ns"]) // 10**6 for a, b in self.backlogs.pairs]  # 断线或进程中断时没有读完的算未完成，不计时长
         breaks, backlogs = ([x for x in lasted if x >= 0] for lasted in (self.breaks, waits))  # 负值说明本机时钟回拨过，时长不可信
         return {
-            "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps(self.seconds)), "breaks": len(self.breaks), "break_ms": _spread(breaks),
+            "connections": self.connections, "closed": dict(sorted(self.closed.items())), "missing_seconds": sum(g["seconds"] for g in _gaps({t // SECOND_MS for t in self.times})), "breaks": len(self.breaks), "break_ms": _spread(breaks),
             "frames_received": self.received, "frames_kept": self.kept, "connections_uncounted": self.connections - self.counted, "longest_block_ms": self.longest,
             "backlogs": self.backlogs.total, "backlogs_unfinished": len(self.backlogs.open), "backlogs_unpaired": self.backlogs.unpaired, "backlog_ms": _spread(backlogs),
             "clock_set_back": len(self.breaks) - len(breaks) + len(waits) - len(backlogs),
@@ -220,24 +220,33 @@ def _storage(events: list[dict]) -> dict:
     }  # fmt: skip
 
 
-def _planned(start: int, end: int, values: dict, quarters: tuple, minutes: tuple, lanes: dict[str, _Lane]) -> dict:
-    """按计划的 [起, 止) 计数，首末推送之外的静默也算缺。窗口前一分钟的值只用来复算首个均值。"""
+def _planned(start: int, end: int, values: dict, quarters: tuple, minutes: tuple, lanes: dict[str, _Lane], expected: list[str] | None) -> dict:
+    """按计划的 [起, 止) 计数，首末推送之外的静默也算缺。窗口前一分钟的值只用来复算首个均值。
+
+    缺秒看那一秒内有没有推送，缺点看恰在整秒的那一点有没有：均值只能用后者复算，推送都偏离整秒时秒不缺而点全缺。
+    """
     first, last = start // SECOND_MS, end // SECOND_MS
-    absent = lambda seconds: _gaps({s for s in seconds if first <= s < last} | {first - 1, last})  # noqa: E731
-    total = lambda gaps: sum(g["seconds"] for g in gaps)  # noqa: E731
-    gaps = absent({t // SECOND_MS for t in values})
+
+    def absent(times) -> tuple[list[dict], dict]:
+        inside = {t for t in times if start <= t < end}
+        gaps = _gaps({t // SECOND_MS for t in inside} | {first - 1, last})
+        return gaps, {"missing_seconds": sum(g["seconds"] for g in gaps), "missing_points": last - first - sum(t % SECOND_MS == 0 for t in inside)}
+
+    gaps, missing = absent(values)
+    seen = {name: lane.times for name, lane in lanes.items()}
     averages = {}
     for name, (found, bad), step, unit, protocol in (("quarter_average", quarters, QUARTER_MS, "quarters", "close_inclusive"), ("trailing_average", minutes, MINUTE_MS, "minutes", "close_exclusive")):
         due = range(-(-start // step) * step, end, step)
         averages[name] = _windows(values, {t: x for t, x in found.items() if start <= t < end}, {t for t in bad if start <= t < end}, due, unit, protocol)
     return {
-        "from_ms": start, "to_ms": end, "seconds": last - first, "missing_seconds": total(gaps), "gaps": gaps[:MAX_GAPS],
-        "conflicts": sum(len(v) > 1 for t, v in values.items() if start <= t < end), "lanes": {name: total(absent(lane.seconds)) for name, lane in sorted(lanes.items())},
+        "from_ms": start, "to_ms": end, "seconds": last - first, **missing, "gaps": gaps[:MAX_GAPS], "off_grid": sum(start <= t < end and t % SECOND_MS != 0 for t in values),
+        "conflicts": sum(len(v) > 1 for t, v in values.items() if start <= t < end),
+        "lanes_expected": expected, "lanes": {name: absent(seen.get(name, ()))[1] for name in sorted({*seen, *(expected or ())})},
     } | averages  # fmt: skip
 
 
-def report(root: Path, against: Path | None = None, window: tuple[int, int] | None = None) -> dict:
-    """window 为计划的 [起, 止) 毫秒，只用于每秒一条的标准频道。"""
+def report(root: Path, against: Path | None = None, window: tuple[int, int] | None = None, expected: list[str] | None = None) -> dict:
+    """window 为计划的 [起, 止) 毫秒，只用于每秒一条的标准频道；expected 为计划内应有的各路。"""
     opened, last_seq, values = {}, {}, {}
     quarters, minutes = ({}, set()), ({}, set())  # 整刻钟与逐分钟的均值：(时点 → 读到的, 读不出的时点)
     averaged = set()  # 附带均值的频道有推送的时点
@@ -245,7 +254,7 @@ def report(root: Path, against: Path | None = None, window: tuple[int, int] | No
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
     n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, stray_averages=0, unusable_times=0, seq_gaps=0)
-    for kind, x in _one_channel(root, CHANNEL if against else None):
+    for kind, x in _one_channel(root, CHANNEL if against or window else None, required=against is not None):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
             lane = lane_of[x["connection_instance_id"]] = lanes.setdefault(x["subscription_id"], _Lane())
@@ -302,12 +311,10 @@ def report(root: Path, against: Path | None = None, window: tuple[int, int] | No
         "storage": _storage(storage), "damaged_segments": len(SegmentReader(root).damaged_spans()),
     }  # fmt: skip
     if window:
-        if values and not averaged:
-            raise StoreFailed("计划窗口只用于每秒一条的标准频道")
-        out["planned"] = _planned(*window, values, quarters, minutes, lanes)
+        out["planned"] = _planned(*window, values, quarters, minutes, lanes, expected)
     if against:
         fast = {}
-        for kind, x in _one_channel(against, CHANNEL_5HZ):
+        for kind, x in _one_channel(against, CHANNEL_5HZ, required=True):
             if kind == "tick":
                 fast.setdefault(x.source_ms, set()).add(Fraction(x.value))
         common = values.keys() & fast.keys()
@@ -321,9 +328,12 @@ def main(argv=None) -> int:
     p.add_argument("--against", type=Path, help="5Hz 频道的目录，核对同一时刻的值是否一致；--data-dir 须为标准频道")
     p.add_argument("--from", dest="start", metavar="UTC", help="计划开始的时刻，整秒，例如 2027-01-01T10:04:00Z；与 --to 同时给出")
     p.add_argument("--to", dest="end", metavar="UTC", help="计划结束的时刻，不含")
+    p.add_argument("--lane", action="append", help="计划内应有的一路，例如 BRTI#a，可重复；从未出现的按全缺计")
     a = p.parse_args(argv)
     if (a.start is None) != (a.end is None):
         p.error("--from 与 --to 须同时给出")
+    if a.lane and a.start is None:
+        p.error("--lane 须与 --from、--to 一起给出")
     window = None
     if a.start is not None:
         try:
@@ -334,7 +344,7 @@ def main(argv=None) -> int:
             p.error("--from 须早于 --to，且都为整秒")
         window = start // 10**6, end // 10**6
     try:
-        print(json.dumps(report(a.data_dir, a.against, window), ensure_ascii=False, indent=1))
+        print(json.dumps(report(a.data_dir, a.against, window, a.lane), ensure_ascii=False, indent=1))
     except StoreFailed as e:
         print(f"无法生成：{e}", file=sys.stderr)
         return 1

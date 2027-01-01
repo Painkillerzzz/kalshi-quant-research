@@ -830,7 +830,7 @@ def test_a_planned_window_counts_the_silence_at_both_ends(tmp_path, capsys):
     assert report_main(["--data-dir", str(root), *window(0, 901)]) == 0
     plan = json.loads(capsys.readouterr().out)["planned"]
     assert (plan["seconds"], plan["missing_seconds"], plan["gaps"], plan["conflicts"]) == (901, 898, [{"from_s": CLOSE // 1000 + 3, "seconds": 898}], 0)
-    assert plan["lanes"] == {"BRTI#a": 898}
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 898, "missing_points": 898}} and (plan["missing_points"], plan["off_grid"]) == (898, 0)
     assert plan["quarter_average"] == verdicts("quarters", "confirmed", bounds={"-60000..1": 1}, close_inclusive=1, missing=1)
     assert plan["trailing_average"] == verdicts("minutes", "confirmed", bounds={"-60000..0": 1}, close_exclusive=1, missing=15)
     early = report(root, window=(CLOSE - 90_000, CLOSE - 30_000))["planned"]
@@ -842,6 +842,41 @@ def test_a_planned_window_with_nothing_in_it_is_all_missing(tmp_path):
         pass
     plan = report(tmp_path / "d", window=(CLOSE, CLOSE + 900_000))["planned"]
     assert plan["missing_seconds"] == 900 and plan["quarter_average"]["missing"] == 1 and plan["trailing_average"]["missing"] == 15
+
+
+@pytest.mark.parametrize("bad", ["value", "time"])
+def test_a_planned_window_over_unusable_fast_pushes_is_refused(tmp_path, capsys, bad):
+    """录错了频道，不能报成标准频道全缺；标准频道自身的坏推送照常计数，缺的照算。"""
+    push = lambda channel: [(CLOSE + 50, tick(CLOSE * 10**6 if bad == "time" else CLOSE, "n/a" if bad == "value" else "7", channel=channel))]  # noqa: E731
+    fast, slow = store_of(tmp_path / "f", push(CHANNEL_5HZ)), store_of(tmp_path / "s", push(CHANNEL))
+    assert report_main(["--data-dir", str(fast), *window(0, 60)]) == 1 and capsys.readouterr().out == ""
+    assert report(fast)["ticks"] == 0
+    r = report(slow, window=(CLOSE, CLOSE + MINUTE))
+    assert r["unreadable"] + r["unusable_times"] == 1 and r["planned"]["missing_seconds"] == 60
+
+
+def test_a_planned_window_counts_points_off_the_grid(tmp_path):
+    """每秒都有推送但都偏半秒：秒数不缺，能供复算的整秒点全缺。窗口外正常，不能替窗口内遮掩。"""
+    mean = f"{sum(range(40, 100)) / 60:.8f}"
+    close = {"quarter": (RISING, 60), "trailing": (mean, 60)}
+    usual = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(100 + s), **(close if s == 0 else {}))) for s in range(-60, 0)]
+    shifted = [(CLOSE + s * 1000 + 550, tick(CLOSE + s * 1000 + 500)) for s in range(60)]
+    r = report(store_of(tmp_path / "d", usual + shifted), window=(CLOSE, CLOSE + MINUTE))
+    plan = r["planned"]
+    assert (plan["missing_seconds"], plan["missing_points"], plan["off_grid"]) == (0, 60, 60) and r["missing_seconds"] == 0
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 0, "missing_points": 60}}
+    assert plan["quarter_average"]["missing"] == plan["trailing_average"]["missing"] == 1
+
+
+def test_a_planned_lane_that_never_appeared_is_all_missing(tmp_path, capsys):
+    root = store_of(tmp_path / "d", [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000)) for s in range(60)])
+    assert report_main(["--data-dir", str(root), *window(0, 60), "--lane", "BRTI#a", "--lane", "BRTI#b"]) == 0
+    plan = json.loads(capsys.readouterr().out)["planned"]
+    assert plan["missing_seconds"] == 0 and plan["lanes_expected"] == ["BRTI#a", "BRTI#b"]
+    assert plan["lanes"] == {"BRTI#a": {"missing_seconds": 0, "missing_points": 0}, "BRTI#b": {"missing_seconds": 60, "missing_points": 60}}
+    assert report(root, window=(CLOSE, CLOSE + MINUTE))["planned"]["lanes_expected"] is None
+    with pytest.raises(SystemExit):
+        report_main(["--data-dir", str(root), "--lane", "BRTI#a"])
 
 
 def test_a_planned_window_must_make_sense(tmp_path, capsys):
