@@ -202,14 +202,14 @@ def label(e: Event, settlements: Sequence) -> Labels | core.Absent:
 def clash(e: Event, settlements: Iterable) -> bool:
     """已有结果的市场是否互相矛盾。不要求每个市场都有结果，因此能与尚未齐备区分开。
 
-    最终值只能有一种，整数最终值须恰好解释每个已知结果；没有整数最终值时，至多一个市场为 YES。含标量支付时不以最终值核对。
+    最终值只能有一种，整数最终值须恰好解释每个已知结果；没有整数最终值时，至多一个市场为 YES。正常与标量支付不得并存，全为标量支付时不以最终值核对。
     """
     rows = [s for s in settlements if s.result is not None]
     finals = {s.final_value for s in rows if s.final_value}
     if len(finals) > 1:
         return True
-    if any(s.result == "scalar" for s in rows):
-        return False
+    if "scalar" in (kinds := {s.result for s in rows}):
+        return len(kinds) > 1
     yes, whole = {s.ticker for s in rows if s.result == "yes"}, core.whole(next(iter(finals), None))
     if whole is None:
         return len(yes) > 1

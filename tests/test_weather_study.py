@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -195,8 +196,8 @@ def test_the_same_group_covers_every_bucket_of_a_station_day(built):
 GROWN = date(2030, 3, 2)
 
 
-def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m):
-    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚三十小时。change 可改动第二次公布的结算。"""
+def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m, early=lambda m: m, gap=30 * H):
+    """纽约一个站日的市场分三次列出，在 +6h、+12h 两个决策之后各补一次；结算分两次公布，第二次晚 gap。early、change 分别改动第一次与第二次公布的结算。"""
     start, _ = climate_day(STATIONS["KNYC"], GROWN)
     event = sources.event_ticker("SYNHIGHNY", GROWN)
 
@@ -213,8 +214,8 @@ def grow(root, out, listed=(2, 4, 6), settled=(2, 6), change=lambda n, m: m):
                         yield when, page(found[:n])
                 else:
                     first, last = settled
-                    yield at, page(found[:first])
-                    yield at + 30 * H, page([change(i, m) for i, m in enumerate(found[first:last])])
+                    yield at, page([early(m) for m in found[:first]])
+                    yield at + gap, page([change(i, m) for i, m in enumerate(found[first:last])])
 
     synthetic._write(out, "catalog", list(rows()))
     s = config.parse(synthetic.config())
@@ -344,6 +345,30 @@ def test_a_scalar_result_taints_the_earlier_subset_before_every_market_is_settle
     assert lessons(s, src, 2) == [(-6, 2), (6, 2)] and lessons(s, src, 3) == []
 
 
+SCALAR = {"result": "scalar", "settlement_value_dollars": "0.5000", "expiration_value": ""}
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_normal_and_scalar_results_on_one_day_are_a_contradiction(root, built, tmp_path, scalar_first, offset):
+    """六个市场从一开始就列齐，没有哪次决策只见到正常结算的市场。两批一正常一异常，按哪种次序到达都不得当作异常站日来学。"""
+    day = date(2030, 3, 5)  # 首个决策在 GROWN 起始后 66 小时，第一批结算在 33 小时
+    edits = {"early": lambda m: {**m, **SCALAR}} if scalar_first else {"change": lambda i, m: {**m, **SCALAR}}
+    made = dataset.build(*grow(root, tmp_path / "mixed", listed=(6, 6, 6), gap=33 * H + offset, **edits))
+    never = dataset.build(*grow(root, tmp_path / "never", listed=(6, 6, 6), gap=2000 * H, **edits))
+    content = lambda tables, d: {k: v for k, v in scores(tables, "KNYC").items() if f"/{d}/" in k[0]}  # noqa: E731
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "abnormal_differs"}]
+    now, later = one_fit(made, day)[0], one_fit(made, date(2030, 3, 6))[0]
+    assert now["contradictory"] == (left_out if offset < 0 else []) and later["contradictory"] == left_out
+    for d in (date(2030, 3, 4), day, date(2030, 3, 6), date(2030, 3, 9)):  # 与始终没有结算的情形相同，即毫无贡献
+        assert content(made, d) == content(never, d) and one_fit(made, d)[0]["learned_days"] == one_fit(never, d)[0]["learned_days"]
+    (gap,) = made["coverage"]["gaps"]["training"]
+    assert (gap["group_id"], gap["reason"], gap["samples"], len(gap["evidence"])) == (f"KNYC/{GROWN}", "abnormal_differs", 5, 6)
+    assert {e["result"] == "scalar" for e in gap["evidence"]} == {True, False} and all(e["evidence"] and e["available_at_ns"] for e in gap["evidence"])
+    assert (label(made, GROWN)["training_excluded"], label(made, GROWN)["missing"]) == ("abnormal_differs", "label_inconsistent")
+    assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5 and scores(made, "KMDW") == scores(built, "KMDW")
+
+
 # ---- 拟合时刻的边界 ----
 
 
@@ -386,8 +411,8 @@ def test_an_amendment_counts_only_when_received_before_the_fit(root, built, tmp_
     assert event in json.dumps(made["labels"]) and one_fit(made, day, "KMDW") == one_fit(built, day, "KMDW")
 
 
-def weather(root, out, keep=lambda at, r: True, extra=()):
-    synthetic._write(out, "weather", [x for x in (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s)))) if keep(*x)] + list(extra))
+def weather(root, out, keep=lambda at, r: True, extra=(), edit=lambda at, r: (at, r)):
+    synthetic._write(out, "weather", [edit(*x) for x in (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s)))) if keep(*x)] + list(extra))
     return rebuild_with(out, root / "catalog")
 
 
@@ -524,13 +549,27 @@ def test_the_example_matches_the_nearest_grid_points():
 @pytest.mark.parametrize(("edit", "expected"), [
     (lambda t: t, (date(2030, 1, 5), True, 41)),
     (lambda t: t.replace("YESTERDAY", "TODAY"), (date(2030, 1, 5), False, 41)),
-    (lambda t: t.replace("41", "MM"), None),
+    (lambda t: t.replace("41", "-41"), (date(2030, 1, 5), True, -41)),
+    (lambda t: t.replace("41", "41   1:51 PM  60    1932  39"), (date(2030, 1, 5), True, 41)),
+    *((lambda t, v=v: t.replace("41", v), (date(2030, 1, 5), True, None)) for v in ("MM", "41.5", "-41.5", "41/42", "٤١")),
+    (lambda t: t.replace("         41", ""), (date(2030, 1, 5), None, None)),
+    (lambda t: t + t[t.index("TEMPERATURE"):], (date(2030, 1, 5), None, None)),
     (lambda t: t + t, None),
     (lambda t: t.replace("JANUARY 5", "JANUARY 35"), None),
 ])  # fmt: skip
 def test_climate_report_maximum(edit, expected):
     text = "...THE CLIMATE SUMMARY FOR JANUARY 5 2030...\n\nTEMPERATURE (F)\n YESTERDAY\n  MAXIMUM         41\n"
     assert maximum(edit(text)) == expected
+
+
+def test_an_unreadable_report_keeps_its_source_but_gives_no_number(root, built, tmp_path):
+    def cut(at, r):
+        day = f"SUMMARY FOR MARCH {GROWN.day} 2030"
+        return at, {**r, "raw": re.sub(r"(MAXIMUM +-?\d+)", r"\1.5", r["raw"])} if day in r.get("raw", "") else r
+
+    row, before = (label(t, GROWN)["proxy"] for t in (weather(root, tmp_path / "weather", edit=cut), built))
+    assert [x["high_f"] for x in row["climate_reports"]] == [None, None] and [x["product_id"] for x in row["climate_reports"]] == [x["product_id"] for x in before["climate_reports"]]
+    assert all(x["evidence"] for x in row["climate_reports"]) and row["final_minus_report"] is None and before["final_minus_report"] is not None
 
 
 def test_a_build_before_the_cutoff_is_refused(tmp_path, root, capsys):

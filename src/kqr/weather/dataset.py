@@ -213,10 +213,10 @@ def _contradiction(s: Study, src: Sources, rows: list[Sample], at: int) -> str |
         return f"label_{bad}"
     if len({y.final_value for y in known.values() if y.final_value}) > 1:
         return "final_value_differs"
-    results = Counter(y.result for y in known.values())
-    if results["scalar"] and any(not y.day.scalar for y in _settled(s, src, rows, at).values()):
-        return "abnormal_differs"  # 有的决策所见的市场全部正常结算，另一些市场却是异常支付
-    if (not results["scalar"] and results["yes"] > 1) or any(facts.clash(e, [known[m.ticker] for m in e.markets if m.ticker in known]) for e in events):
+    results = Counter(y.result for y in known.values() if y.result)
+    if results["scalar"] and len(results) > 1:
+        return "abnormal_differs"  # 逐市场比较，不问哪次决策的市场已经齐备：正常与异常支付并存即矛盾
+    if results["yes"] > 1 or any(facts.clash(e, [known[m.ticker] for m in e.markets if m.ticker in known]) for e in events):
         return "label_inconsistent"  # 分桶互斥，至多一个 YES，且须与最终值相符
     return None
 

@@ -41,7 +41,7 @@ def render(u: dict, t: dict) -> str:
     else:
         out.append("- 气候日内尚无读数")
     out.append(f"- 已达最高的最低可能值 {seen['lowest_possible_high_f'] if seen['lowest_possible_high_f'] is not None else '无'} °F；剩余时段预报最高 {_n(t['remaining_high_f'])} °F；当前误差（读数减预报）{_n(t['current_error_f'])} °F")
-    out += [f"- 日报 {r['product_id']}（{'正式' if r['formal'] else '初步'}）签发 {_t(r['issued_at_ns'])}，收到 {_t(r['received_at_ns'])}，最高 {r['high_f']} °F" for r in t["climate_reports"]]
+    out += [f"- 日报 {r['product_id']}（{'类别认不出' if r['formal'] is None else '正式' if r['formal'] else '初步'}）签发 {_t(r['issued_at_ns'])}，收到 {_t(r['received_at_ns'])}，最高 {'认不出' if r['high_f'] is None else str(r['high_f']) + ' °F'}" for r in t["climate_reports"]]
     out += ["", "## 概率分布", ""]
     done = [p for p in t["predictions"] if p["status"] == "predicted"]
     if done:
