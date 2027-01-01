@@ -9,10 +9,10 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
-from kqr.core.canonical import digest
+from kqr.core.canonical import digest, is_sha256
 from kqr.core.strict import strict
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _intact, _joint, require_sample
+from kqr.replay.provenance import Unverified, _intact, require_sample, valid_runs
 from kqr.research.universe import Roster
 
 
@@ -23,10 +23,13 @@ class SampleRule:
 
     max_age_ns: int  # 策略查询盘口时允许的最大龄期，须与策略实际所用相同
     joint: bool  # 策略须同时持有同一事件的多个市场：一次决策里任一腿无效，该事件的各腿都不算有效
+    evidence_sha256: str  # 盘口所出的原始输入，取自同一批原始段质量报告的同名字段
 
     def __post_init__(self):
         if self.max_age_ns <= 0:
             raise ValueError("盘口的龄期上限须为正")
+        if not is_sha256(self.evidence_sha256):
+            raise ValueError("收样须登记原始输入的摘要")
 
 
 def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books_sha256: str) -> tuple[dict[str, int], dict[str, str]]:
@@ -45,9 +48,9 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
     targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None}
     if absent := sorted(targets - record["coverage"].keys()):
         raise Unverified(f"目标市场没有盘口窗口：{', '.join(absent[:5])}，共 {len(absent)} 个")  # 没有数据的市场也有空窗口，所以这是遗漏
-    runs = {m: _joint(record, {m}, total)["runs"] for m in targets}
+    runs = valid_runs(result, record, targets)
     seen = {m for m, r in runs.items() if r}
-    require_sample(result, record, seen)  # 从未有过可用盘口的不在其中：它们留在分母里，向它们发出请求则作废
+    require_sample(result, record, seen, evidence_sha256=rule.evidence_sha256)  # 从未有过可用盘口的不在其中：它们留在分母里，向它们发出请求则作废
 
     def valid(m, i: int) -> bool:
         k = bisect_right(r := runs.get(m.ticker, []), i, key=lambda x: x[0])

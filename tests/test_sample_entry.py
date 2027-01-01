@@ -7,7 +7,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from test_book import Books, store  # noqa: F401 夹具
+from test_book import EVIDENCE, Books, store  # noqa: F401 夹具
 from test_outofsample import CASH, ENV, FREE, D, Fees, Fitted, H, Listing, S, World, experiment, go, member
 from test_trading_export import RULES
 
@@ -102,7 +102,7 @@ def registry(tmp_path):
 def desk(registry, lab, names=("M",), e=None, listing=None, inputs=None, **kw):
     e = e or gated()
     registry.register(e)
-    protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": SampleRule(AGE, False)} | kw))
+    protocol = Protocol(**({"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": lambda m: m.event_ticker, "group_rule": "event/1", "settlement_tail_ns": H, "max_listing_age_ns": D, "sample": SampleRule(AGE, False, EVIDENCE)} | kw))
     return OutOfSample(registry, e.experiment_id, lab, fees=Fees(FREE), inputs=inputs or {"book": lab.books.manifest["books_sha256"]}, protocol=protocol, catalog=listing or catalog(names))
 
 
@@ -128,7 +128,7 @@ def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):  
     out = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e))
     m = out[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:valid"], m["book_coverage:missing_markets"]) == ("48", "22", "2") and rejected(e, out)
-    joint = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e, sample=SampleRule(AGE, True)))[0].metrics
+    joint = go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), e=e, sample=SampleRule(AGE, True, EVIDENCE)))[0].metrics
     assert joint["book_coverage:valid"] == "0" == joint["book_coverage"].rstrip("0").rstrip(".")
     with pytest.raises(Unverified, match="没有盘口窗口：N7"):  # 缺数据的市场也有空窗口，不给窗口即隐瞒
         go(desk(registry, Lab(books), ("M", "N"), e=e))
@@ -138,7 +138,7 @@ def test_a_market_missing_all_along_stays_in_the_denominator(registry, store):  
 def test_legs_valid_at_different_times_do_not_count_as_joint(registry, store):  # noqa: F811
     """N 自 6 时才有盘口：单独计 11 + 6 次，共同有效 6 次、两腿各计。"""
     books = store(tape(("M", "N"), at=lambda n, d: 1 if n == "M" else 6))
-    got = [go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), sample=SampleRule(AGE, j)))[0].metrics["book_coverage:valid"] for j in (False, True)]
+    got = [go(desk(registry, Lab(books, ("M", "N")), ("M", "N"), sample=SampleRule(AGE, j, EVIDENCE)))[0].metrics["book_coverage:valid"] for j in (False, True)]
     assert got == ["34", "24"]
 
 
@@ -149,7 +149,7 @@ def test_a_stale_leg_is_not_valid(registry, store):  # noqa: F811
         if setup.role != NO_TRADE:
             parts["strategy"].age = 2 * H
     e = gated()
-    out = go(desk(registry, Lab(store(tape()), change=change), e=e, sample=SampleRule(2 * H, False)))
+    out = go(desk(registry, Lab(store(tape()), change=change), e=e, sample=SampleRule(2 * H, False, EVIDENCE)))
     assert (out[0].metrics["book_coverage:total"], out[0].metrics["book_coverage:valid"]) == ("24", "4") and rejected(e, out)
 
 
@@ -157,7 +157,7 @@ def test_a_stale_leg_is_not_valid(registry, store):  # noqa: F811
 def test_a_market_without_a_usable_definition_counts_against_the_sample(registry, store, joint, valid):  # noqa: F811
     books = store(tape(("M", "N")))
     listing = catalog(("M", "N"), lambda n, d: "needs_mapping" if n == "N" else None)
-    m = go(desk(registry, Lab(books, ("M", "N")), listing=listing, sample=SampleRule(AGE, joint)))[0].metrics
+    m = go(desk(registry, Lab(books, ("M", "N")), listing=listing, sample=SampleRule(AGE, joint, EVIDENCE)))[0].metrics
     assert (m["book_coverage:total"], m["book_coverage:unusable"], m["book_coverage:valid"]) == ("48", "24", valid)
 
 
@@ -198,6 +198,13 @@ def test_a_catalog_without_open_markets_gives_no_sample(registry, store):  # noq
         go(desk(registry, Lab(store(tape())), listing=Listing()))
 
 
+def test_books_built_from_other_raw_records_are_refused(registry, store):  # noqa: F811
+    with pytest.raises(Unverified, match="输入证据"):
+        go(desk(registry, Lab(store(tape())), sample=SampleRule(AGE, False, "0" * 64)))
+    with pytest.raises(ValueError, match="原始输入"):
+        SampleRule(AGE, False, "e")
+
+
 def test_another_set_of_books_is_refused(registry, store):  # noqa: F811
     """登记一份标准层，回放用另一份。"""
     a, b = store(tape()), store(tape(at=lambda n, d: 3))
@@ -225,8 +232,8 @@ def test_the_rule_threshold_catalog_and_books_are_registered_together(registry, 
 
 def test_the_rule_is_part_of_the_protocol():
     base = {"opening_cash_e6": CASH, "max_quote_age_ns": D, "group_of": None, "group_rule": "x"}
-    rules = None, SampleRule(AGE, False), SampleRule(AGE, True), SampleRule(AGE + 1, False)
-    assert len({Protocol(**base, sample=r).digest for r in rules}) == 4
+    rules = None, SampleRule(AGE, False, "0" * 64), SampleRule(AGE, False, EVIDENCE), SampleRule(AGE, True, EVIDENCE), SampleRule(AGE + 1, False, EVIDENCE)
+    assert len({Protocol(**base, sample=r).digest for r in rules}) == 5
     for bad in (0, -1, 1.5, True):
         with pytest.raises((ValueError, TypeError)):
-            SampleRule(bad, False)
+            SampleRule(bad, False, EVIDENCE)
