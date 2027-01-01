@@ -12,14 +12,13 @@ compare 写出逐样本预测 predictions.parquet、概率报告 report.json 与
 
 import argparse
 import json
-import shutil
 import sys
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 from kqr.data.report import coverage
-from kqr.data.store import Dataset, publish, write
+from kqr.data.store import Dataset, discard, publish, write
 from kqr.data.vault import write_labels
 from kqr.data.view import build
 from kqr.samples.btc15m import develop, synthetic
@@ -74,8 +73,8 @@ def make(out: Path, *, jobs: int = 1, **params) -> dict:
         (tmp / "coverage.json").write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         (tmp / WORLD).write_text(json.dumps(params) + "\n", encoding="utf-8")
         publish(tmp, out)
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException as e:
+        discard(tmp, e)
         raise
     return {k: report[k] for k in ("snapshot_id", "samples", "selected", "excluded", "groups", "utc_days")}
 

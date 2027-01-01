@@ -1,7 +1,10 @@
 """写盘前的留存许可：数据集、标签与预测三处写入同一规则，任一来源不准许就不留文件。只用合成数据，以改写环境名代表真实环境。"""
 
+import os
+import shutil
 from dataclasses import replace
 
+import pyarrow.parquet as pq
 import pytest
 
 from kqr.data import store
@@ -9,7 +12,7 @@ from kqr.data.__main__ import main
 from kqr.data.manifest import Coverage, License, Source, read_registry
 from kqr.data.store import Dataset, write, write_predictions
 from kqr.data.synthetic import manifest, world
-from kqr.data.vault import write_labels
+from kqr.data.vault import Vault, write_labels
 from kqr.data.view import build
 
 DOMAIN, ENV = "weather_high", "prod"
@@ -22,7 +25,7 @@ REFUSED = [License(local_use="allowed", basis="测试"), License(store="allowed"
 
 def real(sources=None):
     """同一份内容，环境改为非合成。"""
-    m = replace(manifest(W, DOMAIN), environment=ENV)
+    m = replace(manifest(W, DOMAIN), environment=ENV, universe_sources=("calendar", "contract"))
     m = m if sources is None else replace(m, sources=sources)
     rows = tuple(replace(r, sample=replace(r.sample, environment=ENV)) for r in W.universe)
     made = (replace(s, sample=replace(s.sample, environment=ENV)) for s in build(W.universe, W.open, m.snapshot_id))
@@ -61,19 +64,6 @@ def test_permission_to_keep_is_enough_to_write_but_not_to_train(tmp_path):
     assert len(list(Dataset(tmp_path / "d", licenses=registry).slices())) == len(made)
     with pytest.raises(PermissionError, match="training"):
         next(Dataset(tmp_path / "d", use="training", licenses=registry).slices())
-
-
-def test_a_source_listed_but_used_by_no_column_counts_and_so_does_one_used_but_not_listed(tmp_path):
-    """样本全集也出自各来源，所以清单列出的都要核对；清单漏列的由各列与条款的声明补上。"""
-    listed = manifest(W, DOMAIN).sources
-    m, features, rows, made = real((*listed, Source("roster", KEEP, Coverage())))
-    with pytest.raises(PermissionError, match="roster"):
-        write(tmp_path / "d", m, features, rows, made, licenses=registry)
-    for gone in ("forecast", "contract"):
-        m = real(tuple(s for s in listed if s.name != gone))[0]
-        with pytest.raises(PermissionError, match=gone):
-            write(tmp_path / "d", m, features, rows, made, licenses=lambda: changed(registry(), gone, None))  # noqa: B023
-    assert nothing(tmp_path)
 
 
 def test_outside_synthetic_data_a_current_registry_is_required(tmp_path):
@@ -241,3 +231,231 @@ def test_the_report_command_refuses_a_registry_that_says_two_things(tmp_path):
     f.write_text('{"contract": {"local_use": "denied"}, "contract": {"local_use": "allowed", "basis": "x"}}')
     with pytest.raises(ValueError, match="重复"):
         main(["report", str(tmp_path / "d"), "--licenses", str(f)])
+
+
+# ---- 拒绝或出错之后的清理 ----
+
+
+def sizes(folder):
+    return {f: f.stat().st_size for f in folder.rglob("*") if f.is_file()}
+
+
+@pytest.fixture
+def halfway(tmp_path, monkeypatch):
+    """写到第四个切片时撤回，此时各表都有没写下的行。返回 (写出, 撤回时各文件的大小, 撤回时积着的行数)。"""
+    monkeypatch.setattr("kqr.data.store.BATCH", 4)
+    m, features, rows, made = real()
+    now, seen, held = registry(), {}, []
+    parts, plain = [], store._Parts.__init__
+    monkeypatch.setattr(store._Parts, "__init__", lambda self, *a: (plain(self, *a), parts.append(self))[0])
+    days = sorted({r.sample.decision_time_ns for r in rows})
+    span = next(n for n in range(3600 * 10**9, 40 * 86400 * 10**9, 3600 * 10**9) if len({t // n for t in days[:4]}) > 1 and days[2] // n == days[3] // n and len([t for t in days[:4] if t // n == days[3] // n]) < 4)
+
+    def current():
+        if len(held) == 0 and parts and sum(len(p._rows) for p in parts) and taken[-1] == 4:
+            held.append([len(p._rows) for p in parts])
+            seen.update(sizes(tmp_path))
+            now.pop("forecast")
+        return now
+
+    taken = [0]
+
+    def slices():
+        for s in made:
+            taken[0] += 1
+            yield s
+
+    return (lambda: write(tmp_path / "d", m, features, rows, slices(), licenses=current, partition_ns=span)), seen, held
+
+
+def test_nothing_is_added_once_a_write_is_refused(tmp_path, monkeypatch, halfway):
+    """撤回时还积着没写下的行：直接丢弃，不补写到暂存文件，连表尾也不写；然后删净。"""
+    go, seen, held = halfway
+    real_rmtree, found = shutil.rmtree, []
+    monkeypatch.setattr(shutil, "rmtree", lambda p, *a, **kw: (found.append(sizes(tmp_path)), real_rmtree(p, *a, **kw))[1])
+    with pytest.raises(PermissionError, match="forecast"):
+        go()
+    assert held and all(held[0]) and len(seen) > 2 and found == [seen] and nothing(tmp_path)
+
+
+@pytest.mark.parametrize("broken", ["close", "write_table"])
+def test_a_writer_that_cannot_be_closed_neither_hides_the_refusal_nor_stops_the_cleaning(tmp_path, monkeypatch, halfway, broken):
+    def fail(self, *a, **kw):
+        raise OSError("磁盘已满")
+
+    go, _, held = halfway
+    real_registry = store.keeping
+
+    def keeping(*a):
+        check = real_registry(*a)
+
+        def then():
+            try:
+                check()
+            except PermissionError:
+                monkeypatch.setattr(pq.ParquetWriter, broken, fail)
+                raise
+
+        return then
+
+    monkeypatch.setattr(store, "keeping", keeping)
+    with pytest.raises(PermissionError, match="forecast"):
+        go()
+    assert held and nothing(tmp_path)
+
+
+@pytest.mark.parametrize("when", ["write_table", "close"])
+def test_a_disk_error_while_writing_is_reported_as_itself(tmp_path, monkeypatch, when):
+    monkeypatch.setattr("kqr.data.store.BATCH", 2)
+    m, features, rows, made = real()
+    plain, count = getattr(pq.ParquetWriter, when), []
+
+    def fail(self, *a, **kw):
+        count.append(1)
+        if len(count) > 1:
+            raise OSError(f"第 {len(count)} 次出错")
+        return plain(self, *a, **kw)
+
+    monkeypatch.setattr(pq.ParquetWriter, when, fail)
+    with pytest.raises(OSError, match="第 2 次出错"):
+        write(tmp_path / "d", m, features, rows, made, licenses=registry)
+    assert nothing(tmp_path)
+
+
+def stuck(monkeypatch, name):
+    """名为 name 的文件删不掉。"""
+    plain = os.unlink
+
+    def unlink(path, *a, **kw):
+        if os.path.basename(path) == name:
+            raise OSError("删不掉")
+        return plain(path, *a, **kw)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+
+
+def test_what_cannot_be_deleted_is_named_and_the_rest_is_deleted(tmp_path, monkeypatch, caplog):
+    """清理本身失败：首因不变，残留的路径写在异常与日志里；别处已写成的同一目录不受影响。"""
+    m, features, rows, made = real()
+    now = registry()
+
+    def slices():
+        yield from made
+        write(tmp_path / "d", m, features, rows, iter(made), licenses=registry)
+        now.pop("forecast")
+        (next(tmp_path.glob(".d.*.tmp")) / "stuck").write_text("x")
+        stuck(monkeypatch, "stuck")
+
+    with pytest.raises(PermissionError, match="forecast") as e:
+        write(tmp_path / "d", m, features, rows, slices(), licenses=lambda: now)
+    monkeypatch.undo()
+    (left,) = [p for p in tmp_path.iterdir() if p.name != "d"]
+    assert [p.name for p in left.rglob("*")] == ["stuck"]
+    assert any(str(left) in n and "删不掉" in n for n in e.value.__notes__) and str(left) in caplog.text
+    assert len(list(Dataset(tmp_path / "d", licenses=registry).slices())) == len(made)
+
+
+@pytest.mark.parametrize("kind", ["labels", "predictions"])
+def test_leftovers_of_labels_and_predictions_are_named_too(tmp_path, monkeypatch, caplog, kind):
+    m, features, rows, made = real()
+    write(tmp_path / "d", m, features, rows, made, licenses=registry)
+    (tmp_path / "out").mkdir()
+    calls = []
+
+    def now():
+        calls.append(1)
+        if len(calls) < (2 if kind == "labels" else 3):
+            return registry()
+        for f in (tmp_path / "out").rglob("*.parquet*"):
+            stuck(monkeypatch, f.name)
+        return {}
+
+    with pytest.raises(PermissionError) as e:
+        if kind == "labels":
+            write_labels(tmp_path / "out/l", LABELS, sources=("settlement",), licenses=lambda: registry("settlement") if now() else {})
+        else:
+            write_predictions(tmp_path / "out/p.parquet", Dataset(tmp_path / "d", licenses=now), [])
+    monkeypatch.undo()
+    assert list((tmp_path / "out").iterdir()) and any("删不掉" in n for n in e.value.__notes__) and str(tmp_path / "out") in caplog.text
+
+
+# ---- 撤回之后各用途的边界 ----
+
+
+@pytest.mark.parametrize("gone, readable", [("store", {"local_use", "training"}), ("local_use", {"training"}), ("training", {"local_use"})])
+def test_what_each_withdrawal_stops(tmp_path, gone, readable):
+    """只撤一种用途：写出看本地使用与留存，读取只看打开时所写的用途。重新打开与已打开的结果相同。全集与标签不核对，已写的文件也不会被删。"""
+    full = License(store="allowed", local_use="allowed", training="allowed", basis="测试")
+    now = dict.fromkeys(registry(), full)
+    m, features, rows, made = real()
+    write(tmp_path / "d", m, features, rows, made, licenses=lambda: now)
+    write_labels(tmp_path / "l", LABELS, sources=("contract",), licenses=lambda: now)
+    vault, files = Vault(tmp_path / "l", rows), sizes(tmp_path)
+    opened = {u: Dataset(tmp_path / "d", use=u, licenses=lambda: now) for u in ("local_use", "training")}
+    held = next(opened["local_use"].slices())
+    now.update(dict.fromkeys(now, replace(full, **{gone: "denied"})))
+    for use, d in opened.items():
+        for x in (d, Dataset(tmp_path / "d", use=use, licenses=lambda: now)):
+            for read in (x.slices, lambda x=x: x.batches(4)):
+                if use in readable:
+                    assert list(read())
+                else:
+                    with pytest.raises(PermissionError, match=use):
+                        next(read())
+            assert len(list(x.universe())) == len(rows)
+    assert held.values and vault.labels([rows[0].sample.sample_id], 10**19) and sizes(tmp_path) == files
+    writes = [lambda: write(tmp_path / "e", m, features, rows, made, licenses=lambda: now), lambda: write_labels(tmp_path / "k", LABELS, sources=("contract",), licenses=lambda: now), lambda: write_predictions(tmp_path / "p.parquet", opened["training"], [])]
+    for w in writes:
+        if gone == "training" and w is not writes[2]:
+            assert w()
+        else:
+            with pytest.raises(PermissionError):
+                w()
+
+
+# ---- 样本全集的来源 ----
+
+
+def only_universe(expected="schedule", *, used=(), listed=True, **coverage):
+    """零入选：没有一列、没有条款用到 schedule，只有全集可能用到它。"""
+    m, features, rows, _ = real()
+    rows = [replace(r, excluded="closed", excluded_known_at_ns=r.sample.decision_time_ns, expected_sources=(*r.expected_sources, expected)) for r in rows]
+    extra = (Source(expected, License(), Coverage(**coverage)),) if listed else ()
+    return replace(m, sources=(*m.sources, *extra), universe_sources=(*m.universe_sources, *used)), features, rows, []
+
+
+def test_a_source_only_the_universe_came_from_needs_permission(tmp_path):
+    """赛程之类只用来列样本的来源，写明用过就须有许可，即使清单称它没有采到。"""
+    for coverage in ({}, {"collected": True}, {"collected": False}):
+        with pytest.raises(PermissionError, match="schedule"):
+            write(tmp_path / "d", *only_universe(used=("schedule",), **coverage), licenses=registry)
+    assert nothing(tmp_path)
+    made = write(tmp_path / "d", *only_universe(used=("schedule",)), licenses=lambda: registry() | {"schedule": KEEP})
+    assert made["slices"] == 0 < made["samples"]
+    with pytest.raises(PermissionError, match="schedule"):
+        write_predictions(tmp_path / "p.parquet", Dataset(tmp_path / "d", licenses=registry), [])
+
+
+def test_a_source_expected_but_never_received_needs_none(tmp_path):
+    """只是预期、清单写明没有采到、也没有用过的，不要求许可；没写明没有采到的按用过处理。"""
+    assert write(tmp_path / "d", *only_universe(collected=False), licenses=registry)["samples"]
+    assert write_predictions(tmp_path / "p.parquet", Dataset(tmp_path / "d", licenses=registry), []) == 0
+    for coverage in ({}, {"collected": True}, {"collected": False, "records": 3}):
+        with pytest.raises(PermissionError, match="schedule"):
+            write(tmp_path / "e", *only_universe(**coverage), licenses=registry)
+
+
+def test_a_source_the_manifest_leaves_out_is_refused_whoever_mentions_it(tmp_path):
+    """全集的预期来源、全集自报的来源、各列与条款所用的来源，有一个清单没有列出，就说不清用过没有。"""
+    allowed = lambda: registry() | {"schedule": KEEP}  # noqa: E731
+    for args in (only_universe(listed=False), only_universe(used=("schedule",), listed=False)):
+        with pytest.raises(ValueError, match="没有列出.*schedule"):
+            write(tmp_path / "d", *args, licenses=allowed)
+    for gone in ("forecast", "contract"):
+        m, features, rows, made = real(tuple(s for s in manifest(W, DOMAIN).sources if s.name != gone))
+        with pytest.raises(ValueError, match=f"没有列出.*{gone}"):
+            write(tmp_path / "d", m, features, rows, made, licenses=registry)
+    m, features, rows, made = real()
+    with pytest.raises(ValueError, match="universe_sources"):
+        write(tmp_path / "d", replace(m, universe_sources=()), features, rows, made, licenses=registry)
+    assert nothing(tmp_path)

@@ -106,6 +106,11 @@ class Coverage:
             raise ValueError("最晚时刻早于最早时刻")
 
     @property
+    def absent(self) -> bool:
+        """写明一条也没有采到。没有说明的不算。"""
+        return self.collected is False and not self.records
+
+    @property
     def missing(self) -> int | None:
         return None if self.expected is None or self.records is None else max(0, self.expected - self.records)
 
@@ -144,6 +149,7 @@ class Manifest:
     config: Mapping[str, str] = field(default_factory=dict)
     split: str | None = None  # 切分登记的摘要
     terms_sources: tuple[str, ...] = ("contract",)  # 合约条款的来源，读取时与各列的来源一样核对许可
+    universe_sources: tuple[str, ...] = ()  # 样本全集实际由哪些来源得出：入选与放弃、分组、市场名单都算。写出非合成数据时必填
 
     def __post_init__(self):
         object.__setattr__(self, "versions", MappingProxyType(dict(self.versions)))
@@ -162,6 +168,19 @@ class Manifest:
             "environment": self.environment, "commit": self.commit, "range": [self.start_ns, self.end_ns], "inputs": [list(x) for x in sorted(self.inputs)],
             "cutoff": self.cutoff_ns, "versions": dict(self.versions), "features": self.feature_version, "seed": self.seed, "config": dict(self.config), "split": self.split,
         })  # fmt: skip
+
+    def storing(self, used: Iterable[str]) -> set[str]:
+        """写出时须准许的来源：各列、条款与全集用到的，加上清单列出而没有写明未采到的。used 为各列所用。"""
+        return {*used, *self.terms_sources, *self.universe_sources, *(s.name for s in self.sources if not s.coverage.absent)}
+
+    def accounted(self, used: Iterable[str], expected: Iterable[str]) -> None:
+        """非合成数据的来源须交代清楚：全集写明出自哪些来源，凡有一处提到的来源清单都列出。expected 为各样本的预期来源。"""
+        if self.environment == "synthetic":
+            return
+        if not self.universe_sources:
+            raise ValueError("非合成数据须在清单的 universe_sources 写明样本全集出自哪些来源")
+        if lost := {*used, *expected, *self.terms_sources, *self.universe_sources} - {s.name for s in self.sources}:
+            raise ValueError(f"清单没有列出这些来源，说不清是否用过: {sorted(lost)}")
 
     def source(self, name: str) -> Source:
         return next(s for s in self.sources if s.name == name)

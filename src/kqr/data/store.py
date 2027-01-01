@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
+from contextlib import suppress
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -35,11 +37,14 @@ from kqr.data.types import Axis, FeatureSet, FeatureSpec, PredictionRow, Sample,
 from kqr.data.view import in_order
 from kqr.models.interface import MarketTerms, PredictionRequest
 
-SCHEMA = "dataset/1"
+SCHEMA = "dataset/2"
 DAY_NS = 86_400 * 10**9
 BATCH = 256
 ARROW = {"fixed": pa.int64(), "float": pa.float64(), "category": pa.string(), "bool": pa.bool_()}
 I, T = pa.int64(), pa.string()
+
+
+log = logging.getLogger("kqr.data")
 
 
 class DatasetInvalid(RuntimeError):
@@ -126,7 +131,7 @@ class _Parts:
 
     def __init__(self, root: Path, name: str, schema: pa.Schema, span_ns: int):
         self.root, self.name, self.schema, self.span = root, name, schema, span_ns
-        self._at, self._writer, self._rows = None, None, []
+        self._at, self._file, self._writer, self._rows = None, None, None, []
 
     def add(self, r: dict) -> None:
         part = r["#decision_time_ns"] // self.span
@@ -134,7 +139,8 @@ class _Parts:
             self.close()
             path = self.root / self.name / f"from={part * self.span:020d}" / "part-0.parquet"
             path.parent.mkdir(parents=True)
-            self._at, self._writer = part, pq.ParquetWriter(path, self.schema, compression="zstd")
+            self._at, self._file = part, pa.OSFile(str(path), "wb")
+            self._writer = pq.ParquetWriter(self._file, self.schema, compression="zstd")
         self._rows.append(r)
         if len(self._rows) == BATCH:
             self._flush()
@@ -148,17 +154,42 @@ class _Parts:
         if self._writer:
             self._flush()
             self._writer.close()
-            self._writer = None
+            self._file.close()
+            self._file = self._writer = None
+
+    def abandon(self) -> None:
+        """放弃写出：没写下的行丢弃，先关文件再关写入器，因此连表尾也写不进去。关闭时的错误不再重要，文件随后删除。"""
+        self._rows.clear()
+        for x in (self._file, self._writer, self._writer):  # 写入器第一次关闭必因文件已关而失败，第二次才释放
+            with suppress(Exception):
+                x and x.close()
+        self._file = self._writer = None
+
+
+def discard(tmp: Path, cause: BaseException) -> None:
+    """删除没有写成的暂存文件或目录，一处删不掉不妨碍其余。残留写进 cause 的附注与日志，cause 仍是首因。"""
+    errors = []
+    if tmp.is_dir():
+        shutil.rmtree(tmp, onexc=lambda _, path, e: errors.append(f"{path}: {e}"))
+    else:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as e:
+            errors.append(f"{tmp}: {e}")
+    if errors:
+        note = f"暂存没有删净，须人工删除 {tmp}：{'；'.join(errors)}"
+        cause.add_note(note)
+        log.error(note)
 
 
 def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterable[UniverseRow], slices: Iterable[Slice], *, partition_ns: int = DAY_NS, licenses: Registry | None = None) -> dict:
     """写出一份数据集。切片须恰为全集中入选的样本，次序相同。返回清单。
 
-    licenses 为取得现行许可登记的函数，非合成数据必给。清单所列以及条款与各列所用的来源，须全部准许本地使用与留存；
+    licenses 为取得现行许可登记的函数，非合成数据必给。条款、各列与样本全集所用的来源，以及清单列出而没有写明未采到的，须全部准许本地使用与留存；
     取切片之前、写的途中与改名到位之前各核对一次，任何一次不符都不留下内容。
     """
     root = Path(root)
-    permit = keeping([manifest.environment], [*(s.name for s in manifest.sources), *manifest.terms_sources, *features.sources], licenses)
+    permit = keeping([manifest.environment], manifest.storing(features.sources), licenses)
     permit()
     if root.exists():
         raise FileExistsError(f"{root} 已存在，不覆盖")
@@ -167,6 +198,7 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
     rows, snapshot, tmp = in_order(universe), manifest.snapshot_id, root.with_name(f".{root.name}.{uuid4().hex}.tmp")
     if any(r.sample.environment != manifest.environment for r in rows):
         raise ValueError("样本与清单的环境不符")
+    manifest.accounted(features.sources, {s for r in rows for s in r.expected_sources})
     main = _Parts(tmp, "features", _feature_schema(features), partition_ns)
     others = [_Parts(tmp, _folder(q), _sequence_schema(q), partition_ns) for q in features.sequences]
     content, wanted = ListDigest(), (r for r in rows if r.selected)
@@ -189,7 +221,7 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
         for p in (main, *others):
             p.close()
         body = {
-            "schema": SCHEMA, "snapshot_id": snapshot, "manifest": manifest_row(manifest), "features": asdict(features), "partition_ns": partition_ns,
+            "schema": SCHEMA, "snapshot_id": snapshot, "manifest": manifest_row(manifest), "features": asdict(features), "partition_ns": partition_ns, "storing_sources": sorted(manifest.storing(features.sources)),
             "samples": len(rows), "slices": content.count, "universe_sha256": text_sha256([asdict(r) for r in rows]), "content_sha256": content.hexdigest(),
             "files": {str(f.relative_to(tmp)): _sha(f) for f in sorted(tmp.rglob("*.parquet"))},
         }  # fmt: skip
@@ -197,10 +229,10 @@ def write(root: Path, manifest: Manifest, features: FeatureSet, universe: Iterab
         _save(tmp / "manifest.json", body | {"dataset_sha256": text_sha256(body)})
         permit()
         publish(tmp, root)
-    except BaseException:
+    except BaseException as e:
         for p in (main, *others):
-            p.close()
-        shutil.rmtree(tmp, ignore_errors=True)
+            p.abandon()
+        discard(tmp, e)
         raise
     return json.loads((root / "manifest.json").read_text(encoding="utf-8"))
 
@@ -295,9 +327,8 @@ class Dataset:
             raise PermissionError(f"来源不准许用于 {self.use}: {refused}")
 
     def keeping(self) -> Callable[[], None]:
-        """写出派生内容时的许可核对，范围是这份数据集的全部来源。"""
-        m = self.manifest["manifest"]
-        return keeping([m["environment"]], [*(s["name"] for s in m["sources"]), *m["terms_sources"], *self.features.sources], self._licenses)
+        """写出派生内容时的许可核对，来源与写出这份数据集时相同。"""
+        return keeping([self.manifest["manifest"]["environment"]], self.manifest["storing_sources"], self._licenses)
 
     def allowed(self) -> frozenset[str]:
         """本次用途此刻可读的特征与序列名。切片都带合约条款，条款不准许时一列也不可读。"""
@@ -418,8 +449,10 @@ def write_rows(path: Path, cls, rows: Iterable, key, permit: Callable[[], None] 
         _sha(tmp)
         permit()
         os.link(tmp, path)  # 已存在即失败，不覆盖
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException as e:
+        discard(tmp, e)
+        raise
+    tmp.unlink()
     return len(seen)
 
 

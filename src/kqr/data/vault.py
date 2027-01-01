@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
 
 from kqr.data.hindsight import LabelRow, TargetRow, history, known_by
 from kqr.data.manifest import Registry, keeping
-from kqr.data.store import publish, read_rows, write_rows
+from kqr.data.store import discard, publish, read_rows, write_rows
 from kqr.data.types import UniverseRow
 from kqr.models.interface import Label
 
@@ -49,8 +48,8 @@ def write_labels(root: Path, labels: Iterable[LabelRow], targets: Iterable[Targe
         out = {"labels": write_rows(tmp / "labels.parquet", LabelRow, labels, lambda r: r.key), "targets": write_rows(tmp / "targets.parquet", TargetRow, targets, lambda r: r.key)}
         permit()
         publish(tmp, root)
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException as e:
+        discard(tmp, e)
         raise
     return out
 
