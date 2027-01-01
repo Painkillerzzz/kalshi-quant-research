@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -34,7 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PART_SECONDS = 40
 LIMIT_SECONDS = 690  # 须小于工作流中测试步骤的 12 分钟
 DUMP_SECONDS = 5  # 等它打出停在哪一行，以及强杀后等它退出
-RUNNING: list[subprocess.Popen] = []  # 每份自成进程组，终端的 Ctrl-C 传不到，须由本进程停掉
+POLL_SECONDS = 0.5  # 隔多久看一次有没有中断
+CANCEL = threading.Event()  # 每份自成进程组，终端的 Ctrl-C 传不到：主线程只置位，由各份自己的线程停掉
 WHOLE = {"test_btc15m_desk.py", "test_btc15m_develop.py"}  # 耗时大半在模块级夹具，分份会各建一次，总耗时反而更长
 
 
@@ -86,15 +88,19 @@ def check(collected: list, reports: list) -> tuple[Counter, list[str]]:
 
 
 def stop(p: subprocess.Popen) -> None:
-    """停掉卡住的一份。先发 SIGABRT，pytest 会打出各线程停在哪一行；不管打没打出来，到时都强杀整个进程组。
+    """停掉没跑完的一份。不是中断时先发 SIGABRT，pytest 会打出各线程停在哪一行；不管打没打出来，都强杀整个进程组。
 
-    强杀之前不查它是否已退出：查了就会回收，编号可能已归别的进程。
+    每份只由启动它的线程等待、发信号和回收。强杀之前没有回收过，编号就不会已归别的进程。
     """
     try:
-        os.kill(p.pid, signal.SIGABRT)
-        time.sleep(DUMP_SECONDS)
+        if not CANCEL.is_set():
+            os.kill(p.pid, signal.SIGABRT)
+            CANCEL.wait(DUMP_SECONDS)  # 此时中断就不再等
     finally:
-        os.killpg(p.pid, signal.SIGKILL)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # 整组都已退出、只差回收时，macOS 会这样报
+            pass
     try:
         p.wait(DUMP_SECONDS)
     except subprocess.TimeoutExpired:  # 停在内核里杀不掉，不再等它
@@ -104,16 +110,18 @@ def stop(p: subprocess.Popen) -> None:
 def run(path: Path, results: Path, part: int, parts: int, deadline: float) -> tuple[float, int, dict | None, str]:
     """返回（秒，退出码，记录，输出）。"""
     start, record = time.monotonic(), results / f"{path.stem}.{part}.json"
-    if start >= deadline:
-        return 0.0, 124, None, "到总时限时还没有开始\n"
+    if start >= deadline or CANCEL.is_set():
+        return 0.0, 124, None, "到总时限或中断时还没有开始\n"
     with (results / f"{path.stem}.{part}.log").open("w+", encoding="utf-8", errors="replace") as log:  # 写文件而非管道：子孙进程占着管道时，读的一方会一直等
         p = subprocess.Popen([sys.executable, "-B", __file__, "--one", str(path), str(record), str(part), str(parts)], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, process_group=0)
-        RUNNING.append(p)
-        try:
-            code, note = p.wait(deadline - start), ""
-        except subprocess.TimeoutExpired:
-            stop(p)
-            note, code = f"到总时限仍没有跑完（第 {part + 1} 份，共 {parts} 份）\n", 124
+        code, note = None, ""
+        while code is None:
+            try:
+                code = p.wait(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if CANCEL.is_set() or time.monotonic() >= deadline:
+                    stop(p)
+                    code, note = 124, f"到总时限或中断时仍没有跑完（第 {part + 1} 份，共 {parts} 份）\n"
         log.seek(0)
         output = note + log.read()
     return time.monotonic() - start, code, json.loads(record.read_text()) if record.exists() and not note else None, output
@@ -166,8 +174,8 @@ def main() -> int:
     todo = sorted(((p, n) for p in found for n in range(parts[p])), key=lambda x: (x[0].name in known, -cost(x[0].name) / parts[x[0]], x[0].name, x[1]))  # 没有历史的估不准，最先跑；其余长的先跑，少等尾巴；次序确定
     failed, took, total, done = [], [], Counter(), {p: {} for p in found}
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
-        jobs = {pool.submit(run, p, Path(results), n, parts[p], deadline): (p, n) for p, n in todo}
         try:
+            jobs = {pool.submit(run, p, Path(results), n, parts[p], deadline): (p, n) for p, n in todo}
             for job in as_completed(jobs):
                 path, n = jobs[job]
                 done[path][n] = job.result()
@@ -179,11 +187,8 @@ def main() -> int:
                 total += counts
                 if not ok:
                     failed.append(path.name)
-        except BaseException:  # 中断时不再等没跑完的
-            pool.shutdown(wait=False, cancel_futures=True)
-            for p in RUNNING:
-                if p.poll() is None:
-                    os.killpg(p.pid, signal.SIGKILL)
+        except BaseException:  # 离开线程池时要等各份结束，先让它们都停下；没开始的会立即返回
+            CANCEL.set()
             raise
     print(f"{len(found)} 个文件，收集 {total['收集']} 项，执行 {total['执行']} 项，跳过 {total['跳过']} 项，{workers} 路并行。最慢：" + "，".join(f"{n} {s:.0f} 秒" for s, n in sorted(took, reverse=True)[:5]))
     print(f"失败：{sorted(failed)}" if failed else "全部通过")

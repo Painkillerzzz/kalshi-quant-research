@@ -1,12 +1,14 @@
 """并行测试入口：任何一个文件失败、没有用例或放错位置，整体都不能算通过。"""
 
 import importlib.util
+import os
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -167,13 +169,13 @@ def test_stuck():
 """
 
 
-def stuck_run(tmp_path, body):
+def stuck_run(tmp_path, body, limit=6, dump=2):
     """一份卡住、一份正常；PATH 为空，所以不能靠 ps 之类的外部命令。返回（进程，心跳文件）。"""
     (tmp_path / "tools").mkdir()
     (tmp_path / "tests").mkdir()
     text, log = TOOL.read_text(), tmp_path / "beats"
     assert "\nLIMIT_SECONDS = 690" in text and "\nDUMP_SECONDS = 5" in text
-    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", "\nLIMIT_SECONDS = 6").replace("\nDUMP_SECONDS = 5", "\nDUMP_SECONDS = 2"))
+    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", f"\nLIMIT_SECONDS = {limit}").replace("\nDUMP_SECONDS = 5", f"\nDUMP_SECONDS = {dump}"))
     for name, source in {"test_a.py": GOOD, "test_b.py": body.replace("LOG", str(log))}.items():
         (tmp_path / "tests" / name).write_text(source)
     (tmp_path / "tools/test_seconds.json").write_text('{"test_b.py": 9, "test_a.py": 1}')
@@ -192,20 +194,112 @@ def test_a_stuck_file_is_named_and_all_its_processes_are_stopped(tmp_path, body,
     """一台 macOS 上曾有文件卡到工作流限时，日志里没有它的名字。"""
     p, log = stuck_run(tmp_path, body)
     out = p.communicate(timeout=60)[0]
-    assert p.returncode == 1 and "失败：['test_b.py']" in out and "== test_a.py" in out and "到总时限仍没有跑完" in out, out
+    assert p.returncode == 1 and "失败：['test_b.py']" in out and "== test_a.py" in out and "到总时限或中断时仍没有跑完" in out, out
     assert where in out
     assert_silent(log)
 
 
-def test_an_interrupted_run_leaves_no_process(tmp_path):
-    p, log = stuck_run(tmp_path, WAITS)
-    until = time.monotonic() + 30
-    while not (log.exists() and log.stat().st_size) and time.monotonic() < until:
+@pytest.mark.parametrize(("limit", "after"), [(600, 0), (8, 9)], ids=["while_running", "while_a_stuck_file_dumps_its_stack"])
+def test_an_interrupted_run_leaves_no_process(tmp_path, limit, after):
+    """第二种情形：到时限后要等 300 秒让它打出堆栈，中断须让这段等待立即结束。"""
+    p, log = stuck_run(tmp_path, STUBBORN, limit, 300)
+    start = time.monotonic()
+    while not (log.exists() and log.stat().st_size and time.monotonic() > start + after) and time.monotonic() < start + 30:
         time.sleep(0.05)
     p.send_signal(signal.SIGINT)
     out = p.communicate(timeout=30)[0]
-    assert p.returncode and "KeyboardInterrupt" in out and "到总时限" not in out, out
+    assert p.returncode and "KeyboardInterrupt" in out, out
     assert_silent(log)
+
+
+@pytest.fixture
+def spied(tmp_path, monkeypatch):
+    """在本进程里跑入口。发信号时核对对象还没有被回收，返回（模块，启动过的进程，发过的信号）。"""
+    tool, started, sent = load(), [], []
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src").mkdir()
+    monkeypatch.setattr(tool, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run_tests.py", "3"])
+
+    class Popen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    def checked(send):
+        def signalled(pid, number):
+            assert next(p for p in started if p.pid == pid).returncode is None, "已回收的编号"
+            send(pid, number)
+            sent.append(number)
+
+        return signalled
+
+    monkeypatch.setattr(tool, "subprocess", SimpleNamespace(**vars(subprocess) | {"Popen": Popen}))
+    monkeypatch.setattr(tool, "os", SimpleNamespace(**vars(os) | {"kill": checked(os.kill), "killpg": checked(os.killpg)}))
+    return tool, started, sent
+
+
+def interrupt_when(monkeypatch, tool, ready):
+    """主线程在 ready(已提交数) 为真时于 submit 之后收到中断。"""
+
+    class Pool(tool.ThreadPoolExecutor):
+        submitted = 0
+
+        def submit(self, *args):
+            job = super().submit(*args)
+            self.submitted += 1
+            if ready(self.submitted):
+                raise KeyboardInterrupt
+            return job
+
+    monkeypatch.setattr(tool, "ThreadPoolExecutor", Pool)
+
+
+def test_an_interrupt_during_submission_does_not_wait_for_the_limit(tmp_path, monkeypatch, spied):
+    tool, started, _ = spied
+    for i in range(4):
+        (tmp_path / f"tests/test_{i}.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+    interrupt_when(monkeypatch, tool, lambda n: n == 1)
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        tool.main()
+    assert time.monotonic() - start < 30 and len(started) <= 1 and all(p.returncode is not None for p in started)
+
+
+def test_an_interrupt_right_after_a_process_starts_stops_it(tmp_path, monkeypatch, spied):
+    """进程已创建、线程还没开始等它时中断。"""
+    tool, started, _ = spied
+    (tmp_path / "test_a.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+    start, popen = time.monotonic(), tool.subprocess.Popen
+    monkeypatch.setattr(tool.subprocess, "Popen", lambda *a, **k: (popen(*a, **k), tool.CANCEL.set())[0])
+    assert tool.run(tmp_path / "test_a.py", tmp_path, 0, 1, start + 600)[1:3] == (124, None)
+    assert time.monotonic() - start < 30 and started[0].returncode == -signal.SIGKILL
+    assert tool.run(tmp_path / "test_a.py", tmp_path, 0, 1, start + 600)[1:3] == (124, None) and len(started) == 1  # 中断后不再启动
+
+
+@pytest.mark.parametrize("dumping", [False, True], ids=["while_others_exit", "while_dumping_stacks"])
+def test_an_interrupt_stops_every_group(tmp_path, monkeypatch, spied, dumping):
+    """两份卡住、六份正常。中断与正常退出重叠，或发生在发出 SIGABRT 之后的等待里；每份都已回收，且没有向回收过的编号发信号。"""
+    tool, started, sent = spied
+    for i in range(2):
+        (tmp_path / f"tests/test_stuck{i}.py").write_text("import time\ndef test_stuck():\n    time.sleep(600)\n")
+    for i in range(6):
+        (tmp_path / f"tests/test_ok{i}.py").write_text(GOOD)
+    monkeypatch.setattr(tool, "DUMP_SECONDS", 300)
+    monkeypatch.setattr(tool, "LIMIT_SECONDS", 15 if dumping else 600)
+
+    def ready(submitted):
+        until = time.monotonic() + 40
+        while submitted == 8 and time.monotonic() < until and not (sent.count(signal.SIGABRT) == 2 if dumping else len(started) >= 5):
+            time.sleep(0.01)
+        return submitted == 8
+
+    interrupt_when(monkeypatch, tool, ready)
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        tool.main()
+    assert time.monotonic() - start < 60 and len(started) >= 5 and all(p.returncode is not None for p in started)
+    assert sent.count(signal.SIGKILL) >= 2 and sent.count(signal.SIGABRT) == (2 if dumping else 0)
 
 
 def test_what_has_not_started_by_the_limit_is_a_failure(tmp_path):
