@@ -112,7 +112,7 @@ class _Read:
             raise ValueError(f"{event} 的市场次序与主客队不符")
         self.sides = tuple(sides[t] for t in tickers)
         self.quotes = [view.as_of((env, "quote", t), max_age_ns=_QUOTE_AGE) for t in tickers]
-        self.past = {side: view.each_as_of((env, "past", team), since=view.now_ns - LOOKBACK, until=view.now_ns) for side, team in self.teams.items()}
+        self.past = {side: [(at, a) for at, a in view.each_as_of((env, "past", team), since=view.now_ns - LOOKBACK, until=view.now_ns) if a.ok] for side, team in self.teams.items()}  # 同页矛盾的一场不列
 
     def terms(self) -> tuple[MarketTerms, ...]:
         a = self.listing

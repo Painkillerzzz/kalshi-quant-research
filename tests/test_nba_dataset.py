@@ -10,7 +10,7 @@ from kqr.data.view import build, build_slice
 from kqr.nba.__main__ import main
 from kqr.nba.dataset import EXTRACTORS, KINDS, PARTITION_NS, Schedule, manifest, sources, universe
 from kqr.nba.fixtures import EntryPolicy
-from kqr.nba.synthetic import HOUR, MIN, T0, Pages, event, pair_markets
+from kqr.nba.synthetic import HOUR, MIN, T0, Pages, event, milestone, pair_markets
 
 D1, D2 = date(2030, 1, 4), date(2030, 1, 5)
 NOON, FIVE, LATE = T0 + 5 * HOUR, T0 + 10 * HOUR, T0 + 11 * HOUR + 30 * MIN  # 东部 12:00、17:00、18:30
@@ -185,3 +185,10 @@ def test_命令写出两种数据集且不覆盖(tmp_path, capsys):
     for bad in (["--synthetic", "--out", str(tmp_path / "game")], ["--data-dir", "x", "--out", str(tmp_path / "new")]):
         with pytest.raises(SystemExit):
             main(["dataset", "--task", "game", *bad])
+
+
+def test_同页矛盾的近况不列入而赛程仍按新版():
+    rows = [milestone("AAABBB", past=(past("AAA", "2030-01-02", 1, 2), past("AAA", "2029-12-30", 5, 4))), milestone("AAABBB", updated="2030-01-04T05:00:00Z", past=(past("AAA", "2030-01-02", 9, 2),))]
+    c = Pages().series(T0).markets(NOON, pair_markets("AAABBB")).fixture(NOON, "AAABBB", rows=rows).catalog()
+    s = point(universe(c, "game", D1, D1)[0], "game", c)
+    assert [x.values for x in s.sequences[1].steps] == [(1, 5)]
