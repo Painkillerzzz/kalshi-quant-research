@@ -8,7 +8,7 @@
 两种各跑 --repeat 遍，每遍一个新进程，内存峰值互不影响；耗时与内存逐遍列出。read_bytes 为查询期间每次读入的整个文件大小之和，不是磁盘实际流量，distinct_bytes 为其中不同文件的字节，打开时的逐份核对另计为 open_ms。
 耗时含整理与摘要答案，并受系统文件缓存影响，cold 指本进程没有读过，不是清空了系统缓存。
 
-每个进程报出自己核验过的库摘要，跑完后再把全库逐份核对一次并从中统计大小；有一处与开始时的清单不同，即说明运行期间库变了，不出报告。--timeout 是每个子进程的时限，到时即终止并回收。失败时只报第几遍、哪种情形与异常类型。请对固定的只读副本运行，代码提交号由运行者另记。
+每个进程报出自己核验过的库摘要，跑完后再把全库逐份核对一次并从中统计大小；有一处与开始时的清单不同，即说明运行期间库变了，不出报告。读库的每一步都在子进程里做，--timeout 是每个子进程的时限，到时即终止并回收；不是普通文件的成员一律拒绝。失败时只报第几遍、哪种情形与异常类型。请对固定的只读副本运行，代码提交号由运行者另记。
 
 退出码：0 热查没有再读盘且答案不变，单独查与一起查的答案相同，各遍的读取与答案一致；3 有一项不符；1 输入不可用、运行期间变了或超时。
 """
@@ -17,6 +17,7 @@ import argparse
 import json
 import platform
 import resource
+import stat
 import subprocess
 import sys
 import time
@@ -31,7 +32,7 @@ from kqr.book.tables import HOUR_NS  # noqa: E402
 from kqr.core.canonical import digest  # noqa: E402
 
 
-CHILD = "one-scenario"
+CHILD = "one-step"
 
 
 class Counted(BookStore):
@@ -84,14 +85,37 @@ def scenario(root: Path, markets: list[str], instants: list[int]) -> tuple[dict,
     return out | {"peak_rss_bytes": peak(), "answers_sha256": digest(first), "hot_same": first == again}, first
 
 
+def plain(root: Path, names: list[str]) -> None:
+    """只收普通文件。管道、设备之类打开时可能一直等。"""
+    if not all(stat.S_ISREG((root / n).lstat().st_mode) for n in names):
+        raise StoreInvalid("库里有不是普通文件的成员")
+
+
+def opening(root: Path, limit: int) -> dict:
+    """选定市场与小时。此处只读清单，逐份核对由各情形自己做。"""
+    plain(root, ["manifest.json"])
+    manifest = json.loads((root / "manifest.json").read_text())
+    plain(root, manifest["files"])
+    start, markets = busiest(manifest["markets"], limit)
+    return {"books_sha256": manifest["books_sha256"], "start_ns": start, "markets": markets}
+
+
+def closing(root: Path) -> dict:
+    """再逐份核对全库，并从中统计大小。"""
+    plain(root, ["manifest.json"])
+    plain(root, json.loads((root / "manifest.json").read_text())["files"])
+    manifest = BookStore(root).manifest
+    return {"books_sha256": manifest["books_sha256"], "sizes": [(root / f).stat().st_size for f in manifest["files"]]}
+
+
 class Failed(Exception):
     """一次运行失败。说明里只有阶段与异常类型，不含路径。"""
 
 
-def separately(root: Path, markets: list[str], instants: list[int], *, timeout: float, stage: str) -> tuple[dict, list[str]]:
-    """在新进程里跑一种情形，内存峰值只属于它。到时未完即终止并回收。"""
+def separately(step: str, root: Path, *rest, timeout: float, stage: str):
+    """读库的每一步都在新进程里做，内存峰值只属于它。到时未完即终止并回收。"""
     try:
-        done = subprocess.run([sys.executable, "-B", __file__, CHILD], input=json.dumps((str(root), markets, instants)), capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run([sys.executable, "-B", __file__, CHILD], input=json.dumps((step, str(root), *rest)), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Failed(f"{stage}，超过 {timeout:g} 秒") from None
     if done.returncode:
@@ -123,18 +147,18 @@ def main(argv: list[str] | None = None) -> int:
     if min(a.markets, a.instants, a.repeat) < 1 or not 0 < a.timeout < float("inf"):
         p.error("市场数、时刻数、遍数与时限须为正")
     try:
-        manifest = json.loads((a.books / "manifest.json").read_text())
-        start, markets = busiest(manifest["markets"], a.markets)
+        run = lambda stage, step, *rest: separately(step, a.books, *rest, timeout=a.timeout, stage=stage)  # noqa: E731
+        before = run("开始", "opening", a.markets)
+        start, markets = before["start_ns"], before["markets"]
         instants = [start + HOUR_NS * (i + 1) // a.instants - 1 for i in range(a.instants)]
-        run = lambda n, name, asked: separately(a.books, asked, instants, timeout=a.timeout, stage=f"第 {n} 遍 {name}")  # noqa: E731
-        runs = [(run(n, "single", markets[:1]), run(n, "multi", markets)) for n in range(1, a.repeat + 1)]
-        after = BookStore(a.books).manifest  # 逐份核对过，下面的大小出自同一份库
-        sizes = [(a.books / f).stat().st_size for f in after["files"]]
-        if {manifest["books_sha256"], after["books_sha256"], *(s["books_sha256"] for pair in runs for s, _ in pair)} != {after["books_sha256"]}:
-            raise ValueError("运行期间库变了")
-    except (OSError, ValueError, KeyError, TypeError, StoreInvalid, Failed) as e:
-        print(f"输入不可用: {e if isinstance(e, Failed) else type(e).__name__}", file=sys.stderr)
+        runs = [(run(f"第 {n} 遍 single", "scenario", markets[:1], instants), run(f"第 {n} 遍 multi", "scenario", markets, instants)) for n in range(1, a.repeat + 1)]
+        after = run("末尾核对", "closing")
+        if {before["books_sha256"], *(s["books_sha256"] for pair in runs for s, _ in pair)} != {after["books_sha256"]}:
+            raise Failed("运行期间库变了")
+    except Failed as e:
+        print(f"输入不可用: {e}", file=sys.stderr)
         return 1
+    sizes = after["sizes"]
     single, multi = (together([pair[i][0] for pair in runs]) for i in (0, 1))
     ok = all(one[1][0] == many[1][0] for one, many in runs) and all(s["hot_same"] and s["answers_sha256"] and s["hot"]["file_reads"] == 0 and None not in s["cold"].values() for s in (single, multi))
     made = {"python": platform.python_version(), "pyarrow": pa.__version__, "system": platform.system(), "machine": platform.machine()}
@@ -146,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     if sys.argv[1:] == [CHILD]:
         try:
-            print(json.dumps(scenario(*json.load(sys.stdin))))
+            step, root, *rest = json.load(sys.stdin)
+            print(json.dumps({"opening": opening, "scenario": scenario, "closing": closing}[step](Path(root), *rest)))
         except Exception as e:  # 只交出类型，文字里可能有路径
             sys.exit(type(e).__name__)
         raise SystemExit(0)
