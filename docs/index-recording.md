@@ -73,6 +73,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 | `lanes` | 分路列出：连接数与断开原因（`closed`）；该路自身缺的秒；断口数与时长（`break_ms`，前一连接最后一点到后一连接第一点）；读到与留存的帧数（`frames_received`、`frames_kept`，应相等，异常退出或旧版本录制的连接没有帧数，计入 `connections_uncounted`）；最长一次本机阻塞；积压次数，其中未读完的次数（`backlogs_unfinished`，含断线与进程中断）、开始与结束只剩一条记录的次数（`backlogs_unpaired`），以及读完的那些的时长；`clock_set_back` 为其间本机时钟回拨、时长为负的断口与积压数，次数照计，时长不进统计（回拨幅度小于时长时看不出来） |
 | `storage` | 接收停顿超过 1 秒的次数与时长；写盘积压超过 5 秒的次数、未追上的次数，以及追上的各次中最久一条等了多久。`write_backlogs_unpaired` 为开始与结束只剩一条记录的次数，是否追上不能确定，另一条多半在损坏段里 |
 | `damaged_segments` | 读不了而移走的段数。不为 0 时其余各项都可能偏少，积压也可能跨两次错配，先查明再下结论 |
+| `planned` | 加 `--from <起> --to <止>`（UTC 整秒，含起不含止）时才有，只用于标准频道：按计划的起止计数，首末推送之外的静默也算缺。`missing_seconds` 为整秒内没有推送的秒数，`gaps` 为其区间；`missing_points` 为恰在整秒的点缺了多少，均值只能用这些点复算；`off_grid` 为窗口内偏离整秒的点数。推送都偏离整秒时前者为 0 而后者全缺，两项都要看。`lanes` 为各路各自缺的数，应有的路用 `--lane BRTI#a --lane BRTI#b` 给出，从未出现的按全缺计；不给出则 `lanes_expected` 为空，只列出现过的。另有冲突数与两种均值在窗口内的应有、缺失与各种结论。数据须从起点前一分钟录起，否则首个均值无从复算 |
 | `quarter_average` | 交易所给出的整刻钟均值是否就是约定窗口 `(收盘−60 秒, 收盘]` 的均值。每个均值恰好一种结论：`confirmed` 自报窗口与数值都相符；`different` 窗口对而数值不符；`indistinct` 相符，但价格没变，换一种端点也相符；`incomplete` 所需的 60 点缺失或有冲突；`partial` 自报不足 60 点；`conflicting` 各路给出的内容不同；`window_missing`、`window_mismatched` 没有自报起止，或与约定不符。`bounds` 列出自报起止相对收盘的毫秒数。终点写成收盘那一刻或其后 1 毫秒都认；2027-01-01 的实录 49 个整刻钟全部是前一种，数值都含收盘秒。`close_inclusive`、`close_exclusive` 不问自报窗口，只作诊断。`expected` 为首末之间应有的整刻钟数，等于读到的（`quarters`）、`missing` 没有的与 `unreadable` 读不出的之和，各路按同一时点合并；`checkable` 为其中能下结论的，即前三种之和 |
 | `trailing_average` | 同样核对每条都附带的前 60 秒均值（`avg_60s_data`），约定窗口为 `[t−60 秒, t)`，每分钟取一次。两种均值的窗口不同，不可互相代替 |
 
@@ -82,7 +83,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.external.cfbench_report --data-dir <独�
 
 **旧版本的收到时刻可能偏晚。** 提交 69e36eb 及更早的版本在接收循环里等待写盘，磁盘慢时收到时刻会晚 1 至 2 秒，源时间与数值不受影响。用作“何时可见”的依据之前，先看 `source_to_local_ms_by_hour`：明显高于平时的时段，收到时刻只能当作上界，不能当作精确的可见时刻。
 
-需要核对每秒 5 次的频道时，加 `--channel cfbenchmarks_value_5hz` 与另一个目录录一小段，再用 `--against <该目录>` 比较同一时刻的值。
+需要核对每秒 5 次的频道时，加 `--channel cfbenchmarks_value_5hz` 与另一个目录录一小段，再用 `--against <该目录>` 比较同一时刻的值。两种频道不能录进同一个目录，报告遇到会拒绝：5Hz 的值会补上标准频道缺的秒，改变覆盖与均值的结论；读不出或时间不可信的推送也算混入。对照时 `--data-dir` 须为标准频道、`--against` 须为 5Hz，同一目录、两份标准、反过来传或没有推送的目录都拒绝：同一份数据自己对自己必然全部相等。报告成功只说明两端频道不同，不证明来自两条独立的连接。
 
 ## 历史回补
 

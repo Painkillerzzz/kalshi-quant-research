@@ -3,9 +3,13 @@
 是否跑完不只看退出码：每个进程记下选中的全部用例和各自的阶段结果，逐项核对。进程中途以 0 退出时没有记录；
 pytest 会话被提前结束时，没跑的用例会缺结果。
 
-用法：python tools/run_tests.py [并行数]，默认取处理器数。最后列出最慢的文件，便于跟踪耗时。
+用法：python tools/run_tests.py [并行数]，默认取处理器数，至少 5：不少用例在等超时，macOS 执行机只有 3 个处理器，5 路实测更快。最后列出最慢的文件，便于跟踪耗时。
+
+预计耗时长的文件先跑，免得最后只剩一个长文件。预计值取自 tools/test_seconds.json（macOS 执行机实测，秒）；它只影响先后，
+跑哪些文件始终以 tests/ 下实际存在的为准，文件缺失、过时或有多余条目都不影响结果。
 """
 
+import compileall
 import json
 import os
 import subprocess
@@ -13,8 +17,10 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,13 +79,32 @@ def run(path: Path, results: Path) -> tuple[Path, float, str, Counter, bool]:
     return path, time.monotonic() - start, f"{note}\n{r.stdout}", counts, not problems
 
 
+def expected_seconds() -> dict[str, float]:
+    """历史耗时。读不出或不合格的条目当作没有。"""
+    try:
+        known = json.loads((ROOT / "tools/test_seconds.json").read_text())
+        return {n: float(s) for n, s in known.items() if type(s) in (int, float) and 0 <= s < float("inf")}
+    except (OSError, ValueError, AttributeError, OverflowError, RecursionError):
+        return {}
+
+
+def estimator(sizes: dict[str, int], known: dict[str, float]) -> Callable[[str], float]:
+    """预计耗时。没有历史的文件（新增或改名）按大小折算：乘以已知文件每字节耗时的中位数；全无历史时即按大小。"""
+    rates = [known[n] / size for n, size in sizes.items() if n in known and size]
+    rate = median(rates) if rates else 1.0
+    return lambda n: known.get(n, sizes[n] * rate)
+
+
 def main() -> int:
-    workers = int(sys.argv[1]) if len(sys.argv) > 1 else os.cpu_count() or 1
-    files = sorted((ROOT / "tests").glob("test_*.py"), key=lambda p: -p.stat().st_size)  # 大文件先跑，少等尾巴
+    workers = int(sys.argv[1]) if len(sys.argv) > 1 else max(5, os.cpu_count() or 1)
+    found = list((ROOT / "tests").glob("test_*.py"))
     nested = [p for p in (ROOT / "tests").rglob("*test*.py") if p.name.startswith("test_") and p.parent != ROOT / "tests" or p.name.endswith("_test.py")]
-    if not files or nested:
+    if not found or nested:
         print(f"测试文件须直接放在 tests/ 下并以 test_ 开头：{[str(p) for p in nested]}")
         return 1
+    compileall.compile_dir(ROOT / "src", quiet=2)  # 各进程都以 -B 运行，不先编译就要各自重复编译一遍
+    cost = estimator({p.name: p.stat().st_size for p in found}, expected_seconds())
+    files = sorted(found, key=lambda p: (-cost(p.name), p.name))  # 长的先跑，少等尾巴；预计相同时按文件名，次序确定
     failed, took, total = [], [], Counter()
     with tempfile.TemporaryDirectory() as results, ThreadPoolExecutor(workers) as pool:
         for done in as_completed([pool.submit(run, p, Path(results)) for p in files]):
