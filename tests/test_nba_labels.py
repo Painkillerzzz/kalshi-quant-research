@@ -1,6 +1,5 @@
 """NBA 结算标签：由留存到标签库，再按截止时刻读取。全部为合成数据。"""
 
-import hashlib
 import json
 import os
 import subprocess
@@ -15,11 +14,11 @@ from kqr.core.canonical import sha256
 from kqr.data import store, vault
 from kqr.data.hindsight import known_by
 from kqr.data.store import Dataset
-from kqr.data.types import text_sha256
 from kqr.data.vault import Vault, write_labels
+from kqr.nba import scenario
 from kqr.nba.__main__ import _staged, main
 from kqr.nba.labels import labels, pairs, relevant, summary
-from kqr.nba.synthetic import ENV, HOUR, T0, Pages, event, iso, pair_markets
+from kqr.nba.synthetic import APPROVED, ENV, HOUR, T0, Pages, event, iso, pair_markets
 
 A, C, E = map(event, ("AAABBB", "CCCDDD", "EEEFFF"))
 NIGHT = T0 + 16 * HOUR
@@ -339,31 +338,28 @@ def test_等级_齐全场数与正式可评分数分列_后者为零即返回三
     assert (got["games"], got["tiers"], got["samples"]["scorable"]) == (games, tiers, games["paired_formal"]) and code == (0 if games["paired_formal"] else 3)
 
 
-def as_prod(root):
-    """把合成数据集的环境改写为生产，摘要重算，用来走一遍非合成的路径。内容仍全部虚构。"""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    at, m = root / "universe/part-0.parquet", json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    t = pq.read_table(at)
-    rows = [json.loads(json.dumps(r, default=str).replace('"synthetic"', '"prod"')) for r in t.to_pylist()]
-    pq.write_table(pa.Table.from_pylist(rows, schema=t.schema), at)
-    m["manifest"]["environment"] = "prod"
-    m["files"]["universe/part-0.parquet"] = hashlib.sha256(at.read_bytes()).hexdigest()
-    m["dataset_sha256"] = text_sha256({k: v for k, v in m.items() if k != "dataset_sha256"})
-    (root / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+def prod(rows):
+    """标作生产的合成记录，用来走一遍非合成的路径。内容仍全部虚构。"""
+    return [{**r, "environment": "prod"} for r in rows]
 
 
 @pytest.mark.parametrize("task", ["game", "slate"])
-def test_赛程许可撤回后不得再用全集写标签_读前与中途都拒绝_原目标不变(tmp_path, monkeypatch, capsys, task):
+@pytest.mark.parametrize("gone", ["fixture", "lifecycle"])
+def test_标作生产的数据_许可齐全即发布_撤赛程或生命周期即拒绝_原目标不变(tmp_path, monkeypatch, capsys, task, gone):
     data, f, pages = tmp_path / "data", tmp_path / "licenses.json", results(results(results(listed(), NIGHT, "AAABBB", YES, NO), NIGHT, "CCCDDD", NO, YES), NIGHT, "EEEFFF", YES, NO)
-    assert main(["dataset", "--task", task, "--synthetic", "--out", str(data)]) == 0
-    as_prod(data)
-    for r in pages.rows:
-        r["environment"] = "prod"
+    pages.rows = prod(pages.rows)
 
-    def register(**fixture):
-        f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} | (fixture if k == "fixture" else {}) for k in KINDS}), encoding="utf-8")
+    def register(extra=(), **state):
+        f.write_text(json.dumps({k: {"local_use": "allowed", "store": "allowed", "basis": "合成数据"} | (state if k == gone else {}) for k in (*KINDS, *extra)}), encoding="utf-8")
+
+    register(("past", "quote"))
+    with monkeypatch.context() as m:
+        m.setattr("kqr.nba.__main__.records", lambda root: prod(scenario.pages().rows))
+        m.setattr("kqr.nba.__main__.APPROVALS", tuple(replace(x, environment="prod") for x in APPROVED))
+        assert main(["dataset", "--task", task, "--data-dir", "light", "--environment", "prod", "--first", "2030-01-04", "--last", "2030-01-04", "--commit", "x", "--licenses", str(f), "--out", str(data)]) == 0
+    made = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
+    assert made["manifest"]["environment"] == "prod" and set(made["manifest"]["universe_sources"]) == {"fixture", "listing"}
+    capsys.readouterr()
 
     def reader(root, revoke=None):
         def records(self):
