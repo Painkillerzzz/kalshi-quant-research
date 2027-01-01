@@ -245,6 +245,28 @@ def test_station_days_stopped_by_an_unusable_settlement_are_reported_apart(world
         assert f["days"].get("label_invalid", 0) == f["stopped_days"] and f["days"]["labelled"] == was["days"]["labelled"] - f["stopped_days"]
     assert [f["stopped_days"] for f in sorted(report["training"], key=lambda f: (f["station"], f["fold"]))][:4] == [0, 0, 0, 1]  # 前三轮为芝加哥，第四个是纽约首轮
 
+
+def test_three_kinds_of_missing_truth_are_counted_apart(world, result, tmp_path):
+    """一个站日有过数值后被撤，一个从公布起就存不下，一个尚未公布：原因各不相同，分母不变。"""
+    def page(day, place, hours, **edit):
+        at = climate_day(STATIONS["KNYC"], day)[0] + hours * DAY // 24
+        row = {**synthetic.markets("KNYC", day, 0)[place], "updated_time": synthetic._iso(at), "expiration_value": "", **edit}
+        return at, synthetic._page("/markets", {"markets": [row], "cursor": ""}, series_ticker="SYNHIGHNY")
+
+    withdrawn, never = date(2030, 3, 10), date(2030, 3, 12)
+    synthetic._write(tmp_path / "later", "later", [
+        page(withdrawn, 2, 40, status="active", result=""), page(never, 2, 30, status="finalized", result="scalar", settlement_value_dollars="0.333333"),
+    ])  # fmt: skip
+    src = sources.load(world.raw / "weather", [world.raw / "catalog", tmp_path / "later"], world.study, synthetic.approvals())
+    write_labels(tmp_path / "labels", *labels.rows(world.study, src, dataset.collect(world.study, src)))
+    plan = evaluate.parse(synthetic.evaluation(), world.study)
+    with Registry(tmp_path / "registry.sqlite", sealed=tmp_path / "sealed") as registry:
+        report, _ = evaluate.run(world.study, src, Vault(tmp_path / "labels", evaluate.forward(world.study, src)[1]), plan, registry, None, seed=0, code="test")
+    was, now = result[0]["temperature"], report["temperature"]
+    assert now["samples"] == was["samples"] and now["without_truth"]["label_withdrawn"] == 5 and now["without_truth"]["never_valid:label_value_finer_than_stored"] == 5
+    assert now["without_truth"]["label_incomplete"] == was["without_truth"]["label_incomplete"] - 5 > 0
+
+
 @pytest.mark.parametrize("offset", [-1, 0])
 def test_an_amendment_at_the_cutoff_is_not_taken_for_a_mismatch(world, tmp_path, result, offset):
     """开发集的截止含当刻，拟合不含。恰在截止到达的更正两边读到的版本不同，不是记录不符；早 1 纳秒到的才是。"""

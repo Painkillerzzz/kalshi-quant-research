@@ -175,8 +175,8 @@ def estimate(degrees: tuple[tuple[int, float], ...]) -> Estimate:
 class Results:
     """评分的一侧。只读开发集放行的样本，每组截至与开发集相同的时刻，即其后最近一个盲测段之前。"""
 
-    def __init__(self, vault: Vault, dev: devset.DevSet, samples: dict[str, dataset.Sample], ids: list[str]):
-        self._vault, self._samples = vault, samples
+    def __init__(self, s: Study, src: Sources, vault: Vault, dev: devset.DevSet, samples: dict[str, dataset.Sample], ids: list[str]):
+        self._s, self._src, self._vault, self._samples = s, src, vault, samples
         known, ends = vault.known_at(dev.samples), {}
         for i, x in dev.samples.items():
             ends[x.group_id] = max(ends.get(x.group_id, 0), x.decision_time_ns, known[i] or 0)
@@ -192,7 +192,11 @@ class Results:
     def _reason(self, i: str) -> str:
         found = self._vault.scorer(self._limit[i])((i,)).get(i)
         if found is None:
-            return "label_without_time_evidence" if self._vault.scorer(self._limit[i], exploratory=True)((i,)) else "label_incomplete"
+            if self._vault.scorer(self._limit[i], exploratory=True)((i,)):
+                return "label_without_time_evidence"
+            x = self._samples[i]
+            why = dataset._contradiction(self._s, self._src, [y for y in self._samples.values() if (y.place, y.day) == (x.place, x.day) and y.decision_ns <= self._limit[i]], self._limit[i])
+            return f"never_valid:{why}" if why else "label_incomplete"  # 已公布而从未可用，不同于先有后撤，也不同于尚未公布
         return "abnormal_settlement" if any(y.result == "scalar" for y in found) else "no_numeric_value"
 
 
@@ -234,7 +238,7 @@ def run(s: Study, src: Sources, vault: Vault, plan: Plan, registry: Registry, bo
     dev = devset.freeze(registry, plan.experiment.experiment_id, questions, vault)
     report = devset.describe(registry, dev, answerer.launch, params=plan.params, seed=seed, code_commit=code, alpha=plan.alpha)
     tested = sorted({i for a in dev.allocations for i in a.ids("test")})
-    results = Results(vault, dev, samples, tested)
+    results = Results(s, src, vault, dev, samples, tested)
     truths = [results.truth(i) for i in tested]
     excluded = {i: samples[i].problem for i in tested if samples[i].request is None}
     numbers = {n: {i: excluded.get(i) or given[i] for i in tested} for n, given in answerer.estimates.items()}

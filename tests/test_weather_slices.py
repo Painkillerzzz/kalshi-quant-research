@@ -183,9 +183,9 @@ def test_settlement_times_keep_their_precision():
     base = Settlement("synthetic", "T", "E", 0, "yes", 10_000, "50", None, 7 * 10**9, "a", 10 * 10**9, "V1", settled_at_coarse=True)
     exact = replace(base, settled_at_ns=7 * 10**9 + 5, settled_at_coarse=False, evidence_id="b", available_at_ns=20 * 10**9)
     seen = [SimpleNamespace(event=SimpleNamespace(environment="synthetic", event_ticker="E", regime="W3"), decision_ns=0)]
-    made = history(labels._versions(seen, "T", [base, exact]))
+    made = history(r for r, _ in labels._versions(seen, "T", [base, exact]))
     assert [(r.revision, r.observation, r.settled_at_ns, r.settled_at_coarse) for r in made] == [(0, 0, 7 * 10**9, True), (0, 1, 7 * 10**9 + 5, False)]
-    assert history(labels._versions(seen, "T", [base, replace(exact, settled_at_ns=7 * 10**9)]))[1].settled_at_coarse is False
+    assert history(r for r, _ in labels._versions(seen, "T", [base, replace(exact, settled_at_ns=7 * 10**9)]))[1].settled_at_coarse is False
 
 
 def test_written_labels_carry_the_settlement_time(world):
@@ -275,6 +275,50 @@ def test_labels_do_not_depend_on_the_order_of_decision_hours(root, tmp_path):
     assert made[0] == made[1] == made[2]
     assert len({r.ticker for r in made[0][0]}) == 6 and [r.reason for r in made[0][1]] == [None, "abnormal_differs", None]
 
+def outcome(w, h, place, result, value, seq):
+    ticker = synthetic.markets("KNYC", GROWN, 0)[place]["ticker"]
+    at = w + h * H
+    return h, pushed(at, seq, {"market_ticker": ticker, "event_type": "determined", "result": result, "settlement_value": value, "determination_ts": w // 10**9})
+
+
+@pytest.mark.parametrize("hours", [(-6, 6, 12, 15, 18), (18, 15, 12, 6, -6)])
+def test_a_result_pushed_before_its_rules_are_known_waits_for_them(root, tmp_path, hours):
+    """第五个市场 10 时推送结果，13 时才列出，15 时的决策才见到合约定义。此前按市场直接查询不得给出结果，更不得给出制度；原收到时刻另行保留。"""
+    start = climate_day(STATIONS["KNYC"], GROWN)[0]
+    w = Settled(root, tmp_path / "catalog", [outcome(start, 10, 4, "no", "0.0000", 7), outcome(start, 16, 0, "no", "0.0000", 8)], hours=hours)
+    late, seen = (synthetic.markets("KNYC", GROWN, 0)[n]["ticker"] for n in (4, 0))
+    made, _ = w.rows()
+    assert {r.ticker: (r.available_at_ns - start) / H for r in made} == {seen: 16, late: 15} and len(made) == 2
+    write_labels(tmp_path / "labels", *w.rows())
+    vault = Vault(tmp_path / "labels", [])
+    for t in (t + d for t in w.moments() for d in (-1, 0, 1)):
+        assert vault.settlements("synthetic", [late, seen], t) == Vault(_written(tmp_path / str(t), w.rows(t + 1)), []).settlements("synthetic", [late, seen], t)
+    assert not vault.settlements("synthetic", [late], start + 15 * H - 1) and vault.settlements("synthetic", [late], start + 15 * H)
+    row = next(r for r in made if r.ticker == late)
+    assert labels.held(w.s, w.src, w.samples) == [{"ticker": late, "revision": 0, "observation": 0, "evidence_id": row.evidence_ids[0], "received_at_ns": start + 10 * H, "rules_known_at_ns": start + 15 * H}]
+
+
+def _written(root, rows):
+    write_labels(root, *rows)
+    return root
+
+
+def test_every_version_before_the_rules_waits_and_later_rules_do_not_reach_back():
+    """规则可知之前的结果与更正都等到规则可知，次序不变；规则中途改变，只用于其后的修订。从无可用规则的不写。"""
+    def y(revision, at, result, **kw):
+        return Settlement("synthetic", "T", "E", revision, result, {"yes": 10_000, "no": 0}[result], "50", None, 1, f"e{at}", at, "V1", **kw)
+
+    seen = [SimpleNamespace(event=SimpleNamespace(environment="synthetic", event_ticker="E", regime=g), decision_ns=at) for at, g in ((20, "W2"), (40, "W3"))]
+    made = history(r for r, _ in labels._versions(seen, "T", [y(0, 5, "yes"), y(1, 9, "no"), y(2, 30, "yes"), y(3, 50, "no")]))
+    assert [(r.revision, r.regime, r.available_at_ns, r.evidence_ids) for r in made] == [(0, "W2", 20, ("e5",)), (1, "W2", 20, ("e9",)), (2, "W2", 30, ("e30",)), (3, "W3", 50, ("e50",))]
+    assert known_by(made, 19) is None and known_by(made, 20).result == "no"
+
+
+def test_nothing_is_written_without_usable_rules(root):
+    w = World(root, approvals=())
+    assert labels.rows(w.s, w.src, w.samples) == ([], []) and labels.held(w.s, w.src, w.samples) == []
+
+
 
 # ---- 命令 ----
 
@@ -300,6 +344,7 @@ def test_written_data_reads_back(written, world, built):
 def test_rebuilding_gives_the_same_snapshot(written):
     a, b = (json.loads((written[0] / x / "dataset/manifest.json").read_text()) for x in "ab")
     assert a == b
+    assert json.loads((written[0] / "a/held.json").read_text()) == []  # 合成样本的规则都先于结果可知
 
 
 def test_growth_after_the_cutoff_keeps_the_snapshot(written, root, tmp_path):

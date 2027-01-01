@@ -98,6 +98,7 @@ def _slices(a) -> int:
         tmp.mkdir()
         made = write(tmp / "dataset", m, extractor.features, universe, build(universe, lambda: (extractor, slices.tables(src)), m.snapshot_id), partition_ns=30 * 24 * sources.H, licenses=current)
         found = write_labels(tmp / "labels", *labels.rows(s, src, samples), sources=labels.SOURCES, licenses=current)
+        (tmp / "held.json").write_text(json.dumps(labels.held(s, src, samples), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         permit()  # 两侧写完期间任一来源都可能被撤回，到位之前全部重新核对
         publish(tmp, out)
     except BaseException as e:
