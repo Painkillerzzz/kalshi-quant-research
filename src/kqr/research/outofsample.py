@@ -249,6 +249,7 @@ class OutOfSample:
         done = self._launch(given)
         run = export_run(
             done.book, done.facts, done.source, start_ns=window.start_ns, end_ns=window.end_ns, group_of=p.group_of, max_quote_age_ns=p.max_quote_age_ns,
+            watch=(done.record or {}).get("coverage", ()) if p.sample else (),
         )  # fmt: skip
         self._check(setup, fees, done)  # 导出已核对清单与记录、事件、设定一致，这里再与要求的设定比较
         if any(x.external_flow_e6 != setup.opening_cash_e6 for x in run.equity) or run.equity[0].equity_low_e6 != setup.opening_cash_e6:
@@ -259,7 +260,7 @@ class OutOfSample:
         result = done.source.result
         evidence = {"ledger_digest": run.ledger_digest, "input_digest": report.input_digest, "manifest_sha256": result.manifest_sha256, "trace_sha256": result.trace_sha256}
         if p.sample:  # 对照同样核对，两者的盘口须同样可信
-            sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books)
+            sample, proof = measure(result, done.record, known, _decisions(setup), p.sample, self._books, done.source.venue, run.venue_coverage)
             found |= {BOOK_COVERAGE: text(sample["valid"] / sample["total"])} | {f"{BOOK_COVERAGE}:{k}": str(v) for k, v in sample.items()}
             evidence |= proof
         if role == CANDIDATE:

@@ -533,7 +533,7 @@ def test_a_steady_stream_is_read_without_gaps_in_the_periodic_checks(tmp_path):
 
     async def steps(store, ws, r):
         seq, end = 1, time.monotonic() + 1.2
-        while time.monotonic() < end:
+        while time.monotonic() < end or seq <= 101:  # 机器忙时发得慢，仍须发够一百条以上；核对间隔照样按上限检查
             for _ in range(3):
                 seq += 1
                 ws.put(change(seq))
