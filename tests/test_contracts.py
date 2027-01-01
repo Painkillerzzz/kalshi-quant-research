@@ -3,7 +3,7 @@
 import itertools
 import json
 import random
-from dataclasses import replace
+from dataclasses import fields, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import merge_markets
 from kqr.catalog.rules import template
 from kqr.catalog.settlements import SettlementTable
-from kqr.catalog.types import AverageRule, DailyHighRule, PriceRange
+from kqr.catalog.types import AverageRule, Contract, DailyHighRule, ExploratoryContract, PriceRange
 from kqr.core.canonical import DEEPEST, loads, utc_ns
 from kqr.core.visibility import Answer
 
@@ -396,23 +396,32 @@ def test_proposed_and_blocked_mappings_do_not_unlock_a_contract():
         assert ask(table(t.rows, approvals=[other]), 0).reason == "needs_mapping"  # 不跨环境、不跨系列
 
 
-def test_exploration_unlocks_only_proposed_mappings_of_the_named_series_and_says_so():
-    """每份合约都带着映射状态，不会与已批准的混为一谈；其余条件（登记的键、事件归属、争议）照旧。"""
+def explore(c, at, ticker=None):
+    return c.explore_as_of(ENV, ticker or btc()["ticker"], T0 + at * S, max_age_ns=None)
+
+
+def test_exploration_is_a_separate_question_whose_answer_is_not_a_contract():
+    """同一张表，contract_as_of 始终只认获批的；探索另问，得到另一种类型并带映射状态。"""
     t = Tape()
     t.markets(0, known())
-    t.markets(0, common(high(kind="less")), series="SYNHIGH")
-    good, weather, *_rest = approvals()
-    proposed, other = (replace(a, status="proposed") for a in (good, weather))
-    look = lambda a, **kw: ask(table(t.rows, approvals=a, **kw), 0)  # noqa: E731
-    a = look([proposed], exploratory=["SYNBTC"])
-    assert a.ok and a.value.mapping_status == "proposed" and replace(a.value, mapping_status="mapped") == look([good]).value
-    assert look([good], exploratory=["SYNBTC"]).value.mapping_status == "mapped"
-    assert ask(table(t.rows, approvals=[proposed, other], exploratory=["SYNBTC"]), 0, common(high(kind="less"))["ticker"]).reason == "needs_mapping"
-    refused = [look([proposed]), look([proposed], exploratory=["SYNHIGH"]), look([replace(good, status="blocked")], exploratory=["SYNBTC"]), look([], exploratory=["SYNBTC"])]
-    refused += [look([replace(proposed, **{n: v})], exploratory=["SYNBTC"]) for n, v in (("environment", "prod"), ("template_fingerprint", "0" * 64), ("terms_sha256", "b" * 64))]
-    assert {a.reason for a in refused} == {"needs_mapping"}
-    with pytest.raises(ValueError):
-        table(t.rows, exploratory="SYNBTC")
+    (good, *_rest) = approvals()
+    trial, formal = table(t.rows, approvals=[replace(good, status="proposed")]), table(t.rows, approvals=[good])
+    got, want = explore(trial, 0), ask(formal, 0).value
+    assert ask(trial, 0).reason == "needs_mapping" and ask(formal, 0).ok
+    assert type(got.value) is ExploratoryContract and not isinstance(got.value, Contract) and got.value.mapping_status == "proposed"
+    assert {f.name: getattr(got.value, f.name) for f in fields(want)} == {f.name: getattr(want, f.name) for f in fields(want)}
+    assert explore(formal, 0).value == replace(got.value, mapping_status="mapped")
+
+
+def test_exploration_keeps_every_other_condition():
+    t = Tape()
+    t.markets(0, known())
+    (good, *_rest) = approvals()
+    proposed = replace(good, status="proposed")
+    wrong = [replace(proposed, **{n: v}) for n, v in (("environment", "prod"), ("series_ticker", "OTHER"), ("template_fingerprint", "0" * 64), ("terms_sha256", "b" * 64))]
+    assert {explore(table(t.rows, approvals=a), 0).reason for a in ([], [replace(good, status="blocked")], *([w] for w in wrong))} == {"needs_mapping"}
+    assert explore(table(t.rows, approvals=[replace(proposed, rule=HIGH)]), 0).reason == "unsupported"  # 登记与规则文本不符，不影响默认查询
+    assert ask(table(t.rows, approvals=[replace(proposed, rule=HIGH)]), 0).reason == "needs_mapping"
 
 
 def test_exploration_still_waits_for_the_event_record_and_stops_at_disputes():
@@ -422,8 +431,9 @@ def test_exploration_still_waits_for_the_event_record_and_stops_at_disputes():
     t.markets(0, known())
     t.events(10, (btc()["event_ticker"], "SYNBTC"))
     t.events(20, (btc()["event_ticker"], "OTHER"))
-    c = table(t.rows, approvals=[replace(good, status="proposed")], exploratory=["SYNBTC"])
-    assert [ask(c, at).reason for at in (5, 10, 20)] == ["not_yet_available", None, "conflict"]
+    c = table(t.rows, approvals=[replace(good, status="proposed")])
+    assert [explore(c, at).reason for at in (5, 10, 20)] == ["not_yet_available", None, "conflict"]
+    assert [ask(c, at).reason for at in (5, 10, 20)] == ["needs_mapping"] * 3
 
 
 def test_every_part_of_the_registration_key_must_match():

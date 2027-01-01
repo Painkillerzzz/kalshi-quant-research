@@ -86,6 +86,18 @@ class Contract:
 
 
 @dataclass(frozen=True)
+class ExploratoryContract:
+    """explore_as_of 的返回值。映射可能尚未核定，只供探索、模拟与诊断；有意不是 Contract，要求 Contract 的入口不会误收。"""
+
+    definition: ContractDefinition
+    comparison: Literal["greater", "greater_or_equal", "less", "less_or_equal", "between"]
+    payout_model: Literal["binary_1usd"]
+    rule: AverageRule | DailyHighRule
+    market_day: str | None
+    mapping_status: Literal["mapped", "proposed"]  # 须随样本与报告一并带出
+
+
+@dataclass(frozen=True)
 class RuleChange:
     """交易所一侧某个市场字段的一段取值，按来源时刻排列，与本方何时收到、合约是否可用都无关。
 
@@ -128,6 +140,10 @@ class FeeVersion:
 
 class ContractQuery(Protocol):
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def explore_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer:
+        """另认 proposed 的映射，内容为 ExploratoryContract。结果不得用于认证、正式样本、账户联调或交易。"""
+        ...
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """现行来源给出的各字段变更，供模拟交易所一侧使用。含事后信息，不得用于决策。"""

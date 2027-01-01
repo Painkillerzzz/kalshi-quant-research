@@ -39,25 +39,30 @@ def market(n, final="100.00", target="100.00", result="yes", fixed=False, **kw):
 
 @pytest.fixture
 def check(tmp_path, capsys, monkeypatch):
-    source = {"settlement_sources": [{"name": "CF Benchmarks"}]}
-    both = [template(loads(json.dumps(market(1, fixed=f))), source).fingerprint for f in (False, True)]
-    rule = next(a for a in APPROVALS if a.series_ticker == "KXBTC15M")
+    series = {"ticker": "KXBTC15M", "settlement_sources": [{"name": "CF Benchmarks"}], "contract_terms_url": "https://example.invalid/t.pdf"}
+    both = [template(loads(json.dumps(market(1, fixed=f))), series).fingerprint for f in (False, True)]
+    rule = replace(next(a for a in APPROVALS if a.series_ticker == "KXBTC15M"), environment="synthetic", terms_sha256="a" * 64)
 
-    def go(rows, registered=both, **kw):
-        approvals = [replace(rule, template_fingerprint=f) for f in registered]
-        monkeypatch.setattr(tool.summary, "__defaults__", (approvals,))
+    def go(*rows, registered=both, more=(), series=series, key=None, **kw):
+        """rows 为一次采集的历史侧内容；more 为同一目录里的其他采集。"""
+        monkeypatch.setattr(tool.summary, "__defaults__", ([replace(rule, template_fingerprint=f, **key or {}) for f in registered],))
         with SegmentStore(tmp_path / "c", environment="synthetic") as s:
-            capture(s, rows, **kw)
-        code = tool.main(["--catalog-dir", str(tmp_path / "c"), "--from", iso(FIRST), "--to", iso(LAST)])
+            capture(s, list(rows), **kw)
+            for other in more:
+                capture(s, other.pop("rows"), **other)
+        with SegmentStore(tmp_path / "f", environment="synthetic") as s:
+            s.append({"kind": "rest_page", "source": "kalshi_rest", "path": "/series/KXBTC15M", "params": {}, "received_at_ns": LAST * 10**9, "raw": json.dumps({"series": series})})
+            s.append({"kind": "contract_terms", "source": "kalshi_terms", "url": "https://example.invalid/t.pdf", "blob_sha256": "a" * 64, "size_bytes": 1, "received_at_ns": LAST * 10**9})
+        code = tool.main(["--catalog-dir", str(tmp_path / "c"), "--reference-dir", str(tmp_path / "f"), "--from", iso(FIRST), "--to", iso(LAST)])
         text = capsys.readouterr().out
-        return code, json.loads(text), text
+        return code, json.loads(text or "null"), text
 
-    go.prints = both
+    go.prints, go.series = both, series
     return go
 
 
 def test_both_wordings_are_counted_apart_and_no_value_is_printed(check):
-    code, out, text = check([market(1, "123.45", "100.10"), market(2, "99.99", result="no"), market(3), market(4, "100.01", fixed=True)])
+    code, out, text = check(market(1, "123.45", "100.10"), market(2, "99.99", result="no"), market(3), market(4, "100.01", fixed=True))
     a, b = (out["fingerprints"][f] for f in check.prints)
     assert code == 0 and (a["contracts"], a["compared"], a["contradictions"], a["equal_yes"], a["equal_no"]) == (3, 3, 0, 1, 0) and (b["contracts"], b["status"]) == (1, "proposed")
     assert not any(v in text for v in ("123.45", "100.1", "99.99", "100.01"))
@@ -69,27 +74,70 @@ def test_both_wordings_are_counted_apart_and_no_value_is_printed(check):
     (market(1, result="no"), "contradictions"),  # 相等而判 NO
 ])
 def test_a_result_against_the_published_values_is_a_contradiction(check, row, counted):
-    code, out, _ = check([row, market(2)])
+    code, out, _ = check(row, market(2))
     assert code == 3 and out["fingerprints"][check.prints[0]][counted] == 1
 
 
 def test_an_unregistered_wording_or_an_unreadable_rule_is_not_passed_over(check):
-    code, out, _ = check([market(1), market(2, fixed=True), market(3, rules_primary="")], registered=check.prints[:1])
+    code, out, _ = check(market(1), market(2, fixed=True), market(3, rules_primary=""), registered=check.prints[:1])
     assert code == 3 and out["unregistered"] == 2 and out["fingerprints"][check.prints[1]]["status"] == "unregistered" and out["fingerprints"]["unreadable"]["contracts"] == 1
 
 
 def test_missing_values_are_counted_and_not_compared(check):
-    code, out, _ = check([market(1), market(2, final=""), market(3, floor_strike=None)])
+    code, out, _ = check(market(1), market(2, final=""), market(3, floor_strike=None))
     g = out["fingerprints"][check.prints[0]]
     assert code == 0 and (g["contracts"], g["compared"], g["unpublished"]) == (3, 1, 2)
 
 
-@pytest.mark.parametrize("how", [{"drop": (2,)}, {"asked": LAST - 60}])
-def test_a_list_that_did_not_reach_the_end_or_began_too_early_is_not_complete(check, how):
-    code, out, _ = check([market(1)], live=[market(2)], **how)
-    assert code == 3 and not out["catalog_complete"]
+@pytest.mark.parametrize(("how", "elsewhere"), [({"drop": (2,)}, 1), ({"asked": LAST - 60}, 2)])
+def test_a_list_that_did_not_reach_the_end_or_began_too_early_proves_nothing(check, how, elsewhere):
+    code, out, _ = check(market(1), live=[market(2)], **how)
+    assert (code, out["run"], out["contracts"], out["outside_run"]["contracts"]) == (3, None, 0, elsewhere)
+
+
+def test_only_the_pages_of_the_chosen_complete_run_are_counted(check):
+    """走完的那次在范围内没有合约，中断的另一次才有一份相符的：不能互相背书。"""
+    code, out, _ = check(market(9), more=[{"rows": [market(1)], "run": "broken", "drop": (3,), "asked": FIRST + 95000}])
+    assert (code, out["run"]["run_id"], out["contracts"], out["outside_run"]["contracts"]) == (3, "r", 0, 1)
+
+
+def test_the_latest_complete_run_is_chosen_and_an_earlier_one_must_add_nothing(check):
+    later = {"rows": [market(1), market(2)], "run": "later", "asked": FIRST + 95000}
+    code, out, _ = check(market(1), more=[later])
+    assert (code, out["run"]["run_id"], out["run"]["pages"], out["contracts"], out["outside_run"]["contracts"]) == (0, "later", 2, 2, 0)
+
+
+@pytest.mark.parametrize("row", [market(1, ""), market(1, result="void")])
+def test_nothing_compared_is_never_a_pass(check, row):
+    code, out, _ = check(row)
+    assert code == 3 and out["fingerprints"][check.prints[0]]["compared"] == 0
+
+
+def test_one_wording_without_a_comparison_is_not_covered_by_the_other(check):
+    assert check(market(1), market(2, "", fixed=True))[0] == 3
+
+
+@pytest.mark.parametrize("key", [{"environment": "prod"}, {"series_ticker": "OTHER"}, {"terms_sha256": "b" * 64}])
+def test_every_part_of_the_registration_key_is_compared(check, key):
+    code, out, _ = check(market(1), key=key)
+    assert code == 3 and out["unregistered"] == 1
+
+
+def test_the_settlement_source_comes_from_the_series_page(check):
+    code, out, _ = check(market(1), series=check.series | {"settlement_sources": [{"name": "Other"}]})
+    assert code == 3 and out["unregistered"] == 1
+
+
+def test_a_target_in_the_text_that_differs_from_the_published_strike_is_unregistered(check):
+    row = market(2, "100.01", fixed=True)
+    code, out, _ = check(market(1), row | {"floor_strike": 100.01})
+    assert code == 3 and out["unregistered"] == 1
+
+
+def test_missing_reference_records_are_an_input_error(check):
+    assert check(market(1), series=check.series | {"contract_terms_url": "https://example.invalid/new.pdf"})[0] == 1
 
 
 def test_contracts_outside_the_range_or_not_final_are_left_out(check):
-    code, out, _ = check([market(1), market(9), market(2, status="determined")])
+    code, out, _ = check(market(1), market(9), market(2, status="determined"))
     assert code == 3 and out["contracts"] == 1 and out["skipped"] == {"not_final": 1}

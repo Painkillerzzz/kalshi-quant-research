@@ -3,11 +3,15 @@
 只核对交易所自己公布的三项是否自洽：最终值不低于目标价时结果应为 YES，否则为 NO。相等的另列，用来验证“不低于”含等号。
 它不读 BRTI，不验证窗口端点与舍入（见 tools/reconcile_btc15m.py），也不等于批准映射。
 
-目录由 python -m kqr.ingest --environment prod --series KXBTC15M --data-dir <目录> 采集。范围按收盘时刻，含终点、不含起点；登记中的盲测时段不要放进来：
-  python tools/check_btc15m_rules.py --catalog-dir <目录> --from 2026-04-30T04:00:00Z --to 2026-12-22T00:00:00Z
+目录与参考数据各用一个目录，由以下两条采集。范围按收盘时刻，含终点、不含起点；登记中的盲测时段不要放进来：
+  python -m kqr.ingest --environment prod --series KXBTC15M --data-dir <目录>
+  python -m kqr.ingest.reference --environment prod --series KXBTC15M --data-dir <参考> --once
+  python tools/check_btc15m_rules.py --catalog-dir <目录> --reference-dir <参考> --from 2026-04-30T04:00:00Z --to 2026-12-22T00:00:00Z
 
-contradictions 为结果与公布值相反的合约；unpublished 为缺最终值或目标价、无从核对的；skipped 为没有取用的份数与原因。unregistered 为没有登记的指纹，这类合约查询不到定义。
-退出码：0 目录有一次走到底的采集，范围内每份合约的指纹都有登记、都取用了、没有相反的；3 其中任一不满足；1 输入不可用。
+只统计一次采集：范围终点之后才开始、走到底的各次中最晚的那次（run），且只读它最终有效的页（pages_sha256 为各页引用的摘要）。其他页见到而这次没有的合约另列 outside_run，不计入各指纹。走到底只说明开始时已存在的市场至少见到一次，不证明全集无漏。
+登记按环境、系列、指纹、条款摘要四项核对。结算源与条款取参考目录中最近的一份，说明的是采集当时，不证明合约上市时的版本。
+contradictions 为结果与公布值相反的合约；unpublished 为缺最终值或目标价、无从核对的；other_results 为非 YES、NO 的终态；skipped 为没有取用的份数与原因。unregistered 为四项没有登记的合约，查询不到定义。
+退出码：0 有这样一次采集，没有 outside_run，范围内每份合约都有登记、都取用了、结果都是 YES 或 NO 且没有相反的，每个指纹都有可核对的合约；3 其中任一不满足；1 输入不可用。
 """
 
 import argparse
@@ -23,39 +27,57 @@ from reconcile_btc15m import SERIES, instant, one_environment, settled, version 
 from kqr.catalog.mappings import APPROVALS  # noqa: E402
 from kqr.catalog.markets import PageError, market_rows  # noqa: E402
 from kqr.catalog.rules import DefinitionInvalid, template  # noqa: E402
-from kqr.core.canonical import FIXED  # noqa: E402
+from kqr.core.canonical import FIXED, digest, loads  # noqa: E402
 from kqr.ingest.catalog import SIDES, verify_runs  # noqa: E402
 from kqr.ingest.segments import SegmentReader, StoreFailed  # noqa: E402
 
 NS = 10**9
 
 
-def fingerprints(records, source: str) -> dict[str, set[str]]:
-    """各合约出现过的规则指纹。目录页不带结算源，按登记的来源计算；读不出规则的记为 unreadable。"""
+def reference(reader: SegmentReader) -> tuple[dict, dict]:
+    """最近一份系列页，与它所指条款文件最近一次的摘要。"""
+    page, terms = None, {}
+    for rec in reader.records():
+        if rec["kind"] == "rest_page" and rec["path"] == f"/series/{SERIES}":
+            page = rec
+        elif rec["kind"] == "contract_terms":
+            terms[rec["url"]] = rec
+    row = loads(page["raw"]).get("series") if page else None
+    if not isinstance(row, dict) or row.get("ticker") != SERIES or row.get("contract_terms_url") not in terms:
+        raise ValueError("参考目录缺少系列页，或缺少它所指的条款")
+    found = terms[row["contract_terms_url"]]
+    return row, {"sha256": found["blob_sha256"], "received_at_ns": found["received_at_ns"], "series_page": page["raw_ref"]}
+
+
+def fingerprints(records, series: dict) -> dict[str, set[str]]:
+    """各合约出现过的规则指纹，读不出规则的记为 unreadable。"""
     out = defaultdict(set)
     for rec in records:
-        if rec["kind"] != "rest_page" or rec["path"] not in SIDES:
-            continue
         try:
             rows = market_rows(rec["raw"])[0]
         except PageError:
             continue  # settled 另计
         for row in rows:
             try:
-                out[row["ticker"]].add(template(row, {"settlement_sources": [{"name": source}]}).fingerprint)
+                out[row["ticker"]].add(template(row, series).fingerprint)
             except DefinitionInvalid:
                 out[row["ticker"]].add("unreadable")
     return out
 
 
-def summary(catalog_dir: Path, first: int, last: int, approvals=APPROVALS) -> tuple[dict, bool]:
-    reader = SegmentReader(catalog_dir)
-    environment, known = one_environment(reader), [a for a in approvals if a.series_ticker == SERIES]
-    (source,) = {a.rule.settlement_source for a in known}
-    registered = {a.template_fingerprint: a.status for a in known}
-    contracts, skipped = settled(reader.records(), first, last)
-    prints, groups = fingerprints(reader.records(), source), defaultdict(Counter)
-    span = {}
+def summary(catalog_dir: Path, reference_dir: Path, first: int, last: int, approvals=APPROVALS) -> tuple[dict, bool]:
+    reader, other = SegmentReader(catalog_dir), SegmentReader(reference_dir)
+    environment, (series, terms) = one_environment(reader, other), reference(other)
+    registered = {a.template_fingerprint: a.status for a in approvals if (a.environment, a.series_ticker, a.terms_sha256) == (environment, SERIES, terms["sha256"])}
+    whole = {k: v for k, v in verify_runs(reader.records()).items() if v["chain_complete"] and v["start_proven"] and v["series"] == SERIES and v["began_at_ns"] > last * NS}
+    run = max(whole, key=lambda k: (whole[k]["began_at_ns"], k), default=None)
+    pages = [ref for side in SIDES for ref in whole[run]["pages"][side]] if run else []
+    chosen = set(pages)
+    chain = [r for r in reader.records() if r.get("raw_ref") in chosen]
+    contracts, skipped = settled(chain, first, last)
+    listed = set(whole[run]["tickers"]) if run else set()
+    extra, odd = settled((r for r in reader.records() if r.get("raw_ref") not in chosen), first, last)
+    prints, groups, span = fingerprints(chain, series), defaultdict(Counter), {}
     for m in contracts:
         name = next(iter(prints[m.ticker])) if len(prints[m.ticker]) == 1 else "changed"
         g, (a, b) = groups[name], span.get(name, (m.close_s, m.close_s))
@@ -70,19 +92,21 @@ def summary(catalog_dir: Path, first: int, last: int, approvals=APPROVALS) -> tu
             g["compared"] += 1
             g["contradictions"] += (value >= target) != (m.result == "yes")
             g[f"equal_{m.result}"] += value == target
-    whole = any(v["chain_complete"] and v["start_proven"] and v["series"] == SERIES and v["began_at_ns"] > last * NS for v in verify_runs(reader.records()).values())
+    outside = {"contracts": len({m.ticker for m in extra} - listed), "skipped": dict(sorted(odd.items()))}
     out = {
-        "environment": environment, "series": SERIES, "from_s": first, "to_s": last, "inputs": version(reader), "catalog_complete": whole, "damaged_spans": len(reader.damaged_spans()),
+        "environment": environment, "series": SERIES, "from_s": first, "to_s": last, "inputs": version(reader), "reference": version(other), "terms": terms, "damaged_spans": len(reader.damaged_spans()) + len(other.damaged_spans()),
+        "run": run and {"run_id": run, "began_at_ns": whole[run]["began_at_ns"], "pages": len(pages), "pages_sha256": digest(pages)}, "outside_run": outside,
         "contracts": len(contracts), "skipped": dict(sorted(skipped.items())), "unregistered": sum(g["contracts"] for f, g in groups.items() if f not in registered),
         "fingerprints": {f: {"status": registered.get(f, "unregistered"), "first_close_s": span[f][0], "last_close_s": span[f][1], **{k: groups[f][k] for k in ("contracts", "compared", "contradictions", "equal_yes", "equal_no", "unpublished", "other_results")}} for f in sorted(groups)},
     }  # fmt: skip
-    clean = whole and contracts and not out["damaged_spans"] and not skipped and not out["unregistered"] and not any(g["contradictions"] for g in groups.values())
+    clean = contracts and not (out["damaged_spans"] or skipped or outside["contracts"] or out["unregistered"]) and all(g["compared"] and not g["contradictions"] and not g["other_results"] for g in groups.values())
     return out, bool(clean)
 
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="按规则指纹核对 KXBTC15M 的结果、最终值与目标价，只输出份数")
     p.add_argument("--catalog-dir", required=True, type=Path)
+    p.add_argument("--reference-dir", required=True, type=Path)
     p.add_argument("--from", dest="first", required=True)
     p.add_argument("--to", dest="last", required=True)
     a = p.parse_args(argv)
@@ -90,7 +114,7 @@ def main(argv=None) -> int:
     if first is None or last is None or first % NS or last % NS or first >= last:
         p.error("--from 与 --to 须为带时区的整秒，且前者在先")
     try:
-        out, clean = summary(a.catalog_dir, first // NS, last // NS)
+        out, clean = summary(a.catalog_dir, a.reference_dir, first // NS, last // NS)
     except (OSError, ValueError, StoreFailed) as e:
         print(f"输入不可用：{e}", file=sys.stderr)
         return 1
