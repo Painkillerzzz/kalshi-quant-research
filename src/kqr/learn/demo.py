@@ -13,11 +13,11 @@ import numpy as np
 from kqr.data.types import Axis, FeatureSet, FeatureSpec, Sample, Sequence, SequenceSpec, Slice, Stamp, Step, Value, shard_of
 from kqr.learn.artifact import Artifact, runtime
 from kqr.learn.linear import SoftmaxLinear
-from kqr.learn.predictions import prediction, rows
+from kqr.learn.predictions import Predictor
 from kqr.learn.sequences import Collator, SeriesPrep
 from kqr.learn.tabular import TabularPrep
 from kqr.learn.training import Scope, Targets
-from kqr.models.interface import Abstention, Label, MarketTerms, Prediction, TrainingExample
+from kqr.models.interface import Label, MarketTerms, TrainingExample
 from kqr.research.experiment import SplitPlan
 from kqr.research.splits import assign
 
@@ -258,8 +258,5 @@ def predict(a: Artifact, samples: list[Slice]) -> np.ndarray:
     return demo_net.predict(a.arrays, Collator(static, SeriesPrep.from_json(a.preps["series"]))(samples), len(a.states))
 
 
-def answers(w: World, a: Artifact, samples: list[Slice], p: np.ndarray, *, now_ns: int) -> list[tuple[TrainingExample, Prediction | Abstention]]:
-    """接到共用评分 kqr.research.forecast.score。"""
-    asked = [request(w, s) for s in samples]
-    made = rows(samples, a, w.outcomes, [q.digest() for q in asked], p, now_ns=now_ns, mode="out_of_fold")
-    return [(example(w, s), prediction(r, q, a.card())) for s, r, q in zip(samples, made, asked, strict=True)]
+def predictor(w: World, a: Artifact) -> Predictor:
+    return Predictor(a, lambda samples: predict(a, samples), w.outcomes, lambda s: request(w, s))

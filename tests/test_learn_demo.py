@@ -14,7 +14,7 @@ if HAVE["numpy"]:
     import numpy as np
 
     from kqr.learn.artifact import Artifact
-    from kqr.learn.demo import DOMAINS, Memory, answers, build, predict, splits, train
+    from kqr.learn.demo import DOMAINS, Memory, build, predict, predictor, splits, train
 
 PATHS = ["table", pytest.param("deep", marks=needs("torch"))]
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -49,7 +49,7 @@ def test_train_save_reload_and_predict_one_at_a_time(worlds, name, path, tmp_pat
     bulk = predict(a, rows)
     assert (predict(b, rows) == bulk).all()
     assert np.allclose(np.concatenate([predict(b, [r]) for r in rows[:5]]), bulk[:5], atol=1e-6)
-    given = answers(w, a, rows, bulk, now_ns=a.ready_at_ns + 1)
+    given = predictor(w, b)(rows, mode="out_of_fold")
     assert len(given) == len(rows) and {p.card.model_version for _, p in given} == {a.version}
 
 

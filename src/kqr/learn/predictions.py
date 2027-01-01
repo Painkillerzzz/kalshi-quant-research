@@ -5,8 +5,9 @@
 """
 
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -127,3 +128,25 @@ def prediction(r: PredictionRow, request: PredictionRequest, card: ModelCard) ->
     return Prediction.answer(
         request, card=card, states=r.states, intervals={m: given.get(m, (p, p)) for m, p in points.items()}, interval_level=r.interval_level, evidence_ids=tuple(sorted(request.evidence_ids)),
     )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Predictor:
+    """推理入口，单样本与批量相同：一组切片进，逐样本给出（预测记录, 共用接口的应答）。
+
+    run 只做数值计算，返回 [样本, 状态] 的概率。时钟在 run 返回之后才读，晚到的结果不会写成准时。
+    """
+
+    model: Artifact
+    run: Callable[[Sequence[Slice]], np.ndarray]
+    outcomes: Outcomes
+    request: Callable[[Slice], PredictionRequest]
+    clock: Callable[[], int] = time.time_ns
+
+    def __call__(self, slices: Sequence[Slice], *, mode: str = "offline") -> list[tuple[PredictionRow, Prediction | Abstention]]:
+        if not slices:
+            return []
+        asked = [self.request(s) for s in slices]
+        p = self.run(slices)
+        made = rows(slices, self.model, self.outcomes, [q.digest() for q in asked], p, now_ns=self.clock(), mode=mode)
+        return [(r, prediction(r, q, self.model.card())) for r, q in zip(made, asked, strict=True)]

@@ -48,6 +48,7 @@ PYTHONPATH=src python -m kqr.learn --domain btc15m --path table --out 新目录
 
 - `Artifact` 保存特征版本、切分、预处理器、权重、种子、配置、提交与运行环境，重新装载时核对摘要。权重是 NumPy 数组，不用 pickle。同样输入重跑得到同一版本号，训练完成时刻另记。
 - 自研模型只需给出与状态表次序相同的概率，或数值与分位数；网络、损失与训练循环由研究者控制。
+- 推理入口是 `predictions.Predictor`：一组切片进，逐样本给出预测记录与共用接口的应答，单样本与批量相同，生成时间在模型算完之后才读。
 - `predictions.rows` 写成 `PredictionRow`，`predictions.prediction` 接到 [`kqr.models.interface`](../src/kqr/models/interface.py)，评分沿用 `kqr.research`。
 - 外部训练的预测用 `predictions.check` 入库：核对样本键、分组、快照、请求、状态次序与方向、训练截止与生成时间。没给出的样本记为放弃，留在覆盖分母里。
 - 二级模型的输入用 `predictions.stack`，只收折外预测。

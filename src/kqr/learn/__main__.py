@@ -19,8 +19,8 @@ def main() -> int:
     began = time.perf_counter()
     attempts = forbid_network()
     from kqr.learn.artifact import Artifact
-    from kqr.learn.demo import DOMAINS, answers, build, predict, request, splits, train
-    from kqr.learn.predictions import check, rows
+    from kqr.learn.demo import DOMAINS, build, example, predictor, splits, train
+    from kqr.learn.predictions import check
     from kqr.research.forecast import score
 
     parser = argparse.ArgumentParser(prog="python -m kqr.learn")
@@ -42,12 +42,11 @@ def main() -> int:
         model = Artifact.load(a.out / f"fold-{fold.scope.fold}")
         samples = [world.access.get(i) for i in sorted(fold.test)]
         start = time.perf_counter()
-        p = predict(model, samples)
+        found = predictor(world, model)(samples, mode="out_of_fold")
         seconds["predict"] += time.perf_counter() - start
-        now, asked = time.time_ns(), [request(world, s).digest() for s in samples]
-        made = check(rows(samples, model, world.outcomes, asked, p, now_ns=now, mode="out_of_fold"), samples, output="settlement", outcomes=world.outcomes, now_ns=now, request_digests=asked)
+        made = check([r for r, _ in found], samples, output="settlement", outcomes=world.outcomes, now_ns=time.time_ns(), request_digests=[r.request_digest for r, _ in found])
         lines += [json.dumps(asdict(r), ensure_ascii=False) for r in made]
-        pairs += answers(world, model, samples, p, now_ns=now)
+        pairs += [(example(world, s), p) for s, (_, p) in zip(samples, found, strict=True)]
         models.append({"fold": fold.scope.fold, "version": model.version, "train": len(fold.train), "validation": len(fold.validation), "test": len(fold.test), "excluded": dict(fold.excluded)})
     (a.out / "predictions.jsonl").write_text("\n".join(lines) + "\n")
     scores = score(pairs)

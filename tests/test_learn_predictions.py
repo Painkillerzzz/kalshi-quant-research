@@ -227,3 +227,33 @@ def test_value_rows_are_not_probabilities():
     (r,) = rows([s], a, None, [ask(s).digest()], np.array([71.5]), now_ns=NOW)
     with pytest.raises(ValueError, match="概率"):
         prediction(r, ask(s), a.card())
+
+
+# ---- 推理入口 ----
+
+
+def predictor(model=None, run=lambda s: np.tile([0.7, 0.3], (len(s), 1)), **kw):
+    from kqr.learn.predictions import Predictor
+
+    return Predictor(model or artifact(), run, outcomes, ask, **kw)
+
+
+def test_predictor_gives_record_and_shared_answer_for_one_or_many():
+    samples = [sample(i) for i in range(3)]
+    many = predictor(clock=lambda: NOW)(samples)
+    assert [r.sample_id for r, _ in many] == list(ids(samples)) and many[1] == predictor(clock=lambda: NOW)(samples[1:2])[0]
+    row, p = many[2]
+    p.check(ask(samples[2]))
+    assert p.p_yes("M2") == 0.7 and row.request_digest == ask(samples[2]).digest() and row.generated_at_ns == NOW
+    assert predictor()([]) == []
+
+
+def test_predictor_reads_the_clock_after_the_model_ran():
+    now = [T0]
+
+    def slow(s):
+        now[0] += 12 * S
+        return np.array([[0.5, 0.5]])
+
+    ((row, _),) = predictor(run=slow, clock=lambda: now[0])([sample(0)], mode="forward")
+    assert row.available_at_ns == T0 + 12 * S and not row.usable_at(T0 + 10 * S)
