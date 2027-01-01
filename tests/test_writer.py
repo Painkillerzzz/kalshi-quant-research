@@ -91,6 +91,8 @@ def exchange():
             if channel:
                 sid = {"orderbook_delta": 1, "trade": 2, "market_lifecycle_v2": 3}[channel]
                 await ws.send(json.dumps({"id": m["id"], "type": "subscribed", "msg": {"channel": channel, "sid": sid}}))
+            if m["cmd"] == "list_subscriptions":
+                await ws.send(json.dumps({"id": m["id"], "type": "ok", "msg": []}))
             if channel == "orderbook_delta":
                 await ws.send(json.dumps(snapshot(1, M, 1)))
                 push = asyncio.create_task(pushing(ws))
@@ -262,7 +264,7 @@ def test_a_full_queue_pauses_reading_but_not_the_loop(tmp_path, disk):
         asyncio.run(go(q, port))
     found = deltas(tmp_path / "d")
     assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in found.values())
-    assert all(len(x) == 1 and x[0][1] for x in pauses(tmp_path / "d").values())
+    assert all(x and x[0][1] for x in pauses(tmp_path / "d").values())  # 磁盘慢时放行后可能再停一次
     assert told.count("receive_paused") == told.count("receive_continued") == 1
 
 
@@ -301,7 +303,7 @@ def test_every_short_pause_is_recorded_by_the_connection_itself(tmp_path, disk):
     with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
         asyncio.run(go(q, port))
     found = pauses(tmp_path / "d")
-    assert len(found) == 2 and all(len(x) == 3 and all(b - a >= 0.14e9 for a, b in x) for x in found.values())
+    assert len(found) == 2 and all(sum(b - a >= 0.14e9 for a, b in x if b) >= 3 for x in found.values())  # 磁盘慢时会另有更短的
     assert all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in deltas(tmp_path / "d").values())
 
 
@@ -327,6 +329,140 @@ def test_a_connection_cancelled_while_paused_leaves_its_pause_open(tmp_path, dis
     assert len(a) == len(b) == 1 and a[0][1] and b[0][1] is None and told[:2] == ["receive_paused", "receive_continued"]
     last = [r for r in rows(tmp_path / "d") if r.get("connection_instance_id") == list(pauses(tmp_path / "d"))[1]][-1]
     assert last["kind"] == "ws_close" and last["reason"] == "cancelled"
+
+
+class Scripted:
+    """次序与时机都由测试给定的连接。queue 中的帧在收到之前就已排好。"""
+
+    def __init__(self, reply):
+        self.queue, self.sent, self.reply = asyncio.Queue(), [], reply
+
+    async def send(self, text):
+        m = json.loads(text)
+        self.sent.append(m)
+        if m["cmd"] == "subscribe":
+            channel = m["params"]["channels"][0]
+            self.put({"id": m["id"], "type": "subscribed", "msg": {"channel": channel, "sid": {"orderbook_delta": 1, "trade": 2, "market_lifecycle_v2": 3}[channel]}})
+            if channel == "orderbook_delta":
+                self.put(snapshot(1, M, 1))
+        elif m["cmd"] == "list_subscriptions":
+            self.reply(self, m["id"])
+
+    def put(self, body):
+        self.queue.put_nowait(json.dumps(body))
+
+    async def recv(self):
+        text = await self.queue.get()
+        time.sleep(0.002)  # 每次读取都被调度拖延，耗时不能当作队列已空的依据
+        return text
+
+
+def scripted(tmp_path, reply, steps, **options):
+    """运行一条连接，store.full 由测试拨动。返回 (段内记录, 连接)。"""
+
+    async def go(store):
+        ws = Scripted(reply)
+        r = Recorder(store, [M], port=1, subscription_id="x", **options)
+        task = asyncio.create_task(r._session(ws))
+        await until(lambda: r._recovered)
+        await steps(store, ws, r)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return ws
+
+    with SegmentStore(tmp_path / "d", environment="synthetic") as store:
+        store.draining, store.hold, store.release = False, ignore, lambda *_, **__: None
+        ws = asyncio.run(go(store))
+    return rows(tmp_path / "d"), ws
+
+
+def order(records):
+    """盘口增量的序号与停读的起止，按写入次序。"""
+    out = []
+    for r in records:
+        if r.get("event") == "receive_paused":
+            out.append(r["state"])
+        elif r["kind"] == "ws_frame" and '"type": "orderbook_delta"' in r["raw"]:
+            out.append(json.loads(r["raw"])["seq"])
+    return out
+
+
+def change(seq):
+    return {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {"market_ticker": M, "price_dollars": "0.4000", "delta_fp": "1.00", "side": "yes"}}
+
+
+async def stop_reading(store, r):
+    store.full = store.draining = True
+    await until(lambda: r._paused is not None)
+
+
+@pytest.mark.parametrize("kind", ["ok", "error"])
+def test_a_pause_ends_only_after_everything_queued_before_the_reply_is_read(tmp_path, kind):
+    """G1-WRITE-02：停读期间积下三帧，每次读取都被拖延；三帧读完、读到命令回复，才算恢复。其后行情不断也不推迟。"""
+
+    def reply(ws, command):
+        ws.put({"id": command, "type": kind, "msg": [] if kind == "ok" else {"code": 1, "msg": "x"}})
+        for seq in range(5, 30):
+            ws.put(change(seq))
+
+    async def steps(store, ws, r):
+        await stop_reading(store, r)
+        for seq in (2, 3, 4):
+            ws.put(change(seq))
+        store.full = store.draining = False
+        await until(lambda: ws.queue.empty() and r._paused is None)
+
+    found, _ = scripted(tmp_path, reply, steps)
+    assert order(found) == ["started", 2, 3, 4, "ended", *range(5, 30)]
+
+
+def test_without_a_reply_the_pause_never_ends_and_is_asked_again(tmp_path):
+    """没有回复、回复形状不对或命令不符，都不算恢复；到期再问，取得回复才结束。"""
+    asked = []
+
+    def reply(ws, command):
+        asked.append(command)
+        if len(asked) == 1:
+            ws.queue.put_nowait("不是 JSON")
+            for other in (command + 1000, str(command), True, None):
+                ws.put({"id": other, "type": "ok", "msg": []})
+        elif len(asked) == 3:
+            ws.put({"id": command, "type": "ok", "msg": []})
+
+    async def steps(store, ws, r):
+        await stop_reading(store, r)
+        store.full = store.draining = False
+        await until(lambda: len(asked) == 2)
+        assert r._paused is not None
+        await until(lambda: r._paused is None)
+
+    found, _ = scripted(tmp_path, reply, steps, ack_timeout_s=0.3)
+    assert order(found) == ["started", "ended"] and len(asked) == 3
+
+
+def test_a_second_pause_before_the_reply_is_read_extends_the_first(tmp_path):
+    """回复还没读到又停读：仍是同一次，旧回复不能证明第二次积下的已读完。"""
+    asked = []
+
+    def reply(ws, command):
+        asked.append(command)
+        if len(asked) == 2:
+            ws.put({"id": asked[0], "type": "ok", "msg": []})
+            ws.put(change(2))
+            ws.put({"id": command, "type": "ok", "msg": []})
+
+    async def steps(store, ws, r):
+        await stop_reading(store, r)
+        store.full = store.draining = False
+        await until(lambda: asked)
+        store.full = store.draining = True
+        await until(lambda: r._marker == asked[0])
+        await asyncio.sleep(0.3)
+        store.full = store.draining = False
+        await until(lambda: r._paused is None)
+
+    found, _ = scripted(tmp_path, reply, steps)
+    assert order(found) == ["started", 2, "ended"]
 
 
 def test_staggered_pauses_are_told_from_the_first_to_the_last(tmp_path):

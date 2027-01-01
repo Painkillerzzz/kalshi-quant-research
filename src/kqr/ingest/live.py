@@ -111,6 +111,7 @@ class Live:
         self._housekeeping: threading.Thread | None = None
         self._known: dict[str, dict[str, dict]] = {}  # 系列 → {市场: 最近一次目录给出的时间}，过期即删
         self._absent: dict[str, frozenset] = {}
+        self._skipping: set[str] = set()  # 因待写内容过多而没有采用最近一次目录的系列
         self._failing: dict[str, float] = {}  # 查询持续失败的系列 → 上次提示的时刻
         self._recorders: dict[str, Recorder] = {}
         self._resuming = resuming  # 刚从写满中恢复：存储已恢复，等首路收到快照后再报告行情恢复
@@ -205,6 +206,7 @@ class Live:
         """取目录并据此增减各路。任何一次坏目录（失败、截断、空页、骤减）都不影响仍应录制的各路。
 
         每个市场以最近一次目录给出的时间为准，录到收盘后的保留期结束；从目录中消失不算收盘。
+        待写内容过多时，取回的目录既不留存也不采用：选取总有当时的原页为证。现有各路照常录到已知的收盘，跳过的起止写入段内。
         """
         try:
             pages = await asyncio.to_thread(self._list, series)
@@ -217,19 +219,23 @@ class Live:
                 self._failing[series] = now
                 _notice("discovery_failed", series, str(e) if isinstance(e, RequestFailed | RequestRefused | PaginationError | PageError) else type(e).__name__)
         else:
+            skipping = self.store.full
+            if skipping != (series in self._skipping):
+                (self._skipping.add if skipping else self._skipping.discard)(series)
+                self.store.append({"kind": "storage_event", "source": "recorder", "event": "discovery_skipped", "state": "started" if skipping else "ended", "series": series, "since_ns": pages[0].response.received_at_ns if skipping else None, "received_at_ns": time.time_ns()})
             if self._failing.pop(series, None) is not None:
                 _notice("discovery_recovered", series, "目录查询已恢复")
             # 价格每次都变，只在市场集合、分组、状态、时间或定义改变时留存，否则目录页会远多于行情。
             # 未知字段一律算定义，其中可能有频繁变化的，因此仅定义改变时限频；未到时刻的留待下次比较，最终状态不会漏
             shape = tuple(sorted((r["ticker"], r["event_ticker"], str(r.get("status")), r["open_time"], r["close_time"]) for r in rows))
             last_shape, last_terms, at = self._shape.get(series, (None, None, 0.0))
-            # 待写内容过多时先不留存，形状不更新，下一轮自然补上
-            if not self.store.full and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
+            if not skipping and (shape != last_shape or terms != last_terms and time.monotonic() - at >= TERMS_EVERY_S):
                 for p in pages:
                     r = p.response
                     self.store.append({"kind": "rest_page", "source": "kalshi_rest", "path": r.path, "params": r.params, "received_at_ns": r.received_at_ns, "raw": r.text})
                 self._shape[series] = shape, terms, time.monotonic()
-            self._merge(series, rows)
+            if not skipping:
+                self._merge(series, rows)
         now = self.public.clock()
         known = self._known.get(series, {})
         for m in [m for m, r in known.items() if now >= utc_ns(r["close_time"]) + self.config.linger_s * NS]:

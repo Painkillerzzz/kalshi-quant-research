@@ -8,7 +8,7 @@ Event 与 sources 都可以由任何人构造：时刻范围成对且单调不�
 没有同源记录的运行只能作合成诊断，不得用于真实评估。记录本身不是签名，需要时以相同输入经入口重跑核对。
 """
 
-from bisect import bisect_left
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path
@@ -22,7 +22,7 @@ from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, repl
 from kqr.replay.record import Tally, lines, plain
 from kqr.replay.timeline import book_events, book_feed
 
-RECORD_SCHEMA = "book-provenance/2"  # /1 的裁窗清单没有版本与可用盘口的时段，不再接受
+RECORD_SCHEMA = "book-provenance/3"  # /1 的裁窗清单没有版本，/2 没有逐次决策的覆盖，不再接受
 
 
 class Unverified(RuntimeError):
@@ -38,6 +38,27 @@ def _covered(w: BookWindow, start_ns: int, end_ns: int, latency) -> None:
 def _record(**values) -> dict:
     record = {"schema": RECORD_SCHEMA, **values}
     return record | {"record_sha256": digest(record)}
+
+
+def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int) -> list[list]:
+    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因]。
+
+    撮合按交易所线判断，策略按收到时刻减去行情延迟压力查询，两者可以不同。各段合起来恰为全部决策，坏段不剔除。
+    """
+    out, entity = [], (books.environment, "book", w.market)
+    turns = books.update_times(w.market, 0, max(times[-1] - stress_ns, 0) + 1)  # 可见状态只在这些时刻改变
+    last = reason = None
+    for i, t in enumerate(times):
+        usable = bool((k := bisect_right(w.usable, t, key=lambda x: x[0])) and t < w.usable[k - 1][1])
+        known = t - stress_ns
+        if (turn := bisect_right(turns, known)) != last:
+            a = books.as_of(entity, known, max_age_ns=None)
+            last, reason = turn, None if a.ok else ":".join(x for x in (a.reason, a.detail) if x)
+        if out and out[-1][2:] == [usable, reason]:
+            out[-1][1] = i + 1
+        else:
+            out.append([i, i + 1, usable, reason])
+    return out
 
 
 def replay_from_books(
@@ -72,6 +93,7 @@ def replay_from_books(
     return result, _record(
         policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
+        coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns) for w in windows},
     )  # fmt: skip
 
 
@@ -113,7 +135,7 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
 
     同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：记录与运行相符；目标市场非空，逐一有窗口，且至少一次决策
-    时有可用盘口，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
+    时撮合有可用盘口、策略也看得到，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
     发生在该市场的窗口之内。
     撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
     """
@@ -133,7 +155,7 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
     for t in result.trace:
         if t["type"] == "report":
             reports.setdefault(t["report"]["request_id"], []).append(t["report"])
-        elif t["type"] == "gate":
+        elif t["type"] in ("gate", "guard"):  # guard 为账户自行撤单
             cancels |= {s["request_id"] for s in t["submissions"] if s["body"].keys() == cancel_fields}
     for t in result.trace:
         if t["type"] != "arrival":
@@ -146,6 +168,5 @@ def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]
             raise Unverified(f"请求 {t['request_id']} 没有终结")
         if max([t["at_ns"], *(r["occurred_at_ns"] for r in got)]) >= windows[market]["end_ns"]:
             raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
-    times = range(*(result.manifest[k] for k in ("start_ns", "end_ns", "step_ns")))
-    if empty := sorted(m for m in targets if not any(times[bisect_left(times, a) : bisect_left(times, b)] for a, b in windows[m]["usable"])):
-        raise Unverified(f"目标市场在各次决策时都没有可用盘口：{', '.join(empty)}")
+    if empty := sorted(m for m in targets if not any(usable and reason is None for _, _, usable, reason in record["coverage"][m])):
+        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到可用盘口：{', '.join(empty)}")

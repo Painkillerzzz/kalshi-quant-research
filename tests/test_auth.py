@@ -16,7 +16,6 @@ import time
 import traceback
 from http import HTTPStatus
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -483,24 +482,39 @@ def test_rollover_overlaps_and_leaves_other_lanes_alone(tmp_path, keys):
     assert not [h for p, _, h in ex.rest if not p.endswith("/api_keys") and any(k.upper().startswith("KALSHI") for k in h)]  # 公开请求不签名
 
 
-def test_directory_pages_wait_while_too_much_is_pending(tmp_path, keys, monkeypatch):
-    """待写内容过多时目录页不再入队，降下来后的下一轮补上。"""
+@pytest.mark.parametrize("change", ["新增", "提前收盘"])
+def test_a_directory_that_was_not_kept_is_not_acted_upon(tmp_path, keys, monkeypatch, change):
+    """G1-WRITE-05：待写内容过多时目录短暂变化、恢复前又变回原样。没有留存的目录不影响选取，跳过的起止写入段内。"""
     ex = Exchange()
-    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+    usual = ("SYNB-1", ["SYNB-1-T"], -60, 600)
+    ex.list(usual)
 
     async def steps(live):
-        await until(lambda: live._shape.get("SYNB"))
-        store, live.store = live.store, SimpleNamespace(full=True, root=live.store.root)  # 只换目录这一侧，没有 append
-        ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNB-2", ["SYNB-2-T"], 300, 900))
-        seen, before = len(ex.rest), live._shape["SYNB"]
+        await until(lambda: "SYNB-1#a" in live.lanes)
+        monkeypatch.setattr(live.store, "full", True, raising=False)
+        monkeypatch.setattr(live.store, "draining", True, raising=False)
+        monkeypatch.setattr(live.store, "hold", lambda *_: None, raising=False)
+        monkeypatch.setattr(live.store, "release", lambda *_, **__: None, raising=False)
+        before, known = live._shape["SYNB"], dict(live._known["SYNB"])
+        ex.list(usual, ("SYNB-2", ["SYNB-2-T"], -60, 900)) if change == "新增" else ex.list(("SYNB-1", ["SYNB-1-T"], -60, -30))
+        seen = len(ex.rest)
+        await until(lambda: len(ex.rest) >= seen + 6)
+        assert live._shape["SYNB"] == before and live._known["SYNB"] == known and set(live.lanes) == {"SYNB-1#a"}
+        ex.list(usual)
+        seen = len(ex.rest)
         await until(lambda: len(ex.rest) >= seen + 4)
-        assert live._shape["SYNB"] == before
-        live.store = store
-        await until(lambda: live._shape["SYNB"] != before)
+        live.store.full = live.store.draining = False
+        await until(lambda: "SYNB" not in live._skipping)
+        ex.list(usual, ("SYNB-3", ["SYNB-3-T"], -60, 900))  # 恢复后的变化照常留存并采用
+        await until(lambda: "SYNB-3#a" in live._recorders and live._recorders["SYNB-3#a"]._recovered)
 
-    root = live_run(tmp_path, keys, ex, steps, copies=1)
-    pages = [r["raw"] for r in SegmentReader(root).records() if r["kind"] == "rest_page" and r["path"] == "/markets"]
-    assert sum("SYNB-2" in x for x in pages) == 1
+    rows = list(SegmentReader(live_run(tmp_path, keys, ex, steps, copies=1)).records())
+    skipped = [r for r in rows if r.get("event") == "discovery_skipped" and r["series"] == "SYNB"]
+    assert [r["state"] for r in skipped] == ["started", "ended"] and skipped[0]["since_ns"] <= skipped[0]["received_at_ns"]
+    pages = [r["raw"] for r in rows if r["kind"] == "rest_page" and r["path"] == "/markets"]
+    assert not any("SYNB-2" in p for p in pages) and "SYNB-3" in pages[-1]
+    opened = {m for r in rows if r["kind"] == "ws_open" for m in r["subscription"]["market_tickers"]}
+    assert opened == {"SYNB-1-T", "SYNB-3-T"}
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):
