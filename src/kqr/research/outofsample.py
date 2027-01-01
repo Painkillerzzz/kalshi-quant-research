@@ -287,13 +287,15 @@ class OutOfSample:
         e, names, out = self._e, rivals(self._e, setup.scenario), {}
         if not names:
             return out
-        check_replay(cases, done.source.events, range(setup.start_ns, setup.decision_end_ns, setup.step_ns))
+        answerable = check_replay(cases, done.source.events, range(setup.start_ns, setup.decision_end_ns, setup.step_ns))
         for side in ("model", *names):
-            check_answers(cases, side, setup.environment, done.forecasts.get(side) or ())
-        total = sum(len(c.markets) for c in cases)
-        out |= {"coverage:total": str(total), "coverage:excluded": str(sum(len(c.markets) for c in cases if c.excluded is not None)),
-                "coverage:unsettled": str(sum(len(c.markets) for c in cases if c.excluded is None and not c.labels))}  # fmt: skip
-        if not any(c.answerable for c in cases):
+            check_answers(answerable, side, setup.environment, setup.fit_cutoff_ns, done.forecasts.get(side) or ())
+        count = lambda rows: sum(len(c.markets) for c in rows)  # noqa: E731
+        total = count(cases)
+        out |= {"coverage:total": str(total), "coverage:excluded": str(count(c for c in cases if c.excluded is not None)),
+                "coverage:unsettled": str(count(c for c in cases if c.excluded is None and not c.labels)),
+                "coverage:closed": str(count(c for c in cases if c.excluded is None and c.labels) - count(answerable))}  # fmt: skip
+        if not answerable:
             return out | {COVERAGE: "0"}
         scores = {side: score(done.forecasts[side]) for side in ("model", *names)}
         out |= {f"coverage:{side}": text(len(s.rows) / total) for side, s in scores.items()}

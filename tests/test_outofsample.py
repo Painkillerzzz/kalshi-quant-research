@@ -10,7 +10,7 @@ from test_trading_export import ENV, FEES, FREE, RULES, D, Fees, H, World
 
 from kqr.ledger.fees import terms_from_version
 from kqr.models.interface import Abstention, Label, MarketTerms, ModelCard, Prediction, PredictionRequest, State, TrainingExample
-from kqr.replay.api import Tier
+from kqr.replay.api import Kind, Tier
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.research.experiment import BASE, Experiment, evidence_names
@@ -376,7 +376,7 @@ def test_the_protocol_is_part_of_every_attempt(registry):
 
 def case(day, hour=2, result="yes", series="SYN", excluded=None, close=12):
     m = MarketTerms(f"M{day}", "sha", "greater", "1", None, "x", day * D + close * H, "def", "V1", 0)
-    labels = (Label(m.ticker, result, "e", "V1", day * D + 12 * H),) if result else ()
+    labels = (Label(m.ticker, result, "ev-r", "V1", day * D + 12 * H),) if result else ()
     return Case(series, f"EV-M{day}", (m,), int(day * D + hour * H), f"EV-M{day}", labels, excluded)
 
 
@@ -385,19 +385,19 @@ def cases(times, end):
     return [case(day, hour) for day in range(times.start // D, end // D) for hour in range(1, 12) if day * D + hour * H in times]
 
 
-def answer(c, p):
+def answer(c, p, fit=0):
     """p 为空即放弃。"""
     req = PredictionRequest(ENV, c.series_ticker, c.event_ticker, c.markets, c.decision_time_ns, "f", ())
-    (m,), card = c.markets, ModelCard("m", "1", "raw", "f", 0)
+    (m,), card = c.markets, ModelCard("m", "1", "raw", "f", fit)
     given = Abstention.answer(req, "hard") if p is None else Prediction.answer(
         req, card=card, states=(State("yes", p, (m.ticker,)), State("no", 1 - p), State("x", 0.0, abnormal=True)), intervals={m.ticker: (p, p)}, interval_level=None, evidence_ids=())  # fmt: skip
     return TrainingExample(req, c.labels, c.group_id), given
 
 
-def both(model=lambda c: 0.8, mid=lambda c: 0.5, keep=lambda c: True, extra=()):
+def both(model=lambda c: 0.8, mid=lambda c: 0.5, keep=lambda c: True, extra=(), fit=lambda side, c, setup: 0):
     def change(setup, parts):
         asked = [c for c in cases(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if keep(c)] + list(extra)
-        parts["forecasts"] = {"model": [answer(c, model(c)) for c in asked], "market_mid": [answer(c, mid(c)) for c in asked]}
+        parts["forecasts"] = {k: [answer(c, p(c), fit(k, c, setup)) for c in asked] for k, p in (("model", model), ("market_mid", mid))}
     return change
 
 
@@ -480,10 +480,106 @@ def test_honest_abstentions_stay_in_the_denominator(registry, hard, coverage, ou
 ])  # fmt: skip
 def test_the_universe_itself_is_checked_against_the_registration_and_the_replay(registry, universe, match):
     def change(setup, parts):
-        asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.answerable]
+        asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.labels]
         parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
     with pytest.raises(ValueError, match=match):
         judged(registry, change, universe)
+
+
+def listing(hour, **label):
+    """在每天正常的各项之外多列一项，并可改写全部标签。"""
+    def universe(times, end):
+        out = cases(times, end)
+        out += [case(day, h) for day in range(times.start // D, end // D) for h in hour]
+        return [replace(c, labels=tuple(replace(x, **{k: v(x) for k, v in label.items()}) for x in c.labels)) for c in out]
+    return universe
+
+
+def settled(setup, parts, **kw):
+    w = parts["world"]
+    for day in range(setup.start_ns // D, setup.end_ns // D):
+        w.settle(day * D + 14 * H, 0, f"M{day}", revision=1, pay=False, **kw)
+
+
+def closes(hour):
+    def change(setup, parts):
+        for day in range(setup.start_ns // D, setup.end_ns // D):
+            parts["world"].event(day * D + hour * H, Kind.MARKET_CLOSE, None, f"M{day}", stream="life")
+    return change
+
+
+def answering(universe, *changes):
+    """双方对可以作答的各项之外，也回答 `universe` 所列的其余各项。"""
+    def change(setup, parts):
+        for x in changes:
+            x(setup, parts)
+        asked = [c for c in universe(range(setup.start_ns, setup.decision_end_ns, H), setup.end_ns) if c.labels[0].available_at_ns > c.decision_time_ns]
+        parts["forecasts"] = {k: [answer(c, p) for c in asked] for k, p in (("model", 0.8), ("market_mid", 0.5))}
+    return change
+
+
+@pytest.mark.parametrize("hour, changes, label", [
+    (12, (), {"available_at_ns": lambda x: x.available_at_ns + 2 * H}),  # 公布同刻，标签自称两小时后才可知
+    (13, (), {"available_at_ns": lambda x: x.available_at_ns + 2 * H}),  # 公布之后
+    (13, (), {"evidence_id": lambda x: "other"}),
+])  # fmt: skip
+def test_a_label_cannot_claim_to_be_known_later_than_it_was(registry, hour, changes, label):
+    """G5-EVAL-22：标签的可见时刻与证据须就是回放中的那一次公布。"""
+    universe = listing([hour], **label)
+    with pytest.raises(ValueError, match="结算不符"):
+        judged(registry, answering(universe, *changes), universe)
+
+
+CORRECTED = {"result": lambda x: "no", "available_at_ns": lambda x: x.available_at_ns + 2 * H}
+
+
+@pytest.mark.parametrize("hour, changes, label", [
+    (12, (settled,), CORRECTED), (13, (settled,), CORRECTED),  # 首次公布之后、改判之前
+    (10, (closes(10),), {}), (11, (closes(10),), {}),  # 收盘同刻，收盘至公布之间
+])  # fmt: skip
+def test_nothing_is_scored_once_trading_ended_or_a_result_was_out(registry, hour, changes, label):
+    """G5-EVAL-22：已收盘或已出结果的时刻即使列入全集也不得作答，只留在分母里；改判不重新打开预测区间。"""
+    late = lambda ts, end: [c for c in listing([12, 13] if label else [], **label)(ts, end)]  # noqa: E731
+    with pytest.raises(ValueError, match="不可作答"):
+        judged(registry, answering(late, *changes), late)
+    first = 12 if label else 10
+
+    def honest(setup, parts):
+        answering(lambda ts, end: [c for c in late(ts, end) if c.decision_time_ns % D < first * H], *changes)(setup, parts)
+    m = judged(registry, honest, late)[0][0].metrics
+    assert (m["coverage:total"], m["coverage:closed"]) == (("26", "4") if label else ("22", "4"))
+    assert float(m["coverage"]) == pytest.approx(22 / 26 if label else 18 / 22)
+    assert float(m["brier_minus_market_mid"]) == pytest.approx(0.64 - 0.25 if label else -0.21)
+
+
+def test_decisions_before_any_quote_stay_in_the_denominator(registry):
+    universe = listing([0])
+    with pytest.raises(ValueError, match="不可作答"):
+        judged(registry, answering(universe), universe)
+    assert judged(registry, both(), universe)[0][0].metrics["coverage:closed"] == "2"
+
+
+@pytest.mark.parametrize("side", ["model", "market_mid"])
+@pytest.mark.parametrize("late, ok", [(0, True), (1, False), (7 * D, False)])
+def test_every_prediction_uses_a_model_fitted_before_the_cutoff(registry, tmp_path, side, late, ok):
+    """G5-EVAL-23：策略声明合规不够，逐份核对预测卡；拟合早于决策但晚于训练截止也不行。盲测失败仍封存。"""
+    def fit(k, c, setup):
+        """`side` 每个时段最后一天第一项的预测用晚拟合的模型。"""
+        return setup.fit_cutoff_ns + (late if on and k == side and c.decision_time_ns == setup.end_ns - D + H else 0)
+    on = True
+    d = desk(registry, Lab(change=both(fit=fit)), rated(), universe=cases, universe_id="all/1")
+    if ok:
+        assert len(go(d)) == 10
+        return
+    with pytest.raises(ValueError, match="训练截止"):
+        go(d)
+    assert [r["status"] for r in finished(registry)] == ["failed"]
+    on = False
+    go(d)
+    on = True
+    with pytest.raises(BlindRefused, match="中断"):
+        d.blind({"size": "100"}, seed=1, code_commit=CODE)
+    assert "训练截止" in next((tmp_path / "sealed").iterdir()).read_text()
 
 
 def test_registered_exclusions_count_against_coverage(registry):
