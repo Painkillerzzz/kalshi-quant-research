@@ -22,18 +22,18 @@ class Quotes:
 
     features = FeatureSet("audit", "1", (BID,), (SequenceSpec("path", "grid", 3 * S, 3, (BID,), step_ns=S),))
 
-    def __init__(self, trades=False):
-        self.trades = trades
+    def __init__(self, trades=False, max_age_ns=None):
+        self.trades, self.age = trades, max_age_ns
 
     def extract(self, row, view):
         if self.trades:
             view.trades(M1, since_ns=view.now_ns - S)
         cell = lambda a: (a.value.bids[0][0], None) if a.ok else (None, a.reason)  # noqa: E731
-        now = view.as_of((ENV, "book", M1), max_age_ns=None)
+        now = view.as_of((ENV, "book", M1), max_age_ns=self.age)
         steps = []
         for back in (2, 1, 0):
             at = view.now_ns - back * S
-            a = view.book_at(M1, at, max_age_ns=None)
+            a = view.book_at(M1, at, max_age_ns=self.age)
             value, reason = cell(a)
             steps.append(Step(at, (value,), (reason,), stamp_of(a)))
         return TERMS, (Value("bid", *cell(now), stamp_of(now)),), (Sequence("path", tuple(steps)),)
@@ -58,8 +58,8 @@ def restarted(back):
     return segment(t, 20.5 - back, (21 - back, 30, 40), "c2", "a", price="0.4100")
 
 
-def run(s, rows, trades=False):
-    return audit(rows, lambda: (Quotes(trades), {"book": s}), SNAP, METHOD)
+def run(s, rows, trades=False, max_age_ns=None):
+    return audit(rows, lambda: (Quotes(trades, max_age_ns), {"book": s}), SNAP, METHOD)
 
 
 def summed(rows, audits, source="book"):
@@ -111,7 +111,27 @@ def test_the_book_that_was_used_must_itself_be_certified(store):  # noqa: F811
     s = store(None, rows=in_order(t))
     assert s.certified_as_of(M1, 15 * S).ok
     rows = [row(11), row(16)]
-    assert states(rows, run(s, rows)) == [("valid", None), ("gap", "used_lane_not_certified")]
+    assert states(rows, run(s, rows)) == [("valid", None), ("gap", "received_late")]
+
+
+@pytest.mark.parametrize("bad", [{"c1"}, {"c2"}, {"c1", "c2"}, set()], ids=["先一路被推翻", "后一路被推翻", "都被推翻", "都获认证"])
+def test_the_lane_is_the_one_read_under_the_age_limit(store, bad):  # noqa: F811
+    """先一路证明到 8 秒，后一路到 12 秒，上限 6 秒：13 秒读先一路，17 秒读后一路。"""
+    t, good = Books().open(0, "c1", markets=(M1,), sub="a").open(0, "c2", markets=(M1,), sub="b"), {"yes": [["0.4000", "7.00"]]}
+    for at, conn in ((8, "c1"), (12, "c2")):
+        t.snap(at, 1, conn=conn, levels=good)
+    for conn in ("c1", "c2"):
+        t.snap(20, 2, conn=conn, levels={"yes": [["0.4000", "1.00"]]} if conn in bad else good)
+    for conn in ("c1", "c2"):
+        t.delta(40, 3, conn=conn)
+    rows = [row(13), row(17)]
+    wrong = ("gap", "snapshot_mismatch")
+    assert states(rows, run(store(t), rows, max_age_ns=6 * S)) == [wrong if conn in bad else ("valid", None) for conn in ("c1", "c2")]
+
+
+def test_a_book_too_old_to_be_read_is_not_certified(store):  # noqa: F811
+    rows = [row(19)]
+    assert states(rows, run(store(segment(Books(), 0, (10, 40), "c1", "a")), rows, max_age_ns=6 * S)) == [("gap", "stale")]
 
 
 def test_no_records_yet_is_a_gap_and_a_proven_close_is_not(store):  # noqa: F811

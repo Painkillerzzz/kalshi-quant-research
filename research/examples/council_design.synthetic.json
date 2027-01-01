@@ -1,0 +1,23 @@
+{
+  "llm_enabled": true,
+  "baselines": {"uniform": "base"},
+  "reference": "uniform",
+  "market_price_inputs": ["mid_price"],
+  "calls_per_sample": 27,
+  "calls_total": 2000,
+  "panels": [
+    {
+      "name": "trio",
+      "view": "base",
+      "answer_timeout_ns": 30000000000,
+      "members": [
+        {"member_id": "a", "provider": "fixture", "model_id": "synthetic-a", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0},
+        {"member_id": "b", "provider": "fixture", "model_id": "synthetic-b", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0},
+        {"member_id": "c", "provider": "fixture", "model_id": "synthetic-c", "model_version": "1", "prompt_version": "demo-1", "knowledge_cutoff_ns": 0}
+      ],
+      "rules": [{"name": "max_voting"}, {"name": "max_voting", "strict_majority": true}, {"name": "mean_probability"}],
+      "debate": {"rounds": 1, "challenge_timeout_ns": 20000000000, "revise_timeout_ns": 20000000000, "stop_spread": 0.02},
+      "repeat_control": true
+    }
+  ]
+}
