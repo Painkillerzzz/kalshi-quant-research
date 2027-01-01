@@ -9,7 +9,7 @@ from kqr.ingest.evidence import verify_evidence
 from kqr.ingest.reference import TermsClient
 from kqr.ingest.rest import Endpoint, ReadClient
 from kqr.ingest.segments import SegmentStore
-from kqr.nba.capture import Capture, main
+from kqr.nba.capture import GAP_S, Capture, main
 from kqr.nba.fixtures import SERIES, NbaCatalog
 
 URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
@@ -17,6 +17,8 @@ URL = "https://assets.kalshi.com/contract_terms/SYN.pdf"
 
 def site(pairs, broken=()):
     def respond(path, q, n):
+        if "limit" in broken and path == "/milestones":
+            return 429, {}, {}
         if path in broken or q.get("related_event_ticker") in broken:
             return 404, {}, {}
         if path.startswith("/contract_terms/"):
@@ -30,9 +32,9 @@ def site(pairs, broken=()):
     return respond
 
 
-def rounds(tmp_path, pairs, n=1, broken=(), grow=None):
+def rounds(tmp_path, pairs, n=1, broken=(), grow=None, naps=None, **kw):
     with http_server(site(pairs, broken)) as (port, seen), SegmentStore(tmp_path / "d", environment="synthetic") as store:
-        c = Capture(store, ReadClient(Endpoint("synthetic", port), sleep=lambda s: None), TermsClient(port))
+        c = Capture(store, ReadClient(Endpoint("synthetic", port), sleep=lambda s: None), TermsClient(port), sleep=(naps if naps is not None else []).append, **kw)
         failed = []
         for i in range(n):
             failed.append(c.round())
@@ -57,9 +59,21 @@ def test_单项失败留痕后继续并在下一轮补取(tmp_path):
     assert [r["job"] for r in rows if r["kind"] == "schedule_event"] == [f"nba:fixture:{event('AAABBB')}"] * 2
 
 
-def test_目录失败时不误认为已取过(tmp_path):
+def test_目录失败时没有赛程可取_已取得的系列页不重复请求(tmp_path):
     failed, seen, _ = rounds(tmp_path, ["AAABBB"], n=2, broken=("/markets",))
-    assert failed == [["markets"]] * 2 and seen.count((SERIES, "")) == 2
+    assert failed == [["markets"]] * 2 and seen.count((SERIES, "")) == 1 and not any(p for _, p in seen)
+
+
+def test_赛程分摊到各轮_相邻请求留间隔(tmp_path):
+    naps = []
+    failed, seen, _ = rounds(tmp_path, ["AAABBB", "CCCDDD", "EEEFFF"], n=3, batch=2, naps=naps)
+    assert failed == [[], [], []] and [p for _, p in seen if p] == ["AAABBB", "CCCDDD", "EEEFFF"]
+    assert [p for p, _ in seen].count("markets") == 3 and naps == [GAP_S] * 4
+
+
+def test_被限流即停下本轮_不再请求其余各场(tmp_path):
+    failed, seen, _ = rounds(tmp_path, ["AAABBB", "CCCDDD"], broken=("limit",))
+    assert failed == [[f"fixture:{event('AAABBB')}"]] and not any(p == "CCCDDD" for _, p in seen)
 
 
 def test_入口只取一轮并以退出码表示失败(tmp_path):
