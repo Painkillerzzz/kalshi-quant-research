@@ -146,7 +146,7 @@ PYTHONPATH=src .venv/bin/python -m kqr.nba.capture --environment prod --data-dir
 ```bash
 export PYTHONPATH=src
 .venv/bin/python -m kqr.nba build --data-dir <留存目录> --environment prod --at <时刻> --licenses <许可登记>.json [--forecasts 概率.csv] --out slate.json
-.venv/bin/python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --source external --out report.json
+.venv/bin/python -m kqr.nba evaluate --slate slate.json --config <私有配置>.json --licenses <许可登记>.json --source external --out report.json
 .venv/bin/python -m kqr.nba evaluate --synthetic --out report.json   # 三场合成场景，含成交与结算
 ```
 
@@ -193,7 +193,9 @@ export PYTHONPATH=src
 - 实体用事件代码，不用里程碑标识：后者可能晚于上市才知道，补到之后样本键会变。一个事件恰对应一场由入样核对。
 - 两个市场合并取优后，缺一侧记 `no_level`，交叉记 `invalid_book`。
 - 来源按事实类别登记许可：`fixture`、`listing`、`past`、`quote`。`listing` 含目录页、系列页与条款文件。场次由赛程与目录共同选出，主客队身份取自赛程，所以每一列都声明 `fixture` 与 `listing`，合约条款也由这两类派生，任一类不准许即一列也读不到；近况与报价各列另加 `past` 或 `quote`。
-- 用留存生成数据集或快照时，四类来源都须准许本地使用与留存，缺一项即退出，不打开留存，不写文件。写盘前与写完改名前会重新读登记，其间撤回的整份不落盘。训练等用途另在读取时核对，准许留存不等于准许训练。只有 `--synthetic` 的内置场景不核对。
+- 用留存生成数据集或快照时，四类来源都须准许本地使用与留存，缺一项即退出，不打开留存，不写文件。写出先放在同目录的暂存路径，全部写完并落盘后再读一次登记，随即改名到位：并发的撤回以这一次读取为准，此前撤回的整份删除，此后撤回的由读取一方核对。训练等用途另在读取时核对，准许留存不等于准许训练。
+- 外部概率表另以 `forecast` 登记，打开之前核对，与页是否内置、是否只供探索无关；首次可用的证明只说明时间，不代替许可。`evaluate` 的报告也是派生内容，按快照所含的全部来源核对，快照里有概率表内容的，即使评估别的来源也须准许 `forecast`。只有内置场景，以及与它重新算出的逐项相同的快照不核对，文件里自称合成不算。
+- 登记里同一来源或同一用途写了两次即拒绝。
 - 清单按来源各自统计可用条数、日数与起止时刻，只算可用的事实；矛盾、缺档、交叉、读不出，以及见过却没有本类事实的比赛、市场或球队，按原因列在 `gaps`。没有可用事实的来源不标为可预测，没有收到过的连是否采到也留空。应有多少没有独立来源可对，一律留空。
 
 限制：没有独立的赛程来源，来源里有而从未上市或留存没见到的比赛不在全集内，`no_game_seen` 也分不清当天无赛与漏采；休息时间取自赛程页附带的近五场，来源漏列时会偏大。

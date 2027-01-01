@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from kqr.core.canonical import sha256
+from kqr.data import vault
 from kqr.data.store import Dataset
 from kqr.data.vault import Vault, write_labels
 from kqr.nba.__main__ import main
@@ -55,10 +56,10 @@ def test_单场与赛日取得同一批标签并按截止时刻读取(tmp_path, 
     assert rows == convert(p, universe["slate"])[0] and len(rows) == 6
     assert states == {"AAABBB-AAA": "usable", "AAABBB-BBB": "usable", "CCCDDD-CCC": "usable", "CCCDDD-DDD": "usable", "EEEFFF-EEE": "scalar", "EEEFFF-FFF": "scalar"}
     write_labels(tmp_path / "l", rows)
-    vault = Vault(tmp_path / "l", universe["game"])
+    first_vault = Vault(tmp_path / "l", universe["game"])
     first = {r.event_tickers[0]: r.sample.sample_id for r in universe["game"] if r.selected}
-    assert vault.known_at(first.values()) == {first[A]: NIGHT, first[C]: NIGHT + HOUR, first[E]: NIGHT + 60 * HOUR}
-    got = vault.scorer(NIGHT)([first[A], first[C]])
+    assert first_vault.known_at(first.values()) == {first[A]: NIGHT, first[C]: NIGHT + HOUR, first[E]: NIGHT + 60 * HOUR}
+    got = first_vault.scorer(NIGHT)([first[A], first[C]])
     assert [x.result for x in got[first[A]]] == ["no", "yes"] and first[C] not in got  # 市场次序随样本，先主队后客队
     slate = Vault(tmp_path / "l", universe["slate"])
     day = next(r for r in universe["slate"] if r.selected)
@@ -153,3 +154,26 @@ def test_由留存写标签须先有两类来源的许可(tmp_path, monkeypatch,
     out = tmp_path / "labels"
     assert main(["labels", "--dataset", str(data), "--data-dir", "light", "--data-dir", "book", "--licenses", str(f), "--out", str(out)]) == code
     assert out.exists() == (not code) and opened == ([] if code else ["light", "book"])
+
+
+@pytest.mark.parametrize("stage", ["write_rows", "publish"])
+def test_标签写完后撤回留存许可_正式与暂存都不留(tmp_path, monkeypatch, stage):
+    data, f = tmp_path / "data", tmp_path / "licenses.json"
+    assert main(["dataset", "--task", "game", "--synthetic", "--out", str(data)]) == 0
+
+    def register(store):
+        f.write_text(json.dumps({k: {"local_use": "allowed", "store": store, "basis": "合成数据"} for k in ("listing", "lifecycle")}), encoding="utf-8")
+
+    def after(*a, **kw):
+        out = real(*a, **kw)
+        register("denied")
+        return out
+
+    register("allowed")
+    pages = results(listed(), NIGHT, "AAABBB", "1.0000", "0.0000")
+    monkeypatch.setattr("kqr.ingest.segments.SegmentReader", lambda root: type("R", (), {"records": lambda self: iter(pages.rows)})())
+    command = ["labels", "--dataset", str(data), "--data-dir", "light", "--licenses", str(f)]
+    assert main([*command, "--out", str(tmp_path / "before")]) == 0
+    real = getattr(vault, stage)
+    monkeypatch.setattr(vault, stage, after)
+    assert main([*command, "--out", str(tmp_path / "out")]) == 1 and {p.name for p in tmp_path.iterdir()} == {"data", f.name, "before"}

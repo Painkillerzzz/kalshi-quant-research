@@ -199,11 +199,10 @@ def permit(licenses: Mapping[str, License], *uses: str, kinds: tuple[str, ...] =
 
 
 def guarded[T](items: Iterable[T], check: Callable[[], None]) -> Iterator[T]:
-    """写盘途中逐份再核对，写完改名之前再核一次：其间撤回的，整份不落盘。"""
+    """写盘途中逐份再核对，早些发现撤回。最后一次核对在改名之前，由写出的一方做。"""
     for x in items:
         check()
         yield x
-    check()
 
 
 def _problem(fact: Fact) -> str | None:
