@@ -164,6 +164,18 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 - `conflict` 的 `evidence_id` 与 `related_evidence` 合起来是所涉的全部证据，含重送的各份；前者是其中最先收到的。同一页内自相矛盾时只有这一页。
 - 帧的发出时刻与变更在交易所真正生效之间的间隔没有实测。
 
+### 某时刻已知的全部市场
+
+`roster_as_of(environment, series, t, max_listing_age_ns=)` 列出该系列在 `t` 已知的全部市场，供评估独立恢复预测全集。只用 `t` 已收到的现行目录页、帧与事件记录，历史目录不在此列。
+
+- 成员只进不出。映射未批准、有争议、读不出、归属不可证的市场照样列出，`reason` 与 `contract_as_of` 当时的原因相同；归属不可证时为 `unsupported`，`detail` 为 `series_mismatch` 或 `series_unproven`。已收盘的也在内，由使用方按 `close_time_ns` 取舍。
+- `close_time_ns` 是当时所知的收盘时刻，不论映射是否获批；有争议、读不出、或只有帧提到而还没有目录页时为空，不能当作已收盘排除。
+- 事件目录或事件帧提到、但还没有见到市场的事件列在 `events_without_markets`。
+- `complete` 只由一次目录查询证明：按系列查询，至多以收盘时刻为下限且下限不晚于查询时刻，从首页逐页接到空游标，末页在 `t` 之前收到。`listed_at_ns` 是这次查询的起点，其后新增的市场不在保证之内。
+- `complete` 为假时的 `reason`：`not_yet_available`（`never_listed` 从未查询，`listing_incomplete` 没有一次走完）、`stale`（起点早于龄期上限）、`conflict`（已知未收盘的市场不在该次目录里，列在 `missing`）。
+- 剩余假设：官方说明目录响应有数秒缓存；翻页途中改了收盘时间的市场可能被跳过。`pages` 给出页数，只有一页时没有后一种风险。
+- 盘口录制只在目录有变化时留存整页，所以 `listed_at_ns` 较早可能是没有变化，也可能是查询一直失败，凭现有记录分不清。龄期上限一律按未能证明处理。
+
 ## 7. 费率版本
 
 `scope`（系列或事件）、`fee_type`、`multiplier`（十进制字符串）、`taker_coefficient`、`maker_coefficient`、`effective_from`、`effective_to`、`rounding_rule`、`account_precision_e6`、`evidence_url`、`status ∈ {verified, scenario}`。
