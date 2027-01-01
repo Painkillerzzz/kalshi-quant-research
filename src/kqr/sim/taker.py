@@ -203,6 +203,13 @@ class Consumed:
         self._taken = {key: count for key, count in kept.items() if count}
 
 
+def check_grid(bids: tuple[Level, ...], asks: tuple[Level, ...], grid: PriceGrid) -> None:
+    """两侧每一档都须在网格上，任一档不在即整份盘口不可用。"""
+    for price, _ in (*bids, *asks):
+        if not grid.contains(price):
+            raise InvalidBook("off_grid_book", price)
+
+
 def match(order: Order, bids: tuple[Level, ...], asks: tuple[Level, ...], consumed: Consumed, grid: PriceGrid,
           step_e2: int, model: FillModel, barrier_yes_e4: int | None = None) -> Match:
     """按价优逐档吃至限价，不改变 `consumed`；确认采用后由调用方 `record`。
@@ -217,9 +224,7 @@ def match(order: Order, bids: tuple[Level, ...], asks: tuple[Level, ...], consum
     if order.count_e2 % step_e2:
         raise InvalidOrder(f"数量 {order.count_e2} 不是步长 {step_e2} 的倍数")
     check_book(bids, asks)
-    for price, _ in (*bids, *asks):
-        if not grid.contains(price):
-            raise InvalidBook("off_grid_book", price)
+    check_grid(bids, asks, grid)
     direction = 1 if order.side == "yes" else -1
     left, public, takes = order.count_e2, 0, []
     for price, count in (asks if order.side == "yes" else bids):

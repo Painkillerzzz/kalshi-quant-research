@@ -850,12 +850,31 @@ def test_funnel_source_without_a_reason_is_refused(make):
         check_section("replay", s)
 
 
-def test_v1_funnel_reason_is_never_presented_as_verified():
-    """旧版没有来源：转换后仍为空，页面写明未注明，不算已核对。"""
-    s = past(1)["replay"]
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_funnel_reason_without_a_source_says_so_whatever_the_old_version(n):
+    """旧版没有来源：转换后仍为空，部分成交与未成交都写明未注明，不算已核对。"""
+    s = past(n)["replay"]
     assert {f["reason_source"] for f in check_section("replay", s)["funnel"]} == {None}
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"stage": stage} for stage in ("partially_filled", "unfilled")]
     page = render(sections={"replay": s})["replay.html"]
-    assert "ioc_remainder（来源未注明）" in page and "已核对" not in page
+    assert page.count("ioc_remainder（来源未注明）") == 2 and "已核对" not in page
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_old_funnel_keeps_named_and_unnamed_sources_apart(n):
+    s = past(n)["replay"]
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"reason_source": x} for x in (None, "venue_report", "venue_record")]
+    page = render(sections={"replay": s})["replay.html"]
+    assert [page.count(f"ioc_remainder（{x}）") for x in ("来源未注明", "回报已核对", "仅见于撮合记录，未核对")] == [1, 1, 1]
+
+
+def test_reason_derived_from_the_replay_record_is_named():
+    s = demo.replay()
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"stage": "unfilled", "reason": "not_arrived", "reason_source": "replay_trace"}]
+    assert "not_arrived（由回放记录推出）" in render(sections={"replay": s})["replay.html"]
 
 
 def test_same_funnel_reason_from_two_sources_stays_apart():

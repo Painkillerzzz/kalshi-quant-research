@@ -15,6 +15,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -146,13 +147,14 @@ class Registry:
 
     def attempts(self, family_id: str) -> int:
         """族内实际试过多少种配置。换种子、换代码、换评估口径都算新的一次，轮次与压力情景不另算。"""
-        self._current()
-        ids = {e.experiment_id for e in self._family(family_id)}
-        return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"], t["protocol_digest"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
+        with self._read():
+            ids = {e.experiment_id for e in self._family(family_id)}
+            return len({(t["experiment_id"], json.dumps(t["params"], sort_keys=True), t["seed"], t["code_commit"], t["protocol_digest"]) for t in self._bodies("begin") if t["experiment_id"] in ids})
 
     def multiplicity(self, family_id: str) -> int:
         """多重检验校正用的次数：实际尝试与登记网格总数取大。"""
-        return max(self.attempts(family_id), sum(e.configurations for e in self._family(family_id)))
+        with self._read():
+            return max(self.attempts(family_id), sum(e.configurations for e in self._family(family_id)))
 
     # ---- 开发集 ----
 
@@ -203,10 +205,11 @@ class Registry:
     def dev_runs(self, experiment_id: str) -> list[dict]:
         """各批的状态。有开始而没有结束的是 started：仍在运行，或中途被终止而没有报告。"""
         out = []
-        for seq, body in self._numbered("dev_begin"):
-            if body["experiment_id"] == experiment_id:
-                done = self._get("dev_finish", str(seq))
-                out.append({"batch": seq, **body, "status": "started" if done is None else "failed" if done["failure"] else "completed", **(done or {})})
+        with self._read():
+            for seq, body in self._numbered("dev_begin"):
+                if body["experiment_id"] == experiment_id:
+                    done = self._get("dev_finish", str(seq))
+                    out.append({"batch": seq, **body, "status": "started" if done is None else "failed" if done["failure"] else "completed", **(done or {})})
         return out
 
     # ---- 盲测 ----
@@ -252,7 +255,8 @@ class Registry:
 
     def interrupted_blinds(self) -> tuple[tuple[Trial, Terms], ...]:
         """已开封但没有结论的盲测，连同开封时固定的条件。机会已用掉，这里只供查证。"""
-        rows = self._db.execute("SELECT body FROM log o WHERE kind='blind_open' AND NOT EXISTS (SELECT 1 FROM log c WHERE c.kind='blind_close' AND c.key=CAST(o.seq AS TEXT)) ORDER BY seq")
+        with self._read():
+            rows = self._db.execute("SELECT body FROM log o WHERE kind='blind_open' AND NOT EXISTS (SELECT 1 FROM log c WHERE c.kind='blind_close' AND c.key=CAST(o.seq AS TEXT)) ORDER BY seq").fetchall()
         return tuple((Trial.from_dict(b["trial"]), Terms(**b["terms"])) for b in (json.loads(r[0]) for r in rows))
 
     def _seal(self, attempt: int, record: dict) -> str:
@@ -324,13 +328,21 @@ class Registry:
     def _write(self):
         return _Transaction(self)
 
+    def _read(self):
+        """核对与读取在同一事务内。已在事务中的不另开。"""
+        return nullcontext() if self._db.in_transaction else self._write()
+
     def _current(self) -> None:
-        """末行须与锚点相同。上次写到一半的，先按锚点留下的内容补完。"""
+        """在事务内调用。末行须与锚点相同；上次写到一半的，先按锚点留下的内容补完。
+
+        没有锚点的连接每次都重新确认：打开之后别人可能已接上锚点，旧版本的库里也可能有非合成的实验。
+        """
         if self._anchor is None:
+            if self._get("anchored", "") is not None:
+                raise StaleRegistry("登记库已接上锚点，这个连接是此前不带锚点打开的，须连同锚点重新打开")
+            if any(b["scope"]["environment"] != "synthetic" for b in self._bodies("experiment")):
+                raise ValueError("登记库含非合成的实验却没有锚点，无从知道尝试是否已漏计，不能再用；须在接有锚点的登记库重新登记")
             return
-        if not self._db.in_transaction:
-            with self._write():
-                return
         head, pending = self._anchor.execute("SELECT head, pending FROM anchor").fetchone()
         if pending is not None:
             rows = json.loads(pending)
