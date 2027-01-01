@@ -78,6 +78,7 @@ class _Halt:
     last_ns: int  # 最近一份不可信证据或更晚的推送的收到时刻。此后才发起的事件页方能恢复
     sources: tuple[_Statement, ...]
     to_ns: int | None = None  # 恢复的时刻
+    freed_by: _Statement | None = None  # 恢复它的事件页
     pending: tuple | None = None  # (到期时刻, 费率)：推送与这条未到期的排期相同，可能只是预告，到期即止。排期一经撤回或改动即永久置空，改等事件页
 
     @property
@@ -120,6 +121,7 @@ class FeeTable:
         self._chain: dict[str, tuple[str, set]] = {}  # 环境 → 未走完的事件变更轮询：(下一游标, 已见编号)
         self._frames: dict[tuple, dict[str, tuple[str | None, int, str]]] = {}  # 帧键 → 原文摘要 → (所改费率的事件，其他帧为空, 收到时刻, 证据)
         self._pushed: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最晚的一份推送
+        self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
         self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
         rows, frames = [], {}
@@ -216,6 +218,7 @@ class FeeTable:
         later = True if last is None else new.after(last)
         if later is False or (later is None and new.sent_ns is not None and new.sent_ns == last.sent_ns and fee == last.statement.fee):
             return  # 更早的，或另一条连接送来的同一份
+        self._arrived[key] = new
         if later:
             self._pushed[key] = new
         known, halt = self._current((env, "event", event)), self._halted((env, "event", event), now)
@@ -287,14 +290,15 @@ class FeeTable:
         key = (env, scope, ticker)
         known, halt = self._current(key), self._halted(key, now)
         freed = halt is not None and asked is not None and asked > halt.last_ns
+        ended = replace(halt, to_ns=now, freed_by=_Statement(now, fee, now, ref)) if freed else None
         if known and _at(known, now)[0] == fee:
             if freed:
-                self._halts[key][-1] = replace(halt, to_ns=now)
+                self._halts[key][-1] = ended
                 self._record(env, scope, ticker, now)
             return
-        push = self._pushed.get((env, ticker)) if scope == "event" else None
-        if push and asked is not None and asked <= push.statement.known_at_ns:  # 请求在途时到了推送，页面未必含它
-            if halt is None and push.sent_ns is not None and push.sent_ns <= asked:
+        push = self._arrived.get((env, ticker)) if scope == "event" else None
+        if push and asked is not None and asked <= push.statement.known_at_ns:  # 请求在途时到了推送，页面未必含它；能证明它在请求之后发出的才照用
+            if halt is None and (push.sent_ns is None or push.sent_ns <= asked):
                 self._distrust(env, ticker, now, [push.statement.evidence_id, ref])
             return
         recent = [s.since_ns for s in known if now - CLOCK_GRACE_NS < s.since_ns <= now]
@@ -302,7 +306,7 @@ class FeeTable:
             return  # 变更刚生效，页面仍是旧值，等下一轮
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         if freed:
-            self._halts[key][-1] = replace(halt, to_ns=now)
+            self._halts[key][-1] = ended
         self._record(env, scope, ticker, now)
 
     def _current(self, key: tuple) -> tuple[_Statement, ...]:
@@ -332,7 +336,8 @@ class FeeTable:
         here = _resolve(series, event, trade_time_ns)
         if here is None:
             return Answer(reason="not_yet_available")
-        latest = max(here.sources, key=lambda s: (s.known_at_ns, s.evidence_id))
+        freed = [h.freed_by for h in event.halts if h.freed_by and h.to_ns <= trade_time_ns][-1:]  # 停用过的，此后的答案都以恢复它的页为前提
+        latest = max((*here.sources, *freed), key=lambda s: (s.known_at_ns, s.evidence_id))
         about = {"evidence_id": latest.evidence_id, "available_at_ns": latest.known_at_ns, "tier": "V1"}
         if here.fee is None:
             return Answer(None, "conflict", related_evidence=tuple(sorted({s.evidence_id for s in here.sources} - {latest.evidence_id})), **about)
@@ -357,7 +362,8 @@ class FeeTable:
         }  # fmt: skip
         version = FeeVersion(digest(content), **content, effective_from_ns=start, effective_to_ns=end, account_precision_e6=None,
                              status="scenario" if reasons else "verified", status_reason=",".join(reasons) or None)  # fmt: skip
-        return Answer(version, **about)
+        others = {s.evidence_id for s in here.sources} - {latest.evidence_id} if latest in freed else ()
+        return Answer(version, related_evidence=tuple(sorted(others)), **about)  # 依据是恢复的页时，费率本身的出处另列
 
     def _known(self, env: str, scope: str, ticker: str, decided: int) -> _State:
         times, states = self._history.get((env, scope, ticker), ((), ()))

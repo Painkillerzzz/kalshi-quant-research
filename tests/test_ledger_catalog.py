@@ -129,6 +129,14 @@ def test_a_window_touching_a_stop_or_a_possible_announcement_gives_no_rate():
         assert terms(p, decided=END) == () and len(terms(p, start=T0 + H, end=T0 + 2 * H, decided=END)) == 1
 
 
+def test_segments_after_a_stop_carry_the_page_that_ended_it():
+    p = Polls().quiet(H)
+    fee_frame(p, H + 1, seq=0)
+    page = p.event(H + 10)
+    (s,) = fee_segments_as_of(FeeTable(p.rows, SCHEDULE), ENV, "SYN", "SYN-E", START, END, START, 100)
+    assert (s.evidence_id, s.available_at_ns) == (page, T0 + H + 10) and s.terms.effective_from_ns == T0 + H + 10
+
+
 def test_each_segment_is_queried_exactly_once():
     calls = []
 

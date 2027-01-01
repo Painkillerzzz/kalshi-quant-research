@@ -569,9 +569,56 @@ def test_a_change_without_a_sending_time_may_be_new_even_when_it_repeats_the_las
     assert mults(p, 103 * S) == ["conflict"]
 
 
+@pytest.mark.parametrize("asked", [301 * S, 302 * S])
+@pytest.mark.parametrize("clear", [False, True])
+def test_an_unorderable_repeat_makes_a_page_already_in_flight_doubtful(clear, asked):
+    """值没有变，但它可能是页面那个值之后又设回来的。"""
+    kw, shown = (CLEAR, SETTING) if clear else ({}, {**SETTING, "fee_multiplier_override": 3})
+    p = Polls().quiet(50 * S)
+    fee_frame(p, 80 * S, seq=1, mult=5)
+    fee_frame(p, 90 * S, seq=2, **kw)
+    b, old = fee_frame(p, 302 * S, conn="b", sent=None, **kw), "1" if clear else "2"
+    assert mults(p, 302 * S) == [old]
+    page = p.event(303 * S, asked=asked, **shown)
+    got, past = ask(p, 303 * S), ask(p, 302 * S, decided=302 * S)
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {b, page})
+    p.event(310 * S, asked=304 * S, **shown)
+    assert mults(p, 309 * S, 310 * S) == ["conflict", "2" if clear else "3"]
+    assert ask(p, 302 * S, decided=302 * S) == past and ask(p, 305 * S, decided=400 * S).reason == "conflict"
+
+
+def test_a_repeat_known_to_be_old_leaves_the_page_in_flight_usable():
+    for kw in ({"seq": 2, "sent": 90 * S}, {"seq": 1, "mult": 5, "sent": None}, {"seq": 7, "conn": "b", "sent": 90 * S}, {"seq": 7, "conn": "b", "mult": 5, "sent": 80 * S}):
+        p = Polls().quiet(50 * S)
+        fee_frame(p, 90 * S, seq=2)
+        fee_frame(p, 302 * S, **kw)
+        p.event(303 * S, asked=301 * S, **{**SETTING, "fee_multiplier_override": 3})
+        assert mults(p, 303 * S) == ["3"]
+
+
+@pytest.mark.parametrize("override", [SETTING, {}])
+def test_an_answer_after_a_stop_rests_on_the_page_that_ended_it(override):
+    """费率与停用前相同，可用时刻也不得早于恢复它的页；原来的费率依据另列。"""
+    p = Polls().quiet(40 * S)
+    p.event_changes(45 * S, ("c1", "SYN-E", "quadratic", 7, 600 * S))
+    source = p.event(50 * S, **override) if override else "r0"
+    before = ask(p, 99 * S)
+    fee_frame(p, 100 * S, seq=-1)
+    page = p.event(110 * S, asked=109 * S, **override)
+    a = ask(p, 120 * S)
+    assert (a.value.multiplier, a.evidence_id, a.available_at_ns - T0) == ("2" if override else "1", page, 110 * S) and a.related_evidence == (source,)
+    since = ask(p, 99 * S, decided=200 * S)  # 事后问停用之前：依据不变，只是知道了这段费率止于停用
+    assert (since.evidence_id, since.available_at_ns, since.value.multiplier, since.value.effective_to_ns - T0) == (before.evidence_id, before.available_at_ns, before.value.multiplier, 100 * S)
+    assert ask(p, 99 * S) == before and before.evidence_id == source and ask(p, 105 * S, decided=200 * S).reason == "conflict"
+    later = ask(p, 601 * S)  # 排期早已公布，能用它仍须先恢复
+    assert (later.value.multiplier, later.evidence_id) == ("7", page)
+    newer = p.event(700 * S, **{**SETTING, "fee_multiplier_override": 4}) and p.event(900 * S, **{**SETTING, "fee_multiplier_override": 9})
+    assert ask(p, 900 * S).evidence_id == newer
+
+
 def test_a_page_asked_for_before_a_change_arrived_does_not_override_it():
     """未停用时同理。推送其实早于请求的，两者先后不明，停用。"""
-    for sent, shown, want in ((102 * S, 3, "2"), (None, 3, "2"), (100 * S, 3, "conflict"), (100 * S, None, "conflict"), (100 * S, 2, "2")):
+    for sent, shown, want in ((102 * S, 3, "2"), (None, 3, "conflict"), (100 * S, 3, "conflict"), (100 * S, None, "conflict"), (100 * S, 2, "2")):
         p = Polls().quiet(50 * S)
         fee_frame(p, 102 * S, sent=sent)
         p.event(103 * S, asked=101 * S, **({} if shown is None else {**SETTING, "fee_multiplier_override": shown}))
