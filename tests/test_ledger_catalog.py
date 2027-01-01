@@ -158,6 +158,19 @@ def test_a_window_opening_on_overlapping_pages_during_a_stop_gives_no_rate():
     assert terms(p, start=at, end=at + H, decided=END) == () and len(terms(p, start=T0 + H + 20 * S, end=END, decided=END)) == 1
 
 
+def test_a_notice_arriving_after_its_change_took_effect_leaves_no_rate_from_then_on():
+    """603 秒才收到的排期不改写 602 秒的决定，此后的窗口没有费率，恢复后回看仍没有。"""
+    p = Polls().quiet(H)
+    fee_frame(p, H + 602 * S, sent=H + 599 * S)
+    then, now = T0 + H + 602 * S, T0 + H + 603 * S
+    booked = terms(p, start=then, end=END, decided=then)
+    p.event_changes(H + 603 * S, ("c", "SYN-E", "quadratic", 3, H + 600 * S), asked=H + 598 * S)
+    assert terms(p, start=then, end=END, decided=then) == booked and len(booked) == 1
+    assert terms(p, start=now, end=END, decided=now) == ()
+    p.event(H + 900 * S, fee_type_override="quadratic", fee_multiplier_override=3)
+    assert terms(p, start=now, end=END, decided=END) == () and len(terms(p, start=T0 + H + 900 * S, end=END, decided=END)) == 1
+
+
 def test_a_segment_after_a_clearing_carries_the_clearing():
     p = Polls().quiet(H)
     fee_frame(p, H + S)

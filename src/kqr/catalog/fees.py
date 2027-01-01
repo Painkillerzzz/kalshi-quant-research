@@ -141,6 +141,8 @@ class FeeTable:
         self._arrived: dict[tuple, _Pushed] = {}  # (环境, 事件) → 最近收到、不能证明为旧的一份推送，先后可能不明，只用来判断在途的页
         self._paged: dict[tuple, tuple[int, str]] = {}  # (环境, 层, 对象) → 最近一次现状页的（收到时刻, 证据）
         self._latest: dict[tuple, list[_Glimpse]] = {}  # (环境, 事件) → 不能证明已被取代的全部证据。彼此先后不明
+        self._series: dict[tuple, tuple[int, _Statement]] = {}  # (环境, 层, 系列) → 最近一次系列页的（请求时刻, 内容）
+        self._begun: dict[str, int] = {}  # 系列页的证据 → 请求时刻，没有的按收到前 120 秒
         self._halts: dict[tuple, list[_Halt]] = {}  # (环境, 层, 对象) → 各次停用
         self._asked: dict[tuple, int] = {}  # (环境, 事件) → 最近一次事件页的请求时刻
         rows, frames = [], {}
@@ -191,7 +193,7 @@ class FeeTable:
             found = [(_text(r, "event_ticker"), _fee(r, "fee_type_override", "fee_multiplier_override", nullable=True)) for r in _rows(body, "events")]
             for ticker, fee in found:
                 self._state(env, "event", ticker, fee, now, ref, asked)
-                self._agree(env, ticker, now, _Glimpse(fee, now - CLOCK_GRACE_NS if asked is None else asked, now, ref))
+                self._agree(env, ticker, now, _Glimpse(fee, asked or 0, now, ref))  # 没有请求时刻，证明不了晚于任何证据
                 self._mark(env, "event_page", ticker, now)
                 self._paged[env, "event", ticker] = now, ref
                 if asked is not None:
@@ -200,7 +202,10 @@ class FeeTable:
             series, ticker = body.get("series"), SERIES_PAGE.fullmatch(path)[1]
             if not isinstance(series, dict) or _text(series, "ticker") != ticker:
                 raise _BadPage("系列页与所请求的系列不符")
-            self._state(env, "series", ticker, _fee(series, "fee_type", "fee_multiplier", nullable=False), now, ref, asked)
+            fee = _fee(series, "fee_type", "fee_multiplier", nullable=False)
+            self._begun[ref] = now - CLOCK_GRACE_NS if asked is None else asked
+            self._state(env, "series", ticker, fee, now, ref, asked)
+            self._series[env, "series", ticker] = self._begun[ref], _Statement(now, fee, now, ref)
             self._mark(env, "series_page", ticker, now)
             self._paged[env, "series", ticker] = now, ref
 
@@ -284,32 +289,36 @@ class FeeTable:
         self._seen.setdefault((env, "event", event), []).append(new.statement)
         self._record(env, "event", event, now)
 
-    def _agree(self, env: str, event: str, now: int, new: _Glimpse) -> None:
-        """每收一份证据后的最后一道核对：要给出费率，凡不能证明已被取代的证据都须与它一致，否则停用。各条规则先行判断，它们漏掉的次序由这里拦下。"""
+    def _agree(self, env: str, event: str, now: int, new: _Glimpse | None = None) -> None:
+        """每收一份证据后的最后一道核对：要给出费率，凡不能证明已被取代的证据都须与它一致，否则停用。各条规则先行判断，它们漏掉的次序由这里拦下。
+
+        已到期的排期也是证据，所属时间即到期时刻，与何时收到无关。new 为空即刚收到排期。"""
         key = (env, "event", event)
         halts, seen = self._halts.get(key, []), self._seen.get(key, [])
         freed = bool(halts) and halts[-1].to_ns == now
-        rest = [g for g in self._latest.get((env, event), ()) if not g.before(new, strict=freed)]
-        if not any(new.before(g) for g in rest if g.stream != new.stream or new.stream is None):
-            rest.append(new)
-        self._latest[env, event] = rest
+        rest = self._latest.get((env, event), [])
+        if new:
+            rest = [g for g in rest if not g.before(new, strict=freed)]
+            if not any(new.before(g) for g in rest if g.stream != new.stream or new.stream is None):
+                rest.append(new)
+            self._latest[env, event] = rest
+        past = [s for s in self._scheduled(key) if s.since_ns <= now]
+        due = max((s.since_ns for s in past), default=-1)
+        valid = [(g.fee, g.evidence_id) for g in rest if g.until_ns >= due]
+        if all(g.since_ns <= due for g in rest):
+            valid += [(s.fee, s.evidence_id) for s in past if s.since_ns == due]
         if halt := self._halted(key, now):
-            if len({g.fee for g in rest}) > 1:  # 停用期间又见到互相矛盾的，都留作依据，恢复须在它们之后
-                self._distrust(env, event, now, [g.evidence_id for g in rest], halt.pending)
+            if len({fee for fee, _ in valid}) > 1:  # 停用期间又见到互相矛盾的，都留作依据，恢复须在它们之后
+                self._distrust(env, event, now, [ref for _, ref in valid], halt.pending)
             return
-        known = self._current(key)
-        fee = _at(known, now)[0] or (None, None)
-        against = []
-        for g in rest:
-            if g.fee != fee and not any(g.until_ns < s.since_ns <= now for s in self._scheduled(key)):  # 其后另有排期到期的，已被取代
-                against.append(g.evidence_id)
-        if not against:
+        fee, sources = _at(self._current(key), now)
+        if (sources and fee is None) or all(f == (fee or (None, None)) for f, _ in valid):
             return
         if freed:  # 刚凭这份证据恢复的，不算恢复
             halts[-1] = replace(halts[-1], to_ns=None, freed_by=None)
-        if seen and seen[-1].evidence_id == new.evidence_id:
+        if new and seen and seen[-1].evidence_id == new.evidence_id:
             seen.pop()
-        self._distrust(env, event, now, [*against, *(g.evidence_id for g in rest if g.fee == fee), new.evidence_id])
+        self._distrust(env, event, now, [ref for _, ref in valid] + [s.evidence_id for s in sources] + ([new.evidence_id] if new else []))
 
     def _distrust(self, env: str, event: str, now: int, refs: list[str], pending: tuple | None = None) -> None:
         key, sources = (env, "event", event), tuple(_Statement(now, (None, None), now, r) for r in dict.fromkeys(refs))
@@ -358,7 +367,21 @@ class FeeTable:
             key = (env, scope, ticker)
             if (halt := self._halted(key, now)) and halt.pending and halt.pending not in {(s.since_ns, s.fee) for s in self._current(key)}:
                 self._halts[key][-1] = replace(halt, pending=None)  # 此后再公告同样的排期，也不恢复以到期为止
+            if scope == "event":
+                self._agree(env, ticker, now)
+            else:
+                self._settle(key, now)
             self._record(env, scope, ticker, now)
+
+    def _settle(self, key: tuple, now: int) -> None:
+        """已到期的系列排期晚到：结果须与先收到排期时一样。请求于到期之前、收到于其后的页分不清先后，以排期为准；到期之后才请求的页仍有效。"""
+        past = [s.since_ns for s in self._scheduled(key) if s.since_ns <= now]
+        if not past or key not in self._series:
+            return
+        self._seen[key] = [s for s in self._seen.get(key, []) if not any(self._begun[s.evidence_id] <= t <= s.since_ns for t in past)]
+        begun, page = self._series[key]
+        if begun > max(past) and _at(self._current(key), now)[0] != page.fee:
+            self._seen[key].append(page)
 
     def _state(self, env: str, scope: str, ticker: str, fee: tuple, now: int, ref: str, asked: int | None = None) -> None:
         """现状页与已知陈述一致时不新增陈述，否则从看到时起算。停用之后才发起的页解除停用。"""
@@ -382,7 +405,8 @@ class FeeTable:
             if halt is None and scope == "event":
                 self._distrust(env, ticker, now, [*(s.evidence_id for s in known if s.since_ns in stale), ref])  # 刚得知新值或排期刚到期，随后请求的页却是之前的值：页面滞后，或又改了回去，分不清
             return  # 变更刚生效，页面仍是旧值，等下一轮
-        if asked is not None and (due := [s.evidence_id for s in self._scheduled(key) if asked <= s.since_ns <= now]):
+        begun = asked if asked is not None else 0 if scope == "event" else now - CLOCK_GRACE_NS  # 没有请求时刻，不能排除在到期之前
+        if due := [s.evidence_id for s in self._scheduled(key) if begun <= s.since_ns <= now]:
             return None if halt or scope != "event" else self._distrust(env, ticker, now, [*due, ref])  # 在途期间有排期到期，页面是其前还是其后分不清
         self._seen.setdefault(key, []).append(_Statement(now, fee, now, ref))
         if freed:

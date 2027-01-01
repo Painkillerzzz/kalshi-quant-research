@@ -46,9 +46,9 @@ class Polls:
     def event(self, t, name="SYN-E", asked=None, **override):
         return self.page(t, "/events", {"events": [{"event_ticker": name, "series_ticker": "SYN", **override}], "cursor": ""}, asked, series_ticker="SYN")
 
-    def event_changes(self, t, *rows, cursor="", **params):
+    def event_changes(self, t, *rows, cursor="", asked=None, **params):
         body = [{"id": i, "event_ticker": e, "series_ticker": "SYN", "fee_type_override": k, "fee_multiplier_override": m, "scheduled_ts": iso(at)} for i, e, k, m, at in rows]
-        return self.page(t, EV, {"event_fee_changes": body, "cursor": cursor}, limit=200, **params)
+        return self.page(t, EV, {"event_fee_changes": body, "cursor": cursor}, asked, limit=200, **params)
 
     def quiet(self, t, *series_rows):
         """一轮没有事件覆盖的完整轮询。"""
@@ -794,6 +794,80 @@ def test_only_a_page_asked_for_after_the_contrary_one_arrived_ends_the_stop(aske
     assert mults(p, 308 * S, 309 * S) == ["conflict", want]
 
 
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("sent, want", [(480 * S - MS, None), (599 * S, None), (600 * S - MS, None), (600 * S, None), (600 * S + MS, "push"), (None, None)])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_scheduled_change_counts_from_when_it_took_effect_whenever_its_notice_arrived(late, sent, want, clear):
+    """同样的排期与推送，谁先收到，证据齐备后都不得给出到期之前的值。"""
+    p = Polls().quiet(50 * S)
+    row, kw = ("c", "SYN-E", *((None, None) if clear else ("quadratic", 3)), 600 * S), {"mult": 2}
+    if clear:
+        p.event(60 * S, **{**SETTING, "fee_multiplier_override": 4})
+    notice = None if late else p.event_changes(599 * S, row, asked=598 * S)
+    push = fee_frame(p, 602 * S, sent=sent, **kw)
+    then = ask(p, 602 * S)
+    notice = p.event_changes(603 * S, row, asked=598 * S) if late else notice
+    got, due = ask(p, 603 * S), "1" if clear else "3"
+    if want:
+        assert got.value.multiplier == "2"
+    elif not late and sent == 480 * S - MS:
+        assert got.value.multiplier == due  # 早已被排期取代的推送，没有采用过
+    else:
+        assert got.reason == "conflict" and {notice, push} <= {got.evidence_id, *got.related_evidence}
+        p.event(900 * S, **({} if clear else {**SETTING, "fee_multiplier_override": 3}))
+        assert mults(p, 899 * S, 900 * S) == ["conflict", due] and ask(p, 700 * S, decided=900 * S).reason == "conflict"
+    assert ask(p, 602 * S) == then
+
+
+def test_a_late_notice_is_compared_with_pages_as_well_and_a_later_page_outlives_it():
+    for asked, got_at, want in ((598 * S, 602 * S, "conflict"), (600 * S, 602 * S, "conflict"), (600 * S + 1, 602 * S, "2"), (None, 602 * S, "conflict")):
+        p = Polls().quiet(50 * S)
+        p.event(got_at, asked=asked or 0, **SETTING)
+        if asked is None:
+            del p.rows[-1]["requested_at_ns"]
+        p.event_changes(603 * S, ("c", "SYN-E", "quadratic", 3, 600 * S), asked=598 * S)
+        assert mults(p, 602 * S, 603 * S) == ["conflict" if asked is None else "2", want]
+        p.event_changes(604 * S, ("c", "SYN-E", "quadratic", 3, 700 * S), asked=598 * S)  # 改期：已到期的那次不抹去，新的到期后照常生效
+        p.event(800 * S, **{**SETTING, "fee_multiplier_override": 3})
+        assert mults(p, 800 * S) == ["3"]
+
+
+def test_a_page_without_its_request_time_cannot_replace_what_an_earlier_page_showed():
+    p = Polls().quiet(50 * S)
+    p.event(900 * S, **SETTING)
+    del p.rows[-1]["requested_at_ns"]
+    p.event(1500 * S, **SETTING)
+    assert mults(p, 899 * S, 900 * S, 1500 * S) == ["1", "conflict", "2"]
+
+
+@pytest.mark.parametrize("asked", [598 * S, None])
+def test_a_page_without_its_request_time_is_no_more_trusted_around_a_scheduled_change(asked):
+    p = Polls().quiet(50 * S)
+    planned = p.event_changes(100 * S, ("c", "SYN-E", "quadratic", 3, 600 * S))
+    page = p.event(602 * S, asked=asked or 0, **SETTING)
+    if asked is None:
+        del p.rows[-1]["requested_at_ns"]
+    got = ask(p, 602 * S)
+    assert (got.reason, {got.evidence_id, *got.related_evidence}) == ("conflict", {planned, page})
+    p.event(900 * S, **{**SETTING, "fee_multiplier_override": 3})
+    assert mults(p, 602 * S - 1, 900 * S) == ["3", "3"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("asked, want", [(598 * S, "3"), (600 * S, "3"), (600 * S + 1, "2"), (None, "3")])
+def test_a_series_notice_gives_the_same_answer_whichever_arrived_first(asked, want, late):
+    p, row = Polls().quiet(50 * S), ("c", "quadratic", 3, 600 * S)
+    late or p.series_changes(599 * S, row)
+    p.page(602 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 2}}, asked or 0)
+    if asked is None:
+        del p.rows[-1]["requested_at_ns"]
+    late and p.series_changes(603 * S, row)
+    assert mults(p, 603 * S) == [want] and mults(p, 602 * S) == ["2" if late else want]
+    p.page(900 * S, "/series/SYN", {"series": {"ticker": "SYN", "fee_type": "quadratic", "fee_multiplier": 2}})
+    p.series_changes(901 * S, row, ("d", "quadratic", 5, 800 * S))  # 更晚的页已见过到期后的值
+    assert mults(p, 901 * S) == ["2"]
+
+
 def test_a_page_asked_for_after_a_scheduled_change_but_showing_the_old_value_cannot_be_ordered():
     """可能是页面滞后，也可能到期后又改了回去。"""
     for asked, want in ((599 * S, "conflict"), (720 * S, "conflict"), (720 * S + 1, "1")):
@@ -805,10 +879,10 @@ def test_a_page_asked_for_after_a_scheduled_change_but_showing_the_old_value_can
 
 def test_a_change_sent_before_a_page_without_a_request_time_arrived_cannot_be_ordered():
     for sent, want in ((1, "conflict"), (303 * S, "conflict"), (303 * S + MS, "2")):
-        p = Polls().quiet(50 * S)
+        p = Polls()
+        p.series(50 * S)
         p.event(303 * S, **{**SETTING, "fee_multiplier_override": 3})
         del p.rows[-1]["requested_at_ns"]
-        p.rows[2].pop("requested_at_ns")
         fee_frame(p, 304 * S, sent=sent)
         assert mults(p, 304 * S) == [want]
 
@@ -931,17 +1005,21 @@ def test_no_answer_goes_back_behind_evidence_already_received():
             seen = asked + r.randint(0, 4) + 0.3
             arrivals.append((seen + r.randint(0, 6 if dense else 3) + 0.2, seen, [v for s, v in truth if s <= seen][-1], {"asked": round(asked * S + S // 20)}))
         planned = [(f"c{n}", "SYN-E", *values[v], at * S) for n, (at, v) in enumerate(truth) if at and r.random() < 0.3]
-        for at in {t - r.randint(1, 400) for _ in range(3)} if planned else ():
-            if at > 7200:
-                arrivals.append((at + 0.5, 0, None, [c for c in planned if c[-1] > at * S]))
+        for at in {t - r.randint(1, 15 if dense else 400) for _ in range(3)} if planned else ():
+            if at > 7200:  # 列表只含取样时尚未生效的，可以晚到
+                arrivals.append((at + 0.5 + r.randint(0, 6), 0, None, [c for c in planned if c[-1] > at * S]))
         newest, known = 0, {}
         for at, seen, value, kw in sorted(arrivals, key=lambda a: a[0]):
             at, (kind, mult) = round(at * 10) * (S // 10), values[value]
             if isinstance(kw, list):
                 p.event_changes(at, *kw)
                 known |= {c[-1] // S: c for c in kw}
-                continue
-            p.event(at, fee_type_override=kind, fee_multiplier_override=mult, **kw) if "asked" in kw else fee_frame(p, at, kind, mult, **kw)
+            elif "asked" in kw:
+                p.event(at, fee_type_override=kind, fee_multiplier_override=mult, **kw)
+                if r.random() < 0.1:
+                    del p.rows[-1]["requested_at_ns"]
+            else:
+                fee_frame(p, at, kind, mult, **kw)
             newest, a, just = max(newest, seen, *(d for d in known if d <= at / S)), ask(p, at), ask(p, at, decided=at - 1)
             if (a.reason, a.value and a.value.multiplier) != (just.reason, just.value and just.value.multiplier):
                 assert a.available_at_ns == T0 + at, seed  # 因刚收到的证据而变的答案，可用时刻就是此刻
