@@ -1,7 +1,7 @@
 """回放输入的来源核验。全部为合成数据；底层记录由 test_book 的夹具生成。"""
 
 import random
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from replay_stubs import StubAccount, StubVenue, buy
@@ -16,7 +16,7 @@ from kqr.core.canonical import digest
 from kqr.core.visibility import FactTable
 from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
-from kqr.replay.baselines import FixedIntents
+from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
 from kqr.replay.provenance import Unverified, replay_from_books, require_sample, verify_book_events
 from kqr.replay.timeline import book_events
@@ -266,7 +266,8 @@ def test_目标为空漏掉交易市场或记录不符都不得收入正式样�
     books = store(tape())
     r, record = through(books, [M1, M2])
     require_sample(r, record, [M1])
-    require_sample(r, record, [M1, M2])
+    with pytest.raises(Unverified, match="可用盘口：SYN-M2"):  # 有窗口，但其中始终失效
+        require_sample(r, record, [M1, M2])
     empty = through(books, [])  # 没有窗口也能运行并得到同源记录，只可作诊断
     assert empty[1]["policy_book"] == "same_store"
     other = through(books, [M1, M2], end=19 * S)[1]
@@ -317,3 +318,100 @@ def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # n
     with pytest.raises(Unverified, match="窗口之外"):  # 不撤单则挂到 4.6 秒，跨出窗口
         require_sample(*go({1000 * MS: (order,)}, 4500), [CHAIN_TICKER])
     require_sample(*go({1000 * MS: (order,)}, 4700), [CHAIN_TICKER])
+
+
+def idle(books, markets, at=15 * S, end=25 * S):
+    return replay_from_books(settings(at), books.root, sha(books), markets, end, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+
+def test_没有可用盘口的目标市场不得当作没有交易收入样本(store):  # noqa: F811
+    books = store(tape())
+    for markets in (["SYN-NEVER"], [M1, "SYN-NEVER"]):
+        r, record = idle(books, markets)
+        assert record["policy_book"] == "same_store"  # 诊断照常可用
+        with pytest.raises(Unverified, match="可用盘口：SYN-NEVER"):
+            require_sample(r, record, markets)
+    require_sample(r, record, [M1])
+    r, record = idle(books, [M1], 5000 * S, 5010 * S)  # 该市场在别的时段有记录，此时早已失效
+    assert record["windows"][0]["line_count"] > 0 and record["windows"][0]["usable"] == []
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(r, record, [M1])
+
+
+def test_有可用盘口而不交易的基线可以收入样本(store):  # noqa: F811
+    books = store(recorded(lambda t: quiet_until(t, 8, 2)))
+    r, record = idle(books, [CHAIN_TICKER], 2 * S, 4 * S)  # 窗口内没有更新，盘口全由预热带来
+    assert [(w["count"], w["usable"]) for w in record["windows"]] == [(1, [[2 * S, 4 * S]])]
+    require_sample(r, record, [CHAIN_TICKER])
+
+
+def test_多个目标都有可用盘口才可收入样本(store):  # noqa: F811
+    t = Books().open(0)
+    for seq, m in enumerate((M1, M2), 1):
+        t.snap(1, seq, m)
+    for seq, m in enumerate((M1, M2), 3):
+        t.delta(30, seq, m)
+    require_sample(*idle(store(t), [M1, M2]), [M1, M2])
+
+
+def test_盘口只在各次决策之间或之后可用时不得收入样本(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(30, 2, M1)
+    books = store(t)
+    ((since, until),) = books.window(M1, 5 * S, 20 * S)[0].usable
+    assert 5 * S < since < until == 20 * S
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(*idle(books, [M1], 5 * S, 20 * S), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(*idle(books, [M1], since - 1, 20 * S), [M1])
+    require_sample(*idle(books, [M1], since, 20 * S), [M1])
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(11, 2, M1)
+    t.delta(12, 4, M1)  # 断号，此后没有快照
+    books = store(t)
+    ((since, until),) = books.window(M1, 5 * S, 20 * S)[0].usable
+
+    def every(step, start=5 * S):
+        return replay_from_books(settings(start, end_ns=15 * S, step_ns=step), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+    require_sample(*every(S // 2), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):  # 决策在 5 秒与 13 秒，可用时段落在两者之间
+        require_sample(*every(8 * S), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):  # 终点不含在内
+        require_sample(*every(10 * S, until), [M1])
+
+
+def test_可用时段与逐刻重放一致(store):  # noqa: F811
+    seen = set()
+    for seed in range(6):
+        books = store(noisy(seed))
+        whole = list(books.exchange_changes(M1, 0, 10**6 * S))
+        edges = sorted({t + d for c in whole for t in (c.earliest_ns, c.settled_ns) for d in (-1, 0, 1)})
+
+        def usable(at):  # 已确定生效的最后一条是簿，且没有失效可能已经发生
+            i = max((i for i, c in enumerate(whole) if c.settled_ns <= at), default=None)
+            return i is not None and whole[i].book is not None and all(c.book for c in whole[i:] if c.earliest_ns <= at)
+
+        for start, end in random.Random(seed).sample([(a, b) for a in edges for b in edges if 0 < a < b], 40):
+            got = books.window(M1, start, end)[0].usable
+            assert all(start <= a < b <= end for a, b in got)
+            for t in {start, *edges}:
+                assert any(a <= t < b for a, b in got) == (start <= t < end and usable(t)), (seed, start, end, t)
+            seen.add(min(len(got), 2))
+    assert seen == {0, 1, 2}
+
+
+def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
+    books = store(tape())
+    w, changes = taken(books, M1, 15 * S, 25 * S)
+    old = digest([asdict(c) for c in changes])
+    assert w.schema == "book-window/2" and w.changes_sha256 != old
+    r, record = through(books, [M1])
+    with pytest.raises(Unverified, match="格式"):
+        verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
+    for bad in ({"schema": "book-provenance/1"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+        stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
+        with pytest.raises(Unverified, match="格式"):
+            require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])

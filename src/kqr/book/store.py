@@ -14,7 +14,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from kqr.book.tables import SCHEMA_VERSION, SCHEMAS
-from kqr.book.types import Book, BookChange, BookWindow, PublicTrade
+from kqr.book.types import WINDOW_SCHEMA, Book, BookChange, BookWindow, PublicTrade
 from kqr.core.bounds import Seen, bounds
 from kqr.core.canonical import ListDigest, digest
 from kqr.core.visibility import Answer, _instant
@@ -177,13 +177,21 @@ class BookStore:
         spans = self._bounds(market)
         first = max(bisect_right(spans, start_ns, key=lambda x: x[1]) - 1, 0)  # 上界不减，更早的都已确定被它取代
         stop = bisect_left(spans, end_ns, key=lambda x: x[0])
-        line, inside = ListDigest(), ListDigest()
+        line, inside, since, usable = ListDigest(), ListDigest(), None, []  # since 为当前一串连续的簿确定生效的时刻
         for c in self._line(market):
             row = (c.seq, c.cause, c.exchange_at_ns, c.exchange_precision_ns, c.available_at_ns, c.evidence_id, *spans[c.seq])
             line.add(row)
             if first <= c.seq < stop:
+                if c.book:
+                    since = max(spans[c.seq][1], start_ns) if since is None else since
+                else:
+                    if since is not None and since < spans[c.seq][0]:
+                        usable.append((since, spans[c.seq][0]))
+                    since = None
                 inside.add((*row, c.book and [getattr(c.book, f.name) for f in fields(c.book)]))
-        w = BookWindow(self.manifest["books_sha256"], market, start_ns, end_ns, first, inside.count, line.count, line.hexdigest(), inside.hexdigest())
+        if since is not None and since < end_ns:
+            usable.append((since, end_ns))
+        w = BookWindow(WINDOW_SCHEMA, self.manifest["books_sha256"], market, start_ns, end_ns, first, inside.count, line.count, line.hexdigest(), digest([WINDOW_SCHEMA, inside.hexdigest()]), tuple(usable))
         return w, self._dated(market, first, stop)
 
     def _bounds(self, market: str) -> list[tuple[int, int]]:
