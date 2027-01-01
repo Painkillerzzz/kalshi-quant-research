@@ -334,7 +334,7 @@ def test_the_request_digest_covers_categories_and_sequences():
 
 def test_a_wholly_missing_sequence_is_still_bound_by_the_request():
     """没有任何证据时不能带证据标识，步数、位置、单元原因与截断标志仍须分得开。"""
-    gap = lambda at, *reasons: Step(at, (None,) * len(reasons), reasons, None)  # noqa: E731
+    gap = lambda at, *reasons: Step(at, (None,) * 8, reasons * 4, None)  # noqa: E731
     a, b = "not_yet_available", "not_collected"
     shapes = [(gap(T, a, a),), (gap(T - S, a, a), gap(T, a, a)), (gap(T - S, a, a),), (gap(T, a, b),), (gap(T, b, a),)]
     options = [Sequence("book", x) for x in shapes] + [Sequence("book", shapes[0], truncated=True), Sequence("book", (), a)]
@@ -374,6 +374,33 @@ def test_a_request_takes_its_event_and_markets_from_the_universe():
             source.request(row, SET, event_ticker=event)
 
 
+def test_a_request_is_made_only_from_data_that_fits_the_registered_set():
+    """直接调用 request 也要核对：错的输入一旦交给模型，写入预测时再查已经晚了。"""
+    ask = lambda s, f=SET, names=None: replace(s, terms=(TERMS,)).request(universe(), f, names)  # noqa: E731
+    assert ask(aged(T - 5 * S)).feature("yes_bid_e4").value == 0.0001
+    with pytest.raises(ValueError, match="龄期上限"):
+        ask(aged(T - 5 * S - 1))
+    with pytest.raises(ValueError, match="版本"):
+        ask(piece(), replace(SET, features=(replace(BID, places=2), REGIME)))
+    bid, bucket = piece().values
+    strict = replace(SET, features=(replace(BID, min_tier="V1"), REGIME))
+    for bad in (
+        piece(sequences=(Sequence("book", (step(T, 7),)),)),  # 宽度
+        piece(sequences=(Sequence("book", tuple(step(T - i * S) for i in range(5, 0, -1))),)),  # 步数
+        piece(values=(replace(bid, value=0.42), bucket)),  # 类型
+        piece(values=(bucket, bid)),  # 次序
+        piece(values=(bid, bid)),
+        piece(values=(bid, bucket, replace(bid, name="extra"))),
+    ):
+        with pytest.raises(ValueError):
+            ask(bad)
+    v2 = replace(bid, stamp=Stamp(("r",), "V2", T, complete_at_ns=T - S, age_from_ns=T - S))
+    with pytest.raises(ValueError, match="档位"):
+        ask(piece(feature_version=strict.feature_version, values=(v2, bucket)), strict)
+    assert [f.name for f in ask(piece(), names=["vol_bucket"]).features] == ["vol_bucket=low"]  # 只用一部分
+    assert [f.name for f in ask(piece(values=(bucket,), sequences=())).features] == ["vol_bucket=low"]  # 只读了一部分列
+
+
 def test_sequence_digest_ignores_where_the_evidence_is_stored():
     a = Sequence("book", (step(T),))
     b = Sequence("book", (replace(step(T), stamp=replace(stamp(T), evidence_ids=("elsewhere",))),))
@@ -385,7 +412,7 @@ def test_sequence_digest_ignores_where_the_evidence_is_stored():
 
 def prediction(**kw):
     row = dict(
-        sample_id=SAMPLE.sample_id, snapshot_id="snap", feature_version=SET.feature_version, group_id="E1", decision_time_ns=T, output="settlement",
+        sample_id=SAMPLE.sample_id, snapshot_id="snap", feature_version=SET.feature_version, group_id="E1", decision_time_ns=T, event_ticker="E1", output="settlement",
         model_id="m", model_version="1", request_digest="r", mode="forward", generated_at_ns=T + S, available_at_ns=T + S, train_cutoff_ns=T - 2 * S, model_ready_at_ns=T - S,
         states=(State("up", 0.6, ("M1",)), State("down", 0.4), State("abnormal", 0.0, abnormal=True)),
     )  # fmt: skip
@@ -488,6 +515,25 @@ def test_a_prediction_cannot_name_another_event_series_or_market():
     prediction(request_digest=request.digest(), output="daily_high", states=(), value=71.5, unit="degF").check(source, universe(), request, SET)
 
 
+def test_predictions_for_two_events_of_one_sample_are_kept_apart():
+    """两个事件各有一行，弃权与数值输出也分得开；归属以请求为准。"""
+    source = piece(terms=tuple(replace(TERMS, ticker=m) for m in ("M1", "M2", "M3")))
+    row, asked = two_events(), {}
+    outputs = (dict(states=(State("no", 1.0), State("abnormal", 0.0, abnormal=True))), dict(states=(), abstained="timeout"), dict(states=(), value=1.0, unit="pt"))
+    for out in outputs:
+        made = []
+        for event in ("E1", "E2"):
+            asked[event] = source.request(row, SET, event_ticker=event)
+            made.append(prediction(event_ticker=event, request_digest=asked[event].digest(), **out))
+            made[-1].check(source, row, asked[event], SET)
+        assert made[0].key != made[1].key
+        assert replace(made[0], generated_at_ns=T).key == made[0].key == replace(made[0], request_digest="other").key  # 同一对象的重复与冲突仍落在同一主键
+        with pytest.raises(ValueError, match="请求"):
+            replace(made[0], event_ticker="E2").check(source, row, asked["E1"], SET)
+    with pytest.raises(ValueError):
+        prediction(event_ticker=" ")
+
+
 def test_a_distribution_obeys_the_model_interface():
     up, down, odd = prediction().states
     for bad in (
@@ -551,6 +597,55 @@ def test_later_details_of_one_revision_neither_leak_nor_delay_the_result():
         history([first, result(1, at=T - 1, final_value_raw="71")])
     with pytest.raises(ValueError, match="同一个市场"):
         history([first, replace(first, ticker="M2")])
+
+
+def test_one_revision_cannot_rewrite_what_is_already_settled():
+    """同一修订只补齐，改写、清空与撤回都须另立修订。"""
+    first = result(final_value_raw="71", settled_at_ns=T)
+    later = lambda **kw: replace(first, observation=1, available_at_ns=T + S, **kw)  # noqa: E731
+    for bad in (
+        dict(result="no", yes_value_e4=0),
+        dict(result="scalar", yes_value_e4=10_000),
+        dict(result=None, yes_value_e4=None, reason="withdrawn"),
+        dict(final_value_raw=None),
+        dict(final_value_raw="72"),
+        dict(settled_at_ns=None),
+        dict(settled_at_ns=T + S),
+        dict(regime="other"),
+        dict(event_ticker="E2"),
+    ):
+        with pytest.raises(ValueError, match="另立修订"):
+            known_by([later(**bad), first], T)
+        assert history([replace(later(**bad), revision=1, observation=0), first])[0] == first
+    assert history([later(reason="tie"), first, first]) == (first, later(reason="tie"))
+    exact = later(settled_at_ns=T + 5)  # 先只到秒，后补足同一秒内的精度
+    assert history([exact, first]) == (first, exact)
+    with pytest.raises(ValueError, match="另立修订"):
+        history([exact, replace(first, observation=2, available_at_ns=T + 2 * S)])
+    skipped = [result(), result(1, at=T + S, final_value_raw="71"), result(2, at=T + 2 * S, settled_at_ns=T)]  # 隔一次观测才清空
+    with pytest.raises(ValueError, match="另立修订"):
+        history(skipped)
+
+
+def test_backfilled_rows_are_not_mixed_into_what_was_provably_known():
+    """没有时间证据的补齐不要求有证据的下一次观测照抄，否则等于替它作证；内容仍不得相左。"""
+    guess = result(1, tier="V3", at=None, assumed_at_ns=T, final_value_raw="71", settled_at_ns=T + 5)
+    last = result(2, at=T + S, settled_at_ns=T)
+    rows = (result(), guess, last)
+    assert history(rows) == rows and known_by(rows, T + S) == last
+    for bad in (dict(final_value_raw="72"), dict(settled_at_ns=T + S), dict(result="no", yes_value_e4=0)):
+        with pytest.raises(ValueError, match="另立修订"):
+            history((*rows[:2], replace(last, **bad)))
+    with pytest.raises(ValueError, match="更早"):
+        history((*rows[:2], replace(last, available_at_ns=T - 1)))
+
+
+def test_a_target_value_changes_only_with_a_new_revision():
+    first = TargetRow("synthetic", ("station_day", "KNYC", "2030-01-07"), "daily_high", 0, "71", "degF", ("e",), "V1", T)
+    for bad in (dict(value_raw="72"), dict(unit="degC")):
+        with pytest.raises(ValueError, match="另立修订"):
+            history([first, replace(first, observation=1, **bad)])
+        assert len(history([first, replace(first, revision=1, **bad)])) == 2
 
 
 def test_targets_of_one_entity_are_kept_apart_by_name():

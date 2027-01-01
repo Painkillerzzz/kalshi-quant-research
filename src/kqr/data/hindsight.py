@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import groupby, pairwise
 from typing import Protocol
 
 from kqr.core.strict import strict
@@ -16,7 +17,13 @@ from kqr.models.interface import Label
 RESULTS = ("yes", "no", "scalar")
 
 
+NS = 10**9
+
+
 class _Known:
+    _fixed: tuple[str, ...]  # 同一修订内不得改变的字段
+    _filled: tuple[str, ...] = ()  # 同一修订内可由空补齐的字段，补上后不得改变或清空
+
     @property
     def order(self) -> tuple[int, int]:
         """同一对象各版的先后：先比修订，再比同一修订内的第几次观测。"""
@@ -43,7 +50,7 @@ def _check(row) -> None:
 class LabelRow(_Known):
     """一个市场在一次观测后的已知结算，主键为 (environment, ticker, revision, observation)。
 
-    结果或已有字段被更正、撤回，是新修订。结果不变、只补齐最终值或结算时刻，是同一修订的下一次观测。
+    结果或已有字段被更正、撤回，是新修订。结果不变、只补齐空着的字段，或把只到秒的结算时刻补足到同一秒之内，是同一修订的下一次观测。
     每行只写到那次观测为止已知的字段，可知时刻是那次观测的时刻，因此后补的字段不会提前，先知道的结果也不推迟。旧行全部保留。
     """
 
@@ -62,6 +69,9 @@ class LabelRow(_Known):
     assumed_at_ns: int | None = None  # 仅 V3
     reason: str | None = None  # 结果为空或异常支付的原因
     observation: int = 0  # 同一修订内按可知先后编号，同一时刻也以此为序
+
+    _fixed = ("event_ticker", "regime", "result", "yes_value_e4")
+    _filled = ("final_value_raw", "settled_at_ns", "reason")
 
     def __post_init__(self):
         _check(self)
@@ -101,7 +111,9 @@ class TargetRow(_Known):
     tier: str
     available_at_ns: int | None
     assumed_at_ns: int | None = None  # 仅 V3
-    observation: int = 0  # 同 LabelRow
+    observation: int = 0  # 同 LabelRow。取值没有可补齐的字段，改变即为新修订
+
+    _fixed = ("value_raw", "unit")
 
     def __post_init__(self):
         _check(self)
@@ -113,8 +125,37 @@ class TargetRow(_Known):
         return self.environment, self.entity, self.name, self.revision, self.observation
 
 
+def _agrees(name: str, was, now) -> bool:
+    return was == now or name == "settled_at_ns" and was % NS == 0 and was // NS == now // NS
+
+
+def _check_revision(rows: list) -> None:
+    """同一修订的各次观测。有时间证据的与 V3 各自连续；两者之间只核对内容不相左，不要求照抄对方补上的字段。"""
+    for a, b in pairwise(rows):
+        if any(getattr(a, f) != getattr(b, f) for f in a._fixed):
+            raise ValueError(f"同一修订内改写了已有内容，须另立修订: {b.key}")
+    proven, unproven = [r for r in rows if r.tier != "V3"], [r for r in rows if r.tier == "V3"]
+    for f in rows[0]._filled:
+        for chain in (proven, unproven):
+            for a, b in pairwise(chain):
+                was, now = getattr(a, f), getattr(b, f)
+                if was is not None and (now is None or not _agrees(f, was, now)):
+                    raise ValueError(f"同一修订内改写或清空了 {f}，须另立修订: {b.key}")
+        # 各自连续之后，最后一次给出的即最精确的
+        p, u = (next((v for r in reversed(chain) if (v := getattr(r, f)) is not None), None) for chain in (proven, unproven))
+        if p is not None and u is not None and not (_agrees(f, p, u) or _agrees(f, u, p)):
+            raise ValueError(f"同一修订内 {f} 相左，须另立修订: {rows[-1].key}")
+    for chain in (proven, unproven):
+        for a, b in pairwise(chain):
+            if a.known_at_ns(exploratory=True) > b.known_at_ns(exploratory=True):
+                raise ValueError(f"同一修订内，后一次观测的可知时刻更早: {b.key}")
+
+
 def history[R: (LabelRow, TargetRow)](rows: Iterable[R]) -> tuple[R, ...]:
-    """同一市场或同一目标的全部行，按先后排列。重复导入相同内容的只留一份，主键相同而内容不同即报错。"""
+    """同一市场或同一目标的全部行，按先后排列。重复导入相同内容的只留一份，主键相同而内容不同即报错。
+
+    同一修订只能补齐，不能改写：改了结果、支付或已给出的字段而没有另立修订，按修订号识别更正的一方会漏掉它。
+    """
     found: dict[tuple, R] = {}
     for r in rows:
         if found.setdefault(r.key, r) != r:
@@ -122,9 +163,8 @@ def history[R: (LabelRow, TargetRow)](rows: Iterable[R]) -> tuple[R, ...]:
     out = sorted(found.values(), key=lambda r: r.order)
     if len({r.key[:-2] for r in out}) > 1:
         raise ValueError("不是同一个市场或目标")
-    for a, b in zip(out, out[1:], strict=False):
-        if a.revision == b.revision and a.tier == b.tier and a.known_at_ns(exploratory=True) > b.known_at_ns(exploratory=True):
-            raise ValueError(f"同一修订内，后一次观测的可知时刻更早: {b.key}")
+    for _, group in groupby(out, key=lambda r: r.revision):
+        _check_revision(list(group))
     return tuple(out)
 
 
