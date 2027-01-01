@@ -119,12 +119,13 @@ def test_contradicted_determinations_are_withdrawn(tmp_path, keys, frames, state
         await until(lambda: len(ex.feeds) == 1 and [r.covers(M) for r in live._recorders.values()] == [True])
         (lane,) = live._recorders.values()
         await ex.feeds[0].send(frames[0])
-        await ex.books[0].send(empty(M, 10**6))
+        await ex.books[0].send(empty(M, 2))
         if states[0] == "said":
             await until(lambda: closed(live, M) == [True])
         await ex.feeds[0].send(frames[1])
         await ex.feeds[0].send(life("LAST", 2))
-        await until(lambda: any("LAST" in r.get("raw", "") for r in seen) and lane.state.markets[M].empty_since is not None)
+        # 只等两条都已读到：撤回后录制端会重取快照，空簿的状态可能转瞬即逝
+        await until(lambda: all(any(raw == r.get("raw") for r in seen) for raw in (life("LAST", 2), empty(M, 2))))
         assert lane.state.markets[M].closed == ends
 
     seen, append = [], SegmentStore.append
@@ -341,7 +342,7 @@ def test_g1_life_151_03_the_recorder_never_vouches_for_an_unnumbered_determinati
     async def steps(live):
         await until(lambda: len(ex.feeds) == 1 and [r.covers(M) for r in live._recorders.values()] == [True])
         (lane,) = live._recorders.values()
-        await ex.books[0].send(empty(M, 10**6))
+        await ex.books[0].send(empty(M, 2))  # 接着首份快照的序号，不引起重取
         await until(lambda: lane.state.markets[M].empty_since is not None)
         await ex.feeds[0].send(unnumbered(part, value))
         await until(lambda: lane.state.markets[M].uncertain)
