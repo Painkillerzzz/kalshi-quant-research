@@ -12,6 +12,7 @@ from itertools import islice
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from kqr.book.rules import BUILDER_SHA256
@@ -314,9 +315,9 @@ class BookStore:
 
     def _read(self, table: str, column: str, value: str) -> list[dict]:
         parts = [p for p in self.manifest[f"{column}s"].get(value, []) if p.startswith(f"{table}/")]
-        return [r for p in parts for r in self._part(f"{p}/part-0.parquet", table, [(column, "=", value)])]
+        return [r for p in parts for r in self._part(f"{p}/part-0.parquet", table, (column, value))]
 
-    def _part(self, name: str, table: str, filters=None) -> list[dict]:
+    def _part(self, name: str, table: str, only: tuple[str, str] | None = None) -> list[dict]:
         """读入整个文件，核对摘要后就从这一份字节解析。打开时核对过，不能证明之后读到的还是那一份。"""
         try:
             data = (self.root / name).read_bytes()
@@ -324,7 +325,13 @@ class BookStore:
             raise StoreInvalid(f"{name} 在打开之后不可读：{type(e).__name__}") from None
         if hashlib.sha256(data).hexdigest() != self.manifest["files"][name]:
             raise StoreInvalid(f"{name} 在打开之后变了，与清单不符")
-        return pq.read_table(pa.BufferReader(data), schema=SCHEMAS[table], filters=filters).to_pylist()
+        # 只在本线程解析。read_table 会让 Arrow 的线程持有这份字节，进程退出时才释放便等不到解释器，卡住不退出
+        out = []
+        with pq.ParquetFile(pa.BufferReader(data), pre_buffer=False) as f:
+            for i in range(f.num_row_groups):
+                rows = f.read_row_group(i, use_threads=False)
+                out += (rows if only is None else rows.filter(pc.equal(rows[only[0]], only[1]))).to_pylist()
+        return out
 
     def _lanes(self, market: str) -> list[_LaneBook]:
         if market not in self._books:
