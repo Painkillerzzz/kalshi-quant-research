@@ -113,13 +113,19 @@ class ForecastTable:
         return Answer(value, None, found.evidence_id, found.available_at_ns, found.tier, age_from_ns=found.age_from_ns)
 
 
-def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evidence_ids: tuple[str, ...]) -> GameForecast | None:
-    """市场基准。同一支付有两个市场报价，取两处最优买卖价的中点；缺一侧或交叉即不给出。上下界就是买卖价。"""
+def home_top(away: Quote, home: Quote) -> tuple[int | None, int | None]:
+    """主队获胜的最优买价与卖价，e4。同一支付有两个市场报价，取两处较优者；没有挂单的一侧为空。"""
     bids = [q for q in (home.bid and home.bid[0], away.ask and ONE_E4 - away.ask[0]) if q]
     asks = [q for q in (home.ask and home.ask[0], away.bid and ONE_E4 - away.bid[0]) if q]
-    if not bids or not asks or max(bids) > min(asks):
+    return max(bids, default=None), min(asks, default=None)
+
+
+def market_mid(game: Game, away: Quote, home: Quote, decision_time_ns: int, evidence_ids: tuple[str, ...]) -> GameForecast | None:
+    """市场基准，取最优买卖价的中点；缺一侧或交叉即不给出。上下界就是买卖价。"""
+    top = home_top(away, home)
+    if None in top or top[0] > top[1]:
         return None
-    bid, ask = Fraction(max(bids), ONE_E4), Fraction(min(asks), ONE_E4)
+    bid, ask = (Fraction(x, ONE_E4) for x in top)
     teams = both_sides(game.home_team_id, game.away_team_id, WinProbability(bid, (bid + ask) / 2, ask), Fraction(0))
     return GameForecast(game.fixture_id, teams, Fraction(0), decision_time_ns, decision_time_ns, "market_mid", "1", evidence_ids)
 
