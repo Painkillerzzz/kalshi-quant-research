@@ -316,8 +316,8 @@ def test_未来目录改写市场归属_此前的计划分组风控成交与冻�
     assert a.account.view(T2 - 1) == b.account.view(T2 - 1) and a.account.frozen_peak_e6 == b.account.frozen_peak_e6
     for now in (s.START, T2 - 1):
         assert scopes(clash.catalog, t, now) == scopes(plain.catalog, t, now) and scopes(clash.catalog, t, now).event == A
-    assert scopes(clash.catalog, t, T2) is None is clash.catalog.event_at(t, T2).value and clash.catalog.event_at(t, T2).reason == "conflict"
-    assert clash.catalog.entry(A, s.START + HOUR, EntryPolicy()).game and clash.catalog.entry(A, T2, EntryPolicy(max_listing_age_ns=HOUR, max_fixture_age_ns=HOUR)).reason == "market_event_conflict"
+    assert scopes(clash.catalog, t, T2) is None is clash.catalog.owner_at(t, T2).value and clash.catalog.owner_at(t, T2).reason == "conflict"
+    assert clash.catalog.entry(A, s.START + HOUR, EntryPolicy()).game and clash.catalog.entry(A, T2, EntryPolicy(max_listing_age_ns=HOUR, max_fixture_age_ns=HOUR)).reason == "market_identity_conflict"
 
 
 @pytest.mark.parametrize("team, later", [("AAA", "no_target"), ("BBB", "holding_unmapped")])
@@ -328,7 +328,7 @@ def test_归属矛盾可见之后_计划不再下单_账户也拒绝(go, team, l
     if team == "BBB":
         assert {t["reason"] for t in made if t["at_ns"] < s.START + 5 * HOUR} == {later}  # 已持有：整体不加仓
     else:
-        assert reasons(run, 2)[A] == "market_event_conflict" and run.account.ledger.incidents() == []  # 未持有：只有这一场不可入样
+        assert reasons(run, 2)[A] == "market_identity_conflict" and run.account.ledger.incidents() == []  # 未持有：只有这一场不可入样
     now = s.START + 14 * HOUR
     ref = MarketRef(s.ticker(team), A, "KXNBAGAME", 3, 100, "binary_1usd")
     got = run.account.on_intents([Intent(ENV, "late", "nba_cross_game", ref, "yes", 5000, 100, "ioc", now, now + MIN, ("e",), None)], now)
@@ -336,16 +336,27 @@ def test_归属矛盾可见之后_计划不再下单_账户也拒绝(go, team, l
 
 
 @pytest.mark.parametrize("flip", [1, -1])
+def test_同场两队共用一个市场代码_没有候选也不把一个本簿当作两边(go, flip):
+    p = s.pages()
+    a, b = pair_markets("AAABBB")
+    p.markets(T2, [a, {**b, "ticker": a["ticker"]}][::flip])
+    run, plain = go(data=replace(s.inputs(), catalog=p.catalog())), go()
+    assert run.strategy.plans[:2] == plain.strategy.plans[:2] and reasons(run, 2)[A] == "market_identity_conflict"
+    assert not any(o.event_ticker == A for _, x in run.strategy.plans[2:] for o in x.orders)
+    assert scopes(p.catalog(), a["ticker"], T2) is None
+
+
+@pytest.mark.parametrize("flip", [1, -1])
 def test_同刻收到两种归属_从该时刻起拒绝(go, flip):
     """与首次决策前的正常目录同一时刻到达。正常目录此前已收到过，所以更早的查询仍有答案。"""
     at = s.START - MIN
     data = with_clash("BBB", at, flip)
-    assert data.catalog.event_at(s.ticker("BBB"), at - 1).value == A and data.catalog.event_at(s.ticker("BBB"), at).reason == "conflict"
+    assert data.catalog.owner_at(s.ticker("BBB"), at - 1).value == (A, "team-BBB") and data.catalog.owner_at(s.ticker("BBB"), at).reason == "conflict"
     run = go(data=data)
-    assert reasons(run, 0) == {A: "market_event_conflict", C: None, E: None, event("GGGHHH"): "fixture_not_yet_available"} and gates(run) == []
+    assert reasons(run, 0) == {A: "market_identity_conflict", C: None, E: None, event("GGGHHH"): "fixture_not_yet_available"} and gates(run) == []
     first = Pages().series(T0)
     first.markets(T0, pair_markets("AAABBB")).markets(T0, [market("GGGHHH", "GGG") | {"ticker": s.ticker("BBB")}])
-    assert NbaCatalog(first.rows[::flip], ENV, APPROVED).event_at(s.ticker("BBB"), T0).reason == "conflict"  # 首次收到即矛盾，不取其一
+    assert NbaCatalog(first.rows[::flip], ENV, APPROVED).owner_at(s.ticker("BBB"), T0).reason == "conflict"  # 首次收到即矛盾，不取其一
 
 
 def test_来历不明的持仓_整体不加仓():
