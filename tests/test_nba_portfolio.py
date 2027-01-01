@@ -10,10 +10,11 @@ from kqr.nba import scenario as s
 from kqr.nba.__main__ import main
 from kqr.nba.combine import ALLOCATORS
 from kqr.nba.fixtures import EntryPolicy
+from kqr.nba.forecasts import COLUMNS, ForecastTable
 from kqr.nba.report import comparison, replayed
 from kqr.nba.slate import build, candidates
 from kqr.nba.strategy import PortfolioStrategy, Snapshot, risk_config
-from kqr.nba.synthetic import APPROVED, ENV, HOUR, event
+from kqr.nba.synthetic import APPROVED, ENV, HOUR, MIN, event, iso
 from kqr.replay.api import Clock, Kind, LatencyModel
 
 A, C, E = map(event, ("AAABBB", "CCCDDD", "EEEFFF"))
@@ -118,6 +119,61 @@ def test_之后的行情与赛果不影响此前的计划(go):
     data.events = [e for e in data.events if e.exchange_at_ns < cut and e.kind is Kind.BOOK]
     a, b = go(), go(data=data, hours=2)
     assert a.strategy.plans[:1] == b.strategy.plans[:1]
+
+
+def rows(seen=s.START - HOUR, ref="receipt", flip=1):
+    """每场两队各一行，证据不同。"""
+    out = []
+    for p, (mid, low, high) in s.PROBS.items():
+        both = (p[:3], mid, low, high), (p[3:], *(f"{1 - float(x):.2f}" for x in (mid, high, low)))
+        out += [(f"game-{p}", f"team-{t}", *v, "0", iso(s.START - 2 * HOUR), iso(s.START - 3 * HOUR), iso(seen), ref and f"{ref}:{t}", "two_sided", "1", f"sheet:{t}") for t, *v in both]
+    return "\n".join(",".join(r) for r in (COLUMNS, *out[::flip]))
+
+
+def with_table(text, **kw):
+    table = ForecastTable(text, **kw)
+    data = s.inputs()
+    return replace(data, table=table, digests=data.digests | {"forecast": table.sha256})
+
+
+def test_概率表换行序后回放记录与摘要逐项相同(go):
+    a, b = go(data=with_table(rows())), go(data=with_table(rows(flip=-1)))
+    assert a.replay.trace_sha256 == b.replay.trace_sha256 and replayed(a) == replayed(b) and replayed(a)["orders"]
+    assert a.strategy.plans == b.strategy.plans and a.strategy.candidates == b.strategy.candidates
+
+
+def test_概率在首次可用之前不参与决策_之后加入也不改变此前计划(go):
+    seen = s.START + 30 * MIN  # 生成早于首次决策，首次决策之后才可读
+    run, none = go(data=with_table(rows(seen))), go(data=with_table(rows(s.START + 20 * HOUR)))
+    assert set(reasons(run, 0).values()) == {"forecast_not_yet_available"}
+    assert run.strategy.plans[0] == none.strategy.plans[0]
+    assert reasons(run, 1)[A] is None
+
+
+def test_首次可用只是假定的概率不进入回放(go):
+    run = go(data=with_table(rows(ref=""), exploratory=True))
+    assert set(reasons(run, 0).values()) == {"forecast_exploratory"} and replayed(run)["orders"] == []
+
+
+def test_命令_探索概率只做归一化研究(tmp_path):
+    f, c = tmp_path / "p.csv", tmp_path / "c.json"
+    f.write_text(rows(ref=""))
+    for n, flag in enumerate(([], ["--exploratory-forecasts"])):
+        assert main(["build", "--synthetic", "--forecasts", str(f), *flag, "--out", str(tmp_path / f"s{n}.json")]) == 0
+    c.write_text(json.dumps(CONFIG))
+    run = lambda n, out: main(["evaluate", "--slate", str(tmp_path / f"s{n}.json"), "--config", str(c), "--out", str(tmp_path / out)])  # noqa: E731
+    assert run(0, "r0.json") == 3 and run(1, "r1.json") == 0
+    assert json.loads((tmp_path / "r1.json").read_text())["exploratory"] is True
+    c.write_text(json.dumps(CONFIG | {"cash_e6": {"3": 10**9}, "combine": vars(s.CONFIG)}))
+    assert run(1, "r2.json") == 1
+
+
+def test_并列比较列出各自的约束与机会(go):
+    made = comparison([replayed(go(replace(s.CONFIG, allocator=n, game_cap_ppm=10_000))) for n in ALLOCATORS])  # 收紧单场限额，使其起作用
+    assert {n: r["chances"]["constraints"] for n, r in made.items()} == {"flat": [], "equal": ["total", "shard_cash"], "risk_limited": ["game", "team", "day", "total", "shard_cash"]}
+    assert len({(r["chances"]["decisions"], r["chances"]["games_seen"]) for r in made.values()}) == 1  # 同样的决策与场次
+    risk = made["risk_limited"]["chances"]
+    assert risk["bound_by"] and risk["desired_e6"] > risk["target_e6"] and risk["games_seen"] >= risk["with_edge"] >= risk["funded"] >= risk["ordered"] > 0
 
 
 def test_缺概率的一场不入选_不补一半(go):

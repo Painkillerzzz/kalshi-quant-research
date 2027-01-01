@@ -3,12 +3,12 @@
 金额 e6，数量 e2。回放结果只来自合成输入，结算一节用于核对资金闭合，不是收益结论。没有独立性假设。
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from fractions import Fraction
 from math import floor
 
 from kqr.core.canonical import digest
-from kqr.nba.combine import PPM, UNIT_E6, Candidate, Plan, Stake, stress
+from kqr.nba.combine import PPM, UNIT_E6, Candidate, Config, Plan, Stake, stress
 
 LIMITS = (
     "相关性没有证据：不假设各场独立，最坏情形按全部输光，另给共同不利冲击",
@@ -36,6 +36,21 @@ def group_cost(costs: dict[str, int], teams: dict[str, tuple[str, str]], days: d
 def opportunities(p: Plan) -> list[dict]:
     base = UNIT_E6 if p.budget_e6 is None else p.budget_e6
     return [{**vars(r), "bound_by": list(r.bound_by), "unusable_legs": [list(x) for x in r.unusable_legs], "target_ppm": share(r.target_e6, base)} for r in p.rows]
+
+
+def constraints(config: Config) -> list[str]:
+    """该分配实际受哪些约束。等额不受集中度限额，所以与风险受限的差别不全来自算法，也来自约束。"""
+    return {"flat": [], "equal": ["total"], "risk_limited": ["game", "team", "day", "total"]}[config.allocator] + (["shard_cash"] if config.budget_e6 is not None and config.allocator != "flat" else [])
+
+
+def chances(plans: list[Plan], config: Config) -> dict:
+    """机会如何逐步减少，以及被哪一层限额压低。计数为场次乘决策次数。"""
+    rows = [r for p in plans for r in p.rows]
+    return {
+        "constraints": constraints(config), "decisions": len(plans), "games_seen": len(rows), "with_edge": sum(r.team_id is not None for r in rows), "funded": sum(r.target_e6 > 0 for r in rows),
+        "ordered": sum(r.planned_e6 > 0 for r in rows), "not_taken": dict(sorted(Counter(r.reason for r in rows if r.reason).items())), "bound_by": dict(sorted(Counter(b for r in rows for b in r.bound_by).items())),
+        "desired_e6": sum(r.desired_e6 for r in rows), "target_e6": sum(r.target_e6 for r in rows),
+    }  # fmt: skip
 
 
 def construction(candidates: list[Candidate], p: Plan, *, depth: str) -> dict:
@@ -98,7 +113,7 @@ def replayed(run) -> dict:
     return {
         "allocator": run.config.allocator, "synthetic": True, "inputs_sha256": digest(dict(run.replay.manifest["inputs"])), "trace_sha256": run.replay.trace_sha256,
         "decisions": [{"at_ns": at, "opportunities": opportunities(p), "exposure": {k: dict(v) for k, v in p.exposure.items()}} for at, p in strategy.plans],
-        "orders": orders,
+        "chances": chances([p for _, p in strategy.plans], run.config), "orders": orders,
         "summary": {
             "budget_e6": budget, "spent_e6": spent, "budget_used_ppm": share(spent, budget), "turnover_ppm": share(spent, budget), "orders": len(orders), "asked_e2": asked, "filled_e2": filled,
             "fill_rate_ppm": share(filled, asked), "cancelled_e2": asked - filled, "frozen_peak_e6": run.account.frozen_peak_e6, "locked_peak_e6": run.account.locked_peak_e6,
@@ -115,5 +130,5 @@ def comparison(reports: list[dict]) -> dict:
     if len({r["inputs_sha256"] for r in reports}) != 1 or len({r["summary"]["budget_e6"] for r in reports}) != 1:
         raise ValueError("输入或预算不同，不能并列比较")
     keys = ("spent_e6", "turnover_ppm", "fill_rate_ppm", "frozen_peak_e6", "locked_peak_e6")
-    return {r["allocator"]: {**{k: r["summary"][k] for k in keys}, "largest_game_share_of_day_ppm": r["exposure"]["largest_game_share_of_day_ppm"], "all_lose_e6": r["stress"]["all_lose_e6"],
+    return {r["allocator"]: {"chances": r["chances"], **{k: r["summary"][k] for k in keys}, "largest_game_share_of_day_ppm": r["exposure"]["largest_game_share_of_day_ppm"], "all_lose_e6": r["stress"]["all_lose_e6"],
                              "expected_after_shock_e6": r["stress"]["expected_after_shock_e6"]} for r in reports}  # fmt: skip

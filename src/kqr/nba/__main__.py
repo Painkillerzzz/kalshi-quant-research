@@ -18,7 +18,7 @@ from kqr.core.canonical import utc_ns
 from kqr.nba import scenario
 from kqr.nba.combine import ALLOCATORS, Config, plan
 from kqr.nba.forecasts import ForecastTable
-from kqr.nba.report import comparison, construction, replayed
+from kqr.nba.report import chances, comparison, construction, replayed
 from kqr.nba.slate import build, candidates, records
 from kqr.nba.strategy import Execution
 from kqr.nba.synthetic import APPROVED
@@ -31,14 +31,17 @@ def _evaluate(slate: dict, config: dict, source: str) -> tuple[dict, bool]:
     if set(config) != CONFIG_KEYS:
         raise ValueError(f"配置须恰好给出 {', '.join(sorted(CONFIG_KEYS))}")
     base, (found, excluded) = Config.load(config["combine"]), candidates(slate, source)
+    exploratory = any(c.forecast.exploratory for c in found)
+    if exploratory and base.budget_e6 is not None:
+        raise ValueError("概率的首次可用时刻没有证据，只能做不带预算的归一化研究")
     cash = {int(k): v for k, v in config["cash_e6"].items()}
     if base.budget_e6 is not None and not cash:
         raise ValueError("给出预算时须给出各分片现金")
     made = {}
     for name in ALLOCATORS:
         p = plan(found, excluded, (), replace(base, allocator=name), cash_e6=cash, step_e2=config["step_e2"], precision_e6=config["precision_e6"])
-        made[name] = construction(found, p, depth=slate["depth"])
-    return {"slate_sha256": slate["sha256"], "source": source, "at_ns": slate["at_ns"], "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
+        made[name] = {"chances": chances([p], replace(base, allocator=name)), **construction(found, p, depth=slate["depth"])}
+    return {"slate_sha256": slate["sha256"], "source": source, "exploratory": exploratory, "at_ns": slate["at_ns"], "allocators": made, "net_return": None, "why_no_net_return": "没有完整深度与成交证据"}, bool(found)
 
 
 def _synthetic() -> dict:
@@ -60,6 +63,7 @@ def main(argv=None) -> int:
     b.add_argument("--environment", choices=["prod", "synthetic"])
     b.add_argument("--at", help="决策时刻，RFC 3339")
     b.add_argument("--forecasts", type=Path, help="外部概率表 CSV")
+    b.add_argument("--exploratory-forecasts", action="store_true", help="没有首次可用证据的概率行按所写时刻假定可用，结果只供探索")
     b.add_argument("--out", type=Path, required=True)
     e = sub.add_parser("evaluate", help="三种分配并列评估")
     e.add_argument("--slate", type=Path)
@@ -75,7 +79,7 @@ def main(argv=None) -> int:
         p.error(f"{a.out} 已存在，不覆盖")
     try:
         if a.command == "build":
-            table = ForecastTable(a.forecasts.read_text(encoding="utf-8")) if a.forecasts else None
+            table = ForecastTable(a.forecasts.read_text(encoding="utf-8"), exploratory=a.exploratory_forecasts) if a.forecasts else None
             x = Execution(step_e2=1, precision_e6=100)  # 快照只用其中的有效期与精度取费率
             if a.synthetic:
                 out = build(scenario.pages().rows, "synthetic", scenario.START, execution=x, table=table or scenario.forecasts(), approvals=APPROVED, schedule=scenario.SCHEDULE)
