@@ -364,7 +364,7 @@ def parsed(monkeypatch):
     def table(self, records):
         records = list(records)
         got["tables"] += 1
-        got["raws"] += [r["raw"] for r in records]
+        got["raws"] += [r.get("raw", "") for r in records]
         init(self, records)
 
     monkeypatch.setattr(settlements.SettlementTable, "__init__", table)
