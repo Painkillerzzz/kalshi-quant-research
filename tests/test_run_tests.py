@@ -148,3 +148,43 @@ FULL = [["a", w, "passed"] for w in ("setup", "call", "teardown")], [["b", w, "p
 def test_parts_pass_only_if_they_add_up_to_the_whole_file(second, problem):
     _, note, _, ok = load().merge([(1.0, 0, {"collected": ["a", "b"], "reports": FULL[0]}, ""), second])
     assert ok is (problem is None) and (problem or "执行 2") in note
+
+
+HANGS = """import subprocess, sys
+def test_ok(): pass
+def test_stuck():
+    subprocess.run([sys.executable, "-c", "import time; print('child', flush=True); time.sleep(600)"])  # 卡在这里
+"""
+
+
+def test_a_stuck_file_is_named_with_the_line_it_waits_on_and_its_children_are_stopped(tmp_path):
+    """一台 macOS 上曾有文件卡到工作流限时，日志里没有它的名字。"""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    text = TOOL.read_text()
+    assert "\nLIMIT_SECONDS = 690" in text
+    (tmp_path / "tools/run_tests.py").write_text(text.replace("\nLIMIT_SECONDS = 690", "\nLIMIT_SECONDS = 6"))
+    for name, body in {"test_a.py": GOOD, "test_b.py": HANGS}.items():
+        (tmp_path / "tests" / name).write_text(body)
+    (tmp_path / "tools/test_seconds.json").write_text('{"test_b.py": 9, "test_a.py": 1}')
+    r = subprocess.run([sys.executable, str(tmp_path / "tools/run_tests.py"), "2"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "失败：['test_b.py']" in r.stdout and "== test_a.py" in r.stdout, r.stdout + r.stderr
+    assert "到总时限仍没有跑完" in r.stdout and "time.sleep(600)" in r.stdout and 'test_b.py", line 4 in test_stuck' in r.stdout
+    child = next(int(line.split()[0]) for line in r.stdout.splitlines() if "-c import time" in line)
+    left = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+    assert not left or left.startswith("Z")
+
+
+def test_what_has_not_started_by_the_limit_is_a_failure(tmp_path):
+    assert load().run(tmp_path / "test_a.py", tmp_path, 0, 1, 0.0)[1:3] == (124, None)
+    assert not load().merge([(0.0, 124, None, "")])[3]
+
+
+def test_the_limit_is_shorter_than_the_step_in_every_workflow():
+    steps = 0
+    for path in (TOOL.parents[1] / ".github/workflows").glob("*.yml"):
+        for step in path.read_text().split("      - ")[1:]:
+            if "tools/run_tests.py" in step:
+                steps += 1
+                assert int(step.split("timeout-minutes:")[1].split()[0]) * 60 >= load().LIMIT_SECONDS + 30, path.name
+    assert steps == 2
