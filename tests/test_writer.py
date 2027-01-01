@@ -5,6 +5,7 @@ import contextlib
 import errno
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -789,6 +790,83 @@ def test_g1_109_01_a_segment_with_an_altered_time_is_never_published(tmp_path, m
         s.append({"kind": "storage_event", "received_at_ns": 888000})
     (span,) = SegmentReader(root).damaged_spans()
     assert (span["start_ns"], span["end_ns"] >= 887999) == (100, True)
+
+
+def unreadable(monkeypatch, directory, nth):
+    """列出该目录的第 nth 次失败一次。glob 与 iterdir 两种列法都算。返回已列的次数。"""
+    import glob
+
+    real, seen = os.scandir, []
+
+    def scandir(path="."):
+        if not isinstance(path, int) and Path(path) == directory:
+            seen.append(1)
+            if len(seen) == nth:
+                raise OSError(errno.EIO, "I/O error")
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    for kind in ("_Globber", "_StringGlobber"):
+        if hasattr(glob, kind):
+            monkeypatch.setattr(getattr(glob, kind), "scandir", staticmethod(scandir), raising=False)
+    return seen
+
+
+@pytest.mark.parametrize("part", ["open", "damaged", "adopted", "sealed"])
+@pytest.mark.parametrize("change", [(b"777000", b"777600"), (b"777999", b"777001")], ids=["最早后移", "最晚前移"])
+@pytest.mark.parametrize("background", [False, True])
+def test_g1_109_01_a_directory_that_cannot_be_listed_stops_the_start_and_keeps_the_evidence(tmp_path, monkeypatch, background, change, part):
+    """坏段没能移走，重启时任何一次列目录恰好失败：启动失败，段与应有摘要都还在。故障解除后连续重启，照样隔离，缺口边界不变。"""
+    made, real = tmp_path / "made", os.replace
+    with SegmentStore(made, environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "先前", "received_at_ns": 100})
+        s.seal({"流": 1})
+    monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")) if Path(b).parent.name == "damaged" else real(a, b))
+    with pytest.raises(StoreFailed), SegmentStore(made, environment="synthetic") as s:
+        with BackgroundStore(s, ignore) if background else contextlib.nullcontext(s) as q:
+            q.append({"kind": "note", "raw": "aaaa", "received_at_ns": 777000})
+            q.append({"kind": "note", "raw": "bbbb", "received_at_ns": 777999})
+            promote = s._promote
+            s._promote = lambda path: (alter(path, *change), promote(path))[1]
+            q.seal()
+    monkeypatch.setattr(os, "replace", real)
+    held = lambda root: {p.name: p.read_bytes() for d in ("open", "damaged") for p in (root / d).iterdir()}  # noqa: E731
+    before = held(made)
+    ((name, _), (proof, _)) = sorted(before.items())
+    assert proof == name + segments.EXPECTED
+    for nth in range(1, 20):
+        root = tmp_path / f"d{nth}"
+        shutil.copytree(made, root)
+        with monkeypatch.context() as m:
+            seen = unreadable(m, root / part, nth)
+            try:
+                SegmentStore(root, environment="synthetic").close()
+                failed = False
+            except (StoreFailed, OSError):
+                failed = True
+        assert failed == (len(seen) >= nth)
+        if failed:
+            now = held(root)
+            assert now[name] == before[name] and (now.get(proof) == before[proof] or (root / "damaged" / name).exists())  # 证据只在隔离之后清除
+        for _ in range(3):
+            with SegmentStore(root, environment="synthetic") as again:
+                assert [d[0] for d in again.damages] == [name] and again.checkpoint("流") == 1 and [r["raw"] for r in again.records()] == ["先前"]
+        (span,) = SegmentReader(root).damaged_spans()
+        assert (span["name"], span["start_ns"], span["end_ns"]) == (name, 100, segments.FOREVER)
+        if not failed:
+            break
+    assert not failed and nth > 2
+
+
+@pytest.mark.parametrize("part", ["damaged", "sealed"])
+def test_g1_109_01_an_unlistable_directory_is_never_read_as_empty(tmp_path, monkeypatch, part):
+    """只读一侧同样：列不出损坏段或已封段时报错，不当作没有。"""
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        s.append({"kind": "note", "raw": "a", "received_at_ns": 1})
+    unreadable(monkeypatch, root / part, 1)
+    with pytest.raises(StoreFailed, match="无法列出"):
+        SegmentReader(root).damaged_spans()
 
 
 @pytest.mark.parametrize("lost", [False, True])

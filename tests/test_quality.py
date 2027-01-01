@@ -348,6 +348,38 @@ def test_g1_109_01_a_damaged_segment_is_bounded_by_its_intact_neighbours(tmp_pat
         assert [book.as_of(("synthetic", "book", M1), t * S + 1000, max_age_ns=None, min_tier="V2").ok for t in (9, 11, 15, 25, 29, 31)] == [True, False, False, False, False, True]
 
 
+def test_g1_109_01_no_report_or_book_when_the_damaged_directory_cannot_be_listed(tmp_path, monkeypatch):
+    """损坏段列不出时不出报告，也不建盘口库，不能当作没有损坏。"""
+    from test_writer import unreadable
+
+    from kqr.book.build import main as build_book
+
+    tape = Tape()
+    opened(tape, 0, markets=(M1,), sub="a")
+    tape.rows[0]["subscription"]["use_yes_price"] = False
+    root = tmp_path / "d"
+    with SegmentStore(root, environment="synthetic") as s:
+        for x in tape.rows:
+            s.append({k: v for k, v in x.items() if k not in ("ingest_seq", "raw_ref", "raw_sha256", "environment", "recorder_instance_id")})
+    wanted = plan(40, (M1,))
+    for nth in range(1, 10):
+        with monkeypatch.context() as m:
+            seen = unreadable(m, root / "damaged", nth)
+            try:
+                build(root, wanted)
+            except StoreFailed:
+                continue
+            assert len(seen) < nth
+            break
+    assert nth > 1
+    unreadable(monkeypatch, root / "damaged", 1)
+    try:
+        code = build_book(["--data-dir", str(root), "--out", str(tmp_path / "book")])
+    except StoreFailed:
+        code = 1
+    assert code != 0 and not (tmp_path / "book").exists()
+
+
 # ---- G1-08 流式判定与全量定义一致 ----
 
 

@@ -65,6 +65,14 @@ def read_regular(path: Path) -> bytes:
         return f.read()
 
 
+def listing(directory: Path, suffix: str) -> list[Path]:
+    """目录中以 suffix 结尾的成员，按名称排序。列不出即报错：Path.glob 遇到读目录出错会当成没有文件，坏段与证据就会被漏掉。"""
+    try:
+        return sorted(p for p in directory.iterdir() if p.name.endswith(suffix))
+    except OSError as e:
+        raise StoreFailed(f"目录 {directory.name} 无法列出（{type(e).__name__}），不能确认其中有什么") from e
+
+
 # 已封段的压缩存放。段内容与段名都不变：段名仍是原文摘要，解压后必须逐字节还原，否则拒读
 PLAIN, PACKED = ".jsonl", ".jsonl.xz"
 ENCODING = "sealed-xz/1"
@@ -123,7 +131,7 @@ def restores(stored: bytes, name: str) -> bool:
 
 def segment_names(root: Path) -> set[str]:
     """已封段的名称，不论如何存放。压缩替换的瞬间两种会同时存在。"""
-    return {p.name.partition(".")[0] for suffix in (PLAIN, PACKED) for p in (root / "sealed").glob(f"*{suffix}")} - {MARKER_NAME}
+    return {p.name.partition(".")[0] for suffix in (PLAIN, PACKED) for p in listing(root / "sealed", suffix)} - {MARKER_NAME}
 
 
 def has_segment(root: Path, name: str) -> bool:
@@ -311,7 +319,7 @@ def clear_leftovers(directory: Path, suffix: str) -> None:
 
     调用者须先持有相应的锁，否则会删掉另一个进程正在写的文件。
     """
-    for path in directory.glob(f"*{suffix}"):
+    for path in listing(directory, suffix):
         s = _lstat(path)
         if s and _UUID4.fullmatch(path.name.removesuffix(suffix)) and stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.geteuid() and not s.st_mode & 0o077:
             path.unlink(missing_ok=True)
@@ -625,7 +633,7 @@ class SegmentStore:
 
     def _write_once(self, target: Path, name: str, data: bytes) -> None:
         """临时名每次不同，因此上次中断留下的只读残留不会挡住重试。"""
-        if target.exists():
+        if _lstat(target):
             if sha256(target.read_bytes()) != name:
                 raise StoreFailed(f"已有文件 {name[:12]} 内容与摘要不符")
             return
@@ -663,7 +671,7 @@ class SegmentStore:
             self._set_aside(path)
             raise StoreFailed(f"段 {path.name} 读回的内容与写入的不符")
         target = self.root / "sealed" / f"{name}.jsonl"
-        if target.exists():
+        if _lstat(target):
             raise StoreFailed(f"已有段文件 {name[:12]}，不应再次封出")  # 段头含录制实例与时刻，不会相同
         os.chmod(path, 0o400)
         self._fault("before_rename")
@@ -738,7 +746,7 @@ class SegmentStore:
         原件后来受损，或其序号已被别的段占用的，不发布任何段，原样移入 damaged/：相应时段记为缺口；
         完整的段若仍在，以段为准，不因原件受损而产生缺口（见 SegmentReader.damaged_spans）。
         """
-        for path in sorted((self.root / "adopted").glob("*.jsonl")):
+        for path in listing(self.root / "adopted", PLAIN):
             if self.db.execute("SELECT 1 FROM adoptions WHERE original=?", (path.name,)).fetchone():
                 continue
             data = path.read_bytes()
@@ -756,11 +764,11 @@ class SegmentStore:
             self.db.execute("INSERT INTO adoptions VALUES(?,?,?,?)", (path.name, name, end, len(data) - end))
 
     def _adopt_open(self) -> None:
-        for path in sorted((self.root / "open").glob("*.jsonl")):
+        for path in listing(self.root / "open", PLAIN):
             data = path.read_bytes()
             end, records, after = _valid_prefix(data)
             expected = path.with_name(path.name + EXPECTED)
-            if after or expected.exists() and read_regular(expected) != sha256(data).encode():  # 已写完并刷盘、正在封段的，内容须与写入时一字不差
+            if after or _lstat(expected) and read_regular(expected) != sha256(data).encode():  # 已写完并刷盘、正在封段的，内容须与写入时一字不差
                 self._set_aside(path)
                 continue
             name = self._publish(path, data[:end]) if len(records) > 1 else None
@@ -768,11 +776,12 @@ class SegmentStore:
             os.replace(path, self.root / "adopted" / path.name)
             _fsync_dir(self.root / "adopted")
             _fsync_dir(self.root / "open")
-        for path in (self.root / "open").glob(f"*{PLAIN}{EXPECTED}"):  # 对应的段都已离开 open/
-            if _MEMBERS.fullmatch(path.name):
-                path.unlink()
+        left = {p.name for p in listing(self.root / "open", "")}
+        for name in left:
+            if name.endswith(EXPECTED) and _MEMBERS.fullmatch(name) and name.removesuffix(EXPECTED) not in left:  # 段仍在的，证据留着
+                (self.root / "open" / name).unlink()
 
-        for path in sorted((self.root / "damaged").glob("*.jsonl")):
+        for path in listing(self.root / "damaged", PLAIN):
             data = path.read_bytes()
             end, _, after = _valid_prefix(data)
             self.db.execute("INSERT OR IGNORE INTO damages VALUES(?,?,?,?)", (path.name, sha256(data), end, after))
@@ -848,7 +857,7 @@ class SegmentReader:
     @property
     def unsealed(self) -> int:
         """尚未封段的文件数。其内容不参与重建。"""
-        return len(list((self.root / "open").glob("*.jsonl")))
+        return len(listing(self.root / "open", PLAIN))
 
     def records(self):
         for name in self._names:
@@ -866,7 +875,7 @@ class SegmentReader:
         同一录制实例从同一序号写起的段仍在的，不算缺口：那是接管时由它封出的完整段，受损的只是留作证据的原件。
         """
         out = []
-        for p in sorted((self.root / "damaged").glob("*.jsonl")):
+        for p in listing(self.root / "damaged", PLAIN):
             if _origin(p) in self._origins:
                 continue
             rows = [r for x in read_regular(p).split(b"\n") if (r := _parse(x))]

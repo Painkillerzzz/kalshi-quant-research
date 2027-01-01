@@ -18,7 +18,7 @@ from pathlib import Path
 from kqr.core.canonical import sha256
 from kqr.core.durable import sync
 from kqr.ingest.evidence import SHA
-from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, clear_leftovers, load_segment, lock_file, mark, pack, private, read_regular, restores
+from kqr.ingest.segments import FORMAT, MARKER_NAME, PACKED, PACKING, PARTS, PLAIN, StoreFailed, _fsync_dir, _parse, clear_leftovers, listing, load_segment, lock_file, mark, pack, private, read_regular, restores
 
 EVERY_S = 10.0
 
@@ -119,7 +119,7 @@ def compact(root: Path, reported: set[str], kept: set[str] | None = None) -> tup
 def undo(root: Path) -> int:
     """把压缩段逐个换回原文，全部完成后撤去标记。返回段数。中断后重跑即可继续。"""
     sealed, done = root / "sealed", 0
-    for packed in sorted(sealed.glob(f"*{PACKED}")):
+    for packed in listing(sealed, PACKED):
         name = packed.name.removesuffix(PACKED)
         _owned(packed, stat.S_ISREG)
         plain = sealed / f"{name}{PLAIN}"
