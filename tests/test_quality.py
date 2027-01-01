@@ -1039,7 +1039,7 @@ def orphan(root, n, tail=b'{"half', records=1):
     for i in range(records):
         s.append({"kind": "note", "raw": f"r{n}-{i}", "received_at_ns": n})
     if not records:
-        s._open_segment()
+        s._open_segment(s._seq)
     s.flush()
     path = s._path
     s._file.close(), s.db.close(), s._lock.close()

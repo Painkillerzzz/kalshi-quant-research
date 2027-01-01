@@ -4,7 +4,9 @@
 完整与否只看一次目录查询是否从首页接到末页，不由成员推断。
 """
 
-from kqr.catalog.types import CatalogEvent
+from bisect import bisect_right
+
+from kqr.catalog.types import CatalogEvent, ListingFailure
 from kqr.core.visibility import Fact, FactTable
 
 NS = 10**9
@@ -16,8 +18,12 @@ class Sightings:
     def __init__(self):
         self._members: dict[tuple, dict[str, list]] = {}  # (环境, 系列) → 合约 → [首次见到, 证据, 归属可证的时刻, 归属不可证的原因]
         self._events: dict[tuple, dict[str, tuple[int, str]]] = {}  # (环境, 系列) → 事件 → (首次见到, 证据)
-        self._open: dict[tuple, dict] = {}  # 尚未走完的翻页
+        self._ended: dict[tuple, dict[tuple, int]] = {}  # (环境, 合约) → 判定或结算帧的帧键 → 收到时刻
+        self._voided: dict[tuple, int] = {}  # 帧键 → 发现内容矛盾的时刻
+        self._open: dict[tuple, list[dict]] = {}  # 尚未走完的翻页，逐页
         self._tried: dict[tuple, int] = {}
+        self._failures: dict[tuple, list[ListingFailure]] = {}
+        self._blurred: dict[tuple, list[int]] = {}  # 事件内嵌的市场读不出的时刻
         self._listings: list[Fact] = []
 
     def market(self, rec: dict, series: str, ticker: str, doubt: str | None = None) -> None:
@@ -29,45 +35,96 @@ class Sightings:
     def event(self, rec: dict, series: str, event: str) -> None:
         self._events.setdefault((rec["environment"], series), {}).setdefault(event, (rec["received_at_ns"], rec["raw_ref"]))
 
+    def blurred(self, rec: dict, series: str) -> None:
+        self._blurred.setdefault((rec["environment"], series), []).append(rec["received_at_ns"])
+
+    def ended(self, rec: dict, ticker: str, frame: tuple) -> None:
+        """判定与结算只发生在收盘之后，足以证明已收盘，不必知道收盘时刻。"""
+        self._ended.setdefault((rec["environment"], ticker), {})[frame] = rec["received_at_ns"]
+
+    def voided(self, rec: dict, frame: tuple) -> None:
+        self._voided.setdefault(frame, rec["received_at_ns"])
+
+    def unreadable(self, rec: dict) -> None:
+        """读不出的页也可能是某次查询的一环。同一次采集中未走完的翻页一律作废，不得跨过它接续。"""
+        series = rec["params"].get("series_ticker")
+        if isinstance(series, str) and series:
+            entity = (rec["environment"], series)
+            for key in [k for k in self._open if k[:3] == (*entity, rec.get("run_id"))]:
+                del self._open[key]
+            self._tried.setdefault(entity, rec["received_at_ns"])
+            self._fail(rec, entity, "unreadable_page")
+
     def page(self, rec: dict, tickers: list[str], following) -> None:
         """只有按系列、至多以收盘时刻为下限的查询能列全。带其他条件的页只提供成员。"""
         params = {k: v for k, v in rec["params"].items() if v is not None}
         cursor, series, floor, now = params.pop("cursor", None) or None, params.get("series_ticker"), params.get("min_close_ts"), rec["received_at_ns"]
         if not isinstance(series, str) or not series or set(params) - {"series_ticker", "limit", "min_close_ts"} or type(floor) not in (int, type(None)):
             return
-        entity = (rec["environment"], series)
+        entity, run, asked = (rec["environment"], series), rec.get("run_id"), rec.get("requested_at_ns")
         self._tried.setdefault(entity, now)
-        key = (*entity, rec.get("run_id"), floor, params.get("limit"))
-        chain = self._open.pop(key, None)
-        if cursor is None:
-            asked = rec.get("requested_at_ns")
-            chain = {"at": now if asked is None else min(asked, now), "refs": [], "tickers": [], "cursors": set()}
-        elif chain is None or chain["next"] != cursor or chain["tickers"] and chain["tickers"][0] in tickers:
-            return  # 接不上；或游标失效，服务端又给了首页
-        chain["refs"].append(rec["raw_ref"])
-        chain["tickers"] += tickers
-        if not isinstance(following, str) or following in chain["cursors"]:
-            return  # 证明不了后面还有没有
+        key = (*entity, run, floor, params.get("limit"))
+        chain = [] if cursor is None else self._open.get(key, [])
+        self._open.pop(key, None)
+        if run is not None and (again := next((i for i, p in enumerate(chain) if p["cursor"] == cursor), None)):
+            chain = chain[:again]  # 同一次采集续传时重取某页，丢弃其后的旧分支
+        seen = {k for p in chain for k in p["tickers"]}
+        if cursor is not None:
+            if not chain or chain[-1]["next"] != cursor:
+                return self._fail(rec, entity, "cursor_unmatched")
+            if asked is not None and asked < chain[-1]["received"]:
+                return self._fail(rec, entity, "overlapping_requests")  # 上一页还没收到就已发出，不是接着它问的
+            if (first := next((p["tickers"][0] for p in chain if p["tickers"]), None)) in tickers:
+                return self._fail(rec, entity, "cursor_ignored")  # 游标失效时服务端又给首页
+            if tickers and seen.issuperset(tickers):
+                return self._fail(rec, entity, "no_progress")
+        if not isinstance(following, str):
+            return self._fail(rec, entity, "no_end_evidence")
+        if following and following in {cursor, *(p["cursor"] for p in chain)}:
+            return self._fail(rec, entity, "cursor_repeated")
+        start = now if asked is None else min(asked, now)
+        chain = [*chain, {"cursor": cursor, "next": following, "ref": rec["raw_ref"], "tickers": tickers, "received": now, "at": start}]
+        at = chain[0]["at"]
         if following:
-            chain["cursors"].add(following)
-            self._open[key] = chain | {"next": following}
-        elif floor is None or floor * NS <= chain["at"]:
-            value = (None if floor is None else floor * NS, tuple(chain["refs"]), frozenset(chain["tickers"]))
-            self._listings.append(Fact((rec["environment"], "listing", series), (chain["at"], now, rec["ingest_seq"], rec["raw_ref"]), value, rec["raw_ref"], now, "V1", chain["at"]))
+            self._open[key] = chain
+        elif floor is not None and floor * NS > at:
+            self._fail(rec, entity, "floor_after_request")
+        else:
+            value = (None if floor is None else floor * NS, tuple(p["ref"] for p in chain), frozenset(seen.union(tickers)))
+            self._listings.append(Fact((rec["environment"], "listing", series), (at, now, rec["ingest_seq"], rec["raw_ref"]), value, rec["raw_ref"], now, "V1", at))
+
+    def _fail(self, rec: dict, entity: tuple, reason: str) -> None:
+        self._failures.setdefault(entity, []).append(ListingFailure(rec["received_at_ns"], reason, rec["raw_ref"]))
 
     def close(self) -> None:
+        """成员按首次见到排序，早期时刻的查询不必翻看其后的成员。"""
         self._table = FactTable(self._listings)
+        self._members = {k: sorted(((at, ticker, ref, proven, doubt) for ticker, (at, ref, proven, doubt) in v.items()), key=lambda m: m[:2]) for k, v in self._members.items()}
+        self._events = {k: sorted((at, event, ref) for event, (at, ref) in v.items()) for k, v in self._events.items()}
 
     def members(self, environment: str, series: str, t: int) -> list[tuple[str, int, str, str | None]]:
         """（合约, 首次见到, 证据, 归属不可证的原因）。"""
-        found = self._members.get((environment, series), {})
-        return [(k, at, ref, None if proven is not None and proven <= t else doubt) for k, (at, ref, proven, doubt) in sorted(found.items()) if at <= t]
+        return sorted((ticker, at, ref, None if proven is not None and proven <= t else doubt) for at, ticker, ref, proven, doubt in _until(self._members.get((environment, series), []), t))
 
     def events(self, environment: str, series: str, t: int) -> list[CatalogEvent]:
-        return [CatalogEvent(e, at, ref) for e, (at, ref) in sorted(self._events.get((environment, series), {}).items()) if at <= t]
+        return [CatalogEvent(e, at, ref) for e, at, ref in sorted((e, at, ref) for at, e, ref in _until(self._events.get((environment, series), []), t))]
+
+    def over(self, environment: str, ticker: str, t: int) -> bool:
+        """到 t 为止，有没有收到未作废的判定或结算帧。"""
+        return any(at <= t < self._voided.get(frame, t + 1) for frame, at in self._ended.get((environment, ticker), {}).items())
 
     def listing(self, environment: str, series: str, t: int, max_age_ns: int | None):
-        """(答复, 内容)。最近一次走完的目录；过期时内容照给。"""
+        """(答复, 内容, 是否查过, 其后最近一次失败, 其后有无读不出的内嵌市场)。答复是最近一次走完的目录；过期时内容照给。"""
         entity = (environment, "listing", series)
         a = self._table.as_of(entity, t, max_age_ns=max_age_ns)
-        return a, self._table.as_of(entity, t, max_age_ns=None).value, self._tried.get((environment, series), t + 1) <= t
+        since = t if a.age_from_ns is None else a.age_from_ns
+        failures = self._failures.get((environment, series), [])
+        last = failures[n - 1] if (n := bisect_right(failures, t, key=lambda f: f.at_ns)) else None
+        if last and a.age_from_ns is not None and last.at_ns <= since:
+            last = None
+        blurred = a.age_from_ns is not None and any(since < at <= t for at in self._blurred.get((environment, series), []))
+        return a, self._table.as_of(entity, t, max_age_ns=None).value, self._tried.get((environment, series), t + 1) <= t, last, blurred
+
+
+def _until(rows: list[tuple], t: int) -> list[tuple]:
+    return rows[: bisect_right(rows, t, key=lambda r: r[0])]
