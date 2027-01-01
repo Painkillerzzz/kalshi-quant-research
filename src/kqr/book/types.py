@@ -47,6 +47,15 @@ class PublicTrade:
 
 
 @dataclass(frozen=True, slots=True)
+class TradeCoverage:
+    """一路逐笔订阅的连续证明：成交时刻落在 [since_ns, proved_ns) 的非大宗逐笔都已收到，且没有争议。其后的静默不算已证明。"""
+
+    since_ns: int
+    proved_ns: int
+    lane: str  # 哪一路订阅。各路不拼接
+
+
+@dataclass(frozen=True, slots=True)
 class BookChange:
     """交易所线上的一次变化。book 为变化之后的完整盘口；为空表示自此失效，直到下一条有簿的变化。"""
 
@@ -107,6 +116,17 @@ class BookView(Protocol):
 
     def trades_as_of(self, market: str, decision_time_ns: int, *, since_ns: int | None = None) -> tuple[PublicTrade, ...]:
         """可见时刻在 [since_ns, decision_time_ns] 内、截至决策时刻没有争议的逐笔，按可见先后排列。"""
+        ...
+
+    def trade_coverage_as_of(self, market: str, decision_time_ns: int) -> "Answer":
+        """当时已知的逐笔连续证明，value 为 TradeCoverage，取 proved_ns 最晚的一路。没有证明时 reason 为 not_yet_available，detail 给出原因。
+
+        成交时刻在 [since_ns, proved_ns) 内的非大宗逐笔，trades_as_of 在同一决策时刻已全部给出；其外一律不能当作没有成交。
+        """
+        ...
+
+    def trade_coverages_as_of(self, market: str, decision_time_ns: int) -> "dict[str, Answer]":
+        """同上，逐路给出，键为各路名称。"""
         ...
 
 

@@ -356,7 +356,8 @@ def test_every_short_pause_is_recorded_by_the_connection_itself(tmp_path, disk):
         async with recording(q, port, watched=False):
             for _ in range(3):
                 with disk.held():
-                    await until(lambda: len(q._held) == 2)
+                    # 须等写盘真正卡住：上一轮的停读可能还没结束，只看两条都停着会提前计时，少一次长停顿
+                    await until(lambda: disk.waiting.is_set() and len(q._held) == 2)
                     await asyncio.sleep(0.15)
                 await until(lambda: not q._held)
 
