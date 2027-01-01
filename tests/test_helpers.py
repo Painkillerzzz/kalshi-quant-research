@@ -1,12 +1,15 @@
 """本机模拟服务器不得触发名称反查：macOS 执行机上每个进程首次反查约等 35 秒（issue #145）。"""
 
 import contextlib
+import fcntl
 import http.client
 import socket
 import threading
 
 import pytest
 from helpers import http_server
+
+from kqr.core import durable
 
 
 def get(port, path):
@@ -52,3 +55,13 @@ def test_http_server_still_answers_concurrently(no_lookup):
         for t in threads:
             t.join()
         assert got == [(200, b"{}")] * 2 and len(seen) == 2
+
+
+def test_a_real_file_can_be_fully_synced(tmp_path, monkeypatch):
+    """其余用例只用 fsync（见 conftest.py）；这里按生产设置真实刷盘一次，macOS 上即 F_FULLFSYNC。"""
+    monkeypatch.setattr(durable, "_FULL", getattr(fcntl, "F_FULLFSYNC", None))
+    with open(tmp_path / "f", "wb") as f:
+        f.write(b"x")
+        f.flush()
+        durable.sync(f.fileno())
+    assert (tmp_path / "f").read_bytes() == b"x"
