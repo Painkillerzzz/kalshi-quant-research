@@ -3,6 +3,7 @@
 延迟、排序由回放负责，费用与预留由账本负责，这里都不处理。只有 taker 成交；挂单永远不产生成交。
 """
 
+import heapq
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
@@ -87,6 +88,8 @@ class _Market:
     """`ended` 中最晚的有效时刻。能证明更晚的行情不必逐单核对。"""
     floors: dict[str, int] = field(default_factory=dict)
     """各来源最近一条行情真实时刻的下界，没有则无从证明。处理时刻是上界，不能用在这里；不同来源之间先后未知。"""
+    due_ns: int | None = None
+    """最早一张挂单的终结时刻，按该市场最近一次被调用时查得的规则。"""
 
     def copy(self) -> "_Market":
         other = copy(self)
@@ -148,6 +151,7 @@ class SimVenue:
 
     `gtc="reject"` 为默认（决策 D-16）。`"rest"` 时余量挂单并占用预留，但不产生成交。
     到期与收盘由调度器按 `next_deadline_ns` 到时调用 `on_time` 处理；在此之前该市场若有别的调用，也会先核对。
+    规则只在该市场被调用或到时才查询，所以规则改变须给出 MARKET_RULES 事件，否则提前的收盘会晚被发现。
     """
 
     def __init__(self, *, data_environment: str, rules: Callable[[str, int], MarketRules | None], grade: Callable[[str, int], Grade],
@@ -168,6 +172,7 @@ class SimVenue:
         self._report_count: dict[str, int] = {}
         self._exec_seq: dict[str, int] = {}
         self._now = None
+        self._deadlines: list[tuple[int, str]] = []  # 堆；与该市场 due_ns 不符的已失效，遇到再丢弃
 
     # 查询
 
@@ -196,6 +201,7 @@ class SimVenue:
         for intent_id in market.touched(event):
             self._records[intent_id] = replace(self._records[intent_id], maker_unmodeled=True)
             market.ended.pop(intent_id, None)
+        self._schedule(ticker, market, rules, at_ns)
         return tuple(out)
 
     def on_submission(self, submission: Submission, at_ns: int) -> Sequence[Report]:
@@ -218,24 +224,24 @@ class SimVenue:
                                     Note(body.intent_id, None if body == self._records[body.intent_id].intent else "content_differs")))
         else:
             out += self._execute(submission, market, rules, grade, at_ns)
+        self._schedule(ticker, market, rules, at_ns)
         return tuple(out)
 
     def next_deadline_ns(self) -> int | None:
-        """按此刻的市场规则推算。规则之后若改变收盘时刻，以下一次调用时查得的为准。"""
-        due = []
-        for ticker, market in self._markets.items():
-            if market.resting:
-                rules = self._rules_at(ticker, self._now)
-                close_ns = rules.close_ns if rules else self._now
-                due += [max(self._now, min(close_ns, o.valid_until_ns + 1)) for o in market.resting.values()]
-        return min(due, default=None)
+        while self._deadlines and self._markets[self._deadlines[0][1]].due_ns != self._deadlines[0][0]:
+            heapq.heappop(self._deadlines)
+        return self._deadlines[0][0] if self._deadlines else None
 
     def on_time(self, at_ns: int) -> Sequence[Report]:
-        """先查完各市场的规则再改状态：一处非法，其他市场也不先终结。"""
+        """只处理到时的市场，按代码排列。先查完它们的规则再改状态：一处非法，其他市场也不先终结。"""
         self._check_time(at_ns)
-        waiting = [(m, self._rules_at(t, at_ns)) for t, m in self._markets.items() if m.resting]
-        self._now = at_ns
-        return tuple(r for market, rules in waiting for r in self._sweep(market, rules, at_ns))
+        due = sorted({t for due_ns, t in self._deadlines if due_ns <= at_ns and self._markets[t].due_ns == due_ns})
+        waiting = [(t, self._markets[t], self._rules_at(t, at_ns)) for t in due]
+        self._now, out = at_ns, []
+        for ticker, market, rules in waiting:
+            out += self._sweep(market, rules, at_ns)
+            self._schedule(ticker, market, rules, at_ns)
+        return tuple(out)
 
     def preview(self, submission: Submission, events: Sequence[Event], at_ns: int) -> Sequence[tuple[int, ...]]:
         """分数为（成交数量, −YES 轴成本）；做多 NO 时价越高越有利，成本取负。核对与提交相同，但不推进时钟。"""
@@ -277,6 +283,8 @@ class SimVenue:
         known = self._records.get(body.intent_id)
         if isinstance(body, Intent) and body.market.ticker != ticker or known and known.intent.market.ticker != ticker:
             raise ValueError("请求的市场与委托不一致")
+        if known and known.intent.environment != body.environment:
+            raise ValueError(f"请求的账户环境 {body.environment} 与原委托的环境 {known.intent.environment} 不一致")
         if isinstance(body, Intent) and at_ns < body.decided_at_ns:
             raise ValueError(f"委托在决策之前到达: {at_ns} < {body.decided_at_ns}")
 
@@ -309,6 +317,19 @@ class SimVenue:
         if not isinstance(grade, Grade):
             raise ValueError(f"证据等级类型不合法: {grade!r}")
         return grade
+
+    def _schedule(self, ticker: str, market: _Market, rules: MarketRules | None, at_ns: int) -> None:
+        """有挂单时 rules 必已查得：挂上时、此后每次调用时都查过。"""
+        due_ns = None
+        if market.resting:
+            due_ns = min(rules.close_ns if rules else at_ns, min(o.valid_until_ns for o in market.resting.values()) + 1)
+        if due_ns != market.due_ns:
+            market.due_ns = due_ns
+            if due_ns is not None:
+                heapq.heappush(self._deadlines, (due_ns, ticker))
+                if len(self._deadlines) > 2 * len(self._markets) + 16:  # 过期项过半才重建，均摊为常数
+                    self._deadlines = [(m.due_ns, t) for t, m in self._markets.items() if m.due_ns is not None]
+                    heapq.heapify(self._deadlines)
 
     @staticmethod
     def _due(market: _Market, rules: MarketRules | None, at_ns: int) -> list[tuple[str, str]]:

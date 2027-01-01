@@ -1,13 +1,14 @@
 """回放调度器 → 模拟撮合 → 账本 → 交易评估，全程用正式实现。金额均为手算，费率取零以便核对，另有含费用的例子。全部为合成数据。"""
 
 import json
+import random
 from dataclasses import replace
 
 import pytest
 
 from kqr.book.types import Book as Quotes
 from kqr.catalog.types import FeeVersion
-from kqr.core.canonical import sha256
+from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import Answer
 from kqr.ledger.book import Book
 from kqr.ledger.fees import ROUNDING_RULE, terms_from_version
@@ -15,6 +16,7 @@ from kqr.ledger.types import CancelRequested, CashMove, Determination, Fill, Fil
 from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, lines, replay
+from kqr.replay.timeline import Feed
 from kqr.research.experiment import Resampling
 from kqr.research.export import Source, export_run
 from kqr.research.trading import evaluate, metrics
@@ -376,6 +378,52 @@ def traded(**kw):
     return w
 
 
+def relaid(m, how):
+    """只改清单里来源一节的写法，事件与轨迹不动；能自圆其说的都重新求和。"""
+    streams = json.loads(json.dumps(m["streams"]))
+    name = min(streams)
+    if how == "empty":
+        return {"streams": {}}
+    if how == "empty_resummed":
+        return {"streams": {}, "events_sha256": digest({}), "event_count": 0, "stream_order": []}
+    if how in ("kinds", "sha256"):
+        streams[name][how] = {"trade": streams[name]["count"]} if how == "kinds" else "0" * 64
+        return {"streams": streams}
+    if how in ("kinds_resummed", "sha256_resummed"):
+        streams = relaid(m, how.partition("_")[0])["streams"]
+        return {"streams": streams, "events_sha256": digest(streams)}
+    if how == "split":
+        streams[name]["count"] += 1
+        return {"streams": streams, "events_sha256": digest(streams), "event_count": m["event_count"] + 1}
+    return {"count": {"event_count": m["event_count"] + 1}, "order": {"stream_order": m["stream_order"][::-1]}, "old": {"schema": "replay-manifest/1"},
+            "unknown": {"schema": "replay-manifest/3"}, "no_schema": {"schema": None}}[how]  # fmt: skip
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+@pytest.mark.parametrize("how", ["empty", "empty_resummed", "kinds", "sha256", "kinds_resummed", "sha256_resummed", "split", "count", "order", "old", "unknown", "no_schema"])
+def test_a_manifest_that_contradicts_itself_or_the_events_is_refused(policy, how):
+    """G4-STREAM-04。外层摘要已重算，事件与轨迹都没有变。"""
+    w = traded(policy=policy)
+    w.settle(D, 0)
+    manifest = w.go()[0].manifest
+    assert len(manifest["stream_order"]) == 2 and w.export().orders
+    with pytest.raises(ValueError, match="清单"):
+        w.export(result=forged(w, manifest=relaid(manifest, how)))
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_a_streamed_run_exports_like_one_read_at_once(policy):
+    w = traded(policy=policy)
+    w.settle(D, 0)
+    whole, (result, config, _, _) = w.export(), w.go()
+    spans = [replace(e, earliest_ns=e.exchange_at_ns, settled_ns=e.exchange_at_ns + 1) for e in w.events if e.stream == "s-A"]
+    w.events, w.done = [*spans, *(e for e in w.events if e.stream != "s-A")], None
+    at_once = w.export()
+    config, account = w.go()[1], w.account(w)
+    fed = replay(config, w.events[len(spans):], {}, FixedIntents(w.plan, config.decision_times()), w.venue(), account, feeds=[Feed("s-A", (ENV, "A"), iter(spans))])
+    assert w.export(result=fed) == at_once and at_once.orders == whole.orders
+
+
 def test_inputs_must_be_the_ones_in_the_manifest():
     """改动最优档、没有吃到的次档、缺事件、换撮合设定、换环境，都不能通过。"""
     w = traded()
@@ -558,6 +606,32 @@ def test_market_status_does_not_depend_on_stream_names(names, opened, stopped, b
         w.event(when["at"], kind, seen=when.get("seen", when["at"]), stream=name)
     v = last(w.export())
     assert (v.basis, v.low_e6) == (basis, 400_000 if basis == "quote" else 0)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_status_across_many_reconnected_streams_ignores_names_and_input_order(seed):
+    """G5-EVAL-14：每次重连换一条流，流名与输入次序打乱。第 9 时停市与开市同刻，先后不清，按停市。"""
+    rng = random.Random(seed)
+    names = [f"{x:02d}" for x in rng.sample(range(100), 7)]
+    w = held()
+    for name, (at, kind) in zip(names, [(3, "open"), (5, "halt"), (6, "open"), (9, "open"), (9, "halt"), (11, "open"), (13, "close")], strict=True):
+        w.event(at * H, Kind(f"market_{kind}"), stream=name)
+    rng.shuffle(w.events)
+    run = w.export(marks=[h * H + 1 for h in range(2, 15)])
+    basis = {v.at_ns // H: v.basis for v in run.valuations if v.at_ns % H == 1}
+    assert basis == {h: "market_halt" if h in (5, 9, 10) else "market_close" if h >= 13 else "quote" for h in range(3, 15)} | {2: "quote"}
+
+
+@pytest.mark.parametrize("names", [("s", "z"), ("z", "s")])
+def test_closing_and_expiry_at_the_same_instant_end_an_order_once(names):
+    w = World(gtc="rest")
+    w.show(H)
+    w.order("a", 2 * H, limit=4500, tif="gtc", until=5 * H - 1)
+    w.event(5 * H, Kind.MARKET_CLOSE, stream=names[0])
+    w.event(5 * H, Kind.MARKET_HALT, stream=names[1])
+    w.export()
+    assert [at for f, at in w.go()[3] if isinstance(f, OrderClosed)] == [5 * H]
+    assert w.go()[2].balance("cash_available") == 1000 * USD
 
 
 def test_a_status_never_seen_blocks_certification():

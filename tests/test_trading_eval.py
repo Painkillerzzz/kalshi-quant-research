@@ -2,11 +2,12 @@
 
 import dataclasses
 import random
+from dataclasses import replace
 
 import pytest
 
 from kqr.research.experiment import Resampling
-from kqr.research.trading import EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation, evaluate, metrics
+from kqr.research.trading import EquityPoint, FillPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation, evaluate, metrics, with_extra_cost
 
 H = 3_600 * 10**9
 D = 24 * H
@@ -214,3 +215,37 @@ def test_issues_withhold_the_lower_bound_but_keep_the_losses():
     clean, flawed = metrics(ev(run)), metrics(ev(dataclasses.replace(run, issues=("scenario_fee: x",))))
     assert clean.keys() - flawed.keys() == {"net_daily_mean_lower_e6"}
     assert flawed["worst_loss_e6"] == clean["worst_loss_e6"]
+
+
+def two_days(second=True):
+    """累计净值首日 +100、次日回到 0。首日成交 1 张，次日另成交 29 张，每张另扣 1（单位均为 1e-6 美元）。"""
+    orders = [order("a", 100, 100, 1000, market="A")] + ([order("b", 2900, 2900, 5000, market="A")] if second else [])
+    fills = (FillPoint(1, "A", 100), *((FillPoint(D + 1, "A", 2900),) if second else ()))
+    points = [EquityPoint(0, 0, 0, 0), EquityPoint(1, 100, 100, 0), EquityPoint(D + 1, 0, 0, 0), EquityPoint(2 * D, 0, 0, 0)]
+    return TradingRun("digest", "inputs", 0, 2 * D, tuple(points), (PositionOutcome("A", "A", 1, None, 10, 0),), tuple(orders), (), (), fills)
+
+
+def test_extra_costs_fall_on_the_day_of_each_fill():
+    """G5-EVAL-15：逐笔扣得累计 +99、−30，回撤 129；在首笔一次扣足会成为 +70、−30，回撤只有 100。"""
+    r = ev(with_extra_cost(two_days(), 1))
+    assert (r.daily_net_e6, r.net_total_e6, r.max_drawdown_e6) == ((99, -129), -30, 129)
+    assert ev(with_extra_cost(two_days(second=False), 1)).daily_net_e6[0] == 99  # 有没有次日的成交，首日都一样
+    a, b = (with_extra_cost(two_days(x), 1).equity for x in (True, False))
+    assert [p for p in a if p.at_ns < D] == [p for p in b if p.at_ns < D]
+
+
+def test_extra_costs_round_up_on_the_running_total():
+    """三笔各 0.5 张、每张 1：累计 0.5、1、1.5，向上取整为 1、1、2。"""
+    orders = [order(n, 50, 50, 1000, market="A") for n in "abc"]
+    fills = tuple(FillPoint(t, "A", 50) for t in (1, 2, 3))
+    points = tuple(EquityPoint(t, 0, 0, 0) for t in (0, 1, 2, 3, D))
+    run = with_extra_cost(TradingRun("digest", "inputs", 0, D, points, (PositionOutcome("A", "A", 1, None, 10, 0),), tuple(orders), (), (), fills), 1)
+    assert [p.equity_low_e6 for p in run.equity] == [0, -1, -1, -2, -2] and run.positions[0].net_e6 == -2
+
+
+@pytest.mark.parametrize("fills", [(FillPoint(1, "A", 100),), (FillPoint(D + 1, "A", 2900), FillPoint(1, "A", 100)), (FillPoint(1, "B", 3000),), (FillPoint(3 * D, "A", 3000),)])
+def test_fill_points_must_agree_with_the_orders(fills):
+    with pytest.raises(ValueError, match="成交"):
+        replace(two_days(), fills=fills)
+    with pytest.raises(ValueError, match="持仓"):
+        with_extra_cost(replace(two_days(), fills=()), 1)

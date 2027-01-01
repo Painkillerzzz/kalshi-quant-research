@@ -19,8 +19,10 @@ from kqr.ledger.book import Book, Result
 from kqr.ledger.fees import FeeSegment, fee_segments_as_of
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid, encode
 from kqr.replay.api import Event, Kind, Report, Submission
-from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, lines, plain
-from kqr.research.trading import DAY, EquityPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
+from kqr.replay.engine import ARRIVAL, ReplayConfig, ReplayResult, _Run, manifest_problem
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import by_stream
+from kqr.research.trading import DAY, EquityPoint, FillPoint, OrderOutcome, PositionOutcome, TradingRun, Valuation
 from kqr.sim.evidence import Grade
 from kqr.sim.taker import InvalidBook, check_book
 from kqr.sim.venue import OrderRecord, SimVenue
@@ -69,6 +71,7 @@ def export_run(
     valuations: list[Valuation] = []
     reserves: dict[str, tuple[Reserve, Result]] = {}
     fills: dict[str, list[FillBooking]] = defaultdict(list)
+    booked_fills: list[FillPoint] = []
     issues: set[str] = set()
 
     fee_evidence: list[dict] = []
@@ -139,6 +142,7 @@ def export_run(
                     issues.add(f"reserve_fee_unproven: {i.intent_id}")
         elif isinstance(fact, FillBooking) and result.status == "applied":
             fills[fact.fill.intent_id].append(fact)
+            booked_fills.append(FillPoint(at, fact.fill.ticker, fact.fill.count_e2))
             _same_rate(fee_rates, fact.fee)
             known = fees_known("fill", refs[fact.fill.ticker], fact.fill.exec_at_ns, fact.fill.exec_at_ns, at)
             # 生效终点可能后来才公布，不参与比较
@@ -172,7 +176,7 @@ def export_run(
     }  # fmt: skip
     return TradingRun(
         ledger_digest, digest(inputs), start_ns, end_ns, tuple(points), _positions(ledger, groups, final), tuple(orders), tuple(valuations),
-        (*ledger.certification_issues(), *sorted(issues)),
+        (*ledger.certification_issues(), *sorted(issues)), tuple(booked_fills),
     )  # fmt: skip
 
 
@@ -183,7 +187,7 @@ class _Exchange(_Run):
     """重跑交易所线与送达：请求取自原记录中获批的请求，到达时刻与同刻取舍由调度器按同一清单重新得出。"""
 
     def __init__(self, source: Source, bodies: dict[str, object]):
-        super().__init__(source.config, source.events, {}, None, source.venue, None)
+        super().__init__(source.config, source.events, (), {}, None, source.venue, None)
         self.current: dict = {}  # 市场 → 撮合此刻所见的盘口
         self.shown: dict[str, Shown | None] = {}  # 意图 → 到达时的盘口
         self.settled: list[tuple[int, object]] = []  # 结果与到账实际送达本方的时刻
@@ -202,10 +206,10 @@ class _Exchange(_Run):
     def decision(self, at_ns, index) -> None:
         pass
 
-    def market(self, at_ns, placed) -> None:
-        if id(placed) not in self.applied and placed.event.kind in BOOKS:
+    def apply(self, at_ns, placed) -> None:
+        if placed.event.kind in BOOKS:
             self.current[placed.event.entity] = placed.event.payload if placed.event.kind is Kind.BOOK else None
-        super().market(at_ns, placed)
+        super().apply(at_ns, placed)
 
     def arrival(self, at_ns, item) -> None:
         super().arrival(at_ns, item)
@@ -232,9 +236,11 @@ def _check_manifest(source: Source) -> None:
     r, c = source.result, source.config
     if any(e.entity[0] != c.environment for e in source.events):
         raise ValueError("输入混有其他环境的事件")
+    if problem := manifest_problem(r.manifest):
+        raise ValueError(problem)
     expected = {k: plain(getattr(c, k)) for k in c.__dataclass_fields__} | {
         "venue": {"type": f"{type(source.venue).__module__}.{type(source.venue).__qualname__}", "config": plain(source.venue.config)},
-        "events_sha256": sha256(lines(plain(e) for e in sorted(source.events, key=lambda e: (e.stream, e.source_seq)))),
+        "streams": {name: Tally(rows).row() for name, rows in by_stream(source.events).items()},  # 汇总、总数与次序已随清单结构核对
     }
     if wrong := [k for k, v in expected.items() if r.manifest.get(k) != v]:
         raise ValueError(f"与回放清单不符: {wrong}")
@@ -296,7 +302,8 @@ class _Market:
     def at(self, at_ns: int) -> tuple[Event | None, Kind]:
         """当时已送达的最新盘口与市场状态。不同流的状态只在时间上确有先后时才取代，先后不清的按停市或收盘计，与流名无关。"""
         latest = [e for rows in self._status if (e := _latest(rows, at_ns))]
-        standing = {e.kind for e in latest if not any(x.exchange_at_ns is not None and x.exchange_at_ns >= _happened_before(e) for x in latest if x is not e)}
+        newest = max((e.exchange_at_ns for e in latest if e.exchange_at_ns is not None), default=None)
+        standing = {e.kind for e in latest if newest is None or newest < _happened_before(e)}  # 有来源时间的事件自身总早于自己的上界
         return _latest(self._book, at_ns), next((k for k in (Kind.MARKET_CLOSE, Kind.MARKET_HALT) if k in standing), Kind.MARKET_OPEN)
 
 

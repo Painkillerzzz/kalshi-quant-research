@@ -149,6 +149,21 @@ REST 与文件没有源序号，不套用 WS 的键。同样的字节前向收�
 
 `contract_as_of(ticker, t)` 取 `available_at ≤ t` 的最后一条观测所指的定义。历史回补只能得到最终定义，这种观测为 V3，不能回答开盘前的状态。
 
+### 规则变更的时间线
+
+`history(environment, ticker)` 逐字段列出现行来源（V1）给出的各段取值，按来源时刻重建，供模拟交易所一侧确定规则何时改变。它含事后信息，策略只能用 `contract_as_of`；合约本身与映射状态也只从 `contract_as_of` 取，时间线不代表映射获批。
+
+- 各字段分别取证，不给整版合约一个时刻：目录页与帧拼成的一版里，各字段的变更时刻不同。
+- 变更发生在 `(after_ns, by_ns + precision_ns)` 内。`by_ns` 是来源最早给出新值的时刻，不含精度；`after_ns` 是来源最近一次仍给出旧值的时刻。首段也列出，其 `after_ns` 为空。
+- 帧的时刻取 `sending_ts_ms`，目录页取 `updated_time`。后者官方定义为最近一次非交易类元数据更新的时刻，所以只说明此刻各字段的取值，变更可能更早。
+- 迟到而未用于当前定义的帧与目录页同样列入，来源不同的字段互不影响。
+- `conflict`：两个不同取值的时刻范围相交，先后不可证；或同一帧键、同一更新时刻的目录页内容不同，各方作废，该市场各字段从最早一方起都未知。是否矛盾只看出处，与收到次序及其间收到什么无关，同一页里重复的市场行也照此核对。完全相同的重送不算矛盾。直到下一段的 `by_ns` 都不得沿用旧值。
+- `undated`：出现过没有来源时刻的不同取值，不以收到时刻代替；该字段不可认证。
+- `unsupported`：来源给出的值读不出或类型不符，包括必需字段缺失或为 `null`。各字段的读法逐一列在 `contracts.py` 的 `FIELDS`。
+- `value` 与 `reason` 同为空是合法空值，只见于 `strike_type`、`floor_strike`、`cap_strike`、`early_close_condition`：官方接口把它们的空值省去不写，缺字段与 `null` 同义。
+- `conflict` 的 `evidence_id` 与 `related_evidence` 合起来是所涉的全部证据，含重送的各份；前者是其中最先收到的。同一页内自相矛盾时只有这一页。
+- 帧的发出时刻与变更在交易所真正生效之间的间隔没有实测。
+
 ## 7. 费率版本
 
 `scope`（系列或事件）、`fee_type`、`multiplier`（十进制字符串）、`taker_coefficient`、`maker_coefficient`、`effective_from`、`effective_to`、`rounding_rule`、`account_precision_e6`、`evidence_url`、`status ∈ {verified, scenario}`。

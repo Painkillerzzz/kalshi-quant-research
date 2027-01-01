@@ -61,10 +61,14 @@ class BookChange:
     settled_ns: int | None = None
 
 
+WINDOW_SCHEMA = "book-window/2"  # 此前的清单没有版本字段，changes_sha256 的算法也不同，不转换，须由标准层重取
+
+
 @dataclass(frozen=True, slots=True)
 class BookWindow:
     """一段交易所线的裁窗清单。内容可由标准层重算，用于核验，本身不是凭据。"""
 
+    schema: str
     books_sha256: str  # 标准层摘要，已含输入段、代码与各文件
     market: str
     start_ns: int  # 自此刻起，结果与全段回放相同
@@ -73,7 +77,8 @@ class BookWindow:
     count: int
     line_count: int  # 全序列的条数
     line_sha256: str  # 全序列各条的证据、时间与时刻范围
-    changes_sha256: str  # 窗口内各条的完整内容
+    changes_sha256: str  # 窗口内各条的完整内容，连同 schema 一起摘要
+    usable: tuple[tuple[int, int], ...]  # 窗口内确有可用盘口的各段 [起, 止)，先后未定的时刻不计入；没有记录或始终失效时为空
 
 
 class BookView(Protocol):

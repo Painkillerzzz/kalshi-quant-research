@@ -86,6 +86,26 @@ class Contract:
 
 
 @dataclass(frozen=True)
+class RuleChange:
+    """交易所一侧某个市场字段的一段取值，按来源时刻排列，与本方何时收到、合约是否可用都无关。
+
+    变更发生在 (after_ns, by_ns + precision_ns) 内；by_ns 为原文时刻，不含精度。首段也列出，after_ns 为空。reason 不为空时不得沿用前一段的值：
+    conflict 为来源矛盾或先后不可证，直到下一段的 by_ns 都未知；unsupported 为值读不出；
+    undated 为出现过没有来源时刻的不同取值，放不进时间线，该字段不可认证。
+    """
+
+    field: str  # 与 ContractDefinition 同名、同类型。数量步长是协议常量，不在此列
+    value: object  # 时间为纳秒整数，价格网格为 PriceRange 序列，行权价为规范化十进制文本，其余为核验过类型的来源原值。reason 为空而 value 为空，是来源给出的合法空值
+    reason: Literal["conflict", "unsupported", "undated"] | None
+    after_ns: int | None  # 来源在此刻给出的仍是前一段的值。证明不了则为空
+    by_ns: int | None  # 来源最早在此刻给出本段的值。为空即无从定位，不以收到时刻代替
+    precision_ns: int | None  # by_ns 原文的精度
+    known_at_ns: int  # 收到该证据的时刻，仅供审计
+    evidence_id: str
+    related_evidence: tuple[str, ...] = ()  # conflict 与 undated 所涉的其余证据
+
+
+@dataclass(frozen=True)
 class FeeVersion:
     """一段生效区间内的费率。系数与乘数为十进制文本。"""
 
@@ -108,6 +128,10 @@ class FeeVersion:
 
 class ContractQuery(Protocol):
     def contract_as_of(self, environment: str, ticker: str, decision_time_ns: int, *, max_age_ns: int | None, min_tier: str = "V2") -> Answer: ...
+
+    def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
+        """现行来源给出的各字段变更，供模拟交易所一侧使用。含事后信息，不得用于决策。"""
+        ...
 
 
 class FeeQuery(Protocol):

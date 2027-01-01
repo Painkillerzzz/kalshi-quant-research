@@ -4,19 +4,25 @@ Event 与 sources 都可以由任何人构造：时刻范围成对且单调不�
 - replay_from_books  可信入口。自己打开标准层并核对摘要，撮合事件与策略所见的盘口都由它从同一份标准层给出。
                      只有它能给出“决策与撮合同源”的记录。
 - verify_book_events 事后只核对撮合事件。策略当时实际读了什么，事后无从得知，因此记录明确写为未核验。
+- require_sample     评估入口在收入正式样本之前调用，核对同源记录、目标市场与挂单终点。
 没有同源记录的运行只能作合成诊断，不得用于真实评估。记录本身不是签名，需要时以相同输入经入口重跑核对。
 """
 
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 from kqr.book.store import BookStore
-from kqr.book.types import BookWindow
+from kqr.book.types import WINDOW_SCHEMA, BookWindow
 from kqr.core.canonical import digest, sha256
+from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Account, AsOf, Event, Kind, Strategy, Venue
-from kqr.replay.engine import ReplayConfig, ReplayResult, lines, plain, replay
-from kqr.replay.timeline import book_events
+from kqr.replay.engine import ReplayConfig, ReplayResult, manifest_problem, replay
+from kqr.replay.record import Tally, lines, plain
+from kqr.replay.timeline import book_events, book_feed
+
+RECORD_SCHEMA = "book-provenance/3"  # /1 的裁窗清单没有版本，/2 没有逐次决策的覆盖，不再接受
 
 
 class Unverified(RuntimeError):
@@ -29,9 +35,30 @@ def _covered(w: BookWindow, start_ns: int, end_ns: int, latency) -> None:
         raise Unverified(f"{w.market} 的窗口没有盖住从首次决策到最后一次请求到达")
 
 
-def _record(**fields) -> dict:
-    record = {"schema": "book-provenance/1", **fields}
+def _record(**values) -> dict:
+    record = {"schema": RECORD_SCHEMA, **values}
     return record | {"record_sha256": digest(record)}
+
+
+def _coverage(books: BookStore, w: BookWindow, times: range, stress_ns: int) -> list[list]:
+    """逐次决策的盘口覆盖，相邻且相同的并为一段：[首次序号, 末次序号之后, 撮合是否可用, 策略看不到的原因]。
+
+    撮合按交易所线判断，策略按收到时刻减去行情延迟压力查询，两者可以不同。各段合起来恰为全部决策，坏段不剔除。
+    """
+    out, entity = [], (books.environment, "book", w.market)
+    turns = books.update_times(w.market, 0, max(times[-1] - stress_ns, 0) + 1)  # 可见状态只在这些时刻改变
+    last = reason = None
+    for i, t in enumerate(times):
+        usable = bool((k := bisect_right(w.usable, t, key=lambda x: x[0])) and t < w.usable[k - 1][1])
+        known = t - stress_ns
+        if (turn := bisect_right(turns, known)) != last:
+            a = books.as_of(entity, known, max_age_ns=None)
+            last, reason = turn, None if a.ok else ":".join(x for x in (a.reason, a.detail) if x)
+        if out and out[-1][2:] == [usable, reason]:
+            out[-1][1] = i + 1
+        else:
+            out.append([i, i + 1, usable, reason])
+    return out
 
 
 def replay_from_books(
@@ -56,47 +83,90 @@ def replay_from_books(
     others = list(events)
     if bad := sorted({e.stream for e in others if e.kind in (Kind.BOOK, Kind.BOOK_INVALID) or e.stream.startswith("book:")}):
         raise Unverified(f"盘口事件只能由本入口给出：{', '.join(bad)}")
-    windows, inputs = [], list(others)
+    windows, feeds = [], []
     for m in markets:
         w, changes = books.window(m, config.start_ns, until_ns)
         _covered(w, config.start_ns, config.end_ns, plain(config.latency))
         windows.append(w)
-        inputs += book_events((books.environment, m), changes)
-    result = replay(replace(config, inputs={**config.inputs, "book": actual}), inputs, {**sources, "book": books}, strategy, venue, account)
+        feeds.append(book_feed((books.environment, m), changes))
+    result = replay(replace(config, inputs={**config.inputs, "book": actual}), others, {**sources, "book": books}, strategy, venue, account, feeds=feeds)
     return result, _record(
         policy_book="same_store", books_sha256=actual, windows=[plain(w) for w in windows], replay_manifest_sha256=result.manifest_sha256,
         trace_sha256=result.trace_sha256, unverified_streams=sorted({e.stream for e in others}), unverified_sources=sorted(sources),
+        coverage={w.market: _coverage(books, w, config.decision_times(), config.latency.feed_stress_ns) for w in windows},
     )  # fmt: skip
 
 
-def verify_book_events(manifest: Mapping, events: Iterable[Event], books: BookStore, windows: Sequence[BookWindow]) -> dict:
-    """事后核对撮合事件出自该标准层。manifest 为回放清单，events 为该次回放的全部输入。任何一处不符即抛出 Unverified。
+def verify_book_events(manifest: Mapping, books: BookStore, windows: Sequence[BookWindow]) -> dict:
+    """事后核对撮合事件出自该标准层。manifest 为回放清单。任何一处不符即抛出 Unverified。
 
-    由标准层按裁窗清单重取一遍，逐条比较，不相信事件与清单自带的内容。清单声明的策略盘口摘要须一致，但声明不能证明实际读取的内容。
+    由标准层按裁窗清单逐市场重取一遍，算出来源摘要与清单比对，不需要保留当时的事件。清单声明的策略盘口摘要须一致，但声明不能证明实际读取的内容。
     """
-    events = sorted(events, key=lambda e: (e.stream, e.source_seq))
-    if sha256(lines(plain(e) for e in events)) != manifest["events_sha256"]:
-        raise Unverified("事件与回放清单的输入摘要不符")
+    if problem := manifest_problem(manifest):
+        raise Unverified(problem)
+    streams = dict(manifest["streams"])
     if manifest["environment"] != books.environment:
         raise Unverified("回放与标准层的环境不同")
     if manifest["inputs"].get("book") != books.manifest["books_sha256"]:
         raise Unverified("清单声明的策略盘口不是这份标准层")
-    expected = []
+    if len({w.market for w in windows}) != len(windows):
+        raise Unverified("同一市场给出了多份裁窗清单")
     for w in windows:
+        if w.schema != WINDOW_SCHEMA:
+            raise Unverified(f"{w.market} 的裁窗清单格式不是 {WINDOW_SCHEMA}")
         if w.books_sha256 != books.manifest["books_sha256"]:
             raise Unverified(f"{w.market} 的裁窗清单出自另一份标准层")
         again, changes = books.window(w.market, w.start_ns, w.end_ns)
         if again != w:
             raise Unverified(f"{w.market} 的裁窗清单与标准层重算的结果不符")
         _covered(w, manifest["start_ns"], manifest["end_ns"], manifest["latency"])
-        expected += book_events((books.environment, w.market), changes)
-    streams = {f"book:{w.market}" for w in windows}
-    if len(streams) != len(windows):
-        raise Unverified("同一市场给出了多份裁窗清单")
-    actual = [e for e in events if e.kind in (Kind.BOOK, Kind.BOOK_INVALID) or e.stream in streams]
-    if actual != sorted(expected, key=lambda e: (e.stream, e.source_seq)):
-        raise Unverified("盘口事件与标准层按裁窗清单重算的结果不符")
+        want = Tally(book_events((books.environment, w.market), changes))
+        if streams.pop(f"book:{w.market}", None) != (want.row() if want.kinds else None):
+            raise Unverified(f"{w.market} 的盘口事件与标准层按裁窗清单重算的结果不符")
+    if bad := sorted(name for name, row in streams.items() if row["kinds"].keys() & {Kind.BOOK, Kind.BOOK_INVALID}):
+        raise Unverified(f"盘口事件没有对应的裁窗清单：{', '.join(bad)}")
     return _record(
         policy_book="unverified", books_sha256=books.manifest["books_sha256"], windows=[plain(w) for w in sorted(windows, key=lambda w: w.market)],
-        replay_manifest_sha256=sha256(lines([manifest])), unverified_streams=sorted({e.stream for e in events} - streams), unverified_sources=sorted(manifest["inputs"]),
+        replay_manifest_sha256=sha256(lines([manifest])), unverified_streams=sorted(streams), unverified_sources=sorted(manifest["inputs"]),
     )  # fmt: skip
+
+
+def require_sample(result: ReplayResult, record: Mapping, targets: Iterable[str]) -> None:
+    """评估把一次运行收入正式样本之前的核对，不符即抛出 Unverified。
+
+    同源记录只证明盘口的来源，不证明参评市场都有盘口。这里要求：记录与运行相符；目标市场非空，逐一有窗口，且至少一次决策
+    时撮合有可用盘口、策略也看得到，否则没有数据会被当作没有交易；凡有请求到达的市场都在目标之内；每个请求都有回报，已受理的都已终结，且都
+    发生在该市场的窗口之内。
+    撤单成功的终态记在原委托名下，撤单请求自己可以没有回报。
+    """
+    stated = {k: v for k, v in record.items() if k != "record_sha256"}
+    if digest(stated) != record.get("record_sha256") or record.get("policy_book") != "same_store":
+        raise Unverified("没有完好的同源记录")
+    if stated["schema"] != RECORD_SCHEMA or any(w["schema"] != WINDOW_SCHEMA for w in stated["windows"]):
+        raise Unverified(f"同源记录格式不是 {RECORD_SCHEMA}")
+    if (record["replay_manifest_sha256"], record["trace_sha256"]) != (sha256(lines([result.manifest])), sha256(lines(result.trace))):
+        raise Unverified("同源记录不属于这次运行")
+    targets, windows = set(targets), {w["market"]: w for w in record["windows"]}
+    if not targets:
+        raise Unverified("没有目标市场")
+    if missing := sorted(targets - set(windows)):
+        raise Unverified(f"目标市场没有盘口窗口：{', '.join(missing)}")
+    reports, cancels, cancel_fields = {}, set(), {f.name for f in fields(CancelRequested)}
+    for t in result.trace:
+        if t["type"] == "report":
+            reports.setdefault(t["report"]["request_id"], []).append(t["report"])
+        elif t["type"] in ("gate", "guard"):  # guard 为账户自行撤单
+            cancels |= {s["request_id"] for s in t["submissions"] if s["body"].keys() == cancel_fields}
+    for t in result.trace:
+        if t["type"] != "arrival":
+            continue
+        market, got = t["entity"][1], reports.get(t["request_id"], [])
+        if market not in targets:
+            raise Unverified(f"{market} 有请求到达，却不在目标市场之内")
+        kinds = {r["kind"] for r in got}
+        if not got and t["request_id"] not in cancels or "accepted" in kinds and "closed" not in kinds:
+            raise Unverified(f"请求 {t['request_id']} 没有终结")
+        if max([t["at_ns"], *(r["occurred_at_ns"] for r in got)]) >= windows[market]["end_ns"]:
+            raise Unverified(f"请求 {t['request_id']} 在 {market} 的窗口之外才终结")
+    if empty := sorted(m for m in targets if not any(usable and reason is None for _, _, usable, reason in record["coverage"][m])):
+        raise Unverified(f"目标市场没有一次决策既可撮合、策略又看得到可用盘口：{', '.join(empty)}")

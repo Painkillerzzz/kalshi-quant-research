@@ -564,48 +564,235 @@ def test_fee_fault_in_the_rebooked_entry_is_found_even_if_the_reversed_one_was_r
 # ---- 格式版本 ----
 
 
-def v1():
+def past(n):
+    """旧版文件，分别由 #18、#60 合入时的代码生成。"""
     from pathlib import Path
 
-    return json.loads((Path(__file__).resolve().parents[1] / "research/examples/report_input_v1.synthetic.json").read_text(encoding="utf-8"))
+    return json.loads((Path(__file__).resolve().parents[1] / f"research/examples/report_input_v{n}.synthetic.json").read_text(encoding="utf-8"))
 
 
-def test_v1_files_still_read_with_the_same_numbers():
-    """旧文件由 #18 合入时的代码生成。转换只改名与补空字段，不动数值，页面注明来源。"""
-    old, untouched = v1(), v1()
+@pytest.mark.parametrize("n", [1, 2])
+def test_older_files_still_read_with_the_same_numbers(n):
+    """转换只改名与补空字段，不动数值，页面注明来源。"""
+    old, untouched, came = past(n), past(n), f"report-input/{n}"
     new = {k: check_section(k, s) for k, s in old.items()}
     assert old == untouched
     for k, s in new.items():
-        assert (s["schema_version"], s["converted_from"]) == ("report-input/2", "report-input/1")
+        assert (s["schema_version"], s["converted_from"]) == ("report-input/3", came)
         now, runs = getattr(demo, k)(), ("evidence", "scenario_results")  # 样例的情景证据编号含情景名，单独比较
-        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": "report-input/1"}
+        assert {x: v for x, v in s.items() if x not in runs} == {x: v for x, v in now.items() if x not in runs} | {"converted_from": came}
         assert [(r["scenario"], r["grade"], r["net_e6"]) for r in s.get("scenario_results", [])] == [(r["scenario"], r["grade"], r["net_e6"]) for r in now.get("scenario_results", [])]
         assert check_section(k, s) == s
-    assert [r["scenario"] for r in old["account"]["scenario_results"]] == ["base", "delay_x2", "depth_half", "adverse_tick", "joint"]
     assert [r["scenario"] for r in new["account"]["scenario_results"]] == ["base", "latency_x2", "visible_size_half", "worse_one_tick", "joint"]
-    assert "由 report-input/1 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+    assert f"由 {came} 转换" in render(sections=old)["account.html"] and "转换" not in render(sections={"account": demo.account()})["account.html"]
+
+
+def test_v1_file_already_converted_to_v2_keeps_its_first_origin():
+    s = past(2)["account"] | {"converted_from": "report-input/1"}
+    assert check_section("account", s)["converted_from"] == "report-input/1"
 
 
 @pytest.mark.parametrize("change", [
-    lambda s: s.update(schema_version="report-input/3"),
+    lambda s: s.update(schema_version="report-input/4"),
     lambda s: s.update(schema_version=None),
     lambda s: s.update(schema_version=["report-input/1"]),
     lambda s: s.pop("schema_version"),
     lambda s: s.update(schema_version="report-input/2"),  # 旧内容冒充新版
+    lambda s: s.update(schema_version="report-input/3"),
     lambda s: s.update(scenario="latency_x2"),  # 新名字写在旧版里
     lambda s: s["orders"][0].update(state="closing"),
     lambda s: s["orders"][0].update(grade=None),
 ])
 def test_unknown_versions_and_mixed_vocabularies_are_refused(change):
-    s = v1()["account"]
+    s = past(1)["account"]
     change(s)
     with pytest.raises(InputRejected):
         check_section("account", s)
 
 
-def test_v2_refuses_v1_names():
+def test_newer_versions_refuse_v1_names():
+    for s in (demo.account(), past(2)["account"]):
+        with pytest.raises(InputRejected):
+            check_section("account", s | {"scenario": "delay_x2"})
+
+
+@pytest.mark.parametrize("change", [{"state": "disputed"}, {"closure": None}])
+def test_v2_refuses_v3_vocabulary(change):
+    s = past(2)["account"]
+    s["orders"][0] |= change
     with pytest.raises(InputRejected):
-        check_section("account", demo.account() | {"scenario": "delay_x2"})
+        check_section("account", s)
+
+
+def test_disputed_order_must_show_what_is_disputed():
+    s = demo.account()
+    s["orders"][0]["state"] = "disputed"
+    with pytest.raises(InputRejected, match="终态未对齐"):
+        check_section("account", s)
+
+
+def ended(state, reason, filled, qty, why, closed):
+    """一张已了结的订单；filled 为实际入账的成交，closed 为账本终态声明的数量。"""
+    s = demo.account()
+    o = next(o for o in s["orders"] if o["state"] == "filled")
+    rows = [f for f in s["fills"] if f["order_id"] == o["order_id"]]
+    s["fills"] = [f for f in s["fills"] if f not in rows] + ([rows[0] | {"qty_e2": filled}] if filled else [])
+    o |= {"state": state, "qty_e2": qty, "unfilled_reason": why, "unfilled_model_e2": 0, "closure": {"reason": reason, "filled_e2": closed, "evidence_id": o["evidence_id"], "claims": []}}
+    return s
+
+
+@pytest.mark.parametrize("args", [
+    ("filled", "filled", 400, 400, None, 400), ("canceled", "ioc_remainder", 200, 400, "ioc_remainder", 200), ("canceled", "expired", 0, 400, "expired", 0),
+    ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0), ("rejected", "rejected", 0, 400, "rejected", 0),
+])  # fmt: skip
+def test_settled_order_that_agrees_with_the_ledger_is_read(args):
+    check_section("account", ended(*args))
+
+
+@pytest.mark.parametrize("args", [
+    ("filled", "rejected", 400, 400, None, 400),  # 满成交而账本写拒收
+    ("filled", "filled", 200, 400, None, 200),
+    ("filled", "filled", 400, 400, None, 300),
+    ("filled", "filled", 400, 400, "expired", 400),
+    ("canceled", "filled", 200, 400, "filled", 200),
+    ("canceled", "cancelled", 400, 400, "cancelled", 400),
+    ("canceled", "cancelled", 200, 400, "cancelled", 300),
+    ("canceled", "cancelled", 200, 400, "expired", 200),
+    ("canceled", "fok_unfilled", 200, 400, "fok_unfilled", 200),
+    ("canceled", "whatever", 0, 400, "whatever", 0),
+    ("rejected", "cancelled", 0, 400, "cancelled", 0),
+    ("rejected", "rejected", 200, 400, "rejected", 200),
+])
+def test_settled_order_that_contradicts_the_ledger_is_refused(args):
+    """G4-REPORT-12：证据编号存在还不够，状态、原因与成交量须相容。"""
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", ended(*args))
+
+
+def sourced(state, reason, filled, qty, why, closed, source, closure=True):
+    s = ended(state, reason, filled, qty, why, closed)
+    o = next(o for o in s["orders"] if o["closure"])
+    o["unfilled_reason_source"] = source
+    if not closure:
+        o["closure"] = None
+    return s
+
+
+def test_own_reason_for_a_rejected_order_is_read_and_labelled():
+    page = render(sections={"account": sourced("rejected", "rejected", 0, 400, "reviewed_absent", 0, "order_management")})["account.html"]
+    assert "reviewed_absent（订单管理）" in page.split("已了结订单")[1]
+    page = render(sections={"account": sourced("rejected", "rejected", 0, 400, "rejected", 0, "venue_report")})["account.html"]
+    assert "rejected（回报已核对）" in page.split("已了结订单")[1]
+
+
+@pytest.mark.parametrize("why,source", [("expired", "venue_report"), ("expired", "venue_record"), ("expired", None), (None, None)])
+def test_only_order_management_may_explain_a_rejection_differently(why, source):
+    """G4-REPORT-13：账本是拒收，却写成已核对的过期。"""
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", sourced("rejected", "rejected", 0, 400, why, 0, source))
+
+
+@pytest.mark.parametrize("state,why", [("rejected", "expired"), ("canceled", "rejected"), ("canceled", "filled")])
+def test_verified_reason_must_fit_the_state_even_without_a_ledger_terminal(state, why):
+    with pytest.raises(InputRejected, match="回报"):
+        check_section("account", sourced(state, "rejected", 0, 400, why, 0, "venue_report", closure=False))
+
+
+@pytest.mark.parametrize("closure", [True, False])
+@pytest.mark.parametrize("args,source", [
+    (("rejected", "rejected", 100, 400, "rejected", 100), "venue_report"),
+    (("canceled", "fok_unfilled", 100, 400, "fok_unfilled", 100), "venue_report"),
+    (("canceled", "cancelled", 400, 400, "cancelled", 400), "venue_report"),
+    (("rejected", "rejected", 100, 400, "reviewed_absent", 100), "order_management"),
+    (("rejected", "rejected", 100, 400, "rejected", 100), None),
+    (("canceled", "fok_unfilled", 100, 400, "fok_unfilled", 100), "venue_record"),
+])
+def test_terminal_that_contradicts_booked_fills_is_refused(args, source, closure):
+    """G4-REPORT-14：有没有账本终态都一样，拒收与 FOK 未成交必须零成交，已核对的撤销不能全部成交。"""
+    with pytest.raises(InputRejected, match="账本终态" if closure else "已入账的成交"):
+        check_section("account", sourced(*args, source, closure=closure))
+
+
+@pytest.mark.parametrize("closure", [True, False])
+@pytest.mark.parametrize("args", [
+    ("rejected", "rejected", 0, 400, "rejected", 0), ("canceled", "fok_unfilled", 0, 400, "fok_unfilled", 0),
+    ("canceled", "cancelled", 100, 400, "cancelled", 100), ("canceled", "ioc_remainder", 300, 400, "ioc_remainder", 300),
+])  # fmt: skip
+def test_verified_terminal_that_fits_booked_fills_is_read(args, closure):
+    s = sourced(*args, "venue_report", closure=closure)
+    assert f"{args[4]}（回报已核对）" in render(sections={"account": s})["account.html"]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_old_file_with_fills_and_an_unknown_source_is_still_read_as_unverified(n):
+    s = past(n)["account"]
+    o = next(o for o in s["orders"] if o["order_id"] in {f["order_id"] for f in s["fills"]})
+    o |= {"state": "canceled", "unfilled_reason": "fok_unfilled"}
+    page = render(sections={"account": s})["account.html"]
+    assert "fok_unfilled（来源未注明）" in page and "已核对" not in page
+    if n == 2:  # 旧版写明已核对的，同样不得矛盾
+        o["unfilled_reason_source"] = "venue_report"
+        with pytest.raises(InputRejected, match="已入账的成交"):
+            check_section("account", s)
+
+
+def test_old_file_without_a_source_stays_unverified():
+    s = past(1)["account"]
+    o = s["orders"][0]
+    s["fills"] = [f for f in s["fills"] if f["order_id"] != o["order_id"]]
+    o |= {"state": "rejected", "unfilled_reason": "expired", "unfilled_model_e2": 0}
+    page = render(sections={"account": s})["account.html"]
+    assert "expired（来源未注明）" in page.split("已了结订单")[1] and "已核对" not in page
+
+
+def unsettled(state, closed, claims=(200, 300), filled=200, qty=400):
+    s = ended("canceled", "expired", filled, qty, "expired", closed)
+    o = next(o for o in s["orders"] if o["closure"])
+    o["state"] = state
+    o["closure"]["claims"] = [{"filled_e2": n, "reason": "expired", "evidence_id": o["evidence_id"]} for n in claims]
+    return s
+
+
+@pytest.mark.parametrize("args", [("disputed", 200), ("disputed", 300), ("closing", 300), ("cancel_pending", 0, (), 0)])
+def test_unsettled_order_with_possible_quantities_is_read(args):
+    page = render(sections={"account": unsettled(*args)})["account.html"]
+    assert "未了结订单" in page
+
+
+@pytest.mark.parametrize("args", [
+    ("disputed", 500), ("disputed", 100), ("closing", 500), ("closing", 100),  # 大于委托量、小于已入账
+    ("closing", 200),  # 已到齐却写未到齐
+    ("disputed", 300, (300, 500)),  # 对方的说法超过委托量
+    ("open", 300), ("partially_filled", 300), ("pending", 300), ("unknown", 300),  # 账本已记终态，不可能仍在场
+])  # fmt: skip
+def test_unsettled_order_with_impossible_quantities_is_refused(args):
+    with pytest.raises(InputRejected, match="账本终态"):
+        check_section("account", unsettled(*args))
+
+
+@pytest.mark.parametrize("make", [demo.replay, lambda: past(2)["replay"]])
+def test_funnel_source_without_a_reason_is_refused(make):
+    s = make()
+    s["funnel"][0]["reason_source"] = "venue_report"
+    assert s["funnel"][0]["reason"] is None
+    with pytest.raises(InputRejected, match="有原因来源而没有原因"):
+        check_section("replay", s)
+
+
+def test_v1_funnel_reason_is_never_presented_as_verified():
+    """旧版没有来源：转换后仍为空，页面写明未注明，不算已核对。"""
+    s = past(1)["replay"]
+    assert {f["reason_source"] for f in check_section("replay", s)["funnel"]} == {None}
+    page = render(sections={"replay": s})["replay.html"]
+    assert "ioc_remainder（来源未注明）" in page and "已核对" not in page
+
+
+def test_same_funnel_reason_from_two_sources_stays_apart():
+    s = demo.replay()
+    row = next(f for f in s["funnel"] if f["reason"] == "ioc_remainder")
+    s["funnel"] = [row | {"reason_source": "venue_report", "count": 2}, row | {"reason_source": "venue_record", "count": 3}]
+    page = render(sections={"replay": s})["replay.html"]
+    assert page.count("ioc_remainder（回报已核对）") == 1 and page.count("ioc_remainder（仅见于撮合记录，未核对）") == 1
 
 
 def test_correction_chain_must_start_somewhere_and_may_keep_its_announcement_time():

@@ -276,6 +276,15 @@ def test_negative_floor_names_its_cause(first, precision, blocking):
     assert b["floor_net_e6"] == b["net_by_state_e6"]["grid"] - sum(margin.values())
 
 
+@pytest.mark.parametrize("ticker", TICKERS)
+def test_one_leg_with_a_scheduled_fee_change_is_enough_to_deny_arbitrage(ticker):
+    """其余阻断都有虚构依据排除，只有一腿的费率有已公布的终点。"""
+    clear, ending = (basket(run(fees={ticker: answered(replace(FEE, effective_to_ns=end))}, exclusions=excluded(*ALL_KINDS)), *YES_SET) for end in (None, NOW + 1))
+    assert (clear["verdict"], clear["blocking"]) == ("arbitrage", [])
+    assert (ending["verdict"], ending["blocking"]) == ("relative_value", ["fee_change_scheduled"])
+    assert ending["floor_net_e6"] == clear["floor_net_e6"] > 0
+
+
 def test_causes_that_only_together_turn_the_floor_negative_are_both_named():
     """按限价计仍剩一分多，逐笔舍入单独也不足以翻负，合起来为负。"""
     contracts, books = coarse_steps([(1000, 900), (4400, 100)])

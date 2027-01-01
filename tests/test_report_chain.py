@@ -1,14 +1,15 @@
 """回放、撮合、账本、订单管理与研究评估的正式输出直接进看板。数据为合成，金额取自 docs/replay-and-ledger.md 的手算样例 F1。"""
 
 import copy
-import re
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 from oms_fakes import intent as order
 from replay_stubs import ENV, MS, visible_books
 from test_oms import World, rest
+from test_oms_ledger import ACCEPTED, HALTED, RESTS, chain_intent, deliver, ends, market, reopened
+from test_oms_ledger import make as make  # 夹具
+from test_oms_ledger import run as oms_run
 from test_research_flow import D, Fixed, world
 
 from kqr.book.types import Book as Depth
@@ -18,7 +19,8 @@ from kqr.ledger.book import BookFailed
 from kqr.ledger.types import CancelRequested, CashMove, Determination, FeeTerms, Fill, FillBooking, Intent, MarketRef, OrderClosed, Reserve, SettlementPaid
 from kqr.models.interface import ModelCard
 from kqr.oms import engine as oms_engine
-from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Submission, Tier, TiePolicy
+from kqr.oms.replay_account import ReplayAccount
+from kqr.replay.api import Event, GateResult, Kind, LatencyModel, Report, Submission, Tier, TiePolicy
 from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, lines, replay, tie_sensitivity
 from kqr.report.__main__ import render
@@ -436,10 +438,10 @@ def w(tmp_path):
 
 def test_every_oms_state_and_alert_kind_has_a_place():
     assert set(OMS_STATES) == set(oms_engine.TRANSITIONS)
-    source = Path(oms_engine.__file__).read_text(encoding="utf-8")
-    docs = (Path(__file__).resolve().parents[1] / "docs/oms.md").read_text(encoding="utf-8").split("| 告警 |")[1].split("\n\n")[0]
-    kinds = set(re.findall(r'_alert\("(\w+)"', source)) | {k for k in re.findall(r"`(\w+)`", docs)}
-    assert len(kinds) >= 17 and kinds <= set(ALERT_KINDS)
+    assert len(oms_engine.ALERT_KINDS) >= 20 and set(ALERT_KINDS) >= oms_engine.ALERT_KINDS
+    for kind in oms_engine.ALERT_KINDS:
+        raw = {"kind": kind, "effect": "no_new_orders", "intent_id": None, "detail": None, "reviewer": None, "note": None, "market": None, "opened_at_ns": 1, "closed_at_ns": None, "evidence_id": "x", "recovery_evidence_id": None}
+        assert _oms_alerts({1: raw}, _Evidence())[0]["kind"] == kind
 
 
 def test_unconfirmed_cancel_is_listed_as_live(w):
@@ -491,6 +493,164 @@ def test_refused_order_keeps_its_size_and_reason(w):
     refused = w.oms.submit(order())
     (o,) = managed(w)["orders"]
     assert refused.count_e2 == 0 and (o["state"], o["qty_e2"], o["grade"]) == ("rejected", refused.intent.count_e2, None) and o["unfilled_reason"]
+
+
+# ---- 订单管理接正式账本 ----
+
+
+def shown(account, oms=None, records=(), trace=()):
+    oms = oms or account.oms
+    s = account_section(oms.account.state, records, trace, run_id="full", end_ns=9000 * MS, oms=oms)
+    a = attribute(s)
+    assert [c for c in a["checks"] if c["status"] == "fail"] == []
+    return s, a, render(sections={"account": s})["account.html"]
+
+
+@pytest.mark.parametrize("patch,extra,later,state,reason", [
+    ({}, [HALTED], {}, "rejected", "rejected"),
+    ({"valid_until_ns": 1005 * MS}, [], {}, "canceled", "expired"),
+    ({"limit_yes_e4": 5300}, [], {}, "canceled", "ioc_remainder"),
+    ({"limit_yes_e4": 5300, "tif": "fok"}, [], {}, "canceled", "fok_unfilled"),
+    ({"count_e2": 200}, [], {}, "filled", "filled"),
+    ({**RESTS, "valid_until_ns": 4900 * MS}, [], {3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, "canceled", "cancelled"),
+], ids=["rejected", "expired", "ioc", "fok", "filled", "cancelled"])  # fmt: skip
+def test_terminal_reason_from_the_real_chain_is_the_one_the_ledger_holds(make, patch, extra, later, state, reason):
+    """意图经订单管理、正式账本与模拟交易所到看板：终态、原因、依据取自账本采用的一份，预留已释放。"""
+    account = make()
+    events = sorted([market()[0], *extra], key=lambda e: e.available_at_ns)
+    r, venue = oms_run(events, replace(chain_intent(), **patch), later=later, gtc="rest", account=account)
+    s, a, page = shown(account, records=venue.records(), trace=r.trace)
+    (o,), order = s["orders"], account.oms.order("i1")
+    assert (o["state"], o["closure"]["reason"], o["closure"]["evidence_id"]) == (state, reason, order.ledger_evidence_id)
+    assert (o["unfilled_reason"], o["unfilled_reason_source"]) == ((None, None) if state == "filled" else (reason, "venue_report"))
+    assert s["equity"][-1]["cash_reserved_e6"] == 0 and s["alerts"] == [] and "待人工更正" not in page
+    assert [x["reason"] for x in a["opportunities"]] == ([] if state == "filled" else [reason])
+    assert f">{reason}</td>" in page.split("已了结订单")[1].split("</section>")[0]
+
+
+@pytest.mark.parametrize("bodies,booked,claims", [
+    ([ends("rejected", evidence="r", kind="rejected"), ACCEPTED, ends("cancelled", evidence="x")], "rejected", [("cancelled", "x")]),
+    ([ends("ioc_remainder"), ends("expired", 0, "d")], "ioc_remainder", [("ioc_remainder", "c"), ("expired", "d")]),
+], ids=["close_reason", "close_claims"])  # fmt: skip
+def test_unaligned_terminal_waits_for_a_human(make, bodies, booked, claims):
+    """账本与对方不符，或对方说法不一：不算了结，两边原因与证据都列出；人工更正后才按更正结果计。"""
+    account = make()
+    deliver(account, *bodies)
+    s, a, page = shown(account)
+    (o,) = s["orders"]
+    assert o["state"] == "disputed" and o["closure"]["reason"] == booked and a["opportunities"] == []
+    assert [(c["reason"], c["evidence_id"]) for c in o["closure"]["claims"]][-len(claims):] == claims
+    row = page.split("未了结订单")[1].split("</section>")[0]
+    assert "终态未对齐，待人工更正" in row and booked in row and all(reason in row for reason, _ in claims)
+    assert "已了结订单" not in page
+    choice = {"filled_e2": 0, "reason": "expired"} if len(claims) == 2 else {}
+    account.oms.correct_close("i1", "reviewer", "checked", "t", **choice)
+    s, a, page = shown(account)
+    (o,) = s["orders"]
+    want = claims[-1][0]
+    assert (o["state"], o["closure"]["reason"], o["closure"]["evidence_id"], o["unfilled_reason"]) == ("canceled", want, "t", want)
+    assert len(a["opportunities"]) == 1 and "待人工更正" not in page
+    account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms)[0]["orders"] == s["orders"]
+
+
+@pytest.mark.parametrize("chosen", [300, 400])
+def test_one_reason_with_two_quantities_waits_for_a_human(make, chosen):
+    """原因相同而成交量不同：列出账本采用的数量与两份说法。裁决为 400 而尾笔未到的，仍不算了结。"""
+    account = make()
+    book = replace(market()[0], payload=depth((5400, 200), (5600, 100)))
+    r, venue = oms_run([book], replace(chain_intent(), count_e2=500, limit_yes_e4=5600), account=account)
+    own = {"records": venue.records(), "trace": r.trace}
+    before = shown(account, **own)[0]["orders"][0]
+    account.on_report(Report("late", "i1", (ENV, T), 1050 * MS, *ends("ioc_remainder", 400, "late")), 8000 * MS)
+    s, a, page = shown(account, **own)
+    (o,) = s["orders"]
+    assert before["state"] == "canceled" and (o["state"], o["closure"]["filled_e2"]) == ("disputed", 300)
+    assert [(c["filled_e2"], c["reason"]) for c in o["closure"]["claims"]] == [(300, "ioc_remainder"), (400, "ioc_remainder")]
+    row = page.split("未了结订单")[1].split("</section>")[0]
+    assert row.count("（成交 3.00）") == 2 and row.count("（成交 4.00）") == 1 and "已了结订单" not in page and a["opportunities"] == []
+    account.oms.correct_close("i1", "reviewer", "checked", "t", filled_e2=chosen)
+    s, a, page = shown(account, **own)
+    (o,) = s["orders"]
+    assert (o["state"], o["closure"]["filled_e2"]) == ("canceled" if chosen == 300 else "closing", chosen)
+    assert ("已了结订单" in page, len(a["opportunities"])) == ((True, 1) if chosen == 300 else (False, 0))
+    account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
+
+
+def test_wrong_ruling_is_shown_and_then_corrected_on_the_same_chain(make):
+    """成交与终态都来自同一次回放，只是账户先听到一份错误的终态，尾笔又迟到。误选 300 后尾笔被拒收，再改判 400 才入账。
+
+    每一步都从头生成页面：尾笔入账前告警不被“已了结”掩盖，重开库后内容相同。
+    """
+    tail = []
+
+    def watch(self, report, now_ns):
+        if isinstance(report.body, Fill) and report.body.yes_price_e4 == 5600:
+            tail.append(report)
+            return
+        if isinstance(report.body, OrderClosed):
+            ReplayAccount.on_report(self, replace(report, report_id="false", body=replace(report.body, filled_count_e2=300, evidence_id="false")), now_ns)
+        ReplayAccount.on_report(self, report, now_ns)
+
+    account = make(watch)
+    book = replace(market()[0], payload=depth((5400, 200), (5500, 100), (5600, 100)))
+    r, venue = oms_run([book], replace(chain_intent(), count_e2=500, limit_yes_e4=5600), account=account)
+    own = {"records": venue.records(), "trace": r.trace}
+    assert len(tail) == 1 and [f["yes_price_e4"] for f in shown(account, **own)[0]["fills"]] == [5400, 5500]
+    assert shown(account, **own)[0]["orders"][0]["state"] == "disputed"
+
+    account.oms.correct_close("i1", "reviewer", "wrong", "t1", filled_e2=300)
+    ReplayAccount.on_report(account, tail[0], 8000 * MS)
+    s, _, page = shown(account, **own)
+    o = s["orders"][0]
+    assert (o["state"], o["closure"]["filled_e2"], len(s["fills"])) == ("canceled", 300, 2)
+    held = {a["kind"]: a["end_ns"] for a in s["alerts"]}
+    assert held["fill_not_booked"] is None and held["order_mismatch"] is None and held["ledger_incident"] is None
+    assert "成交未入账" in page and "未采信、未入账，损益不可认证" in page
+
+    account.close()
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
+        oms.correct_close("i1", "reviewer", "checked", "t2", filled_e2=400)
+        s, a, page = shown(account, oms, **own)
+        o = s["orders"][0]
+        assert (o["state"], o["closure"]["filled_e2"], o["closure"]["evidence_id"]) == ("canceled", 400, "t2")
+        assert [f["yes_price_e4"] for f in s["fills"]] == [5400, 5500, 5600] and s["positions"][0]["qty_e2"] == 400
+        assert [x["unfilled_e2"] for x in a["opportunities"]] == [100] and s["equity"][-1]["cash_reserved_e6"] == 0
+        assert {k for k, end in ((x["kind"], x["end_ns"]) for x in s["alerts"]) if end is None} >= {"fill_not_booked", "order_mismatch"}  # 更正不代替复核
+    with reopened(account) as oms:
+        assert shown(account, oms, **own)[0] == s
+
+
+def test_order_that_never_reached_the_venue_is_not_counted_as_its_rejection(w):
+    """账本以 rejected 释放预留，但对方从未收到：本方原因单独一列，不与交易所拒单混计。"""
+    w.venue.lose_request = True
+    w.oms.submit(order())
+    w.now += 6_000_000_000
+    w.oms.tick()
+    w.oms.resolve_absent("i1", "reviewer", "checked", "t")
+    s = managed(w)
+    (o,) = s["orders"]
+    assert (o["state"], o["closure"]["reason"], o["unfilled_reason"], o["unfilled_reason_source"]) == ("rejected", "rejected", "reviewed_absent", "order_management")
+    assert "reviewed_absent（订单管理）" in render(sections={"account": s})["account.html"].split("已了结订单")[1]
+
+
+def test_old_doubt_does_not_outlive_the_final_reason(w):
+    """曾因丢失回报转为未知，查明后撤销：原因是终态，不是当时的疑问。"""
+    rest(w)
+    w.oms.request_cancel("i1", "user")
+    (o,) = managed_with(w, w.oms.order("i1"), state="CANCELED", reason="response_lost", ledger_reason="cancelled", ledger_evidence_id="x")
+    assert (o["unfilled_reason"], o["unfilled_reason_source"]) == ("cancelled", "order_management")
+
+
+def managed_with(w, order, **change):
+    ledger = Ledger("synthetic", 100, True)
+    ledger.apply(CashMove("synthetic", "deposit", "external_flow", 0, CASH, "synthetic"), 0)
+    view = type("View", (), {"orders": lambda self: [replace(order, **change)], "alerts": lambda self, only_open=True: {}})()
+    return account_section(ledger, (), (), run_id="oms", end_ns=w.now, oms=view)["orders"]
 
 
 # ---- 回放 ----
@@ -571,6 +731,14 @@ def test_funnel_reason_says_where_it_came_from():
         s = replay_section(r, [record], (), run_id="r")
         assert [(f["reason"], f["reason_source"]) for f in s["funnel"] if f["stage"] == "partially_filled"] == [want]
     assert "rewritten（仅见于撮合记录，未核对）" in render(sections={"replay": s})["replay.html"]
+
+
+def test_funnel_never_merges_one_reason_from_two_sources():
+    r, _, venue = run([BOOK], intent("a"), intent("b"))
+    a, b = venue.records()
+    assert (a.closed_reason, b.closed_reason, b.cause) == ("ioc_remainder", "ioc_remainder", None)
+    rows = replay_section(r, [a, replace(b, cause="ioc_remainder")], (), run_id="r")["funnel"]
+    assert sorted((f["reason_source"], f["count"]) for f in rows if f["reason"] == "ioc_remainder" and f["stage"] in ("filled", "partially_filled", "unfilled")) == [("venue_record", 1), ("venue_report", 1)]
 
 
 def test_reason_seen_only_in_the_venue_record_is_marked_unverified():

@@ -1,19 +1,28 @@
 """回放输入的来源核验。全部为合成数据；底层记录由 test_book 的夹具生成。"""
 
 import random
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from replay_stubs import StubAccount, StubVenue, buy
 from test_book import M1, M2, S, Books, noisy, store  # noqa: F401
+from test_replay_book_chain import SETTLED, quiet_until, recorded, recorded_for
+from test_replay_chain import ENV, MS, RULES, LedgerAccount, intent
+from test_replay_chain import TICKER as CHAIN_TICKER
+from test_replay_full_chain import TICKER, BuyWhenDiscovered, Contracts, catalog, lifecycle, rules_from, settlement_events
 
 from kqr.book.store import StoreInvalid
+from kqr.core.canonical import digest, sha256
 from kqr.core.visibility import FactTable
-from kqr.replay.api import Decision, Event, Kind, LatencyModel, TiePolicy, Tier
-from kqr.replay.baselines import FixedIntents
+from kqr.ledger.types import CancelRequested
+from kqr.replay.api import Decision, Event, Kind, LatencyModel, Report, TiePolicy, Tier
+from kqr.replay.baselines import FixedIntents, NeverTrade
 from kqr.replay.engine import ReplayConfig, replay
-from kqr.replay.provenance import Unverified, replay_from_books, verify_book_events
+from kqr.replay.provenance import Unverified, replay_from_books, require_sample, verify_book_events
+from kqr.replay.record import lines
 from kqr.replay.timeline import book_events
+from kqr.sim.evidence import Grade
+from kqr.sim.venue import SimVenue
 
 LAG = LatencyModel(compute_ns=S // 100, send_ns=S // 100, report_ns=0, jitter_ns=0)
 
@@ -30,6 +39,11 @@ def tape():
     return t
 
 
+def taken(books, *window):
+    w, changes = books.window(*window)
+    return w, tuple(changes)
+
+
 def events_of(changes, market=M1):
     return list(book_events(("synthetic", market), changes))
 
@@ -42,20 +56,19 @@ def run(books, events, at, policy=TiePolicy.ADVERSE_FIRST, latency=LAG, sha=None
 
 def test_自带预热的窗口经核验得到可存档的记录(store):  # noqa: F811
     books = store(tape())
-    w, changes = books.window(M1, 15 * S, 25 * S)
+    w, changes = taken(books, M1, 15 * S, 25 * S)
     assert (w.first_seq, w.count, changes[0].book is not None) == (changes[0].seq, len(changes), True) and w.line_count > w.count
     events = [*events_of(changes), Event("life", 1, Kind.RESULT, ("synthetic", M1), 24 * S, 1, 24 * S, Tier.V1, "r", {"yes_value_e4": 0})]
     r = run(books, events, 15 * S)
-    record = verify_book_events(r.manifest, events, books, [w])
+    record = verify_book_events(r.manifest, books, [w])
     assert record["replay_manifest_sha256"] == r.manifest_sha256 and record["unverified_streams"] == ["life"]  # 结算事件不在核验范围内
     assert record["policy_book"] == "unverified"  # 事后无从得知策略实际读了哪一份
-    assert record == verify_book_events(r.manifest, reversed(events), books, [w])
 
 
 @pytest.mark.parametrize("damage", ["earliest", "settled", "depth", "missing_warmup", "missing_last", "swapped", "foreign", "duplicate_market"])
 def test_篡改乱序与缺预热一律不通过(store, damage):  # noqa: F811
     books = store(tape())
-    w, changes = books.window(M1, 15 * S, 25 * S)
+    w, changes = taken(books, M1, 15 * S, 25 * S)
     events, windows = events_of(changes), [w]
     if damage == "earliest":
         events[-1] = replace(events[-1], earliest_ns=events[-1].earliest_ns - 1)
@@ -75,26 +88,46 @@ def test_篡改乱序与缺预热一律不通过(store, damage):  # noqa: F811
     else:
         windows = [w, w]
     with pytest.raises(Unverified):
-        verify_book_events(run(books, events, 15 * S).manifest, events, books, windows)
+        verify_book_events(run(books, events, 15 * S).manifest, books, windows)
 
 
 def test_清单本身被改或窗口不够长也不通过(store):  # noqa: F811
     books = store(tape())
-    w, changes = books.window(M1, 15 * S, 25 * S)
+    w, changes = taken(books, M1, 15 * S, 25 * S)
     events = events_of(changes)
     r = run(books, events, 15 * S)
     for bad in (replace(w, start_ns=2 * S), replace(w, count=1), replace(w, line_sha256="0" * 64), replace(w, first_seq=0), replace(w, books_sha256="0" * 64)):
         with pytest.raises(Unverified):
-            verify_book_events(r.manifest, events, books, [bad])
+            verify_book_events(r.manifest, books, [bad])
     with pytest.raises(Unverified, match="摘要"):
-        verify_book_events(r.manifest, events[1:], books, [w])
+        verify_book_events({**r.manifest, "streams": {}}, books, [w])
+    with pytest.raises(Unverified, match="没有对应"):
+        verify_book_events(r.manifest, books, [])
     with pytest.raises(Unverified, match="策略盘口"):
-        verify_book_events(run(books, events, 15 * S, sha="0" * 64).manifest, events, books, [w])
+        verify_book_events(run(books, events, 15 * S, sha="0" * 64).manifest, books, [w])
     for at, latency in ((14 * S, LAG), (15 * S, replace(LAG, send_ns=10 * S))):  # 决策早于窗口；请求到达晚于窗口
         with pytest.raises(Unverified, match="没有盖住"):
-            verify_book_events(run(books, events, at, latency=latency).manifest, events, books, [w])
+            verify_book_events(run(books, events, at, latency=latency).manifest, books, [w])
     with pytest.raises(ValueError):
         books.window(M1, 5 * S, 5 * S)
+
+
+@pytest.mark.parametrize("policy", TiePolicy)
+def test_清单格式版本总数与来源次序不符时不通过(store, policy):  # noqa: F811
+    """G4-STREAM-03。"""
+    books = store(tape())
+    w, changes = books.window(M1, 15 * S, 25 * S)
+    life = Event("life", 1, Kind.RESULT, ("synthetic", M1), 24 * S, 1, 24 * S, Tier.V1, "r", {"yes_value_e4": 0})
+    good = run(books, [*events_of(changes), life], 15 * S, policy).manifest
+    assert verify_book_events(good, books, [w])["policy_book"] == "unverified"
+    row = {**good["streams"]["life"], "count": 2}
+    split = {**good["streams"], "life": row}
+    missing = {k: v for k, v in good.items() if k != "schema"}
+    for bad in (missing, {**good, "schema": "replay-manifest/1"}, {**good, "schema": "replay-manifest/3"}, {**good, "event_count": good["event_count"] + 1},
+                {**good, "stream_order": good["stream_order"][::-1]}, {**good, "stream_order": good["stream_order"][:1]}, {**good, "tie_policy": str(next(p for p in TiePolicy if p is not policy))},
+                {**good, "streams": split, "events_sha256": digest(split), "event_count": good["event_count"] + 1}):  # fmt: skip
+        with pytest.raises(Unverified, match="格式|条数|次序"):
+            verify_book_events(bad, books, [w])
 
 
 @pytest.mark.parametrize("policy", TiePolicy)
@@ -104,15 +137,29 @@ def test_随机时段的窗口与全段回放逐单一致(store, policy):  # noq
     edges = sorted({x + d for c in whole for x in (c.earliest_ns, c.settled_ns) for d in (-1, 0, 1)})
     zero = LatencyModel(0, 0, 0)
     for at in r.sample(edges, 40):
-        w, changes = books.window(M1, at, at + 1)
+        w, changes = taken(books, M1, at, at + 1)
         assert changes == tuple(whole[w.first_seq : w.first_seq + w.count])
         a, b = (run(books, events_of(x), at, policy, zero) for x in (whole, changes))
         assert a.trace == b.trace
-        verify_book_events(b.manifest, events_of(changes), books, [w])
+        verify_book_events(b.manifest, books, [w])
 
 
-def test_没有记录的市场给出空窗口(store):  # noqa: F811
-    w, changes = store(tape()).window("SYN-NEVER", 0, S)
+def test_变化逐条产出且清单不受遍历次序影响(store):  # noqa: F811
+    books = store(noisy(1))
+    (w, one), (again, two), (_, other) = books.window(M1, 20 * S, 10**6 * S), books.window(M1, 20 * S, 10**6 * S), books.window(M2, 20 * S, 10**6 * S)
+    assert iter(one) is one and w == again
+    head = [next(one) for _ in range(3)]
+    next(other)
+    whole = list(two)  # 同一市场的另一次遍历穿插其间
+    assert head + list(one) == whole and len(whole) == w.count and next(one, None) is None
+
+
+def test_没有记录的市场给出空窗口_核验时视同没有该来源(store):  # noqa: F811
+    books = store(tape())
+    w, changes = taken(books, "SYN-NEVER", 0, S)
+    r, _ = replay_from_books(settings(15 * S), books.root, sha(books), [M1, "SYN-NEVER"], 25 * S, [], {}, BuyAtSeenAsk(), StubVenue(), StubAccount())
+    assert list(r.manifest["streams"]) == [f"book:{M1}"]
+    assert verify_book_events(r.manifest, books, [books.window(m, 15 * S, 25 * S)[0] for m in (M1, "SYN-NEVER")])
     assert changes == () and (w.first_seq, w.count, w.line_count) == (0, 0, 0)
 
 
@@ -158,11 +205,11 @@ def test_策略读另一份盘口时得不到同源记录(store, policy):  # noq
     assert good.seen == [5000] and record["policy_book"] == "same_store" and r.manifest["inputs"]["book"] == sha(a) == record["books_sha256"]
     assert record["replay_manifest_sha256"] == r.manifest_sha256 and record["trace_sha256"] == r.trace_sha256
     # 直接调用引擎：事件与声明都是甲，策略实际读到乙
-    w, changes = a.window(M1, at, end)
+    w, changes = taken(a, M1, at, end)
     misled = BuyAtSeenAsk()
     mixed = replay(settings(at, policy, inputs={"book": sha(a)}), events_of(changes), {"book": b}, misled, StubVenue(), StubAccount())
     assert misled.seen == [7000]
-    assert verify_book_events(mixed.manifest, events_of(changes), a, [w])["policy_book"] == "unverified"
+    assert verify_book_events(mixed.manifest, a, [w])["policy_book"] == "unverified"
     # 入口不接受任何一种混用
     for kw in ({"sources": {"book": b}}, {"root": b.root}, {"inputs": {"book": sha(b)}}, {"events": events_of(b.window(M1, at, end)[1])},
                {"events": [replace(e, stream="other") for e in events_of(changes)]}):  # fmt: skip
@@ -177,9 +224,7 @@ def test_入口给出的事件通过事后核对且列出未核验的输入(stor
     config = settings(15 * S, inputs={"signal": "1" * 64})
     r, record = replay_from_books(config, books.root, sha(books), [M1, M2], 25 * S, [life], {"signal": FactTable(())}, BuyAtSeenAsk(), StubVenue(), StubAccount())
     assert (record["unverified_streams"], record["unverified_sources"]) == (["life"], ["signal"])
-    parts = [books.window(m, 15 * S, 25 * S) for m in (M1, M2)]
-    events = [life, *(e for (w, c) in parts for e in events_of(c, w.market))]
-    assert verify_book_events(r.manifest, events, books, [w for w, _ in parts])["windows"] == record["windows"]
+    assert verify_book_events(r.manifest, books, [books.window(m, 15 * S, 25 * S)[0] for m in (M1, M2)])["windows"] == record["windows"]
     with pytest.raises(Unverified, match="没有盖住"):
         replay_from_books(config, books.root, sha(books), [M1], 15 * S + 5, [], {"signal": FactTable(())}, BuyAtSeenAsk(), StubVenue(), StubAccount())
 
@@ -191,3 +236,230 @@ def test_入口打开时发现标准层被改动即拒绝(store):  # noqa: F811
     part.write_bytes(part.read_bytes()[:-1] + b"x")
     with pytest.raises(StoreInvalid):
         replay_from_books(settings(5 * S), books.root, sha(books), [M1], 10 * S, [], {}, BuyAtSeenAsk(), StubVenue(), StubAccount())
+
+
+# 收入正式样本之前
+
+
+class RestingVenue(StubVenue):
+    """受理后挂单，至 close_ns 起的第一条盘口事件时终结；close_ns 为空则一直不终结。"""
+
+    def __init__(self, close_ns):
+        super().__init__()
+        self.close_ns, self.open = close_ns, None
+
+    def on_submission(self, s, at_ns):
+        self.open = s
+        return (Report("r1", s.request_id, s.entity, at_ns, "accepted", {"cost_e6": 0}),)
+
+    def on_event(self, event, at_ns):
+        if self.open is None or self.close_ns is None or at_ns < self.close_ns:
+            return ()
+        s, self.open = self.open, None
+        return (Report("r2", s.request_id, s.entity, at_ns, "closed", {"cost_e6": 0}),)
+
+
+def through(books, markets, end=25 * S, venue=None):
+    return replay_from_books(settings(15 * S), books.root, sha(books), markets, end, [], {}, BuyAtSeenAsk(), venue or StubVenue(), StubAccount())
+
+
+def test_目标为空漏掉交易市场或记录不符都不得收入正式样本(store):  # noqa: F811
+    books = store(tape())
+    r, record = through(books, [M1, M2])
+    require_sample(r, record, [M1])
+    with pytest.raises(Unverified, match="可用盘口：SYN-M2"):  # 有窗口，但其中始终失效
+        require_sample(r, record, [M1, M2])
+    empty = through(books, [])  # 没有窗口也能运行并得到同源记录，只可作诊断
+    assert empty[1]["policy_book"] == "same_store"
+    other = through(books, [M1, M2], end=19 * S)[1]
+    forged = {**record, "windows": [*record["windows"], {**record["windows"][0], "market": "SYN-M3"}]}
+    downgraded = verify_book_events(r.manifest, books, [taken(books, m, 15 * S, 25 * S)[0] for m in (M1, M2)])
+    for args, reason in (((r, record, []), "没有目标市场"), ((*empty, []), "没有目标市场"), ((*empty, [M1]), "没有盘口窗口"), ((r, record, [M2]), "不在目标市场"),
+                         ((*through(books, [M2]), [M2]), "不在目标市场"), ((r, record, [M1, "SYN-M3"]), "没有盘口窗口"), ((r, other, [M1]), "不属于这次运行"),
+                         ((r, forged, [M1]), "同源记录"), ((r, downgraded, [M1]), "同源记录"), ((r, {}, [M1]), "同源记录")):  # fmt: skip
+        with pytest.raises(Unverified, match=reason):
+            require_sample(*args)
+
+
+def test_挂单须在窗口之内终结(store):  # noqa: F811
+    books = store(tape())
+    require_sample(*through(books, [M1], venue=RestingVenue(19 * S)), [M1])  # 20 秒的盘口变化时终结
+    with pytest.raises(Unverified, match="没有终结"):
+        require_sample(*through(books, [M1], venue=RestingVenue(None)), [M1])
+    with pytest.raises(Unverified, match="没有终结"):  # 窗口止于 20 秒之前，看不到使它终结的变化
+        require_sample(*through(books, [M1], end=19 * S, venue=RestingVenue(19 * S)), [M1])
+    late = Event("clock", 1, Kind.MARKET_CLOSE, ("synthetic", M1), 24 * S, 1, 24 * S, Tier.V1, "c")
+    r = replay_from_books(settings(15 * S), books.root, sha(books), [M1], 22 * S, [late], {}, BuyAtSeenAsk(), RestingVenue(23 * S), StubAccount())
+    with pytest.raises(Unverified, match="窗口之外"):
+        require_sample(*r, [M1])
+
+
+def test_正式撮合与账本经可信入口运行后可收入样本(store):  # noqa: F811
+    books, contracts = store(recorded_for(TICKER, lambda t: quiet_until(t, 8, 2, TICKER))), catalog(1500)
+    config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {"contract": "1" * 64}, "test")
+    account, venue = LedgerAccount(), SimVenue(data_environment=ENV, rules=rules_from(contracts), grade=lambda *_: Grade.C)
+    r, record = replay_from_books(config, books.root, sha(books), [TICKER], 8000 * MS, settlement_events(lifecycle()), {"contract": Contracts(contracts)}, BuyWhenDiscovered(), venue, account)
+    account.ledger.audit()
+    assert [x["report"]["kind"] for x in r.trace if x["type"] == "report"][-1] == "closed" and venue.record("i1").filled_e2 > 0
+    require_sample(r, record, [TICKER])
+
+
+def test_撤单成功时终态记在原委托名下_不算缺回报(store):  # noqa: F811
+    books = store(recorded(lambda t: quiet_until(t, 8, 2)))
+    config = ReplayConfig(ENV, 1000 * MS, 4000 * MS, 1000 * MS, LatencyModel(10 * MS, 40 * MS, 30 * MS), TiePolicy.ADVERSE_FIRST, 1, {}, {}, "test")
+    order = replace(intent(tif="gtc"), valid_until_ns=4600 * MS)
+
+    def go(plan, end):
+        strategy, venue = FixedIntents(plan, config.decision_times()), SimVenue(data_environment=ENV, rules=lambda *_: RULES, grade=lambda *_: Grade.C, gtc="rest")
+        return replay_from_books(config, books.root, sha(books), [CHAIN_TICKER], end * MS, SETTLED, {}, strategy, venue, LedgerAccount())
+
+    cancelled = go({1000 * MS: (order,), 3000 * MS: (CancelRequested(ENV, "i1", "user"),)}, 4500)
+    assert {t["report"]["request_id"] for t in cancelled[0].trace if t["type"] == "report"} == {"i1"}
+    require_sample(*cancelled, [CHAIN_TICKER])
+    r, record = cancelled  # 账户自行撤单记为 guard，与策略撤单同样处理
+    trace = tuple({**t, "type": "guard", "cause": "report"} if t["type"] == "gate" and t["at_ns"] == 3000 * MS else t for t in r.trace)
+    assert trace != r.trace
+    stated = {k: v for k, v in record.items() if k != "record_sha256"} | {"trace_sha256": sha256(lines(trace))}
+    require_sample(replace(r, trace=trace), stated | {"record_sha256": digest(stated)}, [CHAIN_TICKER])
+    with pytest.raises(Unverified, match="窗口之外"):  # 不撤单则挂到 4.6 秒，跨出窗口
+        require_sample(*go({1000 * MS: (order,)}, 4500), [CHAIN_TICKER])
+    require_sample(*go({1000 * MS: (order,)}, 4700), [CHAIN_TICKER])
+
+
+def idle(books, markets, at=15 * S, end=25 * S):
+    return replay_from_books(settings(at), books.root, sha(books), markets, end, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+
+def test_没有可用盘口的目标市场不得当作没有交易收入样本(store):  # noqa: F811
+    books = store(tape())
+    for markets in (["SYN-NEVER"], [M1, "SYN-NEVER"]):
+        r, record = idle(books, markets)
+        assert record["policy_book"] == "same_store"  # 诊断照常可用
+        with pytest.raises(Unverified, match="可用盘口：SYN-NEVER"):
+            require_sample(r, record, markets)
+    require_sample(r, record, [M1])
+    r, record = idle(books, [M1], 5000 * S, 5010 * S)  # 该市场在别的时段有记录，此时早已失效
+    assert record["windows"][0]["line_count"] > 0 and record["windows"][0]["usable"] == []
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(r, record, [M1])
+
+
+def test_有可用盘口而不交易的基线可以收入样本(store):  # noqa: F811
+    books = store(recorded(lambda t: quiet_until(t, 8, 2)))
+    r, record = idle(books, [CHAIN_TICKER], 2 * S, 4 * S)  # 窗口内没有更新，盘口全由预热带来
+    assert [(w["count"], w["usable"]) for w in record["windows"]] == [(1, [[2 * S, 4 * S]])]
+    require_sample(r, record, [CHAIN_TICKER])
+
+
+def test_多个目标都有可用盘口才可收入样本(store):  # noqa: F811
+    t = Books().open(0)
+    for seq, m in enumerate((M1, M2), 1):
+        t.snap(1, seq, m)
+    for seq, m in enumerate((M1, M2), 3):
+        t.delta(30, seq, m)
+    require_sample(*idle(store(t), [M1, M2]), [M1, M2])
+
+
+def test_盘口只在各次决策之间或之后可用时不得收入样本(store):  # noqa: F811
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(30, 2, M1)
+    books = store(t)
+    ((since, until),) = books.window(M1, 5 * S, 20 * S)[0].usable
+    assert 5 * S < since < until == 20 * S
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(*idle(books, [M1], 5 * S, 20 * S), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):
+        require_sample(*idle(books, [M1], since - 1, 20 * S), [M1])
+    require_sample(*idle(books, [M1], since, 20 * S), [M1])
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(11, 2, M1)
+    t.delta(12, 4, M1)  # 断号，此后没有快照
+    books = store(t)
+    ((since, until),) = books.window(M1, 5 * S, 20 * S)[0].usable
+
+    def every(step, start=5 * S):
+        return replay_from_books(settings(start, end_ns=15 * S, step_ns=step), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+    require_sample(*every(S // 2), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):  # 决策在 5 秒与 13 秒，可用时段落在两者之间
+        require_sample(*every(8 * S), [M1])
+    with pytest.raises(Unverified, match="可用盘口"):  # 终点不含在内
+        require_sample(*every(10 * S, until), [M1])
+
+
+def test_可用时段与逐刻重放一致(store):  # noqa: F811
+    seen = set()
+    for seed in range(6):
+        books = store(noisy(seed))
+        whole = list(books.exchange_changes(M1, 0, 10**6 * S))
+        edges = sorted({t + d for c in whole for t in (c.earliest_ns, c.settled_ns) for d in (-1, 0, 1)})
+
+        def usable(at):  # 已确定生效的最后一条是簿，且没有失效可能已经发生
+            i = max((i for i, c in enumerate(whole) if c.settled_ns <= at), default=None)
+            return i is not None and whole[i].book is not None and all(c.book for c in whole[i:] if c.earliest_ns <= at)
+
+        for start, end in random.Random(seed).sample([(a, b) for a in edges for b in edges if 0 < a < b], 40):
+            got = books.window(M1, start, end)[0].usable
+            assert all(start <= a < b <= end for a, b in got)
+            for t in {start, *edges}:
+                assert any(a <= t < b for a, b in got) == (start <= t < end and usable(t)), (seed, start, end, t)
+            seen.add(min(len(got), 2))
+    assert seen == {0, 1, 2}
+
+
+def test_旧格式的清单与记录一律拒绝(store):  # noqa: F811
+    books = store(tape())
+    w, changes = taken(books, M1, 15 * S, 25 * S)
+    old = digest([asdict(c) for c in changes])
+    assert w.schema == "book-window/2" and w.changes_sha256 != old
+    r, record = through(books, [M1])
+    with pytest.raises(Unverified, match="格式"):
+        verify_book_events(r.manifest, books, [replace(w, schema="book-window/1", changes_sha256=old)])
+    for bad in ({"schema": "book-provenance/2"}, {"windows": [{**record["windows"][0], "schema": "book-window/1"}]}):
+        stated = {k: v for k, v in {**record, **bad}.items() if k != "record_sha256"}
+        with pytest.raises(Unverified, match="格式"):
+            require_sample(r, stated | {"record_sha256": digest(stated)}, [M1])
+
+
+def test_延迟压力下策略看不到的恢复不得当作可见的零交易(store):  # noqa: F811
+    """10 秒恢复，唯一一次决策在 11 秒。交易所线此时已可用，行情延迟 2 秒的策略仍看不到任何快照。"""
+    t = Books().open(0, markets=(M1,))
+    t.snap(10, 1, M1)
+    t.delta(30, 2, M1)
+    books = store(t)
+
+    def go(stress, **kw):
+        return replay_from_books(settings(11 * S, latency=replace(LAG, feed_stress_ns=stress), **kw), books.root, sha(books), [M1], 20 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+
+    r, record = go(0)
+    assert record["coverage"] == {M1: [[0, 1, True, None]]}
+    require_sample(r, record, [M1])
+    r, record = go(2 * S)
+    ((_, _, usable, reason),) = record["coverage"][M1]
+    assert usable and reason
+    with pytest.raises(Unverified, match="又看得到可用盘口"):
+        require_sample(r, record, [M1])
+    r, record = go(2 * S, end_ns=15 * S, step_ns=S)  # 之后的决策看得到，可以收入；看不到的那次仍在分母里
+    assert record["coverage"][M1] == [[0, 1, True, reason], [1, 4, True, None]]
+    require_sample(r, record, [M1])
+
+
+def test_逐次决策的覆盖与策略和撮合各自所见一致(store):  # noqa: F811
+    kinds = set()
+    for seed in range(6):
+        books, r = store(noisy(seed)), random.Random(seed)
+        for _ in range(8):
+            at, stress = r.randrange(0, 150 * S), r.choice([0, 1, S // 2, 5 * S])
+            config = settings(at, end_ns=at + 60 * S, step_ns=r.choice([S // 2, 7 * S // 3]), latency=replace(LAG, feed_stress_ns=stress))
+            _, record = replay_from_books(config, books.root, sha(books), [M1], at + 90 * S, [], {}, NeverTrade(), StubVenue(), StubAccount())
+            rows, times = record["coverage"][M1], config.decision_times()
+            assert [i for a, b, *_ in rows for i in range(a, b)] == list(range(len(times)))
+            for a, b, usable, reason in rows:
+                for i in range(a, b):
+                    seen = books.as_of(("synthetic", "book", M1), times[i] - stress, max_age_ns=None)
+                    assert reason == (None if seen.ok else ":".join(x for x in (seen.reason, seen.detail) if x))
+                    assert usable == any(x <= times[i] < y for x, y in record["windows"][0]["usable"])
+                kinds.add((usable, reason is None))
+    assert len(kinds) == 4

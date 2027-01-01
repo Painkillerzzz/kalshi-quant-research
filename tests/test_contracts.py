@@ -1,5 +1,6 @@
 """合约定义的版本与按时点查询。全部为合成数据。"""
 
+import itertools
 import json
 import random
 from dataclasses import replace
@@ -885,3 +886,323 @@ def test_an_event_created_frame_proves_the_series_without_waiting_for_the_next_e
     ref = created(t, 5, {**names(FIRST_EVENT), "title": "x"}, seq=5)
     c = table(t.rows)
     assert not ask(c, 4).ok and ask(c, 5).ok and ask(c, 5).evidence_id == ref and [r["raw_ref"] for r in c.rejected] == [bad]
+
+
+# ---- 规则变更的时间线 ----
+
+
+def at_utc(text):
+    return utc_ns(f"2030-01-01T{text}Z")
+
+
+def closing(close, updated, **kw):
+    return known(**{"close_time": f"2030-01-01T{close}Z", "updated_time": f"2030-01-01T{updated}Z", **kw})
+
+
+def line(rows, field="close_time_ns", **kw):
+    """某一字段的各段：(值或原因, 下界, 上界, 精度)。"""
+    return [(h.reason or h.value, h.after_ns, h.by_ns, h.precision_ns) for h in table(rows, **kw).history(ENV, BTC) if h.field == field]
+
+
+def close_frame(t, at, close, **kw):
+    return t.frame(at, "close_date_updated", close_ts=at_utc(close) // S, **kw)
+
+
+def strike_frame(t, at, value, **kw):
+    return t.frame(at, "metadata_updated", floor_strike=value, strike_type="greater_or_equal", **kw)
+
+
+MISSING = object()
+C1500, C1450, C1455, U13, MS = at_utc("15:00:00"), at_utc("14:50:00"), at_utc("14:55:00"), at_utc("13:00:00"), 10**6
+
+
+def test_each_change_lies_between_the_last_sight_of_the_old_value_and_the_first_of_the_new():
+    t = Tape()
+    a = t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(60, closing("15:00:00", "14:00:30.5"))
+    b = close_frame(t, 200, "14:50:00", sent=100)
+    t.markets(300, closing("14:50:00", "14:01:45"))
+    d = t.markets(400, closing("14:55:00", "14:06:00.123456"))
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, at_utc("14:00:30.5"), T0 + 100 * S, MS), (C1455, at_utc("14:01:45"), at_utc("14:06:00.123456"), 1000)]
+    c = table(t.rows)
+    assert [(h.evidence_id, h.known_at_ns) for h in c.history(ENV, BTC) if h.field == "close_time_ns"] == [(a, T0), (b, T0 + 200 * S), (d, T0 + 400 * S)]
+    assert {h.field for h in c.history(ENV, BTC)} >= {"open_time_ns", "price_ranges", "floor_strike", "rules_primary"} and c.history(ENV, "other") == c.history("prod", BTC) == ()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_fields_changed_by_different_frames_keep_their_own_times_whatever_the_order_received(swap):
+    """行权价在 30 秒改，收盘在 40 秒改，倒序收到：不得让收盘改动显得在 30 秒已生效。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    steps = [lambda at: strike_frame(t, at, 60007.0, sent=30, seq=1), lambda at: close_frame(t, at, "14:50:00", sent=40, seq=2)]
+    for n, step in enumerate(steps[::-1] if swap else steps):
+        step(50 + n)
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, U13, T0 + 40 * S, MS)]
+    assert line(t.rows, "floor_strike") == [("60000", None, U13, S), ("60007", U13, T0 + 30 * S, MS)]
+
+
+@pytest.mark.parametrize("page_first", [False, True])
+def test_a_page_older_than_a_frame_speaks_only_for_its_own_fields(page_first):
+    """35 秒的目录页改了行权价，仍是旧收盘；40 秒的帧改收盘。目录页把收盘变更的下界推到 35 秒，不为新收盘作证。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    page = lambda at: t.markets(at, closing("15:00:00", "14:00:35", floor_strike=Decimal("60007")))  # noqa: E731
+    if page_first:
+        page(50)
+        close_frame(t, 51, "14:50:00", sent=40)
+    else:
+        close_frame(t, 50, "14:50:00", sent=40)
+        page(51)
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, T0 + 35 * S, T0 + 40 * S, MS)]
+    assert line(t.rows, "floor_strike")[1:] == [("60007", U13, T0 + 35 * S, S)]
+
+
+def test_a_value_overwritten_before_it_was_received_still_has_its_place():
+    """迟到而已被更新内容覆盖的帧与目录页，不改变当前定义，但说明交易所一侧曾有这一段。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(100, closing("14:55:00", "14:01:00"))
+    close_frame(t, 110, "14:50:00", sent=30)
+    t.markets(120, closing("14:40:00", "14:00:10"))
+    want = [(C1500, None, U13, S), (at_utc("14:40:00"), U13, T0 + 10 * S, S), (C1450, T0 + 10 * S, T0 + 30 * S, MS), (C1455, T0 + 30 * S, T0 + 60 * S, S)]
+    assert line(t.rows) == want and ask(table(t.rows), 200).value.definition.close_time_ns == C1455
+
+
+def test_a_value_that_returns_is_a_new_change():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    close_frame(t, 20, "14:50:00", seq=1)
+    close_frame(t, 40, "15:00:00", seq=2)
+    assert line(t.rows)[1:] == [(C1450, U13, T0 + 20 * S, MS), (C1500, T0 + 20 * S, T0 + 40 * S, MS)]
+
+
+@pytest.mark.parametrize(("second", "clear"), [(20, False), (20.001, True)])
+def test_two_values_inside_one_unit_of_precision_cannot_be_ordered(second, clear):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    close_frame(t, 21, "14:50:00", sent=20, seq=1)
+    close_frame(t, 22, "14:55:00", sent=second, seq=2)
+    t.markets(60, closing("14:55:00", "14:00:50"))
+    got = line(t.rows)[1:]
+    assert got == ([(C1450, U13, T0 + 20 * S, MS), (C1455, T0 + 20 * S, T0 + 20_001 * MS, MS)] if clear else [("conflict", U13, None, None), (C1455, None, T0 + 50 * S, S)])
+
+
+def test_a_page_and_a_frame_inside_one_second_cannot_be_ordered_when_the_page_gives_whole_seconds():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "14:00:20"))
+    close_frame(t, 21, "14:50:00", sent=20.5)
+    assert line(t.rows) == [("conflict", None, None, None)]
+    t.markets(60, closing("14:50:00", "14:00:50"))
+    assert line(t.rows)[1:] == [(C1450, None, T0 + 50 * S, S)]
+
+
+@pytest.mark.parametrize("how", ["page", "frame"])
+def test_a_value_without_a_source_time_is_undated_and_never_borrows_the_received_time(how):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    if how == "page":
+        t.rows.pop()
+        t.markets(0, closing("14:50:00", "13:00:00", updated_time=None))
+        t.markets(5, closing("15:00:00", "13:00:00"))
+    else:
+        raw = json.dumps({"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": BTC, "event_type": "close_date_updated", "close_ts": C1450 // S}})
+        t.add(10, "ws_frame", raw=raw, raw_sha256="x", connection_instance_id="c1")
+    assert line(t.rows) == [("undated", None, None, None), (C1500, None, U13, S)]
+
+
+def test_an_undated_repeat_of_the_only_value_is_no_change():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(5, closing("15:00:00", "13:00:00", updated_time="x"))
+    assert line(t.rows) == [(C1500, None, U13, S)]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_disputed_frame_leaves_a_gap_until_a_later_undisputed_value(swap):
+    """争议双方都不作证，从较早一方起该市场各字段都未知。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    for n, (close, sent) in enumerate([("14:50:00", 20), ("14:40:00", 30)][:: -1 if swap else 1]):
+        close_frame(t, 100 + n, close, sent=sent)
+    t.markets(110, closing("15:00:00", "14:00:25"))  # 夹在争议之间，不能解除
+    t.markets(120, closing("15:00:00", "14:00:50"))
+    want = [(C1500, None, U13, S), ("conflict", U13, None, None), (C1500, None, T0 + 50 * S, S)]
+    assert line(t.rows) == want and [x[0] for x in line(t.rows, "floor_strike")] == ["60000", "conflict", "60000"]
+
+
+def test_a_dispute_with_an_undated_side_cannot_be_placed():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    close_frame(t, 20, "14:50:00")
+    raw = json.dumps({"type": "market_lifecycle_v2", "sid": 3, "seq": 1, "msg": {"market_ticker": BTC, "event_type": "close_date_updated", "close_ts": 1}})
+    t.add(30, "ws_frame", raw=raw, raw_sha256="x", connection_instance_id="c1")
+    assert [x[0] for x in line(t.rows)][0] == "undated" and C1450 not in [x[0] for x in line(t.rows)]
+
+
+def test_two_pages_of_the_same_moment_with_different_definitions_leave_a_gap():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(10, closing("14:50:00", "14:00:05"))
+    t.markets(20, closing("14:55:00", "14:00:05"))
+    t.markets(30, closing("14:55:00", "14:00:29"))
+    assert line(t.rows)[1:] == [("conflict", U13, None, None), (C1455, None, T0 + 29 * S, S)]
+
+
+@pytest.mark.parametrize("known_rule", [False, True])
+def test_changes_while_the_contract_is_not_usable_are_all_kept(known_rule):
+    """条款未到、映射未批时判定不变，市场字段的变更照样逐次列出。"""
+    t = Tape(reference=known_rule)
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    close_frame(t, 20, "14:50:00", seq=1)
+    close_frame(t, 40, "14:55:00", seq=2)
+    if not known_rule:
+        t.reference(60)
+    rows, kw = t.rows, {"approvals": []} if known_rule else {}
+    assert [ask(table(rows, **kw), at).reason for at in (1, 21, 41)] == ["needs_mapping" if known_rule else "not_yet_available"] * 3
+    assert [x[0] for x in line(rows, **kw)] == [C1500, C1450, C1455]
+
+
+def test_an_unreadable_value_is_unsupported_not_the_old_one():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(10, closing("15:00:00", "14:00:05", price_ranges=None))
+    t.frame(20, "close_date_updated", close_ts="x")
+    assert [x[0] for x in line(t.rows, "price_ranges")] == [(PriceRange(0, 1000, 10), PriceRange(1000, 10000, 100)), "unsupported"]
+    assert line(t.rows)[-1] == ("unsupported", T0 + 5 * S, T0 + 20 * S, MS)
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    *[(f, b) for f in ("open_time", "close_time", "latest_expiration_time") for b in (None, 1, "", "x", [], MISSING)],
+    *[("can_close_early", b) for b in (None, 1, "true", MISSING)], *[("price_ranges", b) for b in (None, [], {}, "x", MISSING)],
+    *[(f, b) for f in ("exchange_index", "settlement_timer_seconds") for b in (None, True, "1", -1, 1.5, MISSING)],
+    *[("event_ticker", b) for b in (None, "", 1, MISSING)], *[("market_type", b) for b in (None, "", "new", [], MISSING)],
+    *[("strike_type", b) for b in ("new", "custom", [], {}, False, 0)], *[(f, b) for f in ("floor_strike", "cap_strike") for b in ("60000", "", True, False, [], {})],
+    *[("rules_primary", b) for b in (None, "", {}, 17, MISSING)], *[("rules_secondary", b) for b in (None, {}, 17, [], MISSING)], *[("early_close_condition", b) for b in ([], {}, 0, False)],
+])  # fmt: skip
+def test_a_value_outside_the_rules_of_its_field_is_unsupported_from_when_the_source_gives_it(field, bad):
+    """每个字段逐一列出不合规的取值。读不出的不沿用旧值，也不算空值。"""
+    t = Tape()
+    row = closing("15:00:00", "14:00:05", **{field: bad})
+    if bad is MISSING:
+        del row[field]
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(10, row)
+    got = [(h.value, h.reason, h.after_ns, h.by_ns) for h in table(t.rows).history(ENV, BTC) if h.field.removesuffix("_ns") == field]
+    assert len(got) == 2 and got[0][1] is None and got[1] == (None, "unsupported", U13, T0 + 5 * S)
+
+
+@pytest.mark.parametrize("field", ["strike_type", "floor_strike", "cap_strike", "early_close_condition"])
+def test_fields_the_source_may_omit_read_the_same_whether_missing_or_null(field):
+    """官方接口把这几项的空值省去不写，所以缺字段与 null 都是合法空值，且是同一个值。"""
+    t = Tape()
+    row = closing("15:00:00", "13:00:00", cap_strike=Decimal("70000"), early_close_condition="text")
+    t.markets(0, row)
+    t.markets(10, {**row, field: None, "updated_time": "2030-01-01T14:00:05Z"})
+    t.markets(20, {k: v for k, v in {**row, "updated_time": "2030-01-01T14:00:15Z"}.items() if k != field})
+    first, second = [(h.value, h.reason) for h in table(t.rows).history(ENV, BTC) if h.field == field]
+    assert first[0] is not None and second == (None, None)
+
+
+def test_a_rule_text_may_be_empty_only_where_the_source_allows_it():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00", rules_secondary="", early_close_condition=""))
+    got = {h.field: (h.value, h.reason) for h in table(t.rows).history(ENV, BTC)}
+    assert got["rules_secondary"] == ("", None) and got["early_close_condition"] == (None, None)
+
+
+def test_a_number_written_differently_is_the_same_value():
+    t = Tape()
+    for n, text in enumerate(("60000", "60000.0", "60000.00", "6E4")):
+        raw = json.dumps({"markets": [closing("15:00:00", f"13:00:0{n}", floor_strike=-1)], "cursor": ""}).replace('"floor_strike": -1', f'"floor_strike": {text}')
+        t.add(n, "rest_page", path="/markets", params={"series_ticker": "SYNBTC"}, raw=raw)
+    assert line(t.rows, "floor_strike") == [("60000", None, U13, S)]
+
+
+def test_a_conflict_names_every_piece_of_evidence():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    a, b = close_frame(t, 21, "14:50:00", sent=20, seq=1), close_frame(t, 22, "14:55:00", sent=20, seq=2)
+    t.markets(25, closing("14:55:00", "14:00:25"))
+    c, d = close_frame(t, 31, "14:50:00", sent=30, seq=3), close_frame(t, 32, "14:55:00", sent=30, seq=3)
+    got = [(h.evidence_id, set(h.related_evidence)) for h in table(t.rows).history(ENV, BTC) if h.field == "close_time_ns" and h.reason == "conflict"]
+    assert got == [(a, {b}), (c, {d})]
+    t.rows = [r for r in t.rows if r["received_at_ns"] != T0 + 25 * S]  # 两段争议之间没有可信的值，并成一段
+    got = [(h.evidence_id, set(h.related_evidence)) for h in table(t.rows).history(ENV, BTC) if h.field == "close_time_ns" and h.reason == "conflict"]
+    assert got == [(a, {b, c, d})]
+
+
+def reorder(rows, order, first):
+    """证据的内容与引用不变，只调换实际收到的次序。"""
+    return rows[:first] + [{**rows[first + k], "received_at_ns": T0 + (40 + n) * S, "ingest_seq": first + n} for n, k in enumerate(order)]
+
+
+def shape(rows):
+    """收到次序之外的全部内容：各段的取值、界与所涉证据。"""
+    return [(h.field, h.value, h.reason, h.after_ns, h.by_ns, h.precision_ns, {h.evidence_id, *h.related_evidence}) for h in table(rows).history(ENV, BTC)]
+
+
+def same_moment_pages():
+    """A、B 同在 10 秒而收盘不同，C 在 30 秒，价格网格等全都相同。"""
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    first = len(t.rows)
+    return t, first, [t.markets(40, closing(c, u)) for c, u in (("14:50:00", "14:00:10"), ("14:55:00", "14:00:10"), ("14:55:00", "14:00:30"))]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_pages_of_one_moment_void_each_other_whatever_arrives_between_them(order):
+    t, first, (a, b, c) = same_moment_pages()
+    rows = reorder(t.rows, order, first)
+    got = shape(rows)
+    assert got == shape(t.rows) and {f for f, *_ in got} == {h.field for h in table(t.rows[:first]).history(ENV, BTC)}
+    for field in {f for f, *_ in got}:
+        _, gap, back = [x[2:] for x in got if x[0] == field]
+        assert gap == ("conflict", U13, None, None, {a, b}) and back == (None, None, T0 + 30 * S, S, {c})
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+def test_a_page_sent_again_is_neither_a_contradiction_nor_new_evidence(order):
+    """重送的 A 与 A 是同一份，引用一并留下。没有 B 时，重送多少次都不算矛盾。"""
+    t, first, (a, b, _) = same_moment_pages()
+    again = t.markets(41, closing("14:50:00", "14:00:10"))
+    got = shape(reorder(t.rows, order, first))
+    assert got == shape(t.rows) and all(x[6] == {a, again, b} for x in got if x[2] == "conflict")
+    alone = [r for r in reorder(t.rows, order, first) if r["raw_ref"] != b]
+    assert all(x[2] is None for x in shape(alone)) and [x[0] for x in line(alone)] == [C1500, C1450, C1455]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_rows_repeated_inside_one_page_are_each_kept_by_their_source_time(swap):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    rows = [closing("14:50:00", "14:00:10"), closing("14:55:00", "14:00:30")]
+    t.markets(40, *rows[:: -1 if swap else 1])
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, U13, T0 + 10 * S, S), (C1455, T0 + 10 * S, T0 + 30 * S, S)]
+    both = t.markets(50, *[closing(c, "14:00:40") for c in ("14:50:00", "14:55:00")][:: -1 if swap else 1])
+    assert [x for x in shape(t.rows) if x[0] == "price_ranges"][-1][2:] == ("conflict", T0 + 30 * S, None, None, {both})
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_three_versions_of_one_frame_void_every_market_they_name(order):
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"), closing("15:00:00", "13:00:00", ticker="SYNBTC-OTHER"))
+    first = len(t.rows)
+    refs = {close_frame(t, 40, c, sent=n, ticker=k) for c, n, k in (("14:50:00", 10, BTC), ("14:55:00", 20, "SYNBTC-OTHER"), ("14:40:00", 30, BTC))}
+    c = table(reorder(t.rows, order, first))
+    for ticker in (BTC, "SYNBTC-OTHER"):
+        got = [(h.reason, h.after_ns, {h.evidence_id, *h.related_evidence}) for h in c.history(ENV, ticker) if h.field == "price_ranges"]
+        assert got[1:] == [("conflict", U13, refs)]
+
+
+def test_history_ignores_notation_labels_historical_rows_and_input_order():
+    t = Tape()
+    t.markets(0, closing("15:00:00", "13:00:00"))
+    t.markets(10, closing("15:00:00.000", "13:30:00", status="closed", title="x"))
+    t.markets(15, closing("14:30:00", "14:00:12"), path="/historical/markets")
+    close_frame(t, 20, "14:50:00", sent=18)
+    close_frame(t, 21, "14:50:00", sent=18)  # 重复送达
+    want = table(t.rows).history(ENV, BTC)
+    assert line(t.rows) == [(C1500, None, U13, S), (C1450, at_utc("13:30:00"), T0 + 18 * S, MS)]
+    rows = t.rows[:]
+    random.Random(1).shuffle(rows)
+    assert table(rows).history(ENV, BTC) == want

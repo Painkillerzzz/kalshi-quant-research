@@ -14,6 +14,7 @@ from helpers import Tape
 from replay_stubs import StubAccount, StubVenue, buy, visible_books
 
 from kqr.book.build import main, write_books
+from kqr.book.rebuild import rebuild_rows
 from kqr.book.store import BookStore, StoreInvalid
 from kqr.core.canonical import digest
 from kqr.ingest.segments import SegmentStore
@@ -984,6 +985,65 @@ def test_source_that_changes_between_passes_is_refused(tmp_path, first, later):
     t.snap(1, 1)
     with pytest.raises(ValueError, match="各轮"):
         write_books(_shifting(t.rows, first, later), tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_change_in_the_very_last_record_of_the_last_pass_is_refused_and_a_retry_succeeds(tmp_path):
+    t = Books().open(0)
+    t.snap(1, 1)
+    passes = []
+
+    def records(changed_pass=None):
+        passes.append(1)
+        *head, last = copy.deepcopy(t.rows)
+        yield from head
+        yield last | ({"received_at_ns": 9 * S} if len(passes) == changed_pass else {})
+
+    want = write_books(records, tmp_path / "steady")["books_sha256"]
+    total = len(passes)
+    assert total > 3
+    passes.clear()
+    with pytest.raises(ValueError, match="各轮"):
+        write_books(lambda: records(total), tmp_path / "o")
+    assert len(passes) == total and [p.name for p in tmp_path.iterdir()] == ["steady"]
+    assert write_books(records, tmp_path / "o")["books_sha256"] == want
+
+
+def test_pass_that_stops_early_is_never_published(tmp_path, monkeypatch):
+    """只读了一部分的一轮没有与首轮比对过，不能当作一致。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+
+    def peeking(source, damages):
+        yield from rebuild_rows(source, damages)
+        next(iter(source()))
+
+    monkeypatch.setattr("kqr.book.build.rebuild_rows", peeking)
+    with pytest.raises(ValueError, match="没有读到末尾"):
+        write_books(t.rows, tmp_path / "o")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_swallowed_mismatch_still_blocks_publication(tmp_path, monkeypatch):
+    """读取方吞掉差异异常后继续，也不能发布。"""
+    t = Books().open(0)
+    t.snap(1, 1)
+    shifted = []
+
+    def records():
+        *head, last = copy.deepcopy(t.rows)
+        yield from head
+        yield last | ({"received_at_ns": 9 * S} if shifted else {})
+
+    def swallowing(source, damages):
+        yield from rebuild_rows(source, damages)
+        shifted.append(1)
+        with pytest.raises(ValueError, match="各轮"):
+            list(source())
+
+    monkeypatch.setattr("kqr.book.build.rebuild_rows", swallowing)
+    with pytest.raises(ValueError, match="未与首轮比对一致"):
+        write_books(records, tmp_path / "o")
     assert list(tmp_path.iterdir()) == []
 
 
