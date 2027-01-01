@@ -19,7 +19,10 @@ SEEN_LIMIT = 20_000  # 在线录制每条连接记住的键数。每条约 440 �
 HOUR_NS = 3600 * 10**9
 LATE_MS = 5_000  # 一次变化发生后超过此值才收到，其间的本地簿不能当作当时可见。晚到毫秒数向上取整，判据与统计用同一个数
 FOREVER = 2**63 - 1  # 没有终点的时段，由使用方裁到区间末尾
-DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异，完整清单由离线重算给出
+DIFFERENCE_LIMIT = 1_000  # 在线录制只留最近的差异、隔离记录与收盘说明，完整清单由离线重算给出；原帧都已落盘
+SPAN_LIMIT = 1_000  # 在线录制每个市场只留最近的区间，更早的并为一段缺口，不当作有效
+EVIDENCE_LIMIT = 64  # 每个市场至多记多少条判定。一条即足以说明收盘，超出的不再计入
+SID_LIMIT = 64  # 一条连接实际只有三四个订阅。需要记忘的标识多于此数即不正常，换连接
 
 
 class _Emptied(NamedTuple):
@@ -60,6 +63,10 @@ class _Market:
         if not self.spans or self.spans[-1][1] != state or cause == "empty_unexplained" != self.spans[-1][2]:  # 相连的缺口沿用最初原因，未说明的清空单列
             self.spans.append((at, state, cause, ref))
 
+    def trim(self) -> None:
+        if len(self.spans) > SPAN_LIMIT:
+            start, _, _, ref = self.spans[0]
+            self.spans[: -SPAN_LIMIT // 2] = [(start, "gap", "history_not_kept", ref)]
 
     def revoke(self, start: int, stop: int, cause: str, ref: str) -> None:
         """把 [start, stop) 改为缺口，stop 起恢复原有状态。"""
@@ -152,13 +159,14 @@ class Continuity:
         # 报告时段之前的记录同样按原始时刻推进，只在 finish 裁到时段内；否则跨窗口时证据时刻会被抬到窗口起点，与其引用不符
         self.good_ns = min(0, start_ns)  # 最后可证明连续的时刻
         self.good_ref = "start"
-        self.quarantine: list[dict] = []
+        recent = (lambda: deque(maxlen=DIFFERENCE_LIMIT)) if conflicted is None else list
+        self.quarantine: deque | list = recent()
         # 流内快照与本地簿的核对。只计收到时刻在 [start_ns, end_ns) 内的事件，更早的只用来建立状态
         self.end_ns = end_ns
         self.checks = {m: {"requested": 0, "agreed": 0, "differed": 0} for m in markets}
-        self.differences: deque | list = deque(maxlen=DIFFERENCE_LIMIT) if conflicted is None else []
-        self.closes: list[dict] = []  # 先清空、后判定的收盘：清空时刻与获知时刻
-        self.resumptions: list[dict] = []  # 清空之后由本市场增量证实仍在交易：基准快照与证实它的增量
+        self.differences: deque | list = recent()
+        self.closes: deque | list = recent()  # 先清空、后判定的收盘：清空时刻与获知时刻
+        self.resumptions: deque | list = recent()  # 清空之后由本市场增量证实仍在交易：基准快照与证实它的增量
         self.message = None  # 最近一帧的解析结果，不可读时为空；录制端据此处理命令回复，不再解析一遍
         self.conflated = False
         self.need_snapshot = False
@@ -241,6 +249,8 @@ class Continuity:
         for m in self._live():
             m.book = m.empty_since = None
             m.enter(self.good_ns, "gap", cause, self.good_ref)
+            if self.conflicted is None:
+                m.trim()
 
     def _resync(self, rec: dict) -> None:
         at = max(rec["received_at_ns"], self.good_ns)
@@ -499,12 +509,14 @@ class Continuity:
                 if len(self.seen) > SEEN_LIMIT:
                     old, was = self.seen.popitem(last=False)
                     self.forgotten[old[0]] = max(old[1], self.forgotten.get(old[0], old[1]))
-                    if was[1] in self.markets:
+                    self.need_reconnect |= len(self.forgotten) > SID_LIMIT
+                    if was[1] in self.markets and (self.current, *old) in self.markets[was[1]].determined_by:
                         self.kept[old] = was
                 return True
             if first and first[0] == rec["raw_sha256"]:
                 return False
         self._isolate(rec, "sequence_conflict")
+        self.kept.pop((sid, seq), None)  # 判定已撤回，再来的同键帧照样按冲突处理
         for market in {named, first[1] if first else None} - {None}:
             self._doubt(market, (self.current, sid, seq), rec)
         if sid == self.sid:
@@ -546,7 +558,8 @@ class Continuity:
             self._doubt(name, (self.current, *key), rec)
 
     def _determined(self, m: _Market, key: tuple, rec: dict) -> None:
-        m.determined_by.add(key)
+        if self.conflicted is not None or len(m.determined_by) < EVIDENCE_LIMIT:
+            m.determined_by.add(key)
         m.uncertain = False
         if m.empty_since is not None and m.book == {} and not m.closed:  # 空快照先到
             self._close(m, rec)

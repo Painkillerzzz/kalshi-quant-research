@@ -836,6 +836,106 @@ def test_a_determination_outlives_the_cache_and_can_still_be_contradicted(monkey
     assert not live.markets[M1].determined_by and live.markets[M1].uncertain and len(live.quarantine) == 1
 
 
+def test_the_same_snapshot_again_is_ignored_while_remembered_and_unusable_afterwards(monkeypatch):
+    """盘口快照逐字重送：还记得时忽略，忘记后保守失效，新快照后恢复。离线认得全部的帧，两次都不受影响。"""
+    monkeypatch.setattr(continuity, "SEEN_LIMIT", 4)
+    tape = healthy()
+    first = json.loads(tape.rows[2]["raw"])
+    assert first["type"] == "orderbook_snapshot" and first["seq"] == 1
+    live, fed = Continuity([M1, M2], 0), 0
+
+    def feed():
+        nonlocal fed
+        for r in tape.rows[fed:]:
+            live.feed(r)
+        fed = len(tape.rows)
+
+    tape.frame(3, first)
+    feed()
+    assert not live.quarantine and live.markets[M1].book is not None and not live.need_snapshot
+    for s in range(3, 11):
+        tape.delta(4, s, M2)
+    feed()
+    clean = list(tape.rows)
+    tape.frame(5, first)
+    feed()
+    assert [q["reason"] for q in live.quarantine] == ["sequence_conflict"] and live.need_snapshot
+    assert all(m.book is None for m in live.markets.values())
+    after = [lambda t: t.snap(6, 11, M1), lambda t: t.snap(6, 12, M2), lambda t: t.delta(9, 13, M1)]
+    for step in after:
+        step(tape)
+    feed()
+    assert all(m.book is not None for m in live.markets.values())
+    plain = Tape()
+    plain.rows = clean
+    for step in after:
+        step(plain)
+    assert spans_of(tape.rows, 9)[0] == spans_of(plain.rows, 9)[0] == [("valid", 0, 9, None)]
+
+
+def test_a_storm_of_forgotten_frames_leaves_bounded_state(monkeypatch):
+    """同一批已忘记的旧帧反复重送，夹着新快照：不推进簿，不伪造收盘，常驻的留痕不随次数增长。"""
+    for name, n in {"SEEN_LIMIT": 50, "DIFFERENCE_LIMIT": 20, "SPAN_LIMIT": 20, "EVIDENCE_LIMIT": 4}.items():
+        monkeypatch.setattr(continuity, name, n)
+    tape = healthy()
+    for s in range(3, 103):
+        tape.delta(1, s, M2)
+    old = [json.loads(r["raw"]) for r in tape.rows[2:12]]
+    live, seq = Continuity([M1, M2], 0), 102
+    for r in tape.rows:
+        live.feed(r)
+    sizes = []
+    for n in range(200):
+        tape = Tape()
+        for msg in old:
+            tape.frame(2 + n, msg)
+        tape.frame(2 + n, life(1, sid=1))  # 占用旧键的假判定
+        for r in tape.rows:
+            live.feed(r)
+        assert all(m.book is None and not m.closed and not m.determined_by for m in live.markets.values()) and live.last_seq == seq
+        tape = Tape()
+        for m in (M1, M2):
+            seq += 1
+            tape.snap(2 + n, seq, m)
+        seq += 1
+        tape.delta(2.5 + n, seq, M1)
+        for r in tape.rows:
+            live.feed(r)
+        assert all(m.book is not None for m in live.markets.values())
+        sizes.append([len(live.quarantine), len(live.seen), len(live.kept), len(live.forgotten), *(len(m.spans) for m in live.markets.values())])
+    assert max(map(max, sizes)) <= 50 and sizes[-1][0] == 20
+    spans = [r for r in live.finish(300 * 10**9) if r["market"] == M1]
+    assert spans[0]["cause"] == "history_not_kept" and spans[0]["start_ns"] == 0 and all(a["end_ns"] == b["start_ns"] for a, b in zip(spans, spans[1:]))
+
+
+def test_repeated_determinations_and_strange_subscriptions_are_bounded(monkeypatch):
+    for name, n in {"SEEN_LIMIT": 20, "EVIDENCE_LIMIT": 4, "SID_LIMIT": 8}.items():
+        monkeypatch.setattr(continuity, name, n)
+    tape = healthy()
+    for s in range(1, 200):
+        tape.frame(1, life(s))
+    live = Continuity([M1, M2], 0)
+    for r in tape.rows:
+        live.feed(r)
+    assert len(live.markets[M1].determined_by) == 4 and len(live.kept) == 4 and not live.need_reconnect
+    tape = Tape()
+    for s in range(1, 5):
+        tape.frame(2, life(s, "metadata_updated"))  # 记下的逐一被矛盾
+    for r in tape.rows:
+        live.feed(r)
+    assert not live.kept and live.markets[M1].uncertain
+    for sid in range(100, 140):
+        tape = Tape()
+        tape.frame(3, life(1, "metadata_updated", sid=sid))
+        live.feed(tape.rows[0])
+    assert live.need_reconnect
+    tape = Tape()
+    tape.open(4, "c2")
+    for r in tape.rows:
+        live.feed(r)
+    assert not live.need_reconnect and not live.forgotten and not live.kept
+
+
 def test_a_long_lived_connection_keeps_a_small_cache():
     """各路各有一份缓存，整天不断的连接都会写满，数十路同录时合计占用由此决定。"""
     live = Continuity([M1, M2], 0)
