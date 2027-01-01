@@ -88,6 +88,17 @@ def read(root: Path) -> Iterator[tuple[str, object]]:
             yield "unreadable", r
 
 
+def _one_channel(root: Path) -> Iterator[tuple[str, object]]:
+    """两种频道混在一个目录时拒绝：5Hz 的值会补上标准频道缺的秒，或与它冲突，覆盖与均值的结论都不可信。"""
+    first = None
+    for kind, x in read(root):
+        if kind == "tick":
+            first = x.averaged if first is None else first
+            if x.averaged != first:
+                raise StoreFailed(f"{root} 里有两种频道的推送，须分目录录制，用 --against 对照")
+        yield kind, x
+
+
 class _Backlogs:
     """按归属（同一连接或同一次运行）配对积压的开始与结束记录。只剩一半的单列，不与别的一次相抵：另一半多半在损坏段里。"""
 
@@ -207,8 +218,8 @@ def report(root: Path, against: Path | None = None) -> dict:
     storage = []
     lanes, lane_of, frames = {}, {}, Counter()  # 各路；连接 → 所属的路；连接 → 留存帧数
     decimals, extra, local, exchange = Counter(), Counter(), {}, []  # local 按源时间的小时分组
-    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, unusable_times=0, seq_gaps=0)
-    for kind, x in read(root):
+    n = Counter(ticks=0, off_grid=0, replayed_after_open=0, unreadable=0, unreadable_averages=0, stray_averages=0, unusable_times=0, seq_gaps=0)
+    for kind, x in _one_channel(root):
         if kind == "open":
             opened[x["connection_instance_id"]] = x["received_at_ns"]
             lane = lane_of[x["connection_instance_id"]] = lanes.setdefault(x["subscription_id"], _Lane())
@@ -242,9 +253,11 @@ def report(root: Path, against: Path | None = None) -> dict:
             local.setdefault(x.source_ms // HOUR_MS, []).append(x.received_at_ns // 10**6 - x.source_ms)
             exchange.append(x.exchange_ms - x.source_ms)
             n["replayed_after_open"] += x.source_ms * 10**6 < opened.get(x.connection, 0) - 10**9
+            if not x.averaged:
+                n["stray_averages"] += sum(x.unreadable) + (x.quarter is not None) + (x.trailing is not None)
+                continue
             n["unreadable_averages"] += sum(x.unreadable)
-            if x.averaged:
-                averaged.add(x.source_ms)
+            averaged.add(x.source_ms)
             for step, (found, bad), average, broken in zip((QUARTER_MS, MINUTE_MS), (quarters, minutes), (x.quarter, x.trailing), x.unreadable, strict=True):
                 if x.source_ms % step == 0:
                     if average:
@@ -264,7 +277,7 @@ def report(root: Path, against: Path | None = None) -> dict:
     }  # fmt: skip
     if against:
         fast = {}
-        for kind, x in read(against):
+        for kind, x in _one_channel(against):
             if kind == "tick":
                 fast.setdefault(x.source_ms, set()).add(Fraction(x.value))
         common = values.keys() & fast.keys()

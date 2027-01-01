@@ -349,3 +349,4 @@ def test_契约不依赖供应商_数据写入_采集与标签():
         assert not [n for n in names if n.startswith(banned)], f.name
         taken = [a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "kqr.models.interface" for a in n.names]
         assert not {"Label", "Target", "TrainingExample", "ModelTrainer"} & set(taken), f.name
+        assert {n for n in names if n.startswith("kqr.data")} <= {"kqr.data.types"}, f.name  # 只用切片类型，不碰标签与读写实现

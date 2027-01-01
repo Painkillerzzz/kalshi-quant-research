@@ -760,6 +760,32 @@ def test_averages_that_never_came_are_counted(tmp_path, lanes, missing, unreadab
     assert (q["expected"], q["missing"], q["unreadable"], q["quarters"], q["checkable"]) == (due, missing, unreadable, due - missing - unreadable, 0)
 
 
+@pytest.mark.parametrize("value", ["1.00000000", "n/a"])
+def test_averages_on_the_fast_channel_never_count(tmp_path, value):
+    """5Hz 频道不该附带均值。带了的另计，好坏都不进覆盖与核对。"""
+    fast = tick(CLOSE, channel=CHANNEL_5HZ, quarter=(value, 60), trailing=(value, 60))
+    r = report(store_of(tmp_path / "d", [(CLOSE + 50, fast)]))
+    assert r["quarter_average"] == verdicts("quarters", bounds={}) and r["trailing_average"] == verdicts("minutes", bounds={})
+    assert r["stray_averages"] == 2 and r["unreadable_averages"] == 0
+
+
+@pytest.mark.parametrize("fast_ms, value", [(CLOSE - 30_000, "70"), (CLOSE - 30_000, "7"), (CLOSE - 29_800, "70")])
+def test_a_directory_holding_both_channels_is_refused(tmp_path, capsys, fast_ms, value):
+    """5Hz 的值会补上标准频道缺的那一秒，或与它冲突，从而改变核对结论。两种频道只能分目录，用 --against 对照。"""
+    values = {s: 100 + s for s in range(-60, 1)}
+    minute = {"quarter": (RISING, 60), "trailing": (f"{sum(range(40, 100)) / 60:.8f}", 60)}
+    slow = [(CLOSE + s * 1000 + 50, tick(CLOSE + s * 1000, str(v), seq=s + 61, **(minute if s == 0 else {}))) for s, v in values.items() if s != -30]
+    fast = [(fast_ms + 50, tick(fast_ms, value, channel=CHANNEL_5HZ))]
+    both, one, other = store_of(tmp_path / "both", slow, fast), store_of(tmp_path / "one", slow), store_of(tmp_path / "other", fast)
+    for args in (["--data-dir", str(both)], ["--data-dir", str(one), "--against", str(both)]):
+        assert report_main(args) == 1
+        seen = capsys.readouterr()
+        assert seen.out == "" and "两种频道" in seen.err
+    alone, compared = report(one), report(one, other)
+    assert compared.pop("against")["common_times"] == 0 and compared == alone
+    assert alone["quarter_average"]["incomplete"] == alone["trailing_average"]["incomplete"] == 1 and alone["missing_seconds"] == 1
+
+
 def test_averages_are_not_expected_of_the_fast_channel(tmp_path):
     r = report(store_of(tmp_path / "d", [(CLOSE + 50, tick(CLOSE, channel=CHANNEL_5HZ))]))
     assert r["quarter_average"]["expected"] == r["trailing_average"]["expected"] == 0

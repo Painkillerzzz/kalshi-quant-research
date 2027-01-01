@@ -240,7 +240,8 @@ class _Tape:
         """证明或原因有变时给出。"""
         since, proved = (None, None) if self.first is None else (self.first + self.margin, self.last - self.margin)
         ok = since is not None and since < proved
-        now = {"since_ms": since if ok else None, "proved_ms": proved if ok else None, "cause": None if ok else self.cause}
+        emptied = not ok and since is not None and self.last - self.first > 2 * DISORDER_MS  # 本段仍在继续，只是让出见过的颠倒之后一点不剩，此前的证明随之撤回
+        now = {"since_ms": since if ok else None, "proved_ms": proved if ok else None, "cause": None if ok else "excess_disorder" if emptied else self.cause}
         if now == self.shown:
             return None
         self.shown = now
