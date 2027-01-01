@@ -49,13 +49,13 @@ def _checked(records):
             through[0] = r["received_at_ns"] if through[0] is None else max(through[0], r["received_at_ns"])
             content.update(marshal.dumps(r, 2))  # 版本 2 不含对象引用，字节只取决于内容；比转成文本快数倍
             yield r
-        rounds.append(content.digest())
-        if rounds[-1] != rounds[0]:
+        if rounds and content.digest() != rounds[0]:
             raise ValueError("数据源各轮给出的记录不同，无法确定盘口与截止时刻出自同一份输入")
+        rounds.append(content.digest())  # 只计与首轮一致的，读取方吞掉上面的异常也不能发布
 
     def settle():
         if len(rounds) != len(started):
-            raise ValueError("有一轮没有读到末尾，未与首轮比对，不能发布")
+            raise ValueError("有一轮没有读到末尾或内容不同，未与首轮比对一致，不能发布")
 
     return source, seen, through, settle
 
