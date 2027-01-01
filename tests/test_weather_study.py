@@ -255,9 +255,9 @@ def test_a_partly_settled_day_teaches_only_what_is_proven(root, tmp_path):
     c = dataset.build(s, src)["coverage"]
     assert c["gaps"]["training"] == []
     fits = {r["day"]: r for r in c["training"] if (r["station"], r["layer"]) == ("KNYC", "forward")}
-    counts = lambda day: [fits[day][k] for k in ("days", "used", "partly_used", "unlabelled", "without_contract")]  # noqa: E731
+    counts = lambda day: [fits[day][k] for k in ("candidate_days", "labelled_days", "partly_labelled_days", "unlabelled_days", "days_without_contract")]  # noqa: E731
     assert counts("2030-03-04") == [6 + 2, 6, 1, 1, 0] and counts("2030-03-05") == [9, 8, 0, 1, 0]  # 前一日总是尚未结算
-    assert all(r["days"] == r["used"] + r["partly_used"] + r["unlabelled"] + r["without_contract"] + len(r["contradictory"]) for r in c["training"])
+    assert all(r["candidate_days"] == r["labelled_days"] + r["partly_labelled_days"] + r["unlabelled_days"] + r["days_without_contract"] + len(r["contradictory"]) for r in c["training"])
 
 
 def test_markets_missing_at_a_decision_stay_in_the_denominator(root, built, tmp_path):
@@ -303,6 +303,79 @@ def test_a_day_whose_settlements_contradict_is_left_out_of_training(root, tmp_pa
     later = next(r for r in made["coverage"]["training"] if (r["station"], r["layer"], r["day"]) == ("KNYC", "forward", "2030-03-06"))
     assert later["contradictory"] == [{"group_id": f"KNYC/{GROWN}", "reason": reason}]
     assert len([r for r in made["universe"] if r["group_id"] == f"KNYC/{GROWN}" and r["layer"] == "forward"]) == 5
+
+
+# ---- 拟合时刻的边界 ----
+
+
+def amended(root, out, at, **edit):
+    """纽约一个已正常结算的站日，at 时收到一份更正。给出 tickers 时只改这些市场。"""
+    event, only = sources.event_ticker("SYNHIGHNY", GROWN), edit.pop("only", None)
+    rows = [r for s in synthetic.PLACES for r in synthetic._catalog(s)]
+    final = next(json.loads(r["raw"])["markets"] for _, r in rows if r.get("path") == "/markets" and event in r["raw"] and '"finalized"' in r["raw"])
+    page = [{**m, "updated_time": synthetic._iso(at), **edit} for i, m in enumerate(final) if only is None or i == only]
+    synthetic._write(out, "catalog", [*rows, (at, synthetic._page("/markets", {"markets": page, "cursor": ""}, series_ticker="SYNHIGHNY"))])
+    return rebuild_with(root / "weather", out)
+
+
+def rebuild_with(weather, catalog, **changes):
+    s = config.parse({**synthetic.config(), **changes})
+    return dataset.build(s, sources.load(weather, [catalog], s, synthetic.approvals()))
+
+
+def one_fit(tables, day, station="KNYC"):
+    """某站日首个决策时的那次拟合：取舍统计、训练摘要与全部预测。证据编号含文件摘要，文件多一行就变，不比。"""
+    fit = next(r for r in tables["coverage"]["training"] if (r["station"], r["layer"], r["day"]) == (station, "forward", str(day)))
+    return fit, [{k: v for k, v in r.items() if k not in ("evidence", "request_sha256")} for r in tables["predictions"] if r["sample_id"].startswith(f"synthetic/{station}/{day}/") and r["sample_id"].endswith("/forward")]
+
+
+@pytest.mark.parametrize("edit", [{"only": 0, "expiration_value": "-40"}, {}], ids=["conflicting", "consistent"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_an_amendment_counts_only_when_received_before_the_fit(root, built, tmp_path, edit, offset):
+    """拟合前 1 纳秒收到的更正生效；恰在拟合时刻或之后收到的不改变本轮，下一轮才生效。"""
+    day, event = date(2030, 3, 5), sources.event_ticker("SYNHIGHNY", GROWN)
+    fit = climate_day(STATIONS["KNYC"], day)[0] - 6 * H
+    if not edit:  # 换成同一分桶内的另一个度数，各桶结果不变
+        won = next(b for b in synthetic.markets("KNYC", GROWN, 0) if b["ticker"] == next(m["ticker"] for m in label(built, GROWN)["markets"] if m["result"] == "yes"))
+        edit = {"expiration_value": str(next(v for v in (synthetic.final_f("KNYC", GROWN) + 1, synthetic.final_f("KNYC", GROWN) - 1) if won.get("floor_strike", -999) <= v <= won.get("cap_strike", 999)))}
+    made, conflict = amended(root, tmp_path / "catalog", fit + offset, **edit), "only" in edit
+    assert (one_fit(made, day) == one_fit(built, day)) == (offset >= 0)
+    after = one_fit(made, date(2030, 3, 6))
+    assert after != one_fit(built, date(2030, 3, 6))
+    left_out = [{"group_id": f"KNYC/{GROWN}", "reason": "final_value_differs"}] if conflict else []
+    assert after[0]["contradictory"] == left_out and one_fit(made, day)[0]["contradictory"] == (left_out if offset < 0 else [])
+    assert event in json.dumps(made["labels"]) and one_fit(made, day, "KMDW") == one_fit(built, day, "KMDW")
+
+
+def weather(root, out, keep=lambda at, r: True, extra=()):
+    synthetic._write(out, "weather", [x for x in (*synthetic._batches(), *(r for s in synthetic.PLACES for r in (*synthetic._observations(s), *synthetic._climate(s)))) if keep(*x)] + list(extra))
+    return rebuild_with(out, root / "catalog")
+
+
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_a_revised_reading_counts_only_when_received_before_the_fit(root, built, tmp_path, offset):
+    day = date(2030, 3, 5)
+    at, c = synthetic.readings("KNYC", GROWN)[15]
+    made = weather(root, tmp_path / "weather", extra=[(climate_day(STATIONS["KNYC"], day)[0] - 6 * H + offset, synthetic._reading("KNYC", at, f"{float(c) + 4:.1f}"))])
+    assert [scores(x, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"] for x in (made, built)].count(scores(built, "KNYC")[f"synthetic/KNYC/{day}/+18h/forward", "empirical"]) == (2 if offset == 0 else 1)
+
+
+def test_candidates_labels_and_learned_days_are_counted_apart(root, built, tmp_path):
+    """有标签而全天缺特征的站日，以及候选窗口里超出模型窗口的站日，都不算学到。"""
+    start, _ = climate_day(STATIONS["KNYC"], GROWN)
+    gone = lambda at, r: not (r["kind"] in ("batch_plan", "external_object") and start - 44 * H <= at <= start + 19 * H)  # noqa: E731
+    made = weather(root, tmp_path / "weather", keep=gone)
+    blank = [d for d in (date(2030, 3, 1), GROWN) if all(r["missing"] for r in made["features"] if r["sample_id"].startswith(f"synthetic/KNYC/{d}/"))]
+    assert blank == [date(2030, 3, 1), GROWN]  # 前一天也靠这些批次
+    day = date(2030, 3, 7)
+    now, before = one_fit(made, day)[0], one_fit(built, day)[0]
+    assert now["labelled_days"] == before["labelled_days"] == 10 and before["learned_days"] == {"simple": 0, "empirical": 10, "rolling": 10, "nowcast": 10}
+    assert now["learned_days"] == {"simple": 0, "empirical": 8, "rolling": 8, "nowcast": 8}
+    for r in one_fit(built, day)[1]:
+        assert (r["used_days"] == 0 and r["used_errors"] == 0) if r["model"] == "simple" else (r["status"] != "predicted" or 0 < r["used_errors"] <= r["used_days"] <= 10)
+    short = rebuild_with(root / "weather", root / "catalog", params={**synthetic.config()["params"], "window_days": "6"})
+    fit = one_fit(short, day)[0]
+    assert (fit["candidate_days"], fit["labelled_days"], fit["unlabelled_days"], fit["learned_days"]["empirical"]) == (9, 8, 1, 5)
 
 
 # ---- 命令 ----

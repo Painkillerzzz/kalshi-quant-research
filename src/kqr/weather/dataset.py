@@ -141,17 +141,30 @@ def _predict(s: Study, src: Sources, samples: list[Sample]) -> tuple[dict[str, l
         if layer == EXPLORATORY:  # 同一决策两层都有时，取本层那份
             past = list({(x.day, x.hour): x for x in sorted(past, key=lambda x: x.layer == layer)}.values())
         examples, judged = _teach(s, src, past, fit)
-        inside = {d for (c, k, d), xs in days.items() if c == code and k == FORWARD and d < day and any(_in_window(s, x, fit) for x in xs)}
-        fits.append({"station": code, "layer": layer, "day": day.isoformat(), "fit_ns": fit, "days": len(inside), "samples": len(examples), **{k: sum(v == k for v in judged.values()) for k in ("used", "partly_used", "unlabelled")},
-                     "contradictory": [{"group_id": adapter.group_id(STATIONS[code], d), "reason": v} for d, v in judged.items() if v not in ("used", "partly_used", "unlabelled")], "without_contract": len(inside - judged.keys())})  # fmt: skip
         product = s.product(rows[0].place).key
         models = {k: adapter.Trainer(STATIONS[code], regime, product).fit([] if k == core.SIMPLE else examples, fit_time_ns=fit, params={"kind": k, **s.params}, seed=0) for k in s.models}
+        fits.append(_fit_row(s, rows[0], fit, {d for (c, k, d), xs in days.items() if c == code and k == FORWARD and d < day and any(_in_window(s, x, fit) for x in xs)}, examples, judged, models))
         for x in rows:
             out[x.sample_id] = [_row(s, x, kind, m) for kind, m in models.items()]
     return out, fits
 
 
+LABELLED, PARTLY, UNLABELLED = "labelled", "partly_labelled", "unlabelled"
+
+
+def _fit_row(s: Study, like: Sample, fit: int, candidates: set[date], examples: list[api.TrainingExample], judged: dict[date, str], models: dict[str, adapter.Model]) -> dict:
+    """一次拟合的三层口径：候选站日、其中能配上标签的、各模型实际学到的。有标签而各次决策都缺特征的站日，只算前两层。"""
+    n = Counter(judged.values())
+    return {
+        "station": like.place.station, "layer": like.layer, "day": like.day.isoformat(), "fit_ns": fit, "candidate_days": len(candidates), "labelled_days": n[LABELLED], "partly_labelled_days": n[PARTLY],
+        "unlabelled_days": n[UNLABELLED], "days_without_contract": len(candidates - judged.keys()), "labelled_samples": len(examples),
+        "contradictory": [{"group_id": adapter.group_id(like.station, d), "reason": v} for d, v in judged.items() if v not in (LABELLED, PARTLY, UNLABELLED)],
+        "learned_days": {k: m.learned_days(like.day) for k, m in models.items()},
+    }  # fmt: skip
+
+
 def _in_window(s: Study, x: Sample, fit: int) -> bool:
+    """候选比模型的窗口多取两天，免得首尾的决策因时刻不同被漏掉；模型自己再按站日之差收紧。"""
     return fit - x.decision_ns <= (int(s.params["window_days"]) + 2) * 24 * H
 
 
@@ -160,7 +173,9 @@ def _examples(s: Study, src: Sources, past: list[Sample], fit: int) -> list[api.
 
 
 def _teach(s: Study, src: Sources, past: list[Sample], fit: int) -> tuple[list[api.TrainingExample], dict[date, str]]:
-    """拟合时刻之前已公布结果的样本，连同那时可知的数值目标；以及各站日是否用上、为何没用上。
+    """拟合时刻之前已公布结果的样本，连同那时可知的数值目标；以及各候选站日能否配上标签。
+
+    选取结算与读数的版本之前就截止：恰在拟合时刻收到的更正不算已知，既不替换原有标签，也不参与矛盾判定。
 
     同一站日的各次决策可能看到不同的市场或定义版本，标签因此按各自请求的合约逐一判定，不互相套用。
     只看到部分市场的样本，这些市场都已有结果即可学习；各市场的结算互相矛盾时，整个站日都不用。
@@ -169,14 +184,14 @@ def _teach(s: Study, src: Sources, past: list[Sample], fit: int) -> tuple[list[a
     for x in past:
         if _in_window(s, x, fit):
             days.setdefault(x.day, []).append(x)
-    out, judged = [], {}
+    out, judged, before = [], {}, fit - 1
     for day, rows in days.items():
-        if why := _contradiction(s, src, rows, fit):
+        if why := _contradiction(s, src, rows, before):
             judged[day] = why
             continue
-        found = {e: y for e, y in _settled(s, src, rows, fit).items() if y.day.known_at_ns < fit}
-        seen, taught = _readings(s, src, rows[0].station, day, fit), sum(x.event in found for x in rows)
-        judged[day] = "used" if taught == len(rows) else "partly_used" if taught else "unlabelled"
+        found = {e: y for e, y in _settled(s, src, rows, before).items() if y.day.known_at_ns < fit}
+        seen, taught = _readings(s, src, rows[0].station, day, before), sum(x.event in found for x in rows)
+        judged[day] = LABELLED if taught == len(rows) else PARTLY if taught else UNLABELLED
         for x in rows:
             if y := found.get(x.event):
                 goals = () if isinstance(x.f, core.Absent) else adapter.targets(x.station, x.f, seen, y.day)
@@ -212,7 +227,7 @@ def _readings(s: Study, src: Sources, station: Station, day: date, at: int) -> l
 def _row(s: Study, x: Sample, kind: str, m: adapter.Model) -> dict:
     """一个样本的一种模型。没有可用合约时，只有不需历史的对照能给出逐度分布，不映射到任何分桶。"""
     row = {
-        "sample_id": x.sample_id, "model": kind, "status": "abstained", "reason": None, "fit_ns": m.card.fit_time_ns, "training_samples": m.card.training_samples, "training_sha256": m.card.training_digest,
+        "sample_id": x.sample_id, "model": kind, "status": "abstained", "reason": None, "fit_ns": m.card.fit_time_ns, "training_samples": m.card.training_samples, "training_sha256": m.card.training_digest, "used_errors": None, "used_days": None,
         "params_sha256": m.card.params_digest, "exploratory": x.layer == EXPLORATORY, "request_sha256": None, "buckets": [], "p_between_buckets": None, "p_abnormal": None, "p_total": None,
         "degrees_f": [], "interval_level": None, "flags": [], "evidence": [],
     }  # fmt: skip
@@ -235,8 +250,9 @@ def _row(s: Study, x: Sample, kind: str, m: adapter.Model) -> dict:
     for b in sorted((bucket(t.ticker, t.strike_type, t.floor_strike_raw, t.cap_strike_raw) for t in x.request.markets), key=lambda b: (b.lo is not None, b.lo)):
         low, high = a.intervals[b.ticker]
         buckets.append({"ticker": b.ticker, "low_f": b.lo, "high_f": b.hi, "p": p[b.ticker], "p_lower": low, "p_upper": high})
+    errors, past = m.used(x.request)
     return {
-        **row, "status": "predicted", "exploratory": a.exploratory, "request_sha256": a.request_digest, "buckets": buckets, "p_between_buckets": p["between_buckets"], "p_abnormal": p["abnormal"],
+        **row, "status": "predicted", "used_errors": errors, "used_days": past, "exploratory": a.exploratory, "request_sha256": a.request_digest, "buckets": buckets, "p_between_buckets": p["between_buckets"], "p_abnormal": p["abnormal"],
         "p_total": total, "degrees_f": [list(d) for d in m.degrees(x.request)], "interval_level": a.interval_level, "flags": list(a.quality_flags), "evidence": list(a.evidence_ids),
     }  # fmt: skip
 

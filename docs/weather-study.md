@@ -48,7 +48,11 @@ python -m kqr.weather trace --dataset /tmp/dataset --sample synthetic/KNYC/2030-
 
 ## 模型
 
-`empirical`、`rolling`、`nowcast` 沿用原有实现，在每个站日的首个决策时刻拟合，只用那一刻之前已公布的标签。同一站日的各次决策可能看到不同的市场，标签按各自请求的合约逐一判定：当时所见的市场都已有结果即可学习，其余市场不必等齐。各市场的结算互相矛盾时整个站日不用于训练，仍留在全集，原因、牵涉的决策数与逐市场证据列在 `coverage.json` 的 `gaps.training`，标签行的 `training_excluded` 也写明，与没有标签的 `missing` 分开。`training` 逐次列出每次拟合之前应有多少站日，用上、部分用上、尚无标签、互相矛盾、没有合约的各多少。`simple` 是无需历史的对照：预报值加固定宽度的正态误差，与已观测最高取大者；宽度取参数 `prior_sd_f`，不是估计值，因此不给置信区间。
+`empirical`、`rolling`、`nowcast` 沿用原有实现，在每个站日的首个决策时刻拟合，只用那一刻之前已公布的标签。同一站日的各次决策可能看到不同的市场，标签按各自请求的合约逐一判定：当时所见的市场都已有结果即可学习，其余市场不必等齐。各市场的结算互相矛盾时整个站日不用于训练，仍留在全集，原因、牵涉的决策数与逐市场证据列在 `coverage.json` 的 `gaps.training`，标签行的 `training_excluded` 也写明，与没有标签的 `missing` 分开。取版本之前就按拟合时刻严格截止：恰在那一刻收到的更正不算已知，既不替换原有标签，也不参与矛盾判定。
+
+`coverage.json` 的 `training` 逐次拟合分三层列出：`candidate_days` 为候选站日，比 `window_days` 多取两天；其中 `labelled_days`、`partly_labelled_days` 能配上标签，其余为尚无标签、互相矛盾或没有合约；`learned_days` 为各模型在自己的窗口内实际留下训练事实的站日，有标签而全天缺特征的不算。每条预测另写实际用到的 `used_errors` 与 `used_days`，它们还经过时段与提前期的筛选。`simple` 不学习历史，都为 0。
+
+`simple` 是无需历史的对照：预报值加固定宽度的正态误差，与已观测最高取大者；宽度取参数 `prior_sd_f`，不是估计值，因此不给置信区间。
 
 ## V3 探索
 

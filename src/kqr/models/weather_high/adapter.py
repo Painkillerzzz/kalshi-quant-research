@@ -100,6 +100,15 @@ class Model:
         p, _ = self._run(req, partition(bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in req.markets))
         return p.pmf
 
+    def used(self, req: api.PredictionRequest) -> tuple[int, int]:
+        """这次预测实际用到的历史误差数与历史站日数。只用于 predict 已给出概率的请求。"""
+        p, _ = self._run(req, partition(bucket(m.ticker, m.strike_type, m.floor_strike_raw, m.cap_strike_raw) for m in req.markets))
+        return p.n_samples, p.n_outcomes
+
+    def learned_days(self, day: date) -> int:
+        """预测该日时，窗口内有多少站日留下了可用的训练事实。某次预测还会按时段与提前期再筛。"""
+        return len({x.day for x in (*self._samples, *self._outcomes) if 0 < (day - x.day).days <= self._params.window_days})
+
     def _run(self, req: api.PredictionRequest, table: tuple) -> tuple[core.Prediction | core.Absent, core.Features]:
         f = _features(self._station, self._regime, self._product, req)
         return core.predict(self._kind, self._params, f, table, self._samples, self._outcomes, self.card.fit_time_ns), f
