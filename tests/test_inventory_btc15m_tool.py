@@ -50,7 +50,7 @@ class World:
         self.pages = [(OPEN + 1, "/markets", row()), (CLOSE + 60, "/markets", settled_row())]
         self.seconds = {s: 0.3 for s in range(OPEN - 700, CLOSE + 1)}  # 源时刻 → 晚到几秒
         self.wrong = {}  # 源时刻 → 另一份不同的数值
-        self.book_gap, self.book_late = (), ()
+        self.book_gap, self.book_late, self.one_sided = (), (), ()
         self.levels = {"yes": [["0.4000", "10.00"]], "no": [["0.5000", "5.00"]]}
         self.hours = (CLOSE - 7200, CLOSE - 3600, CLOSE)
 
@@ -69,6 +69,9 @@ class World:
         t = Books().open(OPEN, markets=(MARKET,))
         t.snap(OPEN + 1, 1, MARKET, levels=self.levels)
         for n, at in enumerate((x for x in range(OPEN + 2, CLOSE) if x not in self.book_gap), 2):
+            if at in self.one_sided:
+                t.delta(at, n, MARKET, side="no", price="0.5000", d="-5.00" if at == self.one_sided[0] else "5.00")
+                continue
             t.delta(at, n, MARKET, **({"ts_ms": (at - 20) * 1000} if at in self.book_late else {}))
         write_books(t.rows, self.root / "books")
         return self.root / "books"
@@ -91,7 +94,7 @@ class World:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(tool, "SERIES", "SYNBTC")
-    monkeypatch.setattr(tool, "APPROVALS", (approve(template(row(), series_body("SYNBTC", "Synthetic Index")["series"]).fingerprint, AVERAGE, status="proposed"),))
+    monkeypatch.setattr(tool, "APPROVALS", (approve(template(row(), series_body("SYNBTC", "Synthetic Index")["series"]).fingerprint, AVERAGE),))
     return World(tmp_path)
 
 
@@ -131,13 +134,27 @@ def test_a_complete_contract_is_usable_at_every_point_and_unlisted_quarters_stay
     assert c["label"] == {"state": "usable", "tier": "V1"} and c["settlement_window"]["live"] == {"missing": 0, "after_close": 0, "conflict": 0, "max_delay_ms": 300}
     assert c["settlement_window"]["history_missing"] == 0
     assert c["points"][0]["index"] == {"due": 600, "visible": 599, "late": 1, "never": 0, "conflict": 0, "age_s": 1}
-    assert c["points"][1]["book"] == {"steps": 60, "certified": 60} and c["points"][1]["trades"] == "not_checked"
+    assert c["points"][1]["book"] == {"steps": 60, "certified": 60, "causes": {}} and c["points"][1]["trades"] == "not_checked"
     assert slot(detail, CLOSE + 900)["points"][0]["missing"] == ["contract:unobserved_listing"]
 
 
-def test_the_unapproved_rule_mapping_is_reported_once_and_not_as_missing_data(take):
-    summary, _ = take()
-    assert summary["rule_mapping"] == {"proposed": 1} and summary["samples"]["comparable"] == 7
+def test_an_unapproved_rule_mapping_leaves_nothing_comparable(world, take, monkeypatch):
+    """其余材料完整，只差批准。假设批准的统计另列，不进正式计数。"""
+    monkeypatch.setattr(tool, "APPROVALS", tuple(replace(a, status="proposed") for a in tool.APPROVALS))
+    world.pages.insert(0, (OPEN + 1, "/markets", row(floor_strike=None, strike_type=None, updated_time=iso(OPEN - 5))))
+    world.pages[1] = (OPEN + 400, "/markets", row(updated_time=iso(OPEN + 399)))
+    summary, detail = take()
+    assert missing(detail) == {n: ["contract:needs_mapping"] for n in LEFT}
+    assert summary["rule_mapping"] == {"proposed": 1} and summary["samples"] == {"planned": 21, "comparable": 0}
+    assert all(g["comparable"] == 0 for k in ("by_left", "by_close_hour") for g in summary[k].values())
+    assert {p["left_s"]: p["exploratory_if_mapped"]["missing"] for p in slot(detail)["points"]} == {n: ["contract:strike_pending"] if n >= 600 else [] for n in LEFT}
+    assert summary["exploratory_if_mapped"] == {"comparable": 5, "first_missing": {"contract:strike_pending": 2, "contract:unobserved_listing": 14}}
+
+
+def test_an_approved_mapping_has_no_exploratory_part(take):
+    summary, detail = take()
+    assert summary["rule_mapping"] == {"mapped": 1} and summary["samples"]["comparable"] == 7
+    assert summary["exploratory_if_mapped"] is None and "exploratory_if_mapped" not in slot(detail)["points"][0]
 
 
 def test_rules_changed_since_the_review_are_missing(take, monkeypatch):
@@ -190,7 +207,8 @@ def test_the_same_number_written_differently_is_not_a_conflict(world, take):
 def test_a_book_gap_is_missing_until_the_next_snapshot(world, take):
     world.book_gap = range(CLOSE - 340, CLOSE - 100)  # 序号照常连续，只是很久没有帧
     got = missing(take()[1])
-    assert got[300] == ["book:stale"] and got[600] == [] and got[60] == []
+    assert got[300] == ["book:stale"] and got[600] == [] and got[30] == []
+    assert got[60] == ["book:stale"]  # 决策时已恢复，回看的前半段仍断着
 
 
 def test_a_book_that_reached_us_late_is_visible_but_not_certified(world, take):
@@ -199,6 +217,20 @@ def test_a_book_that_reached_us_late_is_visible_but_not_certified(world, take):
     _, detail = take()
     assert missing(detail)[300] == ["book:uncertified_received_late"] and missing(detail)[120] == []
     assert slot(detail)["points"][2]["book"]["certified"] < 60
+
+
+@pytest.mark.parametrize("change, reason, sound", [
+    (lambda w: setattr(w, "book_gap", range(CLOSE - 390, CLOSE - 329)), "stale", 30),  # 最后证明在 −391 秒，−359 至 −330 超过 30 秒
+    (lambda w: setattr(w, "book_late", range(CLOSE - 340, CLOSE - 329)), "uncertified_received_late", 31),  # 失效段 [−360, −330)
+    (lambda w: setattr(w, "one_sided", (CLOSE - 340, CLOSE - 329)), "one_sided", 60),
+])  # fmt: skip
+def test_a_look_back_that_failed_early_blocks_the_point_even_if_the_last_second_recovered(world, take, change, reason, sound):
+    change(world)
+    summary, detail = take()
+    p = slot(detail)["points"][2]
+    assert p["left_s"] == 300 and p["missing"] == [f"book:{reason}"] and p["book"]["certified"] == sound
+    assert sum(p["book"]["causes"].values()) == p["book"]["causes"][reason] > 0 and summary["by_left"]["300"]["comparable"] == 0
+    assert missing(detail)[120] == [] and missing(detail)[600] == []
 
 
 def test_a_contract_that_moved_to_another_quarter_belongs_to_neither(world, take):

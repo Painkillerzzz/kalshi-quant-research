@@ -11,10 +11,11 @@
 逐份明细写入 --out，须在仓库与各输入目录之外；标准输出只有汇总。
 
 comparable 指三个模型可以同样本比较，须同时满足（原因前缀即所属来源，各来源给出最先遇到的一条）：
-- contract：决策时已能看到完整的合约定义与目标价。规则映射是否已经批准单列在 rule_mapping，这里假设登记中的都会批准；规则或条款变了而登记里没有的，仍为 needs_mapping。
-- book：30 秒内证明过连续、事后认证通过、买卖两侧都有报价。
+- contract：决策时已能看到完整的合约定义与目标价，且规则映射已获批准。登记仍为 proposed，或规则、条款变了而登记里没有的，都是 needs_mapping。
+- book：回看 60 秒的每一秒，都在 30 秒内证明过连续、事后认证通过、买卖两侧都有报价。决策那一秒不合格就写它的原因，否则写最早不合格的一秒的；各原因的秒数在 causes。
 - index：最新可见的整秒不早于 5 秒前；回看 600 秒内没有同一秒两个数值；60 秒与 600 秒波动窗口各有九成收益可算；已进入结算窗口的秒，在最新可见的一秒之前一个不缺。
 - label：收盘后可查到官方终态与结算时刻。未结算写 not_settled，不当作 NO。tier 为 V3 的只在历史接口见到，没有当时的收到时刻。
+登记中有 proposed 时，另给 exploratory_if_mapped：假设它们都获批准，还缺什么。只供提前发现问题，不进 comparable，也不能用来挑选正式样本。
 逐笔成交不是必需，其覆盖证明目前没有，一律写 not_checked。
 settlement_window 为收盘前 60 个整秒 [收盘−60 秒, 收盘)：live 是实时录制缺的、收盘后才到的与互相矛盾的秒数，history_missing 是回补缺的秒数，该小时没有回补过则为空。回补没有当时的收到时刻，不算决策时可见。
 
@@ -211,14 +212,18 @@ def contract_at(table: ContractTable, environment: str, ticker: str, t: int, clo
 
 
 def book_at(store: BookStore, environment: str, ticker: str, t: int) -> tuple[dict, str | None]:
-    def ask(at: int):
-        """(答案, 不可用的原因)。认证看在龄期上限下实际读到的那一路。"""
+    def doubt(at: int) -> str | None:
+        """这一秒不可用的原因。认证看在龄期上限下实际读到的那一路。"""
         a = store.as_of((environment, "book", ticker), at * NS, max_age_ns=BOOK_AGE * NS)
-        return a, a.detail or a.reason if not a.ok else (doubt := store.lane_doubt(ticker, a.value.lane, at * NS)) and f"uncertified_{doubt.removeprefix('invalid_book:')}"
+        if not a.ok:
+            return a.detail or a.reason
+        if why := store.lane_doubt(ticker, a.value.lane, at * NS):
+            return f"uncertified_{why.removeprefix('invalid_book:')}"
+        return None if a.value.bids and a.value.asks else "one_sided"
 
-    steps = [ask(at) for at in range(t - BOOK_BACK + 1, t + 1)]
-    a, why = steps[-1]
-    return {"steps": BOOK_BACK, "certified": sum(c is None for _, c in steps)}, why or (None if a.value.bids and a.value.asks else "one_sided")
+    steps = [doubt(at) for at in range(t - BOOK_BACK + 1, t + 1)]
+    causes = Counter(filter(None, steps))
+    return {"steps": BOOK_BACK, "certified": BOOK_BACK - causes.total() + causes["one_sided"], "causes": dict(causes)}, steps[-1] or next(filter(None, steps), None)
 
 
 def touched(notes, source: str, since: int, until: int) -> set[str]:
@@ -239,7 +244,8 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
         raise ValueError("输入里没有记录")
     (environment,) = seen
     mapping = [a for a in APPROVALS if (a.environment, a.series_ticker) == (environment, SERIES)]
-    contracts = ContractTable(kept, [replace(a, status="mapped") if a.status == "proposed" else a for a in mapping])
+    contracts = ContractTable(kept, mapping)
+    supposed = ContractTable(kept, [replace(a, status="mapped") if a.status == "proposed" else a for a in mapping]) if any(a.status == "proposed" for a in mapping) else None
     results = SettlementTable(kept)
     listed, skipped = listings(kept)
     hours = backfilled(history) if past else None
@@ -275,7 +281,10 @@ def inventory(records: list[Path], books: Path | None, live: Path | None, histor
                     flags += [f"{source}:receive_time_upper_bound"] * ("upper_bound" in effects)
             else:
                 why = {"contract": "ambiguous_listing" if names else "unobserved_listing"}
-            points.append({**p, "missing": [f"{k}:{why[k]}" for k in KINDS if why.get(k)], "flags": flags})
+            listing = lambda reasons: [f"{k}:{reasons[k]}" for k in KINDS if reasons.get(k)]  # noqa: E731
+            points.append({**p, "missing": listing(why), "flags": flags})
+            if supposed:
+                points[-1]["exploratory_if_mapped"] = {"missing": listing({**why, "contract": contract_at(supposed, environment, ticker, t, close)} if ticker else why)}
         slots.append({
             "close": iso(close), "state": state, "tickers": names, "in_maintenance": close in quiet, "label": {"state": said, "tier": tier},
             "settlement_window": {"live": index and index.window(close), "history_missing": sum(s not in hours[s // HOUR * HOUR] for s in due) if whole else None}, "points": points,
@@ -299,12 +308,15 @@ def summarised(slots: list[dict]) -> dict:
             g["missing"].update(p["missing"])
         return out
 
+    first = lambda lists: dict(Counter(x[0] for x in lists if x))  # noqa: E731
+    supposed = [p["exploratory_if_mapped"]["missing"] for _, p in points if "exploratory_if_mapped" in p]
     states = Counter(s["state"] for s in slots)
     return {
         "slots": {"planned": len(slots), **{k: states[k] for k in ("listed", "unobserved", "ambiguous")}, "in_maintenance": sum(s["in_maintenance"] for s in slots)},
         "labels": dict(Counter(s["label"]["state"] for s in slots if s["label"]["state"])),
         "samples": {"planned": len(points), "comparable": sum(not p["missing"] for _, p in points)},
-        "first_missing": dict(Counter(p["missing"][0] for _, p in points if p["missing"])),  # 每个样本只计一次，与 comparable 合计等于分母
+        "first_missing": first(p["missing"] for _, p in points),  # 每个样本只计一次，与 comparable 合计等于分母
+        "exploratory_if_mapped": {"comparable": sum(not x for x in supposed), "first_missing": first(supposed)} if supposed else None,
         "flags": dict(Counter(f for _, p in points for f in p["flags"])),
         "by_left": group(lambda s, p: str(p["left_s"])),
         "by_close_hour": group(lambda s, p: s["close"][:13]),
