@@ -326,7 +326,7 @@ def test_training_slice_that_differs_from_the_frozen_request_is_refused(case):
     k = next(k for k, f in enumerate(e.request.features) if f.value is not None)
     features = list(e.request.features)
     features[k] = replace(features[k], value=12_345.0)
-    with pytest.raises(ValueError, match="训练样本.*请求"):
+    with pytest.raises(ValueError, match="样本.*请求"):
         launcher(w)(replace(job, training=job.training | {i: replace(e, request=replace(e.request, features=tuple(features)))}))
 
 
@@ -616,3 +616,70 @@ def test_label_store_version_is_recorded(case):
         assert run.artifacts["model"][0].intake["labels_version"] == name
         versions.add(run.artifacts["model"][0].version)
     assert len(versions) == 2
+
+
+# ---- 推理之前核对整批待答输入，模型登记不因没有待答样本而放松 ----
+
+
+def counting(calls):
+    def fit(r):
+        a, run = table(r)
+        return a, lambda s: calls.append(len(s)) or run(s)
+
+    return fit
+
+
+@pytest.mark.parametrize("kind", ["scalar", "sequence", "required"])
+def test_a_question_asking_for_fewer_inputs_is_refused_before_any_prediction(case, kind):
+    w, job = first(case)
+    i, features, calls = max(job.questions), w.access.features, []
+    s = w.access.get(i)
+    scalars, series = [f.name for f in features.features], [q.name for q in features.sequences]
+    gone = series[0] if kind == "sequence" else scalars[-1]
+    run = Launcher(w.access, w.universe, w.states, w.outcomes, {"one": counting(calls), "two": counting(calls)}, LABELS, required=(gone,) if kind == "required" else ())
+    run(job)
+    other = replace(job, seed=2)
+    run(other)
+    kept, done = run.results(other).rows, len(calls)
+    fewer = s.request(w.universe[i], features, [n for n in (*scalars, *series) if n != gone])
+    with pytest.raises(ValueError, match="请求"):
+        run(replace(job, questions=job.questions | {i: fewer}))
+    assert len(calls) == done and run.results(other).rows == kept
+    with pytest.raises(KeyError):
+        run.results(job)
+
+
+@pytest.mark.parametrize("field", ["snapshot_id", "feature_version"])
+@pytest.mark.parametrize("part", ["training", "questions"])
+def test_one_slice_from_another_snapshot_or_version_is_refused_before_any_prediction(case, field, part):
+    w, job = first(case)
+    i, calls = max(getattr(job, part)), []
+    revised = lambda rows: [replace(s, **{field: "revised"}) if s.sample.sample_id == i else s for s in rows]  # noqa: E731
+    run = Launcher(Reader(w, revised), w.universe, w.states, w.outcomes, {"model": counting(calls)}, LABELS)
+    with pytest.raises(ValueError, match="快照或特征版本"):
+        run(job)
+    assert not calls
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_wrongly_registered_models_are_refused_with_or_without_questions(case, empty):
+    w, job = first(case)
+    change = {}
+
+    def fit(r):
+        a, run = table(r)
+        if "feature_version" in change:  # 预处理器也写成同一个错误版本
+            return replace(a, **change, preps={k: {**p, **change} for k, p in a.preps.items()}), run
+        return replace(a, **change), run
+
+    run = launcher(w, good=table, model=fit)
+    run(job)
+    kept, asked = run.results(job).rows, replace(job, seed=2, questions={} if empty else job.questions)
+    for wrong, message in (({"feature_version": "old"}, "特征版本"), ({"output": "daily_high"}, "预测对象"), ({"ready_at_ns": 2**62}, "就绪时刻")):
+        change.clear()
+        change.update(wrong)
+        with pytest.raises(ValueError, match=message):
+            run(asked)
+        with pytest.raises(KeyError):
+            run.results(asked)
+    assert run.results(job).rows == kept

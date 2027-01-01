@@ -18,7 +18,7 @@ from kqr.learn.linear import SoftmaxLinear
 from kqr.learn.predictions import Outcomes, Predictor, abstain, check, prediction
 from kqr.learn.tabular import TabularPrep
 from kqr.learn.training import Scope, Split, Tally, Targets, counted, for_training, roster
-from kqr.models.interface import Abstention, Label, Prediction, TrainingExample
+from kqr.models.interface import Abstention, Label, Prediction, PredictionRequest, TrainingExample
 from kqr.research.devset import Job
 
 Run = Callable[[Sequence[Slice]], np.ndarray]  # 切片 → [样本, 状态] 的概率
@@ -149,6 +149,8 @@ class Launcher:
         r = Round(scope, self.access.features, samples, targets, self.states, self.access.snapshot_id, fixed(job.params), job.seed, Tally({}))
         fitted = {name: self._fit(name, fit, r, intake) for name, fit in self.fits.items()}  # 全部训练完才读取待答样本
         asked = self._read(job.questions, job.groups)
+        for s in asked:  # 任何模型作答之前先核对整批，模型读的是整份切片，请求就须列全
+            self._same(s, job.questions[s.sample.sample_id])
         requests, rows = [job.questions[s.sample.sample_id] for s in asked], [self.universe[s.sample.sample_id] for s in asked]
         split = Split(scope, frozenset(job.questions), {i: job.groups[i] for i in (*job.training, *job.questions)})
         out, rows_of = {}, {}
@@ -205,9 +207,19 @@ class Launcher:
             raise ValueError(f"读到 {len(extra)} 个没有要求的样本，例如 {min(extra)}")
         if missing := wanted.keys() - found.keys():
             raise ValueError(f"开发集中有 {len(missing)} 个样本在特征数据里读不到，例如 {min(missing)}")
+        source = self.access.snapshot_id, self.access.features.feature_version
+        if stale := [i for i in wanted if (found[i].snapshot_id, found[i].feature_version) != source]:
+            raise ValueError(f"{len(stale)} 个样本的快照或特征版本与数据集声明的不符，例如 {min(stale)}")
         if moved := [i for i in wanted if found[i].group_id != groups[i]]:
             raise ValueError(f"{len(moved)} 个样本的分组与开发集冻结的不符，例如 {min(moved)}")
         return tuple(found[i] for i in wanted)
+
+    def _same(self, s: Slice, request: PredictionRequest) -> str:
+        """切片的全部特征与序列须恰为请求所列，返回请求摘要。只列一部分的请求不收，否则模型会用到没有列出的输入。"""
+        i = s.sample.sample_id
+        if s.request(self.universe[i], self.access.features).digest() != (asked := request.digest()):
+            raise ValueError(f"样本 {i} 的完整输入与开发集冻结的请求不符。请求须列出全部特征与序列，要比较不同特征子集请各建特征清单")
+        return asked
 
     def _evidence(self, samples: Sequence[Slice], training: Mapping[str, TrainingExample], scope: Scope) -> dict:
         """拟合时可见的输入与标签。同一样本键的标签或特征修订后摘要即不同，与读取次序无关。"""
@@ -215,8 +227,7 @@ class Launcher:
         for s in samples:
             i = s.sample.sample_id
             e = training[i]
-            if s.request(self.universe[i], self.access.features).digest() != (asked := e.request.digest()):
-                raise ValueError(f"训练样本 {i} 的切片与开发集冻结的请求不符")
+            asked = self._same(s, e.request)
             if e.group_id != s.group_id:
                 raise ValueError(f"训练样本 {i} 的分组与开发集冻结的不符")
             known = e.known_at_ns(exploratory=s.exploratory)
@@ -233,6 +244,8 @@ class Launcher:
         made = a.fold, a.cutoff_ns, a.scope_sha256, a.training_digest, a.snapshot_id, a.states
         if made != (r.scope.fold, r.scope.cutoff_ns, r.scope.digest(), r.targets.digest, r.snapshot_id, r.states):
             raise ValueError(f"{name} 的模型不是由这一轮的训练名单、标签与快照得出的")
+        if a.feature_version != r.features.feature_version or a.output != "settlement" or a.ready_at_ns > time.time_ns():
+            raise ValueError(f"{name} 的模型登记的特征版本、预测对象或就绪时刻与本轮不符")
         if a.seed != r.seed:
             raise ValueError(f"{name} 的模型登记的种子是 {a.seed}，本次试验是 {r.seed}。派生的子种子写进 config，seed 须照本次试验登记")
         if not a.exploratory and any(s.exploratory for s in r.samples):
