@@ -137,12 +137,18 @@ class Sightings:
         if not isinstance(series, str) or not series:
             return
         entity, now, instance = (rec["environment"], series), rec["received_at_ns"], rec.get("recorder_instance_id")
-        mine = next((g for g in self._gaps.get(entity, []) if g["instance"] == instance and g["closed"] is None), None)
-        if what == "discovery_skipped" and rec.get("state") == "started" and mine is None:
+        own = [g for g in self._gaps.get(entity, []) if g["instance"] == instance]
+        mine = own[-1] if own and own[-1]["closed"] is None else None  # 只认最近一段。录制器先结束一段才会再开始，更早没闭合的是缺了记录，不再补闭合
+        if what == "discovery_skipped" and rec.get("state") == "started":
             since = rec.get("since_ns")
             self._gaps.setdefault(entity, []).append({"since": since if type(since) is int and 0 <= since <= now else None, "at": now, "ref": rec["raw_ref"], "instance": instance, "checked": False, "closed": None, "replaced": None})
         elif what == "discovery_skipped" and rec.get("state") == "ended" and mine and mine["checked"]:
-            mine["closed"] = now  # 须先有一次对得上原页的完整查询，再有结束记录，缺一不可
+            mine["closed"] = now  # 须先有一次本段内发起、对得上原页的完整查询，紧接着结束记录，缺一不可
+            for g in own[:-1]:
+                if g["closed"] is None and g["replaced"] is None:
+                    g["replaced"] = now  # 本进程已重新走完目录：名单有了依据，更早那段仍没有闭合
+        if mine and what in ("discovery_failed", "discovery_checked"):
+            mine["checked"] = False  # 先前的成功不留给其后的失败
         if what == "discovery_failed" or what == "discovery_skipped" and rec.get("state") == "started":
             self._tried.setdefault(entity, now)
             self._fail(rec, entity, what)
@@ -155,7 +161,7 @@ class Sightings:
             if shape is None or rec.get("saved") is True and pages != len(seqs) or shape != rec.get("markets_sha256"):
                 return self._fail(rec, entity, "receipt_unmatched")
             if mine:
-                mine["checked"] = True
+                mine["checked"] = at >= mine["at"]
             self._whole(rec, entity, at, floor, pages, (*refs, rec["raw_ref"]), listed)
 
     def _whole(self, rec: dict, entity: tuple, at: int, floor: int | None, pages: int, refs: tuple, listed: frozenset) -> None:

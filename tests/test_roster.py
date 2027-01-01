@@ -568,6 +568,64 @@ def test_a_check_that_matches_no_page_does_not_help_to_close_a_gap():
     assert roster(t, 70).detail == "discovery_gap_open"
 
 
+def same_shape_but(t, at, fault):
+    """一次没能证明走完目录的查询：没有留痕、摘要不符，或早于本段开始就已发出。"""
+    if fault == "altered":
+        by(t, "p", receipt(t, at, row(1), kept=[], markets_sha256="0" * 64))
+    elif fault == "asked_earlier":
+        refs = listing(t, at, [row(1)])
+        by(t, "p", *refs, receipt(t, at, row(1), kept=refs, saved=True, requested_at_ns=T0 + 99 * S))
+
+
+@pytest.mark.parametrize("fault", ["missing", "altered", "asked_earlier"])
+def test_the_success_of_an_earlier_gap_never_closes_a_later_one(fault):
+    """第一段的结束记录缺失，第二段没有可核验的查询：两段都开着。第二段补齐完整证据后名单恢复，第一段仍留作历史缺口。"""
+    t = Tape()
+    checked(t, 0)
+    first = ListingGap(T0 + 4 * S, T0 + 5 * S, skip(t, 5, "started"))
+    checked(t, 60)
+    before = roster(t, 99)
+    second = ListingGap(T0 + 99 * S, T0 + 100 * S, skip(t, 100, "started"))
+    same_shape_but(t, 110, fault)
+    skip(t, 111, "ended")
+    after = roster(t, 120)
+    assert (before.complete, before.open_gaps) == (False, (first,))
+    assert (after.complete, after.detail, after.open_gaps) == (False, "discovery_gap_open", (first, second))
+    checked(t, 130)
+    assert not roster(t, 131).complete
+    skip(t, 132, "ended")
+    late = roster(t, 140)
+    assert late.complete and late.open_gaps == (first,)
+    assert roster(t, 99) == before and roster(t, 120) == after
+
+
+@pytest.mark.parametrize("fault", ["altered", "asked_earlier", "failed"])
+def test_an_end_must_follow_a_matching_check_of_the_same_gap(fault):
+    """同一段内先成功、后失败，再来的结束不能沿用先前的成功。"""
+    t = Tape()
+    checked(t, 0)
+    skip(t, 100, "started")
+    checked(t, 105)
+    if fault == "failed":
+        by(t, "p", receipt(t, 110, kept=[], event="discovery_failed", reason="x"))
+    else:
+        same_shape_but(t, 110, fault)
+    skip(t, 111, "ended")
+    assert [g.at_ns for g in roster(t, 115).open_gaps] == [T0 + 100 * S] and not roster(t, 115).complete
+
+
+def test_a_later_gap_of_one_recorder_does_not_settle_the_gap_of_another():
+    """另一进程的时段只由其后重新走完的目录补上依据，与谁的时段闭合无关。"""
+    t = Tape()
+    checked(t, 0)
+    other = skip(t, 5, "started", "q")
+    skip(t, 10, "started")
+    checked(t, 20)
+    skip(t, 21, "ended")
+    r = roster(t, 30)
+    assert r.complete and [g.evidence_id for g in r.open_gaps] == [other]
+
+
 @pytest.mark.parametrize("end", [False, True])
 def test_after_a_restart_the_list_recovers_but_the_gap_stays_open(end):
     """重启后的进程没有旧进程的状态：它写的结束不闭合旧时段。它重新走完目录后，名单有了依据，旧时段仍无覆盖。"""

@@ -165,7 +165,7 @@ class CatalogRoster:
     unresolved: tuple[str, ...]  # 该次目录没有列出，又不能证明已收盘：只有帧提到、收盘读不出、有争议或归属不可证
     last_failure: ListingFailure | None  # 该次目录起点之后最近一次失败。不影响该次目录，也不刷新其龄期
     evidence_ids: tuple[str, ...]  # 该次目录的各页。没有变化而未另存时，为所沿用的各页与该次留痕，份数与 pages 无关
-    open_gaps: tuple[ListingGap, ...] = ()  # 到此刻没有闭合的跳过时段。另一进程重新走完目录后名单可以恢复完整，但这段时间仍不得当作有覆盖
+    open_gaps: tuple[ListingGap, ...] = ()  # 到此刻没有闭合的跳过时段。其后重新走完目录，名单可以恢复完整，但这段时间仍不得当作有覆盖
 
 
 @dataclass(frozen=True)
