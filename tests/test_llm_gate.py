@@ -10,7 +10,7 @@ import pytest
 
 from kqr.core.visibility import Fact, FactTable
 from kqr.llm.adapters import ADAPTERS
-from kqr.llm.budget import Budget, Caps, Counts, Price
+from kqr.llm.budget import Budget, Caps, Counts, Price, cost_of
 from kqr.llm.client import AdapterGenerator, finish
 from kqr.llm.gate import Gate
 from kqr.llm.policy import Egress, Policy, Scope
@@ -98,6 +98,16 @@ class Bench:
 
     def told(self, turn=1):
         return [json.loads(p.content) for p in self.seen[turn].messages[-1].parts]
+
+
+def seal(result, lines, price=None, keep=True):
+    result = replace(result, cost_microusd=cost_of(result, price))
+    Recorder(lines.append, lambda sources: keep).seal(result, price)
+    return result
+
+
+def replayed(text, **kw):
+    return Bench(generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())}, **kw)
 
 
 def explode(*_):
@@ -257,7 +267,7 @@ def test_reused_late_tool_request_runs_no_tool():
     b = Bench(call())
     asked = b.request(tools=(FORECAST.spec,))
     asked = replace(asked, permission_digest=policy(mode="replay").digest())
-    Recorder(Scripted(b.respond, b.clock), lines.append, lambda s: True).generate(asked)
+    seal(Scripted(b.respond, b.clock).generate(asked), lines)
     text = "".join(lines)
     again = Bench(rules=policy(mode="replay"), generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
     r = again.ask(tools=(FORECAST.spec,), issued_at_ns=5000)
@@ -468,7 +478,7 @@ def test_audit_covers_the_call_without_its_content():
 def test_recorded_tool_loop_replays_offline():
     lines = []
     b = Bench(call(), answer("F1"))
-    b.gate = Gate(b.policy, {"synthetic": lambda: Recorder(Scripted(b.respond, b.clock), lines.append, lambda s: True)}, b.budget, b.lines.append, b.clock, b.clock.sleep, tools=(FORECAST,), views=lambda r: View())
+    b.gate = Gate(b.policy, {"synthetic": lambda: Scripted(b.respond, b.clock)}, b.budget, b.lines.append, b.clock, b.clock.sleep, tools=(FORECAST,), views=lambda r: View(), recorder=Recorder(lines.append, lambda s: True))
     original = b.ask(tools=(FORECAST.spec,))
     text = "".join(lines)
     again = Bench(rules=policy(mode="replay"), generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest()), "online": explode, "synthetic": explode})
@@ -477,17 +487,32 @@ def test_recorded_tool_loop_replays_offline():
     assert again.ask(request_id="r2", prompt_version="p2").status == "replay_missing"
 
 
-def test_replaying_a_paid_answer_does_not_charge_again():
-    rules, paid = policy(mode="replay", egress=Egress(frozenset({"syn:a"}), frozenset({("syn:a", "anthropic")}))), ModelRef("anthropic", "m")
-    b = Bench(rules=rules, prices={("anthropic", "m"): Price(10**6, 10**6)})
-    asked = b.request(model=paid)
-    row = finish(asked, replace(answer(), usage=Usage(5, 5)), 101, 102)
-    text = json.dumps({"request": asked.digest(), "result": row.record()}) + "\n"
-    b.gate.generators = {"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())}
-    r = b.ask(model=paid)
-    assert (r.status, r.usage.total, r.attempts) == ("ok", 10, 1)
-    assert r.cost_microusd == 10  # 仍是原调用的费用，不因回放变成免费
+PAID, RATE = ModelRef("anthropic", "m"), Price(10**6, 10**6)
+REPLAY = policy(mode="replay", egress=Egress(frozenset({"syn:a"}), frozenset({("syn:a", "anthropic")})))
+
+
+@pytest.mark.parametrize("now, worth", [(RATE, 10), (Price(2 * 10**6, 2 * 10**6), 20), (None, None)])
+def test_replay_keeps_the_original_cost_whatever_the_price_today(now, worth):
+    """原费用照封存时的单价；按现价重估的只进审计，缺价即未知。两者都不再收费。"""
+    lines = []
+    b = replayed("", rules=REPLAY, prices={("anthropic", "m"): now} if now else {})
+    asked = b.request(model=PAID)
+    seal(finish(asked, replace(answer(), usage=Usage(5, 5)), 101, 102), lines, RATE)
+    assert json.loads(lines[0])["price"] == {"input": 10**6, "output": 10**6}
+    b = replayed("".join(lines), rules=REPLAY, prices=b.gate.prices)
+    r = b.ask(model=PAID)
+    assert (r.status, r.usage.total, r.attempts, r.cost_microusd) == ("ok", 10, 1, 10)
+    assert b.audit("call")[0]["revalued_microusd"] == worth and b.audit("call")[0]["cost_microusd"] == 10
     assert b.budget.reserve("s", 1, 1, 1) == "experiment_cost" and b.budget.total.cost_microusd == 0
+
+
+@pytest.mark.parametrize("usage, price", [(None, RATE), (Usage(5, None), RATE), (Usage(5, 5), None)])
+def test_a_cost_unknown_when_sealed_stays_unknown(usage, price):
+    lines = []
+    asked = replayed("", rules=REPLAY).request(model=PAID)
+    seal(finish(asked, replace(answer(), usage=usage), 101, 102), lines, price)
+    b = replayed("".join(lines), rules=REPLAY, prices={("anthropic", "m"): RATE})
+    assert b.ask(model=PAID).cost_microusd is None and b.budget.total.cost_microusd == 0
 
 
 def test_backfill_time_includes_tools_and_waiting():
@@ -557,6 +582,28 @@ def live(*outcomes, model=GPT):
     b = Bench(rules=rules, generators={"online": lambda: AdapterGenerator(Wire(), b.clock, models)}, prices={key: Price(1_000_000, 1_000_000)}, caps=roomy, sample=roomy)
     b.left = left
     return b
+
+
+OK = HttpResponse(200, {}, json.dumps({
+    "id": "x", "model": "gpt", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 5},
+    "output": [{"type": "message", "content": [{"type": "output_text", "text": answer().text}]}],
+}))  # fmt: skip
+LATER = HttpResponse(429, {}, "")
+
+
+@pytest.mark.parametrize("outcomes, cost", [([OK], 10), ([NotSent("x"), OK], 10), ([LATER, OK], None), ([LATER, NotSent("x"), OK], None), ([LATER] * 3, None), ([NotSent("x")] * 3, 0), ([Lost("x")], None), ([HttpResponse(504, {}, SPOOFED)], None)],
+                         ids=["ok", "unsent_ok", "busy_ok", "busy_unsent_ok", "busy", "unsent", "lost", "gateway"])  # fmt: skip
+def test_a_sealed_run_replays_with_the_same_cost_usage_and_attempts(outcomes, cost):
+    """失败后成功的，失败那次的未知费用不会在回放时消失。"""
+    lines, limits = [], Limits(max_attempts=3, max_cost_microusd=10**9)
+    b = live(*outcomes)
+    b.gate.recorder = Recorder(lines.append, lambda sources: True)
+    was = b.ask(model=GPT, limits=limits)
+    assert was.cost_microusd == cost and len(lines) == len(outcomes)
+    again = replayed("".join(lines), rules=replace(b.policy, mode="replay"), prices={("openai", "gpt"): Price(9, 9)})
+    r = again.ask(model=GPT, limits=limits)
+    assert (r.status, r.reason, r.cost_microusd, r.usage, r.attempts) == (was.status, was.reason, was.cost_microusd, was.usage, was.attempts)
+    assert again.gate.counts == Counts(asked=1, admitted=1, replayed=1) and again.budget.total.cost_microusd == 0
 
 
 @pytest.mark.parametrize("vendor", ["anthropic", "openai", "google"])
@@ -644,7 +691,7 @@ def test_a_sealed_record_counts_as_replayed_whatever_it_holds(reply):
     """命中即回放，当时有没有送达另看结果自己的状态与次数。"""
     lines, clock, rules = [], Clock(), policy(mode="replay")
     first = Bench(rules=rules).request()
-    was = Recorder(Scripted(lambda r: reply, clock), lines.append, lambda sources: True).generate(first)
+    was = seal(Scripted(lambda r: reply, clock).generate(first), lines)
     text = "".join(lines)
     b = Bench(rules=rules, generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
     r = b.gate.predict(first)
@@ -658,7 +705,7 @@ def test_a_missing_or_withheld_record_is_neither_sent_nor_replayed(stored):
     lines, clock, rules = [], Clock(), policy(mode="replay")
     first = Bench(rules=rules).request()
     if stored is False:
-        Recorder(Scripted(lambda r: answer(), clock), lines.append, lambda sources: False).generate(first)
+        seal(Scripted(lambda r: answer(), clock).generate(first), lines, keep=False)
     text = "".join(lines)
     b = Bench(rules=rules, generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
     assert b.gate.predict(first).status == "replay_missing"

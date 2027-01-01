@@ -30,8 +30,10 @@ def scripted(reply=None, clock=None, **kw):
 
 def sealed(*requests, generator=None, may_store=lambda sources: True):
     lines = []
-    recorder = Recorder(generator or scripted(), lines.append, may_store)
-    results = [recorder.generate(r) for r in requests]
+    generator = generator or scripted()
+    results = [replace(generator.generate(r), cost_microusd=0) for r in requests]
+    for r in results:
+        Recorder(lines.append, may_store).seal(r, None)
     text = "".join(lines)
     return Replay(text, hashlib.sha256(text.encode()).hexdigest()), results, text
 
@@ -98,14 +100,15 @@ def test_altered_or_conflicting_records_are_refused():
 def test_a_retry_replaces_the_retryable_failure_before_it():
     replies = [Reply("rate_limited", "busy"), Reply(text=ANSWER)]
     replay, (_, second), _ = sealed(R, R, generator=Scripted(lambda r: replies.pop(0), Clock()))
-    assert replace(replay.generate(R), origin=None) == second
+    assert replace(replay.generate(R), origin=None) == replace(second, attempts=2)  # 次数含此前的失败
 
 
 def lines(*replies, withhold=()):
     """同一请求依次得到的几行记录，withhold 列出只记来源的那几行。"""
     out, clock = [], Clock()
     for i, reply in enumerate(replies):
-        Recorder(Scripted(lambda _, reply=reply: reply, clock), out.append, lambda _, i=i: i not in withhold).generate(R)
+        result = Scripted(lambda _, reply=reply: reply, clock).generate(R)
+        Recorder(out.append, lambda _, i=i: i not in withhold).seal(replace(result, cost_microusd=0), None)
     return out
 
 
@@ -141,7 +144,7 @@ def test_only_a_retryable_failure_gives_way_to_the_next_row():
 
 def test_each_row_is_one_result_or_one_withheld_note_for_its_own_key():
     good, hidden = (json.loads(lines(GOOD, withhold=w)[0]) for w in ((), {0}))
-    for bad in (good | hidden, {"request": good["request"]}, good | {"request": "x"}, hidden | {"withheld": []}, good | {"说明": 1}):
+    for bad in (good | hidden, {"format": 2, "request": good["request"]}, good | {"request": "x"}, hidden | {"withheld": []}, good | {"说明": 1}):
         with pytest.raises(ValueError, match="记录"):
             load(json.dumps(bad) + "\n")
 
@@ -152,3 +155,17 @@ def test_withheld_sources_must_be_a_list_of_labels(sources):
     load(json.dumps(row | {"withheld": ["syn:a"]}))
     with pytest.raises(ValueError, match="记录"):
         load(json.dumps(row | {"withheld": sources}))
+
+
+def test_rows_of_another_format_or_with_a_cost_that_does_not_add_up_are_refused():
+    row = json.loads(lines(GOOD)[0])
+    load(json.dumps(row))
+    old = {k: v for k, v in row.items() if k not in ("format", "price")}
+    for bad, why in ((old, "迁移"), (row | {"format": 3}, "迁移"), (row | {"result": row["result"] | {"cost_microusd": 5}}, "单价不符"), (row | {"price": {"input": 0, "output": 1}}, "价格")):
+        with pytest.raises(ValueError, match=why):
+            load(json.dumps(bad))
+
+
+def test_a_repeated_row_is_not_another_attempt():
+    rows = lines(BUSY, GOOD)
+    assert load(rows[0], rows[0], rows[1], rows[1]).generate(R).attempts == 2

@@ -6,11 +6,12 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 
-from kqr.llm.budget import Budget, Counts, Price, Spent
+from kqr.llm.budget import Budget, Counts, Price, Spent, combined, cost_of
 from kqr.llm.contract import output_schema, parse_json, read_payload
 from kqr.llm.policy import Policy, Scope
+from kqr.llm.replay import Recorder
 from kqr.llm.tools import Tool, calculate, pick
-from kqr.llm.types import GenerationRequest, GenerationResult, Generator, Message, RecordFault, Text, ToolCall, ToolResult, Usage
+from kqr.llm.types import GenerationRequest, GenerationResult, Generator, Message, RecordFault, Text, ToolCall, ToolResult
 from kqr.llm.wire import dumps, retryable
 
 OVERHEAD = 4096  # 供应商自行加入的提示，估计预留时的余量
@@ -21,8 +22,8 @@ class Gate:
     """实现 Predictor。generators 按执行方式给出构造函数，准入之后才调用，所以总开关关闭时不会加载凭据。"""
 
     def __init__(self, policy: Policy, generators: Mapping[str, Callable[[], Generator]], budget: Budget, write: Callable[[str], object], clock: Callable[[], int], sleep: Callable[[int], object], *,
-                 tools: Iterable[Tool] = (), views: Callable[[GenerationRequest], object] | None = None, prices: Mapping[tuple[str, str], Price] | None = None, backoff_ns: int = 10**9):  # fmt: skip
-        self.policy, self.generators, self.budget, self.write, self.clock, self.sleep = policy, dict(generators), budget, write, clock, sleep
+                 tools: Iterable[Tool] = (), views: Callable[[GenerationRequest], object] | None = None, prices: Mapping[tuple[str, str], Price] | None = None, backoff_ns: int = 10**9, recorder: Recorder | None = None):  # fmt: skip
+        self.policy, self.generators, self.budget, self.write, self.clock, self.sleep, self.recorder = policy, dict(generators), budget, write, clock, sleep, recorder
         self.tools, self.views, self.prices = {t.spec.name: t for t in tools}, views, dict(prices or {})
         self.backoff_ns, self.lock, self.seen, self.generator, self.fault, self.counts = backoff_ns, threading.Lock(), {}, None, None, Counts()
 
@@ -105,13 +106,12 @@ class Gate:
         for n in range(turn.limits.max_attempts):
             result = self._once(turn, spent)
             turns.append(result)
-            if not retryable(result) or n + 1 == turn.limits.max_attempts:
+            if self.policy.mode == "replay" or not retryable(result) or n + 1 == turn.limits.max_attempts:
                 break
             wait = max(result.retry_after_ns or 0, self.backoff_ns << n)
             if result.available_at_ns + wait >= turn.deadline_ns:
                 break
-            if self.policy.mode != "replay":
-                self.sleep(wait)
+            self.sleep(wait)
             turn = replace(turn, issued_at_ns=min(self._next(turn, result.available_at_ns, wait), turn.deadline_ns))
             self._count(asked=1)
         return turn
@@ -138,15 +138,17 @@ class Gate:
             result = self.generator.generate(turn)
             unsent = result.attempts == 0  # 只由本地给出，与供应商的错误码无关
             u = result.usage
-            actual = 0 if unsent or not online and turn.model.provider == "fixture" else price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
             used = 0 if unsent else u.total if u else None
-            result = replace(result, cost_microusd=actual)
+            worth = cost_of(result, price)
             if self.policy.mode == "replay" and result.status != "replay_missing":
-                reached = "replayed"
+                reached, actual, more = "replayed", 0, {"revalued_microusd": worth}  # 原费用照旧，按现价重估的另列
             else:
-                reached = "unsent" if unsent else "sent"
+                reached, actual, more = "unsent" if unsent else "sent", worth, {}
+                result = replace(result, cost_microusd=worth)
             self._count(pending=-1, unknown=int(reached == "sent" and result.status in UNKNOWN), **{reached: 1})
-            self._log("call", turn, **_outcome(result), reached=reached, latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
+            if self.recorder and self.policy.mode != "replay":
+                self.recorder.seal(result, price)
+            self._log("call", turn, **_outcome(result), **more, reached=reached, latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
         except RecordFault as e:
             with self.lock:  # 先置停机再归还名额，排队者醒来时必已看到
                 self.fault = self.fault or e
@@ -164,14 +166,7 @@ class Gate:
 
     def _done(self, request: GenerationRequest, last: GenerationRequest, turns: list[GenerationResult]) -> GenerationResult:
         """整次预测的结果即最后一轮的结果，时刻与证据都对照最后一次发送的请求核对；用量与费用合计，任一轮未知则合计未知。"""
-        sent = [t for t in turns if t.attempts]
-        usages = [t.usage for t in sent]
-        costs = [t.cost_microusd for t in turns]
-        known = all(u is not None and u.total is not None for u in usages)
-        result = replace(
-            turns[-1], usage=Usage(sum(u.input_tokens for u in usages), sum(u.output_tokens for u in usages)) if known else None,
-            cost_microusd=None if None in costs else sum(costs), attempts=sum(t.attempts for t in sent), tool_evidence=last.tool_evidence, native=None,
-        )  # fmt: skip
+        result = replace(turns[-1], **combined(turns), tool_evidence=last.tool_evidence, native=None)
         result.check(request, last)
         self._log("result", request, **_outcome(result), answered_digest=result.request_digest, attempts=result.attempts, available_at_ns=result.available_at_ns)
         return result
