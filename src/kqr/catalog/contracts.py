@@ -101,12 +101,8 @@ class _Market:
 class ContractTable:
     """records 顺序不限。definitions、observations、templates 是标准层各表的内容；rejected 为整条隔离的原始记录。"""
 
-    def __init__(self, records: Iterable[dict], approvals: Iterable[Approval] = APPROVALS, *, fees: FeeQuery | None = None, exploratory: Iterable[str] = ()):
-        """exploratory 列出的系列，尚为 proposed 的映射也放行，所得 Contract.mapping_status 为 proposed。只供探索、模拟与诊断，默认不开。"""
+    def __init__(self, records: Iterable[dict], approvals: Iterable[Approval] = APPROVALS, *, fees: FeeQuery | None = None):
         approvals = tuple(approvals)
-        if isinstance(exploratory, str):
-            raise ValueError("exploratory 须逐个列出系列")
-        self._exploratory = frozenset(exploratory)
         self._fees, self._approved = fees, {(a.environment, a.series_ticker, a.template_fingerprint, a.terms_sha256): a for a in approvals}
         if len(self._approved) != len(approvals):
             raise ValueError("映射登记重复")
@@ -343,14 +339,13 @@ class ContractTable:
             return _Seen(None, "unsupported", str(e)), None
         a = self._approved.get((env, d.series_ticker, t.fingerprint, terms))
         mapped = a is not None and a.status == "mapped"
-        usable = mapped or a is not None and a.status == "proposed" and d.series_ticker in self._exploratory
-        if usable:
+        if mapped:
             _agree(a, t)
         self._templates[env, d.series_ticker, t.fingerprint] = {
             "environment": env, "series_ticker": d.series_ticker, "template_fingerprint": t.fingerprint, **{k: list(v) if isinstance(v, tuple) else v for k, v in t.meaning.items()},
             "mapping_status": a.status if a and a.status != "proposed" else "needs_mapping",
         }  # fmt: skip
-        if not usable:
+        if not mapped:
             return _Seen(None, "needs_mapping", f"terms:{terms}" if (env, d.series_ticker, t.fingerprint) in self._reviewed else t.fingerprint), d
         said = self._belongs.get((env, d.event_ticker), {})
         if others := [next(iter(sources.values())) for name, sources in said.items() if name != d.series_ticker]:
@@ -359,7 +354,7 @@ class ContractTable:
             return _Seen(None, "conflict", "event_series", (forged,)), d
         if not said:
             return _Seen(None, "not_yet_available", "event_series"), d
-        return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day, a.status)), d
+        return _Seen(Contract(d, t.comparison, t.payout_model, a.rule, t.market_day)), d
 
     def _define(self, env: str, row: dict, t: Template, url: str, terms: str, now: int) -> ContractDefinition:
         def typed(name, kind):
