@@ -15,6 +15,7 @@ if all(HAVE.values()):
     from kqr.data.store import Dataset, write
     from kqr.data.synthetic import manifest, opener, world
     from kqr.data.view import build
+    from kqr.learn import columns, sequences
     from kqr.learn.sequences import Collator, SeriesPrep
     from kqr.learn.tabular import TabularPrep
     from kqr.learn.torchdata import SliceDataset
@@ -69,3 +70,40 @@ def test_single_lookup_equals_bulk(built):
     for k in range(0, len(rows), 3):
         one = join([hour.get(bulk.ids[k])])
         assert np.array_equal(one.static.x[0], bulk.static.x[k]) and all(np.array_equal(one.series[n].x[0], s.x[k]) and np.array_equal(one.series[n].code[0], s.code[k]) for n, s in bulk.series.items())
+
+
+@pytest.mark.parametrize("columnar", [False, True])
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_withdrawn_contract_terms_stop_the_next_batch(tmp_path, columnar, shuffled):
+    """各列的来源都还准许，只有合约条款被撤回，也不再交出下一批。"""
+    w = world("btc15m")
+    m = manifest(w, "btc15m")
+    write(tmp_path / "d", m, w.extractor.features, w.universe, build(w.universe, partial(opener, "btc15m", 6, 1), m.snapshot_id), partition_ns=24 * H)
+    now = {s.name: s.license for s in m.sources}
+    access = Dataset(tmp_path / "d", use="training", licenses=lambda: now)
+    rows = list(access.slices())
+    scope = Scope(0, rows[-1].sample.decision_time_ns + 1, frozenset(s.sample.sample_id for s in rows))
+    join = collator(access.features, rows, scope)
+    read = partial(columns.stream, access, join) if columnar else partial(sequences.stream, access)
+    batches = read(sample_ids=scope.ids, batch_size=2, shuffle=(1, scope) if shuffled else None)
+    next(batches)
+    del now["contract"]
+    with pytest.raises(PermissionError):
+        next(batches)
+
+
+class Forwarding:
+    """只转发读取方法的包装器，没有转发 allowed。"""
+
+    use = "training"
+
+    def __init__(self, access):
+        self.features, self.snapshot_id, self.batches = access.features, access.snapshot_id, access.batches
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_columnar_batches_need_a_live_permission_check(built, shuffled):
+    """按列成批的读取看不到样本的环境，所以一律须能现场核对许可。"""
+    day, _, _, half, scope = built
+    with pytest.raises(PermissionError, match="不能现场核对许可"):
+        next(columns.stream(Forwarding(day), collator(day.features, half, scope), sample_ids=scope.ids, shuffle=(1, scope) if shuffled else None))
