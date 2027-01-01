@@ -141,6 +141,8 @@ class OutOfSample:
         gate = next((c for c in e.criteria if (c.metric, c.scenario) == (BOOK_COVERAGE, BASE)), None)
         if (protocol.sample is None) != (gate is None) or gate and not 0 < number(gate.threshold) <= 1:
             raise ValueError(f"收样口径须与基准情景的 {BOOK_COVERAGE} 门槛一起登记，门槛大于 0 且不超过 1")
+        if gate and gate.effect != "reject":
+            raise ValueError(f"收样的 {BOOK_COVERAGE} 门槛须登记为否决条件；写成晋级条件时，覆盖不足只算未达到，不算否决")
         if protocol.sample and (catalog is None or protocol.max_listing_age_ns is None or not is_sha256(inputs.get("book"))):
             raise ValueError("收样须给出时点目录、目录的龄期上限，并在输入里登记标准层的摘要（book）")
         if (protocol.sample is None) != (origin is None):

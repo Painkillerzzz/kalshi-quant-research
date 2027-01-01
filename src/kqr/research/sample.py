@@ -7,15 +7,18 @@
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 
 from kqr.book.store import BookStore
 from kqr.book.types import BookWindow
 from kqr.core.canonical import digest, is_sha256
 from kqr.core.strict import strict
+from kqr.ledger.types import CancelRequested
 from kqr.replay.engine import ReplayResult
 from kqr.replay.provenance import Unverified, _coverage, _intact, require_sample, valid_runs, verify_book_events
 from kqr.research.universe import Roster
+
+CANCEL = {f.name for f in fields(CancelRequested)}
 
 
 @dataclass(frozen=True)
@@ -65,13 +68,21 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
     targets = {m.ticker for s, t in known.members for m in known.due(s, t) if m.reason is None}
     if absent := sorted(targets - record["coverage"].keys()):
         raise Unverified(f"目标市场没有盘口窗口：{', '.join(absent[:5])}，共 {len(absent)} 个")  # 没有数据的市场也有空窗口，所以这是遗漏
-    runs = valid_runs(result, record, targets)
-    seen = {m for m, r in runs.items() if r}
-    require_sample(result, record, seen, evidence_sha256=rule.evidence_sha256)  # 从未有过可用盘口的不在其中：它们留在分母里，向它们发出请求则作废
+    runs = valid_runs(result, record, targets) if targets else {}
 
     def valid(m, i: int) -> bool:
         k = bisect_right(r := runs.get(m.ticker, []), i, key=lambda x: x[0])
         return m.reason is None and k > 0 and i < r[k - 1][1]
+
+    # 未收盘、定义可用与盘口有效须在同一次决策成立。从无一次同时成立的留在分母里，向它们发出请求则作废；在途委托的终结与撤单不另受限
+    due = {(m.ticker, t): m for s, t in known.members for m in known.due(s, t)}
+    seen = {k for (k, t), m in due.items() if valid(m, decisions.index(t))}
+    require_sample(result, record, seen, evidence_sha256=rule.evidence_sha256, allow_empty=True)
+    for gate in (x for x in result.trace if x["type"] == "gate"):
+        for s in gate["submissions"]:
+            m = due.get((s["entity"][1], gate["at_ns"]))
+            if s["body"].keys() != CANCEL and (m is None or m.reason is not None):
+                raise Unverified(f"{s['entity'][1]} 在 {gate['at_ns']} 下单时，目录里没有可用的定义或已收盘")
 
     found = {"total": len(known.unseen), "valid": 0, "unusable": len(known.unseen), "missing_markets": len(targets - seen)}
     for s, t in known.members:
