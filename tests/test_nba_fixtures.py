@@ -1,12 +1,19 @@
 """赛程映射与赛前入样：全部为合成数据。"""
 
+import importlib.util
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
-from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
+from kqr.nba.synthetic import APPROVED, DAY, ENV, HOUR, MIN, SOURCES, T0, Pages, event, iso, market, milestone, pair_markets, prints, standard
 
 from kqr.nba.fixtures import EntryPolicy, NbaCatalog, Quote, event_day
 from kqr.nba.rules import APPROVALS, RuleInvalid, fingerprint
+
+spec = importlib.util.spec_from_file_location("nba_rules", Path(__file__).parents[1] / "tools/nba_rules.py")
+nba_rules = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(nba_rules)
 
 POLICY, E = EntryPolicy(), event("AAABBB")
 START = T0 + 12 * HOUR
@@ -21,7 +28,7 @@ def test_三场都可入样且主客队与市场按标识相连():
     games = [c.entry(e, T0, POLICY).game for e in c.events(T0)]
     assert [(g.away_team_id, g.away_ticker[-3:], g.home_team_id, g.home_ticker[-3:]) for g in games] == [(f"team-{a}", a, f"team-{h}", h) for a, h in (("AAA", "BBB"), ("CCC", "DDD"), ("EEE", "FFF"))]
     assert {g.game_day for g in games} == {"2030-01-04"}  # 世界时已是次日，比赛日按东部日期
-    assert games[0].start_ns == games[0].original_start_ns == START and games[0].revisions == 0
+    assert games[0].start_ns == games[0].first_start_ns == START and games[0].revisions == 0
     assert set(games[0].evidence_ids) == {"p:2", "p:3"}
     assert c.rejected == []
 
@@ -64,13 +71,14 @@ def test_改期晚到时此前的判断逐项不变():
     assert c.entry(E, T0 + HOUR // 6, POLICY) == before
     assert before.game.start_ns == START
     g = c.entry(E, seen, POLICY).game
-    assert (g.start_ns, g.original_start_ns, g.revisions, g.game_day) == (START + 20 * HOUR, START, 1, "2030-01-05")
+    assert (g.start_ns, g.first_start_ns, g.revisions, g.game_day) == (START + 20 * HOUR, START, 1, "2030-01-05")
     assert c.start_history(E, seen) == ((T0, START, "p:3"), (seen, START + 20 * HOUR, p.rows[-1]["raw_ref"]))
 
 
 def test_改到四十八小时之外即按公允价处理不再入样():
+    """原定时分只知在当日之内（开赛为东部 19:00），所以当日零点起满 48 小时就不再能保证。"""
     p = standard()
-    for hours, expected in ((48, "void_expected"), (47, None)):
+    for hours, expected in ((48, "void_expected"), (47, "void_uncertain"), (29, "void_uncertain"), (28, None)):
         q = Pages()
         q.rows = list(p.rows)
         q.markets(T0 + MIN, pair_markets("AAABBB")).fixture(T0 + MIN, "AAABBB", iso(START + hours * HOUR), iso(T0 + 1))
@@ -94,6 +102,48 @@ def test_同一版内容矛盾或一事件多场时拒绝直到出现新版():
     assert reason(p.fixture(T0 + 2, "AAABBB", iso(START + HOUR), "2030-01-04T07:00:00Z"), T0 + 2) is None
     two = [milestone("AAABBB"), milestone("AAABBB", mid="other")]
     assert reason(standard(pairs=()).markets(T0, pair_markets("AAABBB")).fixture(T0, "AAABBB", rows=two)) == "fixture_ambiguous"
+
+
+OTHER = {"status": "inprogress"}, {"start": iso(START + HOUR)}
+
+
+@pytest.mark.parametrize("other", OTHER)
+@pytest.mark.parametrize("order", ["ABA", "BAB", "ABB", "ABABA"])
+def test_同一版一旦矛盾便不可用且重送不能了结(order, other):
+    """A、B 为来源同一更新时刻的两种内容。"""
+    p = Pages().series(T0)
+    for n, which in enumerate(order):
+        p.markets(T0 + n, pair_markets("AAABBB")).fixture(T0 + n, "AAABBB", **(other if which == "B" else {}))
+    first = reason(p)
+    for n in range(1, len(order)):
+        assert reason(p, T0 + n) == "fixture_conflict"
+        assert p.catalog().start_history(E, T0 + n) == ()
+    assert reason(p) == first == ("fixture_inprogress" if order[0] == "B" and "status" in other else None)  # 矛盾出现之前的查询不变
+    end = T0 + len(order)
+    assert reason(p.fixture(end, "AAABBB", updated="2030-01-04T05:00:00Z"), end) == "fixture_conflict"  # 迟到的旧版不能替代
+    assert reason(p.fixture(end + 1, "AAABBB", updated="2030-01-04T07:00:00Z"), end + 1) is None
+    assert reason(p.fixture(end + 2, "AAABBB", **other), end + 2) is None  # 已有更新的版本，旧版重送不再影响
+    assert reason(p, end) == "fixture_conflict"
+
+
+def test_旧版迟到后才出现的矛盾不影响更新的版本():
+    p = standard()
+    for n, kw in enumerate(({}, OTHER[1]), 1):
+        p.fixture(T0 + n, "AAABBB", updated="2030-01-04T05:00:00Z", **kw)
+    g = p.catalog().entry(E, T0 + 2, POLICY).game
+    assert (g.start_ns, g.revisions) == (START, 0)
+
+
+def test_同页同一比赛的多版按各自版本归类且与次序无关():
+    old = milestone("AAABBB", iso(START - HOUR), "2030-01-04T05:00:00Z")
+    new = milestone("AAABBB", status="inprogress")
+    clash = milestone("AAABBB", iso(START + HOUR), status="inprogress")
+    for rows, expected in (([old, new], "fixture_inprogress"), ([old, milestone("AAABBB")], None), ([old, new, clash], "fixture_conflict"), ([new, new], "fixture_inprogress")):
+        for page in (rows, rows[::-1]):
+            p = Pages().series(T0).markets(T0, pair_markets("AAABBB")).fixture(T0, "AAABBB", rows=page)
+            assert reason(p) == expected
+            if expected is None:
+                assert p.catalog().entry(E, T0, POLICY).game.revisions == 1
 
 
 def test_只列为相关赛事的里程碑不算本场():
@@ -170,3 +220,14 @@ def test_收到先后与记录排列无关且环境不得混用():
         NbaCatalog(p.rows, "prod", APPROVED)
     with pytest.raises(ValueError):
         EntryPolicy(margin_ns=0)
+
+
+def test_复核工具按指纹归类并只列出去掉球队名与日期后的差异(tmp_path, capsys, monkeypatch):
+    changed = [m | {"rules_secondary": "Synthetic void terms for the game.", "result": r} for m, r in zip(pair_markets("CCCDDD"), ("yes", "no"))]
+    found, texts = nba_rules.classify([{"markets": pair_markets("AAABBB") + changed}, {"markets": pair_markets("AAABBB")}], SOURCES)
+    assert sorted((g["games"], g["results"].popitem()[0]) for g in found.values()) == [(1, "no/yes"), (1, "未结算/未结算")]
+    old, new = prints("AAABBB").pop(), (texts.keys() - prints("AAABBB")).pop()
+    monkeypatch.setattr(nba_rules, "APPROVALS", tuple(replace(APPROVED[0], fingerprint=f) for f in (old, new)))
+    (tmp_path / "p.json").write_text(json.dumps({"markets": pair_markets("AAABBB") + changed}))
+    nba_rules.main([str(tmp_path / "p.json"), *(x for s in SOURCES for x in ("--source", s))])
+    assert [x[2:] for x in json.loads(capsys.readouterr().out)["registered_differences"][0]] == ["terms.", "terms", "for", "the", "game."]
