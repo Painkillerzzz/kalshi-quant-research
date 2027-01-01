@@ -228,10 +228,10 @@ def deltas(root):
 
 
 @contextlib.asynccontextmanager
-async def recording(store, port, lanes="ab"):
+async def recording(store, port, lanes="ab", watched=True):
     """在同一个事件循环里录制并监视，同真实入口。"""
     recorders = [Recorder(store, [M], port=port, subscription_id=f"lane#{c}") for c in lanes]
-    tasks = [asyncio.create_task(r.run()) for r in recorders] + [asyncio.create_task(store.watch())]
+    tasks = [asyncio.create_task(r.run()) for r in recorders] + [asyncio.create_task(store.watch())] * watched
     await until(lambda: all(r._recovered for r in recorders))
     try:
         yield recorders
@@ -262,10 +262,137 @@ def test_a_full_queue_pauses_reading_but_not_the_loop(tmp_path, disk):
         asyncio.run(go(q, port))
     found = deltas(tmp_path / "d")
     assert len(found) == 2 and all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in found.values())
-    events = [r for r in rows(tmp_path / "d") if r.get("event") == "receive_paused"]
-    assert [e["state"] for e in events] == ["started", "ended"]
-    late = [r["received_at_ns"] for r in rows(tmp_path / "d") if r["kind"] == "ws_frame" and "ts_ms" in r["raw"] and r["received_at_ns"] / 1e6 - json.loads(r["raw"])["msg"]["ts_ms"] > 300]
-    assert late and all(t >= events[0]["received_at_ns"] for t in late)
+    assert all(len(x) == 1 and x[0][1] for x in pauses(tmp_path / "d").values())
+    assert told.count("receive_paused") == told.count("receive_continued") == 1
+
+
+def pauses(root, lag_s=0.1):
+    """{连接: [(停读, 恢复或空)]}。同时核对：收到偏晚的帧全部落在本连接记录的停读之内。"""
+    out = {}
+    for r in rows(root):
+        if r["kind"] == "ws_open":
+            out[r["connection_instance_id"]] = []
+        elif r.get("event") == "receive_paused":
+            spans = out[r["connection_instance_id"]]
+            if r["state"] == "started":
+                assert not spans or spans[-1][1]
+                spans.append((r["received_at_ns"], None))
+            else:
+                spans[-1] = (spans[-1][0], r["received_at_ns"])
+                assert abs(r["lasted_ms"] - (spans[-1][1] - spans[-1][0]) / 1e6) < 50
+    for r in rows(root):
+        if r["kind"] == "ws_frame" and '"ts_ms"' in r["raw"] and r["received_at_ns"] / 1e9 - json.loads(r["raw"])["msg"]["ts_ms"] / 1e3 > lag_s:
+            assert any(a <= r["received_at_ns"] <= (b or float("inf")) for a, b in out[r["connection_instance_id"]])
+    return out
+
+
+def test_every_short_pause_is_recorded_by_the_connection_itself(tmp_path, disk):
+    """G1-WRITE-02：停读由停读处自己记。这里根本不运行监视，连续三次短停顿仍各有起止。"""
+    told = []
+
+    async def go(q, port):
+        async with recording(q, port, watched=False):
+            for _ in range(3):
+                with disk.held():
+                    await until(lambda: len(q._held) == 2)
+                    await asyncio.sleep(0.15)
+                await until(lambda: not q._held)
+
+    with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
+        asyncio.run(go(q, port))
+    found = pauses(tmp_path / "d")
+    assert len(found) == 2 and all(len(x) == 3 and all(b - a >= 0.14e9 for a, b in x) for x in found.values())
+    assert all([s for s, _ in x] == list(range(2, len(x) + 2)) for x in deltas(tmp_path / "d").values())
+
+
+def test_a_connection_cancelled_while_paused_leaves_its_pause_open(tmp_path, disk):
+    """第二路停读中被取消：没有终点，其后只有断开。第一路照常恢复。"""
+    told = []
+
+    async def go(q, port):
+        async with recording(q, port, "a"):
+            other = Recorder(q, [M], port=port, subscription_id="lane#b")
+            task = asyncio.create_task(other.run())
+            await until(lambda: other._recovered)
+            with disk.held():
+                await until(lambda: len(q._held) == 2)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                assert len(q._held) == 1 and "receive_continued" not in told
+            await until(lambda: not q._held)
+
+    with exchange() as port, queued(tmp_path / "d", lambda alert, reason: told.append(alert), limit_bytes=20_000) as q:
+        asyncio.run(go(q, port))
+    a, b = pauses(tmp_path / "d").values()
+    assert len(a) == len(b) == 1 and a[0][1] and b[0][1] is None and told[:2] == ["receive_paused", "receive_continued"]
+    last = [r for r in rows(tmp_path / "d") if r.get("connection_instance_id") == list(pauses(tmp_path / "d"))[1]][-1]
+    assert last["kind"] == "ws_close" and last["reason"] == "cancelled"
+
+
+def test_staggered_pauses_are_told_from_the_first_to_the_last(tmp_path):
+    told = []
+    with queued(tmp_path / "d", lambda alert, reason: told.append(alert)) as q:
+        q.hold("a")
+        assert told == ["receive_paused"]
+        q.hold("b")
+        q.release("a", resumed=True)
+        assert told == ["receive_paused"]
+        q.release("b", resumed=True)
+        assert told == ["receive_paused", "receive_continued"]
+
+
+def test_other_sources_stop_adding_while_full_and_runaway_growth_ends_the_recording(tmp_path, disk):
+    """盘口抽检在待写内容过多时不再发起；仍有来源不停写入的，到上限即报错，已入队的照常落盘。"""
+    from types import SimpleNamespace
+
+    from kqr.ingest.spot import spot_check
+
+    asked = []
+    client = SimpleNamespace(endpoint=SimpleNamespace(environment="synthetic"), get=asked.append)
+    n = 0
+    with pytest.raises(StoreFailed, match="仍在增长"), queued(tmp_path / "d", limit_bytes=2000, spare_bytes=2000) as q:
+        with disk.held():
+            q.append({"kind": "note", "received_at_ns": 0})
+            assert disk.waiting.wait(WAIT)
+            while not q.full:
+                n += 1
+                q.append({"kind": "note", "received_at_ns": n})
+            asyncio.run(spot_check(q, client, [M], interval_s=0.001, rounds=20))
+            assert not asked
+            with pytest.raises(StoreFailed, match="仍在增长"):
+                for _ in range(1000):
+                    q.append({"kind": "note", "received_at_ns": n + 1})
+                    n += 1
+            assert q.failed and q.pending()[1] < 4200
+    assert [r["received_at_ns"] for r in rows(tmp_path / "d")] == list(range(n + 1))
+
+
+@pytest.mark.parametrize("received", [
+    [50, 10, 60],  # 先收到的后入队：分页取完、解析后才入队
+    [50, 60, 20],  # 时钟被往回拨
+    [5_000_000_000_000_000_000, 40, 50],  # 时钟曾经跳到很远的将来
+])  # fmt: skip
+@pytest.mark.parametrize("stage", ["在写", "排队"])
+def test_unconfirmed_range_starts_at_the_earliest_receipt(tmp_path, disk, received, stage):
+    """G1-WRITE-04：按记录自己的收到时刻取最早，不由等待时长推算；已确认落盘的不算在内。"""
+    with pytest.raises(StoreFailed), queued(tmp_path / "d") as q:
+        q.append({"kind": "note", "received_at_ns": 1})
+        end = time.monotonic() + WAIT
+        while q.pending()[0] and time.monotonic() < end:
+            time.sleep(0.005)
+        with disk.held():
+            if stage == "排队":
+                q.append({"kind": "note", "received_at_ns": 999})
+                assert disk.waiting.wait(WAIT)
+            for at in received:
+                q.append({"kind": "note", "received_at_ns": at})
+            assert disk.waiting.wait(WAIT)
+            disk.error = OSError(errno.ENOSPC, "No space left on device")
+        q._thread.join(WAIT)
+        assert q.lost_since_ns == min(received)
+        with pytest.raises(StoreFailed):
+            q.append({"kind": "note", "received_at_ns": 7})  # 收到更早、失败后才来得及入队的同样没有保存
+        assert q.lost_since_ns == 7
 
 
 def test_stopping_with_a_stuck_disk_gives_up_and_says_so(tmp_path, disk):
@@ -284,7 +411,7 @@ def test_stopping_with_a_stuck_disk_gives_up_and_says_so(tmp_path, disk):
         with exchange() as port, pytest.raises(StoreFailed, match="没有进展"), SegmentStore(root, environment="synthetic") as store, BackgroundStore(store, ignore, stop_s=0.5) as q:
             asyncio.run(go(q, port))
             began = time.monotonic()
-        assert time.monotonic() - began < 10 and store.failed
+        assert time.monotonic() - began < 10 and store.failed and q.lost_since_ns <= time.time_ns()
     finally:
         disk.free.set()
     q._thread.join(WAIT)

@@ -16,6 +16,7 @@ import time
 import traceback
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -480,6 +481,26 @@ def test_rollover_overlaps_and_leaves_other_lanes_alone(tmp_path, keys):
     pages = [r for r in rows if r["kind"] == "rest_page" and r["path"] == "/markets"]
     assert len(pages) <= 6 < len([p for p, *_ in ex.rest if p.endswith("/markets")])  # 目录共三版、两个系列，只在变化时留存
     assert not [h for p, _, h in ex.rest if not p.endswith("/api_keys") and any(k.upper().startswith("KALSHI") for k in h)]  # 公开请求不签名
+
+
+def test_directory_pages_wait_while_too_much_is_pending(tmp_path, keys, monkeypatch):
+    """待写内容过多时目录页不再入队，降下来后的下一轮补上。"""
+    ex = Exchange()
+    ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600))
+
+    async def steps(live):
+        await until(lambda: live._shape.get("SYNB"))
+        store, live.store = live.store, SimpleNamespace(full=True, root=live.store.root)  # 只换目录这一侧，没有 append
+        ex.list(("SYNB-1", ["SYNB-1-T"], -60, 600), ("SYNB-2", ["SYNB-2-T"], 300, 900))
+        seen, before = len(ex.rest), live._shape["SYNB"]
+        await until(lambda: len(ex.rest) >= seen + 4)
+        assert live._shape["SYNB"] == before
+        live.store = store
+        await until(lambda: live._shape["SYNB"] != before)
+
+    root = live_run(tmp_path, keys, ex, steps, copies=1)
+    pages = [r["raw"] for r in SegmentReader(root).records() if r["kind"] == "rest_page" and r["path"] == "/markets"]
+    assert sum("SYNB-2" in x for x in pages) == 1
 
 
 def test_changed_terms_are_kept_at_a_limited_rate(tmp_path, keys, monkeypatch):

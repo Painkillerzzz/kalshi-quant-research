@@ -179,8 +179,8 @@ class Oms:
 
     @contextmanager
     def _tx(self):
+        failure = None
         try:
-            failure = None
             with self.store.tx():
                 try:
                     yield
@@ -192,9 +192,10 @@ class Oms:
         except Fenced:
             self._ready = False
             raise  # 已被取代，不再碰库
-        except BaseException:
+        except BaseException as e:
             self._ready = False  # 写入失败后，内外状态可能已不一致，须重新对账
-            if self.store.db is not None:  # 内存状态可能已超前于库，全部重读
+            # 内存状态可能已超前于库，全部重读。账本作废的已经提交，内存与库一致，且重放未必能重现那次失败，所以沿用
+            if self.store.db is not None and (failure is None or e is not failure):
                 self.account = self._open_account(self.store.db)
                 self._load()
             raise
