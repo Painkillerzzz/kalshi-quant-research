@@ -37,6 +37,22 @@ from kqr.research.verdict import judge
 from kqr.sim.evidence import Grade
 from kqr.sim.venue import SimVenue
 
+@pytest.fixture(autouse=True, scope="module")
+def rows_read_once():
+    """每次回放都新开一个库，逐分区重读同样的内容。打开时已逐文件核对摘要，清单摘要即确定全部内容，所以同一份库的行在本文件内只读一次。"""
+    real, kept = BookStore._read, {}
+
+    def read(self, table, column, value):
+        key = self.manifest["books_sha256"], table, column, value
+        if key not in kept:
+            kept[key] = real(self, table, column, value)
+        return list(kept[key])  # 库只读取各行，不改写
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(BookStore, "_read", read)
+        yield
+
+
 DAYS, AGE = range(7, 27), 30 * H
 LEVELS = {"yes": [["0.4000", "4.00"]], "no": [["0.5000", "4.00"], ["0.4000", "4.00"]]}  # 卖一 0.50
 
