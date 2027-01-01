@@ -1,0 +1,27 @@
+name: issue-145-probe
+# 临时工作流（issue #145），测完即删。
+on:
+  push:
+    branches: [claude/project-thread-kzhgdj]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: $(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python | tail -1) -m venv .venv && .venv/bin/pip install -q --require-hashes -r requirements-dev.txt
+      - run: |
+          echo "镜像 $ImageOS $ImageVersion $(uname -m)"; .venv/bin/python -V
+          for m in skip native native skip; do .venv/bin/python -B .github/probe/fresh.py $m; done
+      - run: |
+          for f in test_rest test_plan test_ledger_store; do
+            PROBE_TITLE=$f PYTHONPATH=.github/probe .venv/bin/python -B -m pytest -p kqr_probe --durations=8 --durations-min=0.05 tests/$f.py
+          done
