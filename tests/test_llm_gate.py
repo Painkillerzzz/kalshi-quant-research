@@ -9,8 +9,8 @@ from dataclasses import dataclass, replace
 import pytest
 
 from kqr.core.visibility import Fact, FactTable
-from kqr.llm.budget import Budget, Caps, Price
-from kqr.llm.client import finish
+from kqr.llm.budget import Budget, Caps, Counts, Price
+from kqr.llm.client import AdapterGenerator, finish
 from kqr.llm.gate import Gate
 from kqr.llm.policy import Egress, Policy, Scope
 from kqr.llm.replay import Recorder, Replay, Scripted
@@ -529,3 +529,67 @@ def test_requests_and_tokens_can_be_capped_per_prediction():
 def test_nothing_sent_means_nothing_used():
     r = Bench().ask(permission_digest="other")
     assert (r.attempts, r.usage.total, r.cost_microusd) == (0, 0, 0)
+
+
+# ---- 次数分列
+
+
+def test_answers_failures_and_retries_are_counted_by_what_reached_the_vendor():
+    down, lost = Reply("provider_error", "connect_failed"), Reply("outcome_unknown", "connection_lost")
+    b = Bench(answer(), down, down, answer(), lost)
+    b.ask(limits=Limits(max_attempts=3))
+    b.ask(request_id="r2", limits=Limits(max_attempts=2))  # 两次都没连上；次数上限不因此放宽
+    assert b.gate.counts == Counts(asked=3, admitted=3, sent=1, unsent=2)
+    b.ask(request_id="r3")
+    b.ask(request_id="r4")
+    assert b.gate.counts == Counts(asked=5, admitted=5, sent=2, unsent=2, unknown=1)
+    assert b.budget.total.requests == 5 == len(b.seen) and b.budget.total.tokens > 0  # 结果未知的按预留计，不冲零
+    assert [r["reached"] for r in b.audit("call")] == ["sent", "unsent", "unsent", "sent", "unknown"]
+
+
+def test_refused_requests_are_asked_but_not_admitted():
+    b = Bench(answer(), caps=Caps(requests=1, tokens=10**7, concurrency=1))
+    b.ask()
+    assert b.ask(request_id="r2").reason == "experiment_requests"
+    assert b.gate.counts == Counts(asked=2, admitted=1, sent=1)
+
+
+def test_an_unregistered_model_is_admitted_but_never_sent():
+    clock = Clock()
+    b = Bench(generators={"synthetic": lambda: AdapterGenerator(explode, clock, {})})
+    assert b.ask().reason == "model_not_registered"
+    assert b.gate.counts == Counts(asked=1, admitted=1, unsent=1) and b.budget.total.requests == 1
+
+
+def test_replayed_answers_are_not_sent_and_a_missing_one_is_neither():
+    lines, clock = [], Clock()
+    rules = policy(mode="replay")
+    first = Bench(rules=rules).request()
+    Recorder(Scripted(lambda r: answer(), clock), lines.append, lambda sources: True).generate(first)
+    text = "".join(lines)
+    b = Bench(rules=rules, generators={"replay": lambda: Replay(text, hashlib.sha256(text.encode()).hexdigest())})
+    assert b.gate.predict(first).status == "ok"
+    assert b.ask(request_id="r2", sample_id="other").status == "replay_missing"
+    assert b.gate.counts == Counts(asked=2, admitted=2, replayed=1, unsent=1)
+
+
+def test_a_call_in_flight_or_broken_off_is_unknown():
+    b = Bench()
+    during = []
+
+    def broken(request):
+        during.append(replace(b.gate.counts))
+        raise RuntimeError("中断")
+
+    b.gate.generators["synthetic"] = lambda: Scripted(broken, b.clock)
+    with pytest.raises(RuntimeError):
+        b.ask()
+    assert during == [Counts(asked=1, admitted=1, unknown=1)] == [b.gate.counts]
+    assert b.budget.total.tokens > 0
+
+
+def test_counts_stay_consistent_across_threads():
+    b = Bench(*[answer() for _ in range(40)])
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: b.ask(request_id=f"r{i}"), range(40)))
+    assert b.gate.counts == Counts(asked=40, admitted=40, sent=40)

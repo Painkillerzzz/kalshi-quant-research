@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 
-from kqr.llm.budget import Budget, Price, Spent
+from kqr.llm.budget import Budget, Counts, Price, Spent
 from kqr.llm.contract import output_schema, parse_json, read_payload
 from kqr.llm.policy import Policy, Scope
 from kqr.llm.tools import Tool, calculate, pick
@@ -24,7 +24,7 @@ class Gate:
                  tools: Iterable[Tool] = (), views: Callable[[GenerationRequest], object] | None = None, prices: Mapping[tuple[str, str], Price] | None = None, backoff_ns: int = 10**9):  # fmt: skip
         self.policy, self.generators, self.budget, self.write, self.clock, self.sleep = policy, dict(generators), budget, write, clock, sleep
         self.tools, self.views, self.prices = {t.spec.name: t for t in tools}, views, dict(prices or {})
-        self.backoff_ns, self.lock, self.seen, self.generator, self.fault = backoff_ns, threading.Lock(), {}, None, None
+        self.backoff_ns, self.lock, self.seen, self.generator, self.fault, self.counts = backoff_ns, threading.Lock(), {}, None, None, Counts()
 
     def predict(self, request: GenerationRequest) -> GenerationResult:
         """同一逻辑标识只执行一次，原样重投得到同一个结果，不会多出一票。发出时刻不同的拒绝：旧结果对晚发的请求来说太早。
@@ -114,6 +114,8 @@ class Gate:
         return turn
 
     def _once(self, turn: GenerationRequest, spent: Spent) -> GenerationResult:
+        with self.lock:
+            self.counts.asked += 1
         self._halted()
         if reason := self.policy.egress.denied(turn.sources, turn.model):
             return self._stop(turn, "denied", reason)
@@ -128,25 +130,29 @@ class Gate:
         held = over or self.budget.reserve(turn.sample_id, tokens, cost, limits.timeout_ns)
         if isinstance(held, str):
             return self._stop(turn, "budget_exhausted", held)
-        actual, used, sent = 0, 0, False
+        actual, used, admitted = 0, 0, False
         try:
             self._log("send", turn, issued_at_ns=turn.issued_at_ns, reserved_microusd=cost)  # 放行点：先记再发，中断后也查得到。已停机或记不下就不发，预留全部退回
-            actual, used, sent = None, None, True
+            actual, used, admitted = None, None, True
             result = self.generator.generate(turn)
             unsent = result.attempts == 0 or result.reason == NOT_CONNECTED
             u = result.usage
             actual = 0 if unsent or not online and turn.model.provider == "fixture" else price.cost(u.input_tokens, u.output_tokens) if price and u and u.total is not None else None
             used = 0 if unsent else u.total if u else None
             result = replace(result, cost_microusd=actual)
-            self._log("call", turn, **_outcome(result), latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
+            reached = "unsent" if unsent else "replayed" if self.policy.mode == "replay" else "unknown" if result.status == "outcome_unknown" else "sent"
+            with self.lock:
+                self.counts.unknown -= 1
+                setattr(self.counts, reached, getattr(self.counts, reached) + 1)
+            self._log("call", turn, **_outcome(result), reached=reached, latency_ns=result.completed_at_ns - result.started_at_ns)  # 记完才归还名额
         except RecordFault as e:
             with self.lock:  # 先置停机再归还名额，排队者醒来时必已看到
                 self.fault = self.fault or e
             raise
         finally:
-            self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0, sent=sent)
+            self.budget.settle(held, tokens=used, cost_microusd=actual if online else 0, admitted=admitted)
             # 未知的按预留全额计
-            spent.add(int(sent), tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
+            spent.add(int(admitted), tokens if used is None else used, cost if actual is None else actual if online else 0, 0)
         return result
 
     def _stop(self, turn: GenerationRequest, status: str, reason: str) -> GenerationResult:
@@ -235,6 +241,9 @@ class Gate:
             except Exception as e:
                 self.fault = self.fault or RecordFault(f"审计写不下去：{type(e).__name__}")
                 raise self.fault from e
+            if kind == "send":
+                self.counts.admitted += 1
+                self.counts.unknown += 1
 
 
 def _outcome(r: GenerationResult) -> dict:
