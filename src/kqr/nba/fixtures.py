@@ -1,0 +1,332 @@
+"""由留存的公开页得出当时可见的赛程、球队与市场对应、最优报价，并判定能否赛前入样。
+
+各类事实都从收到时起可知，实体首两项为（环境, 类别）：
+- fixture  赛程，取自赛事里程碑页。比赛、主客队与开赛时刻只取自这里的稳定标识，不从市场代码的球队缩写推断。
+- listing  合约，取自市场目录页。每队一个市场，以球队标识与赛程相连。
+- quote    同一目录页的最优一档。只有一档，不能当作完整深度。
+- past     各队已结束的比赛，赛程页附带，按比赛时刻分组。
+
+身份不明、来源矛盾，或不能证明尚未开赛的，一律拒绝赛前入样并给出原因。
+"""
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+from kqr.core.canonical import fixed, loads, utc_ns
+from kqr.core.visibility import Answer, Fact, FactTable
+from kqr.nba.rules import Approval, GameRule, RuleInvalid, approved, fingerprint
+
+SERIES = "KXNBAGAME"
+LEAGUE = "NBA"
+NS = 10**9
+EASTERN = ZoneInfo("America/New_York")  # 比赛日按联盟所用的东部日期
+MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+EVENT = re.compile(rf"[A-Z]+-(\d\d)({'|'.join(MONTHS)})(\d\d)[A-Z0-9]+")
+
+
+@dataclass(frozen=True)
+class Fixture:
+    """赛程的一版。problem 不为空时其余字段不可用。"""
+
+    fixture_id: str = ""
+    away_team_id: str = ""
+    home_team_id: str = ""
+    league: str = ""
+    season_type: str | None = None
+    start_ns: int = 0
+    status: str = ""
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class Side:
+    ticker: str
+    team_id: str
+    status: str
+    open_ns: int
+    close_ns: int
+    exchange_index: int
+    fingerprint: str
+
+
+@dataclass(frozen=True)
+class Listing:
+    sides: tuple[Side, ...] = ()
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class Quote:
+    """最优一档，YES 轴，价格 e4、数量 e2。没有挂单的一侧为空，不是零价。"""
+
+    bid: tuple[int, int] | None
+    ask: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class PastGame:
+    """一队已结束的一场，出自赛程页附带的近况，从收到该页起可知。"""
+
+    opponent_id: str
+    points: int
+    opponent_points: int
+
+
+@dataclass(frozen=True)
+class EntryPolicy:
+    """赛前入样的界限。赛程状态由来源的后台任务维护、会滞后，所以另要求距开赛还有余量。"""
+
+    margin_ns: int = 10 * 60 * NS
+    max_fixture_age_ns: int = 30 * 60 * NS
+    max_listing_age_ns: int = 10 * 60 * NS
+
+    def __post_init__(self):
+        if any(type(v) is not int or v <= 0 for v in vars(self).values()):
+            raise ValueError("界限须为正整数纳秒")
+
+
+@dataclass(frozen=True)
+class Game:
+    """某一决策时刻确认可赛前入样的一场。"""
+
+    event_ticker: str
+    fixture_id: str
+    away_team_id: str
+    home_team_id: str
+    away_ticker: str
+    home_ticker: str
+    exchange_index: int
+    start_ns: int
+    original_start_ns: int  # 当时已知的最早一版，48 小时从这里起算
+    game_day: str  # 东部日期，随改期而变
+    season_type: str | None
+    revisions: int  # 当时已见过几次开赛时刻变更
+    rule: GameRule
+    evidence_ids: tuple[str, ...]
+
+    @property
+    def teams(self) -> tuple[str, str]:
+        return self.away_team_id, self.home_team_id
+
+    def ticker_of(self, team_id: str) -> str:
+        return {self.away_team_id: self.away_ticker, self.home_team_id: self.home_ticker}[team_id]
+
+
+@dataclass(frozen=True)
+class Entry:
+    """game 与 reason 恰有其一。"""
+
+    event_ticker: str
+    game: Game | None
+    reason: str | None
+    evidence_ids: tuple[str, ...] = ()
+
+
+def event_day(event: str) -> date | None:
+    m = EVENT.fullmatch(event)
+    try:
+        return m and date(2000 + int(m[1]), MONTHS.index(m[2]) + 1, int(m[3]))
+    except ValueError:
+        return None
+
+
+def eastern_day(at_ns: int) -> date:
+    return datetime.fromtimestamp(at_ns // NS, UTC).astimezone(EASTERN).date()
+
+
+class NbaCatalog:
+    """records 顺序不限；每条须带 received_at_ns、ingest_seq 与 raw_ref。只读 rest_page 与条款记录，其余忽略。"""
+
+    def __init__(self, records: Iterable[dict], environment: str, approvals: tuple[Approval, ...]):
+        self.environment, self.approvals, self.rejected = environment, tuple(approvals), []
+        facts, self._starts, self._events = [], {}, {}
+        said: dict[tuple, Fixture] = {}
+        sources, self._terms, terms_url, documents = None, [], None, {}
+        for rec in sorted(records, key=lambda r: (r["received_at_ns"], r["ingest_seq"])):
+            if rec.get("environment") != environment:
+                raise ValueError("记录与查询的环境不一致")
+            at, order, ref = rec["received_at_ns"], (rec["received_at_ns"], rec["ingest_seq"]), rec["raw_ref"]
+            if rec["kind"] == "contract_terms":
+                documents[rec["url"]] = rec["blob_sha256"]
+                self._terms.append((at, documents.get(terms_url)))
+            if rec["kind"] != "rest_page":
+                continue
+            path, params = rec["path"], rec["params"]
+            try:
+                body = loads(rec["raw"])
+                if path == f"/series/{SERIES}":
+                    sources, terms_url = _series(body)
+                    self._terms.append((at, documents.get(terms_url)))
+                elif path == "/milestones" and "related_event_ticker" in params:
+                    event = params["related_event_ticker"]
+                    if (found := _fixture(body, event)) is None:
+                        continue
+                    updated, fixture = found
+                    first = said.setdefault((event, updated), fixture)
+                    if first != fixture:  # 来源同一版给出两种内容，谁对谁错无从判断
+                        fixture = Fixture(problem="fixture_conflict")
+                    # 来源更新时刻为主，晚到的旧版不覆盖新版；同一版再次收到只刷新龄期
+                    facts.append(Fact((environment, "fixture", event), (updated, *order), fixture, ref, at, "V1", at))
+                    if not fixture.problem:
+                        self._starts.setdefault(event, []).append((at, updated, fixture.start_ns, ref))
+                    for team, began, game in _past(body, event):
+                        facts.append(Fact((environment, "past", team), (began, *order), game, ref, at, "V1", at))
+                elif path == "/markets" and params.get("series_ticker") == SERIES:
+                    for event, listing, quotes in _listings(body, sources):
+                        facts.append(Fact((environment, "listing", event), order, listing, ref, at, "V1", at))
+                        self._events.setdefault(event, at)
+                        facts += [Fact((environment, "quote", t), order, q, ref, at, "V1", at) for t, q in quotes]
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                self.rejected.append((ref, f"{type(e).__name__}: {e}"))
+        self.facts = FactTable(facts)  # 供共享数据入口直接按时点查询
+
+    def events(self, decision_time_ns: int) -> tuple[str, ...]:
+        """当时已经见过的全部比赛，含此后不可入样的。覆盖率以此为分母。"""
+        return tuple(sorted(e for e, at in self._events.items() if at <= decision_time_ns))
+
+    def quote(self, ticker: str, decision_time_ns: int, *, max_age_ns: int | None) -> Answer:
+        return self.facts.as_of((self.environment, "quote", ticker), decision_time_ns, max_age_ns=max_age_ns)
+
+    def fixture(self, event: str, decision_time_ns: int, *, max_age_ns: int | None = None) -> Answer:
+        return self.facts.as_of((self.environment, "fixture", event), decision_time_ns, max_age_ns=max_age_ns)
+
+    def start_history(self, event: str, decision_time_ns: int) -> tuple[tuple[int, int, str], ...]:
+        """当时已知的各版开赛时刻：(首次可见时刻, 开赛时刻, 证据)。按来源版本排列，相同的连续值只留首次。"""
+        out = []
+        for at, _, start, ref in sorted((r for r in self._starts.get(event, ()) if r[0] <= decision_time_ns), key=lambda r: (r[1], r[0])):
+            if not out or out[-1][1] != start:
+                out.append((at, start, ref))
+        return tuple(out)
+
+    def entry(self, event: str, decision_time_ns: int, policy: EntryPolicy) -> Entry:
+        t, evidence = decision_time_ns, []
+
+        def no(reason: str) -> Entry:
+            return Entry(event, None, reason, tuple(evidence))
+
+        listed = self.facts.as_of((self.environment, "listing", event), t, max_age_ns=policy.max_listing_age_ns)
+        evidence += [listed.evidence_id] if listed.evidence_id else []
+        if not listed.ok:
+            return no(f"listing_{listed.reason}")
+        planned = self.fixture(event, t, max_age_ns=policy.max_fixture_age_ns)
+        evidence += [planned.evidence_id] if planned.evidence_id else []
+        if not planned.ok:
+            return no(f"fixture_{planned.reason}")
+        listing, fixture = listed.value, planned.value
+        if problem := listing.problem or fixture.problem:
+            return no(problem)
+        sides = {s.team_id: s for s in listing.sides}
+        if fixture.league != LEAGUE:
+            return no("other_league")
+        if set(sides) != {fixture.away_team_id, fixture.home_team_id}:
+            return no("teams_mismatch")
+        if fixture.status != "scheduled":
+            return no(f"fixture_{fixture.status or 'status_unknown'}")
+        if t + policy.margin_ns > fixture.start_ns:
+            return no("cannot_prove_pregame")
+        if any(s.status != "active" or not s.open_ns <= t < s.close_ns for s in listing.sides):
+            return no("market_not_open")
+        terms = next((sha for at, sha in reversed(self._terms) if at <= t), None)
+        rules = {approved(self.approvals, self.environment, s.fingerprint, terms) for s in listing.sides}
+        rule = rules.pop() if len(rules) == 1 else None
+        if rule is None:
+            return no("needs_mapping")
+        starts = self.start_history(event, t)
+        original = starts[0][1]
+        evidence += [ref for _, _, ref in starts]
+        if eastern_day(original) != event_day(event):
+            return no("original_start_unknown")  # 第一次看到时已经改过期，48 小时无从起算
+        if fixture.start_ns >= original + rule.void_after_ns:
+            return no("void_expected")
+        away, home = sides[fixture.away_team_id], sides[fixture.home_team_id]
+        if away.exchange_index != home.exchange_index:
+            return no("split_shards")
+        return Entry(event, Game(
+            event, fixture.fixture_id, away.team_id, home.team_id, away.ticker, home.ticker, away.exchange_index, fixture.start_ns, original,
+            eastern_day(fixture.start_ns).isoformat(), fixture.season_type, len(starts) - 1, rule, tuple(dict.fromkeys(evidence)),
+        ), None, tuple(dict.fromkeys(evidence)))  # fmt: skip
+
+
+def _text(row: dict, name: str) -> str:
+    if not isinstance(row[name], str) or not row[name]:
+        raise ValueError(f"缺少 {name}")
+    return row[name]
+
+
+def _series(body: dict) -> tuple[tuple[str, ...], str]:
+    row = body["series"]
+    if row["ticker"] != SERIES or not row["settlement_sources"]:
+        raise ValueError("系列页不符")
+    return tuple(_text(s, "name") for s in row["settlement_sources"]), _text(row, "contract_terms_url")
+
+
+def _fixture(body: dict, event: str) -> tuple[int, Fixture] | None:
+    """返回（来源更新时刻, 赛程）。没有以该事件为主赛事的里程碑时为空。"""
+    rows = [m for m in body["milestones"] if m["details"].get("main_game_event_ticker") == event]
+    if not rows:
+        return None
+    updated = max(utc_ns(m["last_updated_ts"]) for m in rows)
+    if len({m["id"] for m in rows}) > 1 or body["cursor"]:
+        return updated, Fixture(problem="fixture_ambiguous")
+    m, d = rows[0], rows[0]["details"]
+    away, home = d.get("away_team_id"), d.get("home_team_id")
+    if m["type"] != "basketball_game" or not (isinstance(away, str) and isinstance(home, str) and away and home and away != home):
+        return updated, Fixture(problem="teams_unknown")
+    season = d.get("season_type")
+    return updated, Fixture(_text(m, "id"), away, home, str(d.get("league")), season if isinstance(season, str) else None, utc_ns(m["start_date"]), str(d.get("status") or ""))
+
+
+def _past(body: dict, event: str):
+    """各队近况：(球队, 比赛时刻, 赛果)。比分缺失或相等的不算已结束。"""
+    for m in body["milestones"]:
+        d = m["details"]
+        if d.get("main_game_event_ticker") != event or d.get("league") != LEAGUE:
+            continue
+        for g in (*(d.get("away_last_games") or ()), *(d.get("home_last_games") or ())):
+            scores = g.get("points"), g.get("opponent_points")
+            if all(type(x) is int and x >= 0 for x in scores) and scores[0] != scores[1]:
+                yield _text(g, "structured_id"), utc_ns(g["date"]), PastGame(_text(g, "opponent_structured_id"), *scores)
+
+
+def _listings(body: dict, sources: tuple[str, ...] | None):
+    """整页先读完再产出：有一行读不出就整页不用，不从中挑出看似完好的行。"""
+    groups: dict[str, list[dict]] = {}
+    for row in body["markets"]:
+        groups.setdefault(_text(row, "event_ticker"), []).append(row)
+    out = []
+    for event, rows in sorted(groups.items()):
+        quotes = [(_text(r, "ticker"), Quote(_level(r, "bid"), _level(r, "ask"))) for r in rows]
+        out.append((event, _listing(event, sorted(rows, key=lambda r: r["ticker"]), sources), quotes))
+    return out
+
+
+def _listing(event: str, rows: list[dict], sources: tuple[str, ...] | None) -> Listing:
+    day = event_day(event)
+    if len(rows) != 2:
+        return Listing(problem="not_two_markets")
+    if day is None:
+        return Listing(problem="event_day_unknown")
+    if sources is None:
+        return Listing(problem="series_unseen")
+    teams = [(r.get("custom_strike") or {}).get("basketball_team") for r in rows]
+    names = [r.get("yes_sub_title") for r in rows]
+    if not all(isinstance(x, str) and x for x in (*teams, *names)) or len(set(teams)) != 2:
+        return Listing(problem="teams_unknown")
+    try:
+        prints = [fingerprint(rows[i], (names[i], names[1 - i]), day, sources) for i in (0, 1)]
+    except RuleInvalid:
+        return Listing(problem="rule_text_mismatch")
+    return Listing(tuple(
+        Side(r["ticker"], team, _text(r, "status"), utc_ns(r["open_time"]), utc_ns(r["close_time"]), r["exchange_index"], p) for r, team, p in zip(rows, teams, prints)
+    ))
+
+
+def _level(row: dict, side: str) -> tuple[int, int] | None:
+    """数量为零即该侧没有挂单，此时价格只是 0 或 1 的占位。"""
+    size, price = fixed(row[f"yes_{side}_size_fp"], 2), fixed(row[f"yes_{side}_dollars"], 4)
+    if size < 0 or not 0 <= price <= 10_000:
+        raise ValueError("报价不合法")
+    return (price, size) if size and 0 < price < 10_000 else None

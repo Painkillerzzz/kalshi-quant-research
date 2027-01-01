@@ -22,7 +22,7 @@ _T = r"[A-Za-z0-9_.-]+"
 # read 权限也能读到余额、仓位与订单，所以除主机外还限制路径。响应会落盘，此处只放公开数据。
 PUBLIC_PATHS = re.compile(
     rf"/exchange/(status|schedule)|/series(/fee_changes|/{_T})?|/events(/fee_changes|/{_T})?|/markets(/trades|/{_T}|/{_T}/orderbook)?"
-    rf"|/series/{_T}/markets/{_T}/candlesticks|/historical/(cutoff|markets|trades)|/historical/markets/{_T}(/candlesticks)?"
+    rf"|/series/{_T}/markets/{_T}/candlesticks|/historical/(cutoff|markets|trades)|/historical/markets/{_T}(/candlesticks)?|/milestones"
 )
 KEYS_PATH = "/api_keys"  # 响应含账户信息，只供启动时判定权限，不返回给调用方，也不落盘
 
