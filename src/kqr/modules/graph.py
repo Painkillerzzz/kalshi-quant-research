@@ -17,7 +17,7 @@ from typing import get_args, get_origin, get_type_hints
 
 from kqr.core.strict import strict
 from kqr.models.interface import PredictionRequest
-from kqr.modules.types import ACCOUNT, CAPABILITIES, KINDS, MODES, ORDERS, UNTRACED, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, digest, freeze, request_of
+from kqr.modules.types import ACCOUNT, CAPABILITIES, KINDS, MODES, ORDERS, UNTRACED, Amount, Envelope, Module, ModuleSpec, Payload, Port, Quantity, Scenario, Scenarios, Subject, Target, _need, _plain, _real, _unique, check_payload, check_snapshot, digest, freeze, request_of
 
 MAX_NODES = 256  # 展开后的节点上限，防止嵌套成指数增长
 INPUT = "input:"
@@ -374,6 +374,7 @@ def bind(plan: Plan, run: RunSpec) -> None:
         _need(run.exploratory or not e.exploratory, f"输入 {i.name} 只能用于探索")
         if e.ok:
             check_payload(i.kind, e.payload, subject, orders=run.permissions.order_environment)
+            check_snapshot(e.payload, run.snapshot_id)
             _need(i.kind != "quantity" or e.payload.unit == i.unit, f"输入 {i.name} 的单位不符")
     if any(n.spec.output == "intents" for n in plan.nodes) or any(i.kind == "intents" for i in spec.inputs):
         _need(run.permissions.order_environment in ORDERS[subjects[0].environment], f"行情环境 {subjects[0].environment} 的意图不能进入委托环境 {run.permissions.order_environment}")

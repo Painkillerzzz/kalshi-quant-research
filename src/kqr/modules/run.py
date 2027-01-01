@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 
 from kqr.modules.graph import INPUT, Leaf, Plan, RunSpec, bind
-from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Received, Result, Subject, _need, check_payload, digest, inherited, request_of
+from kqr.modules.types import ABSTAINED, ACCOUNT, DENIED, ERROR, EXPIRED, MISSING, OK, OVER_BUDGET, UNTRACED, Amount, Context, Envelope, Received, Result, Subject, _need, check_payload, check_snapshot, digest, inherited, request_of
 from kqr.replay.api import Clock
 from kqr.replay.engine import source_sha256
 
@@ -246,6 +246,8 @@ class _Step:
         if self.s._now is not None:
             finish = max(self.s._now(), start + result.elapsed_ns)
         status, reason = self.judge(leaf, inputs, subject, result, watched)
+        if result.not_before_ns is not None and result.not_before_ns > finish:
+            status, reason = ERROR, "not_yet_available"
         if not actual.fits(node.limits):
             status, reason = OVER_BUDGET, "used_more_than_reserved"
         if finish > deadline:
@@ -278,6 +280,7 @@ class _Step:
         if result.status == OK:
             try:
                 check_payload(leaf.spec.output, result.payload, subject, orders=self.run.permissions.order_environment)
+                check_snapshot(result.payload, self.run.snapshot_id)
                 _need(self.run.exploratory or not getattr(result.payload, "exploratory", False), "只能用于探索")
                 _need(leaf.spec.output != "quantity" or result.payload.unit == leaf.spec.unit, "单位不符")
             except ValueError:

@@ -320,6 +320,11 @@ def request_of(payload: Payload | None) -> PredictionRequest | None:
     return payload.request if isinstance(payload, SliceInput) else payload if isinstance(payload, PredictionRequest) else None
 
 
+def check_snapshot(payload: Payload | None, snapshot_id: str) -> None:
+    """切片须出自本次运行登记的快照。请求不含快照，只换快照而内容相同的切片得出同一个请求，所以须单独核对。"""
+    _need(not isinstance(payload, SliceInput) or payload.piece.snapshot_id == snapshot_id, f"切片的快照不是本次运行的快照 {snapshot_id}")
+
+
 LOCAL = ("replay", "paper")  # 意图可以进入的委托环境，没有任何真实环境
 ORDERS = {"synthetic": ("synthetic", "replay"), "paper": LOCAL, "demo": LOCAL, "prod": LOCAL}  # 行情环境 → 允许的委托环境
 
@@ -477,6 +482,7 @@ class Result:
     evidence_ids: tuple[str, ...] = ()
     used: Amount | None = Amount()  # 空表示实际用量未知，宿主按预留的全额计
     elapsed_ns: int = 0  # 封存记录中的实测耗时；宿主取它与自己计时中较长者
+    not_before_ns: int | None = None  # 结果自称最早可用的时刻，只会收紧。晚于算完的时刻即记为错误，宿主不代为等待
     state: str | None = None  # 有状态模块更新后的状态，由模块自行编码成文本
     strata: Mapping[str, str] = field(default_factory=dict)  # 决策时已知的分层标签。只写自己得出的，上游的由宿主继承
     quality_flags: tuple[str, ...] = ()  # 同上

@@ -13,8 +13,9 @@ from kqr.modules.adapters import ModelModule, PredictorModule, SliceRequest
 from kqr.modules.entry import GraphModel
 from kqr.modules.graph import GraphInput, Link, NodeSpec, Permissions, RunSpec, bind, compile_graph
 from kqr.modules.run import Session
-from kqr.modules.types import Amount, Envelope, Frozen, ModuleSpec, Port, Result, SliceInput, StateDef, Subject
+from kqr.modules.types import Amount, Context, Envelope, Frozen, ModuleSpec, Port, Received, Result, SliceInput, StateDef, Subject
 from kqr.modules.voting import MeanProbability
+from kqr.replay.api import Clock
 
 S = 10**9
 T = 1_800_000_000 * S
@@ -210,6 +211,30 @@ def test_记录或应答不是由这份切片与模型得出即报错(change):
     assert (run(net=Net(change)).status, run(net=Net(change)).reason) == ("error", "ValueError")
 
 
+def bounds(low, high, level=None):
+    """同一份状态概率，行与应答各写各的区间。"""
+    return {"intervals": (("M1", low, high),), "interval_level": level}, {"intervals": {"M1": (low, high)}, "interval_level": level}
+
+
+ROW, ANSWER = bounds(0.05, 0.08, "0.9")
+
+
+@pytest.mark.parametrize("row_kw, answer_kw, ok", [
+    (ROW, ANSWER, True),
+    (ROW, bounds(0.05, 0.09, "0.9")[1], False),
+    (ROW, bounds(0.05, 0.08, "0.8")[1], False),
+    (ROW, bounds(0.05, 0.08)[1], False),
+    (ROW, {}, False),
+    ({}, ANSWER, False),
+    (bounds(0.07, 0.07)[0], {}, True),  # 没有给区间的与写成单点的相同
+])  # fmt: skip
+def test_记录与应答的区间和覆盖率须一致(row_kw, answer_kw, ok):
+    x = given_slice((10, 20, 40))
+    exact = {k: tuple((m, *(sum((10, 20, 40)) * 0.001,) * 2) for m, _, _ in v) if k == "intervals" and v[0][1:] == (0.07, 0.07) else v for k, v in row_kw.items()}
+    e = run(x, net=Net(lambda row, a: (replace(row, **exact), replace(a, **answer_kw))))
+    assert (e.status, e.reason) == (("ok", None) if ok else ("error", "ValueError"))
+
+
 def test_逐样本须恰有一份结果():
     class Twice(Net):
         def __call__(self, slices, *, mode="offline"):
@@ -241,6 +266,75 @@ def test_前向运行按前向方式推理():
     net, clock = Net(), iter(range(T, T + 100 * MS, MS))
     e = Session(plan(net=net), "run", now=lambda: next(clock)).execute(spec(mode="forward")).output
     assert e.ok and net.modes == ["forward"]
+
+
+@pytest.mark.parametrize("reason", (None, "stale"))
+@pytest.mark.parametrize("deadline_ms", (100, 1000))
+def test_声明稍后才可用的前向结果不能提前使用(reason, deadline_ms):
+    """结果已返回，记录却写着稍后才可用。这里不支持等待，一律记为错误，不进投票，也不进缓存。"""
+    late = Net(lambda row, a: (replace(row, available_at_ns=T + 500 * MS), a), reason=reason)
+    cache = {}
+    forward = lambda net, name: Session(plan(NET, replace(BLEND[3], links=(Link("members", "net"),), min_valid={"members": 1}), net=net), name, now=lambda: T + MS, cache=cache).execute(spec(mode="forward", run_id=name, deadline_ns=T + deadline_ms * MS))  # noqa: E731
+    for name in ("a", "b"):
+        done = forward(late, name)
+        assert (done.envelopes["net"].status, done.envelopes["net"].reason) == ("error", "not_yet_available")
+        assert done.output.status == "abstained" and done.output.reason == "insufficient_valid:0/1"
+    assert late.modes == ["forward"] * 2 and not any(e.module_id == "net" for e in cache.values())
+    assert forward(Net(lambda row, a: (replace(row, available_at_ns=T + MS), a), reason=reason), "c").envelopes["net"].status == ("abstained" if reason else "ok")  # 恰在返回时可用
+
+
+def test_超时先于可用时刻判定():
+    late = Net(lambda row, a: (replace(row, available_at_ns=T + 500 * MS), a))
+    clock = iter((T, T + 200 * MS, T + 200 * MS))
+    e = Session(plan(net=late), "run", now=lambda: next(clock)).execute(spec(mode="forward", deadline_ns=T + 100 * MS)).output
+    assert (e.status, e.reason) == ("expired", "deadline")
+
+
+# ---- 快照 ----
+
+
+def other_snapshot(x):
+    return replace(x, piece=replace(x.piece, snapshot_id="B"))
+
+
+def test_切片快照须是本次运行的快照_模型读取之前即拒绝():
+    """只换快照，请求完全相同，所以不能凭请求发现。"""
+    a, net = given_slice(), Net()
+    b = other_snapshot(a)
+    assert a.request == b.request
+    with pytest.raises(ValueError, match="快照"):
+        Session(plan(net=net), "run").execute(spec(b))
+    model = GraphModel(plan(net=net), feature_version=SET.feature_version, table=TABLE, sources=(), snapshot_id="snap", budget_ns=MS, slices=lambda request: b)
+    with pytest.raises(ValueError, match="快照"):
+        model.predict(a.request)
+    assert net.modes == []
+    assert Session(plan(net=net), "run").execute(spec(b, snapshot_id="B")).output.ok  # 两边一致即可
+
+
+def test_模块不能换出另一个快照的切片():
+    class Swap:
+        spec = ModuleSpec("swap", "1", {}, (Port("slice", "slice"),), "slice")
+
+        def __init__(self, params):
+            pass
+
+        def run(self, inputs, ctx):
+            return Result.ok(other_snapshot(inputs["slice"][0].envelope.payload))
+
+    net, reg = Net(), registry(swap=Swap)
+    reg.add("net", "1", lambda params: PredictorModule(net, params, frozen=FROZEN))
+    p = compile_graph(graph(NodeSpec("swap", "swap", "1", {}, (Link("slice", "input:slice"),)), replace(NET, links=(Link("slice", "swap"),)), inputs=INPUT), reg)
+    done = Session(p, "run").execute(spec())
+    assert (done.envelopes["swap"].status, done.envelopes["swap"].reason, done.output.status) == ("error", "bad_output", "missing") and net.modes == []
+
+
+def test_适配器单独使用时也核对快照():
+    x, net = given_slice(), Net()
+    b = other_snapshot(x)
+    ctx = Context("r", "n", subject_of(x), T, T + MS, "snap", 1, Clock(T, 0, 1), "offline", Amount())
+    with pytest.raises(ValueError, match="快照"):
+        PredictorModule(net, frozen=FROZEN).run({"slice": (Received("input:slice", subject_of(b), envelope(b)),)}, ctx)
+    assert net.modes == []
 
 
 # ---- 组合 ----

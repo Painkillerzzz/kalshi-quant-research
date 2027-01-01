@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Protocol
 
 from kqr.data.types import PredictionRow, Slice
 from kqr.models.interface import Abstention, ModelCard, Prediction, PredictionRequest, ProbabilityModel, State
 from kqr.modules.graph import Plan
-from kqr.modules.types import ABSTAINED, Context, Distribution, Envelope, Frozen, Intents, ModuleSpec, Port, Received, Result, Subject, _need, check_payload, digest
+from kqr.modules.types import ABSTAINED, Context, Distribution, Envelope, Frozen, Intents, ModuleSpec, Port, Received, Result, Subject, _need, check_payload, check_snapshot, digest
 from kqr.replay.api import Decision, Strategy, frozen as deep_frozen
 from kqr.replay.record import plain
 
@@ -81,14 +82,23 @@ class PredictorModule:
 
     def run(self, inputs: Mapping[str, tuple[Received, ...]], ctx: Context) -> Result:
         given = inputs["slice"][0].envelope.payload
+        check_snapshot(given, ctx.snapshot_id)
         [(row, answer)] = self._predictor((given.piece,), mode=ctx.mode)
         _need(self._predictor.model.card() == self._card, "模型卡与声明时不同")
         row.check(given.piece, given.row, given.request, given.features)
         mine = (row.mode, row.model_id, row.model_version, row.train_cutoff_ns)
         _need(mine == (ctx.mode, self._card.model_id, self._card.model_version, self._card.fit_time_ns), "预测记录的方式或模型与声明不同")
-        said = (answer.reason, ()) if isinstance(answer, Abstention) else (None, answer.states)
-        _need((row.abstained, row.states) == said, "预测记录与应答不一致")
-        return _result(answer, given.request, self._card, ctx)
+        said = (answer.reason, (), {}, None) if isinstance(answer, Abstention) else (None, answer.states, dict(answer.intervals), answer.interval_level)
+        _need((row.abstained, row.states, _bounds(row, given.request), row.interval_level) == said, "预测记录与应答不一致")
+        return replace(_result(answer, given.request, self._card, ctx), not_before_ns=row.available_at_ns)
+
+
+def _bounds(row: PredictionRow, request: PredictionRequest) -> dict[str, tuple[float, float]]:
+    """记录里各市场的上下界。没有给区间的按单点，与 kqr.learn 转成应答时的规则相同。"""
+    if row.intervals or not row.states:
+        return {m: (low, high) for m, low, high in row.intervals}
+    points = {m: min(1.0, math.fsum(s.probability for s in row.states if m in s.yes_markets)) for m in request.tickers}
+    return {m: (p, p) for m, p in points.items()}
 
 
 class SliceRequest:
