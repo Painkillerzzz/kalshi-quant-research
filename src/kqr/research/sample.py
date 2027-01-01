@@ -16,7 +16,7 @@ from kqr.core.strict import strict
 from kqr.ledger.types import CancelRequested
 from kqr.replay.api import Kind
 from kqr.replay.engine import ReplayResult
-from kqr.replay.provenance import Unverified, _coverage, _intact, _rules, require_sample, valid_runs, verify_book_events
+from kqr.replay.provenance import Unverified, _coverage, _intact, _rules, orders, require_sample, valid_runs, verify_book_events
 from kqr.replay.record import Tally
 from kqr.replay.timeline import by_stream
 from kqr.research.universe import Roster
@@ -68,6 +68,27 @@ def recheck_venue(result: ReplayResult, record: Mapping, venue: SimVenue, rebuil
         raise Unverified(f"撮合的覆盖记录与重建的结果不符，须重跑：{', '.join(wrong[:5])}，共 {len(wrong)} 个")
 
 
+def trade_reads(result: ReplayResult, record: Mapping, books: BookStore) -> dict[str, int]:
+    """策略逐次查询的逐笔有没有连续证明，由已核实的库逐次重算。
+
+    证明只随下一笔成交前移，其后的静默不算已证明，因此不作门槛，只列数：`trade_reads` 为查过逐笔的（决策，市场）数；
+    `proven` 为当时有证明、且证明早于所查下限开始的；`unbounded` 为没有给下限的，是否盖住所用的时段由特征一侧自己核对；
+    `tail_max_ns` 为有证明的各次里，证明止点到可见时刻的最长间隔。
+    """
+    start, step, stress = result.manifest["start_ns"], result.manifest["step_ns"], result.manifest["latency"]["feed_stress_ns"]
+    out = dict.fromkeys(("trade_reads", "trade_reads:proven", "trade_reads:unbounded", "trade_reads:tail_max_ns"), 0)
+    for market, runs in record["policy_trades"].items():
+        for a, b, back in runs:
+            out["trade_reads"] += b - a
+            out["trade_reads:unbounded"] += (b - a) * (back is None)
+            for now in range(start + a * step, start + b * step, step):
+                proof = books.trade_coverage_as_of(market, now - stress)
+                if proof.ok and (back is None or proof.value.since_ns <= now - back):
+                    out["trade_reads:proven"] += 1
+                    out["trade_reads:tail_max_ns"] = max(out["trade_reads:tail_max_ns"], now - stress - proof.value.proved_ns)
+    return out
+
+
 def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisions: range, rule: SampleRule, books: BookStore, venue: SimVenue, rebuilt: Mapping[str, tuple]) -> tuple[dict[str, int], dict[str, str]]:
     """核对一次运行能否收入样本，返回各项计数与证据摘要。不能收入的抛出 Unverified。books 为已核实来源的盘口库，venue 与 rebuilt 见 recheck_venue，同源记录逐项据此重算。"""
     if record is None:
@@ -103,6 +124,8 @@ def measure(result: ReplayResult, record: Mapping | None, known: Roster, decisio
                 raise Unverified(f"{s['entity'][1]} 在 {gate['at_ns']} 下单时，目录里没有可用的定义或已收盘")
 
     found = {"total": len(known.unseen), "valid": 0, "unusable": len(known.unseen), "missing_markets": len(targets - seen)}
+    sent = [(i, due[m, t]) for t, i, m in orders(result)]  # 上面已核对每一单的定义当时可用
+    found |= {"orders": len(sent), "orders_invalid": sum(not valid(m, i) for i, m in sent)}  # 策略当时无从得知盘口是否事后获认证，所以只计数，不作废
     for s, t in known.members:
         i, events = decisions.index(t), defaultdict(list)
         for m in known.due(s, t):
