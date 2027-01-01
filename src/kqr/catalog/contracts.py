@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 from kqr.catalog.mappings import APPROVALS, Approval
 from kqr.catalog.markets import PageError, market_rows, source_definition
-from kqr.catalog.roster import Claims, Sightings
+from kqr.catalog.roster import RECEIPTS, Claims, Sightings
 from kqr.catalog.rules import DefinitionInvalid, Template, plain, template
 from kqr.catalog.types import AverageRule, CatalogMember, CatalogRoster, Contract, ContractDefinition, FeeQuery, PriceRange, RuleChange
 from kqr.core.canonical import digest, fixed, loads, utc_ns
@@ -126,7 +126,7 @@ class ContractTable:
         self._facts: list[Fact] = []
         self._sightings, self._closes, self._owners, self._told = Sightings(), Claims(), Claims(), {}  # _owners：所属的（系列, 事件）。_told：(环境, 合约) → 已记下的（归属, 收盘）
         self._touched: set[str] = set()  # 当前记录说到的合约
-        kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame")]
+        kept = [r for r in records if r["kind"] in ("rest_page", "contract_terms", "ws_frame") or r.get("event") in RECEIPTS]
         for r in kept:
             _instant(r["received_at_ns"], "received_at_ns")
         for rec in sorted(kept, key=lambda r: (r["received_at_ns"], r["ingest_seq"], r["raw_ref"])):
@@ -164,7 +164,7 @@ class ContractTable:
             if reason is None and owner != (series, a.value.definition.event_ticker):
                 reason, detail, related = "conflict", "event_ticker", tuple(dict.fromkeys((a.evidence_id, *owned_by)))
             out.append(CatalogMember(ticker, owner and owner[1], close, at, ref, reason, detail, related, said, owned_by))
-        floor, refs, tickers = whole or (None, (), frozenset())
+        floor, pages, refs, tickers = whole or (None, 0, (), frozenset())
         absent = [m for m in out if whole and m.first_seen_ns < listed.age_from_ns and m.ticker not in tickers and not self._sightings.over(environment, m.ticker, t)]
         missing = tuple(m.ticker for m in absent if m.close_time_ns is not None and m.close_time_ns >= t)
         unresolved = tuple(m.ticker for m in absent if m.close_time_ns is None)
@@ -173,7 +173,10 @@ class ContractTable:
             reason, detail = "conflict", "missing_known_markets" if missing else "unresolved_known_markets"
         elif reason is None and blurred:
             reason, detail = "unsupported", "unreadable_nested_markets"
-        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in claimed), reason is None, reason, detail, listed.age_from_ns, floor, len(refs), missing, unresolved, failure, refs)
+        gaps, gapped = self._sightings.gaps(environment, series, t)
+        if reason is None and gapped:
+            reason, detail = "unsupported", "discovery_gap_open"
+        return CatalogRoster(environment, series, t, tuple(out), tuple(e for e in self._sightings.events(environment, series, t) if e.event_ticker not in claimed), reason is None, reason, detail, listed.age_from_ns, floor, pages, missing, unresolved, failure, refs, gaps)
 
     def history(self, environment: str, ticker: str) -> tuple[RuleChange, ...]:
         """逐字段的时间线：由现行目录页与帧的全部证据按来源时刻重建，包括迟到而未用于当前定义的。含事后信息，不得用于决策。"""
@@ -199,6 +202,8 @@ class ContractTable:
                 self._refresh(rec, lambda row, s: s["contract_terms_url"] == rec["url"])
         elif rec["kind"] == "ws_frame":
             self._frame(rec)
+        elif rec["kind"] != "rest_page":
+            self._sightings.event_record(rec)
         elif m := SERIES_PAGE.fullmatch(rec["path"]):
             self._series_page(rec, m[1])
         elif rec["path"] == "/events":
@@ -212,7 +217,7 @@ class ContractTable:
                     self._sightings.unreadable(rec)
                 raise
             if live:
-                self._sightings.page(rec, [r["ticker"] for r in rows], body.get("cursor"))
+                self._sightings.page(rec, rows, body.get("cursor"))
             for row in rows:
                 # 归属以行内事件代码为准，不靠请求补齐。证明不了归属的行不用，也不算看到市场
                 event = row.get("event_ticker")

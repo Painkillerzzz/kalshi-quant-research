@@ -138,6 +138,15 @@ class ListingFailure:
 
 
 @dataclass(frozen=True)
+class ListingGap:
+    """录制器因积压跳过目录查询、至今没有证据闭合的时段。其间上市又下市的市场可能从未见到。"""
+
+    since_ns: int | None  # 首次跳过的查询的请求时刻，读不出则为空
+    at_ns: int  # 记下跳过的时刻
+    evidence_id: str
+
+
+@dataclass(frozen=True)
 class CatalogRoster:
     """某系列在决策时刻已知的全部市场。complete 为假时名单可能有缺，不得当作全集。"""
 
@@ -155,7 +164,8 @@ class CatalogRoster:
     missing: tuple[str, ...]  # 已知未收盘，该次目录却没有列出
     unresolved: tuple[str, ...]  # 该次目录没有列出，又不能证明已收盘：只有帧提到、收盘读不出、有争议或归属不可证
     last_failure: ListingFailure | None  # 该次目录起点之后最近一次失败。不影响该次目录，也不刷新其龄期
-    evidence_ids: tuple[str, ...]  # 该次目录的各页
+    evidence_ids: tuple[str, ...]  # 该次目录的各页。没有变化而未另存时，为所沿用的各页与该次留痕，份数与 pages 无关
+    open_gaps: tuple[ListingGap, ...] = ()  # 到此刻没有闭合的跳过时段。其后重新走完目录，名单可以恢复完整，但这段时间仍不得当作有覆盖
 
 
 @dataclass(frozen=True)

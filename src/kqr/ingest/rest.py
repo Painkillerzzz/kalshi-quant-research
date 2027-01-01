@@ -101,6 +101,7 @@ class ReadClient:
     timeout_s: float = 10.0
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     clock: Callable[[], int] = field(default=time.time_ns, repr=False)
+    pace: Callable[[], None] = field(default=lambda: None, repr=False)  # 每次实际发出之前调用，重试也算一次，供调用方按请求限速
     _proof: tuple | None = field(default=None, init=False, repr=False)  # 权限证明所对应的 (签名身份, 端点)
 
     def get(self, path: str, params: dict | None = None) -> Response:
@@ -135,6 +136,7 @@ class ReadClient:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         target = PREFIX + path + ("?" + urlencode(params) if params else "")
         for attempt in range(1, self.max_attempts + 1):
+            self.pace()
             asked = self.clock()
             status, retry_after, body = self._once(target, path, signer, endpoint)
             if status == 200:
